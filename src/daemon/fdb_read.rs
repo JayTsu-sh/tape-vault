@@ -83,6 +83,7 @@ enum ReadTarget<'a> {
 enum ReadAuthority<'a> {
     Published,
     LoadedDrive(&'a DriveReadOwner),
+    RecalledDrive(&'a DriveReadOwner),
     Reclaim(&'a ReclaimReservation, Uuid),
 }
 
@@ -90,6 +91,7 @@ impl<'a> ReadAuthority<'a> {
     fn catalog_fence(self, library_round: u64) -> ReadCatalogFence<'a> {
         match self {
             Self::LoadedDrive(owner) => ReadCatalogFence::Drive(owner),
+            Self::RecalledDrive(owner) => ReadCatalogFence::Recalled(owner),
             Self::Published | Self::Reclaim(_, _) => ReadCatalogFence::Library(library_round),
         }
     }
@@ -541,14 +543,23 @@ impl ActiveMediaReader<'_> {
     async fn check_readable_for(&self, authority: ReadAuthority<'_>) -> Result<()> {
         match authority {
             ReadAuthority::Published => self.check_readable().await,
-            ReadAuthority::LoadedDrive(owner) => {
+            ReadAuthority::LoadedDrive(owner) | ReadAuthority::RecalledDrive(owner) => {
                 if owner.claim.reservation() != self.key {
                     return Err(TapeError::NotReady("驱动器读取不属于本轮执行许可".into()));
                 }
-                self.catalog
-                    .require_drive_read_owner(self.serial, self.route, owner)
-                    .await
-                    .map_err(|error| TapeError::Catalog(error.to_string()))?;
+                match authority {
+                    ReadAuthority::RecalledDrive(_) => {
+                        self.catalog
+                            .require_recalled_drive(self.serial, self.route, owner)
+                            .await
+                    }
+                    _ => {
+                        self.catalog
+                            .require_drive_read_owner(self.serial, self.route, owner)
+                            .await
+                    }
+                }
+                .map_err(|error| TapeError::Catalog(error.to_string()))?;
                 self.check_device_owner()
             }
             ReadAuthority::Reclaim(parent, volume) => {
@@ -730,12 +741,18 @@ impl ActiveMediaReader<'_> {
         barcode: &str,
         label: &LtfsLabel,
         spool_dir: &Path,
+        recalled: bool,
     ) -> Result<()> {
+        let authority = if recalled {
+            ReadAuthority::RecalledDrive(owner)
+        } else {
+            ReadAuthority::LoadedDrive(owner)
+        };
         self.verify_media_head_with_prior_label(
             barcode,
             owner.volume,
             spool_dir,
-            ReadAuthority::LoadedDrive(owner),
+            authority,
             || Ok(false),
             Some(label),
         )

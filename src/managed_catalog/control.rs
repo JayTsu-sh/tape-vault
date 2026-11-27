@@ -437,7 +437,7 @@ async fn require_assignment_index(tr: &Transaction, assignment: &TapeAssignment)
     }
 }
 
-fn validate_barcode(barcode: &str) -> Result<()> {
+pub(super) fn validate_barcode(barcode: &str) -> Result<()> {
     if barcode.is_empty()
         || barcode.len() > 64
         || !barcode

@@ -4,6 +4,9 @@
 use super::*;
 use crate::scsi::reservation::ReservationKey;
 
+#[path = "drive_recall.rs"]
+pub(super) mod recall;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct DriveReadClaim {
     pub(crate) node: u8,
@@ -34,6 +37,7 @@ pub(crate) struct DriveReadOwner {
 pub(crate) enum ReadCatalogFence<'a> {
     Library(u64),
     Drive(&'a DriveReadOwner),
+    Recalled(&'a DriveReadOwner),
 }
 
 impl ReadCatalogFence<'_> {
@@ -48,11 +52,12 @@ impl ReadCatalogFence<'_> {
                 routing::require_runtime_active_owner(tr, serial, route, epoch).await
             }
             Self::Drive(owner) => require_at(tr, serial, route, owner).await,
+            Self::Recalled(owner) => recall::require_recalled_at(tr, serial, route, owner).await,
         }
     }
 
     pub(super) fn require_volume(self, volume: Uuid) -> Result<()> {
-        if matches!(self, Self::Drive(owner) if owner.volume != volume) {
+        if matches!(self, Self::Drive(owner) | Self::Recalled(owner) if owner.volume != volume) {
             return Err(CatalogError::OwnerFenced);
         }
         Ok(())
@@ -64,6 +69,8 @@ impl ReadCatalogFence<'_> {
 enum Phase {
     Fencing { prior: Option<DriveReadClaim> },
     Reading { volume: Uuid },
+    Idle,
+    Draining { volume: Uuid },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -71,6 +78,12 @@ enum Phase {
 struct Record {
     claim: DriveReadClaim,
     phase: Phase,
+    #[serde(default, skip_serializing_if = "zero_densities")]
+    densities: u16,
+}
+
+fn zero_densities(value: &u16) -> bool {
+    *value == 0
 }
 
 fn owner_key(namespace: Uuid, serial: &str, drive: &str) -> Vec<u8> {
@@ -98,7 +111,7 @@ async fn current(tr: &Transaction, key: &[u8]) -> Result<Option<Record>> {
                     return Err(CatalogError::Corrupt("驱动器隔离意图的前一 owner 无效"));
                 }
             }
-            if matches!(record.phase, Phase::Reading { volume } if volume.is_nil()) {
+            if matches!(record.phase, Phase::Reading { volume } | Phase::Draining { volume } if volume.is_nil()) {
                 return Err(CatalogError::Corrupt("驱动器 owner 缺少装载卷身份"));
             }
             Ok(record)
@@ -168,14 +181,13 @@ pub(super) async fn require_at(
 ) -> Result<Uuid> {
     let ns = read_namespace(tr, serial, route).await?;
     let key = owner_key(ns, serial, &owner.drive);
-    if current(tr, &key).await?
-        != Some(Record {
-            claim: owner.claim,
-            phase: Phase::Reading {
-                volume: owner.volume,
-            },
-        })
-    {
+    if !current(tr, &key).await?.is_some_and(|r| {
+        r.claim == owner.claim
+            && r.phase
+                == Phase::Reading {
+                    volume: owner.volume,
+                }
+    }) {
         return Err(CatalogError::OwnerFenced);
     }
     require_volume(tr, ns, serial, owner).await?;
@@ -220,11 +232,13 @@ impl ManagedCatalog {
                         let ns = read_namespace(&tr, serial, route).await?;
                         require_read_role(&tr, ns, drive).await?;
                         let key = owner_key(ns, serial, drive);
+                        recall::require_drive_fence_available(&tr, ns, serial, drive).await?;
                         let previous = current(&tr, &key).await?;
                         let prior = match previous {
                             Some(Record {
                                 claim: saved,
                                 phase: Phase::Fencing { prior },
+                                ..
                             }) if saved == claim => return Ok(prior),
                             Some(saved) if saved.claim.round >= claim.round => {
                                 return Err(CatalogError::OwnerFenced);
@@ -237,7 +251,8 @@ impl ManagedCatalog {
                             }
                             Some(Record {
                                 claim: saved,
-                                phase: Phase::Reading { .. },
+                                phase: Phase::Reading { .. } | Phase::Idle,
+                                ..
                             }) => {
                                 if saved.node == claim.node {
                                     return Err(CatalogError::OwnerFenced);
@@ -245,6 +260,12 @@ impl ManagedCatalog {
                                 Some(saved)
                             }
                             None => None,
+                            Some(Record {
+                                phase: Phase::Draining { .. },
+                                ..
+                            }) => {
+                                return Err(CatalogError::OwnerFenced);
+                            }
                         };
                         store(
                             &tr,
@@ -252,6 +273,7 @@ impl ManagedCatalog {
                             Record {
                                 claim,
                                 phase: Phase::Fencing { prior },
+                                densities: 0,
                             },
                         )?;
                         Ok(prior)
@@ -267,6 +289,7 @@ impl ManagedCatalog {
         serial: &str,
         route: ActiveLibraryRoute,
         owner: &DriveReadOwner,
+        densities: u16,
     ) -> Result<()> {
         self.db
             .run(|tr, _| async move {
@@ -288,7 +311,15 @@ impl ManagedCatalog {
                         if !matches!(record.phase, Phase::Fencing { .. }) {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        store(&tr, &key, Record { phase, ..record })
+                        store(
+                            &tr,
+                            &key,
+                            Record {
+                                phase,
+                                densities,
+                                ..record
+                            },
+                        )
                     }
                     .await,
                 )
@@ -309,6 +340,7 @@ impl ManagedCatalog {
             Some(Record {
                 claim,
                 phase: Phase::Reading { volume },
+                ..
             }) => Ok(Some(DriveReadOwner {
                 drive: drive.into(),
                 claim,

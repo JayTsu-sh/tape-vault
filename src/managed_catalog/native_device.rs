@@ -514,7 +514,7 @@ pub(super) async fn require_pool_available(tr: &Transaction, ns: Uuid, pool: Uui
     }
     Ok(())
 }
-pub(super) async fn require_library_available(
+pub(in crate::managed_catalog) async fn require_library_available(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
@@ -523,6 +523,9 @@ pub(super) async fn require_library_available(
     reclaim::require_layout_idle_at(tr, ns, serial).await?;
     if tr.get(&library_gate(ns, serial), false).await?.is_some()
         || super::automatic_media::pending_at(tr, ns, serial)
+            .await?
+            .is_some()
+        || crate::managed_catalog::drive_read_owner::recall::pending(tr, ns, serial)
             .await?
             .is_some()
     {

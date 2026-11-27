@@ -17,6 +17,8 @@ mod coordinator;
 pub mod directory;
 #[cfg(feature = "fdb")]
 pub mod drive_read;
+#[cfg(feature = "fdb")]
+pub mod drive_recall;
 pub mod executor;
 #[cfg(feature = "fdb")]
 pub mod fdb_http;

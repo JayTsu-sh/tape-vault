@@ -66,6 +66,8 @@ pub struct LibrariesConfig {
     drive_removals: Vec<DriveRemoval>,
     #[cfg(feature = "fdb")]
     read_drive_libraries: BTreeSet<String>,
+    #[cfg(feature = "fdb")]
+    drive_recall_libraries: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -164,6 +166,8 @@ impl LibrariesConfig {
             drive_removals: Vec::new(),
             #[cfg(feature = "fdb")]
             read_drive_libraries: BTreeSet::new(),
+            #[cfg(feature = "fdb")]
+            drive_recall_libraries: BTreeSet::new(),
         })
     }
 
@@ -184,6 +188,26 @@ impl LibrariesConfig {
         }
         self.read_drive_libraries.insert(serial.into());
         Ok(self)
+    }
+
+    /// Install a dedicated changer runtime beside the per-drive readers.
+    #[cfg(feature = "fdb")]
+    pub fn with_drive_recalls(mut self, serial: &str) -> Result<Self> {
+        self = self.with_loaded_drive_readers(serial)?;
+        self.drive_recall_libraries.insert(serial.into());
+        Ok(self)
+    }
+
+    fn uses_changer_runtime(&self, serial: &str) -> bool {
+        #[cfg(feature = "fdb")]
+        {
+            self.drive_recall_libraries.contains(serial)
+        }
+        #[cfg(not(feature = "fdb"))]
+        {
+            let _ = serial;
+            false
+        }
     }
 
     fn uses_loaded_drive_readers(&self, serial: &str) -> bool {
@@ -1208,7 +1232,7 @@ pub fn run(
     let expected_running: BTreeSet<_> = state
         .controls
         .keys()
-        .filter(|id| !config.uses_loaded_drive_readers(id))
+        .filter(|id| !config.uses_loaded_drive_readers(id) || config.uses_changer_runtime(id))
         .collect();
     if running.keys().collect::<BTreeSet<_>>() != expected_running {
         return Err(invalid("运行时与配置库集合不一致"));

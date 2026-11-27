@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use crate::error::{Result, TapeError};
 use crate::ltfs::volume::read_label_only;
-use crate::managed_catalog::{DriveReadClaim, DriveReadOwner};
+use crate::managed_catalog::{DriveReadClaim, DriveReadOwner, RecallPhase};
 use crate::scsi::reservation::{self, FenceOutcome};
-use crate::scsi::transport::TapeTransport;
+use crate::scsi::transport::{TapeTransport, retry_unit_attention};
+use crate::tape::commands::TapeDrive;
 
 use super::executor::{ExecEvent, ExecRequest, FdbOwnerControl, ReadError};
 use super::fdb_read::ActiveMediaReader;
@@ -106,11 +107,11 @@ struct ActiveDrive {
     owner: Option<DriveReadOwner>,
 }
 
-fn catalog(error: crate::managed_catalog::CatalogError) -> TapeError {
+pub(super) fn catalog(error: crate::managed_catalog::CatalogError) -> TapeError {
     TapeError::Catalog(error.to_string())
 }
 
-fn unavailable(reason: impl Into<String>) -> TapeError {
+pub(super) fn unavailable(reason: impl Into<String>) -> TapeError {
     TapeError::NotReady(reason.into())
 }
 
@@ -175,7 +176,7 @@ impl Worker {
         &self,
         active: &ActiveDrive,
         permission: &Permission,
-    ) -> Result<DriveReadOwner> {
+    ) -> Result<Option<DriveReadOwner>> {
         let control = &self.control;
         if !permission.allows(active.claim.round, Phase::Execution) {
             return Err(unavailable("驱动器缺少本轮恢复许可"));
@@ -186,6 +187,22 @@ impl Worker {
             .await
             .map_err(catalog)?;
         reservation::verify_holder(&active.device, active.claim.reservation())?;
+        let mask = self.densities(&active.device);
+        if no_medium(&active.device)? {
+            let mask = mask?;
+            control
+                .catalog
+                .confirm_idle_read_drive(
+                    &control.serial,
+                    control.route,
+                    &self.drive,
+                    active.claim,
+                    mask,
+                )
+                .await
+                .map_err(catalog)?;
+            return Ok(None);
+        }
         let label = read_label_only(&active.device)?;
         let placement = control
             .catalog
@@ -203,13 +220,208 @@ impl Worker {
         };
         control
             .catalog
-            .confirm_drive_read_owner(&control.serial, control.route, &owner)
+            .confirm_drive_read_owner(&control.serial, control.route, &owner, mask.unwrap_or(0))
             .await
             .map_err(catalog)?;
         self.reader(active, permission)
-            .verify_loaded_drive(&owner, &placement.barcode, &label, self.files.spool_dir())
+            .verify_loaded_drive(
+                &owner,
+                &placement.barcode,
+                &label,
+                self.files.spool_dir(),
+                false,
+            )
             .await?;
-        Ok(owner)
+        Ok(Some(owner))
+    }
+
+    fn densities(&self, device: &dyn TapeTransport) -> Result<u16> {
+        let raw = retry_unit_attention("读取驱动器密度能力", || {
+            TapeDrive::new(device).report_density_support(false)
+        })?;
+        let densities = super::scheduling::densities(&raw)
+            .ok_or_else(|| unavailable("无法核实驱动器读密度能力"))?;
+        Ok(densities
+            .keys()
+            .fold(0, |set, density| set | recall_density(*density)))
+    }
+
+    async fn recall(&self, active: &mut ActiveDrive, permit: &Permission) -> Result<()> {
+        let control = &self.control;
+        let Some(recall) = control
+            .catalog
+            .pending_drive_recall(&control.serial, control.route)
+            .await
+            .map_err(catalog)?
+        else {
+            return Ok(());
+        };
+        let Some(plan) = recall
+            .phase
+            .plan()
+            .filter(|plan| plan.drive == self.drive && plan.claim == active.claim)
+        else {
+            return Ok(());
+        };
+        if !matches!(
+            recall.phase,
+            RecallPhase::Offered { .. }
+                | RecallPhase::Unthreading { .. }
+                | RecallPhase::Moved { .. }
+                | RecallPhase::Threading { .. }
+        ) {
+            return Ok(());
+        }
+        let _activity = if matches!(
+            recall.phase,
+            RecallPhase::Moved { .. } | RecallPhase::Threading { .. }
+        ) || matches!(recall.phase, RecallPhase::Offered { .. })
+            && plan.eviction.is_some()
+        {
+            Some(permit.begin_device_activity(active.claim.round)?)
+        } else {
+            None
+        };
+        reservation::verify_holder(&active.device, active.claim.reservation())?;
+        match &recall.phase {
+            RecallPhase::Offered { .. } if plan.eviction.is_some() => {
+                let eviction = plan.eviction.as_ref().expect("归槽计划");
+                let owner = active
+                    .owner
+                    .as_ref()
+                    .filter(|owner| owner.volume == eviction.volume)
+                    .ok_or_else(|| unavailable("归槽前原驱动器会话不匹配"))?;
+                if read_label_only(&active.device)?.volume_uuid != owner.volume {
+                    return Err(unavailable("退带前实际 LTFS 卷身份不匹配"));
+                }
+                let next = RecallPhase::Unthreading { plan: plan.clone() };
+                if control
+                    .catalog
+                    .advance_drive_recall(
+                        &control.serial,
+                        control.route,
+                        active.claim,
+                        &recall,
+                        &next,
+                    )
+                    .await
+                    .map_err(catalog)?
+                {
+                    // The drive worker serializes reads and this checkpoint excludes new ones.
+                    active.owner = None;
+                    reservation::verify_holder(&active.device, active.claim.reservation())?;
+                    TapeDrive::new(&active.device).set_threaded_once(false)?;
+                    if let Some(persisted) = control
+                        .catalog
+                        .pending_drive_recall(&control.serial, control.route)
+                        .await
+                        .map_err(catalog)?
+                        .filter(|r| r.id == recall.id && r.phase == next)
+                    {
+                        control
+                            .catalog
+                            .advance_drive_recall(
+                                &control.serial,
+                                control.route,
+                                active.claim,
+                                &persisted,
+                                &RecallPhase::Unthreaded { plan: plan.clone() },
+                            )
+                            .await
+                            .map_err(catalog)?;
+                    }
+                }
+            }
+            RecallPhase::Unthreading { .. } if no_medium(&active.device)? => {
+                control
+                    .catalog
+                    .advance_drive_recall(
+                        &control.serial,
+                        control.route,
+                        active.claim,
+                        &recall,
+                        &RecallPhase::Unthreaded { plan: plan.clone() },
+                    )
+                    .await
+                    .map_err(catalog)?;
+                active.owner = None;
+            }
+            RecallPhase::Offered { .. } if no_medium(&active.device)? => {
+                control
+                    .catalog
+                    .advance_drive_recall(
+                        &control.serial,
+                        control.route,
+                        active.claim,
+                        &recall,
+                        &RecallPhase::Accepted { plan: plan.clone() },
+                    )
+                    .await
+                    .map_err(catalog)?;
+            }
+            RecallPhase::Moved { changer, .. } | RecallPhase::Threading { changer, .. } => {
+                let owner = DriveReadOwner {
+                    drive: self.drive.clone(),
+                    claim: active.claim,
+                    volume: recall.volume,
+                };
+                control
+                    .catalog
+                    .require_recalled_drive(&control.serial, control.route, &owner)
+                    .await
+                    .map_err(catalog)?;
+                let drive = TapeDrive::new(&active.device);
+                if !drive.test_unit_ready()? {
+                    let next = RecallPhase::Threading {
+                        plan: plan.clone(),
+                        changer: *changer,
+                    };
+                    if matches!(recall.phase, RecallPhase::Moved { .. })
+                        && control
+                            .catalog
+                            .advance_drive_recall(
+                                &control.serial,
+                                control.route,
+                                active.claim,
+                                &recall,
+                                &next,
+                            )
+                            .await
+                            .map_err(catalog)?
+                    {
+                        reservation::verify_holder(&active.device, active.claim.reservation())?;
+                        drive.set_threaded_once(true)?;
+                    }
+                    // A subsequent pass proves readiness and identity. If LOAD returned
+                    // an error, the original threading intent is kept.
+                    return Ok(());
+                }
+                let label = read_label_only(&active.device)?;
+                if label.volume_uuid != recall.volume {
+                    return Err(unavailable("实际 LTFS 卷身份与原冷读不符"));
+                }
+                self.reader(active, permit)
+                    .verify_loaded_drive(
+                        &owner,
+                        &recall.barcode,
+                        &label,
+                        self.files.spool_dir(),
+                        true,
+                    )
+                    .await?;
+                if !permit.allows(active.claim.round, Phase::Serving) {
+                    return Err(unavailable("装带核验后驱动器许可已失效"));
+                }
+                control
+                    .catalog
+                    .publish_recalled_drive(&control.serial, control.route, &owner)
+                    .await
+                    .map_err(catalog)?;
+                active.owner = Some(owner);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn run(self, open: Arc<OpenDrive>, requests: mpsc::Receiver<ExecRequest>) {
@@ -243,7 +455,20 @@ impl Worker {
         let mut permission: Option<Arc<Permission>> = None;
         let mut active: Option<ActiveDrive> = None;
         let mut shutdown = None;
-        for request in requests {
+        loop {
+            let request = match requests.recv_timeout(Duration::from_millis(250)) {
+                Ok(request) => request,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let (Some(drive), Some(permit)) = (active.as_mut(), permission.as_deref())
+                        && permit.allows(drive.claim.round, Phase::Serving)
+                        && let Err(error) = runtime.block_on(self.recall(drive, permit))
+                    {
+                        log::debug!("驱动器 {} 冷读检查未完成：{error}", self.drive);
+                    }
+                    continue;
+                }
+            };
             match request {
                 ExecRequest::AttachPermission { permission: permit } if permission.is_none() => {
                     self.files.set_permission(permit.clone());
@@ -288,10 +513,15 @@ impl Worker {
                     };
                     match runtime.block_on(self.recover(drive, permit)) {
                         Ok(owner) => {
-                            drive.owner = Some(owner);
+                            let summary = if owner.is_some() {
+                                "已装卷核验完成"
+                            } else {
+                                "已核验空驱动器"
+                            };
+                            drive.owner = owner;
                             self.event(ExecEvent::Serving {
                                 round,
-                                summary: "已装卷核验完成".into(),
+                                summary: summary.into(),
                             });
                         }
                         Err(error) => {
@@ -379,5 +609,27 @@ impl Worker {
         if let Some(done) = shutdown {
             let _ = done.send(());
         }
+    }
+}
+
+pub(super) fn recall_density(code: u8) -> u16 {
+    code.checked_sub(0x58)
+        .and_then(|bit| 1u16.checked_shl(bit.into()))
+        .unwrap_or(0)
+}
+
+fn no_medium(device: &dyn TapeTransport) -> Result<bool> {
+    let cdb = crate::scsi::cdb::test_unit_ready();
+    match retry_unit_attention("确认空驱动器", || {
+        device.execute_no_data(&cdb, 10_000)
+    }) {
+        Err(TapeError::ScsiCommand {
+            sense_key: 2,
+            asc: 0x3a,
+            ascq: 0,
+            ..
+        }) => Ok(true),
+        Err(TapeError::ScsiCommand { sense_key: 2, .. }) | Ok(_) => Ok(false),
+        Err(error) => Err(error),
     }
 }

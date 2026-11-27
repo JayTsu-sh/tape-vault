@@ -144,21 +144,34 @@ impl<'a> MediumChanger<'a> {
 
     /// 移动磁带
     pub fn move_medium(&self, source_addr: u16, dest_addr: u16) -> Result<()> {
+        let cdb_bytes = self.move_cdb(source_addr, dest_addr)?;
+        info!("移动介质: 从 {:#06x} 到 {:#06x}", source_addr, dest_addr);
+        retry_unit_attention("changer", || {
+            self.device.execute_no_data(&cdb_bytes, 300_000)
+        })?;
+        info!("移动完成");
+        Ok(())
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) fn move_medium_once(&self, source_addr: u16, dest_addr: u16) -> Result<()> {
+        let cdb_bytes = self.move_cdb(source_addr, dest_addr)?;
+        info!("移动介质: 从 {:#06x} 到 {:#06x}", source_addr, dest_addr);
+        self.device.execute_no_data(&cdb_bytes, 300_000)?;
+        info!("移动完成");
+        Ok(())
+    }
+
+    fn move_cdb(&self, source_addr: u16, dest_addr: u16) -> Result<[u8; 12]> {
         let map = self
             .address_map
             .as_ref()
             .ok_or_else(|| TapeError::NotReady("address map not loaded".into()))?;
-
-        info!("移动介质: 从 {:#06x} 到 {:#06x}", source_addr, dest_addr);
-
-        let cdb_bytes = cdb::move_medium(map.transport_start, source_addr, dest_addr);
-        // MOVE MEDIUM 可能需要较长时间（机械操作）
-        retry_unit_attention("changer", || {
-            self.device.execute_no_data(&cdb_bytes, 300_000)
-        })?;
-
-        info!("移动完成");
-        Ok(())
+        Ok(cdb::move_medium(
+            map.transport_start,
+            source_addr,
+            dest_addr,
+        ))
     }
 
     /// 初始化 element 状态（库存扫描）

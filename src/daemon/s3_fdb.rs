@@ -3,8 +3,9 @@ use super::*;
 use crate::daemon::drive_read::LoadedDriveReader;
 use crate::managed_catalog::{
     ActiveLibraryRoute, CatalogError, ContentDigest, DriveReadOwner, ManagedCatalog,
-    ObjectListRequest, ResolvedPath,
+    ObjectListRequest, RecallRequest, ResolvedPath,
 };
+use std::time::Duration;
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
@@ -30,6 +31,7 @@ struct FdbS3 {
     storage: super::super::fdb_read::ReadStorageBudget,
     replica: Arc<super::super::fdb_http::Context>,
     loaded_drives: Arc<Vec<LoadedDriveReader>>,
+    recalls: Arc<std::collections::BTreeSet<String>>,
 }
 
 pub fn router(
@@ -48,6 +50,7 @@ pub fn router(
         peers,
         writable,
         Vec::new(),
+        Default::default(),
     )
 }
 
@@ -67,9 +70,32 @@ pub fn loaded_drive_router(
         peers,
         false,
         drives,
+        Default::default(),
     )
 }
 
+/// Same normal S3 GET, with cold recalls in the listed libraries.
+pub fn drive_recall_router(
+    catalog: Arc<ManagedCatalog>,
+    routes: BTreeMap<String, ActiveLibraryRoute>,
+    gateway: Arc<HttpContext>,
+    peers: HashMap<u64, String>,
+    drives: Vec<LoadedDriveReader>,
+    recalls: std::collections::BTreeSet<String>,
+) -> Router {
+    build_router(
+        catalog,
+        routes,
+        BTreeMap::new(),
+        gateway,
+        peers,
+        false,
+        drives,
+        recalls,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_router(
     catalog: Arc<ManagedCatalog>,
     routes: BTreeMap<String, ActiveLibraryRoute>,
@@ -78,6 +104,7 @@ fn build_router(
     peers: HashMap<u64, String>,
     writable: bool,
     loaded_drives: Vec<LoadedDriveReader>,
+    recalls: std::collections::BTreeSet<String>,
 ) -> Router {
     let storage = Default::default();
     let replica = super::super::fdb_http::owner_context(
@@ -99,6 +126,7 @@ fn build_router(
         storage,
         replica,
         loaded_drives: Arc::new(loaded_drives),
+        recalls: Arc::new(recalls),
     })
 }
 #[allow(clippy::too_many_arguments)]
@@ -134,6 +162,7 @@ pub fn serve(
             storage,
             replica,
             loaded_drives: Default::default(),
+            recalls: Default::default(),
         }),
     )
 }
@@ -878,6 +907,100 @@ impl ReadDestination<'_> {
     }
 }
 
+async fn loaded_target<'a>(
+    s: &'a FdbS3,
+    serial: &str,
+    volume: Uuid,
+) -> S3Result<Option<(&'a LoadedDriveReader, DriveReadOwner)>> {
+    let mut target = None;
+    for drive in s
+        .loaded_drives
+        .iter()
+        .filter(|drive| drive.library == serial)
+    {
+        let Some(owner) = s
+            .catalog
+            .active_drive_read_owner(serial, s.routes[serial], &drive.drive)
+            .await
+            .map_err(catalog_error)?
+            .filter(|owner| owner.volume == volume)
+        else {
+            continue;
+        };
+        if target.replace((drive, owner)).is_some() {
+            return Err(unavailable("目标卷出现多台驱动器绑定"));
+        }
+    }
+    Ok(target)
+}
+
+async fn wait_for_recall<'a>(
+    s: &'a FdbS3,
+    serial: &str,
+    pool: Uuid,
+    volume: Uuid,
+) -> S3Result<(&'a LoadedDriveReader, DriveReadOwner)> {
+    let route = s.routes[serial];
+    let drives: Vec<_> = s
+        .loaded_drives
+        .iter()
+        .filter(|d| d.library == serial)
+        .map(|d| d.drive.as_str())
+        .collect();
+    let id = Uuid::new_v4();
+    let expires_unix_ms = u64::try_from(
+        std::time::SystemTime::UNIX_EPOCH
+            .elapsed()
+            .map_err(|_| unavailable("系统时间不可用"))?
+            .saturating_add(s.gateway.wait_timeout)
+            .as_millis(),
+    )
+    .map_err(|_| unavailable("系统时间超出范围"))?;
+    let recall = RecallRequest {
+        id,
+        pool,
+        volume,
+        expires_unix_ms,
+    };
+    let mut pending = None;
+    let result = tokio::time::timeout(s.gateway.wait_timeout, async {
+        loop {
+            if let Some(target) = loaded_target(s, serial, volume).await? {
+                return Ok(target);
+            }
+            pending = s
+                .catalog
+                .request_drive_recall(serial, route, &recall, &drives)
+                .await
+                .map_err(catalog_error)?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    match result {
+        Ok(result) => result,
+        Err(_) => {
+            if let Some(original) = &pending {
+                if original.id == id {
+                    // This cleanup cannot erase an issued command.
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        s.catalog.cancel_unstarted_recall(serial, route, id),
+                    )
+                    .await;
+                }
+                let phase = match original.phase.state() {
+                    "unconfirmed" => "结果未确认",
+                    "recovering" => "驱动器正在核验",
+                    _ => "正在等待可用设备",
+                };
+                return Err(unavailable(format!("冷读操作 {} {phase}", original.id)));
+            }
+            Err(unavailable("冷读正在等待可用设备"))
+        }
+    }
+}
+
 async fn dispatch_loaded(
     s: &FdbS3,
     serial: &str,
@@ -890,26 +1013,16 @@ async fn dispatch_loaded(
     let ResolvedPath::File { copy, .. } = metadata(s, serial, pool, path).await? else {
         unreachable!()
     };
-    let mut target = None;
-    for drive in s
-        .loaded_drives
-        .iter()
-        .filter(|drive| drive.library == serial)
-    {
-        let Some(owner) = s
-            .catalog
-            .active_drive_read_owner(serial, s.routes[serial], &drive.drive)
-            .await
-            .map_err(catalog_error)?
-            .filter(|owner| owner.volume == copy.volume_id)
-        else {
-            continue;
-        };
-        if target.replace((drive, owner)).is_some() {
-            return Err(unavailable("目标卷出现多台驱动器绑定"));
-        }
-    }
-    let (drive, owner) = target.ok_or_else(|| unavailable("目标卷尚未在可用驱动器中装载"))?;
+    let cold = s.recalls.contains(serial)
+        && request.method() == axum::http::Method::GET
+        && !request.headers().contains_key("x-tapers-forwarded");
+    let (drive, owner) = if let Some(target) = loaded_target(s, serial, copy.volume_id).await? {
+        target
+    } else if cold {
+        wait_for_recall(s, serial, pool, copy.volume_id).await?
+    } else {
+        return Err(unavailable("目标卷尚未在可用驱动器中装载"));
+    };
     let status = drive
         .context
         .status

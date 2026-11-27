@@ -209,6 +209,15 @@ impl<'a> TapeDrive<'a> {
         Ok(())
     }
 
+    /// A durable caller handles ambiguous completion without reissuing the CDB.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn set_threaded_once(&self, load: bool) -> Result<()> {
+        let timeout = if load { LOAD_TIMEOUT_MS } else { 300_000 };
+        self.device
+            .execute_no_data(&cdb::load_unload(load), timeout)?;
+        Ok(())
+    }
+
     /// WRITE: 写入数据块（变长模式）
     pub fn write_block(&self, data: &[u8]) -> Result<usize> {
         if data.len() > SCSI_6_TRANSFER_MAX {
