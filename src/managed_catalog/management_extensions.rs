@@ -76,7 +76,11 @@ fn resource_key(namespace: Uuid, kind: u8, target: &str) -> Vec<u8> {
     out
 }
 
-async fn settings(tr: &Transaction, namespace: Uuid, target: &str) -> Result<Value> {
+pub(in crate::managed_catalog) async fn settings(
+    tr: &Transaction,
+    namespace: Uuid,
+    target: &str,
+) -> Result<Value> {
     let Some(bytes) = tr
         .get(&resource_key(namespace, b'd', target), false)
         .await?

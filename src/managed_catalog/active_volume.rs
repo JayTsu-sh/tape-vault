@@ -728,10 +728,25 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         owner_epoch: u64,
     ) -> Result<Option<ActiveLoadedVolumeHead>> {
+        self.active_loaded_volume_head_with_fence(
+            serial,
+            barcode,
+            route,
+            ReadCatalogFence::Library(owner_epoch),
+        )
+        .await
+    }
+
+    pub(crate) async fn active_loaded_volume_head_with_fence(
+        &self,
+        serial: &str,
+        barcode: &str,
+        route: ActiveLibraryRoute,
+        fence: ReadCatalogFence<'_>,
+    ) -> Result<Option<ActiveLoadedVolumeHead>> {
         control::validate_physical_serial(serial)?;
         let tr = self.db.create_trx()?;
-        let namespace =
-            routing::require_runtime_active_owner(&tr, serial, route, owner_epoch).await?;
+        let namespace = fence.namespace(&tr, serial, route).await?;
         let Some(assignment) = Self::verified_assignment(&tr, serial, barcode).await? else {
             return Ok(None);
         };
@@ -741,6 +756,7 @@ impl ManagedCatalog {
         let Some(volume_id) = assignment.volume_id else {
             return Ok(None);
         };
+        fence.require_volume(volume_id)?;
         if let Some(unavailable) = tr
             .get(&unavailable_volume_key(namespace, volume_id), false)
             .await?
@@ -780,13 +796,31 @@ impl ManagedCatalog {
         head: ActiveIndexIdentity,
         predecessors: &[ActiveIndexIdentity],
     ) -> Result<()> {
+        self.verify_active_index_predecessors_with_fence(
+            serial,
+            route,
+            ReadCatalogFence::Library(owner_epoch),
+            head,
+            predecessors,
+        )
+        .await
+    }
+
+    pub(crate) async fn verify_active_index_predecessors_with_fence(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        fence: ReadCatalogFence<'_>,
+        head: ActiveIndexIdentity,
+        predecessors: &[ActiveIndexIdentity],
+    ) -> Result<()> {
         control::validate_physical_serial(serial)?;
         if predecessors.len() > 64 || head.incremental == predecessors.is_empty() {
             return Err(CatalogError::Invalid("活动索引前驱数量或类型不符"));
         }
         let tr = self.db.create_trx()?;
-        let namespace =
-            routing::require_runtime_active_owner(&tr, serial, route, owner_epoch).await?;
+        let namespace = fence.namespace(&tr, serial, route).await?;
+        fence.require_volume(head.volume_uuid)?;
         let placement = control::verified_placement(&tr, head.volume_uuid)
             .await?
             .ok_or(CatalogError::Incomplete)?;

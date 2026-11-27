@@ -21,10 +21,10 @@ use crate::ltfs::volume::{
 };
 use crate::managed_catalog::{
     ActiveFileRequest, ActiveIndexIdentity, ActiveLibraryRoute, ActiveLoadedVolumeHead,
-    ActiveReadSource, ContentDigest, ManagedCatalog, ReadMetadata, ReclaimFile,
-    ReclaimFileMetadata, ReclaimNodeMetadata, ReclaimNodeReadRequest, ReclaimReservation,
-    ReclaimSourceInventory, ReclaimSourceRead, ReplicaRead, VerifiedExistingCopyLayout,
-    VerifiedPhysicalPlan,
+    ActiveReadSource, ContentDigest, DriveReadOwner, ManagedCatalog, ReadCatalogFence,
+    ReadMetadata, ReclaimFile, ReclaimFileMetadata, ReclaimNodeMetadata, ReclaimNodeReadRequest,
+    ReclaimReservation, ReclaimSourceInventory, ReclaimSourceRead, ReplicaRead,
+    VerifiedExistingCopyLayout, VerifiedPhysicalPlan,
 };
 use crate::scsi::reservation::{ReservationKey, verify_holder};
 use crate::scsi::transport::TapeTransport;
@@ -73,6 +73,7 @@ pub struct ActiveMediaReader<'a> {
 #[derive(Clone, Copy)]
 enum ReadTarget<'a> {
     Published(&'a [u8]),
+    LoadedDrive(&'a [u8], &'a DriveReadOwner),
     Replica(&'a ReplicaRead),
     ReclaimSource(&'a ReclaimReservation, &'a ReclaimFile, &'a [u8]),
     ReclaimDestination(&'a ReclaimReservation, &'a [u8]),
@@ -81,7 +82,17 @@ enum ReadTarget<'a> {
 #[derive(Clone, Copy)]
 enum ReadAuthority<'a> {
     Published,
+    LoadedDrive(&'a DriveReadOwner),
     Reclaim(&'a ReclaimReservation, Uuid),
+}
+
+impl<'a> ReadAuthority<'a> {
+    fn catalog_fence(self, library_round: u64) -> ReadCatalogFence<'a> {
+        match self {
+            Self::LoadedDrive(owner) => ReadCatalogFence::Drive(owner),
+            Self::Published | Self::Reclaim(_, _) => ReadCatalogFence::Library(library_round),
+        }
+    }
 }
 
 struct VerifiedMediaBounds {
@@ -92,6 +103,7 @@ impl<'a> ReadTarget<'a> {
     fn authority(self, volume: Uuid) -> ReadAuthority<'a> {
         match self {
             Self::Published(_) | Self::Replica(_) => ReadAuthority::Published,
+            Self::LoadedDrive(_, owner) => ReadAuthority::LoadedDrive(owner),
             Self::ReclaimSource(parent, _, _)
             | Self::ReclaimDestination(parent, _)
             | Self::Reclaim(parent, _) => ReadAuthority::Reclaim(parent, volume),
@@ -109,6 +121,15 @@ impl<'a> ReadTarget<'a> {
                         reader.route,
                         reader.key.round(),
                     )
+                    .await
+            }
+            Self::LoadedDrive(path, owner) => {
+                reader
+                    .check_readable_for(ReadAuthority::LoadedDrive(owner))
+                    .await?;
+                reader
+                    .catalog
+                    .resolve_active_read_source_for_drive(reader.serial, path, reader.route, owner)
                     .await
             }
             Self::ReclaimSource(parent, _, path) | Self::ReclaimDestination(parent, path) => {
@@ -520,6 +541,16 @@ impl ActiveMediaReader<'_> {
     async fn check_readable_for(&self, authority: ReadAuthority<'_>) -> Result<()> {
         match authority {
             ReadAuthority::Published => self.check_readable().await,
+            ReadAuthority::LoadedDrive(owner) => {
+                if owner.claim.reservation() != self.key {
+                    return Err(TapeError::NotReady("驱动器读取不属于本轮执行许可".into()));
+                }
+                self.catalog
+                    .require_drive_read_owner(self.serial, self.route, owner)
+                    .await
+                    .map_err(|error| TapeError::Catalog(error.to_string()))?;
+                self.check_device_owner()
+            }
             ReadAuthority::Reclaim(parent, volume) => {
                 self.check_reclaim_read_lane(parent, volume).await?;
                 self.check_device_owner()
@@ -566,7 +597,12 @@ impl ActiveMediaReader<'_> {
     ) -> Result<(LtfsLabel, ActiveLoadedVolumeHead, VerifiedMediaBounds)> {
         let head = self
             .catalog
-            .active_loaded_volume_head(self.serial, barcode, self.route, self.key.round())
+            .active_loaded_volume_head_with_fence(
+                self.serial,
+                barcode,
+                self.route,
+                authority.catalog_fence(self.key.round()),
+            )
             .await
             .map_err(|error| TapeError::Catalog(error.to_string()))?
             .ok_or_else(|| TapeError::Catalog("FDB 读取卷未绑定当前带库".into()))?;
@@ -624,10 +660,10 @@ impl ActiveMediaReader<'_> {
             label
         };
         self.catalog
-            .verify_active_index_predecessors(
+            .verify_active_index_predecessors_with_fence(
                 self.serial,
                 self.route,
-                self.key.round(),
+                authority.catalog_fence(self.key.round()),
                 head.index,
                 &proof
                     .predecessors
@@ -669,6 +705,42 @@ impl ActiveMediaReader<'_> {
     ) -> Result<Option<ActiveMediaRead>> {
         self.read_target_with_cache(ReadTarget::Published(path), pool, cache_dir, spool_dir)
             .await
+    }
+
+    pub(crate) async fn read_loaded_drive(
+        &self,
+        owner: &DriveReadOwner,
+        path: &[u8],
+        pool: Uuid,
+        spool_dir: &Path,
+    ) -> Result<Option<ActiveMediaRead>> {
+        self.read_scoped(
+            ReadTarget::LoadedDrive(path, owner),
+            Some(pool),
+            spool_dir,
+            spool_dir,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn verify_loaded_drive(
+        &self,
+        owner: &DriveReadOwner,
+        barcode: &str,
+        label: &LtfsLabel,
+        spool_dir: &Path,
+    ) -> Result<()> {
+        self.verify_media_head_with_prior_label(
+            barcode,
+            owner.volume,
+            spool_dir,
+            ReadAuthority::LoadedDrive(owner),
+            || Ok(false),
+            Some(label),
+        )
+        .await
+        .map(|_| ())
     }
 
     pub(crate) async fn read_replica(
@@ -762,7 +834,8 @@ impl ActiveMediaReader<'_> {
         let Some(mut source) = target.resolve(self).await? else {
             return Ok(None);
         };
-        if (source.layout_binding().is_none() || source.needs_marker_upgrade())
+        if !matches!(target, ReadTarget::LoadedDrive(..))
+            && (source.layout_binding().is_none() || source.needs_marker_upgrade())
             && !source.has_existing_snapshot()
         {
             self.catalog
@@ -806,6 +879,7 @@ impl ActiveMediaReader<'_> {
             )
             .await?;
 
+        let mut captured_plan = None;
         if source.layout_binding().is_none() || source.needs_marker_upgrade() {
             let mut budget = RecoveryBudget::default();
             budget.index_scratch.directory = spool_dir.to_path_buf();
@@ -832,47 +906,70 @@ impl ActiveMediaReader<'_> {
                     &budget,
                 )?
             };
-            self.check_device_owner()?;
-            let proof = if source.is_retained() {
-                VerifiedExistingCopyLayout::from_retained_captured(&source, &captured, &label)
-            } else {
-                VerifiedExistingCopyLayout::from_captured(&source, &captured, &label)
-            }
-            .map_err(|e| TapeError::Catalog(e.to_string()))?;
-            let attached = self
-                .catalog
-                .backfill_existing_body_layout(self.serial, self.route, self.key.round(), &proof)
-                .await
-                .map_err(|e| TapeError::Catalog(e.to_string()))?;
-            self.check_device_owner()?;
-            let refreshed = target
-                .resolve(self)
-                .await?
-                .ok_or_else(|| TapeError::Catalog("回填后原读取副本消失".into()))?;
-            if !source.same_selection(&refreshed) || refreshed.layout_binding() != Some(&attached) {
-                return Err(TapeError::Catalog("回填后原读取副本或绑定改变".into()));
-            }
-            source = refreshed;
-        }
-        let binding = source
-            .layout_binding()
-            .ok_or_else(|| TapeError::Catalog("原副本缺少完整 FDB 正文布局".into()))?;
-        let temporary = retry_after_space_reclaim(
-            || {
-                download_file(
+            if matches!(target, ReadTarget::LoadedDrive(..)) {
+                self.check_readable_for(authority).await?;
+                captured_plan = Some(VerifiedPhysicalPlan::from_recorded_capture(
+                    &source,
+                    &captured,
+                    &label,
                     spool_dir,
-                    binding.encoded_bytes(),
-                    ReadStorageBudget {
-                        download_bytes: self.storage.index_bytes,
-                        ..self.storage
+                    self.storage,
+                )?);
+            } else {
+                self.check_device_owner()?;
+                let proof = if source.is_retained() {
+                    VerifiedExistingCopyLayout::from_retained_captured(&source, &captured, &label)
+                } else {
+                    VerifiedExistingCopyLayout::from_captured(&source, &captured, &label)
+                }
+                .map_err(|e| TapeError::Catalog(e.to_string()))?;
+                let attached = self
+                    .catalog
+                    .backfill_existing_body_layout(
+                        self.serial,
+                        self.route,
+                        self.key.round(),
+                        &proof,
+                    )
+                    .await
+                    .map_err(|e| TapeError::Catalog(e.to_string()))?;
+                self.check_device_owner()?;
+                let refreshed = target
+                    .resolve(self)
+                    .await?
+                    .ok_or_else(|| TapeError::Catalog("回填后原读取副本消失".into()))?;
+                if !source.same_selection(&refreshed)
+                    || refreshed.layout_binding() != Some(&attached)
+                {
+                    return Err(TapeError::Catalog("回填后原读取副本或绑定改变".into()));
+                }
+                source = refreshed;
+            }
+        }
+        let physical = match captured_plan {
+            Some(plan) => plan,
+            None => {
+                let binding = source
+                    .layout_binding()
+                    .ok_or_else(|| TapeError::Catalog("原副本缺少完整 FDB 正文布局".into()))?;
+                let temporary = retry_after_space_reclaim(
+                    || {
+                        download_file(
+                            spool_dir,
+                            binding.encoded_bytes(),
+                            ReadStorageBudget {
+                                download_bytes: self.storage.index_bytes,
+                                ..self.storage
+                            },
+                        )
                     },
-                )
-            },
-            reclaim,
-        )?;
-        let physical = source
-            .prepare_body_plan(self.catalog, temporary, self.storage.index_bytes)
-            .await?;
+                    reclaim,
+                )?;
+                source
+                    .prepare_body_plan(self.catalog, temporary, self.storage.index_bytes)
+                    .await?
+            }
+        };
         if physical.volume() != source.source.volume_uuid
             || physical.uid() != metadata.copy.ltfs_file_uid
             || physical.length() != metadata.copy.size
@@ -925,11 +1022,11 @@ impl ActiveMediaReader<'_> {
         let final_source = target.resolve(self).await?;
         let final_head = self
             .catalog
-            .active_loaded_volume_head(
+            .active_loaded_volume_head_with_fence(
                 self.serial,
                 &metadata.placement.barcode,
                 self.route,
-                self.key.round(),
+                authority.catalog_fence(self.key.round()),
             )
             .await
             .map_err(|error| TapeError::Catalog(error.to_string()))?;

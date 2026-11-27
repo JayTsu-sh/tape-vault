@@ -221,6 +221,14 @@ pub enum ExecRequest {
         selection: Box<crate::managed_catalog::ReplicaRead>,
         reply: Sender<std::result::Result<std::fs::File, ReadError>>,
     },
+    #[cfg(feature = "fdb")]
+    ReadLoadedDrive {
+        round: u64,
+        volume: uuid::Uuid,
+        pool: uuid::Uuid,
+        path: String,
+        reply: Sender<std::result::Result<std::fs::File, ReadError>>,
+    },
     /// 已解析的池/驱动作用域，内部请求只能是 Read、ReadTo 或 Sync。
     Scoped {
         pool: String,
@@ -626,7 +634,10 @@ pub fn run(
                 )));
             }
             #[cfg(feature = "fdb")]
-            Ok(ExecRequest::FdbReplicaRead { reply, .. }) => {
+            Ok(
+                ExecRequest::FdbReplicaRead { reply, .. }
+                | ExecRequest::ReadLoadedDrive { reply, .. },
+            ) => {
                 let _ = reply.send(Err(ReadError::Failed("副本读取需要 FDB 执行器".into())));
             }
             Ok(ExecRequest::Scoped { .. }) => unreachable!("HTTP 不生成嵌套作用域"),
@@ -1443,6 +1454,11 @@ fn run_fdb_owner_inner(
             owner.fdb_read_session = None;
         }
         match request {
+            ExecRequest::ReadLoadedDrive { reply, .. } => {
+                let _ = reply.send(Err(ReadError::Failed(
+                    "整库 owner 禁止驱动器级读取请求".into(),
+                )));
+            }
             ExecRequest::AttachPermission {
                 permission: attached,
             } => {

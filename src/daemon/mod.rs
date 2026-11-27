@@ -15,6 +15,8 @@
 pub mod control_only;
 mod coordinator;
 pub mod directory;
+#[cfg(feature = "fdb")]
+pub mod drive_read;
 pub mod executor;
 #[cfg(feature = "fdb")]
 pub mod fdb_http;

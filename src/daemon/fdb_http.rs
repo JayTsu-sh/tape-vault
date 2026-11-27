@@ -653,6 +653,23 @@ pub fn owner_router(
     owner_router_inner(catalog, routes, libraries, peers, None)
 }
 
+pub fn loaded_drive_status_router(
+    catalog: Arc<ManagedCatalog>,
+    routes: BTreeMap<String, ActiveLibraryRoute>,
+    drives: Vec<super::drive_read::LoadedDriveReader>,
+) -> Router {
+    metadata_router(Arc::new(Context {
+        catalog,
+        routes,
+        owner: None,
+        notify_streams: Arc::new(Semaphore::new(64)),
+        notify_requests: Arc::new(Semaphore::new(64)),
+        admin_requests: Arc::new(Semaphore::new(32)),
+        upload_budget: None,
+    }))
+    .layer(axum::Extension(Arc::new(drives)))
+}
+
 pub fn writer_router(
     catalog: Arc<ManagedCatalog>,
     routes: BTreeMap<String, ActiveLibraryRoute>,
@@ -925,6 +942,50 @@ pub(super) async fn read_content(
         })();
         (result, permit)
     });
+    read_completion(timeout, pending, range).await
+}
+
+pub(super) async fn read_loaded_content(
+    drive: Arc<HttpContext>,
+    owner: crate::managed_catalog::DriveReadOwner,
+    path: String,
+    pool: uuid::Uuid,
+    range: Option<String>,
+    permit: OwnedSemaphorePermit,
+) -> Response {
+    let timeout = drive.wait_timeout;
+    let pending = tokio::task::spawn_blocking(move || {
+        let (reply, received) = std::sync::mpsc::channel();
+        let result = drive
+            .exec
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(ExecRequest::ReadLoadedDrive {
+                round: owner.claim.round,
+                volume: owner.volume,
+                path,
+                pool,
+                reply,
+            })
+            .map_err(|_| ReadError::Busy("驱动器执行线程已停止".into()))
+            .and_then(|_| {
+                received
+                    .recv()
+                    .map_err(|_| ReadError::Busy("驱动器读取回执已断开".into()))?
+            });
+        (result, permit)
+    });
+    read_completion(timeout, pending, range).await
+}
+
+async fn read_completion(
+    timeout: std::time::Duration,
+    pending: tokio::task::JoinHandle<(
+        std::result::Result<std::fs::File, ReadError>,
+        OwnedSemaphorePermit,
+    )>,
+    range: Option<String>,
+) -> Response {
     match tokio::time::timeout(timeout, pending).await {
         Ok(Ok((Ok(file), permit))) => held_file(file, range.as_deref(), permit),
         Ok(Ok((Err(error), _permit))) => reply(

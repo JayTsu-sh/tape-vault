@@ -56,6 +56,8 @@ pub use tape_monitor::{
     TapeCapacity, TapeMediaFault, TapeMonitorError, TapeMonitorRecord, TapeMonitorSample,
 };
 mod cutover;
+mod drive_read_owner;
+pub(crate) use drive_read_owner::{DriveReadClaim, DriveReadOwner, ReadCatalogFence};
 mod ee_internal;
 mod history;
 mod import_materialize;

@@ -198,11 +198,61 @@ fn newer_round_holder(st: &PrStatus, key: ReservationKey) -> Option<ReservationK
 /// 接管时对单个设备执行：读现状 → 注册本轮键 → 抢占或预留 → 回读确认。
 /// 命令本身失败（传输错误、超时）以 `Err` 返回，调用方按"无法确认"处理。
 pub fn fence(dev: &dyn TapeTransport, key: ReservationKey) -> Result<FenceOutcome> {
+    fence_inner(dev, key, FenceTarget::Any)
+}
+
+/// A drive-specific handover needs an actual PREEMPT AND ABORT of the
+/// original holder. A disappearing or transferred registration is insufficient.
+#[cfg(feature = "fdb")]
+pub(crate) fn fence_expected(
+    dev: &dyn TapeTransport,
+    key: ReservationKey,
+    prior: Option<ReservationKey>,
+) -> Result<FenceOutcome> {
+    fence_inner(dev, key, FenceTarget::Known(prior))
+}
+
+enum FenceTarget {
+    Any,
+    #[cfg(feature = "fdb")]
+    Known(Option<ReservationKey>),
+}
+
+impl FenceTarget {
+    fn matches(&self, status: &PrStatus, registered: Option<ReservationKey>) -> bool {
+        #[cfg(not(feature = "fdb"))]
+        let _ = (status, registered);
+        match self {
+            Self::Any => true,
+            #[cfg(feature = "fdb")]
+            Self::Known(prior) => {
+                let holder = prior.map(|k| (k.0, PR_TYPE_EXCLUSIVE_ACCESS));
+                status.holder == holder
+                    && status.keys.len()
+                        == usize::from(prior.is_some()) + usize::from(registered.is_some())
+                    && prior.is_none_or(|k| status.keys.contains(&k.0))
+                    && registered.is_none_or(|k| status.keys.contains(&k.0))
+            }
+        }
+    }
+}
+
+fn fence_inner(
+    dev: &dyn TapeTransport,
+    key: ReservationKey,
+    target: FenceTarget,
+) -> Result<FenceOutcome> {
     let before = match read_status(dev) {
         Ok(s) => s,
         Err(e) if is_unsupported(&e) => return Ok(FenceOutcome::Unsupported),
         Err(e) => return Err(e),
     };
+    if !target.matches(&before, None) {
+        return Ok(FenceOutcome::Unconfirmed {
+            reason: "原持有者与驱动器隔离意图不符".into(),
+            status: Some(before),
+        });
+    }
     info!(
         "{}: 预留现状 generation={} keys={:x?} holder={:x?}",
         dev.identity(),
@@ -224,6 +274,12 @@ pub fn fence(dev: &dyn TapeTransport, key: ReservationKey) -> Result<FenceOutcom
     pr_out(dev, SA_OUT_REGISTER_IGNORE, 0, 0, key.0)?;
     // 注册之后重新读：若持有者就是本发起方（同节点新一轮），预留已跟随新键，不需要也不能抢占自己。
     let mid = read_status(dev)?;
+    if !target.matches(&mid, Some(key)) {
+        return Ok(FenceOutcome::Unconfirmed {
+            reason: "注册后无法确认要中止的原持有者".into(),
+            status: Some(mid),
+        });
+    }
     if let Some(newer) = newer_round_holder(&mid, key) {
         // 两次读之间被更新的轮次抢先：撤回刚才的注册，不抢占
         pr_out(dev, SA_OUT_REGISTER_IGNORE, 0, 0, 0)?;

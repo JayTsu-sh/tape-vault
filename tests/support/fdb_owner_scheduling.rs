@@ -2393,6 +2393,8 @@ fn fdb_objects_follow_listobjects_v2_order_and_pagination() {
 #[path = "fdb_s3.rs"]
 mod s3_readonly;
 
+#[path = "fdb_drive_owner.rs"]
+mod drive_owner;
 #[path = "fdb_s3_writing.rs"]
 mod s3_writing;
 

@@ -64,6 +64,8 @@ pub struct LibrariesConfig {
     addition_floors: BTreeMap<String, u64>,
     drive_replacements: Vec<DriveReplacement>,
     drive_removals: Vec<DriveRemoval>,
+    #[cfg(feature = "fdb")]
+    read_drive_libraries: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -160,11 +162,40 @@ impl LibrariesConfig {
             addition_floors: BTreeMap::new(),
             drive_replacements: Vec::new(),
             drive_removals: Vec::new(),
+            #[cfg(feature = "fdb")]
+            read_drive_libraries: BTreeSet::new(),
         })
     }
 
     pub fn resolve_library(&self, selector: &str) -> Option<&LibraryConfig> {
         self.libraries.iter().find(|l| l.changer_serial == selector)
+    }
+
+    /// Enable isolated already-loaded drive readers. The runtime for this
+    /// physical library is replaced by per-drive runtimes. A live migration
+    /// from a cluster with device owners requires the offline cutover protocol.
+    #[cfg(feature = "fdb")]
+    pub fn with_loaded_drive_readers(mut self, serial: &str) -> Result<Self> {
+        let library = self
+            .resolve_library(serial)
+            .ok_or_else(|| invalid("未配置驱动器读取带库"))?;
+        for drive in &library.drive_serials {
+            super::drive_read::scope(serial, drive)?;
+        }
+        self.read_drive_libraries.insert(serial.into());
+        Ok(self)
+    }
+
+    fn uses_loaded_drive_readers(&self, serial: &str) -> bool {
+        #[cfg(feature = "fdb")]
+        {
+            self.read_drive_libraries.contains(serial)
+        }
+        #[cfg(not(feature = "fdb"))]
+        {
+            let _ = serial;
+            false
+        }
     }
 
     pub fn value(&self) -> Value {
@@ -691,12 +722,28 @@ struct ClusterState {
 
 impl ClusterState {
     fn new(config: &LibrariesConfig) -> Self {
-        let controls = config
+        let controls: BTreeMap<_, _> = config
             .libraries
             .iter()
             .map(|l| (l.changer_serial.clone(), ControlState::default()))
             .chain(std::iter::once((GATEWAY.into(), ControlState::default())))
             .collect();
+        #[cfg(feature = "fdb")]
+        let controls = {
+            let mut controls = controls;
+            for library in config
+                .libraries
+                .iter()
+                .filter(|l| config.uses_loaded_drive_readers(&l.changer_serial))
+            {
+                for drive in &library.drive_serials {
+                    let scope = super::drive_read::scope(&library.changer_serial, drive)
+                        .expect("已验证驱动器作用域");
+                    controls.insert(scope, ControlState::default());
+                }
+            }
+            controls
+        };
         Self {
             default_library: config.default_library.clone(),
             controls,
@@ -1158,7 +1205,12 @@ pub fn run(
             },
         );
     }
-    if running.keys().collect::<BTreeSet<_>>() != state.controls.keys().collect::<BTreeSet<_>>() {
+    let expected_running: BTreeSet<_> = state
+        .controls
+        .keys()
+        .filter(|id| !config.uses_loaded_drive_readers(id))
+        .collect();
+    if running.keys().collect::<BTreeSet<_>>() != expected_running {
         return Err(invalid("运行时与配置库集合不一致"));
     }
     for (id, r) in &running {
@@ -1167,9 +1219,9 @@ pub fn run(
             .set_catalog_quiesced(state.controls[id].catalog_quiesce_index.is_some());
     }
     if legacy_snapshot
-        && running[&config.default_library]
-            .directory
-            .as_ref()
+        && running
+            .get(&config.default_library)
+            .and_then(|r| r.directory.as_ref())
             .is_some_and(|d| d.applied_index() >= directory_index)
     {
         // 本机旧目录已齐全；新库起始为空，之后统一按全局索引推进。
@@ -1318,7 +1370,7 @@ pub fn run(
                 }
             }
             Some(NodeInput::Admin { cmd, reply }) => {
-                let reject = if scope == GATEWAY || !state.controls.contains_key(&scope) {
+                let reject = if scope.starts_with('@') || !running.contains_key(&scope) {
                     Some("管理命令需要明确的已配置带库".into())
                 } else if matches!(cmd, Command::VipAcquire { .. } | Command::VipRelease { .. }) {
                     Some("禁止通过管理入口提交 VIP 命令".into())

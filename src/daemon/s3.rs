@@ -38,7 +38,9 @@ use checksum::UploadChecksum;
 #[path = "s3_fdb.rs"]
 mod fdb;
 #[cfg(feature = "fdb")]
-pub use fdb::{router as fdb_router, serve as serve_fdb};
+pub use fdb::{
+    loaded_drive_router as fdb_loaded_drive_router, router as fdb_router, serve as serve_fdb,
+};
 
 #[derive(Clone)]
 struct S3 {
