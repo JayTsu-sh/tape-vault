@@ -890,8 +890,9 @@ fn run_drive_reads(scenario: Scenario) {
                 writes.arrival.lock().unwrap().as_slice(),
                 &[(71, 0, b"archive".to_vec()), (71, 0, b"low-load".to_vec()),]
             );
+            let left = if cold { "left" } else { "shared/left" };
             std::thread::scope(|scope| {
-                let primary = scope.spawn(|| put("left", b"parallel-a"));
+                let primary = scope.spawn(|| put(left, b"parallel-a"));
                 let arrival = writes.arrival.lock().unwrap();
                 let (arrival, timeout) = writes
                     .progress
@@ -904,13 +905,23 @@ fn run_drive_reads(scenario: Scenario) {
                 if !cold {
                     let competing = servers[&73].request_body(
                         "PUT",
-                        &format!("/{bucket}/left"),
+                        &format!("/{bucket}/{left}"),
                         Some("Content-Length: 9\r\nIf-None-Match: *\r\n"),
                         b"name-race",
                     );
                     assert!(
                         matches!(competing.0, 409 | 412 | 503),
                         "同键原请求预约被绕过：{competing:?}"
+                    );
+                    let competing_parent = servers[&73].request_body(
+                        "PUT",
+                        &format!("/{bucket}/shared/child"),
+                        Some("Content-Length: 9\r\nIf-None-Match: *\r\n"),
+                        b"name-race",
+                    );
+                    assert!(
+                        matches!(competing_parent.0, 409 | 503),
+                        "跨驱共享父目录预约被绕过：{competing_parent:?}"
                     );
                 }
                 put("right", b"parallel-b");
@@ -929,7 +940,13 @@ fn run_drive_reads(scenario: Scenario) {
                 assert_eq!(moves[0].0, 73);
                 assert_eq!(f.library.loaded_barcode(1).as_deref(), Some(BARCODES[1]));
             }
-            for (key, body) in [("left", b"parallel-a"), ("right", b"parallel-b")] {
+            if !cold {
+                put("shared/child", b"after-parent");
+                let reply = servers[&73].request("GET", &format!("/{bucket}/shared/child"), None);
+                assert_eq!(reply.0, 200);
+                assert_eq!(reply.2, b"after-parent");
+            }
+            for (key, body) in [(left, b"parallel-a"), ("right", b"parallel-b")] {
                 let reply = servers[&73].request("GET", &format!("/{bucket}/{key}"), None);
                 assert_eq!(reply.0, 200, "{}", String::from_utf8_lossy(&reply.2));
                 assert_eq!(reply.2, body);
