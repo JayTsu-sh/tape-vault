@@ -57,8 +57,9 @@ pub use tape_monitor::{
 };
 mod cutover;
 mod drive_read_owner;
+mod drive_write_owner;
 pub(crate) use drive_read_owner::recall::{
-    DriveRecall, RecallCandidate, RecallPhase, RecallPlan, RecallRequest,
+    DriveRecall, RecallCandidate, RecallPhase, RecallPlan, RecallRequest, WriteRecall,
 };
 pub(crate) use drive_read_owner::{DriveReadClaim, DriveReadOwner, ReadCatalogFence};
 mod ee_internal;

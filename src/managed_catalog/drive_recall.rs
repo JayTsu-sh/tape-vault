@@ -12,6 +12,8 @@ pub(crate) struct DriveRecall {
     pub(crate) barcode: String,
     pub(crate) expires_unix_ms: u64,
     pub(crate) phase: RecallPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) write: Option<WriteRecall>,
     admitted_step: Option<Uuid>,
 }
 
@@ -115,11 +117,18 @@ pub(crate) struct RecallEviction {
     pub(crate) home: u16,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WriteRecall {
+    pub(crate) avoid_node: Option<u8>,
+}
+
 pub(crate) struct RecallRequest {
     pub(crate) id: Uuid,
     pub(crate) volume: Uuid,
     pub(crate) pool: Uuid,
     pub(crate) expires_unix_ms: u64,
+    pub(crate) write: Option<WriteRecall>,
 }
 
 pub(crate) struct RecallCandidate<'a> {
@@ -276,7 +285,15 @@ async fn require_target(
     {
         return Err(CatalogError::OwnerFenced);
     }
-    control::logical_libraries::require_business_pool_at(tr, ns, serial, recall.pool).await
+    control::logical_libraries::require_business_pool_at(tr, ns, serial, recall.pool).await?;
+    if drive_write_owner::volume_has_writer(tr, ns, recall.volume).await? {
+        return Err(CatalogError::OwnerFenced);
+    }
+    if recall.write.is_some() {
+        drive_write_owner::require_appendable_at(tr, ns, serial, recall.pool, recall.volume)
+            .await?;
+    }
+    Ok(())
 }
 
 async fn require_plan(
@@ -306,7 +323,24 @@ async fn require_plan(
                 && record.densities & plan.density != 0
         })
         .ok_or(CatalogError::OwnerFenced)?;
+    if let Some(write) = recall.write {
+        if plan.eviction.is_some() {
+            return Err(CatalogError::OwnerFenced);
+        }
+        let policy = control::management::extensions::settings(tr, ns, &plan.drive).await?;
+        if state.write_densities & plan.density == 0
+            || write.avoid_node == Some(plan.claim.node)
+            || !policy["role"]
+                .as_str()
+                .is_some_and(|role| role.contains('m'))
+        {
+            return Err(CatalogError::OwnerFenced);
+        }
+    }
     if let Some(old) = plan.eviction.as_ref().filter(|_| expected != Phase::Idle) {
+        if drive_write_owner::volume_has_writer(tr, ns, old.volume).await? {
+            return Err(CatalogError::OwnerFenced);
+        }
         let placement = control::verified_placement(tr, old.volume)
             .await?
             .ok_or(CatalogError::Incomplete)?;
@@ -453,7 +487,7 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         drive: &str,
         claim: DriveReadClaim,
-        densities: u16,
+        densities: (u16, u16),
     ) -> Result<()> {
         self.db
             .run(|tr, _| async move {
@@ -475,7 +509,8 @@ impl ManagedCatalog {
                             &key,
                             Record {
                                 phase,
-                                densities,
+                                densities: densities.0,
+                                write_densities: densities.1,
                                 ..record
                             },
                         )
@@ -596,6 +631,7 @@ impl ManagedCatalog {
                             expires_unix_ms: request.expires_unix_ms,
                             barcode: placement.barcode,
                             phase: RecallPhase::Waiting,
+                            write: request.write,
                             admitted_step: None,
                         };
                         require_target(&tr, ns, serial, &recall).await?;

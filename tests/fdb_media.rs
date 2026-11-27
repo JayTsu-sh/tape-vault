@@ -585,6 +585,17 @@ impl ReadHttpServer {
         extra: Option<&str>,
         body: &[u8],
     ) -> (u16, String, Vec<u8>) {
+        let (code, headers, bytes) = self.request_body_raw_headers(method, path, extra, body);
+        (code, headers.to_ascii_lowercase(), bytes)
+    }
+
+    fn request_body_raw_headers(
+        &self,
+        method: &str,
+        path: &str,
+        extra: Option<&str>,
+        body: &[u8],
+    ) -> (u16, String, Vec<u8>) {
         let mut stream = std::net::TcpStream::connect(&self.address).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(15)))
@@ -604,11 +615,7 @@ impl ReadHttpServer {
             .unwrap();
         let headers = String::from_utf8(bytes[..split].to_vec()).unwrap();
         let code = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
-        (
-            code,
-            headers.to_ascii_lowercase(),
-            bytes[split + 4..].to_vec(),
-        )
+        (code, headers, bytes[split + 4..].to_vec())
     }
 }
 

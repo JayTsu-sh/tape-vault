@@ -1,0 +1,131 @@
+//! Keep the original staged bytes on the accepting node until the FDB
+//! operation settles. A restart may remove ordinary FileService scratch.
+use crate::managed_catalog::{
+    ActiveFileRequest, ActiveLibraryRoute, ManagedCatalog, PublishOutcome,
+};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+fn upload_directory(scratch: &Path) -> PathBuf {
+    let mut name = scratch.file_name().unwrap_or_default().to_os_string();
+    name.push(".fdb-uploads");
+    scratch.with_file_name(name)
+}
+
+#[derive(Default)]
+pub(super) struct SpoolSweep(Option<fs::ReadDir>);
+
+impl SpoolSweep {
+    pub(super) async fn settle(
+        &mut self,
+        catalog: &ManagedCatalog,
+        route: ActiveLibraryRoute,
+        scratch: &Path,
+    ) {
+        if self.0.is_none() {
+            self.0 = fs::read_dir(upload_directory(scratch)).ok();
+        }
+        let Some(entries) = self.0.as_mut() else {
+            return;
+        };
+        for _ in 0..32 {
+            let Some(entry) = entries.next() else {
+                self.0 = None;
+                break;
+            };
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            let Some(dir) = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| Uuid::parse_str(s).ok())
+            else {
+                continue;
+            };
+            let Ok(manifest) = File::open(path.join("request.json")) else {
+                continue;
+            };
+            let mut bytes = Vec::new();
+            if manifest.take(32 << 10).read_to_end(&mut bytes).is_err() {
+                continue;
+            }
+            let Ok(request) = serde_json::from_slice::<ActiveFileRequest>(&bytes) else {
+                continue;
+            };
+            if request.operation_id != dir {
+                continue;
+            }
+            match catalog.active_upload_result(&request, route).await {
+                Ok(Some(PublishOutcome::AlreadyApplied(_) | PublishOutcome::RequestCancelled)) => {
+                    if let Err(error) = fs::remove_dir_all(&path)
+                        && error.kind() != io::ErrorKind::NotFound
+                    {
+                        log::warn!("清理已结清写入暂存 {}：{error}", path.display());
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+pub(super) struct DriveSpool {
+    path: PathBuf,
+    retained: bool,
+}
+
+impl DriveSpool {
+    pub(super) fn create(scratch: &Path, operation: Uuid) -> io::Result<Self> {
+        let root = upload_directory(scratch);
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)?;
+        let path = root.join(operation.to_string());
+        DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self {
+            path,
+            retained: false,
+        })
+    }
+
+    pub(super) fn body(&self) -> PathBuf {
+        self.path.join("body")
+    }
+
+    pub(super) fn seal(&mut self, body: &File, request: &ActiveFileRequest) -> io::Result<()> {
+        body.sync_all()?;
+        let mut intent = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(self.path.join("request.json"))?;
+        intent.write_all(&serde_json::to_vec(request)?)?;
+        intent.sync_all()?;
+        File::open(&self.path)?.sync_all()?;
+        let root = self.path.parent().expect("spool root");
+        File::open(root)?.sync_all()?;
+        File::open(root.parent().expect("spool root parent"))?.sync_all()?;
+        self.retained = true;
+        Ok(())
+    }
+
+    pub(super) fn settled(&mut self) {
+        self.retained = false;
+    }
+}
+
+impl Drop for DriveSpool {
+    fn drop(&mut self) {
+        if !self.retained
+            && let Err(error) = fs::remove_dir_all(&self.path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            log::warn!("清理已结清写入暂存 {}：{error}", self.path.display());
+        }
+    }
+}

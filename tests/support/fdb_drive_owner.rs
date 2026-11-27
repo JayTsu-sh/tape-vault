@@ -1,5 +1,9 @@
 //! Drive ownership acceptance through the S3 TCP entry point and SimLibrary.
 use super::*;
+use nix::{
+    sys::signal::{Signal, kill},
+    unistd::Pid,
+};
 use std::collections::BTreeMap;
 use std::sync::{Condvar, atomic::AtomicUsize};
 
@@ -23,6 +27,87 @@ struct Reads {
     both: Condvar,
 }
 
+#[derive(Default)]
+struct Writes {
+    arrival: Mutex<Vec<(u64, usize, Vec<u8>)>>,
+    progress: Condvar,
+    lose_s4_reply: AtomicBool,
+    lost_http_ack: Mutex<Option<String>>,
+    fdb: Option<Pid>,
+    fdb_paused: AtomicBool,
+    mutations_while_paused: AtomicUsize,
+}
+
+struct ResumeIsolatedFdb(Pid);
+
+impl ResumeIsolatedFdb {
+    fn from_fixture(cluster: &str) -> Self {
+        let pid: i32 = std::env::var("TAPE_RS_ISOLATED_FDB_PID")
+            .expect("需要本用例启动脚本提供的隔离 FDB PID")
+            .parse()
+            .unwrap();
+        assert!(pid > 1 && std::path::Path::new(cluster).is_absolute());
+        let args = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        let args: Vec<_> = args.split(|byte| *byte == 0).collect();
+        assert!(args[0].ends_with(b"/fdbserver"));
+        assert!(
+            args.windows(2)
+                .any(|arg| arg == [b"--cluster_file".as_slice(), cluster.as_bytes()])
+        );
+        let address = fs::read_to_string(cluster).unwrap();
+        assert!(
+            address
+                .split_once('@')
+                .is_some_and(|(_, address)| address.starts_with("127.0.0.1:"))
+        );
+        Self(Pid::from_raw(pid))
+    }
+}
+
+impl Drop for ResumeIsolatedFdb {
+    fn drop(&mut self) {
+        let _ = kill(self.0, Signal::SIGCONT);
+    }
+}
+
+impl Writes {
+    fn observe(&self, node: u64, drive: usize, body: &[u8]) -> Result<()> {
+        if !matches!(
+            body,
+            b"archive"
+                | b"low-load"
+                | b"parallel-a"
+                | b"parallel-b"
+                | b"original-body"
+                | b"fdb-fault"
+                | b"name-race"
+                | b"published-body"
+        ) {
+            return Ok(());
+        }
+        let mut arrival = self.arrival.lock().unwrap();
+        arrival.push((node, drive, body.to_vec()));
+        self.progress.notify_all();
+        if body == b"fdb-fault" {
+            let pid = self.fdb.expect("隔离 FDB PID");
+            kill(pid, Signal::SIGSTOP).unwrap();
+            self.fdb_paused.store(true, Ordering::SeqCst);
+        }
+        if body == b"parallel-a" {
+            let (_arrival, timeout) = self
+                .progress
+                .wait_timeout_while(arrival, Duration::from_secs(7), |writes| {
+                    !writes.iter().any(|(_, _, body)| body == b"parallel-b")
+                })
+                .unwrap();
+            if timeout.timed_out() {
+                return Err(TapeError::NotReady("第二个执行节点未与原写带重叠".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
 struct ObservedDrive {
     inner: Box<dyn TapeTransport + Send>,
     reads: Arc<Reads>,
@@ -30,11 +115,13 @@ struct ObservedDrive {
     body: &'static [u8],
     bit: u8,
     require_overlap: bool,
+    writes: Option<(Arc<Writes>, u64, usize)>,
 }
 
 impl TapeTransport for ObservedDrive {
     fn execute_no_data(&self, cdb: &[u8], ms: u32) -> Result<ScsiResult> {
         self.check_path()?;
+        self.trace_mutation_during_fdb_outage(cdb[0]);
         self.inner.execute_no_data(cdb, ms)
     }
 
@@ -62,8 +149,27 @@ impl TapeTransport for ObservedDrive {
 
     fn execute_write(&self, cdb: &[u8], buf: &[u8], ms: u32) -> Result<ScsiResult> {
         self.check_path()?;
-        assert_eq!(cdb[0], 0x5f, "已装卷读取驱动器只可更改预留");
-        self.inner.execute_write(cdb, buf, ms)
+        if self.writes.is_none() {
+            assert_eq!(cdb[0], 0x5f, "已装卷读取驱动器只可更改预留");
+        }
+        self.trace_mutation_during_fdb_outage(cdb[0]);
+        let result = self.inner.execute_write(cdb, buf, ms)?;
+        if let Some((writes, node, index)) = &self.writes {
+            if cdb[0] == 0x0a {
+                writes.observe(*node, *index, buf)?;
+            }
+            if cdb[0] == 0x8d
+                && *node == 71
+                && *index == 0
+                && writes.lose_s4_reply.swap(false, Ordering::SeqCst)
+            {
+                self.enabled.store(false, Ordering::SeqCst);
+                return Err(TapeError::NotReady(
+                    "模拟 DP 索引已持久化、VCI 回执丢失".into(),
+                ));
+            }
+        }
+        Ok(result)
     }
 
     fn identity(&self) -> &str {
@@ -72,6 +178,15 @@ impl TapeTransport for ObservedDrive {
 }
 
 impl ObservedDrive {
+    fn trace_mutation_during_fdb_outage(&self, opcode: u8) {
+        if let Some((writes, _, _)) = &self.writes
+            && writes.fdb_paused.load(Ordering::SeqCst)
+            && matches!(opcode, 0x0a | 0x10 | 0x8d)
+        {
+            writes.mutations_while_paused.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     fn check_path(&self) -> Result<()> {
         if self.enabled.load(Ordering::SeqCst) {
             Ok(())
@@ -145,8 +260,26 @@ impl TapeTransport for ObservedChanger {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Scenario {
     Loaded,
+    WriteLoaded,
+    WriteParallel,
+    WriteCold,
+    WriteRecovery,
+    WriteFdbFault,
     Cold,
     ChangerFailover,
+}
+
+impl Scenario {
+    fn writes(self) -> bool {
+        matches!(
+            self,
+            Self::WriteLoaded
+                | Self::WriteParallel
+                | Self::WriteCold
+                | Self::WriteRecovery
+                | Self::WriteFdbFault
+        )
+    }
 }
 
 fn assert_fdb_unavailable_keeps_reservation(f: &Fixture) {
@@ -217,6 +350,36 @@ fn s3_loaded_get_survives_unrelated_drive_loss() {
 
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；三节点 Raft、S3 TCP 和 SimLibrary"]
+fn s3_put_commits_on_loaded_drive_owner() {
+    run_drive_reads(Scenario::WriteLoaded);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；并行写带与低负载卷复用"]
+fn s3_put_overlaps_on_distinct_drive_owners() {
+    run_drive_reads(Scenario::WriteParallel);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；自动从槽位召回第二盘写卷"]
+fn s3_put_recalls_second_appendable_volume_under_load() {
+    run_drive_reads(Scenario::WriteCold);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；原请求媒体提交与独立数据路径接管"]
+fn s3_put_recovers_original_batch_after_lost_s4_reply() {
+    run_drive_reads(Scenario::WriteRecovery);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER 与同一私有 fdbserver PID；暂停实际目录服务验证 CDB 边界"]
+fn s3_put_stops_device_mutations_when_fdb_is_unavailable() {
+    run_drive_reads(Scenario::WriteFdbFault);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；三节点 Raft、S3 TCP 和 SimLibrary"]
 fn s3_get_recalls_two_cold_volumes() {
     run_drive_reads(Scenario::Cold);
 }
@@ -229,8 +392,13 @@ fn s3_cold_get_recovers_original_move_after_changer_takeover() {
 
 fn run_drive_reads(scenario: Scenario) {
     let _ = env_logger::builder().is_test(true).try_init();
-    let cold = scenario != Scenario::Loaded;
+    let cold = matches!(
+        scenario,
+        Scenario::Cold | Scenario::ChangerFailover | Scenario::WriteCold
+    );
     let cluster = std::env::var("FDB_TEST_CLUSTER").expect("需要隔离 FDB");
+    let isolated_fdb =
+        (scenario == Scenario::WriteFdbFault).then(|| ResumeIsolatedFdb::from_fixture(&cluster));
     let _network = unsafe { foundationdb::boot() };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -246,9 +414,13 @@ fn run_drive_reads(scenario: Scenario) {
         for (drive, barcode) in BARCODES[..2].iter().enumerate() {
             f.library.load_into_drive(barcode, drive).unwrap();
         }
-        assert_fdb_unavailable_keeps_reservation(&f);
+        if scenario == Scenario::Loaded {
+            assert_fdb_unavailable_keeps_reservation(&f);
+        }
     } else if scenario == Scenario::ChangerFailover {
         f.library.load_into_drive(BARCODES[1], 1).unwrap();
+    } else if scenario == Scenario::WriteCold {
+        f.library.load_into_drive(BARCODES[0], 0).unwrap();
     }
 
     let serials = ["SIMDRV0000", "SIMDRV0001"];
@@ -275,6 +447,10 @@ fn run_drive_reads(scenario: Scenario) {
     let peers = Arc::new(Mutex::new(HashMap::new()));
     let routes = BTreeMap::from([(f.serial.clone(), f.route)]);
     let reads = Arc::new(Reads::default());
+    let writes = Arc::new(Writes {
+        fdb: isolated_fdb.as_ref().map(|guard| guard.0),
+        ..Default::default()
+    });
     let mut paths = HashMap::new();
     for id in voters {
         for index in 0..serials.len() {
@@ -303,6 +479,7 @@ fn run_drive_reads(scenario: Scenario) {
             let enabled = paths[&(id, index)].clone();
             let library = f.library.clone();
             let reads = reads.clone();
+            let writes = writes.clone();
             let (runtime, handle) = spawn_loaded_drive_reader(
                 FdbOwnerControl {
                     catalog: f.catalog.clone(),
@@ -321,7 +498,8 @@ fn run_drive_reads(scenario: Scenario) {
                         enabled: enabled.clone(),
                         body: [b"content-0", b"content-1"][index],
                         bit: 1 << index,
-                        require_overlap: !cold,
+                        require_overlap: scenario == Scenario::Loaded,
+                        writes: scenario.writes().then(|| (writes.clone(), id, index)),
                     };
                     drive.check_path()?;
                     Ok(Box::new(drive))
@@ -408,27 +586,60 @@ fn run_drive_reads(scenario: Scenario) {
             ))
         });
         let server = listener.map(|listener| {
-            ReadHttpServer::start_on(
-                listener,
-                if cold {
-                    s3::fdb_drive_recall_router(
-                        f.catalog.clone(),
-                        routes.clone(),
-                        gateway,
-                        addresses.clone(),
-                        workers,
-                        [f.serial.clone()].into_iter().collect(),
-                    )
-                } else {
-                    s3::fdb_loaded_drive_router(
-                        f.catalog.clone(),
-                        routes.clone(),
-                        gateway,
-                        addresses.clone(),
-                        workers,
-                    )
-                },
-            )
+            let router = if scenario.writes() {
+                s3::fdb_drive_write_router(
+                    f.catalog.clone(),
+                    routes.clone(),
+                    gateway,
+                    addresses.clone(),
+                    workers,
+                    if cold {
+                        [f.serial.clone()].into_iter().collect()
+                    } else {
+                        Default::default()
+                    },
+                )
+            } else if cold {
+                s3::fdb_drive_recall_router(
+                    f.catalog.clone(),
+                    routes.clone(),
+                    gateway,
+                    addresses.clone(),
+                    workers,
+                    [f.serial.clone()].into_iter().collect(),
+                )
+            } else {
+                s3::fdb_loaded_drive_router(
+                    f.catalog.clone(),
+                    routes.clone(),
+                    gateway,
+                    addresses.clone(),
+                    workers,
+                )
+            };
+            let router = if id == 73 && scenario == Scenario::WriteRecovery {
+                let writes = writes.clone();
+                router.layer(axum::middleware::from_fn(
+                    move |request: axum::extract::Request, next: axum::middleware::Next| {
+                        let writes = writes.clone();
+                        async move {
+                            let drop_reply = request.method() == "PUT"
+                                && request.uri().path().ends_with("/lost-http");
+                            let response = next.run(request).await;
+                            if drop_reply && response.status() == 200 {
+                                let wire =
+                                    response.headers()["x-tapers-fdb-write"].to_str().unwrap();
+                                *writes.lost_http_ack.lock().unwrap() = Some(wire.into());
+                                return std::future::pending().await;
+                            }
+                            response
+                        }
+                    },
+                ))
+            } else {
+                router
+            };
+            ReadHttpServer::start_on(listener, router)
         });
 
         let cfg = NodeConfig {
@@ -499,7 +710,232 @@ fn run_drive_reads(scenario: Scenario) {
         assert_eq!(response.0, 200, "{}", String::from_utf8_lossy(&response.2));
         assert_eq!(response.2, format!("content-{index}").as_bytes());
     };
-    if scenario == Scenario::Cold {
+    if scenario.writes() {
+        wait_status(71, 0, &|s| s["state"] == "ready" && s["owner"] == 71);
+        wait_status(73, 0, &|s| s["state"] == "ready" && s["owner"] == 71);
+        let bucket = s3::bucket_name(&f.serial, &f.pools[0].to_string());
+        let path = format!("/{bucket}/drive-put");
+        let reply = servers[&73].request_body_raw_headers(
+            "PUT",
+            &path,
+            Some("Content-Length: 7\r\nIf-None-Match: *\r\n"),
+            b"archive",
+        );
+        assert_eq!(reply.0, 200, "{}", String::from_utf8_lossy(&reply.2));
+        let get = servers[&73].request("GET", &path, None);
+        assert_eq!(get.0, 200, "{}", String::from_utf8_lossy(&get.2));
+        assert_eq!(get.2, b"archive");
+        let original_receipt = |key: &str, headers: &str| {
+            let wire = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("x-tapers-fdb-write")
+                        .then(|| value.trim())
+                })
+                .expect("原上传身份");
+            let request = format!("x-tapers-fdb-write: {wire}\r\n");
+            let encoded = base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                format!("/{key}"),
+            );
+            management[&73].request(
+                "GET",
+                &format!(
+                    "/v1/fdb/upload-receipts/{}?pool={}&path={encoded}",
+                    f.serial, f.pools[0]
+                ),
+                Some(&request),
+            )
+        };
+        let original = original_receipt("drive-put", &reply.1);
+        assert_eq!(original.0, 200, "{}", String::from_utf8_lossy(&original.2));
+        let original: serde_json::Value = serde_json::from_slice(&original.2).unwrap();
+        assert_eq!(original["barcode"], BARCODES[0]);
+        assert_eq!(original["generation"], 3);
+        assert_eq!(original["version"], 1);
+        if let Some(fdb) = isolated_fdb.as_ref() {
+            let response = servers[&73].request_body_raw_headers(
+                "PUT",
+                &format!("/{bucket}/fdb-fault"),
+                Some("Content-Length: 9\r\n"),
+                b"fdb-fault",
+            );
+            assert_eq!(response.0, 503, "{}", String::from_utf8_lossy(&response.2));
+            assert!(writes.fdb_paused.load(Ordering::SeqCst));
+            assert_eq!(writes.mutations_while_paused.load(Ordering::SeqCst), 0);
+            assert!(
+                writes
+                    .arrival
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, _, body)| body == b"fdb-fault")
+            );
+            kill(fdb.0, Signal::SIGCONT).unwrap();
+            writes.fdb_paused.store(false, Ordering::SeqCst);
+            let receipt = original_receipt("fdb-fault", &response.1);
+            assert_eq!(receipt.0, 202, "{}", String::from_utf8_lossy(&receipt.2));
+            let spool = f.root.join("drive-node-71/SIMDRV0000.fdb-uploads");
+            assert!(
+                fs::read_dir(spool)
+                    .unwrap()
+                    .filter_map(std::result::Result::ok)
+                    .any(|entry| fs::read(entry.path().join("body")).as_deref().ok()
+                        == Some(b"fdb-fault"))
+            );
+        }
+        if scenario == Scenario::WriteRecovery {
+            let old = drive_status(71, 0);
+            wait_status(72, 1, &|s| s["state"] == "ready");
+            paths[&(73, 0)].store(true, Ordering::SeqCst);
+            writes.lose_s4_reply.store(true, Ordering::SeqCst);
+            let reply = servers[&73].request_body_raw_headers(
+                "PUT",
+                &format!("/{bucket}/original"),
+                Some("Content-Length: 13\r\nIf-None-Match: *\r\n"),
+                b"original-body",
+            );
+            assert_eq!(reply.0, 503, "{}", String::from_utf8_lossy(&reply.2));
+            expect_body(1);
+            let next = wait_status(73, 0, &|s| s["state"] == "ready" && s["owner"] == 73);
+            assert_ne!(next["owner_epoch"], old["owner_epoch"]);
+            let receipt = original_receipt("original", &reply.1);
+            assert_eq!(receipt.0, 200, "{}", String::from_utf8_lossy(&receipt.2));
+            let body: serde_json::Value = serde_json::from_slice(&receipt.2).unwrap();
+            assert_eq!(body["version"], 1);
+            assert_eq!(body["generation"], 4);
+            assert_eq!(body["barcode"], BARCODES[0]);
+            assert_eq!(original_receipt("original", &reply.1).2, receipt.2);
+            let get = servers[&73].request("GET", &format!("/{bucket}/original"), None);
+            assert_eq!(get.0, 200, "{}", String::from_utf8_lossy(&get.2));
+            assert_eq!(get.2, b"original-body");
+            let stale = format!(
+                "x-tapers-forwarded: 1\r\nx-tapers-write-drive: {}\r\nx-tapers-write-drive-round: {}\r\nx-tapers-write-volume: {}\r\nContent-Length: 13\r\n",
+                serials[0],
+                old["owner_epoch"].as_u64().unwrap(),
+                old["volume"].as_str().unwrap(),
+            );
+            let rejected = servers[&73].request_body(
+                "PUT",
+                &format!("/{bucket}/original"),
+                Some(&stale),
+                b"original-body",
+            );
+            assert_eq!(rejected.0, 503);
+            assert_eq!(
+                writes
+                    .arrival
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, _, body)| body == b"original-body")
+                    .count(),
+                1
+            );
+        }
+        if scenario == Scenario::WriteRecovery {
+            let mut client = std::net::TcpStream::connect(&servers[&73].address).unwrap();
+            write!(client, "PUT /{bucket}/lost-http HTTP/1.1\r\nHost: test\r\nContent-Length: 14\r\n\r\npublished-body").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let wire = loop {
+                if let Some(wire) = writes.lost_http_ack.lock().unwrap().take() {
+                    break wire;
+                }
+                assert!(Instant::now() < deadline, "S3 上传未到达已发布回执阶段");
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            client.set_nonblocking(true).unwrap();
+            assert_eq!(
+                client.read(&mut [0; 1]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            drop(client);
+            let headers = format!("x-tapers-fdb-write: {wire}");
+            let receipt = original_receipt("lost-http", &headers);
+            assert_eq!(receipt.0, 200, "{}", String::from_utf8_lossy(&receipt.2));
+            assert_eq!(receipt.2, original_receipt("lost-http", &headers).2);
+            let get = servers[&73].request("GET", &format!("/{bucket}/lost-http"), None);
+            assert_eq!(get.0, 200);
+            assert_eq!(get.2, b"published-body");
+            assert_eq!(
+                writes
+                    .arrival
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, _, body)| body == b"published-body")
+                    .count(),
+                1
+            );
+        }
+        if matches!(scenario, Scenario::WriteParallel | Scenario::WriteCold) {
+            let ready = if cold { "idle" } else { "ready" };
+            wait_status(72, 1, &|s| s["state"] == ready && s["owner"] == 72);
+            wait_status(73, 1, &|s| s["state"] == ready && s["owner"] == 72);
+            let put = |key: &str, body: &[u8]| {
+                let response = servers[&73].request_body(
+                    "PUT",
+                    &format!("/{bucket}/{key}"),
+                    Some(&format!(
+                        "Content-Length: {}\r\nIf-None-Match: *\r\n",
+                        body.len()
+                    )),
+                    body,
+                );
+                assert_eq!(response.0, 200, "{}", String::from_utf8_lossy(&response.2));
+            };
+            put("low", b"low-load");
+            assert_eq!(
+                writes.arrival.lock().unwrap().as_slice(),
+                &[(71, 0, b"archive".to_vec()), (71, 0, b"low-load".to_vec()),]
+            );
+            std::thread::scope(|scope| {
+                let primary = scope.spawn(|| put("left", b"parallel-a"));
+                let arrival = writes.arrival.lock().unwrap();
+                let (arrival, timeout) = writes
+                    .progress
+                    .wait_timeout_while(arrival, Duration::from_secs(6), |events| {
+                        !events.iter().any(|(_, _, body)| body == b"parallel-a")
+                    })
+                    .unwrap();
+                assert!(!timeout.timed_out(), "原写带未开始");
+                drop(arrival);
+                if !cold {
+                    let competing = servers[&73].request_body(
+                        "PUT",
+                        &format!("/{bucket}/left"),
+                        Some("Content-Length: 9\r\nIf-None-Match: *\r\n"),
+                        b"name-race",
+                    );
+                    assert!(
+                        matches!(competing.0, 409 | 412 | 503),
+                        "同键原请求预约被绕过：{competing:?}"
+                    );
+                }
+                put("right", b"parallel-b");
+                primary.join().unwrap();
+            });
+            assert_eq!(
+                &writes.arrival.lock().unwrap()[2..],
+                &[
+                    (71, 0, b"parallel-a".to_vec()),
+                    (72, 1, b"parallel-b".to_vec()),
+                ]
+            );
+            if cold {
+                let moves = changer.moves.lock().unwrap();
+                assert_eq!(moves.len(), 1);
+                assert_eq!(moves[0].0, 73);
+                assert_eq!(f.library.loaded_barcode(1).as_deref(), Some(BARCODES[1]));
+            }
+            for (key, body) in [("left", b"parallel-a"), ("right", b"parallel-b")] {
+                let reply = servers[&73].request("GET", &format!("/{bucket}/{key}"), None);
+                assert_eq!(reply.0, 200, "{}", String::from_utf8_lossy(&reply.2));
+                assert_eq!(reply.2, body);
+            }
+        }
+    } else if scenario == Scenario::Cold {
         std::thread::scope(|scope| {
             scope.spawn(|| expect_body(0));
             scope.spawn(|| expect_body(1));

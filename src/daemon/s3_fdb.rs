@@ -3,12 +3,14 @@ use super::*;
 use crate::daemon::drive_read::LoadedDriveReader;
 use crate::managed_catalog::{
     ActiveLibraryRoute, CatalogError, ContentDigest, DriveReadOwner, ManagedCatalog,
-    ObjectListRequest, RecallRequest, ResolvedPath,
+    ObjectListRequest, RecallRequest, ResolvedPath, WriteRecall,
 };
 use std::time::Duration;
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
+#[path = "s3_fdb_drive_write.rs"]
+mod drive_write;
 #[path = "s3_fdb_rename.rs"]
 mod rename;
 #[path = "s3_fdb_replica.rs"]
@@ -32,6 +34,7 @@ struct FdbS3 {
     replica: Arc<super::super::fdb_http::Context>,
     loaded_drives: Arc<Vec<LoadedDriveReader>>,
     recalls: Arc<std::collections::BTreeSet<String>>,
+    drive_writes: bool,
 }
 
 pub fn router(
@@ -51,6 +54,7 @@ pub fn router(
         writable,
         Vec::new(),
         Default::default(),
+        false,
     )
 }
 
@@ -71,6 +75,7 @@ pub fn loaded_drive_router(
         false,
         drives,
         Default::default(),
+        false,
     )
 }
 
@@ -92,6 +97,29 @@ pub fn drive_recall_router(
         false,
         drives,
         recalls,
+        false,
+    )
+}
+
+/// Isolated drive-owner S3 runtime for ordinary PUT and GET.
+pub fn drive_write_router(
+    catalog: Arc<ManagedCatalog>,
+    routes: BTreeMap<String, ActiveLibraryRoute>,
+    gateway: Arc<HttpContext>,
+    peers: HashMap<u64, String>,
+    drives: Vec<LoadedDriveReader>,
+    recalls: std::collections::BTreeSet<String>,
+) -> Router {
+    build_router(
+        catalog,
+        routes,
+        BTreeMap::new(),
+        gateway,
+        peers,
+        false,
+        drives,
+        recalls,
+        true,
     )
 }
 
@@ -105,6 +133,7 @@ fn build_router(
     writable: bool,
     loaded_drives: Vec<LoadedDriveReader>,
     recalls: std::collections::BTreeSet<String>,
+    drive_writes: bool,
 ) -> Router {
     let storage = Default::default();
     let replica = super::super::fdb_http::owner_context(
@@ -127,6 +156,7 @@ fn build_router(
         replica,
         loaded_drives: Arc::new(loaded_drives),
         recalls: Arc::new(recalls),
+        drive_writes,
     })
 }
 #[allow(clippy::too_many_arguments)]
@@ -163,6 +193,7 @@ pub fn serve(
             replica,
             loaded_drives: Default::default(),
             recalls: Default::default(),
+            drive_writes: false,
         }),
     )
 }
@@ -303,22 +334,21 @@ async fn check_owner(s: &FdbS3, serial: &str, round: u64) -> S3Result<()> {
 
 async fn dispatch(State(s): State<FdbS3>, req: Request) -> Response {
     let head = req.method() == "HEAD";
-    let writable = s.writable;
+    let allowed = if s.writable {
+        "GET, HEAD, PUT, DELETE"
+    } else if s.drive_writes {
+        "GET, HEAD, PUT"
+    } else {
+        "GET, HEAD"
+    };
     match dispatch_inner(s, req).await {
         Ok(response) => response,
         Err(error) => {
             let mut response = error.response(head);
             if error.status == 405 {
-                response.headers_mut().insert(
-                    header::ALLOW,
-                    if writable {
-                        "GET, HEAD, PUT, DELETE"
-                    } else {
-                        "GET, HEAD"
-                    }
-                    .parse()
-                    .unwrap(),
-                );
+                response
+                    .headers_mut()
+                    .insert(header::ALLOW, allowed.parse().unwrap());
             }
             response
         }
@@ -327,8 +357,10 @@ async fn dispatch(State(s): State<FdbS3>, req: Request) -> Response {
 async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
     let q = query(req.uri().query().unwrap_or(""))?;
     let is_rename = q.contains_key("renameObject");
+    let drive_put = s.drive_writes && req.method() == "PUT" && !is_rename;
     if !matches!(req.method().as_str(), "GET" | "HEAD")
         && !(matches!(req.method().as_str(), "PUT" | "DELETE") && s.writable)
+        && !drive_put
     {
         return Err(S3Error::new(
             405,
@@ -404,7 +436,7 @@ async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
     }) = &scope
         && s.loaded_drives.iter().any(|drive| drive.library == *serial)
     {
-        if !matches!(req.method().as_str(), "GET" | "HEAD") {
+        if !matches!(req.method().as_str(), "GET" | "HEAD") && !drive_put {
             return Err(S3Error::new(
                 405,
                 "MethodNotAllowed",
@@ -422,7 +454,11 @@ async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
             .require_logical_pool_scope(serial, s.routes[serial], *pool, *logical_library)
             .await
             .map_err(catalog_error)?;
-        let path = format!("/{pool}{}", object_path(&key)?);
+        let path = object_path(&key)?;
+        if drive_put {
+            return drive_write::dispatch_loaded_put(&s, serial, *pool, &path, req, permit).await;
+        }
+        let path = format!("/{pool}{path}");
         return dispatch_loaded(&s, serial, *pool, &path, req, permit).await;
     }
     let ctx = match &scope {
@@ -939,6 +975,7 @@ async fn wait_for_recall<'a>(
     serial: &str,
     pool: Uuid,
     volume: Uuid,
+    write: Option<WriteRecall>,
 ) -> S3Result<(&'a LoadedDriveReader, DriveReadOwner)> {
     let route = s.routes[serial];
     let drives: Vec<_> = s
@@ -961,6 +998,7 @@ async fn wait_for_recall<'a>(
         pool,
         volume,
         expires_unix_ms,
+        write,
     };
     let mut pending = None;
     let result = tokio::time::timeout(s.gateway.wait_timeout, async {
@@ -1019,7 +1057,7 @@ async fn dispatch_loaded(
     let (drive, owner) = if let Some(target) = loaded_target(s, serial, copy.volume_id).await? {
         target
     } else if cold {
-        wait_for_recall(s, serial, pool, copy.volume_id).await?
+        wait_for_recall(s, serial, pool, copy.volume_id, None).await?
     } else {
         return Err(unavailable("目标卷尚未在可用驱动器中装载"));
     };

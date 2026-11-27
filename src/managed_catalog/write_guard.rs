@@ -28,7 +28,18 @@ impl ManagedCatalog {
             }
         }
         let tr = self.db.create_trx()?;
-        let ns = routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
+        let ns = if drive_write_owner::is_drive_epoch(owner) {
+            let volume = intents[0].volume_id;
+            if intents
+                .iter()
+                .any(|intent| intent.volume_id != volume || intent.owner_epoch != owner)
+            {
+                return Err(CatalogError::OwnerFenced);
+            }
+            drive_write_owner::require_for_route(&tr, serial, route, owner, volume).await?
+        } else {
+            routing::require_runtime_active_owner(&tr, serial, route, owner).await?
+        };
         reclaim::require_write_group_lane_at(&tr, ns, serial, owner, &requests).await?;
         let mut pools = std::collections::BTreeSet::new();
         let mut observed = Vec::with_capacity(intents.len());

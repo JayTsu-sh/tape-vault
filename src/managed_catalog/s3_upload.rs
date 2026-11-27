@@ -78,13 +78,8 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
-                            if routing::require_runtime_active_owner(
-                                &tr,
-                                &request.library_serial,
-                                route,
-                                owner,
-                            )
-                            .await?
+                            if drive_write_owner::require_for_request(&tr, route, owner, request)
+                                .await?
                                 != request.namespace
                             {
                                 return Err(CatalogError::Incomplete);

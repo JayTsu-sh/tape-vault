@@ -586,6 +586,11 @@ pub fn run_deny(requests: Receiver<ExecRequest>, events: Sender<ExecEvent>) {
 fn reject(request: ExecRequest, events: &Sender<ExecEvent>) {
     let reason = "显式 control-only 模式禁止业务与设备执行".to_string();
     match request {
+        #[cfg(feature = "fdb")]
+        ExecRequest::ClaimLoadedWriter { reply, .. }
+        | ExecRequest::WriteLoadedDrive { reply, .. } => {
+            let _ = reply.send(Err(ReadError::Busy("需要驱动器级写入执行器".into())));
+        }
         ExecRequest::Takeover { round } => {
             let _ = events.send(ExecEvent::FenceFailed { round, reason });
         }

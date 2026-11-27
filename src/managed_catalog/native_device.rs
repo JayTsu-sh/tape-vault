@@ -519,15 +519,27 @@ pub(in crate::managed_catalog) async fn require_library_available(
     ns: Uuid,
     serial: &str,
 ) -> Result<()> {
+    require_library_available_in(tr, ns, serial, false).await
+}
+
+/// Drive-scoped writers and the serialized recall itself already hold
+/// distinct volume/drive claims. An independent recall cannot fence them.
+pub(in crate::managed_catalog) async fn require_library_available_in(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    drive_scoped: bool,
+) -> Result<()> {
     reclaim::require_media_idle_at(tr, ns, serial).await?;
     reclaim::require_layout_idle_at(tr, ns, serial).await?;
     if tr.get(&library_gate(ns, serial), false).await?.is_some()
         || super::automatic_media::pending_at(tr, ns, serial)
             .await?
             .is_some()
-        || crate::managed_catalog::drive_read_owner::recall::pending(tr, ns, serial)
-            .await?
-            .is_some()
+        || !drive_scoped
+            && crate::managed_catalog::drive_read_owner::recall::pending(tr, ns, serial)
+                .await?
+                .is_some()
     {
         return Err(CatalogError::PoolBusy);
     }

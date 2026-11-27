@@ -485,8 +485,14 @@ impl ManagedCatalog {
         let tr = self.db.create_trx()?;
         let namespace = routing::require_active_namespace(&tr, &receipt.library_serial).await?;
         if namespace != receipt.namespace
-            || !routing::require_active_owner(&tr, namespace, &receipt.library_serial, owner_epoch)
-                .await?
+            || !drive_write_owner::require_volume_owner(
+                &tr,
+                namespace,
+                &receipt.library_serial,
+                owner_epoch,
+                receipt.volume_id,
+            )
+            .await?
         {
             return Err(CatalogError::Invalid("恢复文件 owner 或命名空间不一致"));
         }
@@ -736,11 +742,12 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
-                            if !routing::require_active_owner(
+                            if !drive_write_owner::require_volume_owner(
                                 &tr,
                                 intent.namespace,
                                 &intent.library_serial,
                                 intent.owner_epoch,
+                                intent.volume_id,
                             )
                             .await?
                             {
@@ -893,6 +900,7 @@ impl ManagedCatalog {
                                     return Ok(PublishOutcome::BatchClaimed);
                                 }
                             }
+                            let debit = drive_write_owner::plan_space_debit(&tr, &intent).await?;
                             let archive_permit = if sealed_reclaim.is_none() {
                                 control::replicated_pools::archive::take_permit(
                                     &tr,
@@ -935,6 +943,9 @@ impl ManagedCatalog {
                             } else {
                                 2
                             };
+                            if let Some(debit) = debit {
+                                debit.apply(&tr);
+                            }
                             tr.set(&key, &encode_version(&intent, permit, version));
                             tr.set(&volume_key(&intent), intent.namespace.as_bytes());
                             for claim in [path_key(&intent), file_key(&intent)] {
@@ -981,11 +992,12 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
-                            if !routing::require_active_owner(
+                            if !drive_write_owner::require_volume_owner(
                                 &tr,
                                 receipt.namespace,
                                 &receipt.library_serial,
                                 receipt.owner_epoch,
+                                receipt.volume_id,
                             )
                             .await?
                             {
@@ -1097,11 +1109,12 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
-                            if !routing::require_active_owner(
+                            if !drive_write_owner::require_volume_owner(
                                 &tr,
                                 intent.namespace,
                                 &intent.library_serial,
                                 intent.owner_epoch,
+                                intent.volume_id,
                             )
                             .await?
                             {

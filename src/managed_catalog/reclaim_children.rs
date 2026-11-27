@@ -165,9 +165,21 @@ pub(super) async fn child_at(
             ));
         }
         if replicated_pools::archive::authorize_child_epoch(tr, ns, pool, epoch, operation).await? {
-            node_tasks::require_pool_mutation_barriers_at(tr, ns, pool).await?;
+            node_tasks::require_pool_mutation_barriers_in(
+                tr,
+                ns,
+                pool,
+                drive_write_owner::is_drive_epoch(owner),
+            )
+            .await?;
         } else {
-            node_tasks::require_pool_without_reclaim_at(tr, ns, pool).await?;
+            node_tasks::require_pool_without_reclaim_in(
+                tr,
+                ns,
+                pool,
+                drive_write_owner::is_drive_epoch(owner),
+            )
+            .await?;
         }
         return Ok(None);
     };
@@ -457,7 +469,7 @@ impl ManagedCatalog {
         request: &ActiveFileRequest,
     ) -> Result<Option<ReclaimReadSource>> {
         let tr = self.db.create_trx()?;
-        routing::require_runtime_active_owner(&tr, &request.library_serial, route, owner).await?;
+        drive_write_owner::require_for_request(&tr, route, owner, request).await?;
         let Some(parent) = parent_for_request_at(&tr, request, owner).await? else {
             return Ok(None);
         };
@@ -1192,8 +1204,7 @@ impl ManagedCatalog {
     ) -> Result<()> {
         request.validate()?;
         let tr = self.db.create_trx()?;
-        let ns = routing::require_runtime_active_owner(&tr, &request.library_serial, route, owner)
-            .await?;
+        let ns = drive_write_owner::require_for_request(&tr, route, owner, request).await?;
         if request.namespace != ns {
             return Err(CatalogError::Invalid("写入请求命名空间改变"));
         }

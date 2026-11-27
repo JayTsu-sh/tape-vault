@@ -371,8 +371,14 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = routing::require_runtime_active_owner(&tr, serial, route, owner)
-                            .await?;
+                        let ns = drive_write_owner::require_for_route(
+                            &tr,
+                            serial,
+                            route,
+                            owner,
+                            index.volume_uuid,
+                        )
+                        .await?;
                         let Some(current) = read_at(&tr, ns, serial, None).await? else {
                             return Ok(true);
                         };

@@ -2,10 +2,10 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::{Result, TapeError};
-use crate::ltfs::volume::read_label_only;
+use crate::ltfs::volume::{VolumeSession, read_label_only};
 use crate::managed_catalog::{DriveReadClaim, DriveReadOwner, RecallPhase};
 use crate::scsi::reservation::{self, FenceOutcome};
 use crate::scsi::transport::{TapeTransport, retry_unit_attention};
@@ -19,6 +19,9 @@ use super::multilib::{LibraryRuntime, scoped_sender};
 use super::net::NodeInput;
 use super::node::NodeStatus;
 use super::permission::{GuardedTransport, Permission, Phase};
+
+#[path = "drive_write.rs"]
+mod writing;
 
 pub(super) fn scope(library: &str, drive: &str) -> Result<String> {
     if [library, drive].iter().any(|id| {
@@ -105,6 +108,8 @@ struct ActiveDrive {
     claim: DriveReadClaim,
     device: GuardedTransport,
     owner: Option<DriveReadOwner>,
+    writer: Option<u64>,
+    session: Option<VolumeSession>,
 }
 
 pub(super) fn catalog(error: crate::managed_catalog::CatalogError) -> TapeError {
@@ -153,6 +158,8 @@ impl Worker {
             claim,
             device,
             owner: None,
+            writer: None,
+            session: None,
         })
     }
 
@@ -174,7 +181,7 @@ impl Worker {
 
     async fn recover(
         &self,
-        active: &ActiveDrive,
+        active: &mut ActiveDrive,
         permission: &Permission,
     ) -> Result<Option<DriveReadOwner>> {
         let control = &self.control;
@@ -220,9 +227,15 @@ impl Worker {
         };
         control
             .catalog
-            .confirm_drive_read_owner(&control.serial, control.route, &owner, mask.unwrap_or(0))
+            .confirm_drive_read_owner(
+                &control.serial,
+                control.route,
+                &owner,
+                mask.unwrap_or_default(),
+            )
             .await
             .map_err(catalog)?;
+        self.recover_writer(active, permission, &owner).await?;
         self.reader(active, permission)
             .verify_loaded_drive(
                 &owner,
@@ -235,15 +248,18 @@ impl Worker {
         Ok(Some(owner))
     }
 
-    fn densities(&self, device: &dyn TapeTransport) -> Result<u16> {
+    fn densities(&self, device: &dyn TapeTransport) -> Result<(u16, u16)> {
         let raw = retry_unit_attention("读取驱动器密度能力", || {
             TapeDrive::new(device).report_density_support(false)
         })?;
         let densities = super::scheduling::densities(&raw)
             .ok_or_else(|| unavailable("无法核实驱动器读密度能力"))?;
         Ok(densities
-            .keys()
-            .fold(0, |set, density| set | recall_density(*density)))
+            .into_iter()
+            .fold((0, 0), |(read, write), (density, writable)| {
+                let bit = recall_density(density);
+                (read | bit, if writable { write | bit } else { write })
+            }))
     }
 
     async fn recall(&self, active: &mut ActiveDrive, permit: &Permission) -> Result<()> {
@@ -455,8 +471,15 @@ impl Worker {
         let mut permission: Option<Arc<Permission>> = None;
         let mut active: Option<ActiveDrive> = None;
         let mut shutdown = None;
+        let mut deferred = None;
+        let mut last_spool_sweep = Instant::now();
+        let mut spools = super::drive_upload_spool::SpoolSweep::default();
         loop {
-            let request = match requests.recv_timeout(Duration::from_millis(250)) {
+            let incoming = deferred
+                .take()
+                .map(Ok)
+                .unwrap_or_else(|| requests.recv_timeout(Duration::from_millis(250)));
+            let request = match incoming {
                 Ok(request) => request,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -465,6 +488,20 @@ impl Worker {
                         && let Err(error) = runtime.block_on(self.recall(drive, permit))
                     {
                         log::debug!("驱动器 {} 冷读检查未完成：{error}", self.drive);
+                    }
+                    if last_spool_sweep.elapsed() >= Duration::from_secs(5) {
+                        last_spool_sweep = Instant::now();
+                        let _ = runtime.block_on(async {
+                            tokio::time::timeout(
+                                Duration::from_millis(200),
+                                spools.settle(
+                                    &self.control.catalog,
+                                    self.control.route,
+                                    self.files.spool_dir(),
+                                ),
+                            )
+                            .await
+                        });
                     }
                     continue;
                 }
@@ -532,6 +569,68 @@ impl Worker {
                                 reason: error.to_string(),
                             });
                         }
+                    }
+                }
+                ExecRequest::ClaimLoadedWriter {
+                    round,
+                    volume,
+                    reply,
+                } => {
+                    let result = match (active.as_mut(), permission.as_deref()) {
+                        (Some(drive), Some(permit)) => {
+                            runtime.block_on(self.claim_writer(drive, permit, round, volume))
+                        }
+                        _ => Err(ReadError::Busy("驱动器没有多数派许可".into())),
+                    };
+                    if let Err(ReadError::Lost(reason)) = &result
+                        && let Some(permit) = &permission
+                    {
+                        active = None;
+                        permit.close(round);
+                        self.event(ExecEvent::Lost {
+                            round,
+                            reason: reason.clone(),
+                        });
+                    }
+                    let _ = reply.send(result);
+                }
+                ExecRequest::WriteLoadedDrive {
+                    round,
+                    epoch,
+                    intent,
+                    file,
+                    reply,
+                } => {
+                    let Some((drive, permit)) =
+                        active
+                            .as_mut()
+                            .zip(permission.as_deref())
+                            .filter(|(drive, permit)| {
+                                drive.claim.round == round
+                                    && drive.writer == Some(epoch)
+                                    && permit.allows(round, Phase::Serving)
+                            })
+                    else {
+                        let _ = reply.send(Err(ReadError::Busy("写驱的目标或许可已改变".into())));
+                        continue;
+                    };
+                    use super::executor::fdb_write_queue::{QueuedWrite, collect_for};
+                    let writes = collect_for(
+                        QueuedWrite {
+                            request: *intent,
+                            file,
+                            reply,
+                        },
+                        &requests,
+                        &mut deferred,
+                        self.files.policy(),
+                        Some((round, epoch)),
+                    );
+                    if let Some(reason) = runtime.block_on(self.write_loaded(drive, permit, writes))
+                    {
+                        permit.close(round);
+                        active = None;
+                        self.event(ExecEvent::Lost { round, reason });
                     }
                 }
                 ExecRequest::ReadLoadedDrive {

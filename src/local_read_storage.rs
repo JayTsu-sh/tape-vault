@@ -128,20 +128,43 @@ pub(crate) fn download_file(
     length: u64,
     budget: ReadStorageBudget,
 ) -> Result<File> {
-    if length > budget.download_bytes {
-        return Err(capacity("文件超过下载暂存单次上限"));
-    }
     let path = directory.join(format!("fdb-read-{}", Uuid::new_v4()));
+    reserved_file(&path, length, budget, false)
+}
+
+#[cfg(feature = "fdb")]
+pub(crate) fn retained_upload_file(
+    path: &Path,
+    length: u64,
+    budget: ReadStorageBudget,
+) -> Result<File> {
+    reserved_file(path, length, budget, true)
+}
+
+fn reserved_file(
+    path: &Path,
+    length: u64,
+    budget: ReadStorageBudget,
+    retained: bool,
+) -> Result<File> {
+    if length > budget.download_bytes {
+        return Err(capacity("文件超过本地暂存单次上限"));
+    }
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&path)?;
-    // No directory entry survives admission, failure, process exit or a caller
-    // retaining the returned descriptor. The blocks follow the inode lifetime.
-    fs::remove_file(&path)?;
-    reserve(&file, 0, length, budget.headroom_bytes)?;
+        .open(path)?;
+    if !retained {
+        fs::remove_file(path)?;
+    }
+    if let Err(error) = reserve(&file, 0, length, budget.headroom_bytes) {
+        if retained {
+            let _ = fs::remove_file(path);
+        }
+        return Err(error);
+    }
     Ok(file)
 }
 

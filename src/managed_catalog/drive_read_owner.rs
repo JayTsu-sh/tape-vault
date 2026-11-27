@@ -38,6 +38,7 @@ pub(crate) enum ReadCatalogFence<'a> {
     Library(u64),
     Drive(&'a DriveReadOwner),
     Recalled(&'a DriveReadOwner),
+    Writing(u64, &'a str),
 }
 
 impl ReadCatalogFence<'_> {
@@ -53,6 +54,9 @@ impl ReadCatalogFence<'_> {
             }
             Self::Drive(owner) => require_at(tr, serial, route, owner).await,
             Self::Recalled(owner) => recall::require_recalled_at(tr, serial, route, owner).await,
+            Self::Writing(epoch, barcode) => {
+                drive_write_owner::require_for_barcode(tr, serial, route, epoch, barcode).await
+            }
         }
     }
 
@@ -66,7 +70,7 @@ impl ReadCatalogFence<'_> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields, tag = "phase", rename_all = "snake_case")]
-enum Phase {
+pub(super) enum Phase {
     Fencing { prior: Option<DriveReadClaim> },
     Reading { volume: Uuid },
     Idle,
@@ -75,18 +79,20 @@ enum Phase {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct Record {
-    claim: DriveReadClaim,
-    phase: Phase,
+pub(super) struct Record {
+    pub(super) claim: DriveReadClaim,
+    pub(super) phase: Phase,
     #[serde(default, skip_serializing_if = "zero_densities")]
-    densities: u16,
+    pub(super) densities: u16,
+    #[serde(default, skip_serializing_if = "zero_densities")]
+    pub(super) write_densities: u16,
 }
 
 fn zero_densities(value: &u16) -> bool {
     *value == 0
 }
 
-fn owner_key(namespace: Uuid, serial: &str, drive: &str) -> Vec<u8> {
+pub(super) fn owner_key(namespace: Uuid, serial: &str, drive: &str) -> Vec<u8> {
     [
         PREFIX,
         b"drive-read-owner/1/",
@@ -98,7 +104,7 @@ fn owner_key(namespace: Uuid, serial: &str, drive: &str) -> Vec<u8> {
     .concat()
 }
 
-async fn current(tr: &Transaction, key: &[u8]) -> Result<Option<Record>> {
+pub(super) async fn current(tr: &Transaction, key: &[u8]) -> Result<Option<Record>> {
     tr.get(key, false)
         .await?
         .map(|bytes| {
@@ -126,7 +132,11 @@ fn store(tr: &Transaction, key: &[u8], record: Record) -> Result<()> {
     Ok(())
 }
 
-async fn read_namespace(tr: &Transaction, serial: &str, route: ActiveLibraryRoute) -> Result<Uuid> {
+pub(super) async fn read_namespace(
+    tr: &Transaction,
+    serial: &str,
+    route: ActiveLibraryRoute,
+) -> Result<Uuid> {
     control::validate_physical_serial(serial)?;
     let ns = routing::require_expected_active_namespace(tr, serial, Some(route)).await?;
     if control::management::handoff::read_at(tr, ns, serial, None)
@@ -151,7 +161,7 @@ async fn require_read_role(tr: &Transaction, ns: Uuid, drive: &str) -> Result<()
     Ok(())
 }
 
-async fn require_volume(
+pub(super) async fn require_volume(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
@@ -274,6 +284,7 @@ impl ManagedCatalog {
                                 claim,
                                 phase: Phase::Fencing { prior },
                                 densities: 0,
+                                write_densities: 0,
                             },
                         )?;
                         Ok(prior)
@@ -289,7 +300,7 @@ impl ManagedCatalog {
         serial: &str,
         route: ActiveLibraryRoute,
         owner: &DriveReadOwner,
-        densities: u16,
+        densities: (u16, u16),
     ) -> Result<()> {
         self.db
             .run(|tr, _| async move {
@@ -316,7 +327,8 @@ impl ManagedCatalog {
                             &key,
                             Record {
                                 phase,
-                                densities,
+                                densities: densities.0,
+                                write_densities: densities.1,
                                 ..record
                             },
                         )

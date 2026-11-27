@@ -195,6 +195,20 @@ pub enum ExecRequest {
     Stop { round: Option<u64>, reason: String },
     /// 文件服务有已完成的上传等待落带。
     Work,
+    #[cfg(feature = "fdb")]
+    ClaimLoadedWriter {
+        round: u64,
+        volume: uuid::Uuid,
+        reply: Sender<std::result::Result<u64, ReadError>>,
+    },
+    #[cfg(feature = "fdb")]
+    WriteLoadedDrive {
+        round: u64,
+        epoch: u64,
+        intent: Box<crate::managed_catalog::ActiveFileRequest>,
+        file: std::fs::File,
+        reply: Sender<std::result::Result<u64, ReadError>>,
+    },
     /// 只读准备稳定上传身份；自动选池内卷，条码仅为可选约束。
     #[cfg(feature = "fdb")]
     FdbPrepare {
@@ -416,11 +430,11 @@ mod fdb_reclaim_spool_test_hook;
 mod fdb_rename;
 #[cfg(feature = "fdb")]
 #[path = "executor_fdb_writing.rs"]
-mod fdb_writing;
+pub(super) mod fdb_writing;
 
 #[cfg(feature = "fdb")]
 #[path = "executor_fdb_write_queue.rs"]
-mod fdb_write_queue;
+pub(super) mod fdb_write_queue;
 
 #[cfg(feature = "fdb")]
 #[path = "executor_fdb_observations.rs"]
@@ -619,6 +633,13 @@ pub fn run(
             files = target;
         }
         match received {
+            #[cfg(feature = "fdb")]
+            Ok(
+                ExecRequest::ClaimLoadedWriter { reply, .. }
+                | ExecRequest::WriteLoadedDrive { reply, .. },
+            ) => {
+                let _ = reply.send(Err(ReadError::Busy("需要驱动器级写入执行器".into())));
+            }
             #[cfg(feature = "fdb")]
             Ok(ExecRequest::LibraryHandoff { reply, .. }) => {
                 let _ = reply.send(Err(ReadError::Failed("带库交还需要 FDB 执行器".into())));
@@ -1454,6 +1475,10 @@ fn run_fdb_owner_inner(
             owner.fdb_read_session = None;
         }
         match request {
+            ExecRequest::ClaimLoadedWriter { reply, .. }
+            | ExecRequest::WriteLoadedDrive { reply, .. } => {
+                let _ = reply.send(Err(ReadError::Busy("需要驱动器级写入执行器".into())));
+            }
             ExecRequest::ReadLoadedDrive { reply, .. } => {
                 let _ = reply.send(Err(ReadError::Failed(
                     "整库 owner 禁止驱动器级读取请求".into(),

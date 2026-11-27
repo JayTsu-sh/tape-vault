@@ -644,15 +644,17 @@ impl ManagedCatalog {
         observed: ActiveIndexIdentity,
         current: ActiveIndexIdentity,
     ) -> Result<bool> {
-        let (route, actual_owner) = self
-            .active_library_owner(serial)
+        let route = self
+            .active_library_route(serial)
             .await?
             .ok_or(CatalogError::Incomplete)?;
-        if actual_owner != owner || observed.volume_uuid != current.volume_uuid {
+        if observed.volume_uuid != current.volume_uuid {
             return Err(CatalogError::Incomplete);
         }
         let tr = self.db.create_trx()?;
-        let namespace = routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
+        let namespace =
+            drive_write_owner::require_for_route(&tr, serial, route, owner, observed.volume_uuid)
+                .await?;
         let placement = control::verified_placement(&tr, observed.volume_uuid)
             .await?
             .ok_or(CatalogError::Incomplete)?;
@@ -708,7 +710,7 @@ impl ManagedCatalog {
         volume: Uuid,
     ) -> Result<u64> {
         let tr = self.db.create_trx()?;
-        let ns = routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
+        let ns = drive_write_owner::require_for_route(&tr, serial, route, owner, volume).await?;
         let placement = control::verified_placement(&tr, volume)
             .await?
             .ok_or(CatalogError::Incomplete)?;
@@ -728,13 +730,13 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         owner_epoch: u64,
     ) -> Result<Option<ActiveLoadedVolumeHead>> {
-        self.active_loaded_volume_head_with_fence(
-            serial,
-            barcode,
-            route,
-            ReadCatalogFence::Library(owner_epoch),
-        )
-        .await
+        let fence = if drive_write_owner::is_drive_epoch(owner_epoch) {
+            ReadCatalogFence::Writing(owner_epoch, barcode)
+        } else {
+            ReadCatalogFence::Library(owner_epoch)
+        };
+        self.active_loaded_volume_head_with_fence(serial, barcode, route, fence)
+            .await
     }
 
     pub(crate) async fn active_loaded_volume_head_with_fence(
@@ -967,11 +969,12 @@ impl ManagedCatalog {
                             if placement.library_serial != serial {
                                 return Err(CatalogError::Invalid("活动卷与带库序列号不一致"));
                             }
-                            if !routing::require_active_owner(
+                            if !drive_write_owner::require_volume_owner(
                                 &tr,
                                 placement.namespace,
                                 serial,
                                 owner_epoch,
+                                volume,
                             )
                             .await?
                             {
@@ -1098,11 +1101,12 @@ impl ManagedCatalog {
                             if placement.library_serial != serial {
                                 return Err(CatalogError::Invalid("活动卷收尾带库不一致"));
                             }
-                            if !routing::require_active_owner(
+                            if !drive_write_owner::require_volume_owner(
                                 &tr,
                                 placement.namespace,
                                 serial,
                                 owner_epoch,
+                                volume,
                             )
                             .await?
                             {
@@ -1180,11 +1184,12 @@ impl ManagedCatalog {
                             if placement.library_serial != serial {
                                 return Err(CatalogError::Invalid("活动卷收尾带库不一致"));
                             }
-                            if !routing::require_active_owner(
+                            if !drive_write_owner::require_volume_owner(
                                 &tr,
                                 placement.namespace,
                                 serial,
                                 owner_epoch,
+                                volume,
                             )
                             .await?
                             {
