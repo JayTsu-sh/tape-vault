@@ -682,6 +682,7 @@ fn batch_owner(f: &Fixture, round: u64, full_trace: Trace) -> Owner {
         fail_write: fail_write.clone(),
         fail_load: fail_load.clone(),
         fail_load_before: fail_load_before.clone(),
+        fail_move: Arc::new(AtomicBool::new(false)),
     };
     let provider: Box<dyn DeviceProvider> = Box::new(NoTokenProvider {
         base: provider,
@@ -761,6 +762,7 @@ fn batch_owner(f: &Fixture, round: u64, full_trace: Trace) -> Owner {
         fail_write,
         fail_load,
         fail_load_before,
+        fail_move: Arc::new(AtomicBool::new(false)),
     }
 }
 

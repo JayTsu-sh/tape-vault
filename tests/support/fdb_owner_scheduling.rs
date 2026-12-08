@@ -785,6 +785,7 @@ struct Provider {
     fail_write: Arc<AtomicBool>,
     fail_load: Arc<AtomicBool>,
     fail_load_before: Arc<AtomicBool>,
+    fail_move: Arc<AtomicBool>,
 }
 
 struct FailVci {
@@ -795,6 +796,7 @@ struct FailVci {
     fail_write: Arc<AtomicBool>,
     fail_load: Arc<AtomicBool>,
     fail_load_before: Arc<AtomicBool>,
+    fail_move: Arc<AtomicBool>,
 }
 impl TapeTransport for FailVci {
     fn execute_no_data(
@@ -802,6 +804,9 @@ impl TapeTransport for FailVci {
         cdb: &[u8],
         timeout: u32,
     ) -> tape_rs::error::Result<tape_rs::scsi::device::ScsiResult> {
+        if cdb[0] == 0xa5 && self.fail_move.swap(false, Ordering::SeqCst) {
+            return Err(tape_rs::error::TapeError::ScsiHost(3));
+        }
         if cdb[0] == 0x1b && cdb[4] & 1 != 0 && self.fail_load.swap(false, Ordering::SeqCst) {
             if !self.fail_load_before.load(Ordering::SeqCst) {
                 self.inner.execute_no_data(cdb, timeout)?;
@@ -886,6 +891,7 @@ impl DeviceProvider for Provider {
                     fail_write: self.fail_write.clone(),
                     fail_load: self.fail_load.clone(),
                     fail_load_before: self.fail_load_before.clone(),
+                    fail_move: self.fail_move.clone(),
                 }),
                 trace: self.trace.clone(),
                 permission: self.permission.clone(),
@@ -967,6 +973,7 @@ struct Owner {
     fail_write: Arc<AtomicBool>,
     fail_load: Arc<AtomicBool>,
     fail_load_before: Arc<AtomicBool>,
+    fail_move: Arc<AtomicBool>,
 }
 impl Owner {
     // Scheduling scenes explicitly install native FDB policy before starting
@@ -1032,6 +1039,7 @@ impl Owner {
         let fail_write = Arc::new(AtomicBool::new(false));
         let fail_load = Arc::new(AtomicBool::new(false));
         let fail_load_before = Arc::new(AtomicBool::new(false));
+        let fail_move = Arc::new(AtomicBool::new(false));
         let provider = Provider {
             library: f.library.clone(),
             serial: f.serial.clone(),
@@ -1042,6 +1050,7 @@ impl Owner {
             fail_write: fail_write.clone(),
             fail_load: fail_load.clone(),
             fail_load_before: fail_load_before.clone(),
+            fail_move: fail_move.clone(),
         };
         let control = FdbOwnerControl {
             catalog: f.catalog.clone(),
@@ -1116,6 +1125,7 @@ impl Owner {
             fail_write,
             fail_load,
             fail_load_before,
+            fail_move,
         }
     }
     fn read(&self, i: usize) -> std::result::Result<Vec<u8>, ReadError> {

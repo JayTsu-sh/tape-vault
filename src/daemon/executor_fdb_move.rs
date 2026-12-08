@@ -220,6 +220,7 @@ pub(super) struct Job {
     plan: Option<MovePlan>,
     execution: Option<MoveExecution>,
     unload_attempted: bool,
+    move_attempted: bool,
     diagnostic: Option<Diagnostic>,
     completion: Option<super::fdb_observations::Completion>,
     publishing: bool,
@@ -240,11 +241,15 @@ impl Job {
         let unload_attempted = execution
             .as_ref()
             .is_some_and(|e| e.phase != MovePhase::Prepared);
+        let move_attempted = execution
+            .as_ref()
+            .is_some_and(|e| e.phase == MovePhase::Moving);
         Ok(Self {
             request,
             plan: execution.as_ref().map(|e| e.plan.clone()),
             execution,
             unload_attempted,
+            move_attempted,
             diagnostic: None,
             completion: None,
             publishing: false,
@@ -478,6 +483,11 @@ impl Job {
             return Ok(Publication::Confirmed(Some(snapshot)));
         }
         let phase = self.execution.as_ref().expect("running execution").phase;
+        if phase == MovePhase::Moving && self.move_attempted {
+            return Err(refused(
+                "原MOVE结果仍未确认；保留原检查点等待实际位置核对，禁止重复MOVE",
+            ));
+        }
         let source = snapshot.at(plan.source.address)?;
         let drive = if plan.source.kind == MoveLocationKind::Drive {
             let serial = plan.source.drive_serial.as_ref().expect("drive serial");
@@ -567,6 +577,9 @@ impl Job {
             if changer.load_address_map()? != &plan.map {
                 return Err(refused("MOVE前地址map已改变，保留原计划"));
             }
+            // A transport error does not prove that the original MOVE stopped.
+            // Keep observing its fixed postcondition instead of issuing it again.
+            self.move_attempted = true;
             changer.move_medium(plan.source.address, plan.destination.address)?;
         }
         // Never issue UNLOAD and MOVE together. The next poll first rechecks

@@ -1,3 +1,13 @@
+# 接续更新（2026-12-08，#68 物理出库软件验收完成，实带待验）
+
+- 工作树 `/home/along/atl/tape-rs`；软件验收基线 `main@7c57248`。按用户要求，本次发布使用从 main 创建的临时分支 `fix/issue-68-physical-export`，PR 目标为 main；未合入主线或部署。保留用户原有未跟踪 `docs/ibm-ee-guide.html`。用户确认按 #68 做物理出库，参考 EE move ieslot，不做逻辑 export 的解池或文件引用清理。按 ask-matt 路由，以公开 HTTP + 隔离 FDB/SimLibrary 做 TDD，按 7c57248 基线完成规范/需求两轴独立审查，最终均无新增发现。
+- PR 发布接续：全局 Git 身份与本次提交作者/提交者均为 `along <17812138767@126.com>`。按用户要求改为 fork 模式，已核实 `nanbeiC/tape-vault` 是 `JayTsu-sh/tape-vault` 的 fork 且当前账号有写权限；发布分支 `nanbeiC:fix/issue-68-physical-export`，PR 目标 `JayTsu-sh/tape-vault:main`。本地新增 fork remote，原 origin 保留。PR 正文准备在 `/tmp/tape-export-pr-body.md`；不要重复实现或重跑未变化源码的全套测试。
+- 新增 `POST /libraries/{serial}/admin/tapes/{barcode}/export`，只接受原 media-move 信封及 ieslot 目标，复用任务、检查点与库存发布。共享事务补上已分池卷先 offline 的条件，prepare/stage/complete 都校验。存储槽与驱动器出库、参数/namespace/归属/修订号、I/E 满和原回执重试均有 HTTP 回归；池归属和文件目录保留。契约见 `docs/management-model.md`“物理出库（#68）”。
+- MOVE 已发或重建原 Moving 阶段时，结果未知只核对固定原目标，不重发。模拟验证同一 owner、接管后保留原任务/计划，以及原效果稍后可见时继续确认。若进程在持久 Moving 后、实际发令前退出，也会安全停留；没有未执行证明时不声称所有未知结果可自动结清。同一物理库执行节点须统一升级。
+- 软件：`cargo fmt --all -- --check`、`git diff --check`、默认 `cargo test -- --test-threads=1`（813 通过、13 忽略）、默认及全特性 `cargo check --all-targets`、全特性 Clippy 均退出0；Clippy 仍有既有告警，本次改动处无新增告警。FDB lib 885 通过、273 忽略；原搬带丢回执/HA 故障回归及三项新 HTTP/Sim 用例分别独立进程通过。各项结果 `/tmp/tape-export-final-results.json`、`/tmp/tape-export-verified-results.json`，原始日志 `/tmp/tape-export-*.log`。
+- 最初向临时 SimTransport 注入故障未命中实际设备，其轮次不作未知 MOVE 证据。现已通过实际设备包装器 fail_move 注入。最终对照在其他检查完成后临时关闭 MOVE 保护，正确复现错误重发成功（exit101），随后精确恢复候选再跑绿测（exit0）。证明 `/tmp/tape-export-unknown-confirmed-results.json`；候选 executor_fdb_move.rs SHA256 `409221d969bfe46bbe0407272b6dec1298a434f20bb75b0bca81702f2bdf31db`，备份 `/tmp/tape-export-move-candidate.rs`。不保留临时禁用分支。
+- 本轮只做本机软件验证；Holo 与真实带库均未运行，不能将模拟结果称为物理验收。私有 FDB `/tmp/tape-export-fdb` 已在全部检查完成后关闭；验证清单 `/tmp/tape-export-validation.json`。实带验收须在明确授权并核实现场状态后进行。
+
 # 接续更新（2026-11-25，全工作树审查未通过）
 
 - 用户要求审查全部未提交代码并在通过后合入 GitHub main。远端 API 一次返回 `085c5470b6c4f72c1eea86f1d815c4eb96b3d24a`，本地 main 在其上有四个提交。当前未提交工作包括 105 个已跟踪文件变更、98 个未跟踪文件；审查未通过，没有提交、合并或推送。

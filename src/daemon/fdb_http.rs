@@ -469,6 +469,10 @@ fn metadata_router(ctx: Arc<Context>) -> Router {
             axum::routing::post(pools::tape_move),
         )
         .route(
+            "/libraries/{serial}/admin/tapes/{barcode}/export",
+            axum::routing::post(pools::tape_export),
+        )
+        .route(
             "/libraries/{serial}/admin/tapes/{barcode}/assign",
             axum::routing::post(pools::tape_assign),
         )

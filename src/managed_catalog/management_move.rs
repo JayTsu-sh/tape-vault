@@ -250,6 +250,9 @@ async fn assignment_at(
                         .unwrap_or(Value::Null)
                 && change["revision"] == a.revision =>
         {
+            if change["destination"] == "ieslot" && a.online {
+                return Err(CatalogError::Invalid("移入 I/E 前必须先离线磁带"));
+            }
             Ok(())
         }
         _ => Err(CatalogError::Invalid(

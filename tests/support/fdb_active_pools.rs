@@ -483,6 +483,8 @@ fn active_pool_http_cli_and_s3_use_real_creation_time() {
 #[path = "fdb_management.rs"]
 mod management;
 
+#[path = "fdb_export.rs"]
+mod export;
 #[path = "fdb_intake.rs"]
 mod intake;
 #[path = "fdb_inventory.rs"]
