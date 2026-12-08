@@ -2234,4 +2234,4 @@ fn verify_replica_archive(
 }
 
 #[path = "executor_drive_replica_write_tests.rs"]
-mod drive_replica_write;
+pub(super) mod drive_replica_write;

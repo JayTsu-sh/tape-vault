@@ -427,6 +427,12 @@ impl ManagedCatalog {
                         let mut children = Vec::with_capacity(creation.input.members.len());
                         for member in &creation.input.members {
                             require_member(&tr, parent, member).await?;
+                            control::management::handoff::drive::require_admitting(
+                                &tr,
+                                member.namespace,
+                                &member.library_serial,
+                            )
+                            .await?;
                             let key = child_key(
                                 member.namespace,
                                 child_operation(parent, input.operation, member.pool_id),

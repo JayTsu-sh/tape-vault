@@ -128,7 +128,11 @@ fn decoded_path(request: &Request) -> Result<Vec<u8>, &'static str> {
     Ok(path)
 }
 
-async fn ready(State(ctx): State<Arc<Context>>, request: Request) -> Response {
+async fn ready(
+    State(ctx): State<Arc<Context>>,
+    loaded: Option<axum::Extension<Arc<Vec<super::drive_read::LoadedDriveReader>>>>,
+    request: Request,
+) -> Response {
     // 内部单库探测只检查该库，避免双库 owner 分散时互相探测整个集群。
     let scope = match request.uri().query() {
         None => None,
@@ -166,6 +170,89 @@ async fn ready(State(ctx): State<Arc<Context>>, request: Request) -> Response {
                 }
                 Ok(_) => {}
                 Err(error) => return catalog_error(error),
+            }
+            if let Some(drives) = loaded
+                .as_ref()
+                .filter(|list| list.iter().any(|drive| drive.library == *serial))
+            {
+                let mut available = false;
+                let mut remote = std::collections::BTreeSet::new();
+                for drive in drives.iter().filter(|drive| drive.library == *serial) {
+                    let claim = match ctx
+                        .catalog
+                        .active_drive_read_owner(serial, *route, &drive.drive)
+                        .await
+                    {
+                        Ok(Some(owner)) => Some(owner.claim),
+                        Ok(None) => match ctx
+                            .catalog
+                            .idle_read_drive(serial, *route, &drive.drive)
+                            .await
+                        {
+                            Ok(claim) => claim,
+                            Err(error) => return catalog_error(error),
+                        },
+                        Err(error) => return catalog_error(error),
+                    };
+                    let status = drive
+                        .context
+                        .status
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(executor) = status.executor.as_ref().filter(|executor| {
+                        status.executor_ready
+                            && !status.shutting_down
+                            && !status.catalog_pending
+                            && executor.fenced
+                            && claim.is_some_and(|claim| {
+                                u64::from(claim.node) == executor.node
+                                    && claim.round == executor.round
+                            })
+                    }) {
+                        if executor.node == status.id {
+                            available |= drive
+                                .context
+                                .files
+                                .serving_deadline(executor.round)
+                                .is_some();
+                        } else {
+                            remote.insert(executor.node);
+                        }
+                    }
+                }
+                if !available && !request.headers().contains_key("x-tapers-forwarded") {
+                    available = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        for node in remote {
+                            let Some(address) = owner.peers.get(&node) else {
+                                continue;
+                            };
+                            let Ok(permit) = owner.requests.clone().try_acquire_owned() else {
+                                break;
+                            };
+                            let Ok(probe) = Request::builder()
+                                .uri(format!("/readyz?library={serial}"))
+                                .header(header::HOST, address)
+                                .body(Body::empty())
+                            else {
+                                continue;
+                            };
+                            if gateway::forward_request(probe, address, permit, serial)
+                                .await
+                                .status()
+                                == StatusCode::OK
+                            {
+                                return true;
+                            }
+                        }
+                        false
+                    })
+                    .await
+                    .unwrap_or(false);
+                }
+                if !available {
+                    return unavailable("带库当前没有可服务驱动器");
+                }
+                continue;
             }
             let Some(library) = owner.libraries.get(serial) else {
                 return unavailable("带库 owner 未配置");
@@ -763,6 +850,25 @@ pub fn serve_writer(
     http::serve_router(
         listen,
         writer_router(catalog, routes, libraries, peers, budget)?.merge(control),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn serve_writer_with_drive_ha(
+    listen: &str,
+    catalog: Arc<ManagedCatalog>,
+    routes: BTreeMap<String, ActiveLibraryRoute>,
+    libraries: BTreeMap<String, Arc<HttpContext>>,
+    peers: HashMap<u64, String>,
+    budget: super::fdb_read::ReadStorageBudget,
+    control: Router,
+    drives: Vec<super::drive_read::LoadedDriveReader>,
+) -> std::io::Result<()> {
+    http::serve_router(
+        listen,
+        writer_router(catalog, routes, libraries, peers, budget)?
+            .layer(axum::Extension(Arc::new(drives)))
+            .merge(control),
     )
 }
 

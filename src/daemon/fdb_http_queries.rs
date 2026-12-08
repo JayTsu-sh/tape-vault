@@ -227,7 +227,9 @@ pub(super) async fn drives(
     loaded: Option<axum::Extension<Arc<Vec<super::super::drive_read::LoadedDriveReader>>>>,
     request: Request,
 ) -> Response {
-    if let Some(axum::Extension(loaded)) = loaded {
+    if let Some(axum::Extension(loaded)) = loaded
+        && loaded.iter().any(|drive| drive.library == serial)
+    {
         return loaded_drives(&ctx, &serial, None, request, &loaded).await;
     }
     resources(ctx, serial, request, true, None).await
@@ -238,7 +240,9 @@ pub(super) async fn drive(
     loaded: Option<axum::Extension<Arc<Vec<super::super::drive_read::LoadedDriveReader>>>>,
     request: Request,
 ) -> Response {
-    if let Some(axum::Extension(loaded)) = loaded {
+    if let Some(axum::Extension(loaded)) = loaded
+        && loaded.iter().any(|drive| drive.library == serial)
+    {
         return loaded_drives(&ctx, &serial, Some(&target), request, &loaded).await;
     }
     resources(ctx, serial, request, true, Some(target)).await
@@ -255,6 +259,32 @@ async fn loaded_drives(
         Ok(value) => value,
         Err(error) => return *error,
     };
+    if let Ok(Some(handoff)) = ctx.catalog.library_handoff(serial, route, None).await
+        && !matches!(
+            handoff.phase,
+            crate::managed_catalog::LibraryHandoffPhase::Online
+        )
+    {
+        let items: Vec<_> = drives.iter()
+            .filter(|drive| drive.library == serial && target.is_none_or(|id| id == drive.drive))
+            .map(|drive| json!({"serial":drive.drive,"state":handoff.phase,"operation":handoff.operation}))
+            .collect();
+        let base = json!({"version":1,"library_serial":serial,"namespace":route.route.namespace});
+        return if target.is_some() {
+            match items.into_iter().next() {
+                Some(item) => {
+                    let mut result = base;
+                    result["item"] = item;
+                    reply(StatusCode::OK, result)
+                }
+                None => reply(StatusCode::NOT_FOUND, json!({"error":"resource_not_found"})),
+            }
+        } else {
+            let mut result = base;
+            result["items"] = json!(items);
+            reply(StatusCode::OK, result)
+        };
+    }
     let recall = match ctx.catalog.pending_drive_recall(serial, route).await {
         Ok(value) => value,
         Err(error) => return catalog_error(error),

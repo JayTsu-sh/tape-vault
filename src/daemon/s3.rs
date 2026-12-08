@@ -41,6 +41,7 @@ mod fdb;
 pub use fdb::{
     drive_recall_router as fdb_drive_recall_router, drive_write_router as fdb_drive_write_router,
     loaded_drive_router as fdb_loaded_drive_router, router as fdb_router, serve as serve_fdb,
+    serve_with_drive_ha as serve_fdb_with_drive_ha,
 };
 
 #[derive(Clone)]

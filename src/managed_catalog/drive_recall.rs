@@ -199,6 +199,26 @@ fn invalid() -> CatalogError {
     CatalogError::Corrupt("驱动器冷读检查点无效")
 }
 
+pub(in crate::managed_catalog) async fn release_claim(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<DriveReadClaim>> {
+    Ok(changer_at(tr, ns, serial).await?.map(|record| record.claim))
+}
+
+pub(in crate::managed_catalog) async fn settled_release_claim(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<DriveReadClaim>> {
+    match changer_at(tr, ns, serial).await? {
+        Some(record) if record.ready => Ok(Some(record.claim)),
+        Some(_) => Err(CatalogError::PoolBusy),
+        None => Ok(None),
+    }
+}
+
 async fn load<T: serde::de::DeserializeOwned>(tr: &Transaction, key: &[u8]) -> Result<Option<T>> {
     tr.get(key, false)
         .await?
@@ -540,6 +560,8 @@ impl ManagedCatalog {
                 requests::retry_result(
                     async {
                         let ns = read_namespace(&tr, serial, route).await?;
+                        control::management::handoff::drive::require_unsealed(&tr, ns, serial)
+                            .await?;
                         let previous = match changer_at(&tr, ns, serial).await? {
                             Some(old) if old.claim == claim && !old.ready => {
                                 return Ok(old.previous);
@@ -776,6 +798,8 @@ impl ManagedCatalog {
                             }
                             tr.clear(&recall_key(ns, serial));
                         }
+                        control::management::handoff::drive::require_admitting(&tr, ns, serial)
+                            .await?;
                         for drive in drives {
                             if current(&tr, &owner_key(ns, serial, drive))
                                 .await?

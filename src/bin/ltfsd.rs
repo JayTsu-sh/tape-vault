@@ -60,6 +60,19 @@ struct Args {
     #[cfg(feature = "fdb")]
     #[arg(long, requires = "enable_library_handoff_offline", value_name = "UUID")]
     verify_release_operation: Option<uuid::Uuid>,
+    /// 整库交还并停止所有成员后，核验库存并离线启用目标库的驱动器级 HA
+    #[cfg(feature = "fdb")]
+    #[arg(long, value_name = "SERIAL", requires_all = ["fdb_cluster_file", "libraries_config", "drive_ha_namespace", "drive_ha_release"],
+        conflicts_with_all = ["enable_library_handoff_offline", "activate_logical_library_offline", "fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
+    activate_drive_ha_offline: Option<String>,
+    /// 启用驱动器级 HA 的现有 namespace
+    #[cfg(feature = "fdb")]
+    #[arg(long, requires = "activate_drive_ha_offline")]
+    drive_ha_namespace: Option<uuid::Uuid>,
+    /// 维护窗口开始时已完成的原整库交还操作
+    #[cfg(feature = "fdb")]
+    #[arg(long, requires = "activate_drive_ha_offline")]
+    drive_ha_release: Option<uuid::Uuid>,
     /// 已完成整库交还并停止所有成员后，预览现有 pool 的离线迁移
     #[cfg(feature = "fdb")]
     #[arg(long, value_name = "SERIAL", requires_all = ["fdb_cluster_file", "libraries_config", "logical_library_namespace", "logical_library_operation", "logical_library_release"],
@@ -459,6 +472,7 @@ fn main() {
         .enable_library_handoff_offline
         .as_ref()
         .or(args.activate_logical_library_offline.as_ref())
+        .or(args.activate_drive_ha_offline.as_ref())
     {
         let result = (|| -> tape_rs::error::Result<()> {
             use tape_rs::daemon::multilib::LibrariesConfig;
@@ -467,6 +481,15 @@ fn main() {
                 serde_json::from_slice(&std::fs::read(args.libraries_config.as_ref().unwrap())?)
                     .map_err(|e| TapeError::Ltfs(format!("多库配置 JSON 无效：{e}")))?;
             let config = LibrariesConfig::parse(&value)?;
+            let config = if args.activate_drive_ha_offline.is_some() {
+                if !args.data_dir.join("libraries.json").is_file() {
+                    return Err(TapeError::NotReady("缺少旧执行器的多库配置记录".into()));
+                }
+                config.check_manifest(&args.data_dir)?;
+                config.load_additions(&args.data_dir)?
+            } else {
+                config
+            };
             let library = config
                 .libraries
                 .iter()
@@ -491,6 +514,23 @@ fn main() {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
+            if args.activate_drive_ha_offline.is_some() {
+                let _locks = lock_library_devices(library)?;
+                let provider = executor::OfflineSgProvider(SgProvider {
+                    changer_serial: Some(library.changer_serial.clone()),
+                    changer_target_port: library.changer_target_port.clone(),
+                    drive_serials: library.drive_serials.clone(),
+                });
+                runtime.block_on(executor::activate_drive_ha_offline(
+                    &catalog,
+                    serial,
+                    args.drive_ha_namespace.unwrap(),
+                    args.drive_ha_release.unwrap(),
+                    &provider,
+                ))?;
+                println!("带库 {serial} 的驱动器级 HA 已启用");
+                return Ok(());
+            }
             if args.activate_logical_library_offline.is_some() {
                 let namespace = args.logical_library_namespace.unwrap();
                 let operation = args.logical_library_operation.unwrap();
@@ -1082,6 +1122,40 @@ struct ControlOnlyMode {
     audits: std::collections::BTreeMap<String, tape_rs::daemon::control_only::BoundDirectoryAudit>,
 }
 
+fn lock_library_devices(
+    library: &tape_rs::daemon::multilib::LibraryConfig,
+) -> tape_rs::error::Result<Vec<nix::fcntl::Flock<std::fs::File>>> {
+    let lock_dir = std::path::Path::new("/run/lock/tape-rs");
+    std::fs::create_dir_all(lock_dir)?;
+    std::iter::once(&library.changer_serial)
+        .chain(&library.drive_serials)
+        .map(|serial| {
+            let path = lock_dir.join(format!(
+                "ltfsd-{:x}.lock",
+                Sha256::digest(serial.as_bytes())
+            ));
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(path)?;
+            nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock).map_err(
+                |(_, e)| {
+                    tape_rs::error::TapeError::Ltfs(format!("本机已有实例管理设备 {serial}：{e}"))
+                },
+            )
+        })
+        .collect()
+}
+
+#[cfg(feature = "fdb")]
+fn open_device(
+    provider: &executor::OfflineSgProvider,
+) -> tape_rs::error::Result<Box<dyn tape_rs::scsi::transport::TapeTransport + Send>> {
+    provider.open_scoped()
+}
+
 /// 多库启动仍只有一份 RaftStore/TcpNet；每个库使用独立执行线程。
 fn run_libraries(
     args: Args,
@@ -1117,35 +1191,44 @@ fn run_libraries(
     }
     let config = config.load_additions(&args.data_dir)?;
     #[cfg(feature = "fdb")]
+    let (config, split) = {
+        let mut config = config;
+        let mut split = std::collections::BTreeSet::new();
+        if let Some(mode) = &fdb_owner {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            for library in &config.libraries {
+                let serial = &library.changer_serial;
+                let route = mode.routes[serial];
+                if let Some(devices) = rt
+                    .block_on(mode.catalog.drive_ha_devices(serial, route))
+                    .map_err(|error| tape_rs::error::TapeError::Catalog(error.to_string()))?
+                {
+                    let mut expected = library.drive_serials.clone();
+                    expected.push(serial.clone());
+                    expected.sort();
+                    if devices != expected || !mode.writable || args.s3_listen.is_none() {
+                        return Err(tape_rs::error::TapeError::NotReady(format!(
+                            "带库 {serial} 的驱动器级 HA 要求原设备配置、FDB writer 与 S3 入口"
+                        )));
+                    }
+                    split.insert(serial.clone());
+                }
+            }
+        }
+        for serial in &split {
+            config = config.with_drive_recalls(serial)?;
+        }
+        (config, split)
+    };
+    #[cfg(feature = "fdb")]
     let fdb_active = fdb_owner.is_some() || control.is_some();
     #[cfg(not(feature = "fdb"))]
     let fdb_active = control.is_some();
-    let lock_dir = std::path::Path::new("/run/lock/tape-rs");
-    if control.is_none() {
-        std::fs::create_dir_all(lock_dir)?;
-    }
     let mut locks = Vec::new();
     for l in config.libraries.iter().filter(|_| control.is_none()) {
-        for serial in std::iter::once(&l.changer_serial).chain(&l.drive_serials) {
-            let path = lock_dir.join(format!(
-                "ltfsd-{:x}.lock",
-                Sha256::digest(serial.as_bytes())
-            ));
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(path)?;
-            locks.push(
-                nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock)
-                    .map_err(|(_, e)| {
-                        tape_rs::error::TapeError::Ltfs(format!(
-                            "本机已有实例管理设备 {serial}：{e}"
-                        ))
-                    })?,
-            );
-        }
+        locks.extend(lock_library_devices(l)?);
     }
     let (tx, rx) = channel();
     let others = peers
@@ -1168,6 +1251,8 @@ fn run_libraries(
     );
     let mut contexts = BTreeMap::new();
     let mut runtimes = Vec::new();
+    #[cfg(feature = "fdb")]
+    let mut loaded_drives = Vec::new();
     let client_addrs: HashMap<u64, String> = peers
         .iter()
         .map(|(id, addr)| {
@@ -1201,6 +1286,54 @@ fn run_libraries(
         let dir = config.library_dir(&args.data_dir, &library.changer_serial);
         if control.is_none() {
             std::fs::create_dir_all(&dir)?;
+        }
+        #[cfg(feature = "fdb")]
+        if split.contains(&library.changer_serial) {
+            use tape_rs::daemon::{drive_read, drive_recall};
+            let mode = fdb_owner.as_ref().expect("驱动器级 HA 需 FDB writer");
+            let serial = &library.changer_serial;
+            let owner = executor::FdbOwnerControl {
+                serial: serial.clone(),
+                route: mode.routes[serial],
+                catalog: mode.catalog.clone(),
+                storage: mode.storage,
+            };
+            for drive in &library.drive_serials {
+                let provider = executor::OfflineSgProvider(SgProvider {
+                    changer_serial: None,
+                    changer_target_port: None,
+                    drive_serials: vec![drive.clone()],
+                });
+                let (runtime, reader) = drive_read::spawn_loaded_drive_reader(
+                    owner.clone(),
+                    drive.clone(),
+                    args.id,
+                    FileService::with_options(
+                        dir.join(format!("fdb-drive-{drive}")),
+                        policy,
+                        None,
+                    )?,
+                    tx.clone(),
+                    move || open_device(&provider),
+                )?;
+                runtimes.push(runtime);
+                loaded_drives.push(reader);
+            }
+            let provider = executor::OfflineSgProvider(SgProvider {
+                changer_serial: Some(serial.clone()),
+                changer_target_port: library.changer_target_port.clone(),
+                drive_serials: Vec::new(),
+            });
+            let changer = drive_recall::spawn_drive_recall_changer(
+                owner,
+                library.drive_serials.clone(),
+                args.id,
+                FileService::with_options(dir.join("fdb-changer"), policy, None)?,
+                tx.clone(),
+                move || open_device(&provider),
+            )?;
+            runtimes.push(changer);
+            continue;
         }
         let directory_file = (!fdb_active).then(|| dir.join("directory.db"));
         if let Some(path) = directory_file.as_ref() {
@@ -1368,7 +1501,7 @@ fn run_libraries(
             let mode = fdb_owner.as_ref().ok_or_else(|| {
                 tape_rs::error::TapeError::NotReady("S3 入口要求 FDB owner".into())
             })?;
-            tape_rs::daemon::s3::serve_fdb(
+            tape_rs::daemon::s3::serve_fdb_with_drive_ha(
                 listen,
                 mode.catalog.clone(),
                 mode.routes.clone(),
@@ -1378,6 +1511,8 @@ fn run_libraries(
                 client_addrs.clone(),
                 mode.writable,
                 mode.storage,
+                loaded_drives.clone(),
+                split.clone(),
             )?;
         }
         #[cfg(not(feature = "fdb"))]
@@ -1411,7 +1546,7 @@ fn run_libraries(
                     client_addrs.clone(),
                 );
                 if mode.writable {
-                    tape_rs::daemon::fdb_http::serve_writer(
+                    tape_rs::daemon::fdb_http::serve_writer_with_drive_ha(
                         listen,
                         Arc::new(catalog),
                         mode.routes.clone(),
@@ -1419,6 +1554,7 @@ fn run_libraries(
                         client_addrs,
                         mode.storage,
                         control,
+                        loaded_drives,
                     )?;
                 } else {
                     tape_rs::daemon::fdb_http::serve_owner(

@@ -214,7 +214,7 @@ async fn put(
     Ok(response)
 }
 
-async fn write_legacy_members(
+pub(super) async fn write_legacy_members(
     s: &FdbS3,
     pool: Uuid,
     operation: Uuid,
@@ -300,6 +300,13 @@ async fn read_drive_replica(
         let Some(&route) = s.routes.get(&selection.serial) else {
             continue;
         };
+        if s.catalog
+            .drive_ha_admitting(&selection.serial, route)
+            .await
+            .is_err()
+        {
+            continue;
+        }
         let volume = match s.catalog.replica_read_volume(selection, route).await {
             Ok(volume) => volume,
             Err(error) => {

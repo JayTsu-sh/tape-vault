@@ -182,6 +182,35 @@ pub fn serve(
     writable: bool,
     storage: super::super::fdb_read::ReadStorageBudget,
 ) -> std::io::Result<()> {
+    serve_with_drive_ha(
+        listen,
+        catalog,
+        routes,
+        libraries,
+        gateway,
+        peers,
+        native_peers,
+        writable,
+        storage,
+        Vec::new(),
+        Default::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn serve_with_drive_ha(
+    listen: &str,
+    catalog: Arc<ManagedCatalog>,
+    routes: BTreeMap<String, ActiveLibraryRoute>,
+    libraries: BTreeMap<String, Arc<HttpContext>>,
+    gateway: Arc<HttpContext>,
+    peers: HashMap<u64, String>,
+    native_peers: HashMap<u64, String>,
+    writable: bool,
+    storage: super::super::fdb_read::ReadStorageBudget,
+    loaded_drives: Vec<LoadedDriveReader>,
+    recalls: std::collections::BTreeSet<String>,
+) -> std::io::Result<()> {
     let replica = super::super::fdb_http::owner_context(
         catalog.clone(),
         routes.clone(),
@@ -189,9 +218,18 @@ pub fn serve(
         native_peers,
         writable.then_some(storage),
     );
+    let drive_writes = writable && !loaded_drives.is_empty();
+    let router = if drive_writes {
+        Router::new().route(
+            "/v1/fdb/replicated-pools/{pool}/archives/{operation}/members/{member}",
+            axum::routing::put(replica_write::forwarded_member),
+        )
+    } else {
+        Router::new()
+    };
     http::serve_s3_router(
         listen,
-        Router::new().fallback(dispatch).with_state(FdbS3 {
+        router.fallback(dispatch).with_state(FdbS3 {
             writable,
             catalog,
             routes,
@@ -202,9 +240,9 @@ pub fn serve(
             parent_writes: Default::default(),
             storage,
             replica,
-            loaded_drives: Default::default(),
-            recalls: Default::default(),
-            drive_writes: false,
+            loaded_drives: Arc::new(loaded_drives),
+            recalls: Arc::new(recalls),
+            drive_writes,
         }),
     )
 }
@@ -451,18 +489,25 @@ async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
             return Err(S3Error::new(
                 405,
                 "MethodNotAllowed",
-                "已装卷驱动器入口只支持读取",
+                "驱动器级 HA 支持 GET、HEAD 和 PUT",
             ));
+        }
+        s.catalog
+            .require_logical_pool_scope(serial, s.routes[serial], *pool, *logical_library)
+            .await
+            .map_err(catalog_error)?;
+        if key.is_empty() && matches!(req.method().as_str(), "GET" | "HEAD") {
+            return bucket_metadata(&s, serial, *pool, &bucket, &q, req.method() == "HEAD").await;
         }
         if key.is_empty() || q.keys().any(|key| key != "x-id") {
             return Err(S3Error::new(
                 501,
                 "NotImplemented",
-                "已装卷驱动器入口需要对象键",
+                "对象请求需要对象键且不支持此查询参数",
             ));
         }
         s.catalog
-            .require_logical_pool_scope(serial, s.routes[serial], *pool, *logical_library)
+            .drive_ha_admitting(serial, s.routes[serial])
             .await
             .map_err(catalog_error)?;
         let path = object_path(&key)?;
@@ -573,20 +618,7 @@ async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
             return write::execute(s, serial, pool, path, round, req, permit).await;
         }
         let response = if key.is_empty() {
-            if req.method() == "HEAD" {
-                xml_response(200, "", true)
-            } else if q.contains_key("location") {
-                if q.keys().any(|k| !matches!(k.as_str(), "location" | "x-id")) {
-                    return Err(S3Error::new(
-                        400,
-                        "InvalidArgument",
-                        "location 不接受列举参数",
-                    ));
-                }
-                xml_response(200, &format!("<LocationConstraint xmlns=\"{NS}\"/>"), false)
-            } else {
-                list(&s, Some(&serial), pool, &bucket, &q).await?
-            }
+            bucket_metadata(&s, &serial, pool, &bucket, &q, req.method() == "HEAD").await?
         } else {
             if q.keys().any(|k| k != "x-id") {
                 return Err(S3Error::new(
@@ -634,6 +666,36 @@ async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
             false,
         ))
     }
+}
+
+async fn bucket_metadata(
+    s: &FdbS3,
+    serial: &str,
+    pool: Uuid,
+    bucket: &str,
+    q: &BTreeMap<String, String>,
+    head: bool,
+) -> S3Result<Response> {
+    if head {
+        return Ok(xml_response(200, "", true));
+    }
+    if q.contains_key("location") {
+        if q.keys()
+            .any(|key| !matches!(key.as_str(), "location" | "x-id"))
+        {
+            return Err(S3Error::new(
+                400,
+                "InvalidArgument",
+                "location 不接受列举参数",
+            ));
+        }
+        return Ok(xml_response(
+            200,
+            &format!("<LocationConstraint xmlns=\"{NS}\"/>"),
+            false,
+        ));
+    }
+    list(s, Some(serial), pool, bucket, q).await
 }
 
 fn tag(namespace: Uuid, id: Uuid, version: u64) -> String {

@@ -58,6 +58,7 @@ pub use tape_monitor::{
 mod cutover;
 mod drive_read_owner;
 mod drive_write_owner;
+pub(crate) use control::management::handoff::drive::ReleaseWork;
 pub(crate) use drive_read_owner::recall::{
     DriveRecall, RecallCandidate, RecallPhase, RecallPlan, RecallRequest, WriteRecall,
 };

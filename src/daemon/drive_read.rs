@@ -497,8 +497,39 @@ impl Worker {
         let mut deferred = None;
         let mut stopped_writer = None;
         let mut last_spool_sweep = Instant::now();
+        let mut last_release_check = Instant::now();
         let mut spools = super::drive_upload_spool::SpoolSweep::default();
         loop {
+            if last_release_check.elapsed() >= Duration::from_secs(1) {
+                last_release_check = Instant::now();
+                let held = active
+                    .as_ref()
+                    .zip(permission.as_deref())
+                    .and_then(|(a, permit)| {
+                        permit
+                            .allows(a.claim.round, Phase::Serving)
+                            .then_some((a.claim, &a.device as &dyn TapeTransport))
+                    });
+                match runtime.block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(2),
+                        super::drive_handoff::poll(&self.control, &self.drive, held, open.as_ref()),
+                    )
+                    .await
+                }) {
+                    Ok(Ok(true)) => {
+                        if let Some((a, permit)) = active.take().zip(permission.as_deref()) {
+                            permit.close(a.claim.round);
+                            self.event(ExecEvent::Lost {
+                                round: a.claim.round,
+                                reason: "驱动器已确认交还".into(),
+                            });
+                        }
+                    }
+                    Ok(Err(error)) => log::debug!("驱动器 {} 交还等待核验：{error}", self.drive),
+                    _ => {}
+                }
+            }
             let incoming = deferred
                 .take()
                 .map(Ok)
@@ -705,6 +736,13 @@ impl Worker {
                     reply,
                 } => {
                     let result = (|| {
+                        runtime
+                            .block_on(
+                                self.control
+                                    .catalog
+                                    .drive_ha_admitting(&self.control.serial, self.control.route),
+                            )
+                            .map_err(|error| ReadError::Busy(error.to_string()))?;
                         let (drive, owner) = active
                             .as_ref()
                             .and_then(|a| a.owner.as_ref().map(|o| (a, o)))

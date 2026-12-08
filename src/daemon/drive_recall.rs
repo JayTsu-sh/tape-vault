@@ -4,7 +4,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::changer::commands::MediumChanger;
 use crate::changer::element::{ElementStatus, ElementType};
@@ -379,7 +379,45 @@ impl Worker {
         });
         let mut permission: Option<Arc<Permission>> = None;
         let mut active: Option<Active> = None;
+        let mut last_release_check = Instant::now();
         let shutdown = loop {
+            if last_release_check.elapsed() >= Duration::from_secs(1) {
+                last_release_check = Instant::now();
+                let held = active
+                    .as_ref()
+                    .zip(permission.as_deref())
+                    .and_then(|(a, permit)| {
+                        permit
+                            .allows(a.claim.round, Phase::Serving)
+                            .then_some((a.claim, &a.device as &dyn TapeTransport))
+                    });
+                match runtime.block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(2),
+                        super::drive_handoff::poll(
+                            &self.control,
+                            &self.control.serial,
+                            held,
+                            open.as_ref(),
+                        ),
+                    )
+                    .await
+                }) {
+                    Ok(Ok(true)) => {
+                        if let Some((a, permit)) = active.take().zip(permission.as_deref()) {
+                            permit.close(a.claim.round);
+                            self.event(ExecEvent::Lost {
+                                round: a.claim.round,
+                                reason: "机械手已确认交还".into(),
+                            });
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        log::debug!("带库 {} 机械手交还等待核验：{error}", self.control.serial)
+                    }
+                    _ => {}
+                }
+            }
             match inbox.recv_timeout(Duration::from_millis(250)) {
                 Ok(ExecRequest::AttachPermission { permission: permit })
                     if permission.is_none() =>

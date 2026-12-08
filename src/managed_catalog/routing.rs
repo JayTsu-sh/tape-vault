@@ -73,9 +73,22 @@ pub(super) fn active_key(serial: &str) -> Vec<u8> {
 
 pub(super) const HANDOFF_ROUTE_VERSION: u8 = 2;
 pub(super) const LOGICAL_ROUTE_VERSION: u8 = 3;
+pub(super) const DRIVE_ROUTE_VERSION: u8 = 4;
 
 pub(super) fn supports_handoff(version: u8) -> bool {
-    matches!(version, HANDOFF_ROUTE_VERSION | LOGICAL_ROUTE_VERSION)
+    matches!(
+        version,
+        HANDOFF_ROUTE_VERSION | LOGICAL_ROUTE_VERSION | DRIVE_ROUTE_VERSION
+    )
+}
+
+pub(super) async fn drive_mode_at(tr: &Transaction, serial: &str) -> Result<bool> {
+    let raw = tr
+        .get(&active_key(serial), false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    decode_active(&raw)?;
+    Ok(raw[0] == DRIVE_ROUTE_VERSION)
 }
 
 pub(super) fn encode_active(value: ActiveLibraryRoute) -> [u8; ACTIVE_ROUTE_LEN] {
@@ -430,6 +443,9 @@ pub(super) async fn require_active_owner(
     if active.route.namespace != namespace {
         return Err(CatalogError::Invalid("活动带库与请求命名空间不一致"));
     }
+    if saved[0] == DRIVE_ROUTE_VERSION {
+        return Ok(false);
+    }
     active_context(tr, serial, active).await?;
     let owner = tr
         .get(&owner_key(serial), false)
@@ -459,6 +475,9 @@ pub(super) async fn require_runtime_active_owner(
         return Err(CatalogError::Invalid("活动 owner 轮次不能为零"));
     }
     let namespace = require_expected_active_namespace(tr, serial, Some(expected_route)).await?;
+    if drive_mode_at(tr, serial).await? {
+        return Err(CatalogError::OwnerFenced);
+    }
     let owner = tr
         .get(&owner_key(serial), false)
         .await?
@@ -519,6 +538,9 @@ impl ManagedCatalog {
                                 .ok_or(CatalogError::Incomplete)?;
                             let active = decode_active(&saved)?;
                             active_context(&tr, &serial, active).await?;
+                            if saved[0] == DRIVE_ROUTE_VERSION {
+                                return Err(CatalogError::OwnerFenced);
+                            }
                             if !control::management::handoff::allows_owner(
                                 &tr,
                                 active.route.namespace,
@@ -975,7 +997,7 @@ mod tests {
         assert_eq!(decode_active(&encoded).unwrap(), value);
         assert!(decode_active(&encoded[..72]).is_err());
         let mut corrupt = encoded;
-        corrupt[0] = 4;
+        corrupt[0] = u8::MAX;
         assert!(decode_active(&corrupt).is_err());
         let mut protected = encoded;
         protected[0] = 2;
@@ -985,6 +1007,8 @@ mod tests {
         protected[0] = LOGICAL_ROUTE_VERSION;
         assert_eq!(decode_active(&protected).unwrap(), value);
         assert!(!matches!(protected[0], 1 | HANDOFF_ROUTE_VERSION));
+        protected[0] = DRIVE_ROUTE_VERSION;
+        assert_eq!(decode_active(&protected).unwrap(), value);
         corrupt = encoded;
         corrupt[65..73].fill(0);
         assert!(decode_active(&corrupt).is_err());

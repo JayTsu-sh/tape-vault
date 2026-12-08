@@ -2,6 +2,9 @@ use super::*;
 use crate::scsi::reservation::ReservationKey;
 use serde::{Deserialize, Serialize};
 
+#[path = "drive_handoff_catalog.rs"]
+pub(in crate::managed_catalog) mod drive;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LibraryHandoffPhase {
@@ -226,6 +229,9 @@ impl ManagedCatalog {
                             .get(&routing::active_key(serial), false)
                             .await?
                             .ok_or(CatalogError::Incomplete)?;
+                        if raw[0] == routing::DRIVE_ROUTE_VERSION {
+                            return Err(CatalogError::OwnerFenced);
+                        }
                         if !routing::supports_handoff(raw[0]) {
                             return Ok(false);
                         }
@@ -488,6 +494,11 @@ impl ManagedCatalog {
                             routing::require_expected_active_namespace(&tr, serial, Some(route))
                                 .await?;
                         require_protected_route(&tr, serial).await?;
+                        if routing::drive_mode_at(&tr, serial).await? {
+                            return Err(CatalogError::Invalid(
+                                "驱动器级 HA 当前只支持交还，重新加载须单独协调",
+                            ));
+                        }
                         if let Some(mut saved) = read_at(&tr, ns, serial, Some(operation)).await? {
                             if saved.release != Some(release) {
                                 return Err(CatalogError::Invalid("操作 ID 已用于其他交还或加载"));

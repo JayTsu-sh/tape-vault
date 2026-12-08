@@ -102,7 +102,7 @@ impl TapeTransport for Observed {
     }
 }
 
-fn start_drive(
+pub(in crate::daemon::executor::library_handoff::tests) fn start_drive(
     runtime: &LibraryRuntime,
     received: &Receiver<NodeInput>,
     owner: u8,

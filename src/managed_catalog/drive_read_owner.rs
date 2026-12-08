@@ -141,10 +141,7 @@ pub(super) async fn read_namespace(
 ) -> Result<Uuid> {
     control::validate_physical_serial(serial)?;
     let ns = routing::require_expected_active_namespace(tr, serial, Some(route)).await?;
-    if control::management::handoff::read_at(tr, ns, serial, None)
-        .await?
-        .is_some_and(|handoff| handoff.phase != LibraryHandoffPhase::Online)
-    {
+    if !control::management::handoff::drive::allow_inflight(tr, ns, serial).await? {
         return Err(CatalogError::OwnerFenced);
     }
     control::management::moves::require_readable_at(tr, ns, serial).await?;
@@ -242,6 +239,8 @@ impl ManagedCatalog {
                 requests::retry_result(
                     async {
                         let ns = read_namespace(&tr, serial, route).await?;
+                        control::management::handoff::drive::require_unsealed(&tr, ns, serial)
+                            .await?;
                         require_read_role(&tr, ns, drive).await?;
                         let key = owner_key(ns, serial, drive);
                         recall::require_drive_fence_available(&tr, ns, serial, drive).await?;

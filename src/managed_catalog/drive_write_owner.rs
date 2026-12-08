@@ -211,10 +211,7 @@ pub(super) async fn require_volume_owner(
     if route != ns {
         return Ok(false);
     }
-    if control::management::handoff::read_at(tr, ns, serial, None)
-        .await?
-        .is_some_and(|handoff| handoff.phase != LibraryHandoffPhase::Online)
-    {
+    if !control::management::handoff::drive::allow_inflight(tr, ns, serial).await? {
         return Ok(false);
     }
     control::management::moves::require_readable_at(tr, ns, serial).await?;

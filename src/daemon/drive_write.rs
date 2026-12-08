@@ -330,6 +330,13 @@ impl Worker {
     ) -> std::result::Result<Vec<std::result::Result<u64, ReadError>>, ReadError> {
         let lost = |error: TapeError| ReadError::Lost(error.to_string());
         let control = &self.control;
+        // At the group boundary only. Blocking each later reservation would
+        // abandon a partially appended batch when a drain arrives mid-group.
+        control
+            .catalog
+            .drive_ha_admitting(&control.serial, control.route)
+            .await
+            .map_err(|error| ReadError::Busy(error.to_string()))?;
         let owner = active
             .owner
             .as_ref()

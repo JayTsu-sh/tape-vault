@@ -159,6 +159,13 @@ pub struct OfflineSgProvider(pub SgProvider);
 #[cfg(feature = "fdb")]
 impl DeviceProvider for OfflineSgProvider {
     fn open_all(&self) -> Result<Vec<ManagedDevice>> {
+        self.0.open_paths(self.selected_paths()?)
+    }
+}
+
+#[cfg(feature = "fdb")]
+impl OfflineSgProvider {
+    fn selected_paths(&self) -> Result<Vec<std::path::PathBuf>> {
         let provider = &self.0;
         let expected_port = provider
             .changer_target_port
@@ -178,7 +185,20 @@ impl DeviceProvider for OfflineSgProvider {
                 selected.push(path);
             }
         }
-        provider.open_paths(selected)
+        Ok(selected)
+    }
+
+    /// Select only a single verified local path for a scoped runtime.
+    pub fn open_scoped(&self) -> Result<Box<dyn TapeTransport + Send>> {
+        let paths = self.selected_paths()?;
+        if paths.len() != 1 {
+            return Err(TapeError::NotReady("设备缺少唯一 FC/SCSI 路径".into()));
+        }
+        let mut found = self.0.open_paths(paths)?;
+        if found.len() != 1 {
+            return Err(TapeError::NotReady("驱动器级运行时须绑定单一设备".into()));
+        }
+        Ok(found.pop().expect("已验证唯一设备").dev)
     }
 }
 
@@ -477,7 +497,11 @@ mod library_handoff;
 #[cfg(feature = "fdb")]
 pub(crate) use library_handoff::OfflineLogicalLibraryInventory;
 #[cfg(feature = "fdb")]
-pub use library_handoff::{activate_logical_library_offline, verify_library_release_offline};
+pub(super) use library_handoff::require_handoff_released;
+#[cfg(feature = "fdb")]
+pub use library_handoff::{
+    activate_drive_ha_offline, activate_logical_library_offline, verify_library_release_offline,
+};
 
 struct Active {
     #[cfg(feature = "fdb")]
@@ -978,6 +1002,7 @@ pub fn run(
 /// fences every device. Reads may load assigned media and retire verified
 /// read mounts; the legacy SQLite writer and active FDB writer stay closed.
 #[cfg(feature = "fdb")]
+#[derive(Clone)]
 pub struct FdbOwnerControl {
     pub catalog: Arc<crate::managed_catalog::ManagedCatalog>,
     pub serial: String,

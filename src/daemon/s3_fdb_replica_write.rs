@@ -178,6 +178,22 @@ pub(super) async fn write_members(
                 archive,
                 pool: *pool,
             };
+            if !s.libraries.is_empty()
+                && member
+                    .upload(s)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|upload| s.libraries.contains_key(&upload.serial))
+            {
+                match replica::write_legacy_members(s, parent, archive, vec![member.pool], staged)
+                    .await
+                {
+                    Ok(wait) => timed_out |= wait,
+                    Err(error) => timed_out |= error.status == 504,
+                }
+                continue;
+            }
             match choose_destination(s, member, false).await {
                 Ok(Some(destination)) => ready.push((member, destination)),
                 Ok(None) => waiting.push(member),
@@ -343,6 +359,10 @@ async fn run_member(
     }
     let serial = &destination.drive.library;
     let route = s.routes[serial];
+    s.catalog
+        .drive_ha_admitting(serial, route)
+        .await
+        .map_err(catalog_error)?;
     if upload.serial != *serial
         || !upload.matches_volume(destination.owner.volume, &destination.barcode)
         || req.headers().get_all(header::CONTENT_LENGTH).iter().count() != 1
