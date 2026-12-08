@@ -1,3 +1,11 @@
+# 接续更新（2026-12-08，PR #74 P1 软件验证与本地 review 完成，实带待验）
+
+- 用户要求修复 https://github.com/JayTsu-sh/tape-vault/pull/74#discussion_r4838609304，验证通过后本地 review；完成后用户明确要求推送。本次发布目标为 fork `nanbeiC:fix/issue-68-physical-export`，更新目标 `JayTsu-sh/tape-vault:main` 的现有 PR #74；不回复或解决远端评论，不访问真实硬件。工作树仍为 `/home/along/atl/tape-rs`，分支 `fix/issue-68-physical-export`，修复基线 `10fa11c`。
+- 新 HTTP/Sim 升级回归已实际复现：原在线成员的 Moving 检查点已到原 I/E 目标，owner 101 仍无法结清。修复把 offline 策略限制在 prepare/stage；complete 仍校验原身份、revision 与当前库存，但不把新策略用于已发生的原结果。新用例绿测通过，日志 `/tmp/tape-pr74-review-fix/{red-confirmed,green}.log`；早期夹具条码/空卷所在位置错误不作产品红测证据。
+- 软件检查通过：默认完整串行复跑 813 passed、13 ignored；FDB 库测试 885 passed、273 ignored；新增升级回归、原三项 HTTP 出库/离线/未知 MOVE 回归、机械 journal 与丢回执/接管故障回归均通过。`cargo check --all-targets`、`cargo check --all-targets --all-features`、全特性 Clippy、全树 fmt check 和 diff check 均通过；Clippy 保留既有告警，本轮触及代码无新增告警。
+- 首轮默认套件在并行构建背景下，未修改的 `a_control_leader_owner_can_finish_a_slow_checkpoint_during_shutdown` 于 `tests/ha_cluster.rs:1434` 失败；随后隔离重跑及完整串行复跑均通过，未调整超时或断言，不据此断定失败原因。所有日志与汇总 `/tmp/tape-pr74-review-fix/validation.json` 保留。
+- 验证后按 code-review 技能进行两个 fresh-context 只读审查：整体基线 `7c57248`、本轮增量 `10fa11c`；Standards 硬违规/可行动异味均 0，Spec 发现 0。发布沿用 `along <17812138767@126.com>` 提交身份；源码与测试在推送前已核对与验证候选一致，仅更新本段交接中的发布授权状态。原未跟踪 `docs/ibm-ee-guide.html` 保留；未访问 Holo 或真实硬件，物理验收仍未完成。本轮私有 FDB 在 `/tmp/tape-pr74-review-fix`，已核对并关闭其 `server.pid` 对应实例，证据保留。
+
 # 接续更新（2026-12-08，#68 物理出库软件验收完成，实带待验）
 
 - 工作树 `/home/along/atl/tape-rs`；软件验收基线 `main@7c57248`。按用户要求，本次发布使用从 main 创建的临时分支 `fix/issue-68-physical-export`，PR 目标为 main；未合入主线或部署。保留用户原有未跟踪 `docs/ibm-ee-guide.html`。用户确认按 #68 做物理出库，参考 EE move ieslot，不做逻辑 export 的解池或文件引用清理。按 ask-matt 路由，以公开 HTTP + 隔离 FDB/SimLibrary 做 TDD，按 7c57248 基线完成规范/需求两轴独立审查，最终均无新增发现。

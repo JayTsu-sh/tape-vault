@@ -235,6 +235,7 @@ async fn assignment_at(
     ns: Uuid,
     serial: &str,
     request: &ManagementRequest,
+    require_offline: bool,
 ) -> Result<()> {
     let change = &request.value()["change"];
     let barcode = change["barcode"].as_str().expect("validated barcode");
@@ -250,7 +251,7 @@ async fn assignment_at(
                         .unwrap_or(Value::Null)
                 && change["revision"] == a.revision =>
         {
-            if change["destination"] == "ieslot" && a.online {
+            if require_offline && change["destination"] == "ieslot" && a.online {
                 return Err(CatalogError::Invalid("移入 I/E 前必须先离线磁带"));
             }
             Ok(())
@@ -376,7 +377,7 @@ impl ManagedCatalog {
                     write_task(&tr, request, &task).await?;
                     return Ok(task);
                 }
-                assignment_at(&tr, ns, serial, request).await?;
+                assignment_at(&tr, ns, serial, request, true).await?;
                 require_move_scope(&tr, ns, serial, request, plan).await?;
                 native_device::require_library_available(&tr, ns, serial).await?;
                 let home = home_at(&tr, ns, serial, &plan.barcode).await?;
@@ -423,7 +424,7 @@ impl ManagedCatalog {
                         if task["status"] != "running" || task["owner_epoch"] != owner {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        assignment_at(&tr, ns, serial, request).await?;
+                        assignment_at(&tr, ns, serial, request, true).await?;
                         let mut execution =
                             MoveExecution::parse(task["execution"].clone(), request)?;
                         require_move_scope(&tr, ns, serial, request, &execution.plan).await?;
@@ -568,7 +569,10 @@ impl ManagedCatalog {
                         if task["status"] != "running" || task["owner_epoch"] != owner {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        assignment_at(&tr, ns, serial, request).await?;
+                        // Settling an existing effect must not impose a new
+                        // offline policy on a pre-upgrade request. Keep its
+                        // pinned identity and the inventory proof below.
+                        assignment_at(&tr, ns, serial, request, false).await?;
                         let mut execution =
                             MoveExecution::parse(task["execution"].clone(), request)?;
                         let mut result = library_observations::rescan_result_at(

@@ -470,3 +470,191 @@ fn physical_export_does_not_replay_an_unconfirmed_move_after_takeover() {
     drop(owner);
     fs::remove_dir_all(f.root).unwrap();
 }
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；旧版在线搬带检查点恢复，仅使用模拟磁带"]
+fn pre_upgrade_online_move_can_finalize_its_confirmed_original_destination() {
+    use tape_rs::managed_catalog::{
+        ManagementRequest, MoveLocation, MoveLocationKind, MovePhase, MovePlan,
+    };
+
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let f = rt.block_on(fixture(&cluster));
+    let barcode = "UPGR00L8";
+    f.library
+        .insert_cartridge(SimCartridge::blank(barcode, 64 << 20), 0)
+        .unwrap();
+    f.library.load_into_drive(barcode, 0).unwrap();
+    mkltfs(
+        &f.library.drive(0),
+        &MkltfsOptions {
+            block_size: 64 << 10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    fixture_return_to_storage(&f.library, 0);
+    let owner = Owner::start_mode(&f, 100, json!({}), true);
+    let ctx = context(&owner, 71, 100);
+    *owner.status.lock().unwrap() = ctx.status.lock().unwrap().clone();
+    let routes = BTreeMap::from([(f.serial.clone(), f.route)]);
+    let server = ReadHttpServer::start(
+        fdb_http::writer_router(
+            f.catalog.clone(),
+            routes.clone(),
+            BTreeMap::from([(f.serial.clone(), ctx.clone())]),
+            HashMap::new(),
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let client = FdbClient::new([&server.address]).unwrap();
+    let ns = f.route.route.namespace;
+    client
+        .create_pool(
+            &f.serial,
+            ns,
+            f.pools[0],
+            "upgrade",
+            200_000,
+            1_793_405_000_123,
+        )
+        .unwrap();
+    let import = client
+        .prepare_control(
+            &f.serial,
+            ns,
+            json!({"kind":"media-import","pool":f.pools[0],
+            "barcode":barcode,"volume":null,"path":"/","merge_tapes":true}),
+        )
+        .unwrap();
+    let saved = f.root.join("import.json");
+    import.save_new(&saved).unwrap();
+    super::intake::wait_media(&client, &saved).unwrap();
+    let before = client
+        .tape(&f.serial, &ns.to_string(), None, barcode)
+        .unwrap();
+    assert_eq!(before["tape"]["assignment"]["online"], true);
+    assert_eq!(before["tape"]["location_kind"], "homeslot");
+    let policy = client
+        .management_policy(&f.serial, "tape", barcode)
+        .unwrap();
+    let request = client
+        .prepare_control(
+            &f.serial,
+            ns,
+            json!({"kind":"media-move","barcode":barcode,"destination":"ieslot",
+            "pool":policy["policy"]["pool"],"volume":policy["policy"]["volume"],
+            "revision":policy["policy"]["revision"]}),
+        )
+        .unwrap();
+    drop(server);
+    drop(ctx);
+    drop(owner);
+
+    // Build an exact pre-upgrade checkpoint. The old implementation allowed
+    // online members to move; temporarily clear only that bit while using the
+    // current journal API, then restore the original bytes and pinned revision.
+    // This is isolated fixture setup, never an application recovery operation.
+    rt.block_on(async {
+        let db = foundationdb::Database::new(Some(&cluster)).unwrap();
+        let mut key = b"tape-rs/catalog/22/d/".to_vec();
+        for component in [f.serial.as_bytes(), barcode.as_bytes()] {
+            key.extend_from_slice(component);
+            key.extend_from_slice(b"\0\0");
+        }
+        let tr = db.create_trx().unwrap();
+        let original = tr.get(&key, false).await.unwrap().unwrap().to_vec();
+        assert_eq!(original.len(), 60);
+        assert_eq!(original[42], 1);
+        let mut offline = original.clone();
+        offline[42] = 0;
+        tr.set(&key, &offline);
+        tr.commit().await.unwrap();
+        let native = ManagementRequest::parse(request.value().clone()).unwrap();
+        f.catalog
+            .admit_management(&f.serial, f.route, 100, &native)
+            .await
+            .unwrap();
+        let device = f.library.changer_as(71);
+        let mut changer = MediumChanger::new(&device);
+        let map = changer.load_address_map().unwrap().clone();
+        let plan = MovePlan {
+            version: 1,
+            barcode: barcode.into(),
+            captured_at: tape_rs::ltfs::label::ltfs_time_now(),
+            map: map.clone(),
+            source: MoveLocation {
+                address: map.storage_start,
+                kind: MoveLocationKind::Storage,
+                drive_serial: None,
+            },
+            destination: MoveLocation {
+                address: map.ie_start,
+                kind: MoveLocationKind::ImportExport,
+                drive_serial: None,
+            },
+            home_address: Some(map.storage_start),
+        };
+        f.catalog
+            .prepare_media_move(&f.serial, f.route, 100, &native, &plan)
+            .await
+            .unwrap();
+        f.catalog
+            .stage_media_move(&f.serial, f.route, 100, &native, MovePhase::Moving)
+            .await
+            .unwrap();
+        changer
+            .move_medium(map.storage_start, map.ie_start)
+            .unwrap();
+        let tr = db.create_trx().unwrap();
+        tr.set(&key, &original);
+        tr.commit().await.unwrap();
+    });
+
+    let owner = Owner::start_mode(&f, 101, json!({}), true);
+    let ctx = context(&owner, 71, 101);
+    *owner.status.lock().unwrap() = ctx.status.lock().unwrap().clone();
+    let server = ReadHttpServer::start(
+        fdb_http::writer_router(
+            f.catalog.clone(),
+            routes,
+            BTreeMap::from([(f.serial.clone(), ctx.clone())]),
+            HashMap::new(),
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let client = FdbClient::new([&server.address]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let done = loop {
+        let task = client.management_status(&request).unwrap().unwrap();
+        if task["status"] == "succeeded" {
+            break task;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "旧版在线搬带已经到达原目标，升级后必须结清原回执：{task}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(done["request"], *request.value());
+    assert_eq!(done["owner_epoch"], 101);
+    let after = client
+        .tape(&f.serial, &ns.to_string(), None, barcode)
+        .unwrap();
+    assert_eq!(after["tape"]["location_kind"], "ieslot");
+    assert_eq!(after["tape"]["assignment"], before["tape"]["assignment"]);
+    let ready = server.request("GET", &format!("/readyz?library={}", f.serial), None);
+    assert_eq!(ready.0, 200, "结清后应解除原机械占用");
+    assert_eq!(client.management_status(&request).unwrap(), Some(done));
+    drop(server);
+    drop(ctx);
+    drop(owner);
+    fs::remove_dir_all(f.root).unwrap();
+}
