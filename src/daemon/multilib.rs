@@ -911,6 +911,31 @@ impl ClusterState {
         let expected: BTreeSet<_> = state.controls.keys().cloned().collect();
         let actual: BTreeSet<_> = rows.keys().cloned().collect();
         let missing: BTreeSet<_> = expected.difference(&actual).cloned().collect();
+        #[cfg(feature = "fdb")]
+        let missing = {
+            let mut missing = missing;
+            for library in config.libraries.iter().filter(|library| {
+                config.uses_changer_runtime(&library.changer_serial)
+                    && rows.contains_key(&library.changer_serial)
+            }) {
+                let drives = library
+                    .drive_serials
+                    .iter()
+                    .map(|drive| {
+                        super::drive_read::scope(&library.changer_serial, drive)
+                            .expect("已验证驱动器作用域")
+                    })
+                    .collect::<Vec<_>>();
+                // 整库快照在离线启用驱动器级模式前生成，尚无该库的任何驱动器状态。
+                // 已有部分作用域时仍拒绝缺失，避免丢弃已建立的驱动器状态。
+                if drives.iter().all(|scope| missing.contains(scope)) {
+                    for scope in drives {
+                        missing.remove(&scope);
+                    }
+                }
+            }
+            missing
+        };
         if !actual.is_subset(&expected)
             || missing.iter().any(|id| {
                 config
@@ -2254,6 +2279,40 @@ mod tests {
         value["default_library"] = json!("alias");
         assert!(LibrariesConfig::parse(&value).is_err());
     }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn drive_ha_restores_compacted_whole_library_control() {
+        let legacy = LibrariesConfig::parse(&json!({
+            "default_library": "B",
+            "libraries": [{"changer_serial": "B", "drive_serials": ["D1", "D2"]}]
+        }))
+        .unwrap();
+        let mut state = ClusterState::new(&legacy);
+        state.controls.get_mut("B").unwrap().applied_index = 5998;
+        state.controls.get_mut(GATEWAY).unwrap().applied_index = 5997;
+        let snapshot = state.snapshot(2, 5999);
+
+        let split = legacy.with_drive_recalls("B").unwrap();
+        let (mut restored, source, index) = ClusterState::restore(&split, &snapshot).unwrap();
+        let first = super::super::drive_read::scope("B", "D1").unwrap();
+        let second = super::super::drive_read::scope("B", "D2").unwrap();
+        assert_eq!((source, index), (2, 5999));
+        assert_eq!(restored.controls["B"].applied_index, 5998);
+        assert_eq!(restored.controls[GATEWAY].applied_index, 5997);
+        assert_eq!(restored.controls[&first].applied_index, 0);
+        assert_eq!(restored.controls[&second].applied_index, 0);
+
+        restored.controls.get_mut(&first).unwrap().applied_index = 6001;
+        let (reloaded, _, _) = ClusterState::restore(&split, &restored.snapshot(2, 6002)).unwrap();
+        assert_eq!(reloaded.controls[&first].applied_index, 6001);
+        restored.controls.remove(&second);
+        assert!(ClusterState::restore(&split, &restored.snapshot(2, 6002)).is_err());
+
+        state.controls.remove("B");
+        assert!(ClusterState::restore(&split, &state.snapshot(2, 5999)).is_err());
+    }
+
     #[test]
     fn reject_ambiguous_or_overlapping_libraries_and_persist_default() {
         let cfg = config();
