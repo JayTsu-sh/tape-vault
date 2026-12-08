@@ -333,30 +333,62 @@ async fn appendable_at(
     Ok(Some(placement.barcode))
 }
 
+async fn require_append_pool(
+    tr: &Transaction,
+    ns: Uuid,
+    pool: Uuid,
+    member: Option<Uuid>,
+    target: Option<(Uuid, &str)>,
+    require_waiting: bool,
+) -> Result<()> {
+    if let Some(operation) = member
+        && control::replicated_pools::archive::authorize_recall(
+            tr,
+            ns,
+            pool,
+            operation,
+            target,
+            require_waiting,
+        )
+        .await?
+    {
+        control::node_tasks::require_pool_mutation_barriers_in(tr, ns, pool, true).await?;
+        control::reclaim::require_pool_write_at(tr, ns, pool).await
+    } else {
+        control::node_tasks::require_pool_writable_in(tr, ns, pool, true).await
+    }
+}
+
 pub(in crate::managed_catalog) async fn require_appendable_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     pool: Uuid,
     volume: Uuid,
+    member: Option<Uuid>,
+    require_waiting: bool,
 ) -> Result<()> {
     control::logical_libraries::require_pool_inventory_ready_at(tr, ns, serial, pool).await?;
-    control::node_tasks::require_pool_writable_in(tr, ns, pool, true).await?;
     let raw = tr
         .get(&control::pool_key(ns, pool), false)
         .await?
         .ok_or(CatalogError::Incomplete)?;
     let pool = control::decode_pool(pool, &raw)?;
-    if appendable_at(tr, ns, serial, volume, &pool)
+    let barcode = appendable_at(tr, ns, serial, volume, &pool)
         .await?
-        .is_none()
-    {
-        return Err(CatalogError::MediaUnavailable);
-    }
-    Ok(())
+        .ok_or(CatalogError::MediaUnavailable)?;
+    require_append_pool(
+        tr,
+        ns,
+        pool.id,
+        member,
+        Some((volume, &barcode)),
+        require_waiting,
+    )
+    .await
 }
 
-pub(crate) struct IdleWriteDrive {
+pub(crate) struct WriteRecallDrive {
     pub(crate) claim: DriveReadClaim,
     pub(crate) densities: u16,
 }
@@ -387,18 +419,23 @@ fn write_window_open(at: Option<u64>) -> bool {
 }
 
 impl ManagedCatalog {
-    pub(crate) async fn idle_write_drive(
+    pub(crate) async fn write_recall_drive(
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
         drive: &str,
         pool: Uuid,
-    ) -> Result<Option<IdleWriteDrive>> {
+        include_loaded: bool,
+    ) -> Result<Option<WriteRecallDrive>> {
         let tr = self.db.create_trx()?;
         let ns = read_namespace(&tr, serial, route).await?;
         let Some(record) = current(&tr, &owner_key(ns, serial, drive))
             .await?
-            .filter(|r| r.phase == Phase::Idle && r.write_densities != 0)
+            .filter(|r| {
+                r.write_densities != 0
+                    && (r.phase == Phase::Idle
+                        || include_loaded && matches!(r.phase, Phase::Reading { .. }))
+            })
         else {
             return Ok(None);
         };
@@ -413,7 +450,7 @@ impl ManagedCatalog {
         {
             return Ok(None);
         }
-        Ok(Some(IdleWriteDrive {
+        Ok(Some(WriteRecallDrive {
             claim: record.claim,
             densities: record.write_densities,
         }))
@@ -425,13 +462,14 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         pool: &PoolRecord,
         after: Option<&[u8]>,
+        member: Option<Uuid>,
     ) -> Result<Page<(Uuid, String)>> {
         let tr = self.db.create_trx()?;
         let ns = read_namespace(&tr, serial, route).await?;
         control::logical_libraries::require_business_pool_at(&tr, ns, serial, pool.id).await?;
         control::logical_libraries::require_pool_inventory_ready_at(&tr, ns, serial, pool.id)
             .await?;
-        control::node_tasks::require_pool_writable_in(&tr, ns, pool.id, true).await?;
+        require_append_pool(&tr, ns, pool.id, member, None, true).await?;
         let prefix = control::pool_assignment_prefix(ns, pool.id);
         if after.is_some_and(|after| !after.starts_with(&prefix)) {
             return Err(CatalogError::Invalid("写卷分页不属于原池"));

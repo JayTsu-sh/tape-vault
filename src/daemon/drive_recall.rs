@@ -281,7 +281,7 @@ impl Worker {
         };
         // Try empty drives, then occupied read drives, then writers past the wait threshold.
         for (occupied, allow_writer) in [(false, false), (true, false), (true, true)] {
-            if allow_writer && !recall.may_yield_writer() {
+            if allow_writer && !recall.may_rotate_writer() {
                 break;
             }
             for row in inventory
@@ -334,6 +334,7 @@ impl Worker {
                             destination: row.address,
                             loaded: loading,
                             other_drives: if allow_writer { &self.drives } else { &[] },
+                            allow_writer,
                         },
                     )
                     .await

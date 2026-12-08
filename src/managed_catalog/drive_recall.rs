@@ -38,6 +38,16 @@ impl DriveRecall {
     pub(crate) fn may_yield_writer(&self) -> bool {
         self.write.is_none() && self.yield_after_unix_ms.is_some_and(deadline_reached)
     }
+
+    fn rotates_for_replica(&self) -> bool {
+        self.write
+            .as_ref()
+            .is_some_and(|write| write.rotate_writer && write.member.is_some())
+    }
+
+    pub(crate) fn may_rotate_writer(&self) -> bool {
+        self.rotates_for_replica() || self.may_yield_writer()
+    }
 }
 
 pub(in crate::managed_catalog) fn deadline_reached(deadline: u64) -> bool {
@@ -138,6 +148,10 @@ pub(crate) struct WriteRecall {
     /// A postponed body is stored on this drive worker's node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) resume: Option<(String, u8)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) member: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) rotate_writer: bool,
 }
 
 pub(crate) struct RecallRequest {
@@ -156,6 +170,7 @@ pub(crate) struct RecallCandidate<'a> {
     pub(crate) destination: u16,
     pub(crate) loaded: Option<(&'a str, u16)>,
     pub(crate) other_drives: &'a [String],
+    pub(crate) allow_writer: bool,
 }
 
 fn recall_key(ns: Uuid, serial: &str) -> Vec<u8> {
@@ -211,6 +226,10 @@ pub(in crate::managed_catalog) async fn pending(
         || recall
             .yield_after_unix_ms
             .is_some_and(|at| at == 0 || at >= recall.expires_unix_ms)
+        || recall.write.as_ref().is_some_and(|write| {
+            write.member.is_some_and(|member| member.is_nil())
+                || write.rotate_writer && write.member.is_none()
+        })
         || matches!(recall.phase, RecallPhase::Waiting) != recall.admitted_step.is_none()
         || recall.admitted_step.is_some_and(|id| id.is_nil())
     {
@@ -228,7 +247,8 @@ pub(in crate::managed_catalog) async fn pending(
             if let Some(drive) = &eviction.other_writer {
                 control::validate_physical_serial(drive)?;
             }
-            if eviction.writer_epoch.is_some() != eviction.other_writer.is_some()
+            if (!recall.rotates_for_replica()
+                && eviction.writer_epoch.is_some() != eviction.other_writer.is_some())
                 || eviction.other_writer.as_ref() == Some(&plan.drive)
                 || eviction.volume.is_nil()
                 || eviction.pool.is_nil()
@@ -237,8 +257,8 @@ pub(in crate::managed_catalog) async fn pending(
                 || eviction.home == plan.source
                 || eviction.home == plan.destination
                 || eviction.writer_epoch.is_some_and(|epoch| {
-                    recall.write.is_some()
-                        || recall.yield_after_unix_ms.is_none()
+                    (!recall.rotates_for_replica()
+                        && (recall.write.is_some() || recall.yield_after_unix_ms.is_none()))
                         || !drive_write_owner::is_drive_epoch(epoch)
                 })
             {
@@ -333,9 +353,30 @@ async fn require_target(
     if drive_write_owner::volume_has_writer(tr, ns, recall.volume).await? {
         return Err(CatalogError::OwnerFenced);
     }
-    if recall.write.is_some() {
-        drive_write_owner::require_appendable_at(tr, ns, serial, recall.pool, recall.volume)
-            .await?;
+    if let Some(write) = &recall.write {
+        if write.rotate_writer
+            && !control::replicated_pools::archive::authorize_recall(
+                tr,
+                ns,
+                recall.pool,
+                write.member.ok_or(CatalogError::OwnerFenced)?,
+                Some((recall.volume, &recall.barcode)),
+                recall.unstarted(),
+            )
+            .await?
+        {
+            return Err(CatalogError::OwnerFenced);
+        }
+        drive_write_owner::require_appendable_at(
+            tr,
+            ns,
+            serial,
+            recall.pool,
+            recall.volume,
+            write.member,
+            recall.unstarted(),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -399,7 +440,7 @@ async fn require_plan(
             if *drive != plan.drive || *node != plan.claim.node {
                 return Err(CatalogError::OwnerFenced);
             }
-        } else if plan.eviction.is_some() {
+        } else if plan.eviction.is_some() && !write.rotate_writer {
             return Err(CatalogError::OwnerFenced);
         }
         let policy = control::management::extensions::settings(tr, ns, &plan.drive).await?;
@@ -427,7 +468,7 @@ async fn require_plan(
         if drive_write_owner::eviction_epoch_at(tr, ns, &owner).await? != old.writer_epoch
             || (old.writer_epoch.is_some()
                 && matches!(recall.phase, RecallPhase::Waiting)
-                && !recall.may_yield_writer())
+                && !recall.may_rotate_writer())
         {
             return Err(CatalogError::OwnerFenced);
         }
@@ -660,7 +701,10 @@ impl ManagedCatalog {
                     Err(error) => return Err(error),
                 };
                 let mut other_writer = None;
-                if writer_epoch.is_some() {
+                if writer_epoch.is_some() && !candidate.allow_writer {
+                    return Ok(None);
+                }
+                if writer_epoch.is_some() && !recall.rotates_for_replica() {
                     if !recall.may_yield_writer() {
                         return Ok(None);
                     }
@@ -1012,6 +1056,7 @@ impl ManagedCatalog {
                         let yielded_writer = pending(&tr, ns, serial)
                             .await?
                             .as_ref()
+                            .filter(|recall| recall.write.is_none())
                             .and_then(|recall| recall.phase.plan())
                             .and_then(|plan| plan.eviction.as_ref())
                             .is_some_and(|old| old.writer_epoch.is_some());

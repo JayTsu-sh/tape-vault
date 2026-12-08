@@ -498,7 +498,7 @@ impl<'a> PutOwner<'a> {
         }
     }
 
-    async fn activate(mut self, s: &FdbS3, serial: &str) -> S3Result<Self> {
+    pub(super) async fn activate(mut self, s: &FdbS3, serial: &str) -> S3Result<Self> {
         let Some((owner, _)) = self.loaded else {
             return Ok(self);
         };

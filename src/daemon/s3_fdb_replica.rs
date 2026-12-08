@@ -75,7 +75,7 @@ pub(super) async fn dispatch(
             })
             .transpose()?
             .unwrap_or_else(Uuid::new_v4);
-        let mut response = put(s, pool, path, operation, req)
+        let mut response = put(s, pool, path, operation, req, permit)
             .await
             .unwrap_or_else(|err| err.response(false));
         response
@@ -101,6 +101,7 @@ async fn put(
     path: String,
     operation: Uuid,
     req: Request,
+    permit: OwnedSemaphorePermit,
 ) -> S3Result<Response> {
     let before = s
         .catalog
@@ -135,7 +136,7 @@ async fn put(
     };
     let if_match = header_text(req.headers(), "if-match")?.map(str::to_owned);
     let if_none_match = header_text(req.headers(), "if-none-match")?.map(str::to_owned);
-    let staged = write::stage(&s.gateway, s.storage, req).await?;
+    let mut staged = write::stage(&s.gateway, s.storage, req).await?;
     let input = ReplicatedArchive {
         operation,
         path,
@@ -144,7 +145,7 @@ async fn put(
         sha256: staged.digest,
     };
     let object = ReplicaObjectMetadata {
-        headers: staged.saved,
+        headers: std::mem::take(&mut staged.saved),
         if_match,
         if_none_match,
     };
@@ -153,36 +154,26 @@ async fn put(
         .admit_replica_object(pool, &input, Some(&object), &s.routes)
         .await
         .map_err(archive_error)?;
-    let mut timed_out = false;
-    if job["status"] == "waiting" {
-        for member in job["members"].as_array().expect("archive members") {
-            if !member["commit"].is_null() {
-                continue;
-            }
-            let member = Uuid::parse_str(member["pool_id"].as_str().expect("member id"))
-                .expect("catalog UUID");
-            // A detached owner request must keep its own read offset.
-            let source =
-                tokio::fs::File::open(format!("/proc/self/fd/{}", staged.file.as_raw_fd()))
-                    .await
-                    .map_err(|err| unavailable(err.to_string()))?;
-            let request = Request::builder()
-                .method("PUT")
-                .uri(format!(
-                    "{BASE}/{pool}/archives/{operation}/members/{member}"
-                ))
-                .header(header::CONTENT_LENGTH, input.size)
-                .body(Body::from_stream(ReaderStream::new(source)))
-                .expect("native archive request");
-            let response = upload_member(
-                State(s.replica.clone()),
-                Path((pool, operation, member)),
-                request,
-            )
-            .await;
-            timed_out |= response.status() == StatusCode::GATEWAY_TIMEOUT;
+    let timed_out = if job["status"] == "waiting" {
+        let members = job["members"]
+            .as_array()
+            .expect("archive members")
+            .iter()
+            .filter(|member| member["commit"].is_null())
+            .map(|member| {
+                Uuid::parse_str(member["pool_id"].as_str().expect("member id"))
+                    .expect("catalog UUID")
+            })
+            .collect::<Vec<_>>();
+        if s.drive_writes {
+            replica_write::write_members(s, pool, operation, &members, &staged, Arc::new(permit))
+                .await
+        } else {
+            write_legacy_members(s, pool, operation, members, &staged).await?
         }
-    }
+    } else {
+        false
+    };
     let job = s
         .catalog
         .replica_archive_status(pool, operation, false, &s.routes)
@@ -221,6 +212,47 @@ async fn put(
             .insert(name, value.parse().expect("checksum"));
     }
     Ok(response)
+}
+
+async fn write_legacy_members(
+    s: &FdbS3,
+    pool: Uuid,
+    operation: Uuid,
+    members: Vec<Uuid>,
+    staged: &write::StagedUpload,
+) -> S3Result<bool> {
+    let mut timed_out = false;
+    for member in members {
+        let request = member_request(pool, operation, member, staged).await?;
+        let response = upload_member(
+            State(s.replica.clone()),
+            Path((pool, operation, member)),
+            request,
+        )
+        .await;
+        timed_out |= response.status() == StatusCode::GATEWAY_TIMEOUT;
+    }
+    Ok(timed_out)
+}
+
+pub(super) async fn member_request(
+    pool: Uuid,
+    operation: Uuid,
+    member: Uuid,
+    staged: &write::StagedUpload,
+) -> S3Result<Request> {
+    // Each child reads the complete spool from its own offset.
+    let source = tokio::fs::File::open(format!("/proc/self/fd/{}", staged.file.as_raw_fd()))
+        .await
+        .map_err(|err| unavailable(err.to_string()))?;
+    Ok(Request::builder()
+        .method("PUT")
+        .uri(format!(
+            "{BASE}/{pool}/archives/{operation}/members/{member}"
+        ))
+        .header(header::CONTENT_LENGTH, staged.length)
+        .body(Body::from_stream(ReaderStream::new(source)))
+        .expect("native archive request"))
 }
 
 const REPLICA_MEMBER: &str = "x-tapers-loaded-replica";

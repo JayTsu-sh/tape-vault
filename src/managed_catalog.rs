@@ -408,6 +408,8 @@ pub enum PublishOutcome {
     RequestEpochClosed,
     RequestNotRegistered,
     RequestCancelled,
+    /// Media recovery discarded the uncommitted attempt and retained the original archive member.
+    AttemptDiscarded,
     InvalidCopyId,
     Applied(u64),
     AlreadyApplied(u64),

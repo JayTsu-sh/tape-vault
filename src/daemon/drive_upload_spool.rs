@@ -127,6 +127,68 @@ impl DriveSpool {
         })
     }
 
+    pub(super) fn stage_member(scratch: &Path) -> io::Result<Self> {
+        // Incomplete body intake lives in FileService scratch, which is
+        // discarded on restart. The resume directory appears only after fsync.
+        let path = scratch.join(format!("archive-member-{}", Uuid::new_v4()));
+        DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self {
+            path,
+            retained: false,
+        })
+    }
+
+    pub(super) fn seal_member(
+        mut self,
+        scratch: &Path,
+        file: File,
+        request: &ActiveFileRequest,
+    ) -> io::Result<(File, Option<Self>)> {
+        self.seal(&file, request)?;
+        self.retained = false;
+        let root = upload_directory(scratch);
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&root)?;
+        let final_path = root.join(request.operation_id.to_string());
+        match fs::rename(&self.path, &final_path) {
+            Ok(()) => {
+                self.path = final_path;
+                self.retained = true;
+                File::open(&root)?.sync_all()?;
+                File::open(root.parent().expect("spool root parent"))?.sync_all()?;
+                Ok((file, Some(self)))
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists
+                ) =>
+            {
+                Ok((Self::reopen(scratch, request)?, None))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// A retry can read an already sealed spool without taking ownership of
+    /// its cleanup. The receiver still verifies the declared body.
+    fn reopen(scratch: &Path, request: &ActiveFileRequest) -> io::Result<File> {
+        let path = upload_directory(scratch).join(request.operation_id.to_string());
+        let manifest = File::open(path.join("request.json"))?;
+        let mut bytes = Vec::new();
+        manifest.take(32 << 10).read_to_end(&mut bytes)?;
+        let saved: ActiveFileRequest = serde_json::from_slice(&bytes)?;
+        if saved != *request {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "原上传暂存身份不匹配",
+            ));
+        }
+        File::open(path.join("body"))
+    }
+
     pub(super) fn body(&self) -> PathBuf {
         self.path.join("body")
     }

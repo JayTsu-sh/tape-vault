@@ -176,6 +176,8 @@ impl Worker {
                         write: Some(WriteRecall {
                             avoid_node: None,
                             resume: Some((self.drive.clone(), self.node)),
+                            member: Some(request.operation_id),
+                            rotate_writer: false,
                         }),
                     },
                     &[&self.drive],
@@ -313,6 +315,7 @@ impl Worker {
         // request identity even if the acceptance window advanced in the queue.
         intent.request_epoch = request.request_epoch;
         intent.file_id = request.file_id;
+        intent.barcode_constraint = request.barcode.clone();
         if intent.request() != *request {
             return Err(ReadError::Failed("上传原路径、目录或目标已改变".into()));
         }
@@ -335,9 +338,24 @@ impl Worker {
             .writer
             .ok_or_else(|| ReadError::Busy("驱动器写入代次未确认".into()))?;
         let first = &writes[0].request;
+        // Retained legacy replica identities may have no barcode constraint.
+        let placement = if first.barcode.is_none() {
+            Some(
+                control
+                    .catalog
+                    .volume_placement(owner.volume)
+                    .await
+                    .map_err(catalog)
+                    .map_err(lost)?
+                    .ok_or_else(|| ReadError::Failed("原上传目标卷不存在".into()))?,
+            )
+        } else {
+            None
+        };
         let barcode = first
             .barcode
             .as_deref()
+            .or_else(|| placement.as_ref().map(|p| p.barcode.as_str()))
             .ok_or_else(|| ReadError::Failed("上传未固定目标卷".into()))?;
         let pool = first
             .pool_id

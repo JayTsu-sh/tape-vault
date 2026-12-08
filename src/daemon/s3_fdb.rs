@@ -15,6 +15,8 @@ mod drive_write;
 mod rename;
 #[path = "s3_fdb_replica.rs"]
 mod replica;
+#[path = "s3_fdb_replica_write.rs"]
+mod replica_write;
 #[path = "s3_fdb_write.rs"]
 mod write;
 
@@ -143,7 +145,16 @@ fn build_router(
         HashMap::new(),
         writable.then_some(storage),
     );
-    Router::new().fallback(dispatch).with_state(FdbS3 {
+    let router = Router::new().fallback(dispatch);
+    let router = if drive_writes {
+        router.route(
+            "/v1/fdb/replicated-pools/{pool}/archives/{operation}/members/{member}",
+            axum::routing::put(replica_write::forwarded_member),
+        )
+    } else {
+        router
+    };
+    router.with_state(FdbS3 {
         writable,
         catalog,
         routes,

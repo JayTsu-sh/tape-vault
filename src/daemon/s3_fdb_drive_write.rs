@@ -18,7 +18,7 @@ async fn recall_write_volume<'a>(
     {
         if let Some(idle) = s
             .catalog
-            .idle_write_drive(serial, route, &drive.drive, pool.id)
+            .write_recall_drive(serial, route, &drive.drive, pool.id, false)
             .await
             .map_err(catalog_error)?
             && Some(idle.claim.node) != avoid_node
@@ -41,7 +41,7 @@ async fn recall_write_volume<'a>(
     let (volume, barcode) = loop {
         let page = s
             .catalog
-            .appendable_pool_volumes(serial, route, pool, after.as_deref())
+            .appendable_pool_volumes(serial, route, pool, after.as_deref(), None)
             .await
             .map_err(catalog_error)?;
         if let Some(found) = page.items.into_iter().find(|(volume, barcode)| {
@@ -65,6 +65,8 @@ async fn recall_write_volume<'a>(
         Some(WriteRecall {
             avoid_node,
             resume: None,
+            member: None,
+            rotate_writer: false,
         }),
     )
     .await?;

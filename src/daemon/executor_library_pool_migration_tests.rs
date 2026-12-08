@@ -61,14 +61,14 @@ impl OwnerFixture {
     }
 }
 
-fn start_owner(
+fn start_owner<P: DeviceProvider + 'static>(
     rt: &tokio::runtime::Runtime,
     root: &Path,
     catalog: &Arc<ManagedCatalog>,
     serial: &str,
     route: ActiveLibraryRoute,
     round: u64,
-    provider: impl FnOnce(Arc<Permission>) -> fdb_observations_fixture::Provider,
+    provider: impl FnOnce(Arc<Permission>) -> P,
 ) -> OwnerFixture {
     let permit = Arc::new(Permission::default());
     let status = fdb_observations_fixture::make_status(2, round, route.frozen_index);
@@ -2232,3 +2232,6 @@ fn verify_replica_archive(
     s3_server.abort();
     server.abort();
 }
+
+#[path = "executor_drive_replica_write_tests.rs"]
+mod drive_replica_write;

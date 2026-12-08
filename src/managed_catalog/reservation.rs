@@ -902,11 +902,8 @@ impl ManagedCatalog {
                             }
                             let debit = drive_write_owner::plan_space_debit(&tr, &intent).await?;
                             let archive_permit = if sealed_reclaim.is_none() {
-                                control::replicated_pools::archive::take_permit(
-                                    &tr,
-                                    &intent.request(),
-                                )
-                                .await?
+                                control::replicated_pools::archive::take_permit(&tr, &intent)
+                                    .await?
                             } else {
                                 None
                             };
@@ -1145,7 +1142,18 @@ impl ManagedCatalog {
                                         &cancellation_fingerprint(&intent),
                                     )
                                 } else {
-                                    Ok(PublishOutcome::RequestNotRegistered)
+                                    if recovery
+                                        && drive_write_owner::is_drive_epoch(intent.owner_epoch)
+                                        && control::replicated_pools::archive::recovered_member_at(
+                                            &tr,
+                                            &intent.request(),
+                                        )
+                                        .await?
+                                    {
+                                        Ok(PublishOutcome::AttemptDiscarded)
+                                    } else {
+                                        Ok(PublishOutcome::RequestNotRegistered)
+                                    }
                                 };
                             };
                             let (saved, permit) = decode(
@@ -1240,17 +1248,30 @@ impl ManagedCatalog {
                                     return Err(CatalogError::Corrupt("活动写前预约卷倒排缺失"));
                                 }
                             }
-                            let release =
-                                maintenance::release(&tr, intent.namespace, permit).await?;
-                            release.apply(&tr);
-                            tr.set(
-                                &op_key(
-                                    intent.namespace,
-                                    intent.request_epoch,
-                                    intent.operation_id,
-                                ),
-                                &requests::terminal_value(&cancellation_fingerprint(&intent), None),
-                            );
+                            let retry_archive = recovery
+                                && drive_write_owner::is_drive_epoch(intent.owner_epoch)
+                                && control::replicated_pools::archive::restore_permit(
+                                    &tr,
+                                    &intent.request(),
+                                    permit,
+                                )
+                                .await?;
+                            if !retry_archive {
+                                let release =
+                                    maintenance::release(&tr, intent.namespace, permit).await?;
+                                release.apply(&tr);
+                                tr.set(
+                                    &op_key(
+                                        intent.namespace,
+                                        intent.request_epoch,
+                                        intent.operation_id,
+                                    ),
+                                    &requests::terminal_value(
+                                        &cancellation_fingerprint(&intent),
+                                        None,
+                                    ),
+                                );
+                            }
                             if upgraded.is_some() {
                                 tr.clear(&requests::intent_key(&stub));
                                 tr.clear(&upgraded_key(&intent));
@@ -1261,7 +1282,11 @@ impl ManagedCatalog {
                             if reserved.is_some() {
                                 clear(&tr, &intent);
                             }
-                            Ok(PublishOutcome::RequestCancelled)
+                            Ok(if retry_archive {
+                                PublishOutcome::AttemptDiscarded
+                            } else {
+                                PublishOutcome::RequestCancelled
+                            })
                         }
                         .await,
                     )
