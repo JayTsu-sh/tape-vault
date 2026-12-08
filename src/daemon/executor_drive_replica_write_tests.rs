@@ -11,6 +11,7 @@ use std::sync::Condvar;
 const PAYLOAD: &[u8] = b"each member has the whole object";
 const REPLACEMENT: &[u8] = b"replacement is complete on each member";
 const SINGLE_DRIVE: &[u8] = b"same body on the sole available drive";
+const IMPORTED: &[u8] = b"body imported from the original LTFS index";
 
 struct NativeDevices {
     library: SimLibrary,
@@ -250,8 +251,15 @@ fn run_replica_writes(single: bool) {
         seed.insert_cartridge(SimCartridge::blank(tape, 128 << 20), 0)
             .unwrap();
         seed.load_into_drive(tape, 0).unwrap();
-        crate::ltfs::mkltfs::mkltfs(&seed.drive(0), &Default::default()).unwrap();
-        TapeDrive::new(&seed.drive(0)).unload().unwrap();
+        let drive = seed.drive(0);
+        crate::ltfs::mkltfs::mkltfs(&drive, &Default::default()).unwrap();
+        if single && index == 0 {
+            let mut volume = crate::ltfs::volume::LtfsVolume::mount(&drive).unwrap();
+            let mut input = IMPORTED;
+            volume.append_file("/imported", &mut input).unwrap();
+            volume.commit().unwrap();
+        }
+        TapeDrive::new(&drive).unload().unwrap();
         sim.insert_cartridge(seed.cartridge(tape).unwrap(), index)
             .unwrap();
     }
@@ -476,6 +484,39 @@ fn run_replica_writes(single: bool) {
         start_drive(&changer_runtime, &received, 13, route, 700);
         runtimes.push((changer_runtime, received));
         let (address, server) = start_http(router(handles.clone(), true, Default::default()));
+        let imported = rt
+            .block_on(catalog.replica_file(pool, "/imported", &routes))
+            .unwrap()
+            .unwrap();
+        assert_eq!(imported.copies.len(), 1);
+        let selection = &imported.copies[0];
+        let drive_owner = crate::managed_catalog::DriveReadOwner {
+            drive: "SIMDRV0000".into(),
+            claim: crate::managed_catalog::DriveReadClaim {
+                node: 10,
+                round: 700,
+            },
+            volume: rt
+                .block_on(catalog.replica_read_volume(selection, route))
+                .unwrap(),
+        };
+        let assert_no_layout = || {
+            let source = rt
+                .block_on(catalog.resolve_replica_read_on_drive(selection, route, &drive_owner))
+                .unwrap();
+            assert!(source.layout_binding().is_none());
+        };
+        assert_no_layout();
+        let (status, _, body) = rt.block_on(s3_request(
+            address,
+            "GET",
+            &format!("/replica-{pool}/imported"),
+            None,
+            b"",
+        ));
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(body, IMPORTED);
+        assert_no_layout();
         let serial_op = Uuid::new_v4();
         let result = rt.block_on(s3_request(
             address,

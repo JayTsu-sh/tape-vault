@@ -23,16 +23,15 @@ fn inventory_queries_join_fdb_assignments_without_device_io() {
         fdb_http::writer_router(
             f.catalog.clone(),
             routes,
-            libraries.clone(),
+            libraries,
             HashMap::from([(71, "127.0.0.1:1".into()), (72, "127.0.0.1:2".into())]),
             Default::default(),
         )
         .expect("FDB HTTP worker startup")
         .merge(tape_rs::daemon::gateway::control_router(
             config,
-            libraries,
-            ctx.clone(),
-            HashMap::new(),
+            BTreeMap::from([(f.serial.clone(), ctx.status.clone())]),
+            ctx.status.clone(),
         )),
     );
     let client = FdbClient::new([&server.address]).unwrap();

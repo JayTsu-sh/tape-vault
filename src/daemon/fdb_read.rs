@@ -876,10 +876,16 @@ impl ActiveMediaReader<'_> {
         if !matches!(target, ReadTarget::Published(_)) {
             self.check_device_owner()?;
         }
+        // Drive owners can verify the recorded index and read its extents, but
+        // cannot materialize or backfill a layout under the whole-library fence.
+        let drive_scoped = matches!(
+            target,
+            ReadTarget::LoadedDrive(..) | ReadTarget::Replica(_, Some(_))
+        );
         let Some(mut source) = target.resolve(self).await? else {
             return Ok(None);
         };
-        if !matches!(target, ReadTarget::LoadedDrive(..))
+        if !drive_scoped
             && (source.layout_binding().is_none() || source.needs_marker_upgrade())
             && !source.has_existing_snapshot()
         {
@@ -951,7 +957,7 @@ impl ActiveMediaReader<'_> {
                     &budget,
                 )?
             };
-            if matches!(target, ReadTarget::LoadedDrive(..)) {
+            if drive_scoped {
                 self.check_readable_for(authority).await?;
                 captured_plan = Some(VerifiedPhysicalPlan::from_recorded_capture(
                     &source,

@@ -1541,9 +1541,11 @@ fn run_libraries(
                     .map_err(|error| tape_rs::error::TapeError::Catalog(error.to_string()))?;
                 let control = gateway::control_router(
                     config.clone(),
-                    contexts.clone(),
-                    gateway.clone(),
-                    client_addrs.clone(),
+                    runtimes
+                        .iter()
+                        .map(|runtime| (runtime.id.clone(), runtime.status.clone()))
+                        .collect(),
+                    gateway.status.clone(),
                 );
                 if mode.writable {
                     tape_rs::daemon::fdb_http::serve_writer_with_drive_ha(
