@@ -185,12 +185,12 @@ async fn serve_connection(conn: tokio::net::TcpStream, app: Router, title_case: 
 }
 
 /// 许可随响应体一起存活，慢下载也计入并发上限。
-pub(super) struct LimitedBody {
+pub(super) struct LimitedBody<P = OwnedSemaphorePermit> {
     pub(super) body: Body,
-    pub(super) _permit: OwnedSemaphorePermit,
+    pub(super) _permit: P,
 }
 
-impl HttpBody for LimitedBody {
+impl<P: Unpin> HttpBody for LimitedBody<P> {
     type Data = Bytes;
     type Error = axum::Error;
 

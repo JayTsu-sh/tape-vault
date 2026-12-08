@@ -279,8 +279,11 @@ impl Worker {
         }) else {
             return Ok(None);
         };
-        // Consider a read-only eviction only after trying every empty drive.
-        for occupied in [false, true] {
+        // Try empty drives, then occupied read drives, then writers past the wait threshold.
+        for (occupied, allow_writer) in [(false, false), (true, false), (true, true)] {
+            if allow_writer && !recall.may_yield_writer() {
+                break;
+            }
             for row in inventory
                 .iter()
                 .filter(|row| row.full == occupied && !row.exception && !row.disabled)
@@ -330,6 +333,7 @@ impl Worker {
                             source: source.address,
                             destination: row.address,
                             loaded: loading,
+                            other_drives: if allow_writer { &self.drives } else { &[] },
                         },
                     )
                     .await

@@ -58,6 +58,34 @@ impl Worker {
         Ok(())
     }
 
+    pub(super) async fn verify_writer_boundary(
+        &self,
+        active: &ActiveDrive,
+        epoch: u64,
+        id: uuid::Uuid,
+    ) -> Result<ActiveIndexIdentity> {
+        let control = &self.control;
+        let key = active.claim.reservation();
+        let checked = Guard::new(&active.device, || {
+            futures_executor::block_on(control.catalog.require_loaded_writer(
+                &control.serial,
+                control.route,
+                epoch,
+                id,
+            ))
+            .map_err(catalog)?;
+            reservation::verify_holder(&active.device, key)
+        });
+        // S4 made the DP construct durable. Mount verifies the complete tail
+        // and exact construct again. IP may lag; a new checkpoint here would
+        // be another media write without an upload or recovery intent.
+        let mut volume = LtfsVolume::mount(&checked)?;
+        volume.set_reservation_guard(Some(key));
+        let index = volume.verified_committed_index_construct()?.into();
+        checked.verify_proof()?;
+        Ok(index)
+    }
+
     pub(super) async fn claim_writer(
         &self,
         active: &mut ActiveDrive,
@@ -85,6 +113,108 @@ impl Worker {
         Ok(epoch)
     }
 
+    pub(super) fn defer_upload(
+        &self,
+        request: &ActiveFileRequest,
+        volume: uuid::Uuid,
+    ) -> ReadError {
+        match super::super::drive_upload_spool::defer(self.files.spool_dir(), request, volume) {
+            Ok(()) => ReadError::Deferred,
+            Err(error) => ReadError::Lost(format!("无法保存原上传等待记录：{error}")),
+        }
+    }
+
+    pub(super) async fn resume_deferred(
+        &self,
+        active: &mut ActiveDrive,
+        permit: &Permission,
+        queued: super::super::drive_upload_spool::DeferredUpload,
+    ) -> std::result::Result<(), ReadError> {
+        use crate::managed_catalog::{RecallRequest, WriteRecall};
+        let control = &self.control;
+        let request = &queued.request;
+        let pool = request
+            .pool_id
+            .ok_or_else(|| ReadError::Failed("原上传缺少目标池".into()))?;
+        if request.library_serial != control.serial
+            || request.namespace != control.route.route.namespace
+        {
+            return Err(ReadError::Failed("原上传与本节点暂存范围不符".into()));
+        }
+        if active
+            .owner
+            .as_ref()
+            .is_none_or(|owner| owner.volume != queued.volume)
+        {
+            // Give the loaded cold reads a chance to leave the drive queue before
+            // requesting the original write volume on this spool's node.
+            if active.writer.is_some()
+                || active
+                    .recalled_at
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+            {
+                return Err(ReadError::Deferred);
+            }
+            let expires_unix_ms = std::time::SystemTime::UNIX_EPOCH
+                .elapsed()
+                .ok()
+                .and_then(|now| {
+                    u64::try_from(now.saturating_add(Duration::from_secs(30)).as_millis()).ok()
+                })
+                .ok_or_else(|| ReadError::Busy("系统时间超出范围".into()))?;
+            control
+                .catalog
+                .request_drive_recall(
+                    &control.serial,
+                    control.route,
+                    &RecallRequest {
+                        id: request.operation_id,
+                        pool,
+                        volume: queued.volume,
+                        expires_unix_ms,
+                        yield_after_unix_ms: None,
+                        write: Some(WriteRecall {
+                            avoid_node: None,
+                            resume: Some((self.drive.clone(), self.node)),
+                        }),
+                    },
+                    &[&self.drive],
+                )
+                .await
+                .map_err(|e| ReadError::Busy(e.to_string()))?;
+            return Ok(());
+        }
+        if control
+            .catalog
+            .active_file_attempt(request, control.route)
+            .await
+            .map_err(|error| ReadError::Busy(error.to_string()))?
+            .is_some()
+        {
+            // A previous physical attempt must be reconciled by its owner.
+            return Err(ReadError::Lost("原上传已有持久化写带记录，等待恢复".into()));
+        }
+        self.claim_writer(active, permit, active.claim.round, queued.volume)
+            .await?;
+        let file = std::fs::File::open(&queued.body)
+            .map_err(|error| ReadError::Failed(error.to_string()))?;
+        let (reply, result) = mpsc::channel();
+        self.write_loaded(
+            active,
+            permit,
+            vec![QueuedWrite {
+                request: queued.request,
+                file,
+                reply,
+            }],
+        )
+        .await;
+        result
+            .try_recv()
+            .map_err(|error| ReadError::Failed(error.to_string()))?
+            .map(|_| ())
+    }
+
     pub(super) async fn write_loaded(
         &self,
         active: &mut ActiveDrive,
@@ -93,6 +223,22 @@ impl Worker {
     ) -> Option<String> {
         let mut pending = VecDeque::from(writes);
         while let Some(first) = pending.pop_front() {
+            let before = active
+                .writer
+                .zip(active.owner.as_ref().map(|owner| owner.volume));
+            if let Err(error) = self.recall(active, permit).await {
+                log::debug!("驱动器 {} 冷读让位检查未完成：{error}", self.drive);
+            }
+            if let Some((epoch, volume)) = before
+                && active.writer != Some(epoch)
+            {
+                for write in std::iter::once(first).chain(pending) {
+                    let _ = write
+                        .reply
+                        .send(Err(self.defer_upload(&write.request, volume)));
+                }
+                return None;
+            }
             let mut group = vec![first];
             // Implicit S3 parent plans use the single-object checkpoint.
             if group[0].request.parent_path.as_slice() == b"/" {
@@ -116,9 +262,11 @@ impl Worker {
                     }
                     if let ReadError::Lost(reason) = &error {
                         for write in pending {
-                            let _ = write
-                                .reply
-                                .send(Err(ReadError::Busy("驱动器等待接管恢复".into())));
+                            let result = active.owner.as_ref().map_or_else(
+                                || ReadError::Busy("驱动器等待接管恢复".into()),
+                                |owner| self.defer_upload(&write.request, owner.volume),
+                            );
+                            let _ = write.reply.send(Err(result));
                         }
                         return Some(reason.clone());
                     }

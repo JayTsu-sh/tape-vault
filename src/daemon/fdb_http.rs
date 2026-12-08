@@ -788,7 +788,11 @@ fn content_scope(request: &Request) -> Result<(String, String, Option<String>), 
     Ok((path, pool, range))
 }
 
-fn held_file(file: std::fs::File, range: Option<&str>, permit: OwnedSemaphorePermit) -> Response {
+fn held_file<P: Send + Unpin + 'static>(
+    file: std::fs::File,
+    range: Option<&str>,
+    permit: P,
+) -> Response {
     let mut response = Response::new(Body::empty());
     if let Err(error) = http::respond_file(&mut response, file, range) {
         return reply(
@@ -945,13 +949,12 @@ pub(super) async fn read_content(
     read_completion(timeout, pending, range).await
 }
 
-pub(super) async fn read_loaded_content(
+pub(super) async fn read_loaded_content<P: Send + Unpin + 'static>(
     drive: Arc<HttpContext>,
     owner: crate::managed_catalog::DriveReadOwner,
-    path: String,
-    pool: uuid::Uuid,
+    target: super::executor::LoadedRead,
     range: Option<String>,
-    permit: OwnedSemaphorePermit,
+    permit: P,
 ) -> Response {
     let timeout = drive.wait_timeout;
     let pending = tokio::task::spawn_blocking(move || {
@@ -963,8 +966,7 @@ pub(super) async fn read_loaded_content(
             .send(ExecRequest::ReadLoadedDrive {
                 round: owner.claim.round,
                 volume: owner.volume,
-                path,
-                pool,
+                target,
                 reply,
             })
             .map_err(|_| ReadError::Busy("驱动器执行线程已停止".into()))
@@ -978,12 +980,9 @@ pub(super) async fn read_loaded_content(
     read_completion(timeout, pending, range).await
 }
 
-async fn read_completion(
+async fn read_completion<P: Send + Unpin + 'static>(
     timeout: std::time::Duration,
-    pending: tokio::task::JoinHandle<(
-        std::result::Result<std::fs::File, ReadError>,
-        OwnedSemaphorePermit,
-    )>,
+    pending: tokio::task::JoinHandle<(std::result::Result<std::fs::File, ReadError>, P)>,
     range: Option<String>,
 ) -> Response {
     match tokio::time::timeout(timeout, pending).await {

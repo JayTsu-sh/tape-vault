@@ -596,10 +596,19 @@ impl ReadHttpServer {
         extra: Option<&str>,
         body: &[u8],
     ) -> (u16, String, Vec<u8>) {
+        self.request_body_with_timeout(method, path, extra, body, Duration::from_secs(15))
+    }
+
+    fn request_body_with_timeout(
+        &self,
+        method: &str,
+        path: &str,
+        extra: Option<&str>,
+        body: &[u8],
+        timeout: Duration,
+    ) -> (u16, String, Vec<u8>) {
         let mut stream = std::net::TcpStream::connect(&self.address).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(15)))
-            .unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
         write!(
             stream,
             "{method} {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n{}\r\n",

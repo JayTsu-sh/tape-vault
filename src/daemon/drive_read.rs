@@ -11,7 +11,7 @@ use crate::scsi::reservation::{self, FenceOutcome};
 use crate::scsi::transport::{TapeTransport, retry_unit_attention};
 use crate::tape::commands::TapeDrive;
 
-use super::executor::{ExecEvent, ExecRequest, FdbOwnerControl, ReadError};
+use super::executor::{ExecEvent, ExecRequest, FdbOwnerControl, LoadedRead, ReadError};
 use super::fdb_read::ActiveMediaReader;
 use super::files::FileService;
 use super::http::HttpContext;
@@ -110,6 +110,8 @@ struct ActiveDrive {
     owner: Option<DriveReadOwner>,
     writer: Option<u64>,
     session: Option<VolumeSession>,
+    yielded: Option<(u64, uuid::Uuid)>,
+    recalled_at: Option<Instant>,
 }
 
 pub(super) fn catalog(error: crate::managed_catalog::CatalogError) -> TapeError {
@@ -160,6 +162,8 @@ impl Worker {
             owner: None,
             writer: None,
             session: None,
+            yielded: None,
+            recalled_at: None,
         })
     }
 
@@ -245,6 +249,13 @@ impl Worker {
                 false,
             )
             .await?;
+        if let Some(epoch) = active.writer {
+            control
+                .catalog
+                .confirm_recovered_writer(&control.serial, control.route, epoch, owner.volume)
+                .await
+                .map_err(catalog)?;
+        }
         Ok(Some(owner))
     }
 
@@ -310,21 +321,32 @@ impl Worker {
                 if read_label_only(&active.device)?.volume_uuid != owner.volume {
                     return Err(unavailable("退带前实际 LTFS 卷身份不匹配"));
                 }
+                let index = match eviction.writer_epoch {
+                    Some(epoch) if active.writer == Some(epoch) => Some(
+                        self.verify_writer_boundary(active, epoch, owner.volume)
+                            .await?,
+                    ),
+                    Some(_) => return Err(unavailable("写驱尚未恢复原会话")),
+                    None => None,
+                };
                 let next = RecallPhase::Unthreading { plan: plan.clone() };
                 if control
                     .catalog
-                    .advance_drive_recall(
+                    .start_recall_unthreading(
                         &control.serial,
                         control.route,
                         active.claim,
                         &recall,
                         &next,
+                        index,
                     )
                     .await
                     .map_err(catalog)?
                 {
                     // The drive worker serializes reads and this checkpoint excludes new ones.
                     active.owner = None;
+                    active.session = None;
+                    active.yielded = active.writer.take().map(|epoch| (epoch, eviction.volume));
                     reservation::verify_holder(&active.device, active.claim.reservation())?;
                     TapeDrive::new(&active.device).set_threaded_once(false)?;
                     if let Some(persisted) = control
@@ -434,6 +456,7 @@ impl Worker {
                     .await
                     .map_err(catalog)?;
                 active.owner = Some(owner);
+                active.recalled_at = Some(Instant::now());
             }
             _ => {}
         }
@@ -472,6 +495,7 @@ impl Worker {
         let mut active: Option<ActiveDrive> = None;
         let mut shutdown = None;
         let mut deferred = None;
+        let mut stopped_writer = None;
         let mut last_spool_sweep = Instant::now();
         let mut spools = super::drive_upload_spool::SpoolSweep::default();
         loop {
@@ -489,19 +513,38 @@ impl Worker {
                     {
                         log::debug!("驱动器 {} 冷读检查未完成：{error}", self.drive);
                     }
-                    if last_spool_sweep.elapsed() >= Duration::from_secs(5) {
+                    if last_spool_sweep.elapsed() >= Duration::from_secs(1) {
                         last_spool_sweep = Instant::now();
-                        let _ = runtime.block_on(async {
+                        let queued = runtime.block_on(async {
                             tokio::time::timeout(
                                 Duration::from_millis(200),
-                                spools.settle(
+                                spools.scan(
                                     &self.control.catalog,
                                     self.control.route,
                                     self.files.spool_dir(),
                                 ),
                             )
                             .await
+                            .ok()
+                            .flatten()
                         });
+                        if let Some(((drive, permit), queued)) =
+                            active.as_mut().zip(permission.as_deref()).zip(queued)
+                            && permit.allows(drive.claim.round, Phase::Serving)
+                        {
+                            let round = drive.claim.round;
+                            match runtime.block_on(self.resume_deferred(drive, permit, queued)) {
+                                Ok(()) => {}
+                                Err(ReadError::Lost(reason)) => {
+                                    active = None;
+                                    permit.close(round);
+                                    self.event(ExecEvent::Lost { round, reason });
+                                }
+                                Err(error) => {
+                                    log::debug!("驱动器 {} 延后写入：{error}", self.drive)
+                                }
+                            }
+                        }
                     }
                     continue;
                 }
@@ -606,14 +649,31 @@ impl Worker {
                             .as_mut()
                             .zip(permission.as_deref())
                             .filter(|(drive, permit)| {
-                                drive.claim.round == round
-                                    && drive.writer == Some(epoch)
-                                    && permit.allows(round, Phase::Serving)
+                                drive.claim.round == round && permit.allows(round, Phase::Serving)
                             })
                     else {
-                        let _ = reply.send(Err(ReadError::Busy("写驱的目标或许可已改变".into())));
+                        let result = match stopped_writer {
+                            Some((old_round, old_epoch, volume))
+                                if (old_round, old_epoch) == (round, epoch) =>
+                            {
+                                self.defer_upload(&intent, volume)
+                            }
+                            _ => ReadError::Busy("写驱的目标或许可已改变".into()),
+                        };
+                        let _ = reply.send(Err(result));
                         continue;
                     };
+                    if drive.writer != Some(epoch) {
+                        let result = drive
+                            .yielded
+                            .filter(|(prior, _)| *prior == epoch)
+                            .map_or_else(
+                                || ReadError::Busy("写驱的目标或许可已改变".into()),
+                                |(_, volume)| self.defer_upload(&intent, volume),
+                            );
+                        let _ = reply.send(Err(result));
+                        continue;
+                    }
                     use super::executor::fdb_write_queue::{QueuedWrite, collect_for};
                     let writes = collect_for(
                         QueuedWrite {
@@ -626,8 +686,13 @@ impl Worker {
                         self.files.policy(),
                         Some((round, epoch)),
                     );
+                    let binding = drive
+                        .owner
+                        .as_ref()
+                        .map(|owner| (round, epoch, owner.volume));
                     if let Some(reason) = runtime.block_on(self.write_loaded(drive, permit, writes))
                     {
+                        stopped_writer = binding;
                         permit.close(round);
                         active = None;
                         self.event(ExecEvent::Lost { round, reason });
@@ -636,8 +701,7 @@ impl Worker {
                 ExecRequest::ReadLoadedDrive {
                     round,
                     volume,
-                    pool,
-                    path,
+                    target,
                     reply,
                 } => {
                     let result = (|| {
@@ -653,13 +717,20 @@ impl Worker {
                         let _activity = permit
                             .begin_device_activity(round)
                             .map_err(|e| ReadError::Busy(e.to_string()))?;
-                        let result =
-                            runtime.block_on(self.reader(drive, permit).read_loaded_drive(
-                                owner,
-                                path.as_bytes(),
-                                pool,
-                                self.files.spool_dir(),
-                            ));
+                        let result = runtime.block_on(async {
+                            let reader = self.reader(drive, permit);
+                            let spool = self.files.spool_dir();
+                            match &target {
+                                LoadedRead::File { path, pool } => {
+                                    reader
+                                        .read_loaded_drive(owner, path.as_bytes(), *pool, spool)
+                                        .await
+                                }
+                                LoadedRead::Replica(selection) => {
+                                    reader.read_loaded_replica(owner, selection, spool).await
+                                }
+                            }
+                        });
                         result
                             .map_err(|error| match error {
                                 TapeError::LocalCapacity { .. } | TapeError::LocalSpace { .. } => {
@@ -689,6 +760,13 @@ impl Worker {
                         .is_some_and(|a| round.is_none_or(|r| r == a.claim.round))
                         && let (Some(permit), Some(drive)) = (&permission, active.take())
                     {
+                        if let Some((epoch, volume)) = drive
+                            .writer
+                            .zip(drive.owner.map(|o| o.volume))
+                            .or(drive.yielded)
+                        {
+                            stopped_writer = Some((drive.claim.round, epoch, volume));
+                        }
                         permit.close(drive.claim.round);
                     }
                 }

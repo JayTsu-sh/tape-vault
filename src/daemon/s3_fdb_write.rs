@@ -784,7 +784,11 @@ pub(super) async fn put(
             version
         }
         Err(err) => {
-            let mut outcome = "结果未确认";
+            let mut outcome = if err == ReadError::Deferred {
+                "等待原目标卷重新装载"
+            } else {
+                "结果未确认"
+            };
             if created_parents && matches!(err, ReadError::Failed(_) | ReadError::Busy(_)) {
                 match s
                     .catalog
@@ -815,11 +819,10 @@ pub(super) async fn put(
     if let Some(((prefix, _, _), (_, dirs))) = nested.as_ref().zip(plan) {
         prefix.published(dirs);
     }
-    if let Err(error) = owner.check(s, serial).await {
-        return match original_wire {
-            Some(identity) => Ok(with_upload_identity(error.response(false), identity)),
-            None => Err(error),
-        };
+    // A loaded drive's reply already proves the original immutable FDB
+    // receipt. The drive can start a recall immediately after issuing it.
+    if owner.loaded.is_none() {
+        owner.check(s, serial).await?;
     }
     let mut response = xml_response(200, "", true);
     response.headers_mut().insert(

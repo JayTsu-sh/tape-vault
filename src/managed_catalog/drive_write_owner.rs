@@ -10,6 +10,8 @@ struct Writer {
     drive: String,
     claim: DriveReadClaim,
     epoch: u64,
+    #[serde(default)]
+    recovering: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     space: Option<WriteSpace>,
 }
@@ -99,6 +101,59 @@ pub(super) fn is_drive_epoch(epoch: u64) -> bool {
 
 pub(super) async fn volume_has_writer(tr: &Transaction, ns: Uuid, volume: Uuid) -> Result<bool> {
     Ok(writer_at(tr, ns, volume).await?.is_some())
+}
+
+pub(super) async fn eviction_epoch_at(
+    tr: &Transaction,
+    ns: Uuid,
+    owner: &DriveReadOwner,
+) -> Result<Option<u64>> {
+    match writer_at(tr, ns, owner.volume).await? {
+        Some(writer)
+            if writer.drive == owner.drive && writer.claim == owner.claim && !writer.recovering =>
+        {
+            Ok(Some(writer.epoch))
+        }
+        Some(_) => Err(CatalogError::OwnerFenced),
+        None => Ok(None),
+    }
+}
+
+pub(super) async fn require_settled_eviction(
+    tr: &Transaction,
+    serial: &str,
+    volume: Uuid,
+    index: ActiveIndexIdentity,
+) -> Result<()> {
+    let (_, current) = active_volume::observed_at(tr, serial, volume).await?;
+    let next = current
+        .generation
+        .checked_add(1)
+        .ok_or(CatalogError::Corrupt("卷代次溢出"))?;
+    if current != index || active_volume::recovery_active(tr, volume).await? {
+        return Err(CatalogError::Incomplete);
+    }
+    // Completed history is compacted. An open batch, including a published
+    // batch with unfinished finalization, still owns its header or reservations.
+    for generation in [current.generation, next] {
+        if !reservation::volume_reservations_empty(tr, volume, generation).await?
+            || tr
+                .get(&active_batch::batch_key(volume, generation), false)
+                .await?
+                .is_some()
+            || tr
+                .get(&active_batch::prepared_batch_key(volume, generation), false)
+                .await?
+                .is_some()
+        {
+            return Err(CatalogError::Incomplete);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn retire_evicted_writer(tr: &Transaction, ns: Uuid, volume: Uuid) {
+    tr.clear(&key(ns, volume));
 }
 
 async fn check_loaded(
@@ -306,6 +361,31 @@ pub(crate) struct IdleWriteDrive {
     pub(crate) densities: u16,
 }
 
+async fn recall_reserves_drive(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    drive: &str,
+) -> Result<bool> {
+    let recall = super::drive_read_owner::recall::pending(tr, ns, serial).await?;
+    Ok(recall.is_some_and(|recall| {
+        (!recall.unstarted() || !recall.expired())
+            && (recall
+                .phase
+                .plan()
+                .is_some_and(|plan| plan.drive == drive && plan.eviction.is_some())
+                || recall
+                    .write
+                    .as_ref()
+                    .and_then(|write| write.resume.as_ref())
+                    .is_some_and(|(resume_drive, _)| resume_drive == drive))
+    }))
+}
+
+fn write_window_open(at: Option<u64>) -> bool {
+    at.is_none_or(super::drive_read_owner::recall::deadline_reached)
+}
+
 impl ManagedCatalog {
     pub(crate) async fn idle_write_drive(
         &self,
@@ -396,12 +476,16 @@ impl ManagedCatalog {
             claim,
             phase: Phase::Reading { volume },
             write_densities,
+            write_after_unix_ms,
             ..
         }) = current(&tr, &owner_key(ns, serial, drive)).await?
         else {
             return Ok(None);
         };
-        if write_densities == 0 {
+        if write_densities == 0
+            || !write_window_open(write_after_unix_ms)
+            || recall_reserves_drive(&tr, ns, serial, drive).await?
+        {
             return Ok(None);
         }
         let owner = DriveReadOwner {
@@ -426,10 +510,9 @@ impl ManagedCatalog {
         let pending = !reservation::volume_reservations_empty(&tr, volume, next).await?
             || !reservation::volume_reservations_empty(&tr, volume, current.generation).await?;
         let writer = writer_at(&tr, ns, volume).await?;
-        if writer
-            .as_ref()
-            .is_some_and(|writer| writer.drive != drive || writer.claim != claim)
-        {
+        if writer.as_ref().is_some_and(|writer| {
+            writer.drive != drive || writer.claim != claim || writer.recovering
+        }) {
             return Ok(None);
         }
         Ok(Some(LoadedWriteCandidate {
@@ -439,6 +522,31 @@ impl ManagedCatalog {
             bound: writer.is_some(),
             densities: write_densities,
         }))
+    }
+
+    pub(crate) async fn confirm_recovered_writer(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        volume: Uuid,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = require_for_route(&tr, serial, route, epoch, volume).await?;
+                        let mut writer = writer_at(&tr, ns, volume)
+                            .await?
+                            .filter(|writer| writer.epoch == epoch)
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        writer.recovering = false;
+                        store_writer(&tr, ns, volume, &writer)
+                    }
+                    .await,
+                )
+            })
+            .await?
     }
 
     /// Only the actor that fenced this drive may claim it. Takeover may
@@ -455,7 +563,8 @@ impl ManagedCatalog {
                     async {
                         let ns = read_namespace(&tr, serial, route).await?;
                         check_loaded(&tr, ns, serial, owner).await?;
-                        if let Some(previous) = writer_at(&tr, ns, owner.volume).await? {
+                        let previous = writer_at(&tr, ns, owner.volume).await?;
+                        if let Some(previous) = &previous {
                             if previous.drive != owner.drive {
                                 return Err(CatalogError::OwnerFenced);
                             }
@@ -463,15 +572,23 @@ impl ManagedCatalog {
                                 return Ok(previous.epoch);
                             }
                         }
+                        let record = current(&tr, &owner_key(ns, serial, &owner.drive))
+                            .await?
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        if !write_window_open(record.write_after_unix_ms)
+                            || recall_reserves_drive(&tr, ns, serial, &owner.drive).await?
+                        {
+                            return Err(CatalogError::PoolBusy);
+                        }
                         let counter = [PREFIX, b"drive-write-epoch/1/", ns.as_bytes()].concat();
-                        let previous = match tr.get(&counter, false).await? {
+                        let last_epoch = match tr.get(&counter, false).await? {
                             Some(raw) if raw.len() == 8 && read_u64(&raw) > DRIVE_EPOCH => {
                                 read_u64(&raw)
                             }
                             Some(_) => return Err(CatalogError::Corrupt("写驱目录代次计数损坏")),
                             None => DRIVE_EPOCH,
                         };
-                        let epoch = previous
+                        let epoch = last_epoch
                             .checked_add(1)
                             .ok_or(CatalogError::Invalid("写驱目录代次溢出"))?;
                         tr.set(&counter, &epoch.to_be_bytes());
@@ -483,6 +600,7 @@ impl ManagedCatalog {
                                 drive: owner.drive.clone(),
                                 claim: owner.claim,
                                 epoch,
+                                recovering: previous.is_some(),
                                 space: None,
                             },
                         )?;

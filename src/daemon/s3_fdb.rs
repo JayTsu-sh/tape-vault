@@ -985,19 +985,27 @@ async fn wait_for_recall<'a>(
         .map(|d| d.drive.as_str())
         .collect();
     let id = Uuid::new_v4();
-    let expires_unix_ms = u64::try_from(
-        std::time::SystemTime::UNIX_EPOCH
-            .elapsed()
-            .map_err(|_| unavailable("系统时间不可用"))?
-            .saturating_add(s.gateway.wait_timeout)
-            .as_millis(),
-    )
-    .map_err(|_| unavailable("系统时间超出范围"))?;
+    let now = std::time::SystemTime::UNIX_EPOCH
+        .elapsed()
+        .map_err(|_| unavailable("系统时间不可用"))?;
+    let deadline = |delay| {
+        u64::try_from(now.saturating_add(delay).as_millis())
+            .map_err(|_| unavailable("系统时间超出范围"))
+    };
+    let expires_unix_ms = deadline(s.gateway.wait_timeout)?;
+    let yield_after_unix_ms = if write.is_none() && s.drive_writes {
+        // A scheduling threshold, leaving time to dispatch a change within this GET's budget.
+        let at = deadline((s.gateway.wait_timeout / 2).min(Duration::from_secs(5)))?;
+        (at < expires_unix_ms).then_some(at)
+    } else {
+        None
+    };
     let recall = RecallRequest {
         id,
         pool,
         volume,
         expires_unix_ms,
+        yield_after_unix_ms,
         write,
     };
     let mut pending = None;
@@ -1039,6 +1047,25 @@ async fn wait_for_recall<'a>(
     }
 }
 
+fn ready_drive_node(drive: &LoadedDriveReader, owner: &DriveReadOwner) -> S3Result<u64> {
+    let status = drive
+        .context
+        .status
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if status.shutting_down
+        || status.catalog_pending
+        || !status.executor_ready
+        || status.executor.as_ref().is_none_or(|e| {
+            !e.fenced || e.node != u64::from(owner.claim.node) || e.round != owner.claim.round
+        })
+    {
+        return Err(unavailable("目标驱动器 owner 正在恢复"));
+    }
+    Ok(status.id)
+}
+
 async fn dispatch_loaded(
     s: &FdbS3,
     serial: &str,
@@ -1061,21 +1088,7 @@ async fn dispatch_loaded(
     } else {
         return Err(unavailable("目标卷尚未在可用驱动器中装载"));
     };
-    let status = drive
-        .context
-        .status
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    if status.shutting_down
-        || status.catalog_pending
-        || !status.executor_ready
-        || status.executor.as_ref().is_none_or(|e| {
-            !e.fenced || e.node != u64::from(owner.claim.node) || e.round != owner.claim.round
-        })
-    {
-        return Err(unavailable("目标驱动器 owner 正在恢复"));
-    }
+    let local = ready_drive_node(drive, &owner)?;
     let expected = owner.claim.round.to_string();
     if request.headers().contains_key("x-tapers-forwarded")
         && request
@@ -1085,7 +1098,7 @@ async fn dispatch_loaded(
     {
         return Err(unavailable("转发期间驱动器 owner 已变化"));
     }
-    if status.id != u64::from(owner.claim.node) {
+    if local != u64::from(owner.claim.node) {
         if request.headers().contains_key("x-tapers-forwarded") {
             return Err(unavailable("目标驱动器 owner 已变化"));
         }
@@ -1221,8 +1234,10 @@ async fn get(
                 super::super::fdb_http::read_loaded_content(
                     drive.context.clone(),
                     owner.clone(),
-                    path.into(),
-                    pool,
+                    crate::daemon::executor::LoadedRead::File {
+                        path: path.into(),
+                        pool,
+                    },
                     range.map(str::to_owned),
                     permit,
                 )

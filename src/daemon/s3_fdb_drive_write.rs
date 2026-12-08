@@ -57,8 +57,17 @@ async fn recall_write_volume<'a>(
             return Ok(None);
         }
     };
-    let (drive, owner) =
-        wait_for_recall(s, serial, pool.id, volume, Some(WriteRecall { avoid_node })).await?;
+    let (drive, owner) = wait_for_recall(
+        s,
+        serial,
+        pool.id,
+        volume,
+        Some(WriteRecall {
+            avoid_node,
+            resume: None,
+        }),
+    )
+    .await?;
     if Some(owner.claim.node) == avoid_node {
         return Ok(None);
     }

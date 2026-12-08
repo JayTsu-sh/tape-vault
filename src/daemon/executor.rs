@@ -239,8 +239,7 @@ pub enum ExecRequest {
     ReadLoadedDrive {
         round: u64,
         volume: uuid::Uuid,
-        pool: uuid::Uuid,
-        path: String,
+        target: LoadedRead,
         reply: Sender<std::result::Result<std::fs::File, ReadError>>,
     },
     /// 已解析的池/驱动作用域，内部请求只能是 Read、ReadTo 或 Sync。
@@ -269,10 +268,19 @@ pub enum ExecRequest {
     Shutdown { done: Option<Sender<()>> },
 }
 
+#[cfg(feature = "fdb")]
+#[derive(Debug)]
+pub enum LoadedRead {
+    File { path: String, pool: uuid::Uuid },
+    Replica(Box<crate::managed_catalog::ReplicaRead>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadError {
     /// 此刻读不了，稍后重试即可：只有一个驱动器且写入侧正忙，或换带尚未完成。
     Busy(String),
+    /// This upload is staged and will resume on its original volume.
+    Deferred,
     Failed(String),
     /// 读取期间失去设备所有权，必须先终止本轮再交给客户端换节点。
     Lost(String),
@@ -293,6 +301,7 @@ impl std::fmt::Display for ReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ReadError::Busy(s) => write!(f, "稍后重试: {}", s),
+            ReadError::Deferred => write!(f, "原上传等待目标卷重新装载"),
             ReadError::Failed(s) | ReadError::Lost(s) => write!(f, "{}", s),
         }
     }

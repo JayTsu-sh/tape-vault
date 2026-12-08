@@ -86,6 +86,8 @@ pub(super) struct Record {
     pub(super) densities: u16,
     #[serde(default, skip_serializing_if = "zero_densities")]
     pub(super) write_densities: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) write_after_unix_ms: Option<u64>,
 }
 
 fn zero_densities(value: &u16) -> bool {
@@ -183,7 +185,7 @@ pub(super) async fn require_volume(
     Ok(())
 }
 
-pub(super) async fn require_at(
+pub(in crate::managed_catalog) async fn require_at(
     tr: &Transaction,
     serial: &str,
     route: ActiveLibraryRoute,
@@ -285,6 +287,7 @@ impl ManagedCatalog {
                                 phase: Phase::Fencing { prior },
                                 densities: 0,
                                 write_densities: 0,
+                                write_after_unix_ms: None,
                             },
                         )?;
                         Ok(prior)

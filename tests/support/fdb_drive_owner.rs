@@ -33,6 +33,8 @@ struct Writes {
     progress: Condvar,
     lose_s4_reply: AtomicBool,
     lost_http_ack: Mutex<Option<String>>,
+    released: Mutex<u8>,
+    release: Condvar,
     fdb: Option<Pid>,
     fdb_paused: AtomicBool,
     mutations_while_paused: AtomicUsize,
@@ -82,12 +84,30 @@ impl Writes {
                 | b"fdb-fault"
                 | b"name-race"
                 | b"published-body"
+                | b"yield-a"
+                | b"yield-b"
+                | b"postponed"
         ) {
             return Ok(());
         }
         let mut arrival = self.arrival.lock().unwrap();
         arrival.push((node, drive, body.to_vec()));
         self.progress.notify_all();
+        if matches!(body, b"yield-a" | b"yield-b") {
+            drop(arrival);
+            let (_released, timeout) = self
+                .release
+                .wait_timeout_while(
+                    self.released.lock().unwrap(),
+                    Duration::from_secs(15),
+                    |released| *released & (1 << drive) == 0,
+                )
+                .unwrap();
+            if timeout.timed_out() {
+                return Err(TapeError::NotReady("模拟写带未获放行".into()));
+            }
+            return Ok(());
+        }
         if body == b"fdb-fault" {
             let pid = self.fdb.expect("隔离 FDB PID");
             kill(pid, Signal::SIGSTOP).unwrap();
@@ -263,6 +283,8 @@ enum Scenario {
     WriteLoaded,
     WriteParallel,
     WriteCold,
+    WriteYield,
+    WriteYieldFault,
     WriteRecovery,
     WriteFdbFault,
     Cold,
@@ -276,6 +298,8 @@ impl Scenario {
             Self::WriteLoaded
                 | Self::WriteParallel
                 | Self::WriteCold
+                | Self::WriteYield
+                | Self::WriteYieldFault
                 | Self::WriteRecovery
                 | Self::WriteFdbFault
         )
@@ -390,11 +414,27 @@ fn s3_cold_get_recovers_original_move_after_changer_takeover() {
     run_drive_reads(Scenario::ChangerFailover);
 }
 
+#[test]
+#[ignore = "需要隔离 FDB"]
+fn s3_cold_get_yields_one_writer_at_batch_boundary() {
+    run_drive_reads(Scenario::WriteYield);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB"]
+fn s3_cold_get_waits_for_original_writer_recovery() {
+    run_drive_reads(Scenario::WriteYieldFault);
+}
+
 fn run_drive_reads(scenario: Scenario) {
     let _ = env_logger::builder().is_test(true).try_init();
     let cold = matches!(
         scenario,
-        Scenario::Cold | Scenario::ChangerFailover | Scenario::WriteCold
+        Scenario::Cold
+            | Scenario::ChangerFailover
+            | Scenario::WriteCold
+            | Scenario::WriteYield
+            | Scenario::WriteYieldFault
     );
     let cluster = std::env::var("FDB_TEST_CLUSTER").expect("需要隔离 FDB");
     let isolated_fdb =
@@ -404,7 +444,13 @@ fn run_drive_reads(scenario: Scenario) {
         .enable_all()
         .build()
         .unwrap();
-    let f = rt.block_on(fixture(&cluster));
+    let write_yield = matches!(scenario, Scenario::WriteYield | Scenario::WriteYieldFault);
+    let f = rt.block_on(fixture_with_pool_layout(
+        &cluster,
+        &[],
+        None,
+        usize::from(!write_yield),
+    ));
     if cold {
         for drive in 0..2 {
             f.library.set_drive_densities(drive, vec![(0x5e, true)]);
@@ -421,6 +467,19 @@ fn run_drive_reads(scenario: Scenario) {
         f.library.load_into_drive(BARCODES[1], 1).unwrap();
     } else if scenario == Scenario::WriteCold {
         f.library.load_into_drive(BARCODES[0], 0).unwrap();
+    } else if matches!(scenario, Scenario::WriteYield | Scenario::WriteYieldFault) {
+        use tape_rs::changer::commands::MediumChanger;
+        let changer = f.library.changer();
+        let mut changer = MediumChanger::new(&changer);
+        let map = changer.load_address_map().unwrap().clone();
+        for index in 0..2 {
+            changer
+                .move_medium(map.storage_start + index, map.dt_start + index)
+                .unwrap();
+            TapeDrive::new(&f.library.drive(index as usize))
+                .load()
+                .unwrap();
+        }
     }
 
     let serials = ["SIMDRV0000", "SIMDRV0001"];
@@ -567,7 +626,13 @@ fn run_drive_reads(scenario: Scenario) {
             exec: Mutex::new(exec.clone()),
             node: Mutex::new(sender.clone()),
             client_addrs: addresses.clone(),
-            wait_timeout: Duration::from_secs(if cold { 12 } else { 10 }),
+            wait_timeout: Duration::from_secs(if write_yield {
+                22
+            } else if cold {
+                12
+            } else {
+                10
+            }),
         });
         runtimes.push(LibraryRuntime {
             id: GATEWAY.into(),
@@ -702,8 +767,22 @@ fn run_drive_reads(scenario: Scenario) {
         }
     };
     let get = |index: usize, headers: Option<&str>| {
-        let bucket = s3::bucket_name(&f.serial, &f.pools[usize::from(index == 2)].to_string());
-        servers[&73].request("GET", &format!("/{bucket}/file-{index}"), headers)
+        let bucket = s3::bucket_name(
+            &f.serial,
+            &f.pools[usize::from(index == 2 && !write_yield)].to_string(),
+        );
+        let path = format!("/{bucket}/file-{index}");
+        if write_yield {
+            servers[&73].request_body_with_timeout(
+                "GET",
+                &path,
+                headers,
+                &[],
+                Duration::from_secs(28),
+            )
+        } else {
+            servers[&73].request("GET", &path, headers)
+        }
     };
     let expect_body = |index| {
         let response = get(index, None);
@@ -722,9 +801,9 @@ fn run_drive_reads(scenario: Scenario) {
             b"archive",
         );
         assert_eq!(reply.0, 200, "{}", String::from_utf8_lossy(&reply.2));
-        let get = servers[&73].request("GET", &path, None);
-        assert_eq!(get.0, 200, "{}", String::from_utf8_lossy(&get.2));
-        assert_eq!(get.2, b"archive");
+        let readback = servers[&73].request("GET", &path, None);
+        assert_eq!(readback.0, 200, "{}", String::from_utf8_lossy(&readback.2));
+        assert_eq!(readback.2, b"archive");
         let original_receipt = |key: &str, headers: &str| {
             let wire = headers
                 .lines()
@@ -868,6 +947,154 @@ fn run_drive_reads(scenario: Scenario) {
                     .count(),
                 1
             );
+        }
+        if matches!(scenario, Scenario::WriteYield | Scenario::WriteYieldFault) {
+            let faults = scenario == Scenario::WriteYieldFault;
+            wait_status(73, 1, &|s| s["state"] == "ready" && s["owner"] == 72);
+            let send = |key: &str, body: &[u8]| {
+                servers[&73].request_body_with_timeout(
+                    "PUT",
+                    &format!("/{bucket}/{key}"),
+                    Some(&format!("Content-Length: {}\r\n", body.len())),
+                    body,
+                    Duration::from_secs(28),
+                )
+            };
+            let seen = |body: &[u8]| {
+                let (_arrival, timeout) = writes
+                    .progress
+                    .wait_timeout_while(
+                        writes.arrival.lock().unwrap(),
+                        Duration::from_secs(6),
+                        |events| !events.iter().any(|(_, _, data)| data == body),
+                    )
+                    .unwrap();
+                assert!(!timeout.timed_out(), "写带未开始 {body:?}");
+            };
+            let release = |drive: usize| {
+                *writes.released.lock().unwrap() |= 1 << drive;
+                writes.release.notify_all();
+            };
+            let receipt = std::thread::scope(|scope| {
+                let left = scope.spawn(|| send("inflight-left", b"yield-a"));
+                seen(b"yield-a");
+                let right = scope.spawn(|| send("inflight-right", b"yield-b"));
+                seen(b"yield-b");
+                assert_eq!(f.library.loaded_barcode(1).as_deref(), Some(BARCODES[1]));
+                let queued = (!faults).then(|| scope.spawn(|| send("postponed", b"postponed")));
+                if queued.is_some() {
+                    let path = f.root.join("drive-node-71/SIMDRV0000.fdb-uploads");
+                    let deadline = Instant::now() + Duration::from_secs(4);
+                    loop {
+                        if fs::read_dir(&path)
+                            .unwrap()
+                            .filter_map(std::result::Result::ok)
+                            .any(|e| {
+                                e.path().join("request.json").is_file()
+                                    && fs::read(e.path().join("body"))
+                                        .is_ok_and(|body| body == b"postponed")
+                            })
+                        {
+                            break;
+                        }
+                        assert!(Instant::now() < deadline, "等待上传暂存完成");
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                let waited = Instant::now();
+                let get1 = scope.spawn(|| get(2, None));
+                let get2 = (!faults).then(|| scope.spawn(|| get(2, None)));
+                wait_status(73, 0, &|s| s["recall"]["state"] == "waiting");
+                assert!(waited.elapsed() >= Duration::from_millis(4900));
+                assert!(changer.moves.lock().unwrap().is_empty());
+                assert!(!left.is_finished() && !right.is_finished());
+                if faults {
+                    writes.lose_s4_reply.store(true, Ordering::SeqCst);
+                } else {
+                    release(1);
+                    let right = right.join().unwrap();
+                    assert_eq!(right.0, 200, "{}", String::from_utf8_lossy(&right.2));
+                    let receipt = original_receipt("inflight-right", &right.1);
+                    assert_eq!(receipt.0, 200);
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&receipt.2).unwrap()["barcode"],
+                        BARCODES[1]
+                    );
+                    assert!(changer.moves.lock().unwrap().is_empty());
+                    assert!(!left.is_finished());
+                    release(0);
+                    let left = left.join().unwrap();
+                    assert_eq!(left.0, 200, "{}", String::from_utf8_lossy(&left.2));
+                    assert_eq!(original_receipt("inflight-left", &left.1).0, 200);
+                    let queued = queued.unwrap().join().unwrap();
+                    assert_eq!(queued.0, 503, "{}", String::from_utf8_lossy(&queued.2));
+                    for reply in [get1.join().unwrap(), get2.unwrap().join().unwrap()] {
+                        assert_eq!(reply.0, 200, "{}", String::from_utf8_lossy(&reply.2));
+                        assert_eq!(reply.2, b"content-2");
+                    }
+                    return Some(queued.1);
+                }
+                release(0);
+                let left = left.join().unwrap();
+                assert_eq!(left.0, 503);
+                assert_eq!(original_receipt("inflight-left", &left.1).0, 202);
+                assert!(changer.moves.lock().unwrap().is_empty());
+                release(1);
+                let right = right.join().unwrap();
+                assert_eq!(right.0, 200, "{}", String::from_utf8_lossy(&right.2));
+                paths[&(73, 0)].store(true, Ordering::SeqCst);
+                wait_status(73, 0, &|s| s["owner"] == 73 && s["state"] == "ready");
+                assert_eq!(original_receipt("inflight-left", &left.1).0, 200);
+                let reply = get1.join().unwrap();
+                assert_eq!(reply.0, 200, "{}", String::from_utf8_lossy(&reply.2));
+                assert_eq!(reply.2, b"content-2");
+                assert_eq!(
+                    writes
+                        .arrival
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(_, _, body)| body == b"yield-a")
+                        .count(),
+                    1
+                );
+                None
+            });
+            if let Some(headers) = receipt {
+                let deadline = Instant::now() + Duration::from_secs(18);
+                loop {
+                    let receipt = original_receipt("postponed", &headers);
+                    if receipt.0 == 200 {
+                        let receipt: serde_json::Value =
+                            serde_json::from_slice(&receipt.2).unwrap();
+                        assert_eq!(receipt["barcode"], BARCODES[0]);
+                        break;
+                    }
+                    assert_eq!(receipt.0, 202, "{receipt:?}");
+                    assert!(Instant::now() < deadline, "原上传尚未在原卷继续");
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                assert_eq!(changer.moves.lock().unwrap().len(), 4);
+                assert_eq!(f.library.loaded_barcode(0).as_deref(), Some(BARCODES[0]));
+                assert_eq!(f.library.loaded_barcode(1).as_deref(), Some(BARCODES[1]));
+                let again = servers[&73].request("GET", &format!("/{bucket}/postponed"), None);
+                assert_eq!(again.0, 200);
+                assert_eq!(again.2, b"postponed");
+                let original =
+                    servers[&73].request("GET", &format!("/{bucket}/inflight-left"), None);
+                assert_eq!(original.0, 200);
+                assert_eq!(original.2, b"yield-a");
+                assert_eq!(
+                    writes
+                        .arrival
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(_, _, body)| body == b"postponed")
+                        .count(),
+                    1
+                );
+            }
         }
         if matches!(scenario, Scenario::WriteParallel | Scenario::WriteCold) {
             let ready = if cold { "idle" } else { "ready" };

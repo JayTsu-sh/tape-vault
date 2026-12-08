@@ -234,7 +234,7 @@ async fn dispatch(State(g): State<Gateway>, mut req: Request) -> Response {
 pub(super) async fn forward_request(
     mut req: Request,
     address: &str,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    permit: impl Send + Unpin + 'static,
     id: &str,
 ) -> Response {
     let read_only = req.method() == axum::http::Method::GET;
@@ -324,11 +324,11 @@ fn strip_hop_headers(headers: &mut axum::http::HeaderMap) {
     }
 }
 
-struct ProxyBody {
+struct ProxyBody<P> {
     body: hyper::body::Incoming,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    _permit: P,
 }
-impl hyper::body::Body for ProxyBody {
+impl<P: Unpin> hyper::body::Body for ProxyBody<P> {
     type Data = axum::body::Bytes;
     type Error = hyper::Error;
     fn poll_frame(

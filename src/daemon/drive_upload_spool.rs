@@ -15,22 +15,42 @@ fn upload_directory(scratch: &Path) -> PathBuf {
     scratch.with_file_name(name)
 }
 
+pub(super) struct DeferredUpload {
+    pub request: ActiveFileRequest,
+    pub volume: Uuid,
+    pub body: PathBuf,
+}
+
+pub(super) fn defer(scratch: &Path, request: &ActiveFileRequest, volume: Uuid) -> io::Result<()> {
+    let path = upload_directory(scratch).join(request.operation_id.to_string());
+    // Only the drive actor can mark a queued write that never entered a batch.
+    let tmp = path.join("queued.tmp");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(volume.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(tmp, path.join("queued"))?;
+    File::open(path)?.sync_all()
+}
+
 #[derive(Default)]
 pub(super) struct SpoolSweep(Option<fs::ReadDir>);
 
 impl SpoolSweep {
-    pub(super) async fn settle(
+    pub(super) async fn scan(
         &mut self,
         catalog: &ManagedCatalog,
         route: ActiveLibraryRoute,
         scratch: &Path,
-    ) {
+    ) -> Option<DeferredUpload> {
         if self.0.is_none() {
             self.0 = fs::read_dir(upload_directory(scratch)).ok();
         }
-        let Some(entries) = self.0.as_mut() else {
-            return;
-        };
+        let entries = self.0.as_mut()?;
         for _ in 0..32 {
             let Some(entry) = entries.next() else {
                 self.0 = None;
@@ -66,10 +86,24 @@ impl SpoolSweep {
                         log::warn!("清理已结清写入暂存 {}：{error}", path.display());
                     }
                 }
-                Ok(_) => {}
-                Err(_) => return,
+                Ok(None) => {
+                    let mut bytes = Vec::new();
+                    if let Ok(marker) = File::open(path.join("queued"))
+                        && marker.take(17).read_to_end(&mut bytes).is_ok()
+                        && let Ok(volume) = Uuid::from_slice(&bytes)
+                    {
+                        return Some(DeferredUpload {
+                            request,
+                            volume,
+                            body: path.join("body"),
+                        });
+                    }
+                }
+                Ok(Some(_)) => {}
+                Err(_) => return None,
             }
         }
+        None
     }
 }
 

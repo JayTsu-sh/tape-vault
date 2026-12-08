@@ -265,7 +265,7 @@ pub(super) async fn apply(
     }
     let result = intake_source(owner, permit, control, status, &intake).await;
     match result {
-        Ok(()) => Ok(()),
+        Ok(()) | Err(ReadError::Deferred) => Ok(()),
         Err(ReadError::Busy(reason)) => {
             if control
                 .catalog

@@ -74,7 +74,7 @@ pub struct ActiveMediaReader<'a> {
 enum ReadTarget<'a> {
     Published(&'a [u8]),
     LoadedDrive(&'a [u8], &'a DriveReadOwner),
-    Replica(&'a ReplicaRead),
+    Replica(&'a ReplicaRead, Option<&'a DriveReadOwner>),
     ReclaimSource(&'a ReclaimReservation, &'a ReclaimFile, &'a [u8]),
     ReclaimDestination(&'a ReclaimReservation, &'a [u8]),
     Reclaim(&'a ReclaimReservation, &'a ActiveFileRequest),
@@ -104,8 +104,10 @@ struct VerifiedMediaBounds {
 impl<'a> ReadTarget<'a> {
     fn authority(self, volume: Uuid) -> ReadAuthority<'a> {
         match self {
-            Self::Published(_) | Self::Replica(_) => ReadAuthority::Published,
-            Self::LoadedDrive(_, owner) => ReadAuthority::LoadedDrive(owner),
+            Self::Published(_) | Self::Replica(_, None) => ReadAuthority::Published,
+            Self::LoadedDrive(_, owner) | Self::Replica(_, Some(owner)) => {
+                ReadAuthority::LoadedDrive(owner)
+            }
             Self::ReclaimSource(parent, _, _)
             | Self::ReclaimDestination(parent, _)
             | Self::Reclaim(parent, _) => ReadAuthority::Reclaim(parent, volume),
@@ -140,7 +142,17 @@ impl<'a> ReadTarget<'a> {
                     .resolve_reclaim_file_source(parent, reader.key.round(), path)
                     .await
             }
-            Self::Replica(selection) => {
+            Self::Replica(selection, Some(owner)) => {
+                reader
+                    .check_readable_for(ReadAuthority::LoadedDrive(owner))
+                    .await?;
+                reader
+                    .catalog
+                    .resolve_replica_read_on_drive(selection, reader.route, owner)
+                    .await
+                    .map(Some)
+            }
+            Self::Replica(selection, None) => {
                 reader.check_readable().await?;
                 reader
                     .catalog
@@ -735,6 +747,22 @@ impl ActiveMediaReader<'_> {
         .await
     }
 
+    pub(crate) async fn read_loaded_replica(
+        &self,
+        owner: &DriveReadOwner,
+        selection: &ReplicaRead,
+        spool_dir: &Path,
+    ) -> Result<Option<ActiveMediaRead>> {
+        self.read_scoped(
+            ReadTarget::Replica(selection, Some(owner)),
+            Some(selection.pool),
+            spool_dir,
+            spool_dir,
+            None,
+        )
+        .await
+    }
+
     pub(crate) async fn verify_loaded_drive(
         &self,
         owner: &DriveReadOwner,
@@ -767,7 +795,7 @@ impl ActiveMediaReader<'_> {
         spool_dir: &Path,
     ) -> Result<Option<ActiveMediaRead>> {
         self.read_target_with_cache(
-            ReadTarget::Replica(selection),
+            ReadTarget::Replica(selection, None),
             Some(selection.pool),
             cache_dir,
             spool_dir,
@@ -1050,7 +1078,7 @@ impl ActiveMediaReader<'_> {
         if final_source.as_ref() != Some(&source) || final_head != Some(head) {
             return Err(TapeError::Catalog("FDB 文件或卷头在读取期间改变".into()));
         }
-        if let ReadTarget::Replica(selection) = target {
+        if let ReadTarget::Replica(selection, _) = target {
             writer.file.rewind()?;
             let mut hash = Sha256::new();
             let length = std::io::copy(&mut writer.file, &mut hash)?;
@@ -1070,7 +1098,7 @@ impl ActiveMediaReader<'_> {
 }
 
 fn read_integrity(target: ReadTarget<'_>, reason: &'static str) -> TapeError {
-    if matches!(target, ReadTarget::Replica(_)) {
+    if matches!(target, ReadTarget::Replica(..)) {
         TapeError::ReadIntegrity(reason)
     } else {
         TapeError::Catalog(reason.into())

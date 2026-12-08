@@ -580,25 +580,62 @@ impl ManagedCatalog {
         let tr = self.db.create_trx()?;
         let ns =
             routing::require_runtime_active_owner(&tr, &selection.serial, route, owner).await?;
-        if ns != selection.ns || parent_at(&tr, ns, selection.pool).await?.is_none() {
+        Self::replica_read_source(&tr, ns, selection).await
+    }
+
+    pub(crate) async fn replica_read_volume(
+        &self,
+        selection: &ReplicaRead,
+        route: ActiveLibraryRoute,
+    ) -> Result<Uuid> {
+        let tr = self.db.create_trx()?;
+        let ns =
+            routing::require_expected_active_namespace(&tr, &selection.serial, Some(route)).await?;
+        Ok(Self::replica_read_source(&tr, ns, selection)
+            .await?
+            .copy()
+            .volume_id)
+    }
+
+    pub(crate) async fn resolve_replica_read_on_drive(
+        &self,
+        selection: &ReplicaRead,
+        route: ActiveLibraryRoute,
+        owner: &DriveReadOwner,
+    ) -> Result<ActiveReadSource> {
+        let tr = self.db.create_trx()?;
+        let ns = drive_read_owner::require_at(&tr, &selection.serial, route, owner).await?;
+        let source = Self::replica_read_source(&tr, ns, selection).await?;
+        if source.copy().volume_id != owner.volume {
+            return Err(CatalogError::MediaUnavailable);
+        }
+        Ok(source)
+    }
+
+    async fn replica_read_source(
+        tr: &Transaction,
+        ns: Uuid,
+        selection: &ReplicaRead,
+    ) -> Result<ActiveReadSource> {
+        if ns != selection.ns || parent_at(tr, ns, selection.pool).await?.is_none() {
             return Err(CatalogError::OwnerFenced);
         }
         logical_libraries::require_pool_inventory_ready_at(
-            &tr,
+            tr,
             ns,
             &selection.serial,
             selection.pool,
         )
         .await?;
-        native_media::require_pool_readable(&tr, ns, selection.pool).await?;
+        native_media::require_pool_readable(tr, ns, selection.pool).await?;
         let projected = match &selection.candidate {
             ReplicaCopy::Archived(_) => selection.owner_path.clone(),
             ReplicaCopy::Imported(source) => {
-                native_media::replica_origin_target_at(&tr, source, &selection.owner_path).await?
+                native_media::replica_origin_target_at(tr, source, &selection.owner_path).await?
             }
         };
         let path = pool_catalog_path(selection.pool, projected.as_bytes())?;
-        let resolved = lookup::resolve_active_path_at(&tr, ns, lookup::path_components(&path)?)
+        let resolved = lookup::resolve_active_path_at(tr, ns, lookup::path_components(&path)?)
             .await?
             .ok_or(CatalogError::MediaUnavailable)?;
         let ResolvedPath::File {
@@ -641,7 +678,7 @@ impl ManagedCatalog {
         {
             return Err(CatalogError::Corrupt("当前副本与原归档或导入来源不符"));
         }
-        let source = lookup::read_source_at(&tr, &selection.serial, &path, resolved).await?;
+        let source = lookup::read_source_at(tr, &selection.serial, &path, resolved).await?;
         if let ReplicaCopy::Imported(original) = &selection.candidate
             && is_original
             && source.source.sha256 != original.index_sha256
