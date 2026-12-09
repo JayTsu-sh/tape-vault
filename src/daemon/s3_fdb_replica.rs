@@ -1,7 +1,7 @@
 //! S3 projection of the shared parent archive and verified read path.
 use super::*;
 use crate::daemon::fdb_http::replica_files::{BASE, read_file, upload_member};
-use crate::managed_catalog::ReplicaObjectMetadata;
+use crate::managed_catalog::{ReplicaFile, ReplicaObjectMetadata, ReplicaRead};
 use crate::replicated_pool::{ReplicatedArchive, inode};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -75,7 +75,7 @@ pub(super) async fn dispatch(
             })
             .transpose()?
             .unwrap_or_else(Uuid::new_v4);
-        let mut response = put(s, pool, path, operation, req)
+        let mut response = put(s, pool, path, operation, req, permit)
             .await
             .unwrap_or_else(|err| err.response(false));
         response
@@ -83,7 +83,7 @@ pub(super) async fn dispatch(
             .insert(OPERATION, operation.to_string().parse().expect("UUID"));
         return Ok(response);
     }
-    get(s, pool, &path, req.headers(), head, permit).await
+    get(s, pool, &path, req, head, permit).await
 }
 
 fn archive_error(err: CatalogError) -> S3Error {
@@ -101,6 +101,7 @@ async fn put(
     path: String,
     operation: Uuid,
     req: Request,
+    permit: OwnedSemaphorePermit,
 ) -> S3Result<Response> {
     let before = s
         .catalog
@@ -135,7 +136,7 @@ async fn put(
     };
     let if_match = header_text(req.headers(), "if-match")?.map(str::to_owned);
     let if_none_match = header_text(req.headers(), "if-none-match")?.map(str::to_owned);
-    let staged = write::stage(&s.gateway, s.storage, req).await?;
+    let mut staged = write::stage(&s.gateway, s.storage, req).await?;
     let input = ReplicatedArchive {
         operation,
         path,
@@ -144,7 +145,7 @@ async fn put(
         sha256: staged.digest,
     };
     let object = ReplicaObjectMetadata {
-        headers: staged.saved,
+        headers: std::mem::take(&mut staged.saved),
         if_match,
         if_none_match,
     };
@@ -153,36 +154,26 @@ async fn put(
         .admit_replica_object(pool, &input, Some(&object), &s.routes)
         .await
         .map_err(archive_error)?;
-    let mut timed_out = false;
-    if job["status"] == "waiting" {
-        for member in job["members"].as_array().expect("archive members") {
-            if !member["commit"].is_null() {
-                continue;
-            }
-            let member = Uuid::parse_str(member["pool_id"].as_str().expect("member id"))
-                .expect("catalog UUID");
-            // A detached owner request must keep its own read offset.
-            let source =
-                tokio::fs::File::open(format!("/proc/self/fd/{}", staged.file.as_raw_fd()))
-                    .await
-                    .map_err(|err| unavailable(err.to_string()))?;
-            let request = Request::builder()
-                .method("PUT")
-                .uri(format!(
-                    "{BASE}/{pool}/archives/{operation}/members/{member}"
-                ))
-                .header(header::CONTENT_LENGTH, input.size)
-                .body(Body::from_stream(ReaderStream::new(source)))
-                .expect("native archive request");
-            let response = upload_member(
-                State(s.replica.clone()),
-                Path((pool, operation, member)),
-                request,
-            )
-            .await;
-            timed_out |= response.status() == StatusCode::GATEWAY_TIMEOUT;
+    let timed_out = if job["status"] == "waiting" {
+        let members = job["members"]
+            .as_array()
+            .expect("archive members")
+            .iter()
+            .filter(|member| member["commit"].is_null())
+            .map(|member| {
+                Uuid::parse_str(member["pool_id"].as_str().expect("member id"))
+                    .expect("catalog UUID")
+            })
+            .collect::<Vec<_>>();
+        if s.drive_writes {
+            replica_write::write_members(s, pool, operation, &members, &staged, Arc::new(permit))
+                .await
+        } else {
+            write_legacy_members(s, pool, operation, members, &staged).await?
         }
-    }
+    } else {
+        false
+    };
     let job = s
         .catalog
         .replica_archive_status(pool, operation, false, &s.routes)
@@ -223,14 +214,232 @@ async fn put(
     Ok(response)
 }
 
+pub(super) async fn write_legacy_members(
+    s: &FdbS3,
+    pool: Uuid,
+    operation: Uuid,
+    members: Vec<Uuid>,
+    staged: &write::StagedUpload,
+) -> S3Result<bool> {
+    let mut timed_out = false;
+    for member in members {
+        let request = member_request(pool, operation, member, staged).await?;
+        let response = upload_member(
+            State(s.replica.clone()),
+            Path((pool, operation, member)),
+            request,
+        )
+        .await;
+        timed_out |= response.status() == StatusCode::GATEWAY_TIMEOUT;
+    }
+    Ok(timed_out)
+}
+
+pub(super) async fn member_request(
+    pool: Uuid,
+    operation: Uuid,
+    member: Uuid,
+    staged: &write::StagedUpload,
+) -> S3Result<Request> {
+    // Each child reads the complete spool from its own offset.
+    let source = tokio::fs::File::open(format!("/proc/self/fd/{}", staged.file.as_raw_fd()))
+        .await
+        .map_err(|err| unavailable(err.to_string()))?;
+    Ok(Request::builder()
+        .method("PUT")
+        .uri(format!(
+            "{BASE}/{pool}/archives/{operation}/members/{member}"
+        ))
+        .header(header::CONTENT_LENGTH, staged.length)
+        .body(Body::from_stream(ReaderStream::new(source)))
+        .expect("native archive request"))
+}
+
+const REPLICA_MEMBER: &str = "x-tapers-loaded-replica";
+const REPLICA_VERSION: &str = "x-tapers-loaded-replica-version";
+const REPLICA_ROUND: &str = "x-tapers-loaded-drive-round";
+
+async fn read_drive_replica(
+    s: &FdbS3,
+    request: &axum::http::request::Parts,
+    file: ReplicaFile,
+    range: Option<&str>,
+    permit: Arc<OwnedSemaphorePermit>,
+    route: impl Fn(Uuid) -> String,
+) -> S3Result<Response> {
+    let forwarded = request.headers.contains_key("x-tapers-forwarded");
+    let version = file.info["file_version"]
+        .as_u64()
+        .expect("catalog version")
+        .to_string();
+    let member = if forwarded {
+        if header_text(&request.headers, REPLICA_VERSION)? != Some(version.as_str()) {
+            return Err(unavailable("转发期间已发布的多副本版本改变"));
+        }
+        Some(
+            header_text(&request.headers, REPLICA_MEMBER)?
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .ok_or_else(|| unavailable("转发缺少原副本成员"))?,
+        )
+    } else {
+        None
+    };
+    let mut cold = Vec::new();
+    for selection in file
+        .copies
+        .iter()
+        .filter(|copy| member.is_none_or(|p| p == copy.pool))
+    {
+        if !s
+            .loaded_drives
+            .iter()
+            .any(|drive| drive.library == selection.serial)
+        {
+            continue;
+        }
+        let Some(&route) = s.routes.get(&selection.serial) else {
+            continue;
+        };
+        if s.catalog
+            .drive_ha_admitting(&selection.serial, route)
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        let volume = match s.catalog.replica_read_volume(selection, route).await {
+            Ok(volume) => volume,
+            Err(error) => {
+                log::debug!("副本 {} 暂不可读：{error}", selection.pool);
+                continue;
+            }
+        };
+        if let Some((drive, owner)) = loaded_target(s, &selection.serial, volume).await? {
+            if let Ok(response) = dispatch_drive_replica(
+                s,
+                request,
+                selection,
+                drive,
+                owner,
+                &version,
+                range,
+                permit.clone(),
+            )
+            .await
+                && matches!(response.status().as_u16(), 200 | 206)
+            {
+                return Ok(response);
+            }
+        } else if !forwarded && s.recalls.contains(&selection.serial) {
+            cold.push((selection, volume));
+        }
+    }
+    if forwarded {
+        return Err(unavailable("原副本驱动器不可用"));
+    }
+    // In a mixed deployment the existing whole-library read path is still
+    // available for its members. Only the drive-owner members use recalls here.
+    let legacy = file
+        .copies
+        .iter()
+        .filter(|copy| s.libraries.contains_key(&copy.serial))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !legacy.is_empty() {
+        let response = read_file(
+            &s.replica,
+            ReplicaFile {
+                info: file.info,
+                copies: legacy,
+            },
+            None,
+            false,
+            range,
+            route,
+        )
+        .await;
+        if matches!(response.status().as_u16(), 200 | 206) || cold.is_empty() {
+            return Ok(response);
+        }
+    }
+    let Some((selection, volume)) = cold.first() else {
+        return Err(unavailable("没有可用的已验证副本驱动器"));
+    };
+    let (drive, owner) =
+        wait_for_recall(s, &selection.serial, selection.pool, *volume, None).await?;
+    dispatch_drive_replica(s, request, selection, drive, owner, &version, range, permit).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_drive_replica(
+    s: &FdbS3,
+    request: &axum::http::request::Parts,
+    selection: &ReplicaRead,
+    drive: &LoadedDriveReader,
+    owner: DriveReadOwner,
+    version: &str,
+    range: Option<&str>,
+    permit: Arc<OwnedSemaphorePermit>,
+) -> S3Result<Response> {
+    let local = ready_drive_node(drive, &owner)?;
+    let round = owner.claim.round.to_string();
+    let forwarded = request.headers.contains_key("x-tapers-forwarded");
+    if forwarded
+        && (local != u64::from(owner.claim.node)
+            || header_text(&request.headers, REPLICA_ROUND)? != Some(round.as_str()))
+    {
+        return Err(unavailable("转发期间副本驱动器 owner 已变化"));
+    }
+    if local == u64::from(owner.claim.node) {
+        return Ok(crate::daemon::fdb_http::read_loaded_content(
+            drive.context.clone(),
+            owner,
+            crate::daemon::executor::LoadedRead::Replica(Box::new(selection.clone())),
+            range.map(str::to_owned),
+            permit,
+        )
+        .await);
+    }
+    let address = s
+        .peers
+        .get(&u64::from(owner.claim.node))
+        .ok_or_else(|| unavailable("未配置副本驱动器 owner S3 地址"))?;
+    let mut next = Request::new(Body::empty());
+    *next.uri_mut() = request.uri.clone();
+    *next.headers_mut() = request.headers.clone();
+    for name in [
+        header::CONTENT_LENGTH,
+        header::TRANSFER_ENCODING,
+        header::CONNECTION,
+    ] {
+        next.headers_mut().remove(name);
+    }
+    next.headers_mut().insert(
+        REPLICA_MEMBER,
+        selection.pool.to_string().parse().expect("UUID"),
+    );
+    next.headers_mut()
+        .insert(REPLICA_VERSION, version.parse().expect("数字版本"));
+    next.headers_mut()
+        .insert(REPLICA_ROUND, round.parse().expect("数字代次"));
+    tokio::time::timeout(
+        drive.context.wait_timeout,
+        crate::daemon::gateway::forward_request(next, address, permit, "s3-fdb"),
+    )
+    .await
+    .map_err(|_| unavailable("副本驱动器转发超时"))
+}
+
 async fn get(
     s: &FdbS3,
     pool: Uuid,
     path: &str,
-    headers: &HeaderMap,
+    request: Request,
     head: bool,
     permit: OwnedSemaphorePermit,
 ) -> S3Result<Response> {
+    let (request, _) = request.into_parts();
+    let headers = &request.headers;
     for name in [
         header::RANGE,
         header::IF_MATCH,
@@ -308,13 +517,18 @@ async fn get(
         }
         response
     } else {
-        let result = read_file(&s.replica, file, None, false, range, |member| {
+        let permit = Arc::new(permit);
+        let native_route = |member| {
             format!(
                 "{BASE}/{pool}/file?path={}&version={version}&member={member}",
                 URL_SAFE_NO_PAD.encode(path)
             )
-        })
-        .await;
+        };
+        let result = if s.loaded_drives.is_empty() {
+            read_file(&s.replica, file, None, false, range, native_route).await
+        } else {
+            read_drive_replica(s, &request, file, range, permit.clone(), native_route).await?
+        };
         if result.status().as_u16() != if parsed.is_some() { 206 } else { 200 }
             || result
                 .headers()

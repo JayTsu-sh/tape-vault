@@ -163,7 +163,7 @@ pub(super) async fn prepare(
     Err(ReadError::Busy("池内没有当前可调度且已核验的写入卷".into()))
 }
 
-fn verify_spool(
+pub(in crate::daemon) fn verify_spool(
     file: &std::fs::File,
     intent: &ActiveFileRequest,
     limit: u64,

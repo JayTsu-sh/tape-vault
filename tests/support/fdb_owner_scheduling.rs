@@ -380,6 +380,15 @@ async fn fixture_with_extra_pool(
     objects: &[String],
     empty_pool: Option<Uuid>,
 ) -> Fixture {
+    fixture_with_pool_layout(cluster, objects, empty_pool, 1).await
+}
+
+async fn fixture_with_pool_layout(
+    cluster: &str,
+    objects: &[String],
+    empty_pool: Option<Uuid>,
+    third_tape_pool: usize,
+) -> Fixture {
     let catalog = ManagedCatalog::open(Some(cluster)).unwrap();
     let namespace = Uuid::new_v4();
     let pools = [Uuid::new_v4(), Uuid::new_v4()];
@@ -447,7 +456,7 @@ async fn fixture_with_extra_pool(
     }
     let mut entries = Vec::new();
     for (i, barcode) in BARCODES.into_iter().enumerate() {
-        let pool = pools[usize::from(i == 2)];
+        let pool = pools[if i == 2 { third_tape_pool } else { 0 }];
         library
             .insert_cartridge(SimCartridge::blank(barcode, 128 << 20), i)
             .unwrap();
@@ -726,7 +735,7 @@ async fn fixture_with_extra_pool(
         let intent = ActiveFileIntent {
             barcode_constraint: None,
             namespace,
-            parent: pool_roots[usize::from(i == 2)],
+            parent: pool_roots[if i == 2 { third_tape_pool } else { 0 }],
             parent_path: b"/".to_vec(),
             name: format!("file-{i}").into_bytes(),
             file_id: Uuid::new_v4(),
@@ -2403,6 +2412,8 @@ fn fdb_objects_follow_listobjects_v2_order_and_pagination() {
 #[path = "fdb_s3.rs"]
 mod s3_readonly;
 
+#[path = "fdb_drive_owner.rs"]
+mod drive_owner;
 #[path = "fdb_s3_writing.rs"]
 mod s3_writing;
 

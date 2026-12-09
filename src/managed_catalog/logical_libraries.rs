@@ -299,7 +299,7 @@ async fn require_resource_claims(
     Ok(())
 }
 
-pub(super) async fn require_automatic_resource_claims(
+pub(in crate::managed_catalog) async fn require_automatic_resource_claims(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
@@ -394,7 +394,11 @@ pub(in crate::managed_catalog) async fn pool_resources_at(
     Ok(Some(decode(id, &raw)?.resources))
 }
 
-pub(super) fn note_mechanical_observation_stale(tr: &Transaction, ns: Uuid, serial: &str) {
+pub(in crate::managed_catalog) fn note_mechanical_observation_stale(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) {
     tr.set(
         &at(ns, serial, b't'),
         crate::ltfs::label::ltfs_time_now().as_bytes(),

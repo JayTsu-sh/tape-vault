@@ -2,11 +2,13 @@
 use super::*;
 use crate::managed_catalog::{
     ActiveFileIntent, ActiveUploadSpec, NodeMutation, NodeMutationRequest, NodeMutationSpec,
-    NodeMutationTaskKind, NodeMutationTaskState,
+    NodeMutationTaskKind, NodeMutationTaskState, ReadCatalogFence,
 };
 use http_body_util::BodyExt;
 use std::sync::{Mutex, Weak};
 use tokio::io::AsyncWriteExt;
+
+use crate::daemon::drive_upload_spool::DriveSpool;
 
 type PrefixKey = (Uuid, Uuid, String);
 
@@ -381,15 +383,29 @@ pub(super) async fn stage(
     storage: super::super::super::fdb_read::ReadStorageBudget,
     req: Request,
 ) -> S3Result<StagedUpload> {
+    stage_upload(context, storage, req, None).await
+}
+
+async fn stage_upload(
+    context: &HttpContext,
+    storage: super::super::super::fdb_read::ReadStorageBudget,
+    req: Request,
+    spool: Option<&DriveSpool>,
+) -> S3Result<StagedUpload> {
     let mut headers = UploadHeaders::parse(req.headers())?;
     if headers.length > storage.download_bytes {
         return Err(S3Error::new(413, "EntityTooLarge", "上传超过本地暂存预算"));
     }
-    let file = crate::local_read_storage::download_file(
-        context.files.spool_dir(),
-        headers.length,
-        storage,
-    )
+    let file = match spool {
+        Some(spool) => {
+            crate::local_read_storage::retained_upload_file(&spool.body(), headers.length, storage)
+        }
+        None => crate::local_read_storage::download_file(
+            context.files.spool_dir(),
+            headers.length,
+            storage,
+        ),
+    }
     .map_err(|err| unavailable(format!("上传暂存不可用：{err}")))?;
     let mut file = tokio::fs::File::from_std(file);
     let mut body = req.into_body();
@@ -466,15 +482,86 @@ pub(super) async fn stage(
     })
 }
 
-async fn put(
+#[derive(Clone, Copy)]
+pub(super) struct PutOwner<'a> {
+    pub(super) context: &'a Arc<HttpContext>,
+    pub(super) epoch: u64,
+    pub(super) loaded: Option<(&'a DriveReadOwner, &'a str)>,
+}
+
+impl<'a> PutOwner<'a> {
+    fn fence(self) -> ReadCatalogFence<'a> {
+        match self.loaded {
+            Some((drive, _)) if self.epoch == 0 => ReadCatalogFence::Drive(drive),
+            Some((_, barcode)) => ReadCatalogFence::Writing(self.epoch, barcode),
+            None => ReadCatalogFence::Library(self.epoch),
+        }
+    }
+
+    pub(super) async fn activate(mut self, s: &FdbS3, serial: &str) -> S3Result<Self> {
+        let Some((owner, _)) = self.loaded else {
+            return Ok(self);
+        };
+        if let Some(epoch) = s
+            .catalog
+            .current_loaded_writer(serial, s.routes[serial], owner)
+            .await
+            .map_err(catalog_error)?
+        {
+            self.epoch = epoch;
+            return Ok(self);
+        }
+        let context = self.context;
+        let epoch = tokio::task::spawn_blocking({
+            let context = context.clone();
+            let (round, volume) = (owner.claim.round, owner.volume);
+            move || {
+                let (reply, received) = std::sync::mpsc::channel();
+                context
+                    .exec
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .send(ExecRequest::ClaimLoadedWriter {
+                        round,
+                        volume,
+                        reply,
+                    })
+                    .map_err(|_| unavailable("写驱已停止"))?;
+                received
+                    .recv()
+                    .map_err(|_| unavailable("写驱绑定回执已断开"))?
+                    .map_err(|e| unavailable(e.to_string()))
+            }
+        })
+        .await
+        .map_err(|e| unavailable(e.to_string()))??;
+        self.epoch = epoch;
+        Ok(self)
+    }
+
+    async fn check(self, s: &FdbS3, serial: &str) -> S3Result<()> {
+        let Some((drive, _)) = self.loaded else {
+            return check_owner(s, serial, self.epoch).await;
+        };
+        if local_round(self.context) != Some(drive.claim.round) {
+            return Err(unavailable("目标写驱的多数派许可已失效"));
+        }
+        s.catalog
+            .require_loaded_writer(serial, s.routes[serial], self.epoch, drive.volume)
+            .await
+            .map_err(catalog_error)
+    }
+}
+
+pub(super) async fn put(
     s: &FdbS3,
     serial: &str,
     pool: Uuid,
     path: &str,
-    round: u64,
+    owner: PutOwner<'_>,
     req: Request,
 ) -> S3Result<Response> {
-    let deadline = tokio::time::Instant::now() + s.libraries[serial].wait_timeout;
+    let deadline = tokio::time::Instant::now() + owner.context.wait_timeout;
     let before = resolve(s, serial, pool, path).await?;
     let original = file_version(before.as_ref(), serial, pool)?;
     let route = s.routes[serial];
@@ -487,10 +574,19 @@ async fn put(
         let (prefix, waiting) = s.parent_writes.join(route.route.namespace, pool, parent);
         let anchor = s
             .catalog
-            .s3_upload_parent_anchor(route, serial, round, pool, parent)
+            .s3_upload_parent_anchor(route, serial, owner.fence(), pool, parent)
             .await
             .map_err(catalog_error)?;
         Some((prefix, waiting, anchor))
+    } else {
+        None
+    };
+    let operation = Uuid::new_v4();
+    let mut spool = if owner.loaded.is_some() {
+        Some(
+            DriveSpool::create(owner.context.files.spool_dir(), operation)
+                .map_err(|error| unavailable(format!("写入暂存不可用：{error}")))?,
+        )
     } else {
         None
     };
@@ -501,7 +597,7 @@ async fn put(
         md5,
         checksum,
         saved,
-    } = stage(&s.libraries[serial], s.storage, req).await?;
+    } = stage_upload(owner.context, s.storage, req, spool.as_ref()).await?;
     let _turn = match &nested {
         Some((prefix, _, (path, _))) if path != parent => Some(
             tokio::time::timeout_at(deadline, prefix.turn.lock())
@@ -517,16 +613,16 @@ async fn put(
             "等待共享父目录发布超时",
         ));
     }
-    check_owner(s, serial, round).await?;
+    let owner = owner.activate(s, serial).await?;
+    owner.check(s, serial).await?;
     let spec = ActiveUploadSpec {
         pool_id: pool,
         path: path.as_bytes().to_vec(),
-        operation_id: Uuid::new_v4(),
+        operation_id: operation,
         expected_version: original.map(|(_, v)| v),
         size: length,
         digest: ContentDigest::Sha256(digest),
     };
-    let operation = spec.operation_id;
     let plan = if let Some((_, waiting, anchor)) = &nested {
         let mut pins = waiting
             .published
@@ -536,7 +632,7 @@ async fn put(
         pins.insert(anchor.0.clone(), anchor.1);
         let plan = s
             .catalog
-            .plan_s3_upload_parents(route, serial, round, &spec, &pins)
+            .plan_s3_upload_parents(route, serial, owner.fence(), &spec, &pins)
             .await
             .map_err(|error| match error.domain() {
                 CatalogError::Invalid(_) => conflict(),
@@ -548,34 +644,44 @@ async fn put(
     };
     let planned_parent = plan.as_ref().map(|(parent, _)| *parent);
     let created_parents = plan.as_ref().is_some_and(|(_, dirs)| !dirs.is_empty());
-    let library = s.libraries[serial].clone();
+    let library = owner.context.clone();
     let prepared = async {
         if planned_parent.is_some() && if_absent && resolve(s, serial, pool, path).await?.is_some()
         {
             return Err(precondition());
         }
-        let intent: ActiveFileIntent = tokio::task::spawn_blocking(move || {
-            let (reply, received) = std::sync::mpsc::channel();
-            library
-                .exec
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .send(ExecRequest::FdbPrepare {
-                    spec: Box::new(spec),
-                    barcode: None,
-                    reply,
-                })
-                .map_err(|_| ReadError::Busy("设备线程已停止".into()))?;
-            received
-                .recv()
-                .map_err(|_| ReadError::Busy("准备回执已断开".into()))?
-        })
-        .await
-        .map_err(|err| unavailable(err.to_string()))?
-        .map_err(|err| match err {
-            ReadError::Failed(_) => conflict(),
-            err => unavailable(err.to_string()),
-        })?;
+        let intent: ActiveFileIntent = if let Some((_, barcode)) = owner.loaded {
+            s.catalog
+                .prepare_active_upload(serial, route, owner.epoch, barcode, &spec)
+                .await
+                .map_err(|error| match error.domain() {
+                    CatalogError::Invalid(_) => conflict(),
+                    _ => catalog_error(error),
+                })?
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let (reply, received) = std::sync::mpsc::channel();
+                library
+                    .exec
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .send(ExecRequest::FdbPrepare {
+                        spec: Box::new(spec),
+                        barcode: None,
+                        reply,
+                    })
+                    .map_err(|_| ReadError::Busy("设备线程已停止".into()))?;
+                received
+                    .recv()
+                    .map_err(|_| ReadError::Busy("准备回执已断开".into()))?
+            })
+            .await
+            .map_err(|err| unavailable(err.to_string()))?
+            .map_err(|err| match err {
+                ReadError::Failed(_) => conflict(),
+                err => unavailable(err.to_string()),
+            })?
+        };
         if original.is_some_and(|(id, _)| id != intent.file_id)
             || planned_parent.is_some_and(|parent| parent != intent.parent)
         {
@@ -595,7 +701,7 @@ async fn put(
             },
         ]);
         s.catalog
-            .remember_s3_upload_metadata(s.routes[serial], round, &request, &metadata)
+            .remember_s3_upload_metadata(s.routes[serial], owner.epoch, &request, &metadata)
             .await
             .map_err(catalog_error)?;
         Ok((intent, request))
@@ -607,7 +713,12 @@ async fn put(
             if created_parents
                 && let Err(cleanup) = s
                     .catalog
-                    .discard_unsubmitted_s3_parents(s.routes[serial], serial, round, operation)
+                    .discard_unsubmitted_s3_parents(
+                        s.routes[serial],
+                        serial,
+                        owner.fence(),
+                        operation,
+                    )
                     .await
             {
                 log::warn!("清理未送交写入线程的 S3 目录计划 {operation}：{cleanup}");
@@ -615,18 +726,48 @@ async fn put(
             return Err(error);
         }
     };
-    let library = s.libraries[serial].clone();
+    let original_wire = if owner.loaded.is_some() {
+        Some(crate::daemon::fdb_http::encode_upload_intent(&request).map_err(invalid)?)
+    } else {
+        None
+    };
+    let (file, mut spool) = if let Some(mut spool) = spool.take() {
+        let to_save = request.clone();
+        let (file, spool) = tokio::task::spawn_blocking(move || {
+            spool.seal(&file, &to_save)?;
+            std::io::Result::Ok((file, spool))
+        })
+        .await
+        .map_err(|error| unavailable(error.to_string()))?
+        .map_err(|error| unavailable(format!("保存原上传暂存失败：{error}")))?;
+        (file, Some(spool))
+    } else {
+        (file, None)
+    };
+    let library = owner.context.clone();
     let file_id = intent.file_id;
+    let loaded = owner
+        .loaded
+        .map(|(drive, _)| (drive.claim.round, owner.epoch));
     let result = tokio::task::spawn_blocking(move || {
         let (reply, received) = std::sync::mpsc::channel();
         library
             .exec
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .send(ExecRequest::FdbWrite {
-                intent: Box::new(request),
-                file,
-                reply,
+            .send(match loaded {
+                Some((round, epoch)) => ExecRequest::WriteLoadedDrive {
+                    round,
+                    epoch,
+                    intent: Box::new(request),
+                    file,
+                    reply,
+                },
+                None => ExecRequest::FdbWrite {
+                    intent: Box::new(request),
+                    file,
+                    reply,
+                },
             })
             .map_err(|_| ReadError::Busy("设备线程已停止".into()))?;
         received
@@ -636,13 +777,22 @@ async fn put(
     .await
     .map_err(|err| unavailable(err.to_string()))?;
     let version = match result {
-        Ok(version) => version,
+        Ok(version) => {
+            if let Some(spool) = spool.as_mut() {
+                spool.settled();
+            }
+            version
+        }
         Err(err) => {
-            let mut outcome = "结果未确认";
+            let mut outcome = if err == ReadError::Deferred {
+                "等待原目标卷重新装载"
+            } else {
+                "结果未确认"
+            };
             if created_parents && matches!(err, ReadError::Failed(_) | ReadError::Busy(_)) {
                 match s
                     .catalog
-                    .discard_rejected_s3_parents(route, round, &intent)
+                    .discard_rejected_s3_parents(route, owner.epoch, &intent)
                     .await
                 {
                     Ok(true) => outcome = "写带前已拒绝",
@@ -650,16 +800,30 @@ async fn put(
                     Err(cleanup) => log::warn!("清理已拒绝的 S3 目录计划 {operation}：{cleanup}"),
                 }
             }
-            return Err(unavailable(format!(
+            if matches!(err, ReadError::Failed(_) | ReadError::Busy(_))
+                && let Some(spool) = spool.as_mut()
+            {
+                spool.settled();
+                outcome = "写带前已拒绝";
+            }
+            let error = unavailable(format!(
                 "原上传 {}:{}:{} {outcome}：{err}",
                 intent.namespace, intent.request_epoch, intent.operation_id
-            )));
+            ));
+            return match original_wire {
+                Some(identity) => Ok(with_upload_identity(error.response(false), identity)),
+                None => Err(error),
+            };
         }
     };
     if let Some(((prefix, _, _), (_, dirs))) = nested.as_ref().zip(plan) {
         prefix.published(dirs);
     }
-    check_owner(s, serial, round).await?;
+    // A loaded drive's reply already proves the original immutable FDB
+    // receipt. The drive can start a recall immediately after issuing it.
+    if owner.loaded.is_none() {
+        owner.check(s, serial).await?;
+    }
     let mut response = xml_response(200, "", true);
     response.headers_mut().insert(
         header::ETAG,
@@ -672,7 +836,17 @@ async fn put(
             .headers_mut()
             .insert(name, value.parse().expect("digest"));
     }
-    Ok(response)
+    Ok(match original_wire {
+        Some(identity) => with_upload_identity(response, identity),
+        None => response,
+    })
+}
+
+fn with_upload_identity(mut response: Response, encoded: String) -> Response {
+    response
+        .headers_mut()
+        .insert("x-tapers-fdb-write", encoded.parse().expect("Base64URL"));
+    response
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -689,7 +863,12 @@ pub(super) async fn execute(
     let pending = tokio::spawn(async move {
         let _permit = permit;
         if req.method() == "PUT" {
-            return put(&s, &serial, pool, &path, round, req).await;
+            let owner = PutOwner {
+                context: &s.libraries[&serial],
+                epoch: round,
+                loaded: None,
+            };
+            return put(&s, &serial, pool, &path, owner, req).await;
         }
         let before = resolve(&s, &serial, pool, &path).await?;
         let current = file_version(before.as_ref(), &serial, pool)?;

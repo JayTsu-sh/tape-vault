@@ -2,6 +2,9 @@ use super::*;
 use crate::scsi::reservation::ReservationKey;
 use serde::{Deserialize, Serialize};
 
+#[path = "drive_handoff_catalog.rs"]
+pub(in crate::managed_catalog) mod drive;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LibraryHandoffPhase {
@@ -154,6 +157,11 @@ pub(in crate::managed_catalog) async fn require_drained_at(
     let mut uploads = key(b'0');
     uploads.extend_from_slice(ns.as_bytes());
     let mut blocking = selected_pool::pending_ids_at(tr, ns, serial, 16).await?;
+    if let Some(recall) =
+        crate::managed_catalog::drive_read_owner::recall::pending(tr, ns, serial).await?
+    {
+        blocking.push(recall.id);
+    }
     for prefix in [
         library_prefix(ns, serial, b'q'),
         control::pending_node_task_prefix(ns, serial),
@@ -221,6 +229,9 @@ impl ManagedCatalog {
                             .get(&routing::active_key(serial), false)
                             .await?
                             .ok_or(CatalogError::Incomplete)?;
+                        if raw[0] == routing::DRIVE_ROUTE_VERSION {
+                            return Err(CatalogError::OwnerFenced);
+                        }
                         if !routing::supports_handoff(raw[0]) {
                             return Ok(false);
                         }
@@ -366,8 +377,14 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = routing::require_runtime_active_owner(&tr, serial, route, owner)
-                            .await?;
+                        let ns = drive_write_owner::require_for_route(
+                            &tr,
+                            serial,
+                            route,
+                            owner,
+                            index.volume_uuid,
+                        )
+                        .await?;
                         let Some(current) = read_at(&tr, ns, serial, None).await? else {
                             return Ok(true);
                         };
@@ -477,6 +494,11 @@ impl ManagedCatalog {
                             routing::require_expected_active_namespace(&tr, serial, Some(route))
                                 .await?;
                         require_protected_route(&tr, serial).await?;
+                        if routing::drive_mode_at(&tr, serial).await? {
+                            return Err(CatalogError::Invalid(
+                                "驱动器级 HA 当前只支持交还，重新加载须单独协调",
+                            ));
+                        }
                         if let Some(mut saved) = read_at(&tr, ns, serial, Some(operation)).await? {
                             if saved.release != Some(release) {
                                 return Err(CatalogError::Invalid("操作 ID 已用于其他交还或加载"));

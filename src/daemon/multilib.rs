@@ -64,6 +64,10 @@ pub struct LibrariesConfig {
     addition_floors: BTreeMap<String, u64>,
     drive_replacements: Vec<DriveReplacement>,
     drive_removals: Vec<DriveRemoval>,
+    #[cfg(feature = "fdb")]
+    read_drive_libraries: BTreeSet<String>,
+    #[cfg(feature = "fdb")]
+    drive_recall_libraries: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -160,11 +164,62 @@ impl LibrariesConfig {
             addition_floors: BTreeMap::new(),
             drive_replacements: Vec::new(),
             drive_removals: Vec::new(),
+            #[cfg(feature = "fdb")]
+            read_drive_libraries: BTreeSet::new(),
+            #[cfg(feature = "fdb")]
+            drive_recall_libraries: BTreeSet::new(),
         })
     }
 
     pub fn resolve_library(&self, selector: &str) -> Option<&LibraryConfig> {
         self.libraries.iter().find(|l| l.changer_serial == selector)
+    }
+
+    /// Enable isolated already-loaded drive readers. The runtime for this
+    /// physical library is replaced by per-drive runtimes. A live migration
+    /// from a cluster with device owners requires the offline cutover protocol.
+    #[cfg(feature = "fdb")]
+    pub fn with_loaded_drive_readers(mut self, serial: &str) -> Result<Self> {
+        let library = self
+            .resolve_library(serial)
+            .ok_or_else(|| invalid("未配置驱动器读取带库"))?;
+        for drive in &library.drive_serials {
+            super::drive_read::scope(serial, drive)?;
+        }
+        self.read_drive_libraries.insert(serial.into());
+        Ok(self)
+    }
+
+    /// Install a dedicated changer runtime beside the per-drive readers.
+    #[cfg(feature = "fdb")]
+    pub fn with_drive_recalls(mut self, serial: &str) -> Result<Self> {
+        self = self.with_loaded_drive_readers(serial)?;
+        self.drive_recall_libraries.insert(serial.into());
+        Ok(self)
+    }
+
+    fn uses_changer_runtime(&self, serial: &str) -> bool {
+        #[cfg(feature = "fdb")]
+        {
+            self.drive_recall_libraries.contains(serial)
+        }
+        #[cfg(not(feature = "fdb"))]
+        {
+            let _ = serial;
+            false
+        }
+    }
+
+    fn uses_loaded_drive_readers(&self, serial: &str) -> bool {
+        #[cfg(feature = "fdb")]
+        {
+            self.read_drive_libraries.contains(serial)
+        }
+        #[cfg(not(feature = "fdb"))]
+        {
+            let _ = serial;
+            false
+        }
     }
 
     pub fn value(&self) -> Value {
@@ -691,12 +746,28 @@ struct ClusterState {
 
 impl ClusterState {
     fn new(config: &LibrariesConfig) -> Self {
-        let controls = config
+        let controls: BTreeMap<_, _> = config
             .libraries
             .iter()
             .map(|l| (l.changer_serial.clone(), ControlState::default()))
             .chain(std::iter::once((GATEWAY.into(), ControlState::default())))
             .collect();
+        #[cfg(feature = "fdb")]
+        let controls = {
+            let mut controls = controls;
+            for library in config
+                .libraries
+                .iter()
+                .filter(|l| config.uses_loaded_drive_readers(&l.changer_serial))
+            {
+                for drive in &library.drive_serials {
+                    let scope = super::drive_read::scope(&library.changer_serial, drive)
+                        .expect("已验证驱动器作用域");
+                    controls.insert(scope, ControlState::default());
+                }
+            }
+            controls
+        };
         Self {
             default_library: config.default_library.clone(),
             controls,
@@ -840,6 +911,31 @@ impl ClusterState {
         let expected: BTreeSet<_> = state.controls.keys().cloned().collect();
         let actual: BTreeSet<_> = rows.keys().cloned().collect();
         let missing: BTreeSet<_> = expected.difference(&actual).cloned().collect();
+        #[cfg(feature = "fdb")]
+        let missing = {
+            let mut missing = missing;
+            for library in config.libraries.iter().filter(|library| {
+                config.uses_changer_runtime(&library.changer_serial)
+                    && rows.contains_key(&library.changer_serial)
+            }) {
+                let drives = library
+                    .drive_serials
+                    .iter()
+                    .map(|drive| {
+                        super::drive_read::scope(&library.changer_serial, drive)
+                            .expect("已验证驱动器作用域")
+                    })
+                    .collect::<Vec<_>>();
+                // 整库快照在离线启用驱动器级模式前生成，尚无该库的任何驱动器状态。
+                // 已有部分作用域时仍拒绝缺失，避免丢弃已建立的驱动器状态。
+                if drives.iter().all(|scope| missing.contains(scope)) {
+                    for scope in drives {
+                        missing.remove(&scope);
+                    }
+                }
+            }
+            missing
+        };
         if !actual.is_subset(&expected)
             || missing.iter().any(|id| {
                 config
@@ -1158,7 +1254,12 @@ pub fn run(
             },
         );
     }
-    if running.keys().collect::<BTreeSet<_>>() != state.controls.keys().collect::<BTreeSet<_>>() {
+    let expected_running: BTreeSet<_> = state
+        .controls
+        .keys()
+        .filter(|id| !config.uses_loaded_drive_readers(id) || config.uses_changer_runtime(id))
+        .collect();
+    if running.keys().collect::<BTreeSet<_>>() != expected_running {
         return Err(invalid("运行时与配置库集合不一致"));
     }
     for (id, r) in &running {
@@ -1167,9 +1268,9 @@ pub fn run(
             .set_catalog_quiesced(state.controls[id].catalog_quiesce_index.is_some());
     }
     if legacy_snapshot
-        && running[&config.default_library]
-            .directory
-            .as_ref()
+        && running
+            .get(&config.default_library)
+            .and_then(|r| r.directory.as_ref())
             .is_some_and(|d| d.applied_index() >= directory_index)
     {
         // 本机旧目录已齐全；新库起始为空，之后统一按全局索引推进。
@@ -1318,7 +1419,7 @@ pub fn run(
                 }
             }
             Some(NodeInput::Admin { cmd, reply }) => {
-                let reject = if scope == GATEWAY || !state.controls.contains_key(&scope) {
+                let reject = if scope.starts_with('@') || !running.contains_key(&scope) {
                     Some("管理命令需要明确的已配置带库".into())
                 } else if matches!(cmd, Command::VipAcquire { .. } | Command::VipRelease { .. }) {
                     Some("禁止通过管理入口提交 VIP 命令".into())
@@ -2178,6 +2279,40 @@ mod tests {
         value["default_library"] = json!("alias");
         assert!(LibrariesConfig::parse(&value).is_err());
     }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn drive_ha_restores_compacted_whole_library_control() {
+        let legacy = LibrariesConfig::parse(&json!({
+            "default_library": "B",
+            "libraries": [{"changer_serial": "B", "drive_serials": ["D1", "D2"]}]
+        }))
+        .unwrap();
+        let mut state = ClusterState::new(&legacy);
+        state.controls.get_mut("B").unwrap().applied_index = 5998;
+        state.controls.get_mut(GATEWAY).unwrap().applied_index = 5997;
+        let snapshot = state.snapshot(2, 5999);
+
+        let split = legacy.with_drive_recalls("B").unwrap();
+        let (mut restored, source, index) = ClusterState::restore(&split, &snapshot).unwrap();
+        let first = super::super::drive_read::scope("B", "D1").unwrap();
+        let second = super::super::drive_read::scope("B", "D2").unwrap();
+        assert_eq!((source, index), (2, 5999));
+        assert_eq!(restored.controls["B"].applied_index, 5998);
+        assert_eq!(restored.controls[GATEWAY].applied_index, 5997);
+        assert_eq!(restored.controls[&first].applied_index, 0);
+        assert_eq!(restored.controls[&second].applied_index, 0);
+
+        restored.controls.get_mut(&first).unwrap().applied_index = 6001;
+        let (reloaded, _, _) = ClusterState::restore(&split, &restored.snapshot(2, 6002)).unwrap();
+        assert_eq!(reloaded.controls[&first].applied_index, 6001);
+        restored.controls.remove(&second);
+        assert!(ClusterState::restore(&split, &restored.snapshot(2, 6002)).is_err());
+
+        state.controls.remove("B");
+        assert!(ClusterState::restore(&split, &state.snapshot(2, 5999)).is_err());
+    }
+
     #[test]
     fn reject_ambiguous_or_overlapping_libraries_and_persist_default() {
         let cfg = config();

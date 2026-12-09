@@ -14,13 +14,13 @@ pub(in crate::managed_catalog) mod handoff;
 mod rescan;
 
 #[path = "management_move.rs"]
-pub(super) mod moves;
+pub(in crate::managed_catalog) mod moves;
 
 #[path = "management_assign.rs"]
 pub(super) mod assigns;
 
 #[path = "management_extensions.rs"]
-mod extensions;
+pub(in crate::managed_catalog) mod extensions;
 
 pub(super) async fn retained(
     tr: &Transaction,

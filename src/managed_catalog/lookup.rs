@@ -578,10 +578,14 @@ impl ManagedCatalog {
         cache_path: &Path,
         owner: Option<(ActiveLibraryRoute, u64)>,
     ) -> Result<Option<ResolvedActiveRead>> {
-        self.resolve_active_read_source_at(serial, path, owner)
-            .await?
-            .map(|source| source.plan_read(cache_path))
-            .transpose()
+        self.resolve_active_read_source_at(
+            serial,
+            path,
+            owner.map(|(route, round)| (route, ReadCatalogFence::Library(round))),
+        )
+        .await?
+        .map(|source| source.plan_read(cache_path))
+        .transpose()
     }
 
     /// Resolve the published file and exact index source before a local cache
@@ -593,21 +597,40 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         owner_epoch: u64,
     ) -> Result<Option<ActiveReadSource>> {
-        self.resolve_active_read_source_at(serial, path, Some((route, owner_epoch)))
-            .await
+        self.resolve_active_read_source_at(
+            serial,
+            path,
+            Some((route, ReadCatalogFence::Library(owner_epoch))),
+        )
+        .await
+    }
+
+    pub(crate) async fn resolve_active_read_source_for_drive(
+        &self,
+        serial: &str,
+        path: &[u8],
+        route: ActiveLibraryRoute,
+        owner: &DriveReadOwner,
+    ) -> Result<Option<ActiveReadSource>> {
+        self.resolve_active_read_source_at(
+            serial,
+            path,
+            Some((route, ReadCatalogFence::Drive(owner))),
+        )
+        .await
     }
 
     async fn resolve_active_read_source_at(
         &self,
         serial: &str,
         path: &[u8],
-        owner: Option<(ActiveLibraryRoute, u64)>,
+        owner: Option<(ActiveLibraryRoute, ReadCatalogFence<'_>)>,
     ) -> Result<Option<ActiveReadSource>> {
         control::validate_physical_serial(serial)?;
         let components = path_components(path)?;
         let tr = self.db.create_trx()?;
-        let namespace = if let Some((route, epoch)) = owner {
-            routing::require_runtime_active_owner(&tr, serial, route, epoch).await?
+        let namespace = if let Some((route, fence)) = owner {
+            fence.namespace(&tr, serial, route).await?
         } else {
             routing::require_active_namespace(&tr, serial).await?
         };
@@ -632,6 +655,9 @@ impl ManagedCatalog {
         }
         if placement.library_serial != serial {
             return Err(CatalogError::Corrupt("活动文件副本与带库路由不一致"));
+        }
+        if let Some((_, fence)) = owner {
+            fence.require_volume(copy.volume_id)?;
         }
         let source = read_source_at(&tr, serial, path, resolved).await?;
         drop(tr);

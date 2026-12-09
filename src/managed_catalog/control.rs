@@ -110,7 +110,7 @@ pub use node_rename::{
 };
 pub(super) use node_rename::{require_rename_discard_at, require_rename_observation_at};
 #[path = "node_tasks.rs"]
-mod node_tasks;
+pub(super) mod node_tasks;
 pub(super) use node_tasks::pending_library_prefix as pending_node_task_prefix;
 pub use node_tasks::{
     NodeMutationTask, NodeMutationTaskKind, NodeMutationTaskOutcome, NodeMutationTaskState,
@@ -437,7 +437,7 @@ async fn require_assignment_index(tr: &Transaction, assignment: &TapeAssignment)
     }
 }
 
-fn validate_barcode(barcode: &str) -> Result<()> {
+pub(super) fn validate_barcode(barcode: &str) -> Result<()> {
     if barcode.is_empty()
         || barcode.len() > 64
         || !barcode

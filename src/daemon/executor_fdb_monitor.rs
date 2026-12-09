@@ -163,7 +163,10 @@ pub(super) async fn io_error(
     }
 }
 
-fn capacity(device: &dyn TapeTransport, partition: u8) -> Result<TapeCapacity> {
+pub(in crate::daemon) fn capacity(
+    device: &dyn TapeTransport,
+    partition: u8,
+) -> Result<TapeCapacity> {
     let mam = Mam::with_partition(device, partition);
     // Both values must be present and checked. Never substitute zero for an
     // unavailable attribute or use saturating arithmetic as a capacity proof.

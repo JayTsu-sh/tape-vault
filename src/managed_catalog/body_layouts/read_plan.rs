@@ -112,6 +112,17 @@ impl VerifiedPhysicalPlan {
         Self::seal_extent_slice(source, path, &extents, label, directory, budget).map(Some)
     }
 
+    pub(crate) fn from_recorded_capture(
+        source: &ActiveReadSource,
+        captured: &crate::ltfs::recovery::CapturedIndexSource,
+        label: &crate::ltfs::label::LtfsLabel,
+        directory: &std::path::Path,
+        budget: crate::local_read_storage::ReadStorageBudget,
+    ) -> TapeResult<Self> {
+        let (path, node) = source.captured_body(captured).map_err(catalog_error)?;
+        Self::seal_extent_slice(source, path, &node.extents, label, directory, budget)
+    }
+
     fn seal_extent_slice(
         source: &ActiveReadSource,
         path: String,

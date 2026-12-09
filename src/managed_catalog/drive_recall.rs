@@ -1,0 +1,1261 @@
+//! A physical library has one outstanding drive recall. Only the invocation
+//! that commits a movement intent may issue its CDB. Successors observe it.
+use super::*;
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DriveRecall {
+    pub(crate) id: Uuid,
+    pub(crate) volume: Uuid,
+    pub(crate) pool: Uuid,
+    pub(crate) barcode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_unix_ms: Option<u64>,
+    pub(crate) phase: RecallPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    yield_after_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timing: Option<RecallTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) write: Option<WriteRecall>,
+    admitted_step: Option<Uuid>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RecallTiming {
+    timeout_ms: u64,
+    yield_after_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    writer_yield_ready: bool,
+}
+
+impl RecallTiming {
+    fn valid(self, read: bool) -> bool {
+        self.timeout_ms != 0
+            && self
+                .yield_after_ms
+                .is_none_or(|after| read && after != 0 && after < self.timeout_ms)
+            && (!self.writer_yield_ready || self.yield_after_ms.is_some())
+    }
+}
+
+impl DriveRecall {
+    pub(crate) fn unstarted(&self) -> bool {
+        matches!(
+            self.phase,
+            RecallPhase::Waiting
+                | RecallPhase::Offered { .. }
+                | RecallPhase::Accepted {
+                    plan: RecallPlan { eviction: None, .. }
+                }
+        )
+    }
+
+    fn timing(&self) -> RecallTiming {
+        self.timing.unwrap_or_else(|| {
+            // An upgraded owner cannot reconstruct the age of a legacy
+            // request. Give it a fresh observation window and keep its phase.
+            let deferred = self
+                .write
+                .as_ref()
+                .is_some_and(|write| write.resume.is_some());
+            RecallTiming {
+                timeout_ms: if deferred { 30_000 } else { 600_000 },
+                yield_after_ms: self.yield_after_unix_ms.map(|_| 5_000),
+                writer_yield_ready: false,
+            }
+        })
+    }
+
+    fn can_yield_writer(&self) -> bool {
+        self.write.is_none() && self.timing().yield_after_ms.is_some()
+    }
+
+    pub(crate) fn may_yield_writer(&self) -> bool {
+        self.can_yield_writer() && self.timing().writer_yield_ready
+    }
+
+    fn rotates_for_replica(&self) -> bool {
+        self.write
+            .as_ref()
+            .is_some_and(|write| write.rotate_writer && write.member.is_some())
+    }
+
+    pub(crate) fn may_rotate_writer(&self) -> bool {
+        self.rotates_for_replica() || self.may_yield_writer()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, tag = "phase", rename_all = "snake_case")]
+pub(crate) enum RecallPhase {
+    Waiting,
+    Unthreading {
+        plan: RecallPlan,
+    },
+    Unthreaded {
+        plan: RecallPlan,
+    },
+    Returning {
+        plan: RecallPlan,
+        changer: DriveReadClaim,
+    },
+    Offered {
+        plan: RecallPlan,
+    },
+    Accepted {
+        plan: RecallPlan,
+    },
+    Moving {
+        plan: RecallPlan,
+        changer: DriveReadClaim,
+    },
+    Moved {
+        plan: RecallPlan,
+        changer: DriveReadClaim,
+    },
+    Threading {
+        plan: RecallPlan,
+        changer: DriveReadClaim,
+    },
+}
+
+impl RecallPhase {
+    pub(crate) fn state(&self) -> &'static str {
+        match self {
+            Self::Waiting | Self::Offered { .. } | Self::Accepted { .. } => "waiting",
+            Self::Unthreaded { .. } | Self::Moved { .. } => "recovering",
+            Self::Unthreading { .. }
+            | Self::Returning { .. }
+            | Self::Moving { .. }
+            | Self::Threading { .. } => "unconfirmed",
+        }
+    }
+
+    pub(crate) fn plan(&self) -> Option<&RecallPlan> {
+        match self {
+            Self::Waiting => None,
+            Self::Unthreading { plan }
+            | Self::Unthreaded { plan }
+            | Self::Returning { plan, .. }
+            | Self::Offered { plan }
+            | Self::Accepted { plan }
+            | Self::Moving { plan, .. }
+            | Self::Moved { plan, .. }
+            | Self::Threading { plan, .. } => Some(plan),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecallPlan {
+    pub(crate) drive: String,
+    pub(crate) claim: DriveReadClaim,
+    pub(crate) density: u16,
+    pub(crate) source: u16,
+    pub(crate) destination: u16,
+    pub(crate) eviction: Option<RecallEviction>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecallEviction {
+    pub(crate) volume: Uuid,
+    pub(crate) pool: Uuid,
+    pub(crate) barcode: String,
+    pub(crate) home: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) writer_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_writer: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WriteRecall {
+    pub(crate) avoid_node: Option<u8>,
+    /// A postponed body is stored on this drive worker's node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resume: Option<(String, u8)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) member: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) rotate_writer: bool,
+}
+
+pub(crate) struct RecallRequest {
+    pub(crate) id: Uuid,
+    pub(crate) volume: Uuid,
+    pub(crate) pool: Uuid,
+    pub(crate) timeout: Duration,
+    pub(crate) yield_after: Option<Duration>,
+    pub(crate) write: Option<WriteRecall>,
+}
+
+pub(crate) struct RecallCandidate<'a> {
+    pub(crate) drive: &'a str,
+    pub(crate) density: u16,
+    pub(crate) source: u16,
+    pub(crate) destination: u16,
+    pub(crate) loaded: Option<(&'a str, u16)>,
+    pub(crate) other_drives: &'a [String],
+    pub(crate) allow_writer: bool,
+}
+
+fn recall_key(ns: Uuid, serial: &str) -> Vec<u8> {
+    [PREFIX, b"drive-recall/1/", ns.as_bytes(), serial.as_bytes()].concat()
+}
+
+fn changer_key(ns: Uuid, serial: &str) -> Vec<u8> {
+    [
+        PREFIX,
+        b"drive-recall-changer/1/",
+        ns.as_bytes(),
+        serial.as_bytes(),
+    ]
+    .concat()
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Changer {
+    claim: DriveReadClaim,
+    previous: Option<DriveReadClaim>,
+    ready: bool,
+}
+
+fn invalid() -> CatalogError {
+    CatalogError::Corrupt("驱动器冷读检查点无效")
+}
+
+pub(in crate::managed_catalog) async fn release_claim(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<DriveReadClaim>> {
+    Ok(changer_at(tr, ns, serial).await?.map(|record| record.claim))
+}
+
+pub(in crate::managed_catalog) async fn settled_release_claim(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<DriveReadClaim>> {
+    match changer_at(tr, ns, serial).await? {
+        Some(record) if record.ready => Ok(Some(record.claim)),
+        Some(_) => Err(CatalogError::PoolBusy),
+        None => Ok(None),
+    }
+}
+
+async fn load<T: serde::de::DeserializeOwned>(tr: &Transaction, key: &[u8]) -> Result<Option<T>> {
+    tr.get(key, false)
+        .await?
+        .map(|raw| serde_json::from_slice(&raw).map_err(|_| invalid()))
+        .transpose()
+}
+
+fn write<T: Serialize>(tr: &Transaction, key: &[u8], value: &T) -> Result<()> {
+    tr.set(key, &serde_json::to_vec(value).map_err(|_| invalid())?);
+    Ok(())
+}
+
+pub(in crate::managed_catalog) async fn pending(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<DriveRecall>> {
+    let Some(recall) = load::<DriveRecall>(tr, &recall_key(ns, serial)).await? else {
+        return Ok(None);
+    };
+    let valid_timing = match (
+        recall.timing,
+        recall.expires_unix_ms,
+        recall.yield_after_unix_ms,
+    ) {
+        (Some(timing), None, None) => timing.valid(recall.write.is_none()),
+        (None, Some(expires), legacy_yield) => {
+            expires != 0
+                && legacy_yield.is_none_or(|at| at != 0 && at < expires && recall.write.is_none())
+        }
+        _ => false,
+    };
+    if recall.id.is_nil()
+        || recall.volume.is_nil()
+        || recall.pool.is_nil()
+        || !valid_timing
+        || recall.write.as_ref().is_some_and(|write| {
+            write.member.is_some_and(|member| member.is_nil())
+                || write.rotate_writer && write.member.is_none()
+        })
+        || matches!(recall.phase, RecallPhase::Waiting) != recall.admitted_step.is_none()
+        || recall.admitted_step.is_some_and(|id| id.is_nil())
+    {
+        return Err(invalid());
+    }
+    control::validate_barcode(&recall.barcode)?;
+    if let Some(plan) = recall.phase.plan() {
+        control::validate_physical_serial(&plan.drive)?;
+        plan.claim.validate()?;
+        if plan.source == plan.destination || !plan.density.is_power_of_two() {
+            return Err(invalid());
+        }
+        if let Some(eviction) = &plan.eviction {
+            control::validate_barcode(&eviction.barcode)?;
+            if let Some(drive) = &eviction.other_writer {
+                control::validate_physical_serial(drive)?;
+            }
+            if (!recall.rotates_for_replica()
+                && eviction.writer_epoch.is_some() != eviction.other_writer.is_some())
+                || eviction.other_writer.as_ref() == Some(&plan.drive)
+                || eviction.volume.is_nil()
+                || eviction.pool.is_nil()
+                || eviction.volume == recall.volume
+                || eviction.barcode == recall.barcode
+                || eviction.home == plan.source
+                || eviction.home == plan.destination
+                || eviction.writer_epoch.is_some_and(|epoch| {
+                    (!recall.rotates_for_replica() && !recall.can_yield_writer())
+                        || !drive_write_owner::is_drive_epoch(epoch)
+                })
+            {
+                return Err(invalid());
+            }
+        }
+        match &recall.phase {
+            RecallPhase::Returning { changer, .. }
+            | RecallPhase::Moving { changer, .. }
+            | RecallPhase::Moved { changer, .. }
+            | RecallPhase::Threading { changer, .. } => changer.validate()?,
+            _ => {}
+        }
+    }
+    Ok(Some(recall))
+}
+
+async fn changer_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<Changer>> {
+    let value = load::<Changer>(tr, &changer_key(ns, serial)).await?;
+    if let Some(changer) = value {
+        changer.claim.validate()?;
+        if let Some(old) = changer.previous {
+            old.validate()?;
+            if old.node == changer.claim.node || old.round >= changer.claim.round {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(value)
+}
+
+async fn require_changer(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    claim: DriveReadClaim,
+) -> Result<()> {
+    if !changer_at(tr, ns, serial)
+        .await?
+        .is_some_and(|c| c.claim == claim && c.ready)
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
+    Ok(())
+}
+
+pub(super) async fn require_drive_fence_available(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    drive: &str,
+) -> Result<()> {
+    if let Some(recall) = pending(tr, ns, serial).await?
+        && recall.phase.plan().is_some_and(|plan| plan.drive == drive)
+    {
+        // An offer has issued no device command. The replacement drive owner
+        // must first recover its original writer, then the same recall can be offered again.
+        if matches!(recall.phase, RecallPhase::Offered { .. }) {
+            write(
+                tr,
+                &recall_key(ns, serial),
+                &DriveRecall {
+                    phase: RecallPhase::Waiting,
+                    admitted_step: None,
+                    ..recall
+                },
+            )?;
+        } else {
+            return Err(CatalogError::PoolBusy);
+        }
+    }
+    Ok(())
+}
+
+async fn require_target(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    recall: &DriveRecall,
+) -> Result<()> {
+    let placement = control::verified_placement(tr, recall.volume)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if placement.namespace != ns
+        || placement.library_serial != serial
+        || placement.pool_id != recall.pool
+        || placement.barcode != recall.barcode
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
+    control::logical_libraries::require_business_pool_at(tr, ns, serial, recall.pool).await?;
+    if drive_write_owner::volume_has_writer(tr, ns, recall.volume).await? {
+        return Err(CatalogError::OwnerFenced);
+    }
+    if let Some(write) = &recall.write {
+        if write.rotate_writer
+            && !control::replicated_pools::archive::authorize_recall(
+                tr,
+                ns,
+                recall.pool,
+                write.member.ok_or(CatalogError::OwnerFenced)?,
+                Some((recall.volume, &recall.barcode)),
+                recall.unstarted(),
+            )
+            .await?
+        {
+            return Err(CatalogError::OwnerFenced);
+        }
+        drive_write_owner::require_appendable_at(
+            tr,
+            ns,
+            serial,
+            recall.pool,
+            recall.volume,
+            write.member,
+            recall.unstarted(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn serving_writer_at(tr: &Transaction, ns: Uuid, serial: &str, drive: &str) -> Result<bool> {
+    let Some(Record {
+        claim,
+        phase: Phase::Reading { volume },
+        ..
+    }) = current(tr, &owner_key(ns, serial, drive)).await?
+    else {
+        return Ok(false);
+    };
+    let owner = DriveReadOwner {
+        drive: drive.into(),
+        claim,
+        volume,
+    };
+    match drive_write_owner::eviction_epoch_at(tr, ns, &owner).await {
+        Ok(Some(epoch)) if !active_volume::recovery_active(tr, volume).await? => {
+            match drive_write_owner::require_volume_owner(tr, ns, serial, epoch, volume).await {
+                Err(error) if matches!(error.domain(), CatalogError::OwnerFenced) => Ok(false),
+                result => result,
+            }
+        }
+        Ok(_) => Ok(false),
+        Err(error) if matches!(error.domain(), CatalogError::OwnerFenced) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+async fn require_plan(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    recall: &DriveRecall,
+    plan: &RecallPlan,
+    expected: Phase,
+) -> Result<Record> {
+    require_target(tr, ns, serial, recall).await?;
+    require_read_role(tr, ns, &plan.drive).await?;
+    control::logical_libraries::require_automatic_resource_claims(
+        tr,
+        ns,
+        serial,
+        recall.pool,
+        &plan.drive,
+        Some(plan.source),
+    )
+    .await?;
+    let state = current(tr, &owner_key(ns, serial, &plan.drive))
+        .await?
+        .filter(|record| {
+            record.claim == plan.claim
+                && record.phase == expected
+                && record.densities & plan.density != 0
+        })
+        .ok_or(CatalogError::OwnerFenced)?;
+    if let Some(write) = &recall.write {
+        if let Some((drive, node)) = &write.resume {
+            if *drive != plan.drive || *node != plan.claim.node {
+                return Err(CatalogError::OwnerFenced);
+            }
+        } else if plan.eviction.is_some() && !write.rotate_writer {
+            return Err(CatalogError::OwnerFenced);
+        }
+        let policy = control::management::extensions::settings(tr, ns, &plan.drive).await?;
+        if state.write_densities & plan.density == 0
+            || write.avoid_node == Some(plan.claim.node)
+            || !policy["role"]
+                .as_str()
+                .is_some_and(|role| role.contains('m'))
+        {
+            return Err(CatalogError::OwnerFenced);
+        }
+    }
+    if let Some(old) = plan.eviction.as_ref().filter(|_| expected != Phase::Idle) {
+        let owner = DriveReadOwner {
+            drive: plan.drive.clone(),
+            claim: plan.claim,
+            volume: old.volume,
+        };
+        if matches!(expected, Phase::Reading { .. })
+            && let Some(drive) = old.other_writer.as_deref()
+            && !serving_writer_at(tr, ns, serial, drive).await?
+        {
+            return Err(CatalogError::OwnerFenced);
+        }
+        if drive_write_owner::eviction_epoch_at(tr, ns, &owner).await? != old.writer_epoch
+            || (old.writer_epoch.is_some()
+                && matches!(recall.phase, RecallPhase::Waiting)
+                && !recall.may_rotate_writer())
+        {
+            return Err(CatalogError::OwnerFenced);
+        }
+        let placement = control::verified_placement(tr, old.volume)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        if placement.namespace != ns
+            || placement.library_serial != serial
+            || placement.pool_id != old.pool
+            || placement.barcode != old.barcode
+        {
+            return Err(CatalogError::OwnerFenced);
+        }
+        let assignment = ManagedCatalog::verified_assignment(tr, serial, &old.barcode).await?;
+        if let Some(home) =
+            ManagedCatalog::native_device_home_at(tr, ns, serial, &old.barcode, assignment.as_ref())
+                .await?
+            && home != old.home
+        {
+            return Err(CatalogError::OwnerFenced);
+        }
+        control::logical_libraries::require_automatic_resource_claims(
+            tr,
+            ns,
+            serial,
+            old.pool,
+            &plan.drive,
+            Some(old.home),
+        )
+        .await?;
+    }
+    Ok(state)
+}
+
+pub(super) async fn require_recalled_at(
+    tr: &Transaction,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    owner: &DriveReadOwner,
+) -> Result<Uuid> {
+    let ns = read_namespace(tr, serial, route).await?;
+    let recall = pending(tr, ns, serial)
+        .await?
+        .ok_or(CatalogError::OwnerFenced)?;
+    if recall.volume != owner.volume {
+        return Err(CatalogError::OwnerFenced);
+    }
+    let (RecallPhase::Moved { plan, .. } | RecallPhase::Threading { plan, .. }) = &recall.phase
+    else {
+        return Err(CatalogError::OwnerFenced);
+    };
+    if plan.claim != owner.claim || plan.drive != owner.drive {
+        return Err(CatalogError::OwnerFenced);
+    }
+    require_plan(tr, ns, serial, &recall, plan, Phase::Idle).await?;
+    Ok(ns)
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn begin_recall_changer(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DriveReadClaim,
+    ) -> Result<Option<DriveReadClaim>> {
+        claim.validate()?;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = read_namespace(&tr, serial, route).await?;
+                        control::management::handoff::drive::require_unsealed(&tr, ns, serial)
+                            .await?;
+                        let previous = match changer_at(&tr, ns, serial).await? {
+                            Some(old) if old.claim == claim && !old.ready => {
+                                return Ok(old.previous);
+                            }
+                            Some(old)
+                                if old.ready
+                                    && old.claim.node != claim.node
+                                    && old.claim.round < claim.round =>
+                            {
+                                Some(old.claim)
+                            }
+                            Some(_) => return Err(CatalogError::OwnerFenced),
+                            None => None,
+                        };
+                        write(
+                            &tr,
+                            &changer_key(ns, serial),
+                            &Changer {
+                                claim,
+                                previous,
+                                ready: false,
+                            },
+                        )?;
+                        Ok(previous)
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn confirm_recall_changer(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DriveReadClaim,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = read_namespace(&tr, serial, route).await?;
+                        let saved = changer_at(&tr, ns, serial)
+                            .await?
+                            .filter(|c| c.claim == claim)
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        write(
+                            &tr,
+                            &changer_key(ns, serial),
+                            &Changer {
+                                ready: true,
+                                ..saved
+                            },
+                        )
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn check_recall_changer(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DriveReadClaim,
+    ) -> Result<()> {
+        let tr = self.db.create_trx()?;
+        let ns = read_namespace(&tr, serial, route).await?;
+        require_changer(&tr, ns, serial, claim).await
+    }
+
+    pub(crate) async fn confirm_idle_read_drive(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        drive: &str,
+        claim: DriveReadClaim,
+        densities: (u16, u16),
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = read_namespace(&tr, serial, route).await?;
+                        require_read_role(&tr, ns, drive).await?;
+                        let key = owner_key(ns, serial, drive);
+                        let record = current(&tr, &key).await?.ok_or(CatalogError::OwnerFenced)?;
+                        let phase = Phase::Idle;
+                        if record.claim != claim
+                            || !(matches!(record.phase, Phase::Fencing { .. })
+                                || record.phase == phase)
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        store(
+                            &tr,
+                            &key,
+                            Record {
+                                phase,
+                                densities: densities.0,
+                                write_densities: densities.1,
+                                ..record
+                            },
+                        )
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn idle_read_drive(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        drive: &str,
+    ) -> Result<Option<DriveReadClaim>> {
+        let tr = self.db.create_trx()?;
+        let ns = read_namespace(&tr, serial, route).await?;
+        Ok(current(&tr, &owner_key(ns, serial, drive))
+            .await?
+            .filter(|record| record.phase == Phase::Idle)
+            .map(|record| record.claim))
+    }
+
+    pub(crate) async fn select_recall_plan(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        recall: &DriveRecall,
+        candidate: RecallCandidate<'_>,
+    ) -> Result<Option<RecallPlan>> {
+        let tr = self.db.create_trx()?;
+        let ns = read_namespace(&tr, serial, route).await?;
+        let Some(record) = current(&tr, &owner_key(ns, serial, candidate.drive)).await? else {
+            return Ok(None);
+        };
+        let eviction = match (record.phase, candidate.loaded) {
+            (Phase::Idle, None) => None,
+            (Phase::Reading { volume }, Some((barcode, home))) => {
+                let placement = control::verified_placement(&tr, volume)
+                    .await?
+                    .ok_or(CatalogError::Incomplete)?;
+                if placement.barcode != barcode {
+                    return Ok(None);
+                }
+                let owner = DriveReadOwner {
+                    drive: candidate.drive.into(),
+                    claim: record.claim,
+                    volume,
+                };
+                let writer_epoch = match drive_write_owner::eviction_epoch_at(&tr, ns, &owner).await
+                {
+                    Ok(epoch) => epoch,
+                    Err(error) if matches!(error.domain(), CatalogError::OwnerFenced) => {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                };
+                let mut other_writer = None;
+                if writer_epoch.is_some() && !candidate.allow_writer {
+                    return Ok(None);
+                }
+                if writer_epoch.is_some() && !recall.rotates_for_replica() {
+                    if !recall.may_yield_writer() {
+                        return Ok(None);
+                    }
+                    for drive in candidate
+                        .other_drives
+                        .iter()
+                        .filter(|d| d.as_str() != candidate.drive)
+                    {
+                        if serving_writer_at(&tr, ns, serial, drive).await? {
+                            other_writer = Some(drive.clone());
+                            break;
+                        }
+                    }
+                    if other_writer.is_none() {
+                        return Ok(None);
+                    }
+                }
+                Some(RecallEviction {
+                    volume,
+                    pool: placement.pool_id,
+                    barcode: placement.barcode,
+                    home,
+                    writer_epoch,
+                    other_writer,
+                })
+            }
+            _ => return Ok(None),
+        };
+        let plan = RecallPlan {
+            drive: candidate.drive.into(),
+            claim: record.claim,
+            density: candidate.density,
+            source: candidate.source,
+            destination: candidate.destination,
+            eviction,
+        };
+        match require_plan(&tr, ns, serial, recall, &plan, record.phase).await {
+            Ok(_) => Ok(Some(plan)),
+            Err(error)
+                if matches!(
+                    error.domain(),
+                    CatalogError::OwnerFenced
+                        | CatalogError::Invalid(_)
+                        | CatalogError::PoolBusy
+                        | CatalogError::Incomplete
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn request_drive_recall(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        request: &RecallRequest,
+        drives: &[&str],
+    ) -> Result<Option<DriveRecall>> {
+        let millis = |duration: Duration| {
+            u64::try_from(duration.as_millis())
+                .map_err(|_| CatalogError::Invalid("冷读等待预算超出范围"))
+        };
+        let timing = RecallTiming {
+            timeout_ms: millis(request.timeout)?,
+            yield_after_ms: request.yield_after.map(millis).transpose()?,
+            writer_yield_ready: false,
+        };
+        if !timing.valid(request.write.is_none()) {
+            return Err(CatalogError::Invalid("冷读等待预算无效"));
+        }
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = read_namespace(&tr, serial, route).await?;
+                        if let Some(recall) = pending(&tr, ns, serial).await? {
+                            return Ok(Some(recall));
+                        }
+                        control::management::handoff::drive::require_admitting(&tr, ns, serial)
+                            .await?;
+                        for drive in drives {
+                            if current(&tr, &owner_key(ns, serial, drive))
+                                .await?
+                                .is_some_and(|r| {
+                                    r.phase
+                                        == Phase::Reading {
+                                            volume: request.volume,
+                                        }
+                                })
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        let placement = control::verified_placement(&tr, request.volume)
+                            .await?
+                            .ok_or(CatalogError::Incomplete)?;
+                        let recall = DriveRecall {
+                            id: request.id,
+                            volume: request.volume,
+                            pool: request.pool,
+                            expires_unix_ms: None,
+                            yield_after_unix_ms: None,
+                            timing: Some(timing),
+                            barcode: placement.barcode,
+                            phase: RecallPhase::Waiting,
+                            write: request.write.clone(),
+                            admitted_step: None,
+                        };
+                        require_target(&tr, ns, serial, &recall).await?;
+                        control::native_device::require_library_available(&tr, ns, serial).await?;
+                        write(&tr, &recall_key(ns, serial), &recall)?;
+                        Ok(Some(recall))
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn pending_drive_recall(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+    ) -> Result<Option<DriveRecall>> {
+        let tr = self.db.create_trx()?;
+        let ns = read_namespace(&tr, serial, route).await?;
+        pending(&tr, ns, serial).await
+    }
+
+    /// The current changer measures elapsed time locally. Only the original
+    /// unstarted request can change, and another owner can reuse a committed
+    /// yield decision without comparing its clock with the previous owner's.
+    pub(crate) async fn update_drive_recall_wait(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DriveReadClaim,
+        original: DriveRecall,
+        waited: Duration,
+    ) -> Result<Option<DriveRecall>> {
+        let timing = original.timing();
+        let expired = original.unstarted() && waited >= Duration::from_millis(timing.timeout_ms);
+        let ready = matches!(original.phase, RecallPhase::Waiting)
+            && !timing.writer_yield_ready
+            && timing
+                .yield_after_ms
+                .is_some_and(|after| waited >= Duration::from_millis(after));
+        if !expired && !ready {
+            return Ok(Some(original));
+        }
+        let original = &original;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = read_namespace(&tr, serial, route).await?;
+                        let Some(saved) = pending(&tr, ns, serial).await? else {
+                            return Ok(None);
+                        };
+                        if &saved != original {
+                            return Ok(None);
+                        }
+                        require_changer(&tr, ns, serial, claim).await?;
+                        let key = recall_key(ns, serial);
+                        if expired {
+                            tr.clear(&key);
+                            return Ok(None);
+                        }
+                        let updated = DriveRecall {
+                            expires_unix_ms: None,
+                            yield_after_unix_ms: None,
+                            timing: Some(RecallTiming {
+                                writer_yield_ready: true,
+                                ..timing
+                            }),
+                            ..saved
+                        };
+                        write(&tr, &key, &updated)?;
+                        Ok(Some(updated))
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn advance_drive_recall(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        authority: DriveReadClaim,
+        original: &DriveRecall,
+        next: &RecallPhase,
+    ) -> Result<bool> {
+        self.advance_drive_recall_checked(serial, route, authority, original, next, None)
+            .await
+    }
+
+    pub(crate) async fn start_recall_unthreading(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        authority: DriveReadClaim,
+        original: &DriveRecall,
+        next: &RecallPhase,
+        index: Option<ActiveIndexIdentity>,
+    ) -> Result<bool> {
+        self.advance_drive_recall_checked(serial, route, authority, original, next, index)
+            .await
+    }
+
+    async fn advance_drive_recall_checked(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        authority: DriveReadClaim,
+        original: &DriveRecall,
+        next: &RecallPhase,
+        index: Option<ActiveIndexIdentity>,
+    ) -> Result<bool> {
+        let admitted_step = Some(Uuid::new_v4());
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = read_namespace(&tr, serial, route).await?;
+                        let saved = pending(&tr, ns, serial).await?;
+                        if saved.as_ref() != Some(original) {
+                            // Only the invocation that durably advanced the step can
+                            // dispatch it, including when FDB retries a lost commit reply.
+                            return Ok(saved.is_some_and(|r| {
+                                r.id == original.id
+                                    && r.phase == *next
+                                    && r.admitted_step == admitted_step
+                            }));
+                        }
+                        let expected = next.plan().ok_or(CatalogError::OwnerFenced)?;
+                        let eviction = expected.eviction.as_ref();
+                        let reading = || {
+                            eviction
+                                .map(|e| Phase::Reading { volume: e.volume })
+                                .ok_or(CatalogError::OwnerFenced)
+                        };
+                        let draining = || {
+                            eviction
+                                .map(|e| Phase::Draining { volume: e.volume })
+                                .ok_or(CatalogError::OwnerFenced)
+                        };
+                        let on_drive = authority == expected.claim;
+                        let is_original_plan = original.phase.plan() == Some(expected);
+                        let mut drive_change = None;
+                        let phase = match (&original.phase, next) {
+                            (RecallPhase::Waiting, RecallPhase::Offered { .. }) => {
+                                require_changer(&tr, ns, serial, authority).await?;
+                                eviction
+                                    .map_or(Phase::Idle, |e| Phase::Reading { volume: e.volume })
+                            }
+                            (RecallPhase::Offered { .. }, RecallPhase::Accepted { .. })
+                                if is_original_plan && on_drive && eviction.is_none() =>
+                            {
+                                Phase::Idle
+                            }
+                            (RecallPhase::Offered { .. }, RecallPhase::Unthreading { .. })
+                                if is_original_plan && on_drive =>
+                            {
+                                let old = eviction.ok_or(CatalogError::OwnerFenced)?;
+                                if old.writer_epoch.is_some() {
+                                    drive_write_owner::require_settled_eviction(
+                                        &tr,
+                                        serial,
+                                        old.volume,
+                                        index.ok_or(CatalogError::Incomplete)?,
+                                    )
+                                    .await?;
+                                }
+                                drive_change = Some(draining()?);
+                                reading()?
+                            }
+                            (RecallPhase::Unthreading { .. }, RecallPhase::Unthreaded { .. })
+                                if is_original_plan && on_drive =>
+                            {
+                                draining()?
+                            }
+                            (
+                                RecallPhase::Unthreaded { .. },
+                                RecallPhase::Returning { changer, .. },
+                            ) if is_original_plan && *changer == authority => {
+                                require_changer(&tr, ns, serial, authority).await?;
+                                draining()?
+                            }
+                            (
+                                RecallPhase::Returning { changer, .. },
+                                RecallPhase::Accepted { .. },
+                            ) if is_original_plan && authority.round >= changer.round => {
+                                require_changer(&tr, ns, serial, authority).await?;
+                                drive_change = Some(Phase::Idle);
+                                draining()?
+                            }
+                            (RecallPhase::Accepted { .. }, RecallPhase::Moving { changer, .. })
+                                if is_original_plan && *changer == authority =>
+                            {
+                                require_changer(&tr, ns, serial, authority).await?;
+                                Phase::Idle
+                            }
+                            (
+                                RecallPhase::Moving { changer, .. },
+                                RecallPhase::Moved { changer: saved, .. },
+                            ) if is_original_plan
+                                && changer == saved
+                                && authority.round >= changer.round =>
+                            {
+                                require_changer(&tr, ns, serial, authority).await?;
+                                Phase::Idle
+                            }
+                            (
+                                RecallPhase::Moved { changer, .. },
+                                RecallPhase::Threading { changer: saved, .. },
+                            ) if is_original_plan && changer == saved && on_drive => Phase::Idle,
+                            _ => return Err(CatalogError::OwnerFenced),
+                        };
+                        let record =
+                            require_plan(&tr, ns, serial, original, expected, phase).await?;
+                        if let Some(phase) = drive_change {
+                            if phase == Phase::Idle
+                                && let Some(old) = eviction.filter(|old| old.writer_epoch.is_some())
+                            {
+                                // The changer has now observed the original cartridge in its home.
+                                drive_write_owner::retire_evicted_writer(&tr, ns, old.volume);
+                            }
+                            store(
+                                &tr,
+                                &owner_key(ns, serial, &expected.drive),
+                                Record { phase, ..record },
+                            )?;
+                        }
+                        let updated = DriveRecall {
+                            phase: next.clone(),
+                            admitted_step,
+                            ..original.clone()
+                        };
+                        if matches!(
+                            next,
+                            RecallPhase::Moving { .. } | RecallPhase::Returning { .. }
+                        ) {
+                            control::logical_libraries::note_mechanical_observation_stale(
+                                &tr, ns, serial,
+                            );
+                        }
+                        write(&tr, &recall_key(ns, serial), &updated)?;
+                        Ok(true)
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn cancel_unstarted_recall(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        id: Uuid,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = read_namespace(&tr, serial, route).await?;
+                        if pending(&tr, ns, serial)
+                            .await?
+                            .is_some_and(|r| r.id == id && r.unstarted())
+                        {
+                            tr.clear(&recall_key(ns, serial));
+                        }
+                        Ok(())
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn require_recalled_drive(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: &DriveReadOwner,
+    ) -> Result<()> {
+        require_recalled_at(&self.db.create_trx()?, serial, route, owner)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn publish_recalled_drive(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: &DriveReadOwner,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        if require_at(&tr, serial, route, owner).await.is_ok() {
+                            return Ok(());
+                        }
+                        let ns = require_recalled_at(&tr, serial, route, owner).await?;
+                        let key = owner_key(ns, serial, &owner.drive);
+                        let record = current(&tr, &key).await?.ok_or(CatalogError::OwnerFenced)?;
+                        // A cold read that claimed a writer gets a short exclusive
+                        // read window. This also lets the spool ask for the old write
+                        // volume before new PUTs bind the just-loaded read cartridge.
+                        let yielded_writer = pending(&tr, ns, serial)
+                            .await?
+                            .as_ref()
+                            .filter(|recall| recall.write.is_none())
+                            .and_then(|recall| recall.phase.plan())
+                            .and_then(|plan| plan.eviction.as_ref())
+                            .is_some_and(|old| old.writer_epoch.is_some());
+                        let write_after_unix_ms = if yielded_writer {
+                            Some(
+                                std::time::SystemTime::UNIX_EPOCH
+                                    .elapsed()
+                                    .ok()
+                                    .and_then(|now| u64::try_from(now.as_millis() + 5000).ok())
+                                    .ok_or(CatalogError::Invalid("冷读调度时间无效"))?,
+                            )
+                        } else {
+                            None
+                        };
+                        store(
+                            &tr,
+                            &key,
+                            Record {
+                                phase: Phase::Reading {
+                                    volume: owner.volume,
+                                },
+                                write_after_unix_ms,
+                                ..record
+                            },
+                        )?;
+                        tr.clear(&recall_key(ns, serial));
+                        Ok(())
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_recall_wait_can_be_recovered_without_trusting_the_old_wall_clock() {
+        let id = Uuid::new_v4();
+        let legacy = serde_json::json!({
+            "id": id,
+            "volume": Uuid::new_v4(),
+            "pool": Uuid::new_v4(),
+            "barcode": "RECALL01L8",
+            "expires_unix_ms": 100_000,
+            "yield_after_unix_ms": 95_000,
+            "phase": {"phase": "waiting"}
+        });
+        let recall: DriveRecall = serde_json::from_value(legacy).unwrap();
+        assert_eq!(recall.id, id);
+        assert!(recall.unstarted());
+        assert!(!recall.may_yield_writer());
+        assert_eq!(recall.timing().yield_after_ms, Some(5_000));
+
+        let ready = DriveRecall {
+            expires_unix_ms: None,
+            yield_after_unix_ms: None,
+            timing: Some(RecallTiming {
+                writer_yield_ready: true,
+                ..recall.timing()
+            }),
+            ..recall
+        };
+        let raw = serde_json::to_value(&ready).unwrap();
+        assert!(raw.get("expires_unix_ms").is_none());
+        let resumed: DriveRecall = serde_json::from_value(raw).unwrap();
+        assert_eq!(resumed.id, id);
+        assert!(resumed.may_yield_writer());
+    }
+}

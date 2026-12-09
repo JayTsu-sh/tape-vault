@@ -485,8 +485,14 @@ impl ManagedCatalog {
         let tr = self.db.create_trx()?;
         let namespace = routing::require_active_namespace(&tr, &receipt.library_serial).await?;
         if namespace != receipt.namespace
-            || !routing::require_active_owner(&tr, namespace, &receipt.library_serial, owner_epoch)
-                .await?
+            || !drive_write_owner::require_volume_owner(
+                &tr,
+                namespace,
+                &receipt.library_serial,
+                owner_epoch,
+                receipt.volume_id,
+            )
+            .await?
         {
             return Err(CatalogError::Invalid("恢复文件 owner 或命名空间不一致"));
         }
@@ -736,11 +742,12 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
-                            if !routing::require_active_owner(
+                            if !drive_write_owner::require_volume_owner(
                                 &tr,
                                 intent.namespace,
                                 &intent.library_serial,
                                 intent.owner_epoch,
+                                intent.volume_id,
                             )
                             .await?
                             {
@@ -893,12 +900,10 @@ impl ManagedCatalog {
                                     return Ok(PublishOutcome::BatchClaimed);
                                 }
                             }
+                            let debit = drive_write_owner::plan_space_debit(&tr, &intent).await?;
                             let archive_permit = if sealed_reclaim.is_none() {
-                                control::replicated_pools::archive::take_permit(
-                                    &tr,
-                                    &intent.request(),
-                                )
-                                .await?
+                                control::replicated_pools::archive::take_permit(&tr, &intent)
+                                    .await?
                             } else {
                                 None
                             };
@@ -935,6 +940,9 @@ impl ManagedCatalog {
                             } else {
                                 2
                             };
+                            if let Some(debit) = debit {
+                                debit.apply(&tr);
+                            }
                             tr.set(&key, &encode_version(&intent, permit, version));
                             tr.set(&volume_key(&intent), intent.namespace.as_bytes());
                             for claim in [path_key(&intent), file_key(&intent)] {
@@ -981,11 +989,12 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
-                            if !routing::require_active_owner(
+                            if !drive_write_owner::require_volume_owner(
                                 &tr,
                                 receipt.namespace,
                                 &receipt.library_serial,
                                 receipt.owner_epoch,
+                                receipt.volume_id,
                             )
                             .await?
                             {
@@ -1097,11 +1106,12 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
-                            if !routing::require_active_owner(
+                            if !drive_write_owner::require_volume_owner(
                                 &tr,
                                 intent.namespace,
                                 &intent.library_serial,
                                 intent.owner_epoch,
+                                intent.volume_id,
                             )
                             .await?
                             {
@@ -1132,7 +1142,18 @@ impl ManagedCatalog {
                                         &cancellation_fingerprint(&intent),
                                     )
                                 } else {
-                                    Ok(PublishOutcome::RequestNotRegistered)
+                                    if recovery
+                                        && drive_write_owner::is_drive_epoch(intent.owner_epoch)
+                                        && control::replicated_pools::archive::recovered_member_at(
+                                            &tr,
+                                            &intent.request(),
+                                        )
+                                        .await?
+                                    {
+                                        Ok(PublishOutcome::AttemptDiscarded)
+                                    } else {
+                                        Ok(PublishOutcome::RequestNotRegistered)
+                                    }
                                 };
                             };
                             let (saved, permit) = decode(
@@ -1227,17 +1248,30 @@ impl ManagedCatalog {
                                     return Err(CatalogError::Corrupt("活动写前预约卷倒排缺失"));
                                 }
                             }
-                            let release =
-                                maintenance::release(&tr, intent.namespace, permit).await?;
-                            release.apply(&tr);
-                            tr.set(
-                                &op_key(
-                                    intent.namespace,
-                                    intent.request_epoch,
-                                    intent.operation_id,
-                                ),
-                                &requests::terminal_value(&cancellation_fingerprint(&intent), None),
-                            );
+                            let retry_archive = recovery
+                                && drive_write_owner::is_drive_epoch(intent.owner_epoch)
+                                && control::replicated_pools::archive::restore_permit(
+                                    &tr,
+                                    &intent.request(),
+                                    permit,
+                                )
+                                .await?;
+                            if !retry_archive {
+                                let release =
+                                    maintenance::release(&tr, intent.namespace, permit).await?;
+                                release.apply(&tr);
+                                tr.set(
+                                    &op_key(
+                                        intent.namespace,
+                                        intent.request_epoch,
+                                        intent.operation_id,
+                                    ),
+                                    &requests::terminal_value(
+                                        &cancellation_fingerprint(&intent),
+                                        None,
+                                    ),
+                                );
+                            }
                             if upgraded.is_some() {
                                 tr.clear(&requests::intent_key(&stub));
                                 tr.clear(&upgraded_key(&intent));
@@ -1248,7 +1282,11 @@ impl ManagedCatalog {
                             if reserved.is_some() {
                                 clear(&tr, &intent);
                             }
-                            Ok(PublishOutcome::RequestCancelled)
+                            Ok(if retry_archive {
+                                PublishOutcome::AttemptDiscarded
+                            } else {
+                                PublishOutcome::RequestCancelled
+                            })
                         }
                         .await,
                     )
