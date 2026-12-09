@@ -784,14 +784,49 @@ async fn fixture_with_pool_layout(
     }
 }
 
-/// Fault injection at the SCSI boundary; None disables BUSY, Some(0) persists.
+#[derive(Clone, Copy, Default)]
+enum MoveTestRejection {
+    #[default]
+    Busy,
+    TaskSetFull,
+    MediumMayHaveChanged,
+    DeferredMediumMayHaveChanged,
+}
+impl MoveTestRejection {
+    fn status(self) -> u8 {
+        match self {
+            Self::Busy => 0x08,
+            Self::TaskSetFull => 0x28,
+            Self::MediumMayHaveChanged | Self::DeferredMediumMayHaveChanged => 0x02,
+        }
+    }
+    fn sense(self) -> Option<[u8; 3]> {
+        match self {
+            Self::MediumMayHaveChanged | Self::DeferredMediumMayHaveChanged => {
+                Some([0x06, 0x28, 0x00])
+            }
+            _ => None,
+        }
+    }
+    fn receipt_kind(self) -> &'static str {
+        match self {
+            Self::Busy => "scsi_busy",
+            Self::TaskSetFull => "scsi_task_set_full",
+            Self::MediumMayHaveChanged | Self::DeferredMediumMayHaveChanged => {
+                "scsi_unit_attention"
+            }
+        }
+    }
+}
+
+/// Fault injection at the SCSI boundary; None disables the rejection, Some(0) persists.
 #[derive(Default)]
 struct MoveBusy {
     remaining: Mutex<Option<u32>>,
     hold_reply: AtomicBool,
     reply_waiting: AtomicBool,
     reset_attention: AtomicBool,
-    task_set_full: AtomicBool,
+    rejection: Mutex<MoveTestRejection>,
 }
 impl MoveBusy {
     fn reject(&self) -> bool {
@@ -854,14 +889,34 @@ impl TapeTransport for FailVci {
             });
         }
         if cdb[0] == 0xa5 && self.move_busy.reject() {
-            if self.move_busy.task_set_full.load(Ordering::SeqCst) {
-                return Err(tape_rs::error::TapeError::ScsiStatus {
-                    device: self.inner.identity().into(),
-                    status: 0x28,
-                });
-            }
-            return Err(tape_rs::error::TapeError::Busy {
-                device: self.inner.identity().into(),
+            use tape_rs::error::TapeError;
+            let rejection = *self.move_busy.rejection.lock().unwrap();
+            let device = self.inner.identity().into();
+            return Err(match rejection {
+                MoveTestRejection::Busy => TapeError::Busy { device },
+                MoveTestRejection::TaskSetFull => TapeError::ScsiStatus {
+                    device,
+                    status: rejection.status(),
+                },
+                MoveTestRejection::MediumMayHaveChanged
+                | MoveTestRejection::DeferredMediumMayHaveChanged => {
+                    let response =
+                        if matches!(rejection, MoveTestRejection::DeferredMediumMayHaveChanged) {
+                            0x73
+                        } else {
+                            0x72
+                        };
+                    let [sense_key, asc, ascq] = rejection.sense().unwrap();
+                    TapeError::ScsiCommand {
+                        status: rejection.status(),
+                        sense_key,
+                        asc,
+                        ascq,
+                        sense: Some(Box::new(tape_rs::scsi::sense::SenseInfo::from_bytes(&[
+                            response, sense_key, asc, ascq, 0, 0, 0, 0,
+                        ]))),
+                    }
+                }
             });
         }
         if cdb[0] == 0xa5 && self.fail_move.swap(false, Ordering::SeqCst) {

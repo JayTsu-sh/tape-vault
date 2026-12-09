@@ -1,7 +1,9 @@
 //! Strict original physical plan. Reconciliation never chooses a new target.
 use super::*;
 use crate::changer::element::ElementAddressMap;
-use crate::scsi::sg_io::{SCSI_STATUS_BUSY, SCSI_STATUS_TASK_SET_FULL};
+use crate::scsi::sg_io::{
+    SCSI_STATUS_BUSY, SCSI_STATUS_CHECK_CONDITION, SCSI_STATUS_TASK_SET_FULL,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +44,9 @@ pub enum MovePhase {
 #[serde(deny_unknown_fields)]
 pub struct MoveNonExecution {
     pub scsi_status: u8,
+    /// Sense key, ASC and ASCQ from a complete current response, in that order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scsi_sense: Option<[u8; 3]>,
     pub owner_epoch: u64,
     pub error: String,
 }
@@ -147,13 +152,52 @@ impl MovePlan {
         Ok(())
     }
 }
-impl MoveNonExecution {
-    pub(super) fn receipt_kind(status: u8) -> Option<&'static str> {
-        match status {
-            SCSI_STATUS_BUSY => Some("scsi_busy"),
-            SCSI_STATUS_TASK_SET_FULL => Some("scsi_task_set_full"),
+/// Target responses that prove this MOVE was not executed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoveRejection {
+    Busy,
+    TaskSetFull,
+    MediumMayHaveChanged,
+}
+impl MoveRejection {
+    pub(crate) fn from_status(status: u8, sense: Option<[u8; 3]>) -> Option<Self> {
+        match (status, sense) {
+            (SCSI_STATUS_BUSY, None) => Some(Self::Busy),
+            (SCSI_STATUS_TASK_SET_FULL, None) => Some(Self::TaskSetFull),
+            (SCSI_STATUS_CHECK_CONDITION, Some([0x06, 0x28, 0x00])) => {
+                Some(Self::MediumMayHaveChanged)
+            }
             _ => None,
         }
+    }
+
+    pub(super) fn status(self) -> u8 {
+        match self {
+            Self::Busy => SCSI_STATUS_BUSY,
+            Self::TaskSetFull => SCSI_STATUS_TASK_SET_FULL,
+            Self::MediumMayHaveChanged => SCSI_STATUS_CHECK_CONDITION,
+        }
+    }
+
+    pub(super) fn sense(self) -> Option<[u8; 3]> {
+        match self {
+            Self::MediumMayHaveChanged => Some([0x06, 0x28, 0x00]),
+            _ => None,
+        }
+    }
+
+    pub(super) fn receipt_kind(self) -> &'static str {
+        match self {
+            Self::Busy => "scsi_busy",
+            Self::TaskSetFull => "scsi_task_set_full",
+            Self::MediumMayHaveChanged => "scsi_unit_attention",
+        }
+    }
+}
+
+impl MoveNonExecution {
+    pub(crate) fn rejection(&self) -> Option<MoveRejection> {
+        MoveRejection::from_status(self.scsi_status, self.scsi_sense)
     }
 }
 
@@ -171,7 +215,7 @@ impl MoveExecution {
         if execution.version != 1
             || execution.non_execution.as_ref().is_some_and(|proof| {
                 execution.phase != MovePhase::Moving
-                    || MoveNonExecution::receipt_kind(proof.scsi_status).is_none()
+                    || proof.rejection().is_none()
                     || proof.owner_epoch == 0
                     || proof.error.is_empty()
                     || proof.error.len() > 2048

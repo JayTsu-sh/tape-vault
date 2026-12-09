@@ -2,6 +2,7 @@
 use super::*;
 #[path = "management_move_plan.rs"]
 mod plan;
+pub(crate) use plan::MoveRejection;
 pub use plan::{
     MoveExecution, MoveLocation, MoveLocationKind, MoveNonExecution, MovePhase, MovePlan,
 };
@@ -13,24 +14,24 @@ const MOVE_REQUIRES_OFFLINE: &str = "移入 I/E 前必须先离线磁带";
 pub(crate) enum MoveFailure {
     Prepared(String),
     UnloadedOnline(String),
-    Rejected { status: u8, detail: String },
+    Rejected {
+        rejection: MoveRejection,
+        detail: String,
+    },
 }
 impl MoveFailure {
     pub(crate) fn is_offline_denial(error: &CatalogError) -> bool {
         matches!(error.domain(), CatalogError::Invalid(MOVE_REQUIRES_OFFLINE))
     }
 
-    fn checkpoint(&self) -> Result<(MovePhase, &'static str, &str)> {
-        Ok(match self {
+    fn checkpoint(&self) -> (MovePhase, &'static str, &str) {
+        match self {
             Self::Prepared(detail) => (MovePhase::Prepared, "prepared", detail),
             Self::UnloadedOnline(detail) => (MovePhase::Unloading, "unload_confirmed", detail),
-            Self::Rejected { status, detail } => (
-                MovePhase::Moving,
-                MoveNonExecution::receipt_kind(*status)
-                    .ok_or(CatalogError::Invalid("MOVE 状态不能证明命令未执行"))?,
-                detail,
-            ),
-        })
+            Self::Rejected { rejection, detail } => {
+                (MovePhase::Moving, rejection.receipt_kind(), detail)
+            }
+        }
     }
 }
 
@@ -58,8 +59,9 @@ pub(super) fn validate_execution(task: &Value, request: &ManagementRequest) -> R
                 MovePhase::Prepared => proof == "prepared",
                 MovePhase::Unloading => proof == "unload_confirmed",
                 MovePhase::Moving => execution.non_execution.as_ref().is_some_and(|p| {
-                    MoveNonExecution::receipt_kind(p.scsi_status).is_some_and(|kind| proof == kind)
+                    p.rejection().is_some_and(|r| proof == r.receipt_kind())
                         && result["scsi_status"] == p.scsi_status
+                        && result["scsi_sense"] == json!(p.scsi_sense)
                         && p.error == result["error"]
                         && p.owner_epoch <= task["owner_epoch"].as_u64().unwrap_or(0)
                 }),
@@ -631,14 +633,11 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         owner: u64,
         request: &ManagementRequest,
-        status: u8,
+        rejection: MoveRejection,
         detail: &str,
     ) -> Result<Value> {
         require_request(serial, route, request)?;
-        if MoveNonExecution::receipt_kind(status).is_none()
-            || detail.is_empty()
-            || detail.len() > 2048
-        {
+        if detail.is_empty() || detail.len() > 2048 {
             return Err(CatalogError::Invalid("MOVE 拒绝状态或诊断无效"));
         }
         self.db
@@ -661,7 +660,7 @@ impl ManagedCatalog {
                             return Err(CatalogError::Invalid("拒绝回包缺少原 MOVE 意图"));
                         }
                         if let Some(proof) = &execution.non_execution {
-                            if proof.scsi_status != status
+                            if proof.rejection() != Some(rejection)
                                 || proof.error != detail
                                 || proof.owner_epoch > owner
                             {
@@ -670,7 +669,8 @@ impl ManagedCatalog {
                             return Ok(task);
                         }
                         execution.non_execution = Some(MoveNonExecution {
-                            scsi_status: status,
+                            scsi_status: rejection.status(),
+                            scsi_sense: rejection.sense(),
                             owner_epoch: owner,
                             error: detail.into(),
                         });
@@ -695,7 +695,7 @@ impl ManagedCatalog {
         failure: &MoveFailure,
     ) -> Result<Value> {
         require_request(serial, route, request)?;
-        let (phase, proof, detail) = failure.checkpoint()?;
+        let (phase, proof, detail) = failure.checkpoint();
         if detail.is_empty() || detail.len() > 2048 {
             return Err(CatalogError::Invalid("搬带失败诊断长度无效"));
         }
@@ -720,9 +720,9 @@ impl ManagedCatalog {
                             return Err(CatalogError::Invalid("持久阶段与原未执行证明不符"));
                         }
                         match failure {
-                            MoveFailure::Rejected { status, .. } => {
+                            MoveFailure::Rejected { rejection, .. } => {
                                 if !execution.non_execution.as_ref().is_some_and(|p| {
-                                    p.scsi_status == *status
+                                    p.rejection() == Some(*rejection)
                                         && p.error == detail
                                         && p.owner_epoch <= owner
                                 }) {
@@ -795,6 +795,9 @@ impl ManagedCatalog {
                         result["non_execution"] = json!(proof);
                         if let Some(rejection) = &execution.non_execution {
                             result["scsi_status"] = json!(rejection.scsi_status);
+                            if let Some(sense) = rejection.scsi_sense {
+                                result["scsi_sense"] = json!(sense);
+                            }
                         }
                         task["status"] = json!("failed");
                         task["result"] = result;

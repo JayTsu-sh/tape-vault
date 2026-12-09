@@ -5,9 +5,9 @@ use super::*;
 use crate::changer::element::{ElementAddressMap, ElementStatus};
 use crate::managed_catalog::{
     CatalogError, ManagementRequest, MoveExecution, MoveFailure, MoveLocation, MoveLocationKind,
-    MovePhase, MovePlan,
+    MovePhase, MovePlan, MoveRejection,
 };
-use crate::scsi::sg_io::{SCSI_STATUS_BUSY, SCSI_STATUS_TASK_SET_FULL};
+
 use serde_json::Value;
 
 fn refused(detail: impl Into<String>) -> TapeError {
@@ -251,7 +251,7 @@ impl Job {
             .as_ref()
             .and_then(|e| e.non_execution.as_ref())
             .map(|p| MoveFailure::Rejected {
-                status: p.scsi_status,
+                rejection: p.rejection().expect("validated MOVE rejection"),
                 detail: p.error.clone(),
             });
         Ok(Self {
@@ -290,7 +290,7 @@ impl Job {
             Ok(execution) => {
                 if let Some(proof) = &execution.non_execution {
                     self.failure = Some(MoveFailure::Rejected {
-                        status: proof.scsi_status,
+                        rejection: proof.rejection().expect("validated MOVE rejection"),
                         detail: proof.error.clone(),
                     });
                 }
@@ -411,7 +411,7 @@ impl Job {
             },
             other => return Ok(other.map(|_| false)),
         }
-        if let Some(MoveFailure::Rejected { status, detail }) = &self.failure
+        if let Some(MoveFailure::Rejected { rejection, detail }) = &self.failure
             && self
                 .execution
                 .as_ref()
@@ -425,7 +425,7 @@ impl Job {
                     route,
                     round,
                     &self.request,
-                    *status,
+                    *rejection,
                     detail,
                 ),
             );
@@ -681,17 +681,28 @@ impl Job {
             if let Err(error) =
                 changer.move_medium_once(plan.source.address, plan.destination.address)
             {
-                let status = match &error {
-                    TapeError::Busy { .. } => SCSI_STATUS_BUSY,
-                    TapeError::ScsiStatus {
-                        status: SCSI_STATUS_TASK_SET_FULL,
+                let rejection = match &error {
+                    TapeError::Busy { .. } => Some(MoveRejection::Busy),
+                    TapeError::ScsiStatus { status, .. } => {
+                        MoveRejection::from_status(*status, None)
+                    }
+                    TapeError::ScsiCommand {
+                        status,
+                        sense: Some(sense),
                         ..
-                    } => SCSI_STATUS_TASK_SET_FULL,
-                    _ => return Err(error),
+                    } => {
+                        // Deferred or malformed sense cannot prove the current MOVE was rejected.
+                        sense.current_condition().and_then(|(key, asc, ascq)| {
+                            MoveRejection::from_status(*status, Some([key, asc, ascq]))
+                        })
+                    }
+                    _ => None,
                 };
-                // Only these target statuses prove that MOVE was not accepted.
+                let Some(rejection) = rejection else {
+                    return Err(error);
+                };
                 self.failure = Some(MoveFailure::Rejected {
-                    status,
+                    rejection,
                     detail: bounded_error(&error.to_string()),
                 });
             }

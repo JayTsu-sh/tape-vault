@@ -355,16 +355,35 @@ fn physical_export_requires_offline_and_preserves_assignment_and_files() {
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；MOVE 未知结果与接管，仅使用模拟磁带"]
 fn physical_export_does_not_replay_an_unconfirmed_move_after_takeover() {
-    export_after_unknown_move(false);
+    export_after_unknown_move(UnknownMove::Host);
 }
 
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；换带器复位与接管，仅使用模拟磁带"]
 fn physical_export_stops_after_move_reset_attention() {
-    export_after_unknown_move(true);
+    export_after_unknown_move(UnknownMove::Reset);
 }
 
-fn export_after_unknown_move(reset: bool) {
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；延迟 sense 不证明当前 MOVE 未执行，仅使用模拟磁带"]
+fn physical_export_does_not_settle_move_with_deferred_attention() {
+    export_after_unknown_move(UnknownMove::DeferredAttention);
+}
+
+#[derive(Clone, Copy)]
+enum UnknownMove {
+    Host,
+    Reset,
+    DeferredAttention,
+}
+
+fn export_after_unknown_move(fault: UnknownMove) {
+    let reset = matches!(fault, UnknownMove::Reset);
+    let original_error = match fault {
+        UnknownMove::Host => "SCSI host error: 0x0003",
+        UnknownMove::Reset => "原MOVE",
+        UnknownMove::DeferredAttention => "sense_key=0x06, asc=0x28, ascq=0x00",
+    };
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -401,13 +420,17 @@ fn export_after_unknown_move(reset: bool) {
         )
         .unwrap();
     let path = format!("/libraries/{}/admin/tapes/{barcode}/export", f.serial);
-    if reset {
-        owner
+    match fault {
+        UnknownMove::Reset => owner
             .move_busy
             .reset_attention
-            .store(true, Ordering::SeqCst);
-    } else {
-        owner.fail_move.store(true, Ordering::SeqCst);
+            .store(true, Ordering::SeqCst),
+        UnknownMove::Host => owner.fail_move.store(true, Ordering::SeqCst),
+        UnknownMove::DeferredAttention => {
+            *owner.move_busy.rejection.lock().unwrap() =
+                MoveTestRejection::DeferredMediumMayHaveChanged;
+            *owner.move_busy.remaining.lock().unwrap() = Some(1);
+        }
     }
     assert_eq!(
         post(&server, &path, &ns.to_string(), request.value()).0,
@@ -425,9 +448,10 @@ fn export_after_unknown_move(reset: bool) {
             if task["owner_epoch"] == epoch
                 && task["execution"]["error"]
                     .as_str()
-                    .is_some_and(|s| s.contains("原MOVE") || s.contains("SCSI host error: 0x0003"))
+                    .is_some_and(|s| s.contains(original_error))
             {
                 assert_eq!(task["status"], "running");
+                assert!(task["execution"]["non_execution"].is_null());
                 return task;
             }
             assert!(Instant::now() < deadline, "{task}");
@@ -506,7 +530,6 @@ fn export_after_unknown_move(reset: bool) {
         changer
             .move_medium(map.storage_start + 1, map.storage_start)
             .unwrap();
-        let original_error = "SCSI host error: 0x0003";
         assert!(
             unknown["execution"]["error"]
                 .as_str()
@@ -845,16 +868,22 @@ fn pre_upgrade_online_move(checkpoint: UpgradeMove) {
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；单次及持续 BUSY 安全失败，仅使用模拟磁带"]
 fn physical_export_busy_fails_durably_and_releases_the_library() {
-    rejected_export_fails_durably_and_releases_the_library(false);
+    rejected_export_fails_durably_and_releases_the_library(MoveTestRejection::Busy);
 }
 
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；TASK SET FULL 安全失败，仅使用模拟磁带"]
 fn physical_export_task_set_full_is_a_durable_rejection() {
-    rejected_export_fails_durably_and_releases_the_library(true);
+    rejected_export_fails_durably_and_releases_the_library(MoveTestRejection::TaskSetFull);
 }
 
-fn rejected_export_fails_durably_and_releases_the_library(task_set_full: bool) {
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；非 fencing UNIT ATTENTION，仅使用模拟磁带"]
+fn physical_export_medium_attention_is_a_durable_rejection() {
+    rejected_export_fails_durably_and_releases_the_library(MoveTestRejection::MediumMayHaveChanged);
+}
+
+fn rejected_export_fails_durably_and_releases_the_library(rejection: MoveTestRejection) {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -890,10 +919,7 @@ fn rejected_export_fails_durably_and_releases_the_library(task_set_full: bool) {
             json!({"kind":"media-move","barcode":barcode,"destination":"ieslot","pool":null,"volume":null,"revision":null}),
         ).unwrap();
         let path = format!("/libraries/{}/admin/tapes/{barcode}/export", f.serial);
-        owner
-            .move_busy
-            .task_set_full
-            .store(task_set_full, Ordering::SeqCst);
+        *owner.move_busy.rejection.lock().unwrap() = rejection;
         *owner.move_busy.remaining.lock().unwrap() = Some(remaining);
         assert_eq!(
             post(&server, &path, &ns.to_string(), request.value()).0,
@@ -903,18 +929,8 @@ fn rejected_export_fails_durably_and_releases_the_library(task_set_full: bool) {
         assert_eq!(done["status"], "failed", "{done}");
         assert_eq!(done["request"], *request.value());
         assert_eq!(done["execution"]["phase"], "moving");
-        assert_eq!(
-            done["result"]["non_execution"],
-            if task_set_full {
-                "scsi_task_set_full"
-            } else {
-                "scsi_busy"
-            }
-        );
-        assert_eq!(
-            done["result"]["scsi_status"],
-            if task_set_full { 0x28 } else { 0x08 }
-        );
+        assert_eq!(done["result"]["non_execution"], rejection.receipt_kind());
+        assert_eq!(done["result"]["scsi_status"], rejection.status());
         assert_eq!(
             done["result"]["effects"],
             if from_drive {
@@ -933,7 +949,12 @@ fn rejected_export_fails_durably_and_releases_the_library(task_set_full: bool) {
                 .count(),
             usize::from(from_drive)
         );
-        assert_eq!(owner.moves(), 1, "BUSY 不自动重发 MOVE");
+        assert_eq!(
+            done["execution"]["non_execution"]["scsi_sense"],
+            json!(rejection.sense())
+        );
+        assert_eq!(done["result"]["scsi_sense"], json!(rejection.sense()));
+        assert_eq!(owner.moves(), 1, "明确拒绝后不自动重发 MOVE");
         assert_eq!(
             client
                 .tape(&f.serial, &ns.to_string(), None, barcode)
@@ -1045,16 +1066,22 @@ impl Drop for HeldBusyReply {
 #[test]
 #[ignore = "需要独占隔离 FDB_TEST_CLUSTER 与 FDB_TEST_SERVER_PID；暂停测试 FDB，仅使用模拟磁带"]
 fn physical_export_busy_keeps_its_proof_during_fdb_failure_and_fails_closed_on_takeover() {
-    export_rejection_during_fdb_failure(false);
+    export_rejection_during_fdb_failure(MoveTestRejection::Busy);
 }
 
 #[test]
 #[ignore = "需要独占隔离 FDB_TEST_CLUSTER 与 FDB_TEST_SERVER_PID；TASK SET FULL 与 FDB 故障"]
 fn physical_export_task_set_full_survives_fdb_failure_or_stays_unknown() {
-    export_rejection_during_fdb_failure(true);
+    export_rejection_during_fdb_failure(MoveTestRejection::TaskSetFull);
 }
 
-fn export_rejection_during_fdb_failure(task_set_full: bool) {
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；UNIT ATTENTION 拒绝证明恢复，仅使用模拟磁带"]
+fn physical_export_medium_attention_survives_fdb_failure_or_stays_unknown() {
+    export_rejection_during_fdb_failure(MoveTestRejection::MediumMayHaveChanged);
+}
+
+fn export_rejection_during_fdb_failure(rejection: MoveTestRejection) {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1087,10 +1114,7 @@ fn export_rejection_during_fdb_failure(task_set_full: bool) {
             json!({"kind":"media-move","barcode":barcode,"destination":"ieslot","pool":null,"volume":null,"revision":null}),
         ).unwrap();
         let path = format!("/libraries/{}/admin/tapes/{barcode}/export", f.serial);
-        owner
-            .move_busy
-            .task_set_full
-            .store(task_set_full, Ordering::SeqCst);
+        *owner.move_busy.rejection.lock().unwrap() = rejection;
         *owner.move_busy.remaining.lock().unwrap() = Some(1);
         owner.move_busy.hold_reply.store(true, Ordering::SeqCst);
         let held = HeldBusyReply(owner.move_busy.clone());
@@ -1117,18 +1141,9 @@ fn export_rejection_during_fdb_failure(task_set_full: bool) {
             drop(stopped);
             let done = wait_task(&client, &request);
             assert_eq!(done["status"], "failed", "{done}");
-            assert_eq!(
-                done["result"]["non_execution"],
-                if task_set_full {
-                    "scsi_task_set_full"
-                } else {
-                    "scsi_busy"
-                }
-            );
-            assert_eq!(
-                done["result"]["scsi_status"],
-                if task_set_full { 0x28 } else { 0x08 }
-            );
+            assert_eq!(done["result"]["non_execution"], rejection.receipt_kind());
+            assert_eq!(done["result"]["scsi_status"], rejection.status());
+            assert_eq!(done["result"]["scsi_sense"], json!(rejection.sense()));
             assert_eq!(done["execution"]["plan"], original["execution"]["plan"]);
             assert_eq!(owner.moves(), 1);
             assert_eq!(
@@ -1217,17 +1232,23 @@ fn export_rejection_during_fdb_failure(task_set_full: bool) {
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；BUSY 与外部位置矛盾及接管，仅使用模拟磁带"]
 fn physical_export_busy_proof_survives_a_conflicting_target_and_takeover() {
-    export_rejection_proof_survives_conflicting_target(false);
+    export_rejection_proof_survives_conflicting_target(MoveTestRejection::Busy);
 }
 
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；TASK SET FULL、库存矛盾与接管，仅使用模拟磁带"]
 fn physical_export_task_set_full_proof_survives_conflict_and_takeover() {
-    export_rejection_proof_survives_conflicting_target(true);
+    export_rejection_proof_survives_conflicting_target(MoveTestRejection::TaskSetFull);
 }
 
-fn export_rejection_proof_survives_conflicting_target(task_set_full: bool) {
-    let status = if task_set_full { 0x28 } else { 0x08 };
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；UNIT ATTENTION 拒绝证明恢复，仅使用模拟磁带"]
+fn physical_export_medium_attention_survives_conflict_and_takeover() {
+    export_rejection_proof_survives_conflicting_target(MoveTestRejection::MediumMayHaveChanged);
+}
+
+fn export_rejection_proof_survives_conflicting_target(rejection: MoveTestRejection) {
+    let status = rejection.status();
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1257,10 +1278,7 @@ fn export_rejection_proof_survives_conflicting_target(task_set_full: bool) {
     let ns = f.route.route.namespace;
     let request = client.prepare_control(&f.serial, ns, json!({"kind":"media-move","barcode":barcode,"destination":"ieslot","pool":null,"volume":null,"revision":null})).unwrap();
     let path = format!("/libraries/{}/admin/tapes/{barcode}/export", f.serial);
-    owner
-        .move_busy
-        .task_set_full
-        .store(task_set_full, Ordering::SeqCst);
+    *owner.move_busy.rejection.lock().unwrap() = rejection;
     *owner.move_busy.remaining.lock().unwrap() = Some(1);
     owner.move_busy.hold_reply.store(true, Ordering::SeqCst);
     let held = HeldBusyReply(owner.move_busy.clone());
@@ -1273,7 +1291,7 @@ fn export_rejection_proof_survives_conflicting_target(task_set_full: bool) {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
     }
-    // Out-of-band simulated movement contradicts the original BUSY reply; it
+    // Out-of-band simulated movement contradicts the original rejection; it
     // must never be attributed to the command that was explicitly rejected.
     let device = f.library.changer_as(71);
     let mut changer = MediumChanger::new(&device);
@@ -1288,9 +1306,10 @@ fn export_rejection_proof_survives_conflicting_target(task_set_full: bool) {
             let task = client.management_status(&request).unwrap().unwrap();
             assert_eq!(
                 task["status"], "running",
-                "BUSY 不能将独立移动记为原操作成功：{task}"
+                "明确拒绝不能将独立移动记为原操作成功：{task}"
             );
             if task["execution"]["non_execution"]["scsi_status"] == status
+                && task["execution"]["non_execution"]["scsi_sense"] == json!(rejection.sense())
                 && task["execution"]["error"]
                     .as_str()
                     .is_some_and(|s| s.contains("矛盾"))
@@ -1344,6 +1363,7 @@ fn export_rejection_proof_survives_conflicting_target(task_set_full: bool) {
     let done = wait_task(&client, &request);
     assert_eq!(done["status"], "failed", "{done}");
     assert_eq!(done["result"]["scsi_status"], status);
+    assert_eq!(done["result"]["scsi_sense"], json!(rejection.sense()));
     assert_eq!(owner.moves(), 0);
     drop(server);
     drop(ctx);

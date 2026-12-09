@@ -108,7 +108,6 @@ mod staged_import;
 mod staged_sources;
 pub use body_layouts::{PhysicalPlanProvenance, PlanExtents, VerifiedPhysicalPlan};
 pub use cleanup::PurgeProgress;
-pub(crate) use control::MoveFailure;
 pub use control::ReplicaRead;
 pub use control::{
     ActivePoolCreation, AssignExecution, AssignPhase, AssignPlan, AutomaticMediaAction,
@@ -150,6 +149,7 @@ pub use control::{
     ReclaimSourceRead, ReclaimSpec, ReclaimWalk, TapeAssignment, VolumePlacement,
 };
 pub(crate) use control::{LogicalLibraryChange, LogicalLibraryCreation};
+pub(crate) use control::{MoveFailure, MoveRejection};
 pub(crate) use control::{ReplicaFile, ReplicaObjectMetadata, ReplicaUpload};
 pub use cutover::{
     FrozenSnapshotIdentity, VerifiedNodeExport, inspect_frozen_snapshot, verify_node_export,
