@@ -1,6 +1,7 @@
 //! Strict original physical plan. Reconciliation never chooses a new target.
 use super::*;
 use crate::changer::element::ElementAddressMap;
+use crate::scsi::sg_io::{SCSI_STATUS_BUSY, SCSI_STATUS_TASK_SET_FULL};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +147,16 @@ impl MovePlan {
         Ok(())
     }
 }
+impl MoveNonExecution {
+    pub(super) fn receipt_kind(status: u8) -> Option<&'static str> {
+        match status {
+            SCSI_STATUS_BUSY => Some("scsi_busy"),
+            SCSI_STATUS_TASK_SET_FULL => Some("scsi_task_set_full"),
+            _ => None,
+        }
+    }
+}
+
 impl MoveExecution {
     pub fn parse(value: Value, request: &ManagementRequest) -> Result<Self> {
         let execution: Self = serde_json::from_value(value.clone())
@@ -160,7 +171,7 @@ impl MoveExecution {
         if execution.version != 1
             || execution.non_execution.as_ref().is_some_and(|proof| {
                 execution.phase != MovePhase::Moving
-                    || proof.scsi_status != 8
+                    || MoveNonExecution::receipt_kind(proof.scsi_status).is_none()
                     || proof.owner_epoch == 0
                     || proof.error.is_empty()
                     || proof.error.len() > 2048

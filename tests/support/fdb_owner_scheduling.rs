@@ -791,6 +791,7 @@ struct MoveBusy {
     hold_reply: AtomicBool,
     reply_waiting: AtomicBool,
     reset_attention: AtomicBool,
+    task_set_full: AtomicBool,
 }
 impl MoveBusy {
     fn reject(&self) -> bool {
@@ -853,6 +854,12 @@ impl TapeTransport for FailVci {
             });
         }
         if cdb[0] == 0xa5 && self.move_busy.reject() {
+            if self.move_busy.task_set_full.load(Ordering::SeqCst) {
+                return Err(tape_rs::error::TapeError::ScsiStatus {
+                    device: self.inner.identity().into(),
+                    status: 0x28,
+                });
+            }
             return Err(tape_rs::error::TapeError::Busy {
                 device: self.inner.identity().into(),
             });

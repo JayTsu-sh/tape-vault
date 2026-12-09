@@ -545,16 +545,37 @@ fn export_after_unknown_move(reset: bool) {
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；旧版在线搬带检查点恢复，仅使用模拟磁带"]
 fn pre_upgrade_online_move_can_finalize_its_confirmed_original_destination() {
-    pre_upgrade_online_move(true);
+    pre_upgrade_online_move(UpgradeMove::Moved);
 }
 
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；旧在线 Prepared 安全失败，仅使用模拟磁带"]
 fn pre_upgrade_online_prepared_move_fails_without_mechanical_effects() {
-    pre_upgrade_online_move(false);
+    pre_upgrade_online_move(UpgradeMove::Prepared);
 }
 
-fn pre_upgrade_online_move(already_moved: bool) {
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；旧在线 Unloading 接管，仅使用模拟磁带"]
+fn pre_upgrade_online_unloading_waits_for_unload_then_fails_without_move() {
+    pre_upgrade_online_move(UpgradeMove::Unloading { completed: false });
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；接管前已完成旧在线 UNLOAD，仅使用模拟磁带"]
+fn pre_upgrade_online_unloading_can_settle_an_already_unloaded_drive() {
+    pre_upgrade_online_move(UpgradeMove::Unloading { completed: true });
+}
+
+#[derive(Clone, Copy)]
+enum UpgradeMove {
+    Prepared,
+    Unloading { completed: bool },
+    Moved,
+}
+
+fn pre_upgrade_online_move(checkpoint: UpgradeMove) {
+    let already_moved = matches!(checkpoint, UpgradeMove::Moved);
+    let unloading = matches!(checkpoint, UpgradeMove::Unloading { .. });
     use tape_rs::managed_catalog::{
         ManagementRequest, MoveLocation, MoveLocationKind, MovePhase, MovePlan,
     };
@@ -665,15 +686,28 @@ fn pre_upgrade_online_move(already_moved: bool) {
         let device = f.library.changer_as(71);
         let mut changer = MediumChanger::new(&device);
         let map = changer.load_address_map().unwrap().clone();
+        if unloading {
+            changer
+                .move_medium(map.storage_start, map.dt_start)
+                .unwrap();
+        }
         let plan = MovePlan {
             version: 1,
             barcode: barcode.into(),
             captured_at: tape_rs::ltfs::label::ltfs_time_now(),
             map: map.clone(),
             source: MoveLocation {
-                address: map.storage_start,
-                kind: MoveLocationKind::Storage,
-                drive_serial: None,
+                address: if unloading {
+                    map.dt_start
+                } else {
+                    map.storage_start
+                },
+                kind: if unloading {
+                    MoveLocationKind::Drive
+                } else {
+                    MoveLocationKind::Storage
+                },
+                drive_serial: unloading.then(|| "SIMDRV0000".into()),
             },
             destination: MoveLocation {
                 address: map.ie_start,
@@ -686,6 +720,15 @@ fn pre_upgrade_online_move(already_moved: bool) {
             .prepare_media_move(&f.serial, f.route, 100, &native, &plan)
             .await
             .unwrap();
+        if unloading {
+            f.catalog
+                .stage_media_move(&f.serial, f.route, 100, &native, MovePhase::Unloading)
+                .await
+                .unwrap();
+            if matches!(checkpoint, UpgradeMove::Unloading { completed: true }) {
+                TapeDrive::new(&f.library.drive_as(0, 71)).unload().unwrap();
+            }
+        }
         if already_moved {
             f.catalog
                 .stage_media_move(&f.serial, f.route, 100, &native, MovePhase::Moving)
@@ -714,6 +757,31 @@ fn pre_upgrade_online_move(already_moved: bool) {
         .unwrap(),
     );
     let client = FdbClient::new([&server.address]).unwrap();
+    if matches!(checkpoint, UpgradeMove::Unloading { completed: false }) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let task = client.management_status(&request).unwrap().unwrap();
+            assert_eq!(task["status"], "running", "{task}");
+            if task["owner_epoch"] == 101
+                && task["execution"]["error"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Access=0"))
+            {
+                assert_eq!(task["execution"]["phase"], "unloading");
+                break;
+            }
+            assert!(Instant::now() < deadline, "{task}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            server
+                .request("GET", &format!("/readyz?library={}", f.serial), None)
+                .0,
+            503
+        );
+        // Make the original effect visible at the simulator device boundary.
+        TapeDrive::new(&f.library.drive_as(0, 71)).unload().unwrap();
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     let done = loop {
         let task = client.management_status(&request).unwrap().unwrap();
@@ -733,12 +801,28 @@ fn pre_upgrade_online_move(already_moved: bool) {
         .unwrap();
     assert_eq!(
         after["tape"]["location_kind"],
-        if already_moved { "ieslot" } else { "homeslot" }
+        if already_moved {
+            "ieslot"
+        } else if unloading {
+            "drive"
+        } else {
+            "homeslot"
+        }
     );
     assert_eq!(after["tape"]["assignment"], before["tape"]["assignment"]);
     if !already_moved {
-        assert_eq!(done["execution"]["phase"], "prepared");
-        assert_eq!(done["result"]["effects"], "not_started");
+        assert_eq!(
+            done["execution"]["phase"],
+            if unloading { "unloading" } else { "prepared" }
+        );
+        assert_eq!(
+            done["result"]["effects"],
+            if unloading {
+                "move_not_started"
+            } else {
+                "not_started"
+            }
+        );
         assert!(
             !owner
                 .trace
@@ -746,7 +830,7 @@ fn pre_upgrade_online_move(already_moved: bool) {
                 .unwrap()
                 .iter()
                 .any(|c| c[0] == 0xa5 || c[0] == 0x1b),
-            "Prepared 接管不得发机械命令"
+            "接管不得发机械命令"
         );
     }
     let ready = server.request("GET", &format!("/readyz?library={}", f.serial), None);
@@ -761,6 +845,16 @@ fn pre_upgrade_online_move(already_moved: bool) {
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；单次及持续 BUSY 安全失败，仅使用模拟磁带"]
 fn physical_export_busy_fails_durably_and_releases_the_library() {
+    rejected_export_fails_durably_and_releases_the_library(false);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；TASK SET FULL 安全失败，仅使用模拟磁带"]
+fn physical_export_task_set_full_is_a_durable_rejection() {
+    rejected_export_fails_durably_and_releases_the_library(true);
+}
+
+fn rejected_export_fails_durably_and_releases_the_library(task_set_full: bool) {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -796,6 +890,10 @@ fn physical_export_busy_fails_durably_and_releases_the_library() {
             json!({"kind":"media-move","barcode":barcode,"destination":"ieslot","pool":null,"volume":null,"revision":null}),
         ).unwrap();
         let path = format!("/libraries/{}/admin/tapes/{barcode}/export", f.serial);
+        owner
+            .move_busy
+            .task_set_full
+            .store(task_set_full, Ordering::SeqCst);
         *owner.move_busy.remaining.lock().unwrap() = Some(remaining);
         assert_eq!(
             post(&server, &path, &ns.to_string(), request.value()).0,
@@ -805,7 +903,18 @@ fn physical_export_busy_fails_durably_and_releases_the_library() {
         assert_eq!(done["status"], "failed", "{done}");
         assert_eq!(done["request"], *request.value());
         assert_eq!(done["execution"]["phase"], "moving");
-        assert_eq!(done["result"]["non_execution"], "scsi_busy");
+        assert_eq!(
+            done["result"]["non_execution"],
+            if task_set_full {
+                "scsi_task_set_full"
+            } else {
+                "scsi_busy"
+            }
+        );
+        assert_eq!(
+            done["result"]["scsi_status"],
+            if task_set_full { 0x28 } else { 0x08 }
+        );
         assert_eq!(
             done["result"]["effects"],
             if from_drive {
@@ -936,6 +1045,16 @@ impl Drop for HeldBusyReply {
 #[test]
 #[ignore = "需要独占隔离 FDB_TEST_CLUSTER 与 FDB_TEST_SERVER_PID；暂停测试 FDB，仅使用模拟磁带"]
 fn physical_export_busy_keeps_its_proof_during_fdb_failure_and_fails_closed_on_takeover() {
+    export_rejection_during_fdb_failure(false);
+}
+
+#[test]
+#[ignore = "需要独占隔离 FDB_TEST_CLUSTER 与 FDB_TEST_SERVER_PID；TASK SET FULL 与 FDB 故障"]
+fn physical_export_task_set_full_survives_fdb_failure_or_stays_unknown() {
+    export_rejection_during_fdb_failure(true);
+}
+
+fn export_rejection_during_fdb_failure(task_set_full: bool) {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -968,6 +1087,10 @@ fn physical_export_busy_keeps_its_proof_during_fdb_failure_and_fails_closed_on_t
             json!({"kind":"media-move","barcode":barcode,"destination":"ieslot","pool":null,"volume":null,"revision":null}),
         ).unwrap();
         let path = format!("/libraries/{}/admin/tapes/{barcode}/export", f.serial);
+        owner
+            .move_busy
+            .task_set_full
+            .store(task_set_full, Ordering::SeqCst);
         *owner.move_busy.remaining.lock().unwrap() = Some(1);
         owner.move_busy.hold_reply.store(true, Ordering::SeqCst);
         let held = HeldBusyReply(owner.move_busy.clone());
@@ -983,18 +1106,29 @@ fn physical_export_busy_keeps_its_proof_during_fdb_failure_and_fails_closed_on_t
         let original = client.management_status(&request).unwrap().unwrap();
         assert_eq!(original["execution"]["phase"], "moving");
         let stopped = StoppedTestFdb::stop(&cluster);
-        drop(held); // BUSY now returns while the actual database is unavailable.
+        drop(held); // The target rejection now returns while the actual database is unavailable.
         std::thread::sleep(if lose_owner {
             Duration::from_secs(6)
         } else {
             Duration::from_millis(100)
         });
-        assert_eq!(owner.moves(), 1, "FDB 故障时不能重发已被 BUSY 拒绝的 MOVE");
+        assert_eq!(owner.moves(), 1, "FDB 故障时不能重发已被拒绝的 MOVE");
         if !lose_owner {
             drop(stopped);
             let done = wait_task(&client, &request);
             assert_eq!(done["status"], "failed", "{done}");
-            assert_eq!(done["result"]["non_execution"], "scsi_busy");
+            assert_eq!(
+                done["result"]["non_execution"],
+                if task_set_full {
+                    "scsi_task_set_full"
+                } else {
+                    "scsi_busy"
+                }
+            );
+            assert_eq!(
+                done["result"]["scsi_status"],
+                if task_set_full { 0x28 } else { 0x08 }
+            );
             assert_eq!(done["execution"]["plan"], original["execution"]["plan"]);
             assert_eq!(owner.moves(), 1);
             assert_eq!(
@@ -1006,7 +1140,7 @@ fn physical_export_busy_keeps_its_proof_during_fdb_failure_and_fails_closed_on_t
             drop(owner);
         } else {
             // Losing the executor before its hardware reply is durable cannot
-            // manufacture a BUSY proof on the next owner. Keep Moving unknown.
+            // manufacture a rejection proof on the next owner. Keep Moving unknown.
             let lost = next_owner_event(&owner.events);
             assert!(
                 matches!(lost, ExecEvent::Lost { round: 100, .. }),
@@ -1083,6 +1217,17 @@ fn physical_export_busy_keeps_its_proof_during_fdb_failure_and_fails_closed_on_t
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；BUSY 与外部位置矛盾及接管，仅使用模拟磁带"]
 fn physical_export_busy_proof_survives_a_conflicting_target_and_takeover() {
+    export_rejection_proof_survives_conflicting_target(false);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；TASK SET FULL、库存矛盾与接管，仅使用模拟磁带"]
+fn physical_export_task_set_full_proof_survives_conflict_and_takeover() {
+    export_rejection_proof_survives_conflicting_target(true);
+}
+
+fn export_rejection_proof_survives_conflicting_target(task_set_full: bool) {
+    let status = if task_set_full { 0x28 } else { 0x08 };
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1112,6 +1257,10 @@ fn physical_export_busy_proof_survives_a_conflicting_target_and_takeover() {
     let ns = f.route.route.namespace;
     let request = client.prepare_control(&f.serial, ns, json!({"kind":"media-move","barcode":barcode,"destination":"ieslot","pool":null,"volume":null,"revision":null})).unwrap();
     let path = format!("/libraries/{}/admin/tapes/{barcode}/export", f.serial);
+    owner
+        .move_busy
+        .task_set_full
+        .store(task_set_full, Ordering::SeqCst);
     *owner.move_busy.remaining.lock().unwrap() = Some(1);
     owner.move_busy.hold_reply.store(true, Ordering::SeqCst);
     let held = HeldBusyReply(owner.move_busy.clone());
@@ -1141,7 +1290,7 @@ fn physical_export_busy_proof_survives_a_conflicting_target_and_takeover() {
                 task["status"], "running",
                 "BUSY 不能将独立移动记为原操作成功：{task}"
             );
-            if task["execution"]["non_execution"]["scsi_status"] == 8
+            if task["execution"]["non_execution"]["scsi_status"] == status
                 && task["execution"]["error"]
                     .as_str()
                     .is_some_and(|s| s.contains("矛盾"))
@@ -1194,7 +1343,7 @@ fn physical_export_busy_proof_survives_a_conflicting_target_and_takeover() {
         .unwrap();
     let done = wait_task(&client, &request);
     assert_eq!(done["status"], "failed", "{done}");
-    assert_eq!(done["result"]["non_execution"], "scsi_busy");
+    assert_eq!(done["result"]["scsi_status"], status);
     assert_eq!(owner.moves(), 0);
     drop(server);
     drop(ctx);

@@ -6,18 +6,41 @@ pub use plan::{
     MoveExecution, MoveLocation, MoveLocationKind, MoveNonExecution, MovePhase, MovePlan,
 };
 
+const MOVE_REQUIRES_OFFLINE: &str = "移入 I/E 前必须先离线磁带";
+
 /// Evidence supplied only by the guarded executor, never by an HTTP request.
 #[derive(Clone)]
 pub(crate) enum MoveFailure {
     Prepared(String),
-    Busy(String),
+    UnloadedOnline(String),
+    Rejected { status: u8, detail: String },
 }
 impl MoveFailure {
-    fn checkpoint(&self) -> (MovePhase, &'static str, &str) {
-        match self {
+    pub(crate) fn is_offline_denial(error: &CatalogError) -> bool {
+        matches!(error.domain(), CatalogError::Invalid(MOVE_REQUIRES_OFFLINE))
+    }
+
+    fn checkpoint(&self) -> Result<(MovePhase, &'static str, &str)> {
+        Ok(match self {
             Self::Prepared(detail) => (MovePhase::Prepared, "prepared", detail),
-            Self::Busy(detail) => (MovePhase::Moving, "scsi_busy", detail),
-        }
+            Self::UnloadedOnline(detail) => (MovePhase::Unloading, "unload_confirmed", detail),
+            Self::Rejected { status, detail } => (
+                MovePhase::Moving,
+                MoveNonExecution::receipt_kind(*status)
+                    .ok_or(CatalogError::Invalid("MOVE 状态不能证明命令未执行"))?,
+                detail,
+            ),
+        })
+    }
+}
+
+fn failure_effects(execution: &MoveExecution) -> &'static str {
+    if execution.phase != MovePhase::Prepared
+        && execution.plan.source.kind == MoveLocationKind::Drive
+    {
+        "move_not_started"
+    } else {
+        "not_started"
     }
 }
 
@@ -30,23 +53,20 @@ pub(super) fn validate_execution(task: &Value, request: &ManagementRequest) -> R
         Some("failed") if !task["execution"].is_null() => {
             let execution = MoveExecution::parse(task["execution"].clone(), request)?;
             let proof = &task["result"]["non_execution"];
-            let valid = (execution.phase == MovePhase::Prepared && proof == "prepared")
-                || (execution.phase == MovePhase::Moving
-                    && proof == "scsi_busy"
-                    && task["result"]["scsi_status"] == 8
-                    && execution.non_execution.as_ref().is_some_and(|p| {
-                        p.error == task["result"]["error"]
-                            && p.owner_epoch <= task["owner_epoch"].as_u64().unwrap_or(0)
-                    }));
-            let effects = if execution.phase == MovePhase::Moving
-                && execution.plan.source.kind == MoveLocationKind::Drive
-            {
-                "move_not_started"
-            } else {
-                "not_started"
+            let result = &task["result"];
+            let valid = match execution.phase {
+                MovePhase::Prepared => proof == "prepared",
+                MovePhase::Unloading => proof == "unload_confirmed",
+                MovePhase::Moving => execution.non_execution.as_ref().is_some_and(|p| {
+                    MoveNonExecution::receipt_kind(p.scsi_status).is_some_and(|kind| proof == kind)
+                        && result["scsi_status"] == p.scsi_status
+                        && p.error == result["error"]
+                        && p.owner_epoch <= task["owner_epoch"].as_u64().unwrap_or(0)
+                }),
+                MovePhase::Confirmed => false,
             };
             if !valid
-                || task["result"]["effects"] != effects
+                || result["effects"] != failure_effects(&execution)
                 || execution.error.as_deref() != task["result"]["error"].as_str()
                 || execution.error.is_none()
             {
@@ -299,7 +319,7 @@ async fn assignment_at(
                 && change["revision"] == a.revision =>
         {
             if require_offline && change["destination"] == "ieslot" && a.online {
-                return Err(CatalogError::Invalid("移入 I/E 前必须先离线磁带"));
+                return Err(CatalogError::Invalid(MOVE_REQUIRES_OFFLINE));
             }
             Ok(())
         }
@@ -605,17 +625,21 @@ impl ManagedCatalog {
     }
     /// Save the device rejection before any later inventory can settle the task.
     /// Repeating this write after an unknown commit preserves the original proof.
-    pub(crate) async fn record_media_move_busy(
+    pub(crate) async fn record_media_move_rejection(
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
         owner: u64,
         request: &ManagementRequest,
+        status: u8,
         detail: &str,
     ) -> Result<Value> {
         require_request(serial, route, request)?;
-        if detail.is_empty() || detail.len() > 2048 {
-            return Err(CatalogError::Invalid("BUSY 回包诊断长度无效"));
+        if MoveNonExecution::receipt_kind(status).is_none()
+            || detail.is_empty()
+            || detail.len() > 2048
+        {
+            return Err(CatalogError::Invalid("MOVE 拒绝状态或诊断无效"));
         }
         self.db
             .run(|tr, _| async move {
@@ -634,16 +658,19 @@ impl ManagedCatalog {
                         let mut execution =
                             MoveExecution::parse(task["execution"].clone(), request)?;
                         if execution.phase != MovePhase::Moving {
-                            return Err(CatalogError::Invalid("BUSY 回包缺少原 MOVE 意图"));
+                            return Err(CatalogError::Invalid("拒绝回包缺少原 MOVE 意图"));
                         }
                         if let Some(proof) = &execution.non_execution {
-                            if proof.error != detail || proof.owner_epoch > owner {
-                                return Err(CatalogError::Corrupt("BUSY 证明与原回包不符"));
+                            if proof.scsi_status != status
+                                || proof.error != detail
+                                || proof.owner_epoch > owner
+                            {
+                                return Err(CatalogError::Corrupt("拒绝证明与原回包不符"));
                             }
                             return Ok(task);
                         }
                         execution.non_execution = Some(MoveNonExecution {
-                            scsi_status: 8,
+                            scsi_status: status,
                             owner_epoch: owner,
                             error: detail.into(),
                         });
@@ -657,7 +684,7 @@ impl ManagedCatalog {
             .await?
     }
     /// Atomically retain confirmed non-execution and release this task's gate.
-    /// A BUSY reply proves only MOVE was rejected; an earlier UNLOAD may remain.
+    /// A rejected MOVE does not roll back an earlier UNLOAD.
     pub(crate) async fn fail_rejected_media_move(
         &self,
         serial: &str,
@@ -668,7 +695,7 @@ impl ManagedCatalog {
         failure: &MoveFailure,
     ) -> Result<Value> {
         require_request(serial, route, request)?;
-        let (phase, proof, detail) = failure.checkpoint();
+        let (phase, proof, detail) = failure.checkpoint()?;
         if detail.is_empty() || detail.len() > 2048 {
             return Err(CatalogError::Invalid("搬带失败诊断长度无效"));
         }
@@ -692,14 +719,30 @@ impl ManagedCatalog {
                         if execution.phase != phase {
                             return Err(CatalogError::Invalid("持久阶段与原未执行证明不符"));
                         }
-                        if (phase == MovePhase::Moving
-                            && !execution
-                                .non_execution
-                                .as_ref()
-                                .is_some_and(|p| p.error == detail && p.owner_epoch <= owner))
-                            || (phase == MovePhase::Prepared && execution.non_execution.is_some())
-                        {
-                            return Err(CatalogError::Invalid("失败结清缺少匹配的持久未执行证明"));
+                        match failure {
+                            MoveFailure::Rejected { status, .. } => {
+                                if !execution.non_execution.as_ref().is_some_and(|p| {
+                                    p.scsi_status == *status
+                                        && p.error == detail
+                                        && p.owner_epoch <= owner
+                                }) {
+                                    return Err(CatalogError::Invalid(
+                                        "失败结清缺少匹配的持久未执行证明",
+                                    ));
+                                }
+                            }
+                            MoveFailure::UnloadedOnline(_) => {
+                                match assignment_at(&tr, ns, serial, request, true).await {
+                                    Err(error) if MoveFailure::is_offline_denial(&error) => {}
+                                    Err(error) => return Err(error),
+                                    Ok(()) => {
+                                        return Err(CatalogError::Invalid(
+                                            "原请求已不再受离线准入限制",
+                                        ));
+                                    }
+                                }
+                            }
+                            MoveFailure::Prepared(_) => {}
                         }
                         require_move_scope(&tr, ns, serial, request, &execution.plan).await?;
                         let mut result = library_observations::rescan_result_at(
@@ -748,16 +791,10 @@ impl ManagedCatalog {
                             ));
                         }
                         result["error"] = json!(detail);
-                        result["effects"] = json!(if phase == MovePhase::Moving
-                            && plan.source.kind == MoveLocationKind::Drive
-                        {
-                            "move_not_started"
-                        } else {
-                            "not_started"
-                        });
+                        result["effects"] = json!(failure_effects(&execution));
                         result["non_execution"] = json!(proof);
-                        if phase == MovePhase::Moving {
-                            result["scsi_status"] = json!(8);
+                        if let Some(rejection) = &execution.non_execution {
+                            result["scsi_status"] = json!(rejection.scsi_status);
                         }
                         task["status"] = json!("failed");
                         task["result"] = result;

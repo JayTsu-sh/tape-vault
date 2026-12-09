@@ -147,13 +147,13 @@ HTTP 202 仅表示受理，响应为包含 namespace、epoch、operation、原 r
 
 断线、超时或 FDB 不可用时保留原信封，恢复后查询或重试同一 operation。已有终态返回原回执；未知机械结果继续核对原检查点，不能改目标、另发请求或盲重放 MOVE。
 
-MOVE 明确返回 SCSI BUSY（0x08）时，执行器保存确认未执行的失败回执（`non_execution=scsi_busy`），原子释放原任务的 gate，不自动重发 MOVE。原请求重试继续返回同一失败回执。存储槽来源记录 `effects=not_started`；驱动器来源记录 `effects=move_not_started`，因为此前 UNLOAD 可能已经完成。仍持有执行权且保有 BUSY 回包的执行器可以在 FDB 恢复后补写原证明。若执行权撤销或进程退出时证明尚未落库，接管仍按未知 Moving 处理。已落库的 BUSY 证明可以由新 owner 接续。库存与原证明矛盾时保留占用等待核对。
+MOVE 明确返回 SCSI BUSY（0x08）或 TASK SET FULL（0x28）时，执行器保存原状态码和确认未执行的失败回执（分别为 `non_execution=scsi_busy` 或 `scsi_task_set_full`），原子释放原任务的 gate，不自动重发 MOVE。原请求重试继续返回同一失败回执。存储槽来源记录 `effects=not_started`；驱动器来源记录 `effects=move_not_started`，因为此前 UNLOAD 可能已经完成。仍持有执行权且保有明确拒绝回包的执行器可以在 FDB 恢复后补写原证明。若执行权撤销或进程退出时证明尚未落库，接管仍按未知 Moving 处理。已落库的拒绝证明可以由新 owner 接续。库存与原证明矛盾时保留占用等待核对。
 
 原 MOVE 已发出但结果未确认时，即使库存暂时仍显示原位置，也不能据此认定未执行。任务保留 running、原 Moving 检查点和诊断；接管后同样只核对原目标的实际结果。若设备最终显示原搬带已完成，可继续发布原成功回执；无法核实时保持占用，不能靠重送请求或重启解除。
 
 offline 是准备新搬带与发出设备命令前的准入条件。升级前已开始的在线卷搬带，如果当前 owner 的完整库存已确认原目标结果，允许按原操作结清回执，无须追加 offline 或改变原 revision；原库、namespace、pool、volume、revision、执行权及库存证明仍须全部匹配。
 
-升级前在线任务若仍为 Prepared，且原请求、归属修订号、当前 owner、gate 和完整库存均证明介质仍在原源位置、原目标为空，则安全标记 failed 并在同一事务内释放 gate，不发 UNLOAD/MOVE。失败任务保留原 execution 和库存证据。所有节点应统一升级；旧版不识别新版 BUSY 检查点和带 execution 的失败任务，不应在产生此类回执后直接回滚。
+升级前在线任务若仍为 Prepared，且原请求、归属修订号、当前 owner、gate 和完整库存均证明介质仍在原源位置、原目标为空，则安全标记 failed 并在同一事务内释放 gate，不发 UNLOAD/MOVE。失败任务保留原 execution 和库存证据。升级前在线任务若停在 Unloading，只有当前 owner 从新库存确认原驱动器已可取带（Access=1）、原条码仍在该驱动器、原目标为空，且原任务尚无 Moving 意图时，才能按原任务结清失败并释放 gate，回执为 `effects=move_not_started`。UNLOAD 未核实时继续保留占用。所有节点应统一升级。回退前须确认旧版能够识别已产生的检查点与失败回执。
 
 部署时须统一升级同一物理库的参与执行节点；旧执行器不具备本次新增的 MOVE 禁止重发保护，不能以混合版本接管验证这一保证。
 
