@@ -36,6 +36,14 @@ pub enum MovePhase {
     Moving,
     Confirmed,
 }
+/// A confirmed rejection of the original MOVE, bound by its enclosing plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveNonExecution {
+    pub scsi_status: u8,
+    pub owner_epoch: u64,
+    pub error: String,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MoveExecution {
@@ -43,6 +51,8 @@ pub struct MoveExecution {
     pub plan: MovePlan,
     pub phase: MovePhase,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_execution: Option<MoveNonExecution>,
 }
 fn contains(start: u16, count: u16, address: u16) -> bool {
     (u32::from(start)..u32::from(start) + u32::from(count)).contains(&u32::from(address))
@@ -148,6 +158,13 @@ impl MoveExecution {
             .matches(request)
             .map_err(|_| CatalogError::Corrupt("搬带检查点计划与原请求不符"))?;
         if execution.version != 1
+            || execution.non_execution.as_ref().is_some_and(|proof| {
+                execution.phase != MovePhase::Moving
+                    || proof.scsi_status != 8
+                    || proof.owner_epoch == 0
+                    || proof.error.is_empty()
+                    || proof.error.len() > 2048
+            })
             || execution
                 .error
                 .as_ref()

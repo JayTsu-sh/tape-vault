@@ -672,6 +672,8 @@ fn batch_owner(f: &Fixture, round: u64, full_trace: Trace) -> Owner {
     let fail_write = Arc::new(AtomicBool::new(false));
     let fail_load = Arc::new(AtomicBool::new(false));
     let fail_load_before = Arc::new(AtomicBool::new(false));
+    let fail_move = Arc::new(AtomicBool::new(false));
+    let move_busy = Arc::new(MoveBusy::default());
     let provider = Provider {
         library: f.library.clone(),
         serial: f.serial.clone(),
@@ -682,7 +684,8 @@ fn batch_owner(f: &Fixture, round: u64, full_trace: Trace) -> Owner {
         fail_write: fail_write.clone(),
         fail_load: fail_load.clone(),
         fail_load_before: fail_load_before.clone(),
-        fail_move: Arc::new(AtomicBool::new(false)),
+        fail_move: fail_move.clone(),
+        move_busy: move_busy.clone(),
     };
     let provider: Box<dyn DeviceProvider> = Box::new(NoTokenProvider {
         base: provider,
@@ -762,7 +765,8 @@ fn batch_owner(f: &Fixture, round: u64, full_trace: Trace) -> Owner {
         fail_write,
         fail_load,
         fail_load_before,
-        fail_move: Arc::new(AtomicBool::new(false)),
+        fail_move,
+        move_busy,
     }
 }
 

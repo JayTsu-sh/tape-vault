@@ -355,6 +355,16 @@ fn physical_export_requires_offline_and_preserves_assignment_and_files() {
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；MOVE 未知结果与接管，仅使用模拟磁带"]
 fn physical_export_does_not_replay_an_unconfirmed_move_after_takeover() {
+    export_after_unknown_move(false);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；换带器复位与接管，仅使用模拟磁带"]
+fn physical_export_stops_after_move_reset_attention() {
+    export_after_unknown_move(true);
+}
+
+fn export_after_unknown_move(reset: bool) {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -391,7 +401,14 @@ fn physical_export_does_not_replay_an_unconfirmed_move_after_takeover() {
         )
         .unwrap();
     let path = format!("/libraries/{}/admin/tapes/{barcode}/export", f.serial);
-    owner.fail_move.store(true, Ordering::SeqCst);
+    if reset {
+        owner
+            .move_busy
+            .reset_attention
+            .store(true, Ordering::SeqCst);
+    } else {
+        owner.fail_move.store(true, Ordering::SeqCst);
+    }
     assert_eq!(
         post(&server, &path, &ns.to_string(), request.value()).0,
         202
@@ -408,7 +425,7 @@ fn physical_export_does_not_replay_an_unconfirmed_move_after_takeover() {
             if task["owner_epoch"] == epoch
                 && task["execution"]["error"]
                     .as_str()
-                    .is_some_and(|s| s.contains("原MOVE"))
+                    .is_some_and(|s| s.contains("原MOVE") || s.contains("SCSI host error: 0x0003"))
             {
                 assert_eq!(task["status"], "running");
                 return task;
@@ -417,7 +434,18 @@ fn physical_export_does_not_replay_an_unconfirmed_move_after_takeover() {
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    let unknown = wait_unknown(&client, 100);
+    let unknown = if reset {
+        let lost = next_owner_event(&owner.events);
+        assert!(
+            matches!(lost, ExecEvent::Lost { round: 100, .. }),
+            "{lost:?}"
+        );
+        client.management_status(&request).unwrap().unwrap()
+    } else {
+        wait_unknown(&client, 100)
+    };
+    assert_eq!(owner.moves(), 1);
+    assert_eq!(unknown["status"], "running");
     assert_eq!(unknown["execution"]["phase"], "moving");
     assert_eq!(
         client
@@ -428,7 +456,25 @@ fn physical_export_does_not_replay_an_unconfirmed_move_after_takeover() {
     drop(server);
     drop(ctx);
     drop(owner);
+    let device = f.library.changer_as(71);
+    let mut changer = MediumChanger::new(&device);
+    let map = changer.load_address_map().unwrap().clone();
+    if !reset {
+        changer
+            .move_medium(map.storage_start, map.storage_start + 1)
+            .unwrap();
+    }
     let owner = Owner::start_mode(&f, 101, json!({}), true);
+    let inventory_reads = || {
+        owner
+            .trace
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c[0] == 0xb8)
+            .count()
+    };
+    let start = inventory_reads();
     let ctx = context(&owner, 71, 101);
     *owner.status.lock().unwrap() = ctx.status.lock().unwrap().clone();
     let server = ReadHttpServer::start(
@@ -447,12 +493,37 @@ fn physical_export_does_not_replay_an_unconfirmed_move_after_takeover() {
         202
     );
     let recovered = wait_unknown(&client, 101);
+    if !reset {
+        // The second new inventory poll follows the first reconciliation
+        // and its diagnostic update. Keep the contradictory slot until then.
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while inventory_reads() < start + 2 {
+            assert!(Instant::now() < deadline, "接管尚未复核矛盾库存");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let task = client.management_status(&request).unwrap().unwrap();
+        assert_eq!(task["execution"]["error"], unknown["execution"]["error"]);
+        changer
+            .move_medium(map.storage_start + 1, map.storage_start)
+            .unwrap();
+        let original_error = "SCSI host error: 0x0003";
+        assert!(
+            unknown["execution"]["error"]
+                .as_str()
+                .unwrap()
+                .contains(original_error)
+        );
+        assert!(
+            recovered["execution"]["error"]
+                .as_str()
+                .unwrap()
+                .contains(original_error)
+        );
+    }
+    assert_eq!(owner.moves(), 0);
     assert_eq!(recovered["execution"]["plan"], unknown["execution"]["plan"]);
     // Simulate the original device effect becoming visible after the unknown
     // reply. Recovery may confirm that effect; it must not submit another MOVE.
-    let device = f.library.changer_as(71);
-    let mut changer = MediumChanger::new(&device);
-    let map = changer.load_address_map().unwrap().clone();
     changer
         .move_medium(map.storage_start, map.ie_start)
         .unwrap();
@@ -474,6 +545,16 @@ fn physical_export_does_not_replay_an_unconfirmed_move_after_takeover() {
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；旧版在线搬带检查点恢复，仅使用模拟磁带"]
 fn pre_upgrade_online_move_can_finalize_its_confirmed_original_destination() {
+    pre_upgrade_online_move(true);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；旧在线 Prepared 安全失败，仅使用模拟磁带"]
+fn pre_upgrade_online_prepared_move_fails_without_mechanical_effects() {
+    pre_upgrade_online_move(false);
+}
+
+fn pre_upgrade_online_move(already_moved: bool) {
     use tape_rs::managed_catalog::{
         ManagementRequest, MoveLocation, MoveLocationKind, MovePhase, MovePlan,
     };
@@ -605,13 +686,15 @@ fn pre_upgrade_online_move_can_finalize_its_confirmed_original_destination() {
             .prepare_media_move(&f.serial, f.route, 100, &native, &plan)
             .await
             .unwrap();
-        f.catalog
-            .stage_media_move(&f.serial, f.route, 100, &native, MovePhase::Moving)
-            .await
-            .unwrap();
-        changer
-            .move_medium(map.storage_start, map.ie_start)
-            .unwrap();
+        if already_moved {
+            f.catalog
+                .stage_media_move(&f.serial, f.route, 100, &native, MovePhase::Moving)
+                .await
+                .unwrap();
+            changer
+                .move_medium(map.storage_start, map.ie_start)
+                .unwrap();
+        }
         let tr = db.create_trx().unwrap();
         tr.set(&key, &original);
         tr.commit().await.unwrap();
@@ -634,12 +717,12 @@ fn pre_upgrade_online_move_can_finalize_its_confirmed_original_destination() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let done = loop {
         let task = client.management_status(&request).unwrap().unwrap();
-        if task["status"] == "succeeded" {
+        if task["status"] == if already_moved { "succeeded" } else { "failed" } {
             break task;
         }
         assert!(
             Instant::now() < deadline,
-            "旧版在线搬带已经到达原目标，升级后必须结清原回执：{task}"
+            "旧在线搬带必须结清原回执：{task}"
         );
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -648,11 +731,471 @@ fn pre_upgrade_online_move_can_finalize_its_confirmed_original_destination() {
     let after = client
         .tape(&f.serial, &ns.to_string(), None, barcode)
         .unwrap();
-    assert_eq!(after["tape"]["location_kind"], "ieslot");
+    assert_eq!(
+        after["tape"]["location_kind"],
+        if already_moved { "ieslot" } else { "homeslot" }
+    );
     assert_eq!(after["tape"]["assignment"], before["tape"]["assignment"]);
+    if !already_moved {
+        assert_eq!(done["execution"]["phase"], "prepared");
+        assert_eq!(done["result"]["effects"], "not_started");
+        assert!(
+            !owner
+                .trace
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c[0] == 0xa5 || c[0] == 0x1b),
+            "Prepared 接管不得发机械命令"
+        );
+    }
     let ready = server.request("GET", &format!("/readyz?library={}", f.serial), None);
     assert_eq!(ready.0, 200, "结清后应解除原机械占用");
     assert_eq!(client.management_status(&request).unwrap(), Some(done));
+    drop(server);
+    drop(ctx);
+    drop(owner);
+    fs::remove_dir_all(f.root).unwrap();
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；单次及持续 BUSY 安全失败，仅使用模拟磁带"]
+fn physical_export_busy_fails_durably_and_releases_the_library() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for (remaining, from_drive) in [(1, false), (0, false), (1, true)] {
+        let f = rt.block_on(fixture(&cluster));
+        let barcode = "BUSY00L8";
+        f.library
+            .insert_cartridge(SimCartridge::blank(barcode, 64 << 20), 0)
+            .unwrap();
+        if from_drive {
+            f.library.load_into_drive(barcode, 0).unwrap();
+        }
+        let owner = Owner::start_mode(&f, 100, json!({}), true);
+        let ctx = context(&owner, 71, 100);
+        *owner.status.lock().unwrap() = ctx.status.lock().unwrap().clone();
+        let routes = BTreeMap::from([(f.serial.clone(), f.route)]);
+        let server = ReadHttpServer::start(
+            fdb_http::writer_router(
+                f.catalog.clone(),
+                routes.clone(),
+                BTreeMap::from([(f.serial.clone(), ctx.clone())]),
+                HashMap::new(),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let client = FdbClient::new([&server.address]).unwrap();
+        let ns = f.route.route.namespace;
+        let request = client.prepare_control(&f.serial, ns,
+            json!({"kind":"media-move","barcode":barcode,"destination":"ieslot","pool":null,"volume":null,"revision":null}),
+        ).unwrap();
+        let path = format!("/libraries/{}/admin/tapes/{barcode}/export", f.serial);
+        *owner.move_busy.remaining.lock().unwrap() = Some(remaining);
+        assert_eq!(
+            post(&server, &path, &ns.to_string(), request.value()).0,
+            202
+        );
+        let done = wait_task(&client, &request);
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(done["request"], *request.value());
+        assert_eq!(done["execution"]["phase"], "moving");
+        assert_eq!(done["result"]["non_execution"], "scsi_busy");
+        assert_eq!(
+            done["result"]["effects"],
+            if from_drive {
+                "move_not_started"
+            } else {
+                "not_started"
+            }
+        );
+        assert_eq!(
+            owner
+                .trace
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c[0] == 0x1b && c[4] == 0)
+                .count(),
+            usize::from(from_drive)
+        );
+        assert_eq!(owner.moves(), 1, "BUSY 不自动重发 MOVE");
+        assert_eq!(
+            client
+                .tape(&f.serial, &ns.to_string(), None, barcode)
+                .unwrap()["tape"]["location_kind"],
+            if from_drive { "drive" } else { "homeslot" }
+        );
+        assert_eq!(
+            server
+                .request("GET", &format!("/readyz?library={}", f.serial), None)
+                .0,
+            200
+        );
+        assert_eq!(
+            post(&server, &path, &ns.to_string(), request.value()),
+            (202, done.clone())
+        );
+        drop(server);
+        drop(ctx);
+        drop(owner);
+
+        let owner = Owner::start_mode(&f, 101, json!({}), true);
+        let ctx = context(&owner, 71, 101);
+        *owner.status.lock().unwrap() = ctx.status.lock().unwrap().clone();
+        let server = ReadHttpServer::start(
+            fdb_http::writer_router(
+                f.catalog.clone(),
+                routes,
+                BTreeMap::from([(f.serial.clone(), ctx.clone())]),
+                HashMap::new(),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let client = FdbClient::new([&server.address]).unwrap();
+        assert_eq!(
+            post(&server, &path, &ns.to_string(), request.value()),
+            (202, done.clone())
+        );
+        assert_eq!(client.management_status(&request).unwrap(), Some(done));
+        assert_eq!(owner.moves(), 0, "接管不能重发已安全失败的原请求");
+        // A distinct, explicitly requested operation can now use the released gate
+        // and the preserved home proof; it does not rewrite the failed request.
+        let next = client
+            .prepare_control(&f.serial, ns, request.value()["change"].clone())
+            .unwrap();
+        assert_eq!(post(&server, &path, &ns.to_string(), next.value()).0, 202);
+        assert_eq!(wait_task(&client, &next)["status"], "succeeded");
+        assert_eq!(
+            client
+                .tape(&f.serial, &ns.to_string(), None, barcode)
+                .unwrap()["tape"]["location_kind"],
+            "ieslot"
+        );
+        drop(server);
+        drop(ctx);
+        drop(owner);
+        fs::remove_dir_all(f.root).unwrap();
+    }
+}
+
+/// Pauses only the explicitly supplied disposable FDB process and always resumes
+/// it on unwind. Its argv must bind exactly the test cluster; never accepts a
+/// production FDB service or a PID discovered by process-name matching.
+struct StoppedTestFdb {
+    pid: u32,
+}
+impl StoppedTestFdb {
+    fn stop(cluster: &str) -> Self {
+        let pid: u32 = std::env::var("FDB_TEST_SERVER_PID")
+            .expect("requires dedicated FDB_TEST_SERVER_PID")
+            .parse()
+            .unwrap();
+        assert!(pid > 1);
+        let argv = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        let args: Vec<_> = argv.split(|b| *b == 0).collect();
+        assert!(args[0].ends_with(b"/fdbserver"));
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == b"-C" && w[1] == cluster.as_bytes())
+        );
+        assert!(
+            std::process::Command::new("kill")
+                .args(["-STOP", &pid.to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        Self { pid }
+    }
+}
+impl Drop for StoppedTestFdb {
+    fn drop(&mut self) {
+        assert!(
+            std::process::Command::new("kill")
+                .args(["-CONT", &self.pid.to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}
+struct HeldBusyReply(Arc<MoveBusy>);
+impl Drop for HeldBusyReply {
+    fn drop(&mut self) {
+        self.0.hold_reply.store(false, Ordering::SeqCst);
+    }
+}
+
+#[test]
+#[ignore = "需要独占隔离 FDB_TEST_CLUSTER 与 FDB_TEST_SERVER_PID；暂停测试 FDB，仅使用模拟磁带"]
+fn physical_export_busy_keeps_its_proof_during_fdb_failure_and_fails_closed_on_takeover() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for lose_owner in [false, true] {
+        let f = rt.block_on(fixture(&cluster));
+        let barcode = "BUSY01L8";
+        f.library
+            .insert_cartridge(SimCartridge::blank(barcode, 64 << 20), 0)
+            .unwrap();
+        let owner = Owner::start_mode(&f, 100, json!({}), true);
+        let ctx = context(&owner, 71, 100);
+        *owner.status.lock().unwrap() = ctx.status.lock().unwrap().clone();
+        let routes = BTreeMap::from([(f.serial.clone(), f.route)]);
+        let server = ReadHttpServer::start(
+            fdb_http::writer_router(
+                f.catalog.clone(),
+                routes.clone(),
+                BTreeMap::from([(f.serial.clone(), ctx.clone())]),
+                HashMap::new(),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let client = FdbClient::new([&server.address]).unwrap();
+        let ns = f.route.route.namespace;
+        let request = client.prepare_control(&f.serial, ns,
+            json!({"kind":"media-move","barcode":barcode,"destination":"ieslot","pool":null,"volume":null,"revision":null}),
+        ).unwrap();
+        let path = format!("/libraries/{}/admin/tapes/{barcode}/export", f.serial);
+        *owner.move_busy.remaining.lock().unwrap() = Some(1);
+        owner.move_busy.hold_reply.store(true, Ordering::SeqCst);
+        let held = HeldBusyReply(owner.move_busy.clone());
+        assert_eq!(
+            post(&server, &path, &ns.to_string(), request.value()).0,
+            202
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !owner.move_busy.reply_waiting.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let original = client.management_status(&request).unwrap().unwrap();
+        assert_eq!(original["execution"]["phase"], "moving");
+        let stopped = StoppedTestFdb::stop(&cluster);
+        drop(held); // BUSY now returns while the actual database is unavailable.
+        std::thread::sleep(if lose_owner {
+            Duration::from_secs(6)
+        } else {
+            Duration::from_millis(100)
+        });
+        assert_eq!(owner.moves(), 1, "FDB 故障时不能重发已被 BUSY 拒绝的 MOVE");
+        if !lose_owner {
+            drop(stopped);
+            let done = wait_task(&client, &request);
+            assert_eq!(done["status"], "failed", "{done}");
+            assert_eq!(done["result"]["non_execution"], "scsi_busy");
+            assert_eq!(done["execution"]["plan"], original["execution"]["plan"]);
+            assert_eq!(owner.moves(), 1);
+            assert_eq!(
+                post(&server, &path, &ns.to_string(), request.value()),
+                (202, done)
+            );
+            drop(server);
+            drop(ctx);
+            drop(owner);
+        } else {
+            // Losing the executor before its hardware reply is durable cannot
+            // manufacture a BUSY proof on the next owner. Keep Moving unknown.
+            let lost = next_owner_event(&owner.events);
+            assert!(
+                matches!(lost, ExecEvent::Lost { round: 100, .. }),
+                "FDB 故障须撤销原 owner：{lost:?}"
+            );
+            assert!(!owner.permission.allows(100, Phase::Serving));
+            drop(owner);
+            drop(stopped);
+            drop(server);
+            drop(ctx);
+            let owner = Owner::start_mode(&f, 101, json!({}), true);
+            let ctx = context(&owner, 71, 101);
+            *owner.status.lock().unwrap() = ctx.status.lock().unwrap().clone();
+            let server = ReadHttpServer::start(
+                fdb_http::writer_router(
+                    f.catalog.clone(),
+                    routes,
+                    BTreeMap::from([(f.serial.clone(), ctx.clone())]),
+                    HashMap::new(),
+                    Default::default(),
+                )
+                .unwrap(),
+            );
+            let client = FdbClient::new([&server.address]).unwrap();
+            assert_eq!(
+                post(&server, &path, &ns.to_string(), request.value()).0,
+                202
+            );
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let task = client.management_status(&request).unwrap().unwrap();
+                assert_eq!(task["status"], "running", "{task}");
+                assert_eq!(task["execution"]["plan"], original["execution"]["plan"]);
+                if task["execution"]["error"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("原MOVE"))
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{task}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(owner.moves(), 0, "非执行证据未落库，接管不得重放原 MOVE");
+            assert_eq!(
+                client
+                    .tape(&f.serial, &ns.to_string(), None, barcode)
+                    .unwrap()["tape"]["location_kind"],
+                "homeslot"
+            );
+            assert_eq!(
+                server
+                    .request("GET", &format!("/readyz?library={}", f.serial), None)
+                    .0,
+                503
+            );
+            // As in the existing unknown-result regression, make the original
+            // effect visible at the simulator boundary to verify safe settlement.
+            let device = f.library.changer_as(71);
+            let mut changer = MediumChanger::new(&device);
+            let map = changer.load_address_map().unwrap().clone();
+            changer
+                .move_medium(map.storage_start, map.ie_start)
+                .unwrap();
+            assert_eq!(wait_task(&client, &request)["status"], "succeeded");
+            assert_eq!(owner.moves(), 0);
+            drop(server);
+            drop(ctx);
+            drop(owner);
+        }
+        fs::remove_dir_all(f.root).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；BUSY 与外部位置矛盾及接管，仅使用模拟磁带"]
+fn physical_export_busy_proof_survives_a_conflicting_target_and_takeover() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let f = rt.block_on(fixture(&cluster));
+    let barcode = "BUSY02L8";
+    f.library
+        .insert_cartridge(SimCartridge::blank(barcode, 64 << 20), 0)
+        .unwrap();
+    let owner = Owner::start_mode(&f, 100, json!({}), true);
+    let ctx = context(&owner, 71, 100);
+    *owner.status.lock().unwrap() = ctx.status.lock().unwrap().clone();
+    let routes = BTreeMap::from([(f.serial.clone(), f.route)]);
+    let server = ReadHttpServer::start(
+        fdb_http::writer_router(
+            f.catalog.clone(),
+            routes.clone(),
+            BTreeMap::from([(f.serial.clone(), ctx.clone())]),
+            HashMap::new(),
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let client = FdbClient::new([&server.address]).unwrap();
+    let ns = f.route.route.namespace;
+    let request = client.prepare_control(&f.serial, ns, json!({"kind":"media-move","barcode":barcode,"destination":"ieslot","pool":null,"volume":null,"revision":null})).unwrap();
+    let path = format!("/libraries/{}/admin/tapes/{barcode}/export", f.serial);
+    *owner.move_busy.remaining.lock().unwrap() = Some(1);
+    owner.move_busy.hold_reply.store(true, Ordering::SeqCst);
+    let held = HeldBusyReply(owner.move_busy.clone());
+    assert_eq!(
+        post(&server, &path, &ns.to_string(), request.value()).0,
+        202
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !owner.move_busy.reply_waiting.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Out-of-band simulated movement contradicts the original BUSY reply; it
+    // must never be attributed to the command that was explicitly rejected.
+    let device = f.library.changer_as(71);
+    let mut changer = MediumChanger::new(&device);
+    let map = changer.load_address_map().unwrap().clone();
+    changer
+        .move_medium(map.storage_start, map.ie_start)
+        .unwrap();
+    drop(held);
+    let wait_conflict = |client: &FdbClient| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let task = client.management_status(&request).unwrap().unwrap();
+            assert_eq!(
+                task["status"], "running",
+                "BUSY 不能将独立移动记为原操作成功：{task}"
+            );
+            if task["execution"]["non_execution"]["scsi_status"] == 8
+                && task["execution"]["error"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("矛盾"))
+            {
+                return task;
+            }
+            assert!(Instant::now() < deadline, "{task}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let rejected = wait_conflict(&client);
+    assert_eq!(owner.moves(), 1);
+    drop(server);
+    drop(ctx);
+    drop(owner);
+    let owner = Owner::start_mode(&f, 101, json!({}), true);
+    let ctx = context(&owner, 71, 101);
+    *owner.status.lock().unwrap() = ctx.status.lock().unwrap().clone();
+    let server = ReadHttpServer::start(
+        fdb_http::writer_router(
+            f.catalog.clone(),
+            routes,
+            BTreeMap::from([(f.serial.clone(), ctx.clone())]),
+            HashMap::new(),
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let client = FdbClient::new([&server.address]).unwrap();
+    let recovered = wait_conflict(&client);
+    assert_eq!(
+        recovered["execution"]["non_execution"],
+        rejected["execution"]["non_execution"]
+    );
+    assert_eq!(
+        recovered["execution"]["plan"],
+        rejected["execution"]["plan"]
+    );
+    assert_eq!(owner.moves(), 0);
+    assert_eq!(
+        server
+            .request("GET", &format!("/readyz?library={}", f.serial), None)
+            .0,
+        503
+    );
+    // Restore the simulator's original source; now only the original failure
+    // may settle, even after the contradictory target was once observed.
+    changer
+        .move_medium(map.ie_start, map.storage_start)
+        .unwrap();
+    let done = wait_task(&client, &request);
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(done["result"]["non_execution"], "scsi_busy");
+    assert_eq!(owner.moves(), 0);
     drop(server);
     drop(ctx);
     drop(owner);

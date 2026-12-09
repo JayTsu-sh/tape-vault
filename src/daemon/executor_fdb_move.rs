@@ -4,8 +4,8 @@ use super::fdb_observations::{Context, Publication, Publisher, bounded_error, pu
 use super::*;
 use crate::changer::element::{ElementAddressMap, ElementStatus};
 use crate::managed_catalog::{
-    CatalogError, ManagementRequest, MoveExecution, MoveLocation, MoveLocationKind, MovePhase,
-    MovePlan,
+    CatalogError, ManagementRequest, MoveExecution, MoveFailure, MoveLocation, MoveLocationKind,
+    MovePhase, MovePlan,
 };
 use serde_json::Value;
 
@@ -224,7 +224,9 @@ pub(super) struct Job {
     diagnostic: Option<Diagnostic>,
     completion: Option<super::fdb_observations::Completion>,
     publishing: bool,
+    failure: Option<MoveFailure>,
     pub evicted_drive: Option<usize>,
+    pub succeeded: bool,
 }
 impl Job {
     pub(super) fn new(request: ManagementRequest, task: &Value) -> Result<Self> {
@@ -244,6 +246,10 @@ impl Job {
         let move_attempted = execution
             .as_ref()
             .is_some_and(|e| e.phase == MovePhase::Moving);
+        let failure = execution
+            .as_ref()
+            .and_then(|e| e.non_execution.as_ref())
+            .map(|p| MoveFailure::Busy(p.error.clone()));
         Ok(Self {
             request,
             plan: execution.as_ref().map(|e| e.plan.clone()),
@@ -253,7 +259,9 @@ impl Job {
             diagnostic: None,
             completion: None,
             publishing: false,
+            failure,
             evicted_drive: None,
+            succeeded: false,
         })
     }
     pub(super) fn diagnostic_identity(&self) -> String {
@@ -271,10 +279,14 @@ impl Job {
     }
     fn accept(&mut self, receipt: Value) -> Publication<bool> {
         if receipt["status"] != "running" {
+            self.succeeded = receipt["status"] == "succeeded";
             return Publication::Confirmed(true);
         }
         match MoveExecution::parse(receipt["execution"].clone(), &self.request) {
             Ok(execution) => {
+                if let Some(proof) = &execution.non_execution {
+                    self.failure = Some(MoveFailure::Busy(proof.error.clone()));
+                }
                 self.execution = Some(execution);
                 Publication::Confirmed(false)
             }
@@ -392,6 +404,22 @@ impl Job {
             },
             other => return Ok(other.map(|_| false)),
         }
+        if let Some(MoveFailure::Busy(detail)) = &self.failure
+            && self
+                .execution
+                .as_ref()
+                .is_some_and(|e| e.non_execution.is_none())
+        {
+            let result = publish(
+                &context,
+                runtime,
+                catalog.record_media_move_busy(serial, route, round, &self.request, detail),
+            );
+            return Ok(match result {
+                Publication::Confirmed(receipt) => self.accept(receipt),
+                other => other.map(|_| false),
+            });
+        }
         if self.publishing {
             if self.completion.is_none() {
                 publisher.poll(context, runtime)?;
@@ -401,6 +429,21 @@ impl Job {
                 self.completion = Some(completion);
             }
             let completion = self.completion.as_ref().expect("original confirmed sample");
+            if let Some(failure) = &self.failure {
+                return Ok(publish(
+                    &context,
+                    runtime,
+                    catalog.fail_rejected_media_move(
+                        serial,
+                        route,
+                        round,
+                        &self.request,
+                        &completion.captured_at,
+                        failure,
+                    ),
+                )
+                .map(|_| true));
+            }
             return Ok(publish(
                 &context,
                 runtime,
@@ -412,7 +455,10 @@ impl Job {
                     &completion.captured_at,
                 ),
             )
-            .map(|_| true));
+            .map(|receipt| {
+                self.succeeded = receipt["status"] == "succeeded";
+                true
+            }));
         }
         match self.advance(&context, runtime) {
             Ok(Publication::Confirmed(Some(snapshot))) => {
@@ -479,14 +525,21 @@ impl Job {
         let original_plan = self.plan.clone().expect("prepared plan");
         let plan = &original_plan;
         let snapshot = Snapshot::capture(context)?;
-        if snapshot.reconcile(plan)? {
+        let at_destination = snapshot.reconcile(plan)?;
+        if self.failure.is_some() {
+            if at_destination {
+                return Err(refused(
+                    "确认未执行的原命令与当前目标库存矛盾；保留原证明与占用核对",
+                ));
+            }
+            return Ok(Publication::Confirmed(Some(snapshot)));
+        }
+        if at_destination {
             return Ok(Publication::Confirmed(Some(snapshot)));
         }
         let phase = self.execution.as_ref().expect("running execution").phase;
         if phase == MovePhase::Moving && self.move_attempted {
-            return Err(refused(
-                "原MOVE结果仍未确认；保留原检查点等待实际位置核对，禁止重复MOVE",
-            ));
+            return Err(refused("原MOVE结果仍未确认；保留原计划，禁止重复MOVE"));
         }
         let source = snapshot.at(plan.source.address)?;
         let drive = if plan.source.kind == MoveLocationKind::Drive {
@@ -527,18 +580,34 @@ impl Job {
                 "MOVE阶段驱动再次不可访问，禁止回退阶段或盲目重放UNLOAD",
             ));
         }
-        match publish(
-            context,
-            runtime,
-            context.control.catalog.stage_media_move(
-                &context.control.serial,
-                context.control.route,
-                context.active.round,
-                &self.request,
-                next,
-            ),
-        ) {
-            Publication::Confirmed(receipt) => match self.accept(receipt) {
+        let staged = publish(context, runtime, async {
+            match context
+                .control
+                .catalog
+                .stage_media_move(
+                    &context.control.serial,
+                    context.control.route,
+                    context.active.round,
+                    &self.request,
+                    next,
+                )
+                .await
+            {
+                Err(error) if matches!(error.domain(), CatalogError::Invalid(_)) => {
+                    Ok(Err(error.to_string()))
+                }
+                result => result.map(Ok),
+            }
+        });
+        match staged {
+            Publication::Confirmed(Err(detail)) if phase == MovePhase::Prepared => {
+                // No UNLOAD/MOVE intent has been acknowledged or issued here.
+                // The failure transaction rechecks the persisted phase and identity.
+                self.failure = Some(MoveFailure::Prepared(bounded_error(&detail)));
+                return Ok(Publication::Confirmed(Some(snapshot)));
+            }
+            Publication::Confirmed(Err(detail)) => return Err(refused(detail)),
+            Publication::Confirmed(Ok(receipt)) => match self.accept(receipt) {
                 Publication::Confirmed(false) => {}
                 Publication::Confirmed(true) => return Ok(Publication::Confirmed(None)),
                 other => return Ok(other.map(|_| None)),
@@ -580,7 +649,17 @@ impl Job {
             // A transport error does not prove that the original MOVE stopped.
             // Keep observing its fixed postcondition instead of issuing it again.
             self.move_attempted = true;
-            changer.move_medium(plan.source.address, plan.destination.address)?;
+            match changer.move_medium_once(plan.source.address, plan.destination.address) {
+                Err(error @ TapeError::Busy { .. }) => {
+                    // SCSI BUSY (0x08) confirms this MOVE was not executed.
+                    // Retain the proof until its atomic failure receipt is saved;
+                    // never convert transport/host errors into this safe path.
+                    self.failure = Some(MoveFailure::Busy(bounded_error(&error.to_string())));
+                }
+                result => {
+                    result?;
+                }
+            }
         }
         // Never issue UNLOAD and MOVE together. The next poll first rechecks
         // ownership, the saved phase, and a fresh complete inventory.

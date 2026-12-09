@@ -784,6 +784,34 @@ async fn fixture_with_pool_layout(
     }
 }
 
+/// Fault injection at the SCSI boundary; None disables BUSY, Some(0) persists.
+#[derive(Default)]
+struct MoveBusy {
+    remaining: Mutex<Option<u32>>,
+    hold_reply: AtomicBool,
+    reply_waiting: AtomicBool,
+    reset_attention: AtomicBool,
+}
+impl MoveBusy {
+    fn reject(&self) -> bool {
+        let mut remaining = self.remaining.lock().unwrap();
+        let Some(count) = *remaining else {
+            return false;
+        };
+        if count > 0 {
+            *remaining = if count == 1 { None } else { Some(count - 1) };
+        }
+        drop(remaining);
+        self.reply_waiting.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.hold_reply.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "test did not release MOVE reply");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+}
+
 struct Provider {
     library: SimLibrary,
     serial: String,
@@ -795,6 +823,7 @@ struct Provider {
     fail_load: Arc<AtomicBool>,
     fail_load_before: Arc<AtomicBool>,
     fail_move: Arc<AtomicBool>,
+    move_busy: Arc<MoveBusy>,
 }
 
 struct FailVci {
@@ -806,6 +835,7 @@ struct FailVci {
     fail_load: Arc<AtomicBool>,
     fail_load_before: Arc<AtomicBool>,
     fail_move: Arc<AtomicBool>,
+    move_busy: Arc<MoveBusy>,
 }
 impl TapeTransport for FailVci {
     fn execute_no_data(
@@ -813,6 +843,20 @@ impl TapeTransport for FailVci {
         cdb: &[u8],
         timeout: u32,
     ) -> tape_rs::error::Result<tape_rs::scsi::device::ScsiResult> {
+        if cdb[0] == 0xa5 && self.move_busy.reset_attention.swap(false, Ordering::SeqCst) {
+            return Err(tape_rs::error::TapeError::ScsiCommand {
+                status: 2,
+                sense_key: 6,
+                asc: 0x29,
+                ascq: 0,
+                sense: None,
+            });
+        }
+        if cdb[0] == 0xa5 && self.move_busy.reject() {
+            return Err(tape_rs::error::TapeError::Busy {
+                device: self.inner.identity().into(),
+            });
+        }
         if cdb[0] == 0xa5 && self.fail_move.swap(false, Ordering::SeqCst) {
             return Err(tape_rs::error::TapeError::ScsiHost(3));
         }
@@ -901,6 +945,7 @@ impl DeviceProvider for Provider {
                     fail_load: self.fail_load.clone(),
                     fail_load_before: self.fail_load_before.clone(),
                     fail_move: self.fail_move.clone(),
+                    move_busy: self.move_busy.clone(),
                 }),
                 trace: self.trace.clone(),
                 permission: self.permission.clone(),
@@ -983,6 +1028,7 @@ struct Owner {
     fail_load: Arc<AtomicBool>,
     fail_load_before: Arc<AtomicBool>,
     fail_move: Arc<AtomicBool>,
+    move_busy: Arc<MoveBusy>,
 }
 impl Owner {
     // Scheduling scenes explicitly install native FDB policy before starting
@@ -1049,6 +1095,7 @@ impl Owner {
         let fail_load = Arc::new(AtomicBool::new(false));
         let fail_load_before = Arc::new(AtomicBool::new(false));
         let fail_move = Arc::new(AtomicBool::new(false));
+        let move_busy = Arc::new(MoveBusy::default());
         let provider = Provider {
             library: f.library.clone(),
             serial: f.serial.clone(),
@@ -1060,6 +1107,7 @@ impl Owner {
             fail_load: fail_load.clone(),
             fail_load_before: fail_load_before.clone(),
             fail_move: fail_move.clone(),
+            move_busy: move_busy.clone(),
         };
         let control = FdbOwnerControl {
             catalog: f.catalog.clone(),
@@ -1135,6 +1183,7 @@ impl Owner {
             fail_load,
             fail_load_before,
             fail_move,
+            move_busy,
         }
     }
     fn read(&self, i: usize) -> std::result::Result<Vec<u8>, ReadError> {

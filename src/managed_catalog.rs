@@ -108,20 +108,22 @@ mod staged_import;
 mod staged_sources;
 pub use body_layouts::{PhysicalPlanProvenance, PlanExtents, VerifiedPhysicalPlan};
 pub use cleanup::PurgeProgress;
+pub(crate) use control::MoveFailure;
 pub use control::ReplicaRead;
 pub use control::{
     ActivePoolCreation, AssignExecution, AssignPhase, AssignPlan, AutomaticMediaAction,
     AutomaticMediaCommand, AutomaticMediaPlan, ControlOutcome, ManagementRequest, MoveExecution,
-    MoveLocation, MoveLocationKind, MovePhase, MovePlan, NativeDeviceTask, NativeMediaEvictionPlan,
-    NativeMediaImport, NativeMediaLoadPhase, NativeMediaLoadPlan, NativeMediaLoadProgress,
-    NativeMediaSource, NodeMutationAncestor, NodeMutationAttempt, NodeMutationAttemptClosure,
-    NodeMutationBaseline, NodeMutationDeletion, NodeMutationObservation, NodeMutationParent,
-    NodeMutationPublication, NodeMutationRequest, NodeMutationRequestContext, NodeMutationSpec,
-    NodeMutationTask, NodeMutationTaskKind, NodeMutationTaskOutcome, NodeMutationTaskState,
-    NodeMutationTaskStatus, NodeRenameAbsenceEvidence, NodeRenameAbsenceKind, NodeRenameAttempt,
-    NodeRenameAttemptPhase, NodeRenameBaseline, NodeRenameDataReferences, NodeRenameGlobalPlan,
-    NodeRenameIntentClosure, NodeRenameLiveFile, NodeRenameManifest, NodeRenameManifestCapture,
-    NodeRenameManifestReader, NodeRenameMediaPlan, NodeRenameObservation, NodeRenameParticipant,
+    MoveLocation, MoveLocationKind, MoveNonExecution, MovePhase, MovePlan, NativeDeviceTask,
+    NativeMediaEvictionPlan, NativeMediaImport, NativeMediaLoadPhase, NativeMediaLoadPlan,
+    NativeMediaLoadProgress, NativeMediaSource, NodeMutationAncestor, NodeMutationAttempt,
+    NodeMutationAttemptClosure, NodeMutationBaseline, NodeMutationDeletion,
+    NodeMutationObservation, NodeMutationParent, NodeMutationPublication, NodeMutationRequest,
+    NodeMutationRequestContext, NodeMutationSpec, NodeMutationTask, NodeMutationTaskKind,
+    NodeMutationTaskOutcome, NodeMutationTaskState, NodeMutationTaskStatus,
+    NodeRenameAbsenceEvidence, NodeRenameAbsenceKind, NodeRenameAttempt, NodeRenameAttemptPhase,
+    NodeRenameBaseline, NodeRenameDataReferences, NodeRenameGlobalPlan, NodeRenameIntentClosure,
+    NodeRenameLiveFile, NodeRenameManifest, NodeRenameManifestCapture, NodeRenameManifestReader,
+    NodeRenameMediaPlan, NodeRenameObservation, NodeRenameParticipant,
     NodeRenameParticipantsCapture, NodeRenameParticipantsSummary, NodeRenamePhysicalSource,
     NodeRenamePhysicalSourceStats, NodeRenameProjectionSpool, NodeRenameProjectionStats,
     NodeRenameProjectionVolume, NodeRenamePublication, NodeRenameReferenceRole, NodeRenameRequest,
