@@ -1058,31 +1058,20 @@ async fn wait_for_recall<'a>(
         .map(|d| d.drive.as_str())
         .collect();
     let id = Uuid::new_v4();
-    let now = std::time::SystemTime::UNIX_EPOCH
-        .elapsed()
-        .map_err(|_| unavailable("系统时间不可用"))?;
-    let deadline = |delay| {
-        u64::try_from(now.saturating_add(delay).as_millis())
-            .map_err(|_| unavailable("系统时间超出范围"))
-    };
-    let expires_unix_ms = deadline(s.gateway.wait_timeout)?;
-    let yield_after_unix_ms = if write.is_none() && s.drive_writes {
-        // A scheduling threshold, leaving time to dispatch a change within this GET's budget.
-        let at = deadline((s.gateway.wait_timeout / 2).min(Duration::from_secs(5)))?;
-        (at < expires_unix_ms).then_some(at)
-    } else {
-        None
-    };
+    let timeout = s.gateway.wait_timeout;
+    let yield_after = (write.is_none() && s.drive_writes)
+        .then_some((timeout / 2).min(Duration::from_secs(5)))
+        .filter(|delay| delay.as_millis() != 0 && delay.as_millis() < timeout.as_millis());
     let recall = RecallRequest {
         id,
         pool,
         volume,
-        expires_unix_ms,
-        yield_after_unix_ms,
+        timeout,
+        yield_after,
         write,
     };
     let mut pending = None;
-    let result = tokio::time::timeout(s.gateway.wait_timeout, async {
+    let result = tokio::time::timeout(timeout, async {
         loop {
             if let Some(target) = loaded_target(s, serial, volume).await? {
                 return Ok(target);

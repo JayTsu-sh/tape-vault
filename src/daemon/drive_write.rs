@@ -155,13 +155,6 @@ impl Worker {
             {
                 return Err(ReadError::Deferred);
             }
-            let expires_unix_ms = std::time::SystemTime::UNIX_EPOCH
-                .elapsed()
-                .ok()
-                .and_then(|now| {
-                    u64::try_from(now.saturating_add(Duration::from_secs(30)).as_millis()).ok()
-                })
-                .ok_or_else(|| ReadError::Busy("系统时间超出范围".into()))?;
             control
                 .catalog
                 .request_drive_recall(
@@ -171,8 +164,8 @@ impl Worker {
                         id: request.operation_id,
                         pool,
                         volume: queued.volume,
-                        expires_unix_ms,
-                        yield_after_unix_ms: None,
+                        timeout: Duration::from_secs(30),
+                        yield_after: None,
                         write: Some(WriteRecall {
                             avoid_node: None,
                             resume: Some((self.drive.clone(), self.node)),

@@ -74,6 +74,7 @@ struct Worker {
 struct Active {
     claim: DriveReadClaim,
     device: GuardedTransport,
+    observed_recall: Option<(uuid::Uuid, Instant)>,
 }
 
 impl Worker {
@@ -106,7 +107,11 @@ impl Worker {
             claim.reservation(),
             previous.map(DriveReadClaim::reservation),
         )? {
-            FenceOutcome::Fenced { .. } => Ok(Active { claim, device }),
+            FenceOutcome::Fenced { .. } => Ok(Active {
+                claim,
+                device,
+                observed_recall: None,
+            }),
             FenceOutcome::Unconfirmed { reason, .. } => Err(unavailable(reason)),
             _ => Err(unavailable("机械手持久预留未确认")),
         }
@@ -121,7 +126,7 @@ impl Worker {
             .map_err(catalog)
     }
 
-    async fn tick(&self, active: &Active, permit: &Permission) -> Result<()> {
+    async fn tick(&self, active: &mut Active, permit: &Permission) -> Result<()> {
         let control = &self.control;
         let Some(recall) = control
             .catalog
@@ -129,15 +134,24 @@ impl Worker {
             .await
             .map_err(catalog)?
         else {
+            active.observed_recall = None;
             return Ok(());
         };
-        if recall.unstarted() && recall.expired() {
-            return control
-                .catalog
-                .cancel_unstarted_recall(&control.serial, control.route, recall.id)
-                .await
-                .map_err(catalog);
+        if active.observed_recall.is_none_or(|(id, _)| id != recall.id) {
+            active.observed_recall = Some((recall.id, Instant::now()));
         }
+        let waited = active.observed_recall.unwrap().1.elapsed();
+        let Some(recall) = control
+            .catalog
+            .update_drive_recall_wait(&control.serial, control.route, active.claim, recall, waited)
+            .await
+            .map_err(catalog)?
+        else {
+            // A deferred upload can requeue with the same original ID
+            // immediately after its unstarted recall was cleared.
+            active.observed_recall = None;
+            return Ok(());
+        };
         if !matches!(
             recall.phase,
             RecallPhase::Waiting
@@ -479,7 +493,7 @@ impl Worker {
                 Ok(ExecRequest::Shutdown { done }) => break done,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break None,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let (Some(a), Some(permit)) = (active.as_ref(), permission.as_deref())
+                    if let (Some(a), Some(permit)) = (active.as_mut(), permission.as_deref())
                         && permit.allows(a.claim.round, Phase::Serving)
                         && let Err(error) = runtime.block_on(self.tick(a, permit))
                     {

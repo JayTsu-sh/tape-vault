@@ -398,21 +398,24 @@ async fn recall_reserves_drive(
 ) -> Result<bool> {
     let recall = super::drive_read_owner::recall::pending(tr, ns, serial).await?;
     Ok(recall.is_some_and(|recall| {
-        (!recall.unstarted() || !recall.expired())
-            && (recall
-                .phase
-                .plan()
-                .is_some_and(|plan| plan.drive == drive && plan.eviction.is_some())
-                || recall
-                    .write
-                    .as_ref()
-                    .and_then(|write| write.resume.as_ref())
-                    .is_some_and(|(resume_drive, _)| resume_drive == drive))
+        recall
+            .phase
+            .plan()
+            .is_some_and(|plan| plan.drive == drive && plan.eviction.is_some())
+            || recall
+                .write
+                .as_ref()
+                .and_then(|write| write.resume.as_ref())
+                .is_some_and(|(resume_drive, _)| resume_drive == drive)
     }))
 }
 
 fn write_window_open(at: Option<u64>) -> bool {
-    at.is_none_or(super::drive_read_owner::recall::deadline_reached)
+    at.is_none_or(|deadline| {
+        std::time::SystemTime::UNIX_EPOCH
+            .elapsed()
+            .is_ok_and(|now| now.as_millis() >= u128::from(deadline))
+    })
 }
 
 impl ManagedCatalog {

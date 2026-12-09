@@ -2,6 +2,7 @@
 //! that commits a movement intent may issue its CDB. Successors observe it.
 use super::*;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -10,13 +11,35 @@ pub(crate) struct DriveRecall {
     pub(crate) volume: Uuid,
     pub(crate) pool: Uuid,
     pub(crate) barcode: String,
-    pub(crate) expires_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_unix_ms: Option<u64>,
     pub(crate) phase: RecallPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     yield_after_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    timing: Option<RecallTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) write: Option<WriteRecall>,
     admitted_step: Option<Uuid>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RecallTiming {
+    timeout_ms: u64,
+    yield_after_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    writer_yield_ready: bool,
+}
+
+impl RecallTiming {
+    fn valid(self, read: bool) -> bool {
+        self.timeout_ms != 0
+            && self
+                .yield_after_ms
+                .is_none_or(|after| read && after != 0 && after < self.timeout_ms)
+            && (!self.writer_yield_ready || self.yield_after_ms.is_some())
+    }
 }
 
 impl DriveRecall {
@@ -31,12 +54,28 @@ impl DriveRecall {
         )
     }
 
-    pub(crate) fn expired(&self) -> bool {
-        deadline_reached(self.expires_unix_ms)
+    fn timing(&self) -> RecallTiming {
+        self.timing.unwrap_or_else(|| {
+            // An upgraded owner cannot reconstruct the age of a legacy
+            // request. Give it a fresh observation window and keep its phase.
+            let deferred = self
+                .write
+                .as_ref()
+                .is_some_and(|write| write.resume.is_some());
+            RecallTiming {
+                timeout_ms: if deferred { 30_000 } else { 600_000 },
+                yield_after_ms: self.yield_after_unix_ms.map(|_| 5_000),
+                writer_yield_ready: false,
+            }
+        })
+    }
+
+    fn can_yield_writer(&self) -> bool {
+        self.write.is_none() && self.timing().yield_after_ms.is_some()
     }
 
     pub(crate) fn may_yield_writer(&self) -> bool {
-        self.write.is_none() && self.yield_after_unix_ms.is_some_and(deadline_reached)
+        self.can_yield_writer() && self.timing().writer_yield_ready
     }
 
     fn rotates_for_replica(&self) -> bool {
@@ -48,12 +87,6 @@ impl DriveRecall {
     pub(crate) fn may_rotate_writer(&self) -> bool {
         self.rotates_for_replica() || self.may_yield_writer()
     }
-}
-
-pub(in crate::managed_catalog) fn deadline_reached(deadline: u64) -> bool {
-    std::time::SystemTime::UNIX_EPOCH
-        .elapsed()
-        .is_ok_and(|now| now.as_millis() >= u128::from(deadline))
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -158,8 +191,8 @@ pub(crate) struct RecallRequest {
     pub(crate) id: Uuid,
     pub(crate) volume: Uuid,
     pub(crate) pool: Uuid,
-    pub(crate) expires_unix_ms: u64,
-    pub(crate) yield_after_unix_ms: Option<u64>,
+    pub(crate) timeout: Duration,
+    pub(crate) yield_after: Option<Duration>,
     pub(crate) write: Option<WriteRecall>,
 }
 
@@ -239,13 +272,22 @@ pub(in crate::managed_catalog) async fn pending(
     let Some(recall) = load::<DriveRecall>(tr, &recall_key(ns, serial)).await? else {
         return Ok(None);
     };
+    let valid_timing = match (
+        recall.timing,
+        recall.expires_unix_ms,
+        recall.yield_after_unix_ms,
+    ) {
+        (Some(timing), None, None) => timing.valid(recall.write.is_none()),
+        (None, Some(expires), legacy_yield) => {
+            expires != 0
+                && legacy_yield.is_none_or(|at| at != 0 && at < expires && recall.write.is_none())
+        }
+        _ => false,
+    };
     if recall.id.is_nil()
         || recall.volume.is_nil()
         || recall.pool.is_nil()
-        || recall.expires_unix_ms == 0
-        || recall
-            .yield_after_unix_ms
-            .is_some_and(|at| at == 0 || at >= recall.expires_unix_ms)
+        || !valid_timing
         || recall.write.as_ref().is_some_and(|write| {
             write.member.is_some_and(|member| member.is_nil())
                 || write.rotate_writer && write.member.is_none()
@@ -277,8 +319,7 @@ pub(in crate::managed_catalog) async fn pending(
                 || eviction.home == plan.source
                 || eviction.home == plan.destination
                 || eviction.writer_epoch.is_some_and(|epoch| {
-                    (!recall.rotates_for_replica()
-                        && (recall.write.is_some() || recall.yield_after_unix_ms.is_none()))
+                    (!recall.rotates_for_replica() && !recall.can_yield_writer())
                         || !drive_write_owner::is_drive_epoch(epoch)
                 })
             {
@@ -787,16 +828,25 @@ impl ManagedCatalog {
         request: &RecallRequest,
         drives: &[&str],
     ) -> Result<Option<DriveRecall>> {
+        let millis = |duration: Duration| {
+            u64::try_from(duration.as_millis())
+                .map_err(|_| CatalogError::Invalid("冷读等待预算超出范围"))
+        };
+        let timing = RecallTiming {
+            timeout_ms: millis(request.timeout)?,
+            yield_after_ms: request.yield_after.map(millis).transpose()?,
+            writer_yield_ready: false,
+        };
+        if !timing.valid(request.write.is_none()) {
+            return Err(CatalogError::Invalid("冷读等待预算无效"));
+        }
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
                         let ns = read_namespace(&tr, serial, route).await?;
                         if let Some(recall) = pending(&tr, ns, serial).await? {
-                            if !recall.unstarted() || !recall.expired() {
-                                return Ok(Some(recall));
-                            }
-                            tr.clear(&recall_key(ns, serial));
+                            return Ok(Some(recall));
                         }
                         control::management::handoff::drive::require_admitting(&tr, ns, serial)
                             .await?;
@@ -820,8 +870,9 @@ impl ManagedCatalog {
                             id: request.id,
                             volume: request.volume,
                             pool: request.pool,
-                            expires_unix_ms: request.expires_unix_ms,
-                            yield_after_unix_ms: request.yield_after_unix_ms,
+                            expires_unix_ms: None,
+                            yield_after_unix_ms: None,
+                            timing: Some(timing),
                             barcode: placement.barcode,
                             phase: RecallPhase::Waiting,
                             write: request.write.clone(),
@@ -846,6 +897,63 @@ impl ManagedCatalog {
         let tr = self.db.create_trx()?;
         let ns = read_namespace(&tr, serial, route).await?;
         pending(&tr, ns, serial).await
+    }
+
+    /// The current changer measures elapsed time locally. Only the original
+    /// unstarted request can change, and another owner can reuse a committed
+    /// yield decision without comparing its clock with the previous owner's.
+    pub(crate) async fn update_drive_recall_wait(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DriveReadClaim,
+        original: DriveRecall,
+        waited: Duration,
+    ) -> Result<Option<DriveRecall>> {
+        let timing = original.timing();
+        let expired = original.unstarted() && waited >= Duration::from_millis(timing.timeout_ms);
+        let ready = matches!(original.phase, RecallPhase::Waiting)
+            && !timing.writer_yield_ready
+            && timing
+                .yield_after_ms
+                .is_some_and(|after| waited >= Duration::from_millis(after));
+        if !expired && !ready {
+            return Ok(Some(original));
+        }
+        let original = &original;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = read_namespace(&tr, serial, route).await?;
+                        let Some(saved) = pending(&tr, ns, serial).await? else {
+                            return Ok(None);
+                        };
+                        if &saved != original {
+                            return Ok(None);
+                        }
+                        require_changer(&tr, ns, serial, claim).await?;
+                        let key = recall_key(ns, serial);
+                        if expired {
+                            tr.clear(&key);
+                            return Ok(None);
+                        }
+                        let updated = DriveRecall {
+                            expires_unix_ms: None,
+                            yield_after_unix_ms: None,
+                            timing: Some(RecallTiming {
+                                writer_yield_ready: true,
+                                ..timing
+                            }),
+                            ..saved
+                        };
+                        write(&tr, &key, &updated)?;
+                        Ok(Some(updated))
+                    }
+                    .await,
+                )
+            })
+            .await?
     }
 
     pub(crate) async fn advance_drive_recall(
@@ -897,9 +1005,6 @@ impl ManagedCatalog {
                                     && r.phase == *next
                                     && r.admitted_step == admitted_step
                             }));
-                        }
-                        if original.unstarted() && original.expired() {
-                            return Ok(false);
                         }
                         let expected = next.plan().ok_or(CatalogError::OwnerFenced)?;
                         let eviction = expected.eviction.as_ref();
@@ -1113,5 +1218,44 @@ impl ManagedCatalog {
                 )
             })
             .await?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_recall_wait_can_be_recovered_without_trusting_the_old_wall_clock() {
+        let id = Uuid::new_v4();
+        let legacy = serde_json::json!({
+            "id": id,
+            "volume": Uuid::new_v4(),
+            "pool": Uuid::new_v4(),
+            "barcode": "RECALL01L8",
+            "expires_unix_ms": 100_000,
+            "yield_after_unix_ms": 95_000,
+            "phase": {"phase": "waiting"}
+        });
+        let recall: DriveRecall = serde_json::from_value(legacy).unwrap();
+        assert_eq!(recall.id, id);
+        assert!(recall.unstarted());
+        assert!(!recall.may_yield_writer());
+        assert_eq!(recall.timing().yield_after_ms, Some(5_000));
+
+        let ready = DriveRecall {
+            expires_unix_ms: None,
+            yield_after_unix_ms: None,
+            timing: Some(RecallTiming {
+                writer_yield_ready: true,
+                ..recall.timing()
+            }),
+            ..recall
+        };
+        let raw = serde_json::to_value(&ready).unwrap();
+        assert!(raw.get("expires_unix_ms").is_none());
+        let resumed: DriveRecall = serde_json::from_value(raw).unwrap();
+        assert_eq!(resumed.id, id);
+        assert!(resumed.may_yield_writer());
     }
 }

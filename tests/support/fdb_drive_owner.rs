@@ -285,6 +285,7 @@ enum Scenario {
     WriteCold,
     WriteYield,
     WriteYieldFault,
+    WriteYieldTakeover,
     WriteRecovery,
     WriteFdbFault,
     Cold,
@@ -300,6 +301,7 @@ impl Scenario {
                 | Self::WriteCold
                 | Self::WriteYield
                 | Self::WriteYieldFault
+                | Self::WriteYieldTakeover
                 | Self::WriteRecovery
                 | Self::WriteFdbFault
         )
@@ -426,16 +428,23 @@ fn s3_cold_get_waits_for_original_writer_recovery() {
     run_drive_reads(Scenario::WriteYieldFault);
 }
 
+#[test]
+#[ignore = "需要隔离 FDB；模拟机械手接管后继续原冷读"]
+fn s3_cold_get_preserves_waiting_recall_across_changer_takeover() {
+    run_drive_reads(Scenario::WriteYieldTakeover);
+}
+
 fn run_drive_reads(scenario: Scenario) {
     let _ = env_logger::builder().is_test(true).try_init();
-    let cold = matches!(
+    let write_yield = matches!(
         scenario,
-        Scenario::Cold
-            | Scenario::ChangerFailover
-            | Scenario::WriteCold
-            | Scenario::WriteYield
-            | Scenario::WriteYieldFault
+        Scenario::WriteYield | Scenario::WriteYieldFault | Scenario::WriteYieldTakeover
     );
+    let cold = write_yield
+        || matches!(
+            scenario,
+            Scenario::Cold | Scenario::ChangerFailover | Scenario::WriteCold
+        );
     let cluster = std::env::var("FDB_TEST_CLUSTER").expect("需要隔离 FDB");
     let isolated_fdb =
         (scenario == Scenario::WriteFdbFault).then(|| ResumeIsolatedFdb::from_fixture(&cluster));
@@ -444,7 +453,6 @@ fn run_drive_reads(scenario: Scenario) {
         .enable_all()
         .build()
         .unwrap();
-    let write_yield = matches!(scenario, Scenario::WriteYield | Scenario::WriteYieldFault);
     let f = rt.block_on(fixture_with_pool_layout(
         &cluster,
         &[],
@@ -467,7 +475,7 @@ fn run_drive_reads(scenario: Scenario) {
         f.library.load_into_drive(BARCODES[1], 1).unwrap();
     } else if scenario == Scenario::WriteCold {
         f.library.load_into_drive(BARCODES[0], 0).unwrap();
-    } else if matches!(scenario, Scenario::WriteYield | Scenario::WriteYieldFault) {
+    } else if write_yield {
         use tape_rs::changer::commands::MediumChanger;
         let changer = f.library.changer();
         let mut changer = MediumChanger::new(&changer);
@@ -948,8 +956,9 @@ fn run_drive_reads(scenario: Scenario) {
                 1
             );
         }
-        if matches!(scenario, Scenario::WriteYield | Scenario::WriteYieldFault) {
+        if write_yield {
             let faults = scenario == Scenario::WriteYieldFault;
+            let takeover = scenario == Scenario::WriteYieldTakeover;
             wait_status(73, 1, &|s| s["state"] == "ready" && s["owner"] == 72);
             let send = |key: &str, body: &[u8]| {
                 servers[&73].request_body_with_timeout(
@@ -1004,10 +1013,25 @@ fn run_drive_reads(scenario: Scenario) {
                 let waited = Instant::now();
                 let get1 = scope.spawn(|| get(2, None));
                 let get2 = (!faults).then(|| scope.spawn(|| get(2, None)));
-                wait_status(73, 0, &|s| s["recall"]["state"] == "waiting");
+                let waiting = wait_status(73, 0, &|s| s["recall"]["state"] == "waiting");
                 assert!(waited.elapsed() >= Duration::from_millis(4900));
                 assert!(changer.moves.lock().unwrap().is_empty());
                 assert!(!left.is_finished() && !right.is_finished());
+                if takeover {
+                    changer_paths[&73].store(false, Ordering::SeqCst);
+                    changer_paths[&72].store(true, Ordering::SeqCst);
+                    let deadline = Instant::now() + Duration::from_secs(6);
+                    while !reservation::read_status(&f.library.changer())
+                        .unwrap()
+                        .holder
+                        .is_some_and(|(key, _)| ReservationKey(key).node() == 72)
+                    {
+                        assert!(Instant::now() < deadline, "新机械手 owner 未接管");
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    assert_eq!(drive_status(73, 0)["recall"], waiting["recall"]);
+                    assert!(changer.moves.lock().unwrap().is_empty());
+                }
                 if faults {
                     writes.lose_s4_reply.store(true, Ordering::SeqCst);
                 } else {
@@ -1075,6 +1099,16 @@ fn run_drive_reads(scenario: Scenario) {
                     std::thread::sleep(Duration::from_millis(30));
                 }
                 assert_eq!(changer.moves.lock().unwrap().len(), 4);
+                if takeover {
+                    assert!(
+                        changer
+                            .moves
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .all(|(node, _, _)| *node == 72)
+                    );
+                }
                 assert_eq!(f.library.loaded_barcode(0).as_deref(), Some(BARCODES[0]));
                 assert_eq!(f.library.loaded_barcode(1).as_deref(), Some(BARCODES[1]));
                 let again = servers[&73].request("GET", &format!("/{bucket}/postponed"), None);
