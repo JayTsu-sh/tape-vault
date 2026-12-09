@@ -108,6 +108,7 @@ ltfsctl -e HOST:7401 task show NAMESPACE:LIBRARY_SERIAL:EPOCH:OPERATION -l LIBRA
 | POST | `/libraries/{library}/admin/pools/{pool}/tapes/{barcode}/set` | 提交磁带属性变更 |
 | POST | `/libraries/{library}/admin/pools/{pool}/tapes/{barcode}/move` | 校验成员及离线条件后移动 |
 | POST | `/libraries/{library}/admin/tapes/{barcode}/move` | 移动未分池库存介质 |
+| POST | `/libraries/{library}/admin/tapes/{barcode}/export` | 异步移至 I/E 槽；未分池或已离线成员 |
 | GET | `/libraries/{library}/admin/tasks` | 持久任务分页 |
 | GET | `/libraries/{library}/admin/tasks/{epoch}/{operation}` | 原任务状态和进度 |
 | POST | `/libraries/{library}/admin/tasks/{epoch}/{operation}/cancel` | 请求原任务安全取消 |
@@ -115,6 +116,48 @@ ltfsctl -e HOST:7401 task show NAMESPACE:LIBRARY_SERIAL:EPOCH:OPERATION -l LIBRA
 所有带库作用域请求携带 `x-tapers-catalog-namespace: NAMESPACE_UUID`。创建池正文是固定 `version=1`、`id`、`name`、`file_limit`、`created_at_millis` 和 `policy` 的完整规范 JSON；修改、删除和导入正文采用预先准备并保存的完整管理请求。URL 与原请求的 Library、Pool、条码和操作必须一致；跨库、跨池和过期 namespace 均拒绝。metadata-readonly 不执行管理变更；owner-readonly 的文件内容只读，仍可管理池及执行显式 rescan、assign、move。其他生命周期任务及文件写入需要 owner-writable。分页游标绑定 Library、namespace 及适用的 Pool，不能跨作用域复用。
 
 空池删除必须同时满足目录为空、无磁带归属、无接入屏障及在途写入；损坏或状态未知时拒绝。删除仅撤销逻辑池，保留退役 UUID 约束，不隐式卸带、解除归属、擦除或格式化。
+
+### 物理出库（#68）
+
+`POST /libraries/{library}/admin/tapes/{barcode}/export` 将单盘磁带移到可用 I/E 槽，供人工取走。按本项目 #68 的定义，这是物理出库，对应 [EE `tape move -L ieslot`](https://www.ibm.com/docs/en/storage-archive-ee/1.3.6?topic=tape-eeadm-move)；不是会清理文件引用、解除池归属的 [EE 逻辑 export](https://www.ibm.com/docs/en/storage-archive-ee/1.3.6?topic=tape-eeadm-export)。出库保留池归属和文件目录，不把磁带标记为逻辑 `exported`。
+
+请求带 `x-tapers-catalog-namespace`，正文使用事先准备、保存的完整管理信封。例如未分池磁带：
+
+```json
+{
+  "version": 1,
+  "library": "LIBRARY_SERIAL",
+  "namespace": "00000000-0000-4000-8000-000000000001",
+  "epoch": 1,
+  "operation": "00000000-0000-4000-8000-000000000002",
+  "change": {
+    "kind": "media-move",
+    "barcode": "TEST01L8",
+    "destination": "ieslot",
+    "pool": null,
+    "volume": null,
+    "revision": null
+  }
+}
+```
+
+示例中的库、namespace、epoch、operation 和条码必须替换为本次保存的真实身份。已分池磁带须先通过 offline 任务离线，再在 change 中固定其当前 pool UUID、volume UUID 和 revision；未分池磁带须显式保留三个 null。启用逻辑带库时，沿用原请求的 `logical_library` 及既有资源隔离检查。入口只接受 `media-move` 且 `destination=ieslot`，不会重写请求、生成新操作 ID 或自动离线。
+
+HTTP 202 仅表示受理，响应为包含 namespace、epoch、operation、原 request 和 status 的持久任务回执。用 `/libraries/{library}/admin/tasks/{epoch}/{operation}` 查询；只有 `succeeded` 表示实际位置与库存发布已确认。校验和设备故障可能在异步任务中报告失败；I/E 槽满、介质缺失、清洗带或不允许访问的元素不能报告成功。驱动器内介质沿用既有检查点与设备线程串行执行，正常 UNLOAD 后才搬带，不由 HTTP 触发索引关闭或修复；UNLOAD 可能刷新设备已有缓冲。
+
+断线、超时或 FDB 不可用时保留原信封，恢复后查询或重试同一 operation。已有终态返回原回执；未知机械结果继续核对原检查点，不能改目标、另发请求或盲重放 MOVE。
+
+MOVE 明确返回 SCSI BUSY（0x08）或 TASK SET FULL（0x28）时，执行器保存原状态码和确认未执行的失败回执（分别为 `non_execution=scsi_busy` 或 `scsi_task_set_full`），原子释放原任务的 gate，不自动重发 MOVE。原请求重试继续返回同一失败回执。存储槽来源记录 `effects=not_started`；驱动器来源记录 `effects=move_not_started`，因为此前 UNLOAD 可能已经完成。仍持有执行权且保有明确拒绝回包的执行器可以在 FDB 恢复后补写原证明。若执行权撤销或进程退出时证明尚未落库，接管仍按未知 Moving 处理。已落库的拒绝证明可以由新 owner 接续。库存与原证明矛盾时保留占用等待核对。
+
+MOVE 返回完整 current sense 的 `06/28/00`（设备转为就绪，介质可能已变化）时，也保存原 SCSI 状态和 sense key/ASC/ASCQ（`non_execution=scsi_unit_attention`），再按相同的原位置与执行权核对结清。延迟、缺失、截断或其它未获确认的 sense 不构成未执行证明。复位与预留丢失仍按失去执行权处理。旧版不能识别新增的 UA 证明，同一带库的执行节点须统一升级。
+
+原 MOVE 已发出但结果未确认时，即使库存暂时仍显示原位置，也不能据此认定未执行。任务保留 running、原 Moving 检查点和诊断；接管后同样只核对原目标的实际结果。若设备最终显示原搬带已完成，可继续发布原成功回执；无法核实时保持占用，不能靠重送请求或重启解除。
+
+offline 是准备新搬带与发出设备命令前的准入条件。升级前已开始的在线卷搬带，如果当前 owner 的完整库存已确认原目标结果，允许按原操作结清回执，无须追加 offline 或改变原 revision；原库、namespace、pool、volume、revision、执行权及库存证明仍须全部匹配。
+
+升级前在线任务若仍为 Prepared，且原请求、归属修订号、当前 owner、gate 和完整库存均证明介质仍在原源位置、原目标为空，则安全标记 failed 并在同一事务内释放 gate，不发 UNLOAD/MOVE。失败任务保留原 execution 和库存证据。升级前在线任务若停在 Unloading，只有当前 owner 从新库存确认原驱动器已可取带（Access=1）、原条码仍在该驱动器、原目标为空，且原任务尚无 Moving 意图时，才能按原任务结清失败并释放 gate，回执为 `effects=move_not_started`。UNLOAD 未核实时继续保留占用。所有节点应统一升级。回退前须确认旧版能够识别已产生的检查点与失败回执。
+
+部署时须统一升级同一物理库的参与执行节点；旧执行器不具备本次新增的 MOVE 禁止重发保护，不能以混合版本接管验证这一保证。
 
 ### 介质安全边界
 

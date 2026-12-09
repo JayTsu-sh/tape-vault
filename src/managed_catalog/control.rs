@@ -5,7 +5,10 @@ use super::*;
 #[path = "management.rs"]
 pub(super) mod management;
 pub use management::assigns::{AssignExecution, AssignPhase, AssignPlan};
-pub use management::moves::{MoveExecution, MoveLocation, MoveLocationKind, MovePhase, MovePlan};
+pub use management::moves::{
+    MoveExecution, MoveLocation, MoveLocationKind, MoveNonExecution, MovePhase, MovePlan,
+};
+pub(crate) use management::moves::{MoveFailure, MoveRejection};
 
 #[path = "management_request.rs"]
 mod management_request;

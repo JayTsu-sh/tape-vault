@@ -789,14 +789,22 @@ pub(super) async fn tape_move(
     Path((serial, barcode)): Path<(String, String)>,
     request: Request,
 ) -> Response {
-    tape_mechanical(ctx, serial, barcode, request, "media-move").await
+    tape_mechanical(ctx, serial, barcode, request, "media-move", None).await
+}
+/// Physical export keeps the original move identity and fixes its destination.
+pub(super) async fn tape_export(
+    State(ctx): State<Arc<Context>>,
+    Path((serial, barcode)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    tape_mechanical(ctx, serial, barcode, request, "media-move", Some("ieslot")).await
 }
 pub(super) async fn tape_assign(
     State(ctx): State<Arc<Context>>,
     Path((serial, barcode)): Path<(String, String)>,
     request: Request,
 ) -> Response {
-    tape_mechanical(ctx, serial, barcode, request, "media-assign").await
+    tape_mechanical(ctx, serial, barcode, request, "media-assign", None).await
 }
 async fn tape_mechanical(
     ctx: Arc<Context>,
@@ -804,6 +812,7 @@ async fn tape_mechanical(
     barcode: String,
     request: Request,
     kind: &str,
+    destination: Option<&str>,
 ) -> Response {
     let _permit = match budget(&ctx) {
         Ok(p) => p,
@@ -827,6 +836,9 @@ async fn tape_mechanical(
     let value = serde_json::to_value(envelope).expect("mechanical envelope serializes");
     if value["change"]["barcode"] != barcode || value["change"]["kind"] != kind {
         return invalid("介质请求条码或种类与HTTP路径不符");
+    }
+    if destination.is_some_and(|destination| value["change"]["destination"] != destination) {
+        return invalid("物理出库请求必须固定 destination=ieslot");
     }
     let intent = match crate::managed_catalog::ManagementRequest::parse(value) {
         Ok(v) => v,

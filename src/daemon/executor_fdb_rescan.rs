@@ -286,6 +286,7 @@ impl Observer {
             })?;
             if self.confirmed(&context, "搬带", result)? == Some(true) {
                 if let Some(job) = &self.mechanical
+                    && job.succeeded
                     && job.request.value()["change"]["pool"].is_null()
                     && job.request.value()["change"]["volume"].is_null()
                 {

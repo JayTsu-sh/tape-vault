@@ -112,16 +112,17 @@ pub use control::ReplicaRead;
 pub use control::{
     ActivePoolCreation, AssignExecution, AssignPhase, AssignPlan, AutomaticMediaAction,
     AutomaticMediaCommand, AutomaticMediaPlan, ControlOutcome, ManagementRequest, MoveExecution,
-    MoveLocation, MoveLocationKind, MovePhase, MovePlan, NativeDeviceTask, NativeMediaEvictionPlan,
-    NativeMediaImport, NativeMediaLoadPhase, NativeMediaLoadPlan, NativeMediaLoadProgress,
-    NativeMediaSource, NodeMutationAncestor, NodeMutationAttempt, NodeMutationAttemptClosure,
-    NodeMutationBaseline, NodeMutationDeletion, NodeMutationObservation, NodeMutationParent,
-    NodeMutationPublication, NodeMutationRequest, NodeMutationRequestContext, NodeMutationSpec,
-    NodeMutationTask, NodeMutationTaskKind, NodeMutationTaskOutcome, NodeMutationTaskState,
-    NodeMutationTaskStatus, NodeRenameAbsenceEvidence, NodeRenameAbsenceKind, NodeRenameAttempt,
-    NodeRenameAttemptPhase, NodeRenameBaseline, NodeRenameDataReferences, NodeRenameGlobalPlan,
-    NodeRenameIntentClosure, NodeRenameLiveFile, NodeRenameManifest, NodeRenameManifestCapture,
-    NodeRenameManifestReader, NodeRenameMediaPlan, NodeRenameObservation, NodeRenameParticipant,
+    MoveLocation, MoveLocationKind, MoveNonExecution, MovePhase, MovePlan, NativeDeviceTask,
+    NativeMediaEvictionPlan, NativeMediaImport, NativeMediaLoadPhase, NativeMediaLoadPlan,
+    NativeMediaLoadProgress, NativeMediaSource, NodeMutationAncestor, NodeMutationAttempt,
+    NodeMutationAttemptClosure, NodeMutationBaseline, NodeMutationDeletion,
+    NodeMutationObservation, NodeMutationParent, NodeMutationPublication, NodeMutationRequest,
+    NodeMutationRequestContext, NodeMutationSpec, NodeMutationTask, NodeMutationTaskKind,
+    NodeMutationTaskOutcome, NodeMutationTaskState, NodeMutationTaskStatus,
+    NodeRenameAbsenceEvidence, NodeRenameAbsenceKind, NodeRenameAttempt, NodeRenameAttemptPhase,
+    NodeRenameBaseline, NodeRenameDataReferences, NodeRenameGlobalPlan, NodeRenameIntentClosure,
+    NodeRenameLiveFile, NodeRenameManifest, NodeRenameManifestCapture, NodeRenameManifestReader,
+    NodeRenameMediaPlan, NodeRenameObservation, NodeRenameParticipant,
     NodeRenameParticipantsCapture, NodeRenameParticipantsSummary, NodeRenamePhysicalSource,
     NodeRenamePhysicalSourceStats, NodeRenameProjectionSpool, NodeRenameProjectionStats,
     NodeRenameProjectionVolume, NodeRenamePublication, NodeRenameReferenceRole, NodeRenameRequest,
@@ -148,6 +149,7 @@ pub use control::{
     ReclaimSourceRead, ReclaimSpec, ReclaimWalk, TapeAssignment, VolumePlacement,
 };
 pub(crate) use control::{LogicalLibraryChange, LogicalLibraryCreation};
+pub(crate) use control::{MoveFailure, MoveRejection};
 pub(crate) use control::{ReplicaFile, ReplicaObjectMetadata, ReplicaUpload};
 pub use cutover::{
     FrozenSnapshotIdentity, VerifiedNodeExport, inspect_frozen_snapshot, verify_node_export,

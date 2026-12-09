@@ -2,7 +2,48 @@
 use super::*;
 #[path = "management_move_plan.rs"]
 mod plan;
-pub use plan::{MoveExecution, MoveLocation, MoveLocationKind, MovePhase, MovePlan};
+pub(crate) use plan::MoveRejection;
+pub use plan::{
+    MoveExecution, MoveLocation, MoveLocationKind, MoveNonExecution, MovePhase, MovePlan,
+};
+
+const MOVE_REQUIRES_OFFLINE: &str = "移入 I/E 前必须先离线磁带";
+
+/// Evidence supplied only by the guarded executor, never by an HTTP request.
+#[derive(Clone)]
+pub(crate) enum MoveFailure {
+    Prepared(String),
+    UnloadedOnline(String),
+    Rejected {
+        rejection: MoveRejection,
+        detail: String,
+    },
+}
+impl MoveFailure {
+    pub(crate) fn is_offline_denial(error: &CatalogError) -> bool {
+        matches!(error.domain(), CatalogError::Invalid(MOVE_REQUIRES_OFFLINE))
+    }
+
+    fn checkpoint(&self) -> (MovePhase, &'static str, &str) {
+        match self {
+            Self::Prepared(detail) => (MovePhase::Prepared, "prepared", detail),
+            Self::UnloadedOnline(detail) => (MovePhase::Unloading, "unload_confirmed", detail),
+            Self::Rejected { rejection, detail } => {
+                (MovePhase::Moving, rejection.receipt_kind(), detail)
+            }
+        }
+    }
+}
+
+fn failure_effects(execution: &MoveExecution) -> &'static str {
+    if execution.phase != MovePhase::Prepared
+        && execution.plan.source.kind == MoveLocationKind::Drive
+    {
+        "move_not_started"
+    } else {
+        "not_started"
+    }
+}
 
 pub(super) fn validate_execution(task: &Value, request: &ManagementRequest) -> Result<()> {
     if request.value()["change"]["kind"] != "media-move" {
@@ -10,6 +51,31 @@ pub(super) fn validate_execution(task: &Value, request: &ManagementRequest) -> R
     }
     match task["status"].as_str() {
         Some("queued" | "cancelled" | "failed") if task["execution"].is_null() => Ok(()),
+        Some("failed") if !task["execution"].is_null() => {
+            let execution = MoveExecution::parse(task["execution"].clone(), request)?;
+            let proof = &task["result"]["non_execution"];
+            let result = &task["result"];
+            let valid = match execution.phase {
+                MovePhase::Prepared => proof == "prepared",
+                MovePhase::Unloading => proof == "unload_confirmed",
+                MovePhase::Moving => execution.non_execution.as_ref().is_some_and(|p| {
+                    p.rejection().is_some_and(|r| proof == r.receipt_kind())
+                        && result["scsi_status"] == p.scsi_status
+                        && result["scsi_sense"] == json!(p.scsi_sense)
+                        && p.error == result["error"]
+                        && p.owner_epoch <= task["owner_epoch"].as_u64().unwrap_or(0)
+                }),
+                MovePhase::Confirmed => false,
+            };
+            if !valid
+                || result["effects"] != failure_effects(&execution)
+                || execution.error.as_deref() != task["result"]["error"].as_str()
+                || execution.error.is_none()
+            {
+                return Err(CatalogError::Corrupt("搬带失败缺少未执行证明"));
+            }
+            Ok(())
+        }
         Some("running" | "succeeded") => {
             let execution = MoveExecution::parse(task["execution"].clone(), request)?;
             if (task["status"] == "succeeded") != (execution.phase == MovePhase::Confirmed) {
@@ -224,7 +290,10 @@ pub(in crate::managed_catalog::control) async fn home_at(
     let execution = MoveExecution::parse(task["execution"].clone(), &request)?;
     if execution.plan.barcode != barcode
         || execution.plan.home_address.map(u64::from) != home["address"].as_u64()
-        || !matches!(task["status"].as_str(), Some("running" | "succeeded"))
+        || !matches!(
+            task["status"].as_str(),
+            Some("running" | "succeeded" | "failed")
+        )
     {
         return Err(CatalogError::Corrupt("home与原条码、检查点或任务状态不符"));
     }
@@ -235,6 +304,7 @@ async fn assignment_at(
     ns: Uuid,
     serial: &str,
     request: &ManagementRequest,
+    require_offline: bool,
 ) -> Result<()> {
     let change = &request.value()["change"];
     let barcode = change["barcode"].as_str().expect("validated barcode");
@@ -250,6 +320,9 @@ async fn assignment_at(
                         .unwrap_or(Value::Null)
                 && change["revision"] == a.revision =>
         {
+            if require_offline && change["destination"] == "ieslot" && a.online {
+                return Err(CatalogError::Invalid(MOVE_REQUIRES_OFFLINE));
+            }
             Ok(())
         }
         _ => Err(CatalogError::Invalid(
@@ -373,7 +446,7 @@ impl ManagedCatalog {
                     write_task(&tr, request, &task).await?;
                     return Ok(task);
                 }
-                assignment_at(&tr, ns, serial, request).await?;
+                assignment_at(&tr, ns, serial, request, true).await?;
                 require_move_scope(&tr, ns, serial, request, plan).await?;
                 native_device::require_library_available(&tr, ns, serial).await?;
                 let home = home_at(&tr, ns, serial, &plan.barcode).await?;
@@ -388,7 +461,7 @@ impl ManagedCatalog {
                 }
                 task["status"] = json!("running");
                 task["owner_epoch"] = json!(owner);
-                save(&tr, request, &mut task, &MoveExecution { version:1, plan:plan.clone(), phase:MovePhase::Prepared, error:None }).await?;
+                save(&tr, request, &mut task, &MoveExecution { version:1, plan:plan.clone(), phase:MovePhase::Prepared, error:None, non_execution:None }).await?;
                 tr.set(&native_device::library_gate(ns, serial), &encode(&json!({"version":1,"epoch":request.epoch(),"operation":request.operation().to_string(),"fingerprint":request.fingerprint()})));
                 Ok(task)
             }.await;
@@ -420,9 +493,12 @@ impl ManagedCatalog {
                         if task["status"] != "running" || task["owner_epoch"] != owner {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        assignment_at(&tr, ns, serial, request).await?;
+                        assignment_at(&tr, ns, serial, request, true).await?;
                         let mut execution =
                             MoveExecution::parse(task["execution"].clone(), request)?;
+                        if execution.non_execution.is_some() {
+                            return Err(CatalogError::Invalid("原 MOVE 已确认未执行，禁止重发"));
+                        }
                         require_move_scope(&tr, ns, serial, request, &execution.plan).await?;
                         let valid = next == execution.phase
                             || matches!(
@@ -480,6 +556,13 @@ impl ManagedCatalog {
                         require_gate(&tr, ns, serial, request).await?;
                         let mut execution =
                             MoveExecution::parse(task["execution"].clone(), request)?;
+                        // Keep the first unknown MOVE response across later inventory errors.
+                        if execution.phase == MovePhase::Moving
+                            && execution.non_execution.is_none()
+                            && execution.error.is_some()
+                        {
+                            return Ok(task);
+                        }
                         execution.error = Some(detail.into());
                         save(&tr, request, &mut task, &execution).await?;
                         Ok(task)
@@ -542,6 +625,201 @@ impl ManagedCatalog {
             })
             .await?
     }
+    /// Save the device rejection before any later inventory can settle the task.
+    /// Repeating this write after an unknown commit preserves the original proof.
+    pub(crate) async fn record_media_move_rejection(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: u64,
+        request: &ManagementRequest,
+        rejection: MoveRejection,
+        detail: &str,
+    ) -> Result<Value> {
+        require_request(serial, route, request)?;
+        if detail.is_empty() || detail.len() > 2048 {
+            return Err(CatalogError::Invalid("MOVE 拒绝状态或诊断无效"));
+        }
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_runtime_active_owner(&tr, serial, route, owner)
+                            .await?;
+                        let mut task = original(&tr, serial, request).await?;
+                        if !matches!(task["status"].as_str(), Some("queued" | "running")) {
+                            return Ok(task);
+                        }
+                        require_gate(&tr, ns, serial, request).await?;
+                        if task["status"] != "running" || task["owner_epoch"] != owner {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        let mut execution =
+                            MoveExecution::parse(task["execution"].clone(), request)?;
+                        if execution.phase != MovePhase::Moving {
+                            return Err(CatalogError::Invalid("拒绝回包缺少原 MOVE 意图"));
+                        }
+                        if let Some(proof) = &execution.non_execution {
+                            if proof.rejection() != Some(rejection)
+                                || proof.error != detail
+                                || proof.owner_epoch > owner
+                            {
+                                return Err(CatalogError::Corrupt("拒绝证明与原回包不符"));
+                            }
+                            return Ok(task);
+                        }
+                        execution.non_execution = Some(MoveNonExecution {
+                            scsi_status: rejection.status(),
+                            scsi_sense: rejection.sense(),
+                            owner_epoch: owner,
+                            error: detail.into(),
+                        });
+                        execution.error = Some(detail.into());
+                        save(&tr, request, &mut task, &execution).await?;
+                        Ok(task)
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+    /// Atomically retain confirmed non-execution and release this task's gate.
+    /// A rejected MOVE does not roll back an earlier UNLOAD.
+    pub(crate) async fn fail_rejected_media_move(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: u64,
+        request: &ManagementRequest,
+        captured_at: &str,
+        failure: &MoveFailure,
+    ) -> Result<Value> {
+        require_request(serial, route, request)?;
+        let (phase, proof, detail) = failure.checkpoint();
+        if detail.is_empty() || detail.len() > 2048 {
+            return Err(CatalogError::Invalid("搬带失败诊断长度无效"));
+        }
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_runtime_active_owner(&tr, serial, route, owner)
+                            .await?;
+                        let mut task = original(&tr, serial, request).await?;
+                        if !matches!(task["status"].as_str(), Some("queued" | "running")) {
+                            return Ok(task);
+                        }
+                        require_gate(&tr, ns, serial, request).await?;
+                        if task["status"] != "running" || task["owner_epoch"] != owner {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        assignment_at(&tr, ns, serial, request, false).await?;
+                        let mut execution =
+                            MoveExecution::parse(task["execution"].clone(), request)?;
+                        if execution.phase != phase {
+                            return Err(CatalogError::Invalid("持久阶段与原未执行证明不符"));
+                        }
+                        match failure {
+                            MoveFailure::Rejected { rejection, .. } => {
+                                if !execution.non_execution.as_ref().is_some_and(|p| {
+                                    p.rejection() == Some(*rejection)
+                                        && p.error == detail
+                                        && p.owner_epoch <= owner
+                                }) {
+                                    return Err(CatalogError::Invalid(
+                                        "失败结清缺少匹配的持久未执行证明",
+                                    ));
+                                }
+                            }
+                            MoveFailure::UnloadedOnline(_) => {
+                                match assignment_at(&tr, ns, serial, request, true).await {
+                                    Err(error) if MoveFailure::is_offline_denial(&error) => {}
+                                    Err(error) => return Err(error),
+                                    Ok(()) => {
+                                        return Err(CatalogError::Invalid(
+                                            "原请求已不再受离线准入限制",
+                                        ));
+                                    }
+                                }
+                            }
+                            MoveFailure::Prepared(_) => {}
+                        }
+                        require_move_scope(&tr, ns, serial, request, &execution.plan).await?;
+                        let mut result = library_observations::rescan_result_at(
+                            &tr,
+                            ns,
+                            serial,
+                            owner,
+                            captured_at,
+                            None,
+                        )
+                        .await?;
+                        let (inventory, _) =
+                            library_observations::observations_at(&tr, ns, serial).await?;
+                        let inventory =
+                            inventory.ok_or(CatalogError::Corrupt("搬带失败缺少完整库存"))?;
+                        let volumes = inventory["volumes"]
+                            .as_array()
+                            .ok_or(CatalogError::Corrupt("搬带失败库存格式无效"))?;
+                        let plan = &execution.plan;
+                        let source_kind = match plan.source.kind {
+                            MoveLocationKind::Storage => 2,
+                            MoveLocationKind::ImportExport => 3,
+                            MoveLocationKind::Drive => 4,
+                        };
+                        if plan.source.address == plan.destination.address
+                            || !volumes.iter().any(|v| {
+                                v["barcode"] == plan.barcode
+                                    && v["address"] == plan.source.address
+                                    && v["element_type"] == source_kind
+                            })
+                            || volumes
+                                .iter()
+                                .any(|v| v["address"] == plan.destination.address)
+                            || plan.source.drive_serial.as_ref().is_some_and(|serial| {
+                                !inventory["drives"].as_array().is_some_and(|drives| {
+                                    drives.iter().any(|d| {
+                                        d["serial"] == *serial
+                                            && d["address"] == plan.source.address
+                                            && d["barcode"] == plan.barcode
+                                    })
+                                })
+                            })
+                        {
+                            return Err(CatalogError::Invalid(
+                                "原源条码或空目标尚未由完整库存确认",
+                            ));
+                        }
+                        result["error"] = json!(detail);
+                        result["effects"] = json!(failure_effects(&execution));
+                        result["non_execution"] = json!(proof);
+                        if let Some(rejection) = &execution.non_execution {
+                            result["scsi_status"] = json!(rejection.scsi_status);
+                            if let Some(sense) = rejection.scsi_sense {
+                                result["scsi_sense"] = json!(sense);
+                            }
+                        }
+                        task["status"] = json!("failed");
+                        task["result"] = result;
+                        task["completed_at_millis"] =
+                            json!(now().max(task["created_at_millis"].as_u64().expect("time")));
+                        execution.error = Some(detail.into());
+                        save(&tr, request, &mut task, &execution).await?;
+                        tr.clear(&identity_key(
+                            ns,
+                            serial,
+                            b'q',
+                            request.epoch(),
+                            request.operation(),
+                        ));
+                        tr.clear(&native_device::library_gate(ns, serial));
+                        Ok(task)
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
     pub async fn complete_media_move(
         &self,
         serial: &str,
@@ -565,9 +843,17 @@ impl ManagedCatalog {
                         if task["status"] != "running" || task["owner_epoch"] != owner {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        assignment_at(&tr, ns, serial, request).await?;
+                        // Settling an existing effect must not impose a new
+                        // offline policy on a pre-upgrade request. Keep its
+                        // pinned identity and the inventory proof below.
+                        assignment_at(&tr, ns, serial, request, false).await?;
                         let mut execution =
                             MoveExecution::parse(task["execution"].clone(), request)?;
+                        if execution.non_execution.is_some() {
+                            return Err(CatalogError::Invalid(
+                                "原 MOVE 已确认未执行，不能记录成功",
+                            ));
+                        }
                         let mut result = library_observations::rescan_result_at(
                             &tr,
                             ns,

@@ -784,6 +784,70 @@ async fn fixture_with_pool_layout(
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum MoveTestRejection {
+    #[default]
+    Busy,
+    TaskSetFull,
+    MediumMayHaveChanged,
+    DeferredMediumMayHaveChanged,
+}
+impl MoveTestRejection {
+    fn status(self) -> u8 {
+        match self {
+            Self::Busy => 0x08,
+            Self::TaskSetFull => 0x28,
+            Self::MediumMayHaveChanged | Self::DeferredMediumMayHaveChanged => 0x02,
+        }
+    }
+    fn sense(self) -> Option<[u8; 3]> {
+        match self {
+            Self::MediumMayHaveChanged | Self::DeferredMediumMayHaveChanged => {
+                Some([0x06, 0x28, 0x00])
+            }
+            _ => None,
+        }
+    }
+    fn receipt_kind(self) -> &'static str {
+        match self {
+            Self::Busy => "scsi_busy",
+            Self::TaskSetFull => "scsi_task_set_full",
+            Self::MediumMayHaveChanged | Self::DeferredMediumMayHaveChanged => {
+                "scsi_unit_attention"
+            }
+        }
+    }
+}
+
+/// Fault injection at the SCSI boundary; None disables the rejection, Some(0) persists.
+#[derive(Default)]
+struct MoveBusy {
+    remaining: Mutex<Option<u32>>,
+    hold_reply: AtomicBool,
+    reply_waiting: AtomicBool,
+    reset_attention: AtomicBool,
+    rejection: Mutex<MoveTestRejection>,
+}
+impl MoveBusy {
+    fn reject(&self) -> bool {
+        let mut remaining = self.remaining.lock().unwrap();
+        let Some(count) = *remaining else {
+            return false;
+        };
+        if count > 0 {
+            *remaining = if count == 1 { None } else { Some(count - 1) };
+        }
+        drop(remaining);
+        self.reply_waiting.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.hold_reply.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "test did not release MOVE reply");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+}
+
 struct Provider {
     library: SimLibrary,
     serial: String,
@@ -794,6 +858,8 @@ struct Provider {
     fail_write: Arc<AtomicBool>,
     fail_load: Arc<AtomicBool>,
     fail_load_before: Arc<AtomicBool>,
+    fail_move: Arc<AtomicBool>,
+    move_busy: Arc<MoveBusy>,
 }
 
 struct FailVci {
@@ -804,6 +870,8 @@ struct FailVci {
     fail_write: Arc<AtomicBool>,
     fail_load: Arc<AtomicBool>,
     fail_load_before: Arc<AtomicBool>,
+    fail_move: Arc<AtomicBool>,
+    move_busy: Arc<MoveBusy>,
 }
 impl TapeTransport for FailVci {
     fn execute_no_data(
@@ -811,6 +879,49 @@ impl TapeTransport for FailVci {
         cdb: &[u8],
         timeout: u32,
     ) -> tape_rs::error::Result<tape_rs::scsi::device::ScsiResult> {
+        if cdb[0] == 0xa5 && self.move_busy.reset_attention.swap(false, Ordering::SeqCst) {
+            return Err(tape_rs::error::TapeError::ScsiCommand {
+                status: 2,
+                sense_key: 6,
+                asc: 0x29,
+                ascq: 0,
+                sense: None,
+            });
+        }
+        if cdb[0] == 0xa5 && self.move_busy.reject() {
+            use tape_rs::error::TapeError;
+            let rejection = *self.move_busy.rejection.lock().unwrap();
+            let device = self.inner.identity().into();
+            return Err(match rejection {
+                MoveTestRejection::Busy => TapeError::Busy { device },
+                MoveTestRejection::TaskSetFull => TapeError::ScsiStatus {
+                    device,
+                    status: rejection.status(),
+                },
+                MoveTestRejection::MediumMayHaveChanged
+                | MoveTestRejection::DeferredMediumMayHaveChanged => {
+                    let response =
+                        if matches!(rejection, MoveTestRejection::DeferredMediumMayHaveChanged) {
+                            0x73
+                        } else {
+                            0x72
+                        };
+                    let [sense_key, asc, ascq] = rejection.sense().unwrap();
+                    TapeError::ScsiCommand {
+                        status: rejection.status(),
+                        sense_key,
+                        asc,
+                        ascq,
+                        sense: Some(Box::new(tape_rs::scsi::sense::SenseInfo::from_bytes(&[
+                            response, sense_key, asc, ascq, 0, 0, 0, 0,
+                        ]))),
+                    }
+                }
+            });
+        }
+        if cdb[0] == 0xa5 && self.fail_move.swap(false, Ordering::SeqCst) {
+            return Err(tape_rs::error::TapeError::ScsiHost(3));
+        }
         if cdb[0] == 0x1b && cdb[4] & 1 != 0 && self.fail_load.swap(false, Ordering::SeqCst) {
             if !self.fail_load_before.load(Ordering::SeqCst) {
                 self.inner.execute_no_data(cdb, timeout)?;
@@ -895,6 +1006,8 @@ impl DeviceProvider for Provider {
                     fail_write: self.fail_write.clone(),
                     fail_load: self.fail_load.clone(),
                     fail_load_before: self.fail_load_before.clone(),
+                    fail_move: self.fail_move.clone(),
+                    move_busy: self.move_busy.clone(),
                 }),
                 trace: self.trace.clone(),
                 permission: self.permission.clone(),
@@ -976,6 +1089,8 @@ struct Owner {
     fail_write: Arc<AtomicBool>,
     fail_load: Arc<AtomicBool>,
     fail_load_before: Arc<AtomicBool>,
+    fail_move: Arc<AtomicBool>,
+    move_busy: Arc<MoveBusy>,
 }
 impl Owner {
     // Scheduling scenes explicitly install native FDB policy before starting
@@ -1041,6 +1156,8 @@ impl Owner {
         let fail_write = Arc::new(AtomicBool::new(false));
         let fail_load = Arc::new(AtomicBool::new(false));
         let fail_load_before = Arc::new(AtomicBool::new(false));
+        let fail_move = Arc::new(AtomicBool::new(false));
+        let move_busy = Arc::new(MoveBusy::default());
         let provider = Provider {
             library: f.library.clone(),
             serial: f.serial.clone(),
@@ -1051,6 +1168,8 @@ impl Owner {
             fail_write: fail_write.clone(),
             fail_load: fail_load.clone(),
             fail_load_before: fail_load_before.clone(),
+            fail_move: fail_move.clone(),
+            move_busy: move_busy.clone(),
         };
         let control = FdbOwnerControl {
             catalog: f.catalog.clone(),
@@ -1125,6 +1244,8 @@ impl Owner {
             fail_write,
             fail_load,
             fail_load_before,
+            fail_move,
+            move_busy,
         }
     }
     fn read(&self, i: usize) -> std::result::Result<Vec<u8>, ReadError> {
