@@ -365,7 +365,11 @@ fn assert_fdb_unavailable_keeps_reservation(f: &Fixture) {
         .exec
         .send(ExecRequest::Shutdown { done: Some(done) })
         .unwrap();
-    stopped.recv_timeout(Duration::from_secs(2)).unwrap();
+    // The unreachable FDB can consume the worker's two-second handoff poll
+    // before it receives Shutdown and joins its capability probe.
+    stopped
+        .recv_timeout(Duration::from_secs(5))
+        .expect("FDB 不可达时驱动器执行器应在有界时间内退出");
 }
 
 #[test]
