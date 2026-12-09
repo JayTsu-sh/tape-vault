@@ -120,17 +120,29 @@ pub(super) async fn prepare(
     }
     let devices =
         scope(&owner.devices, &control.serial).map_err(|e| ReadError::Failed(e.to_string()))?;
-    let checked = (|| -> Result<()> {
+    let checked = (|| -> Result<serde_json::Value> {
         health(&owner.devices)?;
         for device in &owner.devices {
             reservation::verify_holder(device.dev.as_ref(), owner.key)?;
         }
-        Ok(())
+        management::observe_devices(&owner.devices, owner.key.node(), owner.round)
     })();
     let diagnosis = match checked {
         Err(error) if ownership_lost(&error) => return Err(ReadError::Lost(error.to_string())),
         Err(error) => Some(error.to_string()),
-        Ok(()) => None,
+        Ok(observation) => {
+            control
+                .catalog
+                .record_active_library_inventory(
+                    &control.serial,
+                    control.route,
+                    owner.round,
+                    &observation,
+                )
+                .await
+                .map_err(catalog)?;
+            None
+        }
     };
     let original = LibraryHandoff {
         library_serial: control.serial.clone(),
@@ -161,22 +173,76 @@ fn released(devices: &[ManagedDevice], original: &LibraryHandoff) -> Result<()> 
         return Err(TapeError::NotReady("交还设备身份或作用范围变化".into()));
     }
     for device in devices {
-        let observed = reservation::read_handoff_status(device.dev.as_ref())?;
-        if observed
-            .keys
-            .iter()
-            .any(|&key| ReservationKey(key).is_ours())
-            || observed
-                .holder
-                .is_some_and(|(key, _)| ReservationKey(key).is_ours())
-        {
-            return Err(TapeError::NotReady(format!(
-                "{} 仍持有原交还轮次预留或注册",
-                device.serial
-            )));
-        }
+        require_handoff_released(device.dev.as_ref())?;
     }
     Ok(())
+}
+
+pub(crate) fn require_handoff_released(device: &dyn TapeTransport) -> Result<()> {
+    let observed = reservation::read_handoff_status(device)?;
+    if observed
+        .keys
+        .iter()
+        .any(|&key| ReservationKey(key).is_ours())
+        || observed
+            .holder
+            .is_some_and(|(key, _)| ReservationKey(key).is_ours())
+    {
+        return Err(TapeError::NotReady(format!(
+            "{} 仍持有本系统预留或注册",
+            device.identity()
+        )));
+    }
+    Ok(())
+}
+
+/// The caller holds the offline process and device locks, and has stopped
+/// all peers. The original release is the durable old-executor barrier.
+pub async fn activate_drive_ha_offline(
+    catalog: &crate::managed_catalog::ManagedCatalog,
+    serial: &str,
+    namespace: uuid::Uuid,
+    release: uuid::Uuid,
+    provider: &dyn DeviceProvider,
+) -> Result<()> {
+    let catalog_error = |error: CatalogError| TapeError::Catalog(error.to_string());
+    let route = catalog
+        .active_library_route(serial)
+        .await
+        .map_err(catalog_error)?
+        .filter(|route| route.route.namespace == namespace)
+        .ok_or_else(|| TapeError::NotReady("驱动器级 HA 启用的 namespace 不符".into()))?;
+    let original = catalog
+        .library_handoff(serial, route, Some(release))
+        .await
+        .map_err(catalog_error)?
+        .filter(|row| row.release.is_none() && row.phase == Phase::Released)
+        .ok_or_else(|| TapeError::NotReady("须先确认旧执行器的原整库交还已完成".into()))?;
+    let devices = provider.open_all()?;
+    if scope(&devices, serial)? != original.devices {
+        return Err(TapeError::NotReady("设备范围与原交还不符".into()));
+    }
+    let unreserved = || -> Result<()> {
+        for device in &devices {
+            let status = reservation::read_handoff_status(device.dev.as_ref())?;
+            if !status.keys.is_empty() || status.holder.is_some() {
+                return Err(TapeError::NotReady(format!(
+                    "{} 仍有预留或注册",
+                    device.serial
+                )));
+            }
+        }
+        Ok(())
+    };
+    unreserved()?;
+    health(&devices)?;
+    let node = ReservationKey(original.release_key).node();
+    let observation = management::observe_devices(&devices, node, original.owner_epoch)?;
+    unreserved()?;
+    catalog
+        .publish_drive_ha_activation(serial, route, release, &observation)
+        .await
+        .map_err(catalog_error)
 }
 
 /// The caller must keep all device executors stopped and all previously
@@ -206,6 +272,10 @@ pub async fn verify_library_release_offline(
     if current.phase == Phase::Released {
         return Ok(current);
     }
+    catalog
+        .require_offline_drive_release_drained(serial, route, operation)
+        .await
+        .map_err(catalog_error)?;
     let devices = provider.open_all()?;
     released(&devices, &current)?;
     drop(devices);

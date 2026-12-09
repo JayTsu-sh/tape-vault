@@ -1,16 +1,22 @@
 //! Anonymous S3 over the Active FDB catalog; writes require an explicit writable owner.
 use super::*;
+use crate::daemon::drive_read::LoadedDriveReader;
 use crate::managed_catalog::{
-    ActiveLibraryRoute, CatalogError, ContentDigest, ManagedCatalog, ObjectListRequest,
-    ResolvedPath,
+    ActiveLibraryRoute, CatalogError, ContentDigest, DriveReadOwner, ManagedCatalog,
+    ObjectListRequest, RecallRequest, ResolvedPath, WriteRecall,
 };
+use std::time::Duration;
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
+#[path = "s3_fdb_drive_write.rs"]
+mod drive_write;
 #[path = "s3_fdb_rename.rs"]
 mod rename;
 #[path = "s3_fdb_replica.rs"]
 mod replica;
+#[path = "s3_fdb_replica_write.rs"]
+mod replica_write;
 #[path = "s3_fdb_write.rs"]
 mod write;
 
@@ -28,6 +34,9 @@ struct FdbS3 {
     parent_writes: Arc<write::ParentWrites>,
     storage: super::super::fdb_read::ReadStorageBudget,
     replica: Arc<super::super::fdb_http::Context>,
+    loaded_drives: Arc<Vec<LoadedDriveReader>>,
+    recalls: Arc<std::collections::BTreeSet<String>>,
+    drive_writes: bool,
 }
 
 pub fn router(
@@ -38,6 +47,96 @@ pub fn router(
     peers: HashMap<u64, String>,
     writable: bool,
 ) -> Router {
+    build_router(
+        catalog,
+        routes,
+        libraries,
+        gateway,
+        peers,
+        writable,
+        Vec::new(),
+        Default::default(),
+        false,
+    )
+}
+
+/// Normal S3 routes with a read-only, preloaded drive runtime for the supplied libraries.
+pub fn loaded_drive_router(
+    catalog: Arc<ManagedCatalog>,
+    routes: BTreeMap<String, ActiveLibraryRoute>,
+    gateway: Arc<HttpContext>,
+    peers: HashMap<u64, String>,
+    drives: Vec<LoadedDriveReader>,
+) -> Router {
+    build_router(
+        catalog,
+        routes,
+        BTreeMap::new(),
+        gateway,
+        peers,
+        false,
+        drives,
+        Default::default(),
+        false,
+    )
+}
+
+/// Same normal S3 GET, with cold recalls in the listed libraries.
+pub fn drive_recall_router(
+    catalog: Arc<ManagedCatalog>,
+    routes: BTreeMap<String, ActiveLibraryRoute>,
+    gateway: Arc<HttpContext>,
+    peers: HashMap<u64, String>,
+    drives: Vec<LoadedDriveReader>,
+    recalls: std::collections::BTreeSet<String>,
+) -> Router {
+    build_router(
+        catalog,
+        routes,
+        BTreeMap::new(),
+        gateway,
+        peers,
+        false,
+        drives,
+        recalls,
+        false,
+    )
+}
+
+/// Isolated drive-owner S3 runtime for ordinary PUT and GET.
+pub fn drive_write_router(
+    catalog: Arc<ManagedCatalog>,
+    routes: BTreeMap<String, ActiveLibraryRoute>,
+    gateway: Arc<HttpContext>,
+    peers: HashMap<u64, String>,
+    drives: Vec<LoadedDriveReader>,
+    recalls: std::collections::BTreeSet<String>,
+) -> Router {
+    build_router(
+        catalog,
+        routes,
+        BTreeMap::new(),
+        gateway,
+        peers,
+        false,
+        drives,
+        recalls,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_router(
+    catalog: Arc<ManagedCatalog>,
+    routes: BTreeMap<String, ActiveLibraryRoute>,
+    libraries: BTreeMap<String, Arc<HttpContext>>,
+    gateway: Arc<HttpContext>,
+    peers: HashMap<u64, String>,
+    writable: bool,
+    loaded_drives: Vec<LoadedDriveReader>,
+    recalls: std::collections::BTreeSet<String>,
+    drive_writes: bool,
+) -> Router {
     let storage = Default::default();
     let replica = super::super::fdb_http::owner_context(
         catalog.clone(),
@@ -46,7 +145,16 @@ pub fn router(
         HashMap::new(),
         writable.then_some(storage),
     );
-    Router::new().fallback(dispatch).with_state(FdbS3 {
+    let router = Router::new().fallback(dispatch);
+    let router = if drive_writes {
+        router.route(
+            "/v1/fdb/replicated-pools/{pool}/archives/{operation}/members/{member}",
+            axum::routing::put(replica_write::forwarded_member),
+        )
+    } else {
+        router
+    };
+    router.with_state(FdbS3 {
         writable,
         catalog,
         routes,
@@ -57,6 +165,9 @@ pub fn router(
         parent_writes: Default::default(),
         storage,
         replica,
+        loaded_drives: Arc::new(loaded_drives),
+        recalls: Arc::new(recalls),
+        drive_writes,
     })
 }
 #[allow(clippy::too_many_arguments)]
@@ -71,6 +182,35 @@ pub fn serve(
     writable: bool,
     storage: super::super::fdb_read::ReadStorageBudget,
 ) -> std::io::Result<()> {
+    serve_with_drive_ha(
+        listen,
+        catalog,
+        routes,
+        libraries,
+        gateway,
+        peers,
+        native_peers,
+        writable,
+        storage,
+        Vec::new(),
+        Default::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn serve_with_drive_ha(
+    listen: &str,
+    catalog: Arc<ManagedCatalog>,
+    routes: BTreeMap<String, ActiveLibraryRoute>,
+    libraries: BTreeMap<String, Arc<HttpContext>>,
+    gateway: Arc<HttpContext>,
+    peers: HashMap<u64, String>,
+    native_peers: HashMap<u64, String>,
+    writable: bool,
+    storage: super::super::fdb_read::ReadStorageBudget,
+    loaded_drives: Vec<LoadedDriveReader>,
+    recalls: std::collections::BTreeSet<String>,
+) -> std::io::Result<()> {
     let replica = super::super::fdb_http::owner_context(
         catalog.clone(),
         routes.clone(),
@@ -78,9 +218,18 @@ pub fn serve(
         native_peers,
         writable.then_some(storage),
     );
+    let drive_writes = writable && !loaded_drives.is_empty();
+    let router = if drive_writes {
+        Router::new().route(
+            "/v1/fdb/replicated-pools/{pool}/archives/{operation}/members/{member}",
+            axum::routing::put(replica_write::forwarded_member),
+        )
+    } else {
+        Router::new()
+    };
     http::serve_s3_router(
         listen,
-        Router::new().fallback(dispatch).with_state(FdbS3 {
+        router.fallback(dispatch).with_state(FdbS3 {
             writable,
             catalog,
             routes,
@@ -91,6 +240,9 @@ pub fn serve(
             parent_writes: Default::default(),
             storage,
             replica,
+            loaded_drives: Arc::new(loaded_drives),
+            recalls: Arc::new(recalls),
+            drive_writes,
         }),
     )
 }
@@ -231,22 +383,21 @@ async fn check_owner(s: &FdbS3, serial: &str, round: u64) -> S3Result<()> {
 
 async fn dispatch(State(s): State<FdbS3>, req: Request) -> Response {
     let head = req.method() == "HEAD";
-    let writable = s.writable;
+    let allowed = if s.writable {
+        "GET, HEAD, PUT, DELETE"
+    } else if s.drive_writes {
+        "GET, HEAD, PUT"
+    } else {
+        "GET, HEAD"
+    };
     match dispatch_inner(s, req).await {
         Ok(response) => response,
         Err(error) => {
             let mut response = error.response(head);
             if error.status == 405 {
-                response.headers_mut().insert(
-                    header::ALLOW,
-                    if writable {
-                        "GET, HEAD, PUT, DELETE"
-                    } else {
-                        "GET, HEAD"
-                    }
-                    .parse()
-                    .unwrap(),
-                );
+                response
+                    .headers_mut()
+                    .insert(header::ALLOW, allowed.parse().unwrap());
             }
             response
         }
@@ -255,8 +406,10 @@ async fn dispatch(State(s): State<FdbS3>, req: Request) -> Response {
 async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
     let q = query(req.uri().query().unwrap_or(""))?;
     let is_rename = q.contains_key("renameObject");
+    let drive_put = s.drive_writes && req.method() == "PUT" && !is_rename;
     if !matches!(req.method().as_str(), "GET" | "HEAD")
         && !(matches!(req.method().as_str(), "PUT" | "DELETE") && s.writable)
+        && !drive_put
     {
         return Err(S3Error::new(
             405,
@@ -323,6 +476,46 @@ async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
             "InvalidArgument",
             "归档操作 UUID 需要多副本池",
         ));
+    }
+    if let Some(Bucket {
+        serial: Some(serial),
+        pool,
+        logical_library,
+        ..
+    }) = &scope
+        && s.loaded_drives.iter().any(|drive| drive.library == *serial)
+    {
+        if !matches!(req.method().as_str(), "GET" | "HEAD") && !drive_put {
+            return Err(S3Error::new(
+                405,
+                "MethodNotAllowed",
+                "驱动器级 HA 支持 GET、HEAD 和 PUT",
+            ));
+        }
+        s.catalog
+            .require_logical_pool_scope(serial, s.routes[serial], *pool, *logical_library)
+            .await
+            .map_err(catalog_error)?;
+        if key.is_empty() && matches!(req.method().as_str(), "GET" | "HEAD") {
+            return bucket_metadata(&s, serial, *pool, &bucket, &q, req.method() == "HEAD").await;
+        }
+        if key.is_empty() || q.keys().any(|key| key != "x-id") {
+            return Err(S3Error::new(
+                501,
+                "NotImplemented",
+                "对象请求需要对象键且不支持此查询参数",
+            ));
+        }
+        s.catalog
+            .drive_ha_admitting(serial, s.routes[serial])
+            .await
+            .map_err(catalog_error)?;
+        let path = object_path(&key)?;
+        if drive_put {
+            return drive_write::dispatch_loaded_put(&s, serial, *pool, &path, req, permit).await;
+        }
+        let path = format!("/{pool}{path}");
+        return dispatch_loaded(&s, serial, *pool, &path, req, permit).await;
     }
     let ctx = match &scope {
         None => s.gateway.clone(),
@@ -425,20 +618,7 @@ async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
             return write::execute(s, serial, pool, path, round, req, permit).await;
         }
         let response = if key.is_empty() {
-            if req.method() == "HEAD" {
-                xml_response(200, "", true)
-            } else if q.contains_key("location") {
-                if q.keys().any(|k| !matches!(k.as_str(), "location" | "x-id")) {
-                    return Err(S3Error::new(
-                        400,
-                        "InvalidArgument",
-                        "location 不接受列举参数",
-                    ));
-                }
-                xml_response(200, &format!("<LocationConstraint xmlns=\"{NS}\"/>"), false)
-            } else {
-                list(&s, Some(&serial), pool, &bucket, &q).await?
-            }
+            bucket_metadata(&s, &serial, pool, &bucket, &q, req.method() == "HEAD").await?
         } else {
             if q.keys().any(|k| k != "x-id") {
                 return Err(S3Error::new(
@@ -454,7 +634,7 @@ async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
                 &format!("/{pool}{}", object_path(&key)?),
                 req.headers(),
                 req.method() == "HEAD",
-                round,
+                ReadDestination::Library(round),
                 permit,
             )
             .await;
@@ -486,6 +666,36 @@ async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
             false,
         ))
     }
+}
+
+async fn bucket_metadata(
+    s: &FdbS3,
+    serial: &str,
+    pool: Uuid,
+    bucket: &str,
+    q: &BTreeMap<String, String>,
+    head: bool,
+) -> S3Result<Response> {
+    if head {
+        return Ok(xml_response(200, "", true));
+    }
+    if q.contains_key("location") {
+        if q.keys()
+            .any(|key| !matches!(key.as_str(), "location" | "x-id"))
+        {
+            return Err(S3Error::new(
+                400,
+                "InvalidArgument",
+                "location 不接受列举参数",
+            ));
+        }
+        return Ok(xml_response(
+            200,
+            &format!("<LocationConstraint xmlns=\"{NS}\"/>"),
+            false,
+        ));
+    }
+    list(s, Some(serial), pool, bucket, q).await
 }
 
 fn tag(namespace: Uuid, id: Uuid, version: u64) -> String {
@@ -783,6 +993,212 @@ fn condition_status(headers: &HeaderMap, etag: &str, modified: Option<i64>) -> S
     }
     Ok(200)
 }
+#[derive(Clone, Copy)]
+enum ReadDestination<'a> {
+    Library(u64),
+    Loaded(&'a LoadedDriveReader, &'a DriveReadOwner),
+}
+
+impl ReadDestination<'_> {
+    async fn check(self, s: &FdbS3, serial: &str) -> S3Result<()> {
+        match self {
+            Self::Library(round) => check_owner(s, serial, round).await,
+            Self::Loaded(drive, owner) => {
+                if local_round(&drive.context) != Some(owner.claim.round) {
+                    return Err(unavailable("目标驱动器 owner 或多数派许可已变化"));
+                }
+                s.catalog
+                    .require_drive_read_owner(serial, s.routes[serial], owner)
+                    .await
+                    .map_err(catalog_error)
+            }
+        }
+    }
+}
+
+async fn loaded_target<'a>(
+    s: &'a FdbS3,
+    serial: &str,
+    volume: Uuid,
+) -> S3Result<Option<(&'a LoadedDriveReader, DriveReadOwner)>> {
+    let mut target = None;
+    for drive in s
+        .loaded_drives
+        .iter()
+        .filter(|drive| drive.library == serial)
+    {
+        let Some(owner) = s
+            .catalog
+            .active_drive_read_owner(serial, s.routes[serial], &drive.drive)
+            .await
+            .map_err(catalog_error)?
+            .filter(|owner| owner.volume == volume)
+        else {
+            continue;
+        };
+        if target.replace((drive, owner)).is_some() {
+            return Err(unavailable("目标卷出现多台驱动器绑定"));
+        }
+    }
+    Ok(target)
+}
+
+async fn wait_for_recall<'a>(
+    s: &'a FdbS3,
+    serial: &str,
+    pool: Uuid,
+    volume: Uuid,
+    write: Option<WriteRecall>,
+) -> S3Result<(&'a LoadedDriveReader, DriveReadOwner)> {
+    let route = s.routes[serial];
+    let drives: Vec<_> = s
+        .loaded_drives
+        .iter()
+        .filter(|d| d.library == serial)
+        .map(|d| d.drive.as_str())
+        .collect();
+    let id = Uuid::new_v4();
+    let timeout = s.gateway.wait_timeout;
+    let yield_after = (write.is_none() && s.drive_writes)
+        .then_some((timeout / 2).min(Duration::from_secs(5)))
+        .filter(|delay| delay.as_millis() != 0 && delay.as_millis() < timeout.as_millis());
+    let recall = RecallRequest {
+        id,
+        pool,
+        volume,
+        timeout,
+        yield_after,
+        write,
+    };
+    let mut pending = None;
+    let result = tokio::time::timeout(timeout, async {
+        loop {
+            if let Some(target) = loaded_target(s, serial, volume).await? {
+                return Ok(target);
+            }
+            pending = s
+                .catalog
+                .request_drive_recall(serial, route, &recall, &drives)
+                .await
+                .map_err(catalog_error)?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    match result {
+        Ok(result) => result,
+        Err(_) => {
+            if let Some(original) = &pending {
+                if original.id == id {
+                    // This cleanup cannot erase an issued command.
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        s.catalog.cancel_unstarted_recall(serial, route, id),
+                    )
+                    .await;
+                }
+                let phase = match original.phase.state() {
+                    "unconfirmed" => "结果未确认",
+                    "recovering" => "驱动器正在核验",
+                    _ => "正在等待可用设备",
+                };
+                return Err(unavailable(format!("冷读操作 {} {phase}", original.id)));
+            }
+            Err(unavailable("冷读正在等待可用设备"))
+        }
+    }
+}
+
+fn ready_drive_node(drive: &LoadedDriveReader, owner: &DriveReadOwner) -> S3Result<u64> {
+    let status = drive
+        .context
+        .status
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if status.shutting_down
+        || status.catalog_pending
+        || !status.executor_ready
+        || status.executor.as_ref().is_none_or(|e| {
+            !e.fenced || e.node != u64::from(owner.claim.node) || e.round != owner.claim.round
+        })
+    {
+        return Err(unavailable("目标驱动器 owner 正在恢复"));
+    }
+    Ok(status.id)
+}
+
+async fn dispatch_loaded(
+    s: &FdbS3,
+    serial: &str,
+    pool: Uuid,
+    path: &str,
+    mut request: Request,
+    permit: OwnedSemaphorePermit,
+) -> S3Result<Response> {
+    const EXPECTED: &str = "x-tapers-loaded-drive-round";
+    let ResolvedPath::File { copy, .. } = metadata(s, serial, pool, path).await? else {
+        unreachable!()
+    };
+    let cold = s.recalls.contains(serial)
+        && request.method() == axum::http::Method::GET
+        && !request.headers().contains_key("x-tapers-forwarded");
+    let (drive, owner) = if let Some(target) = loaded_target(s, serial, copy.volume_id).await? {
+        target
+    } else if cold {
+        wait_for_recall(s, serial, pool, copy.volume_id, None).await?
+    } else {
+        return Err(unavailable("目标卷尚未在可用驱动器中装载"));
+    };
+    let local = ready_drive_node(drive, &owner)?;
+    let expected = owner.claim.round.to_string();
+    if request.headers().contains_key("x-tapers-forwarded")
+        && request
+            .headers()
+            .get(EXPECTED)
+            .is_none_or(|value| value.as_bytes() != expected.as_bytes())
+    {
+        return Err(unavailable("转发期间驱动器 owner 已变化"));
+    }
+    if local != u64::from(owner.claim.node) {
+        if request.headers().contains_key("x-tapers-forwarded") {
+            return Err(unavailable("目标驱动器 owner 已变化"));
+        }
+        let address = s
+            .peers
+            .get(&u64::from(owner.claim.node))
+            .ok_or_else(|| unavailable("未配置驱动器 owner S3 地址"))?;
+        request
+            .headers_mut()
+            .insert(EXPECTED, expected.parse().expect("数字代次"));
+        let response = tokio::time::timeout(
+            drive.context.wait_timeout,
+            super::super::gateway::forward_request(request, address, permit, "s3-fdb"),
+        )
+        .await
+        .map_err(|_| S3Error::new(504, "RequestTimeout", "驱动器读取转发超时"))?;
+        if response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|v| v == "application/json")
+        {
+            return Err(unavailable("目标驱动器 owner 转发失败"));
+        }
+        return Ok(response);
+    }
+    get(
+        s,
+        serial,
+        pool,
+        path,
+        request.headers(),
+        request.method() == "HEAD",
+        ReadDestination::Loaded(drive, &owner),
+        permit,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn get(
     s: &FdbS3,
@@ -791,7 +1207,7 @@ async fn get(
     path: &str,
     headers: &HeaderMap,
     head_only: bool,
-    round: u64,
+    destination: ReadDestination<'_>,
     permit: OwnedSemaphorePermit,
 ) -> S3Result<Response> {
     for name in [
@@ -864,15 +1280,32 @@ async fn get(
         }
         r
     } else {
-        check_owner(s, serial, round).await?;
-        let r = super::super::fdb_http::read_content(
-            s.libraries[serial].clone(),
-            path.into(),
-            pool.to_string(),
-            range.map(str::to_owned),
-            permit,
-        )
-        .await;
+        destination.check(s, serial).await?;
+        let r = match destination {
+            ReadDestination::Library(_) => {
+                super::super::fdb_http::read_content(
+                    s.libraries[serial].clone(),
+                    path.into(),
+                    pool.to_string(),
+                    range.map(str::to_owned),
+                    permit,
+                )
+                .await
+            }
+            ReadDestination::Loaded(drive, owner) => {
+                super::super::fdb_http::read_loaded_content(
+                    drive.context.clone(),
+                    owner.clone(),
+                    crate::daemon::executor::LoadedRead::File {
+                        path: path.into(),
+                        pool,
+                    },
+                    range.map(str::to_owned),
+                    permit,
+                )
+                .await
+            }
+        };
         if !matches!(r.status().as_u16(), 200 | 206) {
             return Err(S3Error::new(
                 if r.status().as_u16() == 504 { 504 } else { 503 },
@@ -898,7 +1331,7 @@ async fn get(
         }
         r
     };
-    check_owner(s, serial, round).await?;
+    destination.check(s, serial).await?;
     response
         .headers_mut()
         .insert(header::ETAG, etag.parse().unwrap());

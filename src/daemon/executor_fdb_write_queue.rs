@@ -3,7 +3,7 @@
 use super::*;
 use crate::managed_catalog::ActiveFileRequest;
 
-pub(super) struct QueuedWrite {
+pub(in crate::daemon) struct QueuedWrite {
     pub request: ActiveFileRequest,
     pub file: std::fs::File,
     pub reply: Sender<std::result::Result<u64, ReadError>>,
@@ -32,6 +32,16 @@ pub(super) fn collect(
     deferred: &mut Option<ExecRequest>,
     policy: super::super::files::BatchPolicy,
 ) -> Vec<QueuedWrite> {
+    collect_for(first, rx, deferred, policy, None)
+}
+
+pub(in crate::daemon) fn collect_for(
+    first: QueuedWrite,
+    rx: &Receiver<ExecRequest>,
+    deferred: &mut Option<ExecRequest>,
+    policy: super::super::files::BatchPolicy,
+    drive: Option<(u64, u64)>,
+) -> Vec<QueuedWrite> {
     assert!(deferred.is_none());
     let mut bytes = first.request.expected_size;
     let mut batch = vec![first];
@@ -48,27 +58,55 @@ pub(super) fn collect(
             Ok(next) => next,
             Err(_) => break,
         };
-        match next {
+        let next = match next {
             ExecRequest::FdbWrite {
                 intent,
                 file,
                 reply,
-            } if compatible(&batch, &intent)
-                && bytes
-                    .checked_add(intent.expected_size)
-                    .is_some_and(|size| size <= policy.max_bytes) =>
-            {
-                bytes += intent.expected_size;
-                batch.push(QueuedWrite {
-                    request: *intent,
-                    file,
-                    reply,
-                });
-            }
-            next => {
-                *deferred = Some(next);
+            } if drive.is_none() => Ok((intent, file, reply)),
+            ExecRequest::WriteLoadedDrive {
+                round,
+                epoch,
+                intent,
+                file,
+                reply,
+            } if drive == Some((round, epoch)) => Ok((intent, file, reply)),
+            other => Err(other),
+        };
+        let (intent, file, reply) = match next {
+            Ok(values) => values,
+            Err(other) => {
+                *deferred = Some(other);
                 break;
             }
+        };
+        if compatible(&batch, &intent)
+            && bytes
+                .checked_add(intent.expected_size)
+                .is_some_and(|size| size <= policy.max_bytes)
+        {
+            bytes += intent.expected_size;
+            batch.push(QueuedWrite {
+                request: *intent,
+                file,
+                reply,
+            });
+        } else {
+            *deferred = Some(match drive {
+                None => ExecRequest::FdbWrite {
+                    intent,
+                    file,
+                    reply,
+                },
+                Some((round, epoch)) => ExecRequest::WriteLoadedDrive {
+                    round,
+                    epoch,
+                    intent,
+                    file,
+                    reply,
+                },
+            });
+            break;
         }
     }
     batch

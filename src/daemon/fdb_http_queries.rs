@@ -224,16 +224,137 @@ async fn resources(
 pub(super) async fn drives(
     State(ctx): State<Arc<Context>>,
     Path(serial): Path<String>,
+    loaded: Option<axum::Extension<Arc<Vec<super::super::drive_read::LoadedDriveReader>>>>,
     request: Request,
 ) -> Response {
+    if let Some(axum::Extension(loaded)) = loaded
+        && loaded.iter().any(|drive| drive.library == serial)
+    {
+        return loaded_drives(&ctx, &serial, None, request, &loaded).await;
+    }
     resources(ctx, serial, request, true, None).await
 }
 pub(super) async fn drive(
     State(ctx): State<Arc<Context>>,
     Path((serial, target)): Path<(String, String)>,
+    loaded: Option<axum::Extension<Arc<Vec<super::super::drive_read::LoadedDriveReader>>>>,
     request: Request,
 ) -> Response {
+    if let Some(axum::Extension(loaded)) = loaded
+        && loaded.iter().any(|drive| drive.library == serial)
+    {
+        return loaded_drives(&ctx, &serial, Some(&target), request, &loaded).await;
+    }
     resources(ctx, serial, request, true, Some(target)).await
+}
+
+async fn loaded_drives(
+    ctx: &Context,
+    serial: &str,
+    target: Option<&str>,
+    request: Request,
+    drives: &[super::super::drive_read::LoadedDriveReader],
+) -> Response {
+    let (_permit, route) = match scoped(ctx, serial, &request, &[]) {
+        Ok(value) => value,
+        Err(error) => return *error,
+    };
+    if let Ok(Some(handoff)) = ctx.catalog.library_handoff(serial, route, None).await
+        && !matches!(
+            handoff.phase,
+            crate::managed_catalog::LibraryHandoffPhase::Online
+        )
+    {
+        let items: Vec<_> = drives.iter()
+            .filter(|drive| drive.library == serial && target.is_none_or(|id| id == drive.drive))
+            .map(|drive| json!({"serial":drive.drive,"state":handoff.phase,"operation":handoff.operation}))
+            .collect();
+        let base = json!({"version":1,"library_serial":serial,"namespace":route.route.namespace});
+        return if target.is_some() {
+            match items.into_iter().next() {
+                Some(item) => {
+                    let mut result = base;
+                    result["item"] = item;
+                    reply(StatusCode::OK, result)
+                }
+                None => reply(StatusCode::NOT_FOUND, json!({"error":"resource_not_found"})),
+            }
+        } else {
+            let mut result = base;
+            result["items"] = json!(items);
+            reply(StatusCode::OK, result)
+        };
+    }
+    let recall = match ctx.catalog.pending_drive_recall(serial, route).await {
+        Ok(value) => value,
+        Err(error) => return catalog_error(error),
+    };
+    let mut items = Vec::new();
+    for drive in drives
+        .iter()
+        .filter(|d| d.library == serial && target.is_none_or(|t| t == d.drive))
+    {
+        let owner = match ctx
+            .catalog
+            .active_drive_read_owner(serial, route, &drive.drive)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => return catalog_error(error),
+        };
+        let idle = if owner.is_none() {
+            match ctx
+                .catalog
+                .idle_read_drive(serial, route, &drive.drive)
+                .await
+            {
+                Ok(value) => value,
+                Err(error) => return catalog_error(error),
+            }
+        } else {
+            None
+        };
+        let movement = recall
+            .as_ref()
+            .filter(|recall| recall.phase.plan().is_some_and(|p| p.drive == drive.drive));
+        let status = drive
+            .context
+            .status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ready = status.executor_ready
+            && !status.shutting_down
+            && !status.catalog_pending
+            && status.executor.as_ref().is_some_and(|e| {
+                e.fenced
+                    && owner
+                        .as_ref()
+                        .map(|o| o.claim)
+                        .or(idle)
+                        .is_some_and(|claim| {
+                            e.node == u64::from(claim.node) && e.round == claim.round
+                        })
+                    && (e.node != status.id
+                        || drive.context.files.serving_deadline(e.round).is_some())
+            });
+        items.push(json!({"serial":drive.drive,"owner":status.executor.as_ref().map(|e|e.node),
+            "owner_epoch":status.executor.as_ref().map(|e|e.round),
+            "state":if movement.is_some_and(|r| !r.unstarted()) {"recovering"}
+                else if ready && idle.is_some() {"idle"}
+                else if ready {"ready"} else if status.executor.is_some() {"recovering"} else {"unavailable"},
+            "volume":owner.map(|o|o.volume),
+            "recall":movement.map(|r|json!({"operation":r.id,"state":r.phase.state(),"volume":r.volume}))}));
+    }
+    let mut result = json!({"version":1,"library_serial":serial,"namespace":route.route.namespace});
+    if target.is_some() {
+        let Some(item) = items.pop() else {
+            return reply(StatusCode::NOT_FOUND, json!({"error":"resource_not_found"}));
+        };
+        result["item"] = item;
+    } else {
+        result["items"] = json!(items);
+    }
+    reply(StatusCode::OK, result)
 }
 pub(super) async fn participants(
     State(ctx): State<Arc<Context>>,

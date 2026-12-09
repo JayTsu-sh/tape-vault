@@ -236,7 +236,10 @@ pub async fn recover_active_media_tail<'a>(
                     .cancel_recovering_active_file(&intent)
                     .await
                     .map_err(|error| catalog_error("取消未封存预约", error))?,
-                &[PublishOutcome::RequestCancelled],
+                &[
+                    PublishOutcome::RequestCancelled,
+                    PublishOutcome::AttemptDiscarded,
+                ],
             )?;
         }
     }
@@ -265,7 +268,10 @@ pub async fn recover_active_media_tail<'a>(
                     .cancel_recovering_active_file(&intent)
                     .await
                     .map_err(|error| catalog_error("取消未封存升级收据", error))?,
-                &[PublishOutcome::RequestCancelled],
+                &[
+                    PublishOutcome::RequestCancelled,
+                    PublishOutcome::AttemptDiscarded,
+                ],
             )?;
         }
     }

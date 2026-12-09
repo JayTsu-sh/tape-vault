@@ -159,6 +159,13 @@ pub struct OfflineSgProvider(pub SgProvider);
 #[cfg(feature = "fdb")]
 impl DeviceProvider for OfflineSgProvider {
     fn open_all(&self) -> Result<Vec<ManagedDevice>> {
+        self.0.open_paths(self.selected_paths()?)
+    }
+}
+
+#[cfg(feature = "fdb")]
+impl OfflineSgProvider {
+    fn selected_paths(&self) -> Result<Vec<std::path::PathBuf>> {
         let provider = &self.0;
         let expected_port = provider
             .changer_target_port
@@ -178,7 +185,20 @@ impl DeviceProvider for OfflineSgProvider {
                 selected.push(path);
             }
         }
-        provider.open_paths(selected)
+        Ok(selected)
+    }
+
+    /// Select only a single verified local path for a scoped runtime.
+    pub fn open_scoped(&self) -> Result<Box<dyn TapeTransport + Send>> {
+        let paths = self.selected_paths()?;
+        if paths.len() != 1 {
+            return Err(TapeError::NotReady("设备缺少唯一 FC/SCSI 路径".into()));
+        }
+        let mut found = self.0.open_paths(paths)?;
+        if found.len() != 1 {
+            return Err(TapeError::NotReady("驱动器级运行时须绑定单一设备".into()));
+        }
+        Ok(found.pop().expect("已验证唯一设备").dev)
     }
 }
 
@@ -195,6 +215,20 @@ pub enum ExecRequest {
     Stop { round: Option<u64>, reason: String },
     /// 文件服务有已完成的上传等待落带。
     Work,
+    #[cfg(feature = "fdb")]
+    ClaimLoadedWriter {
+        round: u64,
+        volume: uuid::Uuid,
+        reply: Sender<std::result::Result<u64, ReadError>>,
+    },
+    #[cfg(feature = "fdb")]
+    WriteLoadedDrive {
+        round: u64,
+        epoch: u64,
+        intent: Box<crate::managed_catalog::ActiveFileRequest>,
+        file: std::fs::File,
+        reply: Sender<std::result::Result<u64, ReadError>>,
+    },
     /// 只读准备稳定上传身份；自动选池内卷，条码仅为可选约束。
     #[cfg(feature = "fdb")]
     FdbPrepare {
@@ -219,6 +253,13 @@ pub enum ExecRequest {
     #[cfg(feature = "fdb")]
     FdbReplicaRead {
         selection: Box<crate::managed_catalog::ReplicaRead>,
+        reply: Sender<std::result::Result<std::fs::File, ReadError>>,
+    },
+    #[cfg(feature = "fdb")]
+    ReadLoadedDrive {
+        round: u64,
+        volume: uuid::Uuid,
+        target: LoadedRead,
         reply: Sender<std::result::Result<std::fs::File, ReadError>>,
     },
     /// 已解析的池/驱动作用域，内部请求只能是 Read、ReadTo 或 Sync。
@@ -247,10 +288,19 @@ pub enum ExecRequest {
     Shutdown { done: Option<Sender<()>> },
 }
 
+#[cfg(feature = "fdb")]
+#[derive(Debug)]
+pub enum LoadedRead {
+    File { path: String, pool: uuid::Uuid },
+    Replica(Box<crate::managed_catalog::ReplicaRead>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadError {
     /// 此刻读不了，稍后重试即可：只有一个驱动器且写入侧正忙，或换带尚未完成。
     Busy(String),
+    /// This upload is staged and will resume on its original volume.
+    Deferred,
     Failed(String),
     /// 读取期间失去设备所有权，必须先终止本轮再交给客户端换节点。
     Lost(String),
@@ -271,6 +321,7 @@ impl std::fmt::Display for ReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ReadError::Busy(s) => write!(f, "稍后重试: {}", s),
+            ReadError::Deferred => write!(f, "原上传等待目标卷重新装载"),
             ReadError::Failed(s) | ReadError::Lost(s) => write!(f, "{}", s),
         }
     }
@@ -408,11 +459,11 @@ mod fdb_reclaim_spool_test_hook;
 mod fdb_rename;
 #[cfg(feature = "fdb")]
 #[path = "executor_fdb_writing.rs"]
-mod fdb_writing;
+pub(super) mod fdb_writing;
 
 #[cfg(feature = "fdb")]
 #[path = "executor_fdb_write_queue.rs"]
-mod fdb_write_queue;
+pub(super) mod fdb_write_queue;
 
 #[cfg(feature = "fdb")]
 #[path = "executor_fdb_observations.rs"]
@@ -446,7 +497,11 @@ mod library_handoff;
 #[cfg(feature = "fdb")]
 pub(crate) use library_handoff::OfflineLogicalLibraryInventory;
 #[cfg(feature = "fdb")]
-pub use library_handoff::{activate_logical_library_offline, verify_library_release_offline};
+pub(super) use library_handoff::require_handoff_released;
+#[cfg(feature = "fdb")]
+pub use library_handoff::{
+    activate_drive_ha_offline, activate_logical_library_offline, verify_library_release_offline,
+};
 
 struct Active {
     #[cfg(feature = "fdb")]
@@ -612,6 +667,13 @@ pub fn run(
         }
         match received {
             #[cfg(feature = "fdb")]
+            Ok(
+                ExecRequest::ClaimLoadedWriter { reply, .. }
+                | ExecRequest::WriteLoadedDrive { reply, .. },
+            ) => {
+                let _ = reply.send(Err(ReadError::Busy("需要驱动器级写入执行器".into())));
+            }
+            #[cfg(feature = "fdb")]
             Ok(ExecRequest::LibraryHandoff { reply, .. }) => {
                 let _ = reply.send(Err(ReadError::Failed("带库交还需要 FDB 执行器".into())));
             }
@@ -626,7 +688,10 @@ pub fn run(
                 )));
             }
             #[cfg(feature = "fdb")]
-            Ok(ExecRequest::FdbReplicaRead { reply, .. }) => {
+            Ok(
+                ExecRequest::FdbReplicaRead { reply, .. }
+                | ExecRequest::ReadLoadedDrive { reply, .. },
+            ) => {
                 let _ = reply.send(Err(ReadError::Failed("副本读取需要 FDB 执行器".into())));
             }
             Ok(ExecRequest::Scoped { .. }) => unreachable!("HTTP 不生成嵌套作用域"),
@@ -937,6 +1002,7 @@ pub fn run(
 /// fences every device. Reads may load assigned media and retire verified
 /// read mounts; the legacy SQLite writer and active FDB writer stay closed.
 #[cfg(feature = "fdb")]
+#[derive(Clone)]
 pub struct FdbOwnerControl {
     pub catalog: Arc<crate::managed_catalog::ManagedCatalog>,
     pub serial: String,
@@ -1443,6 +1509,15 @@ fn run_fdb_owner_inner(
             owner.fdb_read_session = None;
         }
         match request {
+            ExecRequest::ClaimLoadedWriter { reply, .. }
+            | ExecRequest::WriteLoadedDrive { reply, .. } => {
+                let _ = reply.send(Err(ReadError::Busy("需要驱动器级写入执行器".into())));
+            }
+            ExecRequest::ReadLoadedDrive { reply, .. } => {
+                let _ = reply.send(Err(ReadError::Failed(
+                    "整库 owner 禁止驱动器级读取请求".into(),
+                )));
+            }
             ExecRequest::AttachPermission {
                 permission: attached,
             } => {

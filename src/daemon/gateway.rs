@@ -17,6 +17,7 @@ use tokio::sync::Semaphore;
 
 use super::http::{self, HttpContext};
 use super::multilib::LibrariesConfig;
+use super::node::SharedStatus;
 
 mod control_only;
 mod native_barrier;
@@ -63,19 +64,43 @@ pub fn router(
 /// FDB 模式只共享只读控制发现，不开放旧目录和文件写入路由。
 pub fn control_router(
     config: LibrariesConfig,
-    libraries: BTreeMap<String, Arc<HttpContext>>,
-    gateway: Arc<HttpContext>,
-    peers: HashMap<u64, String>,
+    libraries: BTreeMap<String, SharedStatus>,
+    gateway: SharedStatus,
 ) -> Router {
-    Router::new()
-        .route("/cluster", axum::routing::get(dispatch))
-        .with_state(Gateway {
-            config,
-            libraries,
-            gateway,
-            peers,
-            requests: Arc::new(Semaphore::new(32)),
+    let config = Arc::new(config);
+    let libraries = Arc::new(libraries);
+    Router::new().route(
+        "/cluster",
+        axum::routing::get(move || async move {
+            cluster_response(&config, &gateway, |serial| libraries.get(serial))
+        }),
+    )
+}
+
+fn cluster_response<'a>(
+    config: &LibrariesConfig,
+    gateway: &SharedStatus,
+    library_status: impl Fn(&str) -> Option<&'a SharedStatus>,
+) -> Response {
+    let status = gateway.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let libraries: Vec<_> = config
+        .libraries
+        .iter()
+        .map(|library| {
+            let status = library_status(&library.changer_serial)
+                .map(|status| status.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .unwrap_or_default();
+            super::management::library_inventory_view(
+                &library.changer_serial,
+                &library.drive_serials,
+                &status,
+            )
         })
+        .collect();
+    response(
+        200,
+        json!({"id":status.id,"role":status.role,"leader":status.leader,"term":status.term,"applied_index":status.applied_index,"default_library":config.default_library,"gateway":{"executor":status.executor.as_ref().map(|e|json!({"node":e.node,"round":e.round,"fenced":e.fenced})),"executor_ready":status.executor_ready},"vips":status.vips.iter().map(|(a,r)|json!({"address":a.to_string(),"token":r.token,"holder":r.holder.as_ref().map(|h|json!({"node":h.node,"round":h.round}))})).collect::<Vec<_>>(),"libraries":libraries}),
+    )
 }
 
 fn response(code: u16, value: serde_json::Value) -> Response {
@@ -134,29 +159,9 @@ async fn dispatch(State(g): State<Gateway>, mut req: Request) -> Response {
         return http::dispatch_context(g.gateway, g.requests, req).await;
     }
     if req.method() == "GET" && (path == "/admin/libraries" || path == "/cluster") {
-        let status = g
-            .gateway
-            .status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let libraries: Vec<_> = g
-            .config
-            .libraries
-            .iter()
-            .map(|l| {
-                let s = g.libraries[&l.changer_serial]
-                    .status
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                super::management::library_inventory_view(&l.changer_serial, &l.drive_serials, &s)
-            })
-            .collect();
-        return response(
-            200,
-            json!({"id":status.id,"role":status.role,"leader":status.leader,"term":status.term,"applied_index":status.applied_index,"default_library":g.config.default_library,"gateway":{"executor":status.executor.as_ref().map(|e|json!({"node":e.node,"round":e.round,"fenced":e.fenced})),"executor_ready":status.executor_ready},"vips":status.vips.iter().map(|(a,r)|json!({"address":a.to_string(),"token":r.token,"holder":r.holder.as_ref().map(|h|json!({"node":h.node,"round":h.round}))})).collect::<Vec<_>>(),"libraries":libraries}),
-        );
+        return cluster_response(&g.config, &g.gateway.status, |serial| {
+            g.libraries.get(serial).map(|library| &library.status)
+        });
     }
     let Some((id, local_path)) = route(&path, &g.config.default_library) else {
         return response(404, json!({"error":"library_not_found"}));
@@ -234,7 +239,7 @@ async fn dispatch(State(g): State<Gateway>, mut req: Request) -> Response {
 pub(super) async fn forward_request(
     mut req: Request,
     address: &str,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    permit: impl Send + Unpin + 'static,
     id: &str,
 ) -> Response {
     let read_only = req.method() == axum::http::Method::GET;
@@ -324,11 +329,11 @@ fn strip_hop_headers(headers: &mut axum::http::HeaderMap) {
     }
 }
 
-struct ProxyBody {
+struct ProxyBody<P> {
     body: hyper::body::Incoming,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    _permit: P,
 }
-impl hyper::body::Body for ProxyBody {
+impl<P: Unpin> hyper::body::Body for ProxyBody<P> {
     type Data = axum::body::Bytes;
     type Error = hyper::Error;
     fn poll_frame(
@@ -351,32 +356,21 @@ mod tests {
 
     #[test]
     fn fdb_control_discovery_exposes_only_local_read_only_routes() {
-        use super::super::{files::FileService, node::NodeStatus};
+        use super::super::node::NodeStatus;
         use std::io::{Read, Write};
         use std::net::TcpStream;
-        use std::sync::{Mutex, mpsc};
-        let root = std::env::temp_dir().join(format!("fdb-control-{}", uuid::Uuid::new_v4()));
-        let (exec, received_exec) = mpsc::channel();
-        let (node, received_node) = mpsc::channel();
-        let context = Arc::new(HttpContext {
-            files: FileService::new(root.clone()).unwrap(),
-            status: Arc::new(Mutex::new(NodeStatus {
-                id: 2,
-                leader: 1,
-                ..Default::default()
-            })),
-            exec: Mutex::new(exec),
-            node: Mutex::new(node),
-            client_addrs: HashMap::new(),
-            wait_timeout: Duration::from_secs(1),
-        });
+        use std::sync::Mutex;
+        let gateway = Arc::new(Mutex::new(NodeStatus {
+            id: 2,
+            leader: 1,
+            ..Default::default()
+        }));
+        let changer = Arc::new(Mutex::new(NodeStatus {
+            applied_index: 42,
+            ..Default::default()
+        }));
         let config = LibrariesConfig::parse(&json!({"default_library":"L", "libraries":[{"changer_serial":"L","drive_serials":["D"]}]})).unwrap();
-        let router = control_router(
-            config,
-            BTreeMap::from([("L".into(), context.clone())]),
-            context,
-            HashMap::new(),
-        );
+        let router = control_router(config, BTreeMap::from([("L".into(), changer)]), gateway);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -418,19 +412,10 @@ mod tests {
                 let value: serde_json::Value = serde_json::from_slice(&bytes[at + 4..]).unwrap();
                 assert_eq!(value["id"], 2);
                 assert_eq!(value["libraries"][0]["changer_serial"], "L");
+                assert_eq!(value["libraries"][0]["applied_index"], 42);
             }
         }
-        assert!(matches!(
-            received_exec.try_recv(),
-            Err(mpsc::TryRecvError::Empty)
-        ));
-        assert!(matches!(
-            received_node.try_recv(),
-            Err(mpsc::TryRecvError::Empty)
-        ));
         server.abort();
-        drop(runtime);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

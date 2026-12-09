@@ -150,6 +150,15 @@ fn destination<'a>(ctx: &'a Context, serial: &str) -> Option<(&'a OwnerRuntime, 
     Some((owner, dest))
 }
 
+pub(in crate::daemon) fn try_member_permit(ctx: &Context) -> Option<OwnedSemaphorePermit> {
+    ctx.owner
+        .as_ref()?
+        .requests
+        .clone()
+        .try_acquire_owned()
+        .ok()
+}
+
 pub(in crate::daemon) async fn upload_member(
     State(ctx): State<Arc<Context>>,
     Path((id, operation, member)): Path<(Uuid, Uuid, Uuid)>,
@@ -223,12 +232,18 @@ pub(in crate::daemon) async fn upload_member(
         let ContentDigest::Sha256(expected) = planned.spec.digest else {
             return Err(ReadError::Failed("原归档请求缺少 SHA-256".into()));
         };
+        let file = crate::local_read_storage::download_file(
+            executor.files.spool_dir(),
+            planned.spec.size,
+            budget,
+        )
+        .map_err(|err| ReadError::Busy(err.to_string()))?;
         let file = receive(
             request.into_body(),
-            &executor,
+            file,
             planned.spec.size,
             expected,
-            budget,
+            executor.wait_timeout,
         )
         .await?;
         let ReplicaUpload { request, spec, .. } = planned;
@@ -283,18 +298,16 @@ pub(in crate::daemon) async fn upload_member(
     }
 }
 
-async fn receive(
+pub(in crate::daemon) async fn receive(
     mut body: Body,
-    library: &HttpContext,
+    file: std::fs::File,
     size: u64,
     expected: [u8; 32],
-    budget: super::super::fdb_read::ReadStorageBudget,
+    timeout: std::time::Duration,
 ) -> Result<std::fs::File, ReadError> {
     let busy = |err: std::io::Error| ReadError::Busy(err.to_string());
-    let file = crate::local_read_storage::download_file(library.files.spool_dir(), size, budget)
-        .map_err(|err| ReadError::Busy(err.to_string()))?;
     let mut file = tokio::fs::File::from_std(file);
-    let deadline = tokio::time::Instant::now() + library.wait_timeout;
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut remaining = size;
     let mut sha = Sha256::new();
     while let Some(frame) = tokio::time::timeout_at(deadline, body.frame())
@@ -323,7 +336,7 @@ async fn receive(
     Ok(file.into_std().await)
 }
 
-fn execute<T>(
+pub(in crate::daemon) fn execute<T>(
     library: &HttpContext,
     make_request: impl FnOnce(std::sync::mpsc::Sender<Result<T, ReadError>>) -> ExecRequest,
 ) -> Result<T, ReadError> {

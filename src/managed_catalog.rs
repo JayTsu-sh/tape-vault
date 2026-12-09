@@ -56,6 +56,13 @@ pub use tape_monitor::{
     TapeCapacity, TapeMediaFault, TapeMonitorError, TapeMonitorRecord, TapeMonitorSample,
 };
 mod cutover;
+mod drive_read_owner;
+mod drive_write_owner;
+pub(crate) use control::management::handoff::drive::ReleaseWork;
+pub(crate) use drive_read_owner::recall::{
+    DriveRecall, RecallCandidate, RecallPhase, RecallPlan, RecallRequest, WriteRecall,
+};
+pub(crate) use drive_read_owner::{DriveReadClaim, DriveReadOwner, ReadCatalogFence};
 mod ee_internal;
 mod history;
 mod import_materialize;
@@ -402,6 +409,8 @@ pub enum PublishOutcome {
     RequestEpochClosed,
     RequestNotRegistered,
     RequestCancelled,
+    /// Media recovery discarded the uncommitted attempt and retained the original archive member.
+    AttemptDiscarded,
     InvalidCopyId,
     Applied(u64),
     AlreadyApplied(u64),

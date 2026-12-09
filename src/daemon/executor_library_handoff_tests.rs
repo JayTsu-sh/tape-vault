@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use std::sync::{Mutex, atomic::AtomicBool, mpsc};
 use uuid::Uuid;
 
+#[path = "executor_drive_handoff_tests.rs"]
+mod drive_handoff;
 #[path = "executor_library_pool_migration_tests.rs"]
 mod pool_migration;
 

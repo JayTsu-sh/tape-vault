@@ -61,14 +61,14 @@ impl OwnerFixture {
     }
 }
 
-fn start_owner(
+fn start_owner<P: DeviceProvider + 'static>(
     rt: &tokio::runtime::Runtime,
     root: &Path,
     catalog: &Arc<ManagedCatalog>,
     serial: &str,
     route: ActiveLibraryRoute,
     round: u64,
-    provider: impl FnOnce(Arc<Permission>) -> fdb_observations_fixture::Provider,
+    provider: impl FnOnce(Arc<Permission>) -> P,
 ) -> OwnerFixture {
     let permit = Arc::new(Permission::default());
     let status = fdb_observations_fixture::make_status(2, round, route.frozen_index);
@@ -1442,10 +1442,173 @@ fn replicated_pool_resumes_after_owner_change_and_conflict_with_body_proof() {
         (&a, logical, slot),
     );
 
+    let gateway = owner_b.http.clone();
     owner_a.stop();
     owner_b.stop();
     http.abort();
+
+    // Set the initial inventory for the drive-level router on the two private
+    // simulators. Only the second identical member is loaded.
+    if a.loaded_barcode(0).is_some() {
+        let device = a.changer_as(2);
+        let mut changer = MediumChanger::new(&device);
+        changer.load_address_map().unwrap();
+        let inventory = changer.read_all_status().unwrap();
+        let drive = inventory
+            .iter()
+            .find(|item| {
+                item.element_type == crate::changer::element::ElementType::DataTransfer && item.full
+            })
+            .unwrap();
+        let home = drive.source_address.unwrap();
+        assert!(
+            inventory
+                .iter()
+                .any(|slot| slot.address == home && !slot.full)
+        );
+        TapeDrive::new(&a.drive_as(0, 2)).unload().unwrap();
+        changer.move_medium(drive.address, home).unwrap();
+    }
+    if b.loaded_barcode(0).is_none() {
+        b.load_into_drive("REPB01L8", 0).unwrap();
+    }
+    assert_eq!(b.loaded_barcode(0).as_deref(), Some("REPB01L8"));
+    TapeDrive::new(&b.drive_as(0, 2)).load().unwrap();
+    verify_loaded_replica_preferred(
+        &rt,
+        &catalog,
+        &root,
+        request.id,
+        gateway,
+        [(serial_a, route_a, a), (serial_b, route_b, b)],
+    );
     std::fs::remove_dir_all(root).unwrap();
+}
+
+fn verify_loaded_replica_preferred(
+    rt: &tokio::runtime::Runtime,
+    catalog: &Arc<ManagedCatalog>,
+    root: &Path,
+    pool: Uuid,
+    gateway: Arc<HttpContext>,
+    libraries: [(String, ActiveLibraryRoute, SimLibrary); 2],
+) {
+    use crate::daemon::{drive_read::spawn_loaded_drive_reader, net::NodeInput};
+    let routes: std::collections::BTreeMap<_, _> = libraries
+        .iter()
+        .map(|(serial, route, _)| (serial.clone(), *route))
+        .collect();
+    let mut readers = Vec::new();
+    let mut runtimes = Vec::new();
+    for (index, (serial, route, library)) in libraries.into_iter().enumerate() {
+        let (events, received) = mpsc::channel();
+        let (runtime, reader) = spawn_loaded_drive_reader(
+            FdbOwnerControl {
+                catalog: catalog.clone(),
+                serial,
+                route,
+                storage: Default::default(),
+            },
+            "SIMDRV0000".into(),
+            2,
+            FileService::new(root.join(format!("replica-read-drive-{index}"))).unwrap(),
+            events,
+            move || Ok(Box::new(library.drive_as(0, 2))),
+        )
+        .unwrap();
+        let permit = Arc::new(Permission::default());
+        let round = 700;
+        let grant =
+            |phase| assert!(permit.renew(round, phase, Instant::now() + Duration::from_secs(45)));
+        let next_event = || loop {
+            if let NodeInput::Library { event, .. } =
+                received.recv_timeout(Duration::from_secs(5)).unwrap()
+                && let NodeInput::Exec(event) = *event
+                && !matches!(event, ExecEvent::Capability { .. })
+            {
+                break event;
+            }
+        };
+        runtime
+            .exec
+            .send(ExecRequest::AttachPermission {
+                permission: permit.clone(),
+            })
+            .unwrap();
+        grant(Phase::Fencing);
+        runtime.exec.send(ExecRequest::Takeover { round }).unwrap();
+        let fenced = next_event();
+        assert!(matches!(fenced, ExecEvent::Fenced { .. }), "{fenced:?}");
+        grant(Phase::Execution);
+        runtime.exec.send(ExecRequest::Recover { round }).unwrap();
+        let serving = next_event();
+        assert!(matches!(serving, ExecEvent::Serving { .. }), "{serving:?}");
+        grant(Phase::Serving);
+        *runtime.status.lock().unwrap() =
+            fdb_observations_fixture::make_status(2, round, route.frozen_index)
+                .lock()
+                .unwrap()
+                .clone();
+        readers.push(reader);
+        runtimes.push((runtime, received));
+    }
+    let router = crate::daemon::s3::fdb_drive_recall_router(
+        catalog.clone(),
+        routes.clone(),
+        gateway,
+        Default::default(),
+        readers,
+        routes.keys().cloned().collect(),
+    );
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = rt.spawn(async move { axum::serve(listener, router).await.unwrap() });
+    rt.block_on(async {
+        use http_body_util::BodyExt;
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                .await
+                .unwrap();
+        tokio::spawn(connection);
+        let response = tokio::time::timeout(
+            Duration::from_secs(6),
+            sender.send_request(
+                hyper::Request::builder()
+                    .uri(format!("/replica-{pool}/same"))
+                    .header("range", "bytes=1-3")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("已装副本无需等待机械手")
+        .unwrap();
+        let (parts, body) = response.into_parts();
+        let body = body.collect().await.unwrap().to_bytes();
+        assert_eq!(parts.status, 206, "{body:?}");
+        assert_eq!(&body[..], b"har");
+        for (serial, route) in &routes {
+            assert!(
+                catalog
+                    .pending_drive_recall(serial, *route)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    });
+    server.abort();
+    for (runtime, _events) in runtimes {
+        let (done, stopped) = mpsc::channel();
+        runtime
+            .exec
+            .send(ExecRequest::Shutdown { done: Some(done) })
+            .unwrap();
+        stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
 }
 
 fn verify_replica_archive(
@@ -2064,6 +2227,11 @@ fn verify_replica_archive(
             .unwrap()["status"],
         "cancelled"
     );
+    // Stage the second member for the following drive-level read check.
+    download("/same", Some(b), b"shared");
     s3_server.abort();
     server.abort();
 }
+
+#[path = "executor_drive_replica_write_tests.rs"]
+pub(super) mod drive_replica_write;

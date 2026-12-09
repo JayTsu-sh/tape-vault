@@ -42,7 +42,7 @@ impl ManagedCatalog {
         let ns = routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
         logical_libraries::require_business_pool_at(&tr, ns, serial, spec.pool_id).await?;
         logical_libraries::require_pool_inventory_ready_at(&tr, ns, serial, spec.pool_id).await?;
-        require_upload_pool_at(&tr, ns, spec).await
+        require_upload_pool_at(&tr, ns, owner, spec).await
     }
 
     pub async fn prepare_active_upload(
@@ -56,21 +56,29 @@ impl ManagedCatalog {
         control::validate_physical_serial(serial)?;
         let tr = self.db.create_trx()?;
         let namespace =
-            routing::require_runtime_active_owner(&tr, serial, route, owner_epoch).await?;
+            drive_write_owner::require_for_barcode(&tr, serial, route, owner_epoch, barcode)
+                .await?;
         logical_libraries::require_business_pool_at(&tr, namespace, serial, spec.pool_id).await?;
-        require_upload_pool_at(&tr, namespace, spec).await?;
+        require_upload_pool_at(&tr, namespace, owner_epoch, spec).await?;
         logical_libraries::require_pool_inventory_ready_at(&tr, namespace, serial, spec.pool_id)
             .await?;
         prepare_upload_at(&tr, namespace, serial, owner_epoch, barcode, spec).await
     }
 }
 
-async fn require_upload_pool_at(tr: &Transaction, ns: Uuid, spec: &ActiveUploadSpec) -> Result<()> {
+async fn require_upload_pool_at(
+    tr: &Transaction,
+    ns: Uuid,
+    owner: u64,
+    spec: &ActiveUploadSpec,
+) -> Result<()> {
+    let drive_scoped = drive_write_owner::is_drive_epoch(owner);
     if control::replicated_pools::archive::authorize_spec(tr, ns, spec).await? {
-        control::require_pool_mutation_barriers_at(tr, ns, spec.pool_id).await?;
+        control::node_tasks::require_pool_mutation_barriers_in(tr, ns, spec.pool_id, drive_scoped)
+            .await?;
         control::reclaim::require_pool_write_at(tr, ns, spec.pool_id).await
     } else {
-        control::require_pool_writable_at(tr, ns, spec.pool_id).await
+        control::node_tasks::require_pool_writable_in(tr, ns, spec.pool_id, drive_scoped).await
     }
 }
 
@@ -131,10 +139,15 @@ pub(super) async fn prepare_upload_at(
         .generation
         .checked_add(1)
         .ok_or(CatalogError::Invalid("卷代数溢出"))?;
-    if active_volume::recovery_active(tr, volume).await?
-        || requests::prefix_has_rows(tr, &reservation::volume_prefix(volume, generation)).await?
-        || requests::prefix_has_rows(tr, &reservation::upgraded_prefix(volume, generation)).await?
-        || !active_batch::unsealed_or_absent_for_recovery(tr, volume, generation).await?
+    if active_volume::recovery_active(tr, volume).await? {
+        return Err(CatalogError::Incomplete);
+    }
+    // Drive-scoped preflight can queue a complete request behind the current
+    // batch. Its actor fixes the generation when the original intent enters
+    // the media kernel and the reservation transaction verifies it again.
+    if !drive_write_owner::is_drive_epoch(owner_epoch)
+        && (!reservation::volume_reservations_empty(tr, volume, generation).await?
+            || !active_batch::unsealed_or_absent_for_recovery(tr, volume, generation).await?)
     {
         return Err(CatalogError::Incomplete);
     }

@@ -1204,7 +1204,7 @@ pub(super) async fn apply(
                 .await
                 .map_err(lost)?;
         }
-        Err(ReadError::Busy(_)) => {}
+        Err(ReadError::Busy(_) | ReadError::Deferred) => {}
         Err(ReadError::Lost(error)) => return Err(ReadError::Lost(error)),
         Err(ReadError::Failed(error)) => {
             let state = live(owner, permit, control, &task).await?;

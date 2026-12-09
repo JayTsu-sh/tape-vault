@@ -302,12 +302,12 @@ impl ManagedCatalog {
         &self,
         route: ActiveLibraryRoute,
         serial: &str,
-        round: u64,
+        fence: ReadCatalogFence<'_>,
         pool: Uuid,
         parent: &str,
     ) -> Result<(String, Uuid)> {
         let tr = self.db.create_trx()?;
-        let ns = routing::require_runtime_active_owner(&tr, serial, route, round).await?;
+        let ns = fence.namespace(&tr, serial, route).await?;
         let (id, _, len) = ancestor_at(&tr, ns, pool, parent, &Default::default()).await?;
         Ok((parent[..len].to_owned(), id))
     }
@@ -318,7 +318,7 @@ impl ManagedCatalog {
         &self,
         route: ActiveLibraryRoute,
         serial: &str,
-        round: u64,
+        fence: ReadCatalogFence<'_>,
         spec: &ActiveUploadSpec,
         pins: &std::collections::BTreeMap<String, Uuid>,
     ) -> Result<(Uuid, Vec<(String, Uuid)>)> {
@@ -335,9 +335,14 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = routing::require_runtime_active_owner(&tr, serial, route, round)
-                            .await?;
-                        control::require_pool_writable_at(&tr, ns, spec.pool_id).await?;
+                        let ns = fence.namespace(&tr, serial, route).await?;
+                        control::node_tasks::require_pool_writable_in(
+                            &tr,
+                            ns,
+                            spec.pool_id,
+                            matches!(fence, ReadCatalogFence::Writing(..)),
+                        )
+                        .await?;
                         let (base, base_version, len) =
                             ancestor_at(&tr, ns, spec.pool_id, parent, pins).await?;
                         let key = plan_key(ns, spec.operation_id);
@@ -398,15 +403,14 @@ impl ManagedCatalog {
         &self,
         route: ActiveLibraryRoute,
         serial: &str,
-        round: u64,
+        fence: ReadCatalogFence<'_>,
         operation: Uuid,
     ) -> Result<()> {
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = routing::require_runtime_active_owner(&tr, serial, route, round)
-                            .await?;
+                        let ns = fence.namespace(&tr, serial, route).await?;
                         if let Some(plan) = get_at(&tr, ns, operation).await?
                             && !tr.get(&plan.claim(ns)?, false).await?.is_some_and(|value| {
                                 value.len() == 24 && value.ends_with(operation.as_bytes())
@@ -446,13 +450,9 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
-                            let ns = routing::require_runtime_active_owner(
-                                &tr,
-                                &request.library_serial,
-                                route,
-                                round,
-                            )
-                            .await?;
+                            let ns =
+                                drive_write_owner::require_for_request(&tr, route, round, request)
+                                    .await?;
                             if ns != request.namespace || round != intent.owner_epoch {
                                 return Err(CatalogError::OwnerFenced);
                             }

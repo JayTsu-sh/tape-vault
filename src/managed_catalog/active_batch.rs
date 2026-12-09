@@ -1378,7 +1378,8 @@ async fn require_layout_stage_core_at(
 ) -> Result<()> {
     let namespace = routing::require_active_namespace(tr, serial).await?;
     if namespace != receipt.namespace
-        || !routing::require_active_owner(tr, namespace, serial, owner).await?
+        || !drive_write_owner::require_volume_owner(tr, namespace, serial, owner, receipt.volume_id)
+            .await?
     {
         return Err(CatalogError::OwnerFenced);
     }
@@ -1461,7 +1462,7 @@ async fn abort_header(
     if placement.namespace != namespace || placement.library_serial != serial {
         return Err(CatalogError::Invalid("活动批次与带库放置不一致"));
     }
-    if !routing::require_active_owner(tr, namespace, serial, owner_epoch).await? {
+    if !drive_write_owner::require_volume_owner(tr, namespace, serial, owner_epoch, volume).await? {
         return Ok(Err(ActiveBatchOutcome::StaleOwner));
     }
     let Some(value) = tr.get(&batch_key(volume, generation), false).await? else {
@@ -1560,11 +1561,12 @@ impl ManagedCatalog {
                                     .await?;
                                 let namespace =
                                     routing::require_active_namespace(&tr, &serial).await?;
-                                if !routing::require_active_owner(
+                                if !drive_write_owner::require_volume_owner(
                                     &tr,
                                     namespace,
                                     &serial,
                                     owner_epoch,
+                                    volume,
                                 )
                                 .await?
                                 {
@@ -1708,11 +1710,12 @@ impl ManagedCatalog {
                                     .await?;
                                 let namespace =
                                     routing::require_active_namespace(&tr, &serial).await?;
-                                if !routing::require_active_owner(
+                                if !drive_write_owner::require_volume_owner(
                                     &tr,
                                     namespace,
                                     &serial,
                                     owner_epoch,
+                                    volume,
                                 )
                                 .await?
                                 {
@@ -1856,11 +1859,12 @@ impl ManagedCatalog {
                                     .await?;
                                 let namespace =
                                     routing::require_active_namespace(&tr, &serial).await?;
-                                if !routing::require_active_owner(
+                                if !drive_write_owner::require_volume_owner(
                                     &tr,
                                     namespace,
                                     &serial,
                                     owner_epoch,
+                                    volume,
                                 )
                                 .await?
                                 {
@@ -2048,11 +2052,12 @@ impl ManagedCatalog {
                                     .await?;
                                 let namespace =
                                     routing::require_active_namespace(&tr, &serial).await?;
-                                if !routing::require_active_owner(
+                                if !drive_write_owner::require_volume_owner(
                                     &tr,
                                     namespace,
                                     &serial,
                                     owner_epoch,
+                                    volume,
                                 )
                                 .await?
                                 {
@@ -2379,11 +2384,12 @@ impl ManagedCatalog {
                                 if namespace != receipt.namespace {
                                     return Ok(ActiveMaterializationOutcome::BatchConflict);
                                 }
-                                if !routing::require_active_owner(
+                                if !drive_write_owner::require_volume_owner(
                                     &tr,
                                     namespace,
                                     &serial,
                                     owner_epoch,
+                                    receipt.volume_id,
                                 )
                                 .await?
                                 {
@@ -2721,11 +2727,12 @@ impl ManagedCatalog {
                                     .await?;
                                 let namespace =
                                     routing::require_active_namespace(&tr, &serial).await?;
-                                if !routing::require_active_owner(
+                                if !drive_write_owner::require_volume_owner(
                                     &tr,
                                     namespace,
                                     &serial,
                                     owner_epoch,
+                                    volume,
                                 )
                                 .await?
                                 {
@@ -2939,11 +2946,12 @@ impl ManagedCatalog {
                                     .await?;
                                 let namespace =
                                     routing::require_active_namespace(&tr, &serial).await?;
-                                if !routing::require_active_owner(
+                                if !drive_write_owner::require_volume_owner(
                                     &tr,
                                     namespace,
                                     &serial,
                                     owner_epoch,
+                                    volume,
                                 )
                                 .await?
                                 {
@@ -3163,11 +3171,12 @@ impl ManagedCatalog {
                                     .await?;
                                 let namespace =
                                     routing::require_active_namespace(&tr, &serial).await?;
-                                if !routing::require_active_owner(
+                                if !drive_write_owner::require_volume_owner(
                                     &tr,
                                     namespace,
                                     &serial,
                                     owner_epoch,
+                                    volume,
                                 )
                                 .await?
                                 {
@@ -3271,7 +3280,15 @@ impl ManagedCatalog {
             return Err(CatalogError::Invalid("活动文件恢复身份无效"));
         }
         let tr = self.db.create_trx()?;
-        if !routing::require_active_owner(&tr, receipt.namespace, serial, owner_epoch).await? {
+        if !drive_write_owner::require_volume_owner(
+            &tr,
+            receipt.namespace,
+            serial,
+            owner_epoch,
+            receipt.volume_id,
+        )
+        .await?
+        {
             return Err(CatalogError::MaintenanceFenced);
         }
         let placement = control::verified_placement(&tr, receipt.volume_id)
@@ -3445,11 +3462,12 @@ impl ManagedCatalog {
                                         None,
                                     )
                                     .await?;
-                                if !routing::require_active_owner(
+                                if !drive_write_owner::require_volume_owner(
                                     &tr,
                                     receipt.namespace,
                                     &serial,
                                     owner_epoch,
+                                    receipt.volume_id,
                                 )
                                 .await?
                                 {
@@ -3659,11 +3677,12 @@ impl ManagedCatalog {
                                     .await?;
                                 let namespace =
                                     routing::require_active_namespace(&tr, &serial).await?;
-                                if !routing::require_active_owner(
+                                if !drive_write_owner::require_volume_owner(
                                     &tr,
                                     namespace,
                                     &serial,
                                     owner_epoch,
+                                    volume,
                                 )
                                 .await?
                                 {
@@ -3790,7 +3809,9 @@ impl ManagedCatalog {
         }
         let tr = self.db.create_trx()?;
         let namespace = routing::require_active_namespace(&tr, serial).await?;
-        if !routing::require_active_owner(&tr, namespace, serial, owner_epoch).await? {
+        if !drive_write_owner::require_volume_owner(&tr, namespace, serial, owner_epoch, volume)
+            .await?
+        {
             return Err(CatalogError::Invalid("活动批次恢复 owner 已过期"));
         }
         let placement = control::verified_placement(&tr, volume)
@@ -3979,7 +4000,9 @@ impl ManagedCatalog {
         }
         let tr = self.db.create_trx()?;
         let namespace = routing::require_active_namespace(&tr, serial).await?;
-        if !routing::require_active_owner(&tr, namespace, serial, owner_epoch).await? {
+        if !drive_write_owner::require_volume_owner(&tr, namespace, serial, owner_epoch, volume)
+            .await?
+        {
             return Err(CatalogError::Invalid("封存批次页 owner 已过期"));
         }
         let placement = control::verified_placement(&tr, volume)
@@ -4183,11 +4206,12 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
-                            if !routing::require_active_owner(
+                            if !drive_write_owner::require_volume_owner(
                                 &tr,
                                 header.namespace,
                                 &serial,
                                 header.owner_epoch,
+                                volume,
                             )
                             .await?
                             {
@@ -4295,11 +4319,12 @@ impl ManagedCatalog {
                     async move {
                         requests::retry_result(
                             async {
-                                if !routing::require_active_owner(
+                                if !drive_write_owner::require_volume_owner(
                                     &tr,
                                     header.namespace,
                                     &serial,
                                     header.owner_epoch,
+                                    volume,
                                 )
                                 .await?
                                 {
@@ -4473,11 +4498,12 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
-                            if !routing::require_active_owner(
+                            if !drive_write_owner::require_volume_owner(
                                 &tr,
                                 header.namespace,
                                 &serial,
                                 header.owner_epoch,
+                                volume,
                             )
                             .await?
                             {

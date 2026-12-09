@@ -58,11 +58,17 @@ pub(super) async fn submit(
     if operation.is_nil() {
         return invalid("操作 ID 不能为零");
     }
+    let split = match ctx.catalog.drive_ha_devices(&serial, route).await {
+        Ok(devices) => devices.is_some(),
+        Err(error) => return catalog_error(error),
+    };
     if ctx.upload_budget.is_none()
-        || !ctx
-            .owner
-            .as_ref()
-            .is_some_and(|o| o.libraries.contains_key(&serial))
+        || ctx.owner.is_none()
+        || (!split
+            && !ctx
+                .owner
+                .as_ref()
+                .is_some_and(|o| o.libraries.contains_key(&serial)))
     {
         return reply(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -101,6 +107,16 @@ pub(super) async fn submit(
         return match ctx
             .catalog
             .begin_library_reload(&serial, route, operation, release)
+            .await
+        {
+            Ok(value) => receipt(value),
+            Err(error) => catalog_error_domain(error),
+        };
+    }
+    if split {
+        return match ctx
+            .catalog
+            .begin_drive_ha_release(&serial, route, operation)
             .await
         {
             Ok(value) => receipt(value),

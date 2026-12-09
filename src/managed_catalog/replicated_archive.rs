@@ -39,6 +39,8 @@ pub(super) struct Published {
 struct Child {
     pool: Uuid,
     request: Option<ActiveFileRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drive_volume: Option<Uuid>,
     permit: Option<u16>,
     commit: Option<CommittedMember>,
 }
@@ -69,6 +71,19 @@ pub(crate) struct ReplicaUpload {
     pub serial: String,
     pub spec: ActiveUploadSpec,
     pub request: Option<ActiveFileRequest>,
+    pub attempt_pending: bool,
+    pub volume: Option<Uuid>,
+}
+
+impl ReplicaUpload {
+    pub(crate) fn matches_volume(&self, volume: Uuid, barcode: &str) -> bool {
+        self.volume.is_none_or(|original| original == volume)
+            && self
+                .request
+                .as_ref()
+                .and_then(|request| request.barcode.as_deref())
+                .is_none_or(|original| original == barcode)
+    }
 }
 
 fn job_key(parent: Uuid, operation: Uuid) -> Vec<u8> {
@@ -151,6 +166,40 @@ async fn lookup_child(
         return Err(CatalogError::IdempotencyMismatch);
     }
     Ok(Some((parent, job)))
+}
+
+/// A recall can name a member operation admitted in the original archive.
+pub(in crate::managed_catalog) async fn authorize_recall(
+    tr: &Transaction,
+    ns: Uuid,
+    pool: Uuid,
+    operation: Uuid,
+    target: Option<(Uuid, &str)>,
+    require_waiting: bool,
+) -> Result<bool> {
+    let Some((_, job)) = lookup_child(tr, ns, pool, operation).await? else {
+        return Ok(false);
+    };
+    let child = job
+        .children
+        .iter()
+        .find(|child| child.pool == pool)
+        .ok_or(CatalogError::Incomplete)?;
+    if require_waiting && (job.state != State::Waiting || child.commit.is_some())
+        || target.is_some_and(|(volume, barcode)| {
+            child
+                .drive_volume
+                .is_some_and(|original| volume != original)
+                || child
+                    .request
+                    .as_ref()
+                    .and_then(|request| request.barcode.as_deref())
+                    .is_some_and(|original| original != barcode)
+        })
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
+    Ok(true)
 }
 
 pub(in crate::managed_catalog) async fn authorize_spec(
@@ -237,8 +286,9 @@ fn history_pin(request: &ActiveFileRequest) -> Vec<u8> {
 /// Move the already charged quota to the ordinary reservation transaction.
 pub(in crate::managed_catalog) async fn take_permit(
     tr: &Transaction,
-    request: &ActiveFileRequest,
+    intent: &ActiveFileIntent,
 ) -> Result<Option<u16>> {
+    let request = intent.request();
     let Some(pool) = request.pool_id else {
         return Ok(None);
     };
@@ -253,17 +303,75 @@ pub(in crate::managed_catalog) async fn take_permit(
     let child = job
         .children
         .iter_mut()
-        .find(|child| child.request.as_ref() == Some(request))
+        .find(|child| child.request.as_ref() == Some(&request))
         .ok_or(CatalogError::IdempotencyMismatch)?;
+    if child
+        .drive_volume
+        .is_some_and(|original| original != intent.volume_id)
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
     let permit = child
         .permit
         .take()
         .ok_or(CatalogError::Invalid("原成员上传许可已结清"))?;
-    if tr.get(&history_pin(request), false).await?.as_deref() != Some(&[][..]) {
+    if tr.get(&history_pin(&request), false).await?.as_deref() != Some(&[][..]) {
         return Err(CatalogError::Corrupt("原成员上传历史引用缺失"));
     }
     tr.set(&job_key(parent, job.input.operation), &encode(&job)?);
     Ok(Some(permit))
+}
+
+/// Recovery has proved that the original append produced no committed S4.
+/// Return the child's existing quota without ending its immutable request.
+pub(in crate::managed_catalog) async fn restore_permit(
+    tr: &Transaction,
+    request: &ActiveFileRequest,
+    permit: u16,
+) -> Result<bool> {
+    let Some(pool) = request.pool_id else {
+        return Ok(false);
+    };
+    let Some((parent, mut job)) =
+        lookup_child(tr, request.namespace, pool, request.operation_id).await?
+    else {
+        return Ok(false);
+    };
+    let child = job
+        .children
+        .iter_mut()
+        .find(|child| child.request.as_ref() == Some(request))
+        .ok_or(CatalogError::IdempotencyMismatch)?;
+    if job.state != State::Waiting {
+        return Ok(false);
+    }
+    if child.commit.is_some()
+        || child.permit.is_some()
+        || tr.get(&history_pin(request), false).await?.as_deref() != Some(&[][..])
+    {
+        return Err(CatalogError::Corrupt("原成员恢复许可或历史引用不一致"));
+    }
+    child.permit = Some(permit);
+    tr.set(&job_key(parent, job.input.operation), &encode(&job)?);
+    Ok(true)
+}
+
+pub(in crate::managed_catalog) async fn recovered_member_at(
+    tr: &Transaction,
+    request: &ActiveFileRequest,
+) -> Result<bool> {
+    let Some(pool) = request.pool_id else {
+        return Ok(false);
+    };
+    let Some((_, job)) = lookup_child(tr, request.namespace, pool, request.operation_id).await?
+    else {
+        return Ok(false);
+    };
+    Ok(job.children.iter().any(|child| {
+        child.request.as_ref() == Some(request)
+            && child.commit.is_none()
+            && (child.permit.is_some() || job.state == State::Cancelled)
+    }))
 }
 
 impl ManagedCatalog {
@@ -319,6 +427,12 @@ impl ManagedCatalog {
                         let mut children = Vec::with_capacity(creation.input.members.len());
                         for member in &creation.input.members {
                             require_member(&tr, parent, member).await?;
+                            control::management::handoff::drive::require_admitting(
+                                &tr,
+                                member.namespace,
+                                &member.library_serial,
+                            )
+                            .await?;
                             let key = child_key(
                                 member.namespace,
                                 child_operation(parent, input.operation, member.pool_id),
@@ -330,6 +444,7 @@ impl ManagedCatalog {
                             children.push(Child {
                                 pool: member.pool_id,
                                 request: None,
+                                drive_volume: None,
                                 permit: None,
                                 commit: None,
                             });
@@ -374,10 +489,19 @@ impl ManagedCatalog {
         if child.commit.is_some() || job.state != State::Waiting {
             return Ok(None);
         }
+        let attempt_pending = if let Some(request) = &child.request {
+            reservation::active_file_attempt_at(&tr, request)
+                .await?
+                .is_some()
+        } else {
+            false
+        };
         Ok(Some(ReplicaUpload {
             serial: member.library_serial.clone(),
             spec: spec(parent, &job, pool),
             request: child.request.clone(),
+            attempt_pending,
+            volume: child.drive_volume,
         }))
     }
 
@@ -387,6 +511,28 @@ impl ManagedCatalog {
         parent: Uuid,
         operation: Uuid,
         request: &ActiveFileRequest,
+    ) -> Result<ActiveFileRequest> {
+        self.pin_replica_upload_in(parent, operation, request, None)
+            .await
+    }
+
+    pub(crate) async fn pin_drive_replica_upload(
+        &self,
+        parent: Uuid,
+        operation: Uuid,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+    ) -> Result<ActiveFileRequest> {
+        self.pin_replica_upload_in(parent, operation, &intent.request(), Some((intent, route)))
+            .await
+    }
+
+    async fn pin_replica_upload_in(
+        &self,
+        parent: Uuid,
+        operation: Uuid,
+        request: &ActiveFileRequest,
+        drive: Option<(&ActiveFileIntent, ActiveLibraryRoute)>,
     ) -> Result<ActiveFileRequest> {
         self.db
             .run(|tr, _| async move {
@@ -409,7 +555,7 @@ impl ManagedCatalog {
                             || request.expected_size != wanted.size
                             || request.expected_digest != wanted.digest
                             || request.expected_version.is_some()
-                            || request.barcode.is_some()
+                            || request.barcode.is_some() != drive.is_some()
                         {
                             return Err(CatalogError::IdempotencyMismatch);
                         }
@@ -419,7 +565,42 @@ impl ManagedCatalog {
                             .find(|child| child.pool == pool)
                             .expect("validated");
                         if let Some(original) = &child.request {
+                            if let Some((intent, _)) = drive
+                                && child
+                                    .drive_volume
+                                    .is_some_and(|volume| volume != intent.volume_id)
+                            {
+                                return Err(CatalogError::OwnerFenced);
+                            }
                             return Ok(original.clone());
+                        }
+                        if let Some((intent, route)) = drive {
+                            let barcode =
+                                request.barcode.as_deref().ok_or(CatalogError::Incomplete)?;
+                            if !drive_write_owner::is_drive_epoch(intent.owner_epoch)
+                                || drive_write_owner::require_for_barcode(
+                                    &tr,
+                                    &request.library_serial,
+                                    route,
+                                    intent.owner_epoch,
+                                    barcode,
+                                )
+                                .await?
+                                    != request.namespace
+                                || !ManagedCatalog::verified_assignment(
+                                    &tr,
+                                    &request.library_serial,
+                                    barcode,
+                                )
+                                .await?
+                                .is_some_and(|assignment| {
+                                    assignment.namespace == request.namespace
+                                        && assignment.pool_id == pool
+                                        && assignment.volume_id == Some(intent.volume_id)
+                                })
+                            {
+                                return Err(CatalogError::OwnerFenced);
+                            }
                         }
                         let window = requests::window(&tr, request.namespace).await?;
                         if request.request_epoch != window.accepting {
@@ -438,6 +619,7 @@ impl ManagedCatalog {
                         .await?
                         .ok_or(CatalogError::PoolBusy)?;
                         child.request = Some(request.clone());
+                        child.drive_volume = drive.map(|(intent, _)| intent.volume_id);
                         child.permit = Some(permit);
                         tr.set(&pin, &[]);
                         tr.set(&job_key(parent, operation), &encode(&job)?);
@@ -483,6 +665,18 @@ impl ManagedCatalog {
                             if let Some((receipt, barcode)) =
                                 upload_receipts::replica_commit_at(&tr, request).await?
                             {
+                                if child
+                                    .drive_volume
+                                    .is_some_and(|volume| volume != receipt.volume_id)
+                                    || request
+                                        .barcode
+                                        .as_ref()
+                                        .is_some_and(|original| original != &barcode)
+                                {
+                                    return Err(CatalogError::Corrupt(
+                                        "副本原提交证明的卷身份已改变",
+                                    ));
+                                }
                                 child.commit = Some(CommittedMember {
                                     pool_id: child.pool,
                                     file_id: receipt.file_id,
