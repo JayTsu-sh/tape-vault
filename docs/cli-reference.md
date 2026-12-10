@@ -36,10 +36,10 @@
 客户端可单独构建：
 
 ```sh
-cargo build --release --bin ltfsctl
+cargo build --release -p tape-rs --bin ltfsctl
 ```
 
-普通 `ltfsctl` 构建通过 HTTP 使用 FDB 功能，不需要直接链接 FDB 客户端库。`fdb init` 要求启用 `fdb` 构建特性；全特性构建还包含 FUSE。启用 `fdb` 后，运行环境须能加载 `libfdb_c.so`。S3 服务统一通过 FDB owner 提供，启动要求 `--fdb-s3`，不再回退到 SQLite S3 后端。
+普通 `ltfsctl` 通过 HTTP 使用 FDB 功能，无需 FDB C 客户端库。直连数据库的 `fdb init` 需要给 `tape-rs` 包启用 `fdb` 特性。`ltfsd` 由 `cargo build --release -p tape-rs-server` 构建，固定链接 `libfdb_c.so`。S3 服务统一通过 FDB owner 提供，启动要求 `--fdb-s3`。
 
 本文示例中的 `LIBRARY_SERIAL`、`POOL_UUID`、`NAMESPACE_UUID` 和条码需替换为实际查询结果；`/var/lib/tape-client` 为客户端保存原请求的位置，不是服务端目录。示例中的格式化命令会改变介质内容，应单独选择需要初始化的介质执行。
 

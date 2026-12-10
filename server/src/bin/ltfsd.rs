@@ -44,42 +44,33 @@ struct Args {
     #[arg(long)]
     data_dir: PathBuf,
     /// FDB 集群连接文件；用于权威预检和显式 FDB 运行模式
-    #[cfg(feature = "fdb")]
     #[arg(long, value_name = "PATH")]
     fdb_cluster_file: Option<PathBuf>,
     /// 全体设备执行器停机且待执行设备命令已排空后，为指定带库离线启用交还协议并退出
-    #[cfg(feature = "fdb")]
     #[arg(long, value_name = "SERIAL", requires_all = ["fdb_cluster_file", "libraries_config", "handoff_namespace"],
         conflicts_with_all = ["fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
     enable_library_handoff_offline: Option<String>,
     /// 离线启用的原带库 FDB namespace
-    #[cfg(feature = "fdb")]
     #[arg(long, requires = "enable_library_handoff_offline")]
     handoff_namespace: Option<uuid::Uuid>,
     /// 同一停机和排空条件下，只读核验已发起的交还，并补存原操作回执
-    #[cfg(feature = "fdb")]
     #[arg(long, requires = "enable_library_handoff_offline", value_name = "UUID")]
     verify_release_operation: Option<uuid::Uuid>,
     /// 整库交还并停止所有成员后，核验库存并离线启用目标库的驱动器级 HA
-    #[cfg(feature = "fdb")]
     #[arg(long, value_name = "SERIAL", requires_all = ["fdb_cluster_file", "libraries_config", "drive_ha_namespace", "drive_ha_release"],
         conflicts_with_all = ["enable_library_handoff_offline", "activate_logical_library_offline", "fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
     activate_drive_ha_offline: Option<String>,
     /// 启用驱动器级 HA 的现有 namespace
-    #[cfg(feature = "fdb")]
     #[arg(long, requires = "activate_drive_ha_offline")]
     drive_ha_namespace: Option<uuid::Uuid>,
     /// 维护窗口开始时已完成的原整库交还操作
-    #[cfg(feature = "fdb")]
     #[arg(long, requires = "activate_drive_ha_offline")]
     drive_ha_release: Option<uuid::Uuid>,
     /// 已完成整库交还并停止所有成员后，预览现有 pool 的离线迁移
-    #[cfg(feature = "fdb")]
     #[arg(long, value_name = "SERIAL", requires_all = ["fdb_cluster_file", "libraries_config", "logical_library_namespace", "logical_library_operation", "logical_library_release"],
         conflicts_with_all = ["enable_library_handoff_offline", "fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
     activate_logical_library_offline: Option<String>,
     /// 首次启用的当前 FDB namespace
-    #[cfg(feature = "fdb")]
     #[arg(
         long,
         requires = "activate_logical_library_offline",
@@ -87,7 +78,6 @@ struct Args {
     )]
     logical_library_namespace: Option<uuid::Uuid>,
     /// 首次启用的原操作 UUID，同时用作默认逻辑带库 UUID
-    #[cfg(feature = "fdb")]
     #[arg(
         long,
         requires = "activate_logical_library_offline",
@@ -95,7 +85,6 @@ struct Args {
     )]
     logical_library_operation: Option<uuid::Uuid>,
     /// 已完成的原交还操作 UUID
-    #[cfg(feature = "fdb")]
     #[arg(
         long,
         requires = "activate_logical_library_offline",
@@ -103,7 +92,6 @@ struct Args {
     )]
     logical_library_release: Option<uuid::Uuid>,
     /// 确认提交刚预览的计划，传入原 plan_sha256
-    #[cfg(feature = "fdb")]
     #[arg(
         long,
         requires = "activate_logical_library_offline",
@@ -111,16 +99,13 @@ struct Args {
     )]
     commit_logical_library_plan: Option<String>,
     /// 显式无业务控制副本：只观察原 Frozen 空目录，永不打开设备或暂存区
-    #[cfg(feature = "fdb")]
     #[arg(long, requires_all = ["fdb_cluster_file", "libraries_config", "control_binding"],
         conflicts_with_all = ["fdb_metadata_readonly", "fdb_owner_readonly", "fdb_owner_writable", "fdb_s3", "s3_listen", "http_vip", "demo_write", "salvage", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
     fdb_control_only: bool,
     /// 该节点原链、Frozen 目录与 FDB 原路由的不可变绑定 JSON
-    #[cfg(feature = "fdb")]
     #[arg(long, requires = "fdb_control_only", value_name = "FILE")]
     control_binding: Option<PathBuf>,
     /// 只读 FDB 目录元数据入口；不启动旧 Raft/SQLite 文件服务或设备执行器
-    #[cfg(feature = "fdb")]
     #[arg(
         long,
         requires_all = ["fdb_cluster_file", "client_listen"],
@@ -134,7 +119,6 @@ struct Args {
     )]
     fdb_metadata_readonly: bool,
     /// FDB Raft/PR owner 只读文件服务（会按需装卸磁带）及池运维；不启用旧目录或文件写入
-    #[cfg(feature = "fdb")]
     #[arg(
         long,
         group = "fdb_owner_mode",
@@ -150,28 +134,22 @@ struct Args {
     )]
     fdb_owner_readonly: bool,
     /// FDB 可写 owner；仅向显式已归属卷提交上传，并在接任时恢复未确认批次
-    #[cfg(feature = "fdb")]
     #[arg(long, group = "fdb_owner_mode", requires_all = ["fdb_cluster_file", "client_listen", "libraries_config"],
         conflicts_with_all = ["fdb_metadata_readonly", "fdb_owner_readonly", "demo_write", "salvage", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
     fdb_owner_writable: bool,
     /// 在独立 S3 端口提供 FDB 对象访问；写操作要求可写 owner，可共用受管理 VIP
-    #[cfg(feature = "fdb")]
     #[arg(long, group = "s3_access_mode", requires_all = ["s3_listen", "fdb_owner_mode"])]
     fdb_s3: bool,
     /// FDB owner 每库索引核验临时库上限（MiB；默认 131072）
-    #[cfg(feature = "fdb")]
     #[arg(long, requires = "fdb_owner_mode", value_parser = clap::value_parser!(u64).range(1..=8796093022207))]
     fdb_read_index_mib: Option<u64>,
     /// FDB owner 每库 extent 缓存总预算（MiB；默认 131072）
-    #[cfg(feature = "fdb")]
     #[arg(long, requires = "fdb_owner_mode", value_parser = clap::value_parser!(u64).range(1..=8796093022207))]
     fdb_read_cache_mib: Option<u64>,
     /// FDB owner 单文件上传/下载暂存上限（MiB；默认 131072）
-    #[cfg(feature = "fdb")]
     #[arg(long, requires = "fdb_owner_mode", value_parser = clap::value_parser!(u64).range(1..=8796093022207))]
     fdb_read_spool_mib: Option<u64>,
     /// FDB owner 本地读取预留文件系统余量（MiB；默认 1024，可为 0）
-    #[cfg(feature = "fdb")]
     #[arg(long, requires = "fdb_owner_mode", value_parser = clap::value_parser!(u64).range(..=8796093022207))]
     fdb_read_headroom_mib: Option<u64>,
     /// 多库 JSON 配置（default_library、libraries）；与单库设备参数互斥
@@ -237,7 +215,7 @@ struct Args {
     client_listen: Option<String>,
     /// 匿名 S3 HTTP 监听地址（path-style）；须启用 FDB owner 与 --fdb-s3
     #[arg(long, requires_all = ["client_listen", "s3_access_mode"])]
-    #[cfg_attr(feature = "fdb", arg(requires = "fdb_s3"))]
+    #[arg(requires = "fdb_s3")]
     s3_listen: Option<String>,
     /// 各节点 S3 端口，主机取自 --peer；须与各节点 --s3-listen 的端口一致
     #[arg(long, default_value_t = 7402)]
@@ -305,7 +283,6 @@ fn install_signal_handler(inbox: std::sync::mpsc::Sender<NodeInput>) {
         .expect("信号线程");
 }
 
-#[cfg(feature = "fdb")]
 fn require_handoff_peers_offline(peers: &HashMap<u64, String>) -> tape_rs::error::Result<()> {
     use std::io::ErrorKind;
     use std::net::{TcpStream, ToSocketAddrs};
@@ -347,12 +324,6 @@ fn main() {
         eprintln!("S3 入口必须配置 --changer-serial 或 --libraries-config，以稳定标识带库");
         std::process::exit(2);
     }
-    #[cfg(not(feature = "fdb"))]
-    if args.s3_listen.is_some() {
-        eprintln!("S3 入口要求启用 fdb 构建特性和 FDB owner 模式");
-        std::process::exit(2);
-    }
-    #[cfg(feature = "fdb")]
     if args.s3_listen.is_some()
         && (args.fdb_metadata_readonly || args.fdb_owner_readonly || args.fdb_owner_writable)
         && !args.fdb_s3
@@ -374,7 +345,6 @@ fn main() {
         std::process::exit(2);
     }
     // 在任何目录创建、VIP/provider、网络及 spool 操作之前验证原始来源。
-    #[cfg(feature = "fdb")]
     let control_binding = if args.fdb_control_only {
         if peers.get(&me) != Some(&args.listen) {
             eprintln!("control-only 的 --listen 必须与该节点原成员地址完全一致");
@@ -436,10 +406,7 @@ fn main() {
         });
     let mut ids: Vec<u64> = peers.keys().copied().collect();
     ids.sort();
-    #[cfg(feature = "fdb")]
     let is_control_only = args.fdb_control_only;
-    #[cfg(not(feature = "fdb"))]
-    let is_control_only = false;
     if !is_control_only {
         std::fs::create_dir_all(&args.data_dir).expect("创建数据目录");
     }
@@ -451,11 +418,8 @@ fn main() {
         .write(true)
         .open(args.data_dir.join("ltfsd.lock"))
         .expect("打开进程锁");
-    #[cfg(feature = "fdb")]
     let activation_preview = args.activate_logical_library_offline.is_some()
         && args.commit_logical_library_plan.is_none();
-    #[cfg(not(feature = "fdb"))]
-    let activation_preview = false;
     let (_instance_lock, _preview_lock_blocker) =
         match nix::fcntl::Flock::lock(lock_file, nix::fcntl::FlockArg::LockExclusiveNonblock) {
             Ok(lock) => (Some(lock), None),
@@ -467,7 +431,6 @@ fn main() {
                 std::process::exit(2)
             }
         };
-    #[cfg(feature = "fdb")]
     if let Some(serial) = args
         .enable_library_handoff_offline
         .as_ref()
@@ -654,12 +617,8 @@ fn main() {
     }
     // FDB 已激活的库不能再由旧 Raft/SQLite 文件服务接管。此检查必须
     // 早于设备锁、网络、执行线程和 FileService 的暂存区清理。
-    #[cfg(feature = "fdb")]
-    #[cfg(feature = "fdb")]
     let mut fdb_routes = None;
-    #[cfg(feature = "fdb")]
     let mut control_authority = None;
-    #[cfg(feature = "fdb")]
     let _fdb_network = if let Some(cluster_file) = args.fdb_cluster_file.as_ref() {
         let network = unsafe { foundationdb::boot() };
         if let Some((binding, config, pinned)) = control_binding.as_ref() {
@@ -703,7 +662,6 @@ fn main() {
     } else {
         None
     };
-    #[cfg(feature = "fdb")]
     if args.fdb_metadata_readonly {
         let cluster = args
             .fdb_cluster_file
@@ -734,7 +692,6 @@ fn main() {
         }
         return;
     }
-    #[cfg(feature = "fdb")]
     let fdb_owner = if args.fdb_owner_readonly || args.fdb_owner_writable {
         let storage = fdb_read_budget(&args).unwrap_or_else(|error| {
             eprintln!("FDB 本地读取预算无效：{error}");
@@ -759,7 +716,6 @@ fn main() {
     } else {
         None
     };
-    #[cfg(feature = "fdb")]
     let control = control_binding.map(|(binding, config, _pinned)| {
         let cluster = args.fdb_cluster_file.as_ref().unwrap();
         let reader = control_authority
@@ -786,13 +742,8 @@ fn main() {
         }
         ControlOnlyMode { audits }
     });
-    #[cfg(not(feature = "fdb"))]
-    let control = None;
     if args.libraries_config.is_some() {
-        #[cfg(feature = "fdb")]
         let result = run_libraries(args, peers, http_vip, control, fdb_owner);
-        #[cfg(not(feature = "fdb"))]
-        let result = run_libraries(args, peers, http_vip, control);
         if let Err(e) = result {
             eprintln!("多库 ltfsd 退出：{e}");
             std::process::exit(1);
@@ -995,7 +946,6 @@ fn main() {
 
 /// 切换后拒绝旧文件服务重启；FDB 不可达或活动证明损坏均失败关闭。
 /// 本函数不授予 FDB 读写权限，正式切换仍需独立的运行时实现。
-#[cfg(feature = "fdb")]
 fn preflight_catalog(
     args: &Args,
     cluster_file: &std::path::Path,
@@ -1064,7 +1014,6 @@ fn preflight_catalog(
     Ok(active_routes)
 }
 
-#[cfg(feature = "fdb")]
 fn fdb_read_budget(args: &Args) -> Result<tape_rs::daemon::fdb_read::ReadStorageBudget, String> {
     let bytes = |value: Option<u64>, default, name: &str, zero: bool| {
         let value = value.unwrap_or(default);
@@ -1084,7 +1033,6 @@ fn fdb_read_budget(args: &Args) -> Result<tape_rs::daemon::fdb_read::ReadStorage
     })
 }
 
-#[cfg(feature = "fdb")]
 struct FdbOwnerMode {
     writable: bool,
     storage: tape_rs::daemon::fdb_read::ReadStorageBudget,
@@ -1104,7 +1052,6 @@ fn validate_s3_listen(listen: Option<&str>, port: u16) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(feature = "fdb")]
 fn s3_peer_addrs(args: &Args, peers: &HashMap<u64, String>) -> HashMap<u64, String> {
     peers
         .iter()
@@ -1149,7 +1096,6 @@ fn lock_library_devices(
         .collect()
 }
 
-#[cfg(feature = "fdb")]
 fn open_device(
     provider: &executor::OfflineSgProvider,
 ) -> tape_rs::error::Result<Box<dyn tape_rs::scsi::transport::TapeTransport + Send>> {
@@ -1162,7 +1108,7 @@ fn run_libraries(
     peers: HashMap<u64, String>,
     mut vip: Option<HttpVip>,
     control: Option<ControlOnlyMode>,
-    #[cfg(feature = "fdb")] fdb_owner: Option<FdbOwnerMode>,
+    fdb_owner: Option<FdbOwnerMode>,
 ) -> tape_rs::error::Result<()> {
     use std::collections::BTreeMap;
     use tape_rs::daemon::{
@@ -1190,7 +1136,6 @@ fn run_libraries(
         config.check_manifest(&args.data_dir)?;
     }
     let config = config.load_additions(&args.data_dir)?;
-    #[cfg(feature = "fdb")]
     let (config, split) = {
         let mut config = config;
         let mut split = std::collections::BTreeSet::new();
@@ -1222,10 +1167,7 @@ fn run_libraries(
         }
         (config, split)
     };
-    #[cfg(feature = "fdb")]
     let fdb_active = fdb_owner.is_some() || control.is_some();
-    #[cfg(not(feature = "fdb"))]
-    let fdb_active = control.is_some();
     let mut locks = Vec::new();
     for l in config.libraries.iter().filter(|_| control.is_none()) {
         locks.extend(lock_library_devices(l)?);
@@ -1251,7 +1193,6 @@ fn run_libraries(
     );
     let mut contexts = BTreeMap::new();
     let mut runtimes = Vec::new();
-    #[cfg(feature = "fdb")]
     let mut loaded_drives = Vec::new();
     let client_addrs: HashMap<u64, String> = peers
         .iter()
@@ -1287,7 +1228,6 @@ fn run_libraries(
         if control.is_none() {
             std::fs::create_dir_all(&dir)?;
         }
-        #[cfg(feature = "fdb")]
         if split.contains(&library.changer_serial) {
             use tape_rs::daemon::{drive_read, drive_recall};
             let mode = fdb_owner.as_ref().expect("驱动器级 HA 需 FDB writer");
@@ -1376,7 +1316,6 @@ fn run_libraries(
             read_idle: Duration::from_millis(args.read_idle_ms),
         };
         let (f, s) = (files.clone(), status.clone());
-        #[cfg(feature = "fdb")]
         let fdb_control =
             fdb_owner
                 .as_ref()
@@ -1389,7 +1328,6 @@ fn run_libraries(
                         .get(&library.changer_serial)
                         .expect("已预检全部带库活动路由"),
                 });
-        #[cfg(feature = "fdb")]
         let fdb_writable = fdb_owner.as_ref().is_some_and(|mode| mode.writable);
         thread::Builder::new()
             .name(format!("ltfsd-{}", library.changer_serial))
@@ -1398,7 +1336,6 @@ fn run_libraries(
                     tape_rs::daemon::control_only::run_deny(requests, events);
                     return;
                 };
-                #[cfg(feature = "fdb")]
                 if let Some(control) = fdb_control {
                     if fdb_writable {
                         executor::run_fdb_writer(provider, opts, requests, events, f, s, control);
@@ -1496,7 +1433,6 @@ fn run_libraries(
         wait_timeout: Duration::from_secs(600),
     });
     if let Some(listen) = &args.s3_listen {
-        #[cfg(feature = "fdb")]
         {
             let mode = fdb_owner.as_ref().ok_or_else(|| {
                 tape_rs::error::TapeError::NotReady("S3 入口要求 FDB owner".into())
@@ -1515,10 +1451,6 @@ fn run_libraries(
                 split.clone(),
             )?;
         }
-        #[cfg(not(feature = "fdb"))]
-        return Err(tape_rs::error::TapeError::NotReady(format!(
-            "S3 入口 {listen} 要求 fdb 构建特性"
-        )));
     }
     if let Some(listen) = &args.client_listen {
         if control.is_some() {
@@ -1530,7 +1462,6 @@ fn run_libraries(
                 client_addrs.clone(),
             )?;
         } else {
-            #[cfg(feature = "fdb")]
             if let Some(mode) = fdb_owner.as_ref() {
                 let cluster = args
                     .fdb_cluster_file
@@ -1569,10 +1500,6 @@ fn run_libraries(
                     )?;
                 }
             } else {
-                gateway::serve(listen, config.clone(), contexts, gateway, client_addrs)?;
-            }
-            #[cfg(not(feature = "fdb"))]
-            {
                 gateway::serve(listen, config.clone(), contexts, gateway, client_addrs)?;
             }
         }
@@ -1616,7 +1543,7 @@ fn run_libraries(
     result
 }
 
-#[cfg(all(test, feature = "fdb"))]
+#[cfg(test)]
 mod fdb_owner_cli_tests {
     use super::*;
 

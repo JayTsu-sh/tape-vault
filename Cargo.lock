@@ -1636,6 +1636,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "tape-rs-server"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "env_logger",
+ "foundationdb",
+ "log",
+ "nix 0.29.0",
+ "protobuf",
+ "raft",
+ "rusqlite",
+ "serde_json",
+ "sha2",
+ "tape-rs",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"

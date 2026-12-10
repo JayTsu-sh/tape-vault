@@ -41,7 +41,7 @@ SSE `event: notify` 的 `data` 为完整批次，`id` 为 delivery_id。连接�
 ## CLI
 
 ```sh
-cargo build --release --bin ltfsctl
+cargo build --release -p tape-rs --bin ltfsctl
 # 默认 target 下生成 target/release/ltfsctl；设置 CARGO_TARGET_DIR 时在其 release 目录。
 ltfsctl -e 192.0.2.11:7401 -e 192.0.2.12:7401 --library LIBRARY_SERIAL notify create external --event-type tape.state.changed
 ltfsctl -e 192.0.2.11:7401 --library LIBRARY_SERIAL notify show external

@@ -1,3 +1,8 @@
+# 接续更新（服务端固定依赖 FDB，客户端独立构建）
+
+- `ltfsd` 由 `tape-rs-server` 包构建，固定启用 FDB。根目录默认同时构建两个包。无 FDB C 库时单独选择 `-p tape-rs` 可构建 Rust SDK、`ltfsctl` 和 `tape-fuse`。直连 FDB 的 `ltfsctl fdb init` 仍由 `tape-rs` 的 `fdb` 特性提供。 [构建说明](../../docs/foundationdb.md#运行模式)
+- 已核对服务端与客户端的依赖树和 ELF 动态依赖。无 FDB 客户端库的 8 项定向测试及下游 SDK 构建通过。管理版 CLI 固定独立产物后，在本机隔离 FDB 上通过原生初始化与空库 owner 回归。全工作区串行测试 1348 项通过、424 项忽略。格式、全目标全特性编译、Clippy 和 CodeGraph 检查通过，Clippy 有既有告警。软件验证日志位于 `/work/tmp/tape-workspace-fdb.kIrXVl`。未部署或访问真实带库。
+
 # 接续更新（2026-11-25，全工作树审查未通过）
 
 - 用户要求审查全部未提交代码并在通过后合入 GitHub main。远端 API 一次返回 `085c5470b6c4f72c1eea86f1d815c4eb96b3d24a`，本地 main 在其上有四个提交。当前未提交工作包括 105 个已跟踪文件变更、98 个未跟踪文件；审查未通过，没有提交、合并或推送。

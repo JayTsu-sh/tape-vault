@@ -1,4 +1,4 @@
-#[path = "../../daemon/control_only/binding_fixture.rs"]
+#[path = "../../../../src/daemon/control_only/binding_fixture.rs"]
 mod binding_fixture;
 use super::*;
 use std::collections::BTreeMap;
@@ -182,11 +182,7 @@ fn control_only_real_startup_has_no_provider_or_business_files_and_restarts() {
         .unwrap();
         let peers = peers.clone();
         let startup = std::thread::spawn(move || {
-            #[cfg(feature = "fdb")]
-            let result = run_libraries(args, peers, None, Some(ControlOnlyMode { audits }), None);
-            #[cfg(not(feature = "fdb"))]
-            let result = run_libraries(args, peers, None, Some(ControlOnlyMode { audits }));
-            result
+            run_libraries(args, peers, None, Some(ControlOnlyMode { audits }), None)
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(4);
         while !root.join("status.json").exists() {
@@ -227,7 +223,6 @@ fn control_only_real_startup_has_no_provider_or_business_files_and_restarts() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(feature = "fdb")]
 #[test]
 fn control_only_cli_requires_binding_and_rejects_execution_flags() {
     let base = [
