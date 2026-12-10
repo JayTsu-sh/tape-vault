@@ -596,8 +596,8 @@ impl Coordinator {
                 self.prepare_report();
                 if let Some(cmd) = self.reports.front() {
                     self.propose(node, cmd);
+                    self.next_report = now + (self.cfg.validity / 4).min(Duration::from_secs(1));
                 }
-                self.next_report = now + (self.cfg.validity / 4).min(Duration::from_secs(1));
             }
         }
         if node.raft.state == StateRole::Leader && now >= self.next_assign {
@@ -848,6 +848,37 @@ mod placement_tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.root).unwrap();
         }
+    }
+
+    #[test]
+    fn submits_first_busy_report_after_idle_without_waiting_for_retry() {
+        let mut case = Case::new();
+        case.control.executor.as_mut().unwrap().node = 2;
+        case.coordinator.set_placement(Some((2, 1)));
+        case.tick();
+
+        let idle_index = case.node.raft.raft_log.last_index();
+        case.coordinator.report(
+            42,
+            Command::DeviceActivity {
+                sequence: 2,
+                busy: true,
+            },
+        );
+        case.tick();
+        assert_eq!(case.node.raft.raft_log.last_index(), idle_index + 1);
+        assert!(matches!(
+            case.last_command(),
+            Command::ExecutorReport {
+                round: 42,
+                sequence: 1,
+                command,
+                ..
+            } if matches!(*command, Command::DeviceActivity { sequence: 2, busy: true })
+        ));
+
+        case.tick();
+        assert_eq!(case.node.raft.raft_log.last_index(), idle_index + 1);
     }
 
     #[test]

@@ -10,13 +10,25 @@ pub(crate) struct TransferBuffer {
 
 impl TransferBuffer {
     pub(crate) fn new(len: usize) -> Self {
-        let storage = vec![0; len.checked_add(ALIGNMENT - 1).expect("传输缓冲区过大")];
+        Self::try_new(len).expect("无法分配传输缓冲区")
+    }
+
+    pub(crate) fn try_new(len: usize) -> Result<Self, std::collections::TryReserveError> {
+        let capacity = len.saturating_add(ALIGNMENT - 1);
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(capacity)?;
+        storage.resize(capacity, 0);
         let start = (storage.as_ptr() as usize).wrapping_neg() & (ALIGNMENT - 1);
-        Self {
+        Ok(Self {
             storage,
             start,
             len,
-        }
+        })
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.storage[self.start..self.start + self.len]
     }
 
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {

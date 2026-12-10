@@ -25,6 +25,7 @@ impl Network for RestartableNetwork {
 struct Reads {
     arrived: Mutex<u8>,
     both: Condvar,
+    range_commands: Mutex<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -135,18 +136,25 @@ struct ObservedDrive {
     body: &'static [u8],
     bit: u8,
     require_overlap: bool,
+    trace_ranges: bool,
     writes: Option<(Arc<Writes>, u64, usize)>,
 }
 
 impl TapeTransport for ObservedDrive {
     fn execute_no_data(&self, cdb: &[u8], ms: u32) -> Result<ScsiResult> {
         self.check_path()?;
+        if self.trace_ranges {
+            self.reads.range_commands.lock().unwrap().push(cdb[0]);
+        }
         self.trace_mutation_during_fdb_outage(cdb[0]);
         self.inner.execute_no_data(cdb, ms)
     }
 
     fn execute_read(&self, cdb: &[u8], buf: &mut [u8], ms: u32) -> Result<ScsiResult> {
         self.check_path()?;
+        if self.trace_ranges {
+            self.reads.range_commands.lock().unwrap().push(cdb[0]);
+        }
         let result = self.inner.execute_read(cdb, buf, ms)?;
         if self.require_overlap
             && cdb.first() == Some(&0x08)
@@ -194,6 +202,13 @@ impl TapeTransport for ObservedDrive {
 
     fn identity(&self) -> &str {
         self.inner.identity()
+    }
+
+    fn session_epoch(&self) -> Option<u64> {
+        if self.trace_ranges {
+            return self.inner.session_epoch();
+        }
+        None
     }
 }
 
@@ -462,6 +477,7 @@ fn run_drive_reads(scenario: Scenario) {
         &[],
         None,
         usize::from(!write_yield),
+        64 << 10,
     ));
     if cold {
         for drive in 0..2 {
@@ -570,6 +586,7 @@ fn run_drive_reads(scenario: Scenario) {
                         body: [b"content-0", b"content-1"][index],
                         bit: 1 << index,
                         require_overlap: scenario == Scenario::Loaded,
+                        trace_ranges: scenario == Scenario::WriteLoaded && index == 0,
                         writes: scenario.writes().then(|| (writes.clone(), id, index)),
                     };
                     drive.check_path()?;
@@ -845,6 +862,31 @@ fn run_drive_reads(scenario: Scenario) {
         assert_eq!(original["barcode"], BARCODES[0]);
         assert_eq!(original["generation"], 3);
         assert_eq!(original["version"], 1);
+        if scenario == Scenario::WriteLoaded {
+            let path = format!("/{bucket}/drive-ranges");
+            let body = vec![71; 6 << 20];
+            let headers = format!("Content-Length: {}\r\n", body.len());
+            let put = servers[&73].request_body("PUT", &path, Some(&headers), &body);
+            assert_eq!(put.0, 200);
+            let complete = servers[&73].request("GET", &path, None);
+            assert_eq!(complete.2, body);
+            let first = servers[&73].request("GET", &path, Some("Range: bytes=0-2097151\r\n"));
+            assert_eq!(first.0, 206);
+            assert_eq!(first.2, body[..2 << 20]);
+            let start = reads.range_commands.lock().unwrap().len();
+            let second =
+                servers[&73].request("GET", &path, Some("Range: bytes=2097152-4194303\r\n"));
+            assert_eq!(second.0, 206);
+            assert_eq!(second.2, body[2 << 20..4 << 20]);
+            let trace = reads.range_commands.lock().unwrap()[start..].to_vec();
+            assert_eq!(trace.iter().filter(|op| **op == 0x08).count(), 32);
+            assert!(trace.contains(&0x34));
+            assert!(
+                trace
+                    .iter()
+                    .all(|op| !matches!(op, 0x01 | 0x11 | 0x1b | 0x92 | 0xa5))
+            );
+        }
         if let Some(fdb) = isolated_fdb.as_ref() {
             let response = servers[&73].request_body_raw_headers(
                 "PUT",
@@ -1218,6 +1260,9 @@ fn run_drive_reads(scenario: Scenario) {
             }
         }
     } else if scenario == Scenario::Cold {
+        assert_eq!(get(0, Some("If-Match: \"stale\"\r\n")).0, 412);
+        assert_eq!(get(0, Some("Range: bytes=200-\r\n")).0, 416);
+        assert!(changer.moves.lock().unwrap().is_empty());
         std::thread::scope(|scope| {
             scope.spawn(|| expect_body(0));
             scope.spawn(|| expect_body(1));

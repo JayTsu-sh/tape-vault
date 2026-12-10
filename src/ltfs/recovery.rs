@@ -751,8 +751,30 @@ pub(crate) fn verify_dp_ip_head_with_evidence(
     if dp.generation != expected.generation || dp.self_location != expected.location {
         return Err(TapeError::Ltfs("DP Full 索引身份与 FDB 记录不符".into()));
     }
+    let ip_generation = verify_full_ip_view(drive, label, budget, &dp, &comparison, ip_data)?;
+    Ok(VerifiedDpIpHead {
+        ip_generation,
+        predecessors: Vec::new(),
+        full_dp_eod: Some(dp_eod),
+        empty_unlocked: comparison.empty_dp()?
+            && dp
+                .volume_lock_state
+                .as_deref()
+                .is_none_or(|s| s == "unlocked"),
+    })
+}
+
+#[cfg(feature = "fdb")]
+fn verify_full_ip_view(
+    drive: &TapeDrive<'_>,
+    label: &LtfsLabel,
+    budget: &RecoveryBudget,
+    dp: &LtfsIndex,
+    comparison: &super::index_equivalence::FullIndexComparison,
+    ip_data: bool,
+) -> Result<Option<u64>> {
     comparison.validate_highest_uid(false, dp.highest_file_uid)?;
-    let ip = scan_ip_not_ahead(drive, label, expected.generation, budget, |entry| {
+    let ip = scan_ip_not_ahead(drive, label, dp.generation, budget, |entry| {
         comparison.record(true, entry)
     })?;
     if ip.is_none() && ip_data {
@@ -764,11 +786,11 @@ pub(crate) fn verify_dp_ip_head_with_evidence(
         comparison.validate_highest_uid(true, ip.highest_file_uid)?;
     }
     if let Some(ip) = &ip
-        && ip.generation == expected.generation
+        && ip.generation == dp.generation
     {
         if ip.previous_location != Some(dp.self_location)
             || ip.previous_incremental_location.is_some()
-            || !same_streamed_logical_header(&dp, ip)
+            || !same_streamed_logical_header(dp, ip)
         {
             return Err(TapeError::RecoveryRestricted {
                 reason: "同代 DP/IP Full 索引头或根目录属性不一致".into(),
@@ -776,16 +798,7 @@ pub(crate) fn verify_dp_ip_head_with_evidence(
         }
         comparison.require_equal()?;
     }
-    Ok(VerifiedDpIpHead {
-        ip_generation: ip.map(|index| index.generation),
-        predecessors: Vec::new(),
-        full_dp_eod: Some(dp_eod),
-        empty_unlocked: comparison.empty_dp()?
-            && dp
-                .volume_lock_state
-                .as_deref()
-                .is_none_or(|s| s == "unlocked"),
-    })
+    Ok(ip.map(|index| index.generation))
 }
 
 #[cfg(feature = "fdb")]

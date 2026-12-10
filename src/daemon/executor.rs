@@ -262,6 +262,14 @@ pub enum ExecRequest {
         target: LoadedRead,
         reply: Sender<std::result::Result<std::fs::File, ReadError>>,
     },
+    #[cfg(feature = "fdb")]
+    FdbReadRange {
+        path: String,
+        pool: uuid::Uuid,
+        owner: Option<(u64, uuid::Uuid)>,
+        request: super::fdb_read::range::RangeRequest,
+        output: super::fdb_read::range::RangeOutput,
+    },
     /// 已解析的池/驱动作用域，内部请求只能是 Read、ReadTo 或 Sync。
     Scoped {
         pool: String,
@@ -672,6 +680,10 @@ pub fn run(
                 | ExecRequest::WriteLoadedDrive { reply, .. },
             ) => {
                 let _ = reply.send(Err(ReadError::Busy("需要驱动器级写入执行器".into())));
+            }
+            #[cfg(feature = "fdb")]
+            Ok(ExecRequest::FdbReadRange { output, .. }) => {
+                output.complete(Err(ReadError::Failed("范围读取需要 FDB 执行器".into())));
             }
             #[cfg(feature = "fdb")]
             Ok(ExecRequest::LibraryHandoff { reply, .. }) => {
@@ -1503,7 +1515,10 @@ fn run_fdb_owner_inner(
         }
         if !matches!(
             request,
-            ExecRequest::Read { .. } | ExecRequest::ReadTo { .. } | ExecRequest::Work
+            ExecRequest::Read { .. }
+                | ExecRequest::ReadTo { .. }
+                | ExecRequest::FdbReadRange { .. }
+                | ExecRequest::Work
         ) && let Some(owner) = active.as_mut()
         {
             owner.fdb_read_session = None;
@@ -1512,6 +1527,90 @@ fn run_fdb_owner_inner(
             ExecRequest::ClaimLoadedWriter { reply, .. }
             | ExecRequest::WriteLoadedDrive { reply, .. } => {
                 let _ = reply.send(Err(ReadError::Busy("需要驱动器级写入执行器".into())));
+            }
+            ExecRequest::FdbReadRange {
+                path,
+                pool,
+                owner: None,
+                request,
+                output,
+            } => {
+                let mut read = (request, output);
+                let mut previous_activity = None;
+                loop {
+                    let (request, output) = read;
+                    let result = match active.as_mut().filter(|owner| owner.serving) {
+                        Some(owner) => runtime.block_on(read_fdb_result(
+                            owner,
+                            permission.as_deref(),
+                            &control,
+                            &status,
+                            fdb_loading::ReadSelection::Path(&path),
+                            Some(pool),
+                            Some((request, &output)),
+                        )),
+                        None => Err(ReadError::Busy("FDB owner 当前不在服务".into())),
+                    };
+                    let first = previous_activity.take().is_none();
+                    let (body, activity) = match result {
+                        Ok((FdbReadBody::Range(bytes), activity)) => (bytes, activity),
+                        Ok((FdbReadBody::File(_), _)) => {
+                            unreachable!("range request returned whole file")
+                        }
+                        Err(error) => {
+                            if let ReadError::Lost(reason) = &error {
+                                files.close_all(reason);
+                                if let Some(owner) = active.take() {
+                                    if let Some(permit) = permission.as_ref() {
+                                        permit.close(owner.round);
+                                    }
+                                    let _ = tx.send(ExecEvent::Lost {
+                                        round: owner.round,
+                                        reason: reason.clone(),
+                                    });
+                                }
+                            }
+                            output.complete(Err(error));
+                            break;
+                        }
+                    };
+                    let can_continue = first
+                        && body.is_some()
+                        && output.can_complete_without_waiting()
+                        && request
+                            .end
+                            .is_multiple_of(crate::managed_catalog::RANGE_CHUNK_BYTES);
+                    if !can_continue {
+                        drop(activity);
+                        output.complete(Ok(body));
+                        break;
+                    }
+                    output.complete(Ok(body));
+                    // Keep the acknowledged busy claim for at most one adjacent
+                    // GET. The next read still enters its own activity guard.
+                    match rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(ExecRequest::FdbReadRange {
+                            path: next_path,
+                            pool: next_pool,
+                            owner: None,
+                            request: next,
+                            output,
+                        }) if next_path == path && next_pool == pool && next.continues(request) => {
+                            previous_activity = Some(activity);
+                            read = (next, output);
+                        }
+                        Ok(other) => {
+                            deferred_request = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            ExecRequest::FdbReadRange { output, .. } => {
+                output.complete(Err(ReadError::Failed(
+                    "范围读取的驱动器执行模式已变化".into(),
+                )));
             }
             ExecRequest::ReadLoadedDrive { reply, .. } => {
                 let _ = reply.send(Err(ReadError::Failed(
@@ -1765,6 +1864,11 @@ fn run_fdb_owner_inner(
                         ActiveOwnerOutcome::Stale => {
                             return Err(TapeError::Catalog("FDB owner 已由更新轮次持有".into()));
                         }
+                    }
+                    for device in owner.devices.iter().filter(|d| d.kind == DeviceKind::Drive) {
+                        reservation::verify_holder(device.dev.as_ref(), owner.key)?;
+                        TapeDrive::new(device.dev.as_ref()).restore_variable_blocks()?;
+                        reservation::verify_holder(device.dev.as_ref(), owner.key)?;
                     }
                     if reload.is_some() {
                         // 外部应用可能改写了卷。此轮仅发布库存，卷读写按既有索引证明逐个核验。
@@ -2655,11 +2759,43 @@ async fn read_fdb_selected(
     selection: fdb_loading::ReadSelection<'_>,
     pool: Option<uuid::Uuid>,
 ) -> std::result::Result<std::fs::File, ReadError> {
+    let (body, _activity) =
+        read_fdb_result(owner, permission, control, status, selection, pool, None).await?;
+    match body {
+        FdbReadBody::File(file) => Ok(file),
+        FdbReadBody::Range(_) => unreachable!("whole read returned range"),
+    }
+}
+
+#[cfg(feature = "fdb")]
+enum FdbReadBody {
+    File(std::fs::File),
+    Range(Option<bytes::Bytes>),
+}
+
+#[cfg(feature = "fdb")]
+async fn read_fdb_result<'p>(
+    owner: &mut Active,
+    permission: Option<&'p Permission>,
+    control: &FdbOwnerControl,
+    status: &SharedStatus,
+    selection: fdb_loading::ReadSelection<'_>,
+    pool: Option<uuid::Uuid>,
+    range: Option<(
+        super::fdb_read::range::RangeRequest,
+        &super::fdb_read::range::RangeOutput,
+    )>,
+) -> std::result::Result<(FdbReadBody, super::permission::DeviceActivityGuard<'p>), ReadError> {
+    if let Some((_, output)) = range {
+        output
+            .check_live()
+            .map_err(|error| ReadError::Failed(error.to_string()))?;
+    }
     owner.write_session = None;
     let mut read_session = owner.fdb_read_session.take();
     let lost = |error: TapeError| ReadError::Lost(format!("FDB owner 读取失败: {error}"));
     let permit = permission.ok_or_else(|| ReadError::Lost("FDB owner 缺少多数派许可".into()))?;
-    let _activity = permit.begin_device_activity(owner.round).map_err(lost)?;
+    let activity = permit.begin_device_activity(owner.round).map_err(lost)?;
     let source = selection
         .resolve(control, owner.round)
         .await
@@ -2695,13 +2831,23 @@ async fn read_fdb_selected(
     if pool.is_some_and(|pool| pool != source.placement().pool_id) {
         return Err(ReadError::Failed("FDB 文件不属于请求的池".into()));
     }
-    let drive = match selection {
+    if let Some((_, output)) = range {
+        output
+            .check_live()
+            .map_err(|error| ReadError::Failed(error.to_string()))?;
+    }
+    let fdb_loading::SelectedDrive {
+        drive,
+        mounted_label,
+    } = match selection {
         fdb_loading::ReadSelection::Path(path) => {
             fdb_loading::select(owner, permit, control, status, path, &source).await?
         }
-        fdb_loading::ReadSelection::Replica(replica) => {
-            fdb_loading::select_replica(owner, permit, control, status, replica, &source).await?
-        }
+        fdb_loading::ReadSelection::Replica(replica) => fdb_loading::SelectedDrive {
+            drive: fdb_loading::select_replica(owner, permit, control, status, replica, &source)
+                .await?,
+            mounted_label: None,
+        },
     };
     let tracked = fdb_monitor::Tracked::new(owner.devices[drive].dev.as_ref(), "read");
     let reader = super::fdb_read::ActiveMediaReader {
@@ -2713,27 +2859,37 @@ async fn read_fdb_selected(
         permission: permit,
         storage: control.storage,
     };
-    let result = match selection {
-        fdb_loading::ReadSelection::Path(path) => {
-            reader
-                .read_with_session(
-                    path.as_bytes(),
-                    pool,
-                    &owner.files.extent_cache_dir(),
-                    owner.files.spool_dir(),
-                    &mut read_session,
-                )
-                .await
-        }
-        fdb_loading::ReadSelection::Replica(replica) => {
-            reader
-                .read_replica(
-                    replica,
-                    &owner.files.extent_cache_dir(),
-                    owner.files.spool_dir(),
-                )
-                .await
-        }
+    let result = match (selection, range) {
+        (fdb_loading::ReadSelection::Path(path), Some((request, output))) => reader
+            .read_range_with_session(
+                path.as_bytes(),
+                pool.expect("range pool"),
+                None,
+                owner.files.spool_dir(),
+                (&mut read_session, mounted_label),
+                (request, output),
+            )
+            .await
+            .map(|result| result.map(|(head, bytes)| (head, FdbReadBody::Range(Some(bytes))))),
+        (fdb_loading::ReadSelection::Path(path), None) => reader
+            .read_with_session(
+                path.as_bytes(),
+                pool,
+                &owner.files.extent_cache_dir(),
+                owner.files.spool_dir(),
+                (&mut read_session, mounted_label),
+            )
+            .await
+            .map(|result| result.map(|read| (read.verified_head, FdbReadBody::File(read.file)))),
+        (fdb_loading::ReadSelection::Replica(replica), None) => reader
+            .read_replica(
+                replica,
+                &owner.files.extent_cache_dir(),
+                owner.files.spool_dir(),
+            )
+            .await
+            .map(|result| result.map(|read| (read.verified_head, FdbReadBody::File(read.file)))),
+        _ => unreachable!("range request selected a replica"),
     };
     if result.is_err() {
         fdb_monitor::io_error(
@@ -2756,13 +2912,27 @@ async fn read_fdb_selected(
                 TapeError::MediaUnavailable { barcode } => {
                     ReadError::Busy(format!("磁带 {barcode} 离线或在黑名单中"))
                 }
+                error @ TapeError::Io(_) if matches!(&error, TapeError::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe) => {
+                    ReadError::Failed(error.to_string())
+                }
                 error @ TapeError::ReadIntegrity(_) => ReadError::Failed(error.to_string()),
                 error => lost(error),
             },
-        )?
-        .ok_or_else(|| ReadError::Failed("FDB 文件在读取前已消失".into()))?;
-    for device in &owner.devices {
-        reservation::verify_holder(device.dev.as_ref(), owner.key).map_err(lost)?;
+        )?;
+    let Some((verified_head, body)) = result else {
+        owner.fdb_read_session = read_session;
+        if range.is_some() {
+            return Ok((FdbReadBody::Range(None), activity));
+        }
+        return Err(ReadError::Failed("FDB 文件在读取前已消失".into()));
+    };
+    for (index, device) in owner.devices.iter().enumerate() {
+        if index == drive && range.is_some() {
+            reservation::verify_holder_without_ua_retry(device.dev.as_ref(), owner.key)
+                .map_err(lost)?;
+        } else {
+            reservation::verify_holder(device.dev.as_ref(), owner.key).map_err(lost)?;
+        }
     }
     if control
         .catalog
@@ -2791,12 +2961,12 @@ async fn read_fdb_selected(
         owner,
         control,
         &source.placement().barcode,
-        result.verified_head,
+        verified_head,
         false,
     )
     .await?;
     owner.fdb_read_session = read_session;
-    Ok(result.file)
+    Ok((body, activity))
 }
 
 /// 只交换卷会话，设备句柄和机械手始终归本库 owner。

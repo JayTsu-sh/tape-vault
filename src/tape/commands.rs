@@ -21,6 +21,20 @@ const REPORT_DENSITY_BUF_LEN: usize = 1024;
 const DIAG_RESULT_BUF_LEN: usize = 4 * 1024;
 /// READ(6) / WRITE(6) transfer length 最大值（CDB 字段 24-bit）。
 pub(crate) const SCSI_6_TRANSFER_MAX: usize = 0xFF_FFFF;
+#[cfg(feature = "fdb")]
+pub(crate) const BATCH_RECORD_BYTES: usize = 512 << 10;
+#[cfg(feature = "fdb")]
+pub(crate) const BATCH_RECORDS: usize = 4;
+
+#[cfg(feature = "fdb")]
+pub(crate) fn block_mode_rejected(error: &TapeError) -> bool {
+    matches!(
+        error,
+        TapeError::ScsiCommand { status: 2, sense_key: 5, asc, ascq: 0, sense: Some(sense) }
+            if matches!(asc, 0x20 | 0x24 | 0x26)
+                && sense.current_condition() == Some((5, *asc, 0))
+    )
+}
 
 /// 校验 SPACE(6) 的 24-bit 有符号 count 范围。
 fn ensure_space_count(count: i32) -> Result<()> {
@@ -66,16 +80,21 @@ impl<'a> TapeDrive<'a> {
     /// UNIT ATTENTION (0x06)，该 sense 把 pending 状态清 0 后设备即可用；
     /// 因此收到 UA 后重发一次 TUR 再判定 ready 状态。
     pub fn test_unit_ready(&self) -> Result<bool> {
-        let cdb_bytes = cdb::test_unit_ready();
-        match retry_unit_attention("TEST UNIT READY", || {
-            self.device.execute_no_data(&cdb_bytes, 10_000)
-        }) {
-            Ok(_) => Ok(true),
+        match self.test_unit_ready_with_sense() {
+            Ok(()) => Ok(true),
             Err(TapeError::ScsiCommand {
                 sense_key: 0x02, ..
             }) => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    pub(crate) fn test_unit_ready_with_sense(&self) -> Result<()> {
+        let cdb_bytes = cdb::test_unit_ready();
+        retry_unit_attention("TEST UNIT READY", || {
+            self.device.execute_no_data(&cdb_bytes, 10_000)
+        })?;
+        Ok(())
     }
 
     /// REWIND: 倒带到 BOT
@@ -272,6 +291,150 @@ impl<'a> TapeDrive<'a> {
             n, result.transferred, result.duration_ms
         );
         Ok(n)
+    }
+
+    /// MODE SENSE(10) short sequential-access block descriptor. IBM LTO
+    /// reports it first, even when the allocation truncates the mode pages.
+    #[cfg(feature = "fdb")]
+    fn block_mode(&self) -> Result<Option<(u8, usize)>> {
+        let mut data = [0; 16];
+        let cdb = cdb::mode_sense_10(0x3f, 16);
+        let result = match retry_unit_attention("读取驱动器块模式", || {
+            self.device.execute_read(&cdb, &mut data, 30_000)
+        }) {
+            Err(error) if block_mode_rejected(&error) => return Ok(None),
+            result => result?,
+        };
+        if result.status != 0 || result.transferred < 8 {
+            return Err(TapeError::InvalidResponse {
+                expected: 8,
+                actual: result.transferred,
+            });
+        }
+        if data[6..8] == [0, 0] {
+            return Ok(None);
+        }
+        let declared = 2 + usize::from(u16::from_be_bytes([data[0], data[1]]));
+        if result.transferred != 16 || declared < 16 || data[4] & 1 != 0 || data[6..8] != [0, 8] {
+            return Err(TapeError::NotReady("驱动器块描述符不可确认".into()));
+        }
+        let len = u32::from_be_bytes([0, data[13], data[14], data[15]]) as usize;
+        Ok(Some((data[3] & 0x7f, len)))
+    }
+
+    #[cfg(feature = "fdb")]
+    fn select_block_mode(&self, header: u8, size: usize) -> Result<Option<(u8, usize)>> {
+        let mut parameters = [0; 16];
+        parameters[3] = header;
+        parameters[7] = 8;
+        parameters[13..].copy_from_slice(&(size as u32).to_be_bytes()[1..]);
+        self.mode_select(&parameters, false)?;
+        self.block_mode()
+    }
+
+    /// A previous owner may have lost access between selection and restore.
+    /// Call only after fencing a drive, before doing any data I/O.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn restore_variable_blocks(&self) -> Result<()> {
+        if let Some((header, size)) = self.block_mode()?
+            && size != 0
+        {
+            self.require_variable_blocks(header)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "fdb")]
+    fn require_variable_blocks(&self, header: u8) -> Result<()> {
+        if self.select_block_mode(header, 0)? != Some((header, 0)) {
+            return Err(TapeError::NotReady(
+                "恢复驱动器变长块模式未获回读确认".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) fn with_fixed_batches<T>(
+        &self,
+        read: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        let Some((header, size)) = self.block_mode()? else {
+            return Ok(None);
+        };
+        if size != 0 {
+            return Err(TapeError::NotReady("读取前的驱动器变长块模式未确认".into()));
+        }
+        let selected = self.select_block_mode(header, BATCH_RECORD_BYTES);
+        if matches!(&selected, Ok(Some((observed_header, 0))) if *observed_header == header) {
+            return Ok(None);
+        }
+        if selected.as_ref().is_err_and(block_mode_rejected)
+            && self.block_mode()? == Some((header, 0))
+        {
+            return Ok(None);
+        }
+        let result = selected.and_then(|selected| {
+            if selected != Some((header, BATCH_RECORD_BYTES)) {
+                return Err(TapeError::NotReady("驱动器固定块模式未获回读确认".into()));
+            }
+            read().map(Some)
+        });
+        if let Err(restore) = self.require_variable_blocks(header) {
+            // A failed/latched guard cannot authorize restoration. The next
+            // fenced owner must inspect the actual mode before data I/O.
+            return Err(TapeError::NotReady(format!(
+                "驱动器块模式需接管核验: {restore}，原读取错误: {:?}",
+                result.as_ref().err()
+            )));
+        }
+        result
+    }
+
+    /// READ(6) FIXED=1 and SILI=0. Transfer length is a record count.
+    /// False means a complete current ILI, so the caller may re-position.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn read_fixed_batch(&self, buf: &mut [u8]) -> Result<bool> {
+        if buf.len() != BATCH_RECORD_BYTES * BATCH_RECORDS {
+            return Err(TapeError::Refused {
+                reason: "固定块 READ 必须提供四条记录的缓冲".into(),
+            });
+        }
+        let cdb = cdb::read_6(true, BATCH_RECORDS as u32);
+        let result = self.device.execute_read(&cdb, buf, 120_000)?;
+        let sense = result.sense;
+        if result.status == 0
+            && !sense.ili
+            && !sense.filemark
+            && !sense.eom
+            && result.transferred == buf.len()
+        {
+            return Ok(true);
+        }
+        if result.status == 2
+            && sense.ili
+            && !sense.filemark
+            && !sense.eom
+            && sense.current_condition() == Some((0, 0, 0))
+            && sense
+                .information
+                .is_some_and(|n| (1..=BATCH_RECORDS as i32).contains(&n))
+        {
+            return Ok(false);
+        }
+        if result.status == 0 {
+            return Err(TapeError::InvalidResponse {
+                expected: buf.len(),
+                actual: result.transferred,
+            });
+        }
+        Err(TapeError::ScsiCommand {
+            status: result.status,
+            sense_key: sense.sense_key,
+            asc: sense.asc,
+            ascq: sense.ascq,
+            sense: Some(Box::new(sense)),
+        })
     }
 
     /// WRITE FILEMARKS: 写入文件标记
@@ -727,6 +890,98 @@ fn short_position_matches(buf: &[u8; 20], partition: u8, block: u64) -> bool {
         && buf[1] == partition
         && block <= u64::from(u32::MAX)
         && u64::from(u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]])) == block
+}
+
+#[cfg(all(test, feature = "fdb"))]
+mod block_mode_tests {
+    use super::*;
+    use crate::scsi::sim::{Fault, FaultAction, SimCartridge, SimLibrary};
+
+    #[test]
+    fn fixed_read_accepts_four_records_and_reports_a_confirmed_short_record() {
+        let lib = SimLibrary::new(1, 2, 1);
+        lib.insert_cartridge(SimCartridge::blank("BATCH0L8", 64 << 20), 0)
+            .unwrap();
+        lib.load_into_drive("BATCH0L8", 0).unwrap();
+        let device = lib.drive(0);
+        let drive = TapeDrive::new(&device);
+        for byte in 0..6 {
+            assert_eq!(
+                drive.write_block(&vec![byte; BATCH_RECORD_BYTES]).unwrap(),
+                BATCH_RECORD_BYTES
+            );
+        }
+        drive.write_block(b"short").unwrap();
+        drive.locate(0, 0, true).unwrap();
+        let mut data = vec![0xff; BATCH_RECORD_BYTES * BATCH_RECORDS];
+        assert_eq!(
+            drive
+                .with_fixed_batches(|| drive.read_fixed_batch(&mut data))
+                .unwrap(),
+            Some(true)
+        );
+        for (byte, record) in data.as_chunks::<BATCH_RECORD_BYTES>().0.iter().enumerate() {
+            assert!(record.iter().all(|b| *b == byte as u8));
+        }
+        assert!(drive.position_matches(0, 4).unwrap());
+        assert_eq!(
+            drive
+                .with_fixed_batches(|| drive.read_fixed_batch(&mut data))
+                .unwrap(),
+            Some(false)
+        );
+        assert!(drive.position_matches(0, 7).unwrap());
+        assert_eq!(drive.block_mode().unwrap(), Some((16, 0)));
+        drive.locate(0, 6, true).unwrap();
+        assert_eq!(
+            drive.read_block(&mut data[..BATCH_RECORD_BYTES]).unwrap(),
+            5
+        );
+        assert_eq!(&data[..5], b"short");
+    }
+
+    #[test]
+    fn a_fresh_drive_handle_can_restore_an_unsettled_mode() {
+        let lib = SimLibrary::new(1, 2, 1);
+        let device = lib.drive(0);
+        let drive = TapeDrive::new(&device);
+        device.inject(Fault {
+            opcode: cdb::opcode::MODE_SELECT_10,
+            after: 1,
+            remaining: 1,
+            action: FaultAction::HostError(7),
+        });
+        let result = drive.with_fixed_batches(|| Ok(()));
+        assert!(matches!(result, Err(TapeError::NotReady(_))));
+        let replacement = lib.drive(0);
+        let replacement = TapeDrive::new(&replacement);
+        assert_eq!(
+            replacement.block_mode().unwrap(),
+            Some((16, BATCH_RECORD_BYTES))
+        );
+        replacement.restore_variable_blocks().unwrap();
+        assert_eq!(replacement.block_mode().unwrap(), Some((16, 0)));
+    }
+
+    #[test]
+    fn a_definite_mode_select_rejection_leaves_variable_reads_available() {
+        let lib = SimLibrary::new(1, 2, 1);
+        let device = lib.drive(0);
+        let drive = TapeDrive::new(&device);
+        device.inject(Fault {
+            opcode: cdb::opcode::MODE_SELECT_10,
+            after: 0,
+            remaining: 1,
+            action: FaultAction::CheckCondition {
+                sense_key: 5,
+                asc: 0x26,
+                ascq: 0,
+            },
+        });
+        let result = drive.with_fixed_batches(|| -> Result<()> { panic!("invalid fixed mode") });
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(drive.block_mode().unwrap(), Some((16, 0)));
+    }
 }
 
 #[cfg(test)]

@@ -531,7 +531,20 @@ pub(crate) fn capture_current_read_index(
             .index_scratch
             .max_bytes
             .saturating_sub(replay.reserved_bytes());
-        verify_dp_ip_head_with_evidence(drive, label, construct, &remaining)?.predecessors
+        // The captured DP already ended at the observed EOD and provided the
+        // raw construct digest. Populate the same comparison from its nodes.
+        let comparison =
+            crate::ltfs::index_equivalence::FullIndexComparison::new(&remaining.index_scratch)?;
+        replay.for_each_payload(|entry| comparison.record(false, entry))?;
+        verify_full_ip_view(
+            drive,
+            label,
+            &remaining,
+            &head,
+            &comparison,
+            replay.references_index_partition(),
+        )?;
+        Vec::new()
     };
     Ok(CapturedReadIndex {
         construct,

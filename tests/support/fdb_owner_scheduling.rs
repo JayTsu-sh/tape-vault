@@ -93,6 +93,164 @@ fn automatic_load_checkpoint_survives_owner_restart_without_refencing_or_reissue
     }
 }
 
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；模拟冷读 TUR/LOAD，不访问实际设备"]
+fn cold_owner_read_waits_for_drive_that_is_becoming_ready() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let f = rt.block_on(fixture(&cluster));
+    let owner = Owner::start(&f, 12, json!({}));
+    *owner.range_proof_faults.cold_read_tur.lock().unwrap() = [(2, 1)].into();
+
+    owner.expect(0);
+
+    let trace = owner.trace.lock().unwrap().clone();
+    let move_in = trace.iter().position(|c| c[0] == 0xa5).unwrap();
+    let readiness = &trace[move_in + 1..];
+    let first_tur = readiness.iter().position(|c| c[0] == 0x00).unwrap();
+    assert_eq!(
+        readiness[..first_tur]
+            .iter()
+            .filter(|c| c[0] == 0xb8)
+            .count(),
+        1,
+        "首次 TUR 前只需用一次库存确认原 MOVE"
+    );
+    assert!(readiness.iter().filter(|c| c[0] == 0x00).count() >= 2);
+    assert!(!readiness.iter().any(|c| c[0] == 0x1b && c[4] & 1 != 0));
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；模拟冷读 MOVE 回执丢失，不访问实际设备"]
+fn cold_owner_read_waits_for_move_confirmation_after_lost_reply() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let f = rt.block_on(fixture(&cluster));
+    let owner = Owner::start(&f, 12, json!({}));
+    owner
+        .range_proof_faults
+        .error_after_move
+        .store(true, Ordering::SeqCst);
+
+    assert!(matches!(owner.read(0), Err(ReadError::Lost(_))));
+    let trace = owner.trace.lock().unwrap().clone();
+    let moved = trace.iter().position(|c| c[0] == 0xa5).unwrap();
+    assert!(
+        !trace[moved + 1..]
+            .iter()
+            .any(|c| matches!(c[0], 0x00 | 0x08))
+    );
+    assert!(
+        rt.block_on(f.catalog.automatic_media_pending(&f.serial, f.route, 12))
+            .unwrap()
+            .is_some()
+    );
+    drop(owner);
+
+    let recovered = Owner::start(&f, 13, json!({}));
+    recovered.expect(0);
+    assert_eq!(recovered.moves(), 0, "接管只确认原 MOVE 的位置");
+    assert!(
+        rt.block_on(f.catalog.automatic_media_pending(&f.serial, f.route, 13))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；模拟冷读 LOAD 回执与执行权，不访问实际设备"]
+fn cold_owner_read_issues_load_only_after_verified_initialization_need() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for (state, expected_loads) in [((2, 2), 1), ((2, 3), 0), ((6, 0), 0)] {
+        let f = rt.block_on(fixture(&cluster));
+        let owner = Owner::start(&f, 12, json!({}));
+        *owner.range_proof_faults.cold_read_tur.lock().unwrap() = [(2, 1), state].into();
+        owner
+            .range_proof_faults
+            .cold_read_load_attention
+            .store(true, Ordering::SeqCst);
+
+        match state {
+            (2, 2) => owner.expect(0),
+            (2, 3) => assert!(matches!(owner.read(0), Err(ReadError::Failed(_)))),
+            _ => assert!(matches!(owner.read(0), Err(ReadError::Lost(_)))),
+        }
+        let trace = owner.trace.lock().unwrap().clone();
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|c| c[0] == 0x1b && c[4] & 1 != 0)
+                .count(),
+            expected_loads,
+            "{state:?}"
+        );
+        if expected_loads == 1 {
+            let move_in = trace.iter().position(|c| c[0] == 0xa5).unwrap();
+            let load = trace
+                .iter()
+                .position(|c| c[0] == 0x1b && c[4] & 1 != 0)
+                .unwrap();
+            let after_move = &trace[move_in + 1..load];
+            let first_tur = after_move.iter().position(|c| c[0] == 0x00).unwrap();
+            assert!(
+                after_move[first_tur + 1..].iter().any(|c| c[0] == 0xb8),
+                "LOAD 发令前仍要重新核对库存"
+            );
+        }
+        assert!(
+            rt.block_on(f.catalog.automatic_media_pending(&f.serial, f.route, 12))
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；模拟冷读就绪超时及同驱动器重试，不访问实际设备"]
+fn cold_owner_read_returns_busy_when_drive_stays_unready_without_issuing_load() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let f = rt.block_on(fixture(&cluster));
+    let owner = Owner::start(&f, 12, json!({}));
+    owner
+        .range_proof_faults
+        .cold_read_tur
+        .lock()
+        .unwrap()
+        .extend(std::iter::repeat_n((2, 1), 256));
+
+    let result = owner.read_with_timeout(0, Duration::from_secs(50));
+    assert!(matches!(result, Err(ReadError::Busy(_))), "{result:?}");
+    owner
+        .range_proof_faults
+        .cold_read_tur
+        .lock()
+        .unwrap()
+        .clear();
+    owner.expect(0);
+
+    assert_eq!(owner.moves(), 1, "重试无需重新搬带");
+    let trace = owner.trace.lock().unwrap().clone();
+    assert!(!trace.iter().any(|c| c[0] == 0x1b && c[4] & 1 != 0));
+}
+
 enum UploadScene {
     Fresh,
     UnknownS4,
@@ -380,7 +538,7 @@ async fn fixture_with_extra_pool(
     objects: &[String],
     empty_pool: Option<Uuid>,
 ) -> Fixture {
-    fixture_with_pool_layout(cluster, objects, empty_pool, 1).await
+    fixture_with_pool_layout(cluster, objects, empty_pool, 1, 64 << 10).await
 }
 
 async fn fixture_with_pool_layout(
@@ -388,6 +546,7 @@ async fn fixture_with_pool_layout(
     objects: &[String],
     empty_pool: Option<Uuid>,
     third_tape_pool: usize,
+    block_size: u32,
 ) -> Fixture {
     let catalog = ManagedCatalog::open(Some(cluster)).unwrap();
     let namespace = Uuid::new_v4();
@@ -466,7 +625,7 @@ async fn fixture_with_pool_layout(
             &drive,
             &MkltfsOptions {
                 volume_id: format!("READ{i:02}"),
-                block_size: 64 * 1024,
+                block_size,
                 ..Default::default()
             },
         )
@@ -784,6 +943,16 @@ async fn fixture_with_pool_layout(
     }
 }
 
+#[derive(Default)]
+struct RangeProofFaults {
+    change_medium_after_read: AtomicBool,
+    change_vcr_after_read: AtomicBool,
+    hide_medium_change_token: AtomicBool,
+    cold_read_tur: Mutex<std::collections::VecDeque<(u8, u8)>>,
+    cold_read_load_attention: AtomicBool,
+    error_after_move: Arc<AtomicBool>,
+}
+
 struct Provider {
     library: SimLibrary,
     serial: String,
@@ -794,6 +963,7 @@ struct Provider {
     fail_write: Arc<AtomicBool>,
     fail_load: Arc<AtomicBool>,
     fail_load_before: Arc<AtomicBool>,
+    range_proof_faults: Arc<RangeProofFaults>,
 }
 
 struct FailVci {
@@ -804,6 +974,7 @@ struct FailVci {
     fail_write: Arc<AtomicBool>,
     fail_load: Arc<AtomicBool>,
     fail_load_before: Arc<AtomicBool>,
+    range_proof_faults: Arc<RangeProofFaults>,
 }
 impl TapeTransport for FailVci {
     fn execute_no_data(
@@ -811,6 +982,26 @@ impl TapeTransport for FailVci {
         cdb: &[u8],
         timeout: u32,
     ) -> tape_rs::error::Result<tape_rs::scsi::device::ScsiResult> {
+        if cdb[0] == 0x00
+            && self.library.loaded_barcode(0).as_deref() == Some(BARCODES[0])
+            && let Some((sense_key, ascq)) = self
+                .range_proof_faults
+                .cold_read_tur
+                .lock()
+                .unwrap()
+                .pop_front()
+        {
+            let asc = if sense_key == 2 { 0x04 } else { 0x29 };
+            return Err(tape_rs::error::TapeError::ScsiCommand {
+                status: 2,
+                sense_key,
+                asc,
+                ascq,
+                sense: Some(Box::new(tape_rs::scsi::sense::SenseInfo::from_bytes(&[
+                    0x72, sense_key, asc, ascq, 0, 0, 0, 0,
+                ]))),
+            });
+        }
         if cdb[0] == 0x1b && cdb[4] & 1 != 0 && self.fail_load.swap(false, Ordering::SeqCst) {
             if !self.fail_load_before.load(Ordering::SeqCst) {
                 self.inner.execute_no_data(cdb, timeout)?;
@@ -818,6 +1009,23 @@ impl TapeTransport for FailVci {
             return Err(tape_rs::error::TapeError::ScsiHost(3));
         }
         let result = self.inner.execute_no_data(cdb, timeout)?;
+        if cdb[0] == 0x1b
+            && cdb[4] & 1 != 0
+            && self
+                .range_proof_faults
+                .cold_read_load_attention
+                .swap(false, Ordering::SeqCst)
+        {
+            return Err(tape_rs::error::TapeError::ScsiCommand {
+                status: 2,
+                sense_key: 6,
+                asc: 0x28,
+                ascq: 0,
+                sense: Some(Box::new(tape_rs::scsi::sense::SenseInfo::from_bytes(&[
+                    0x72, 6, 0x28, 0, 0, 0, 0, 0,
+                ]))),
+            });
+        }
         if cdb[0] == 0xa5
             && self.fail_load.load(Ordering::SeqCst)
             && self.library.loaded_barcode(0).is_some()
@@ -845,7 +1053,31 @@ impl TapeTransport for FailVci {
                 ]))),
             });
         }
-        self.inner.execute_read(cdb, bytes, timeout)
+        let result = self.inner.execute_read(cdb, bytes, timeout)?;
+        if cdb[0] == 0x08
+            && self
+                .range_proof_faults
+                .change_medium_after_read
+                .swap(false, Ordering::SeqCst)
+        {
+            assert!(self.library.with_cartridge_mut(BARCODES[0], |tape| {
+                let dp = &mut tape.partitions[1];
+                dp.objects.push(tape_rs::scsi::sim::LogicalObject::Filemark);
+                dp.flushed = dp.objects.len();
+            }));
+        }
+        if cdb[0] == 0x08
+            && self
+                .range_proof_faults
+                .change_vcr_after_read
+                .swap(false, Ordering::SeqCst)
+        {
+            assert!(
+                self.library
+                    .with_cartridge_mut(BARCODES[0], |tape| tape.vcr += 1)
+            );
+        }
+        Ok(result)
     }
     fn execute_write(
         &self,
@@ -866,6 +1098,16 @@ impl TapeTransport for FailVci {
     }
     fn session_epoch(&self) -> Option<u64> {
         self.inner.session_epoch()
+    }
+    fn medium_change_token(&self) -> Option<[u8; 32]> {
+        if self
+            .range_proof_faults
+            .hide_medium_change_token
+            .load(Ordering::SeqCst)
+        {
+            return None;
+        }
+        self.inner.medium_change_token()
     }
 }
 impl DeviceProvider for Provider {
@@ -895,11 +1137,12 @@ impl DeviceProvider for Provider {
                     fail_write: self.fail_write.clone(),
                     fail_load: self.fail_load.clone(),
                     fail_load_before: self.fail_load_before.clone(),
+                    range_proof_faults: self.range_proof_faults.clone(),
                 }),
                 trace: self.trace.clone(),
                 permission: self.permission.clone(),
                 revoke_on_unload: Arc::new(AtomicBool::new(false)),
-                error_after_move: Arc::new(AtomicBool::new(false)),
+                error_after_move: self.range_proof_faults.error_after_move.clone(),
             });
         }
         Ok(devices)
@@ -976,6 +1219,7 @@ struct Owner {
     fail_write: Arc<AtomicBool>,
     fail_load: Arc<AtomicBool>,
     fail_load_before: Arc<AtomicBool>,
+    range_proof_faults: Arc<RangeProofFaults>,
 }
 impl Owner {
     // Scheduling scenes explicitly install native FDB policy before starting
@@ -1041,6 +1285,7 @@ impl Owner {
         let fail_write = Arc::new(AtomicBool::new(false));
         let fail_load = Arc::new(AtomicBool::new(false));
         let fail_load_before = Arc::new(AtomicBool::new(false));
+        let range_proof_faults = Arc::new(RangeProofFaults::default());
         let provider = Provider {
             library: f.library.clone(),
             serial: f.serial.clone(),
@@ -1051,6 +1296,7 @@ impl Owner {
             fail_write: fail_write.clone(),
             fail_load: fail_load.clone(),
             fail_load_before: fail_load_before.clone(),
+            range_proof_faults: range_proof_faults.clone(),
         };
         let control = FdbOwnerControl {
             catalog: f.catalog.clone(),
@@ -1125,9 +1371,17 @@ impl Owner {
             fail_write,
             fail_load,
             fail_load_before,
+            range_proof_faults,
         }
     }
     fn read(&self, i: usize) -> std::result::Result<Vec<u8>, ReadError> {
+        self.read_with_timeout(i, Duration::from_secs(15))
+    }
+    fn read_with_timeout(
+        &self,
+        i: usize,
+        timeout: Duration,
+    ) -> std::result::Result<Vec<u8>, ReadError> {
         let (reply, rx) = channel();
         self.tx
             .send(ExecRequest::Read {
@@ -1135,7 +1389,7 @@ impl Owner {
                 reply,
             })
             .unwrap();
-        rx.recv_timeout(Duration::from_secs(15)).unwrap()
+        rx.recv_timeout(timeout).unwrap()
     }
     fn expect(&self, i: usize) {
         assert_eq!(self.read(i).unwrap(), format!("content-{i}").into_bytes());

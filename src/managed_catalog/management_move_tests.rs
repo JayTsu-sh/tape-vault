@@ -77,10 +77,20 @@ async fn media_move_journal_keeps_original_plan_and_gate_until_confirmed() {
             .await
             .is_err()
     );
+    let before_gate = c.db.create_trx().unwrap();
+    require_readable_at(&before_gate, ns, &serial)
+        .await
+        .unwrap();
     let running = c
         .prepare_media_move(&serial, route, owner, &r, &p)
         .await
         .unwrap();
+    // Force a commit so FoundationDB checks that admission read the gate
+    // non-snapshot. A concurrent mechanical intent must invalidate it.
+    let mut marker = prefix(ns, b'Z');
+    marker.extend_from_slice(Uuid::new_v4().as_bytes());
+    before_gate.set(&marker, b"probe");
+    assert_eq!(before_gate.commit().await.unwrap_err().code(), 1020);
     assert_eq!(running["status"], "running");
     assert_eq!(running["execution"]["plan"], p.value());
     assert_eq!(running["execution"]["phase"], "prepared");

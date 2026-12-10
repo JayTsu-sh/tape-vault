@@ -110,6 +110,7 @@ struct ActiveDrive {
     owner: Option<DriveReadOwner>,
     writer: Option<u64>,
     session: Option<VolumeSession>,
+    read_session: Option<super::fdb_read::ReadSession>,
     yielded: Option<(u64, uuid::Uuid)>,
     recalled_at: Option<Instant>,
 }
@@ -162,6 +163,7 @@ impl Worker {
             owner: None,
             writer: None,
             session: None,
+            read_session: None,
             yielded: None,
             recalled_at: None,
         })
@@ -197,6 +199,8 @@ impl Worker {
             .require_drive_read_fence(&control.serial, control.route, &self.drive, active.claim)
             .await
             .map_err(catalog)?;
+        reservation::verify_holder(&active.device, active.claim.reservation())?;
+        TapeDrive::new(&active.device).restore_variable_blocks()?;
         reservation::verify_holder(&active.device, active.claim.reservation())?;
         let mask = self.densities(&active.device);
         if no_medium(&active.device)? {
@@ -729,6 +733,84 @@ impl Worker {
                         self.event(ExecEvent::Lost { round, reason });
                     }
                 }
+                ExecRequest::FdbReadRange {
+                    path,
+                    pool,
+                    owner,
+                    request,
+                    output,
+                } => {
+                    let result = (|| {
+                        output
+                            .check_live()
+                            .map_err(|error| ReadError::Failed(error.to_string()))?;
+                        runtime
+                            .block_on(
+                                self.control
+                                    .catalog
+                                    .drive_ha_admitting(&self.control.serial, self.control.route),
+                            )
+                            .map_err(|error| ReadError::Busy(error.to_string()))?;
+                        let (round, volume) = owner
+                            .ok_or_else(|| ReadError::Busy("范围读取缺少驱动器 owner".into()))?;
+                        let drive = active
+                            .as_mut()
+                            .filter(|drive| {
+                                drive.owner.as_ref().is_some_and(|owner| {
+                                    owner.claim.round == round && owner.volume == volume
+                                })
+                            })
+                            .ok_or_else(|| {
+                                ReadError::Busy("范围读取的驱动器 owner 已变化".into())
+                            })?;
+                        let permit = permission
+                            .as_deref()
+                            .filter(|p| p.allows(round, Phase::Serving))
+                            .ok_or_else(|| ReadError::Busy("目标驱动器不在服务阶段".into()))?;
+                        let _activity = permit
+                            .begin_device_activity(round)
+                            .map_err(|e| ReadError::Busy(e.to_string()))?;
+                        let expected = drive.owner.clone().expect("verified owner");
+                        let mut saved = drive.read_session.take();
+                        let result =
+                            runtime.block_on(self.reader(drive, permit).read_range_with_session(
+                                path.as_bytes(),
+                                pool,
+                                Some(&expected),
+                                self.files.spool_dir(),
+                                (&mut saved, None),
+                                (request, &output),
+                            ));
+                        drive.read_session = saved;
+                        result
+                            .map(|value| value.map(|(_, bytes)| bytes))
+                            .map_err(|error| match error {
+                                TapeError::Io(ref e)
+                                    if e.kind() == std::io::ErrorKind::BrokenPipe =>
+                                {
+                                    ReadError::Failed(error.to_string())
+                                }
+                                TapeError::ReadIntegrity(_) => ReadError::Failed(error.to_string()),
+                                TapeError::LocalCapacity { .. } | TapeError::LocalSpace { .. } => {
+                                    ReadError::Busy(error.to_string())
+                                }
+                                _ => ReadError::Lost(error.to_string()),
+                            })
+                    })();
+                    if let Err(ReadError::Lost(reason)) = &result
+                        && let Some(drive) = active.take()
+                    {
+                        let round = drive.claim.round;
+                        if let Some(permit) = permission.as_ref() {
+                            permit.close(round);
+                        }
+                        self.event(ExecEvent::Lost {
+                            round,
+                            reason: reason.clone(),
+                        });
+                    }
+                    output.complete(result);
+                }
                 ExecRequest::ReadLoadedDrive {
                     round,
                     volume,
@@ -743,11 +825,15 @@ impl Worker {
                                     .drive_ha_admitting(&self.control.serial, self.control.route),
                             )
                             .map_err(|error| ReadError::Busy(error.to_string()))?;
-                        let (drive, owner) = active
-                            .as_ref()
-                            .and_then(|a| a.owner.as_ref().map(|o| (a, o)))
-                            .filter(|(_, o)| o.claim.round == round && o.volume == volume)
+                        let drive = active
+                            .as_mut()
+                            .filter(|drive| {
+                                drive.owner.as_ref().is_some_and(|owner| {
+                                    owner.claim.round == round && owner.volume == volume
+                                })
+                            })
                             .ok_or_else(|| ReadError::Busy("目标驱动器 owner 已变化".into()))?;
+                        let owner = drive.owner.clone().expect("verified owner");
                         let permit = permission
                             .as_deref()
                             .filter(|p| p.allows(round, Phase::Serving))
@@ -755,20 +841,28 @@ impl Worker {
                         let _activity = permit
                             .begin_device_activity(round)
                             .map_err(|e| ReadError::Busy(e.to_string()))?;
+                        let mut saved = drive.read_session.take();
                         let result = runtime.block_on(async {
                             let reader = self.reader(drive, permit);
                             let spool = self.files.spool_dir();
                             match &target {
                                 LoadedRead::File { path, pool } => {
                                     reader
-                                        .read_loaded_drive(owner, path.as_bytes(), *pool, spool)
+                                        .read_loaded_with_session(
+                                            &owner,
+                                            path.as_bytes(),
+                                            *pool,
+                                            spool,
+                                            &mut saved,
+                                        )
                                         .await
                                 }
                                 LoadedRead::Replica(selection) => {
-                                    reader.read_loaded_replica(owner, selection, spool).await
+                                    reader.read_loaded_replica(&owner, selection, spool).await
                                 }
                             }
                         });
+                        drive.read_session = saved;
                         result
                             .map_err(|error| match error {
                                 TapeError::LocalCapacity { .. } | TapeError::LocalSpace { .. } => {

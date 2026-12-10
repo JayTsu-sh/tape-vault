@@ -10,7 +10,8 @@ use uuid::Uuid;
 mod attribute_objects;
 mod body_layouts;
 pub(crate) use body_layouts::{
-    BodyLayout, CommittedLayoutSource, CopyLayoutBinding, VerifiedExistingCopyLayout,
+    BodyLayout, CommittedLayoutSource, CopyLayoutBinding, RANGE_CHUNK_BYTES, RangeChecksumBuilder,
+    RangeChecksums, VerifiedExistingCopyLayout,
 };
 mod upload_receipts;
 pub use upload_receipts::{ActiveUploadReceipt, UploadReceiptOutcome};

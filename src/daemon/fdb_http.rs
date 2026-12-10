@@ -1019,12 +1019,73 @@ async fn content(
     read_content(library.clone(), path, pool, range, permit).await
 }
 
-pub(super) async fn read_content(
+pub(super) async fn read_range_content(
+    context: &Arc<HttpContext>,
+    path: &str,
+    pool: uuid::Uuid,
+    owner: Option<crate::managed_catalog::DriveReadOwner>,
+    request: super::fdb_read::range::RangeRequest,
+    total: u64,
+    permit: Arc<OwnedSemaphorePermit>,
+) -> Option<Response> {
+    use super::fdb_read::range::{RangeBody, RangeFrame, pipe};
+    let (output, mut receiver) = pipe(permit.clone(), context.wait_timeout);
+    if context
+        .exec
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .send(ExecRequest::FdbReadRange {
+            path: path.into(),
+            pool,
+            owner: owner.map(|owner| (owner.claim.round, owner.volume)),
+            request,
+            output,
+        })
+        .is_err()
+    {
+        return Some(unavailable("范围读取的设备线程已停止"));
+    }
+    let first = match tokio::time::timeout(context.wait_timeout, receiver.recv()).await {
+        Ok(Some(RangeFrame::Data(first))) => first,
+        Ok(Some(RangeFrame::Failed(error))) => return Some(unavailable(&error.to_string())),
+        Ok(Some(RangeFrame::Unsupported)) => return None,
+        Ok(None) => return Some(unavailable("范围读取未收到设备回执")),
+        Err(_) => {
+            return Some(reply(
+                StatusCode::GATEWAY_TIMEOUT,
+                json!({"error":"read_timeout"}),
+            ));
+        }
+    };
+    let len = request.end - request.start;
+    let mut response = Response::new(Body::new(RangeBody {
+        first: Some(first),
+        receiver,
+        remaining: len,
+        _permit: permit,
+    }));
+    *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+    response
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, len.into());
+    response.headers_mut().insert(
+        header::CONTENT_RANGE,
+        format!("bytes {}-{}/{total}", request.start, request.end - 1)
+            .parse()
+            .unwrap(),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    Some(response)
+}
+
+pub(super) async fn read_content<P: Send + Unpin + 'static>(
     library: Arc<HttpContext>,
     path: String,
     pool: String,
     range: Option<String>,
-    permit: OwnedSemaphorePermit,
+    permit: P,
 ) -> Response {
     let timeout = library.wait_timeout;
     // 超时或断开不取消已经执行的 CDB。阻塞任务仍持有许可直到执行器回执，
