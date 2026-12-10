@@ -22,7 +22,9 @@ FDB 是活动命名空间中的文件、池和物理副本目录权威。Raft �
 
 服务端和客户端均不要求安装 GPFS 或 IBM EE。导入直接读取 LTFS 索引并将目录、范围和原始介质来源发布到 FDB；不生成或召回 GPFS stub。`tape import -P` 指定池内逻辑目录，FUSE 挂载的是本项目提供的目录视图，不是 GPFS。具体边界见[运行时依赖约束](adr/0002-gpfs-independent-runtime.md)。
 
-构建服务端及原生初始化命令需要 `--features fdb` 和匹配的 FDB C 客户端库。Rust 客户端及 `ltfsctl` 的查询、下载和上传命令默认构建即可使用，不需要 FDB SDK。
+`tape-rs-server` 包固定启用 FoundationDB。仓库根目录的 `cargo build` 会构建服务端、运维工具和 `tape-fuse`。只构建 `ltfsd` 可运行 `cargo build --release -p tape-rs-server`，构建和运行都需要匹配的 FDB C 客户端库。
+
+在没有 FDB C 客户端库的机器上，运行 `cargo build --release -p tape-rs --bin ltfsctl` 构建 HTTP 客户端，或用 `cargo build --release -p tape-rs --lib` 构建 Rust SDK。下游 Rust 项目仍可直接依赖 `tape-rs` 包，使用 `tape_rs::client` 模块。
 
 - `--fdb-metadata-readonly`：仅 FDB 元数据查询，不启动设备执行器。
 - `--fdb-owner-readonly`：Raft/PR owner 接任和按需内容读取，可能装卸磁带。
@@ -37,7 +39,7 @@ owner 模式要求 FDB 集群文件、多库配置及客户端 HTTP 地址。S3 
 
 quiesce 关闭新目录变更，不会自动结束健康设备 owner。初始化时先正常停机完成设备释放，再运行仅控制阶段的三节点 Raft/HTTP，保持候选不可访问设备，完成 freeze 和屏障核验。本轮物理部署以临时 systemd `DevicePolicy=closed` 实现这一阶段；原生初始化后正常停止控制实例，以最终 FDB owner 单位启动并恢复设备权限。它不导出旧 SQLite 文件目录。
 
-使用固定且非 nil 的 namespace UUID：
+`ltfsctl fdb init` 直接连接 FDB，应使用 `cargo build --release -p tape-rs --features fdb --bin ltfsctl` 构建管理版。使用固定且非 nil 的 namespace UUID：
 
 ```sh
 ltfsctl -e NODE1:7401 -e NODE2:7401 -e NODE3:7401 --library SERIAL fdb init \
@@ -257,7 +259,7 @@ tape-fuse -e NODE:7401 --library SERIAL --pool POOL_UUID \
   --fdb-namespace NAMESPACE_UUID --cache-dir /path/to/private-cache /existing/mountpoint
 ```
 
-`--fdb-namespace` 显式选择 FDB 模式，要求真实带库序列号及池 UUID，与本地设备模式互斥。挂载固定 namespace，不接受读取过程中切换到另一命名空间。省略 `--fdb-journal-dir` 时强制内核只读，支持目录、普通文件、原始时间/只读属性、二进制 xattr、原生符号链接和 mmap；所有修改均拒绝。默认 `--features fuse` 客户端只通过 HTTP 访问服务，无需链接 FDB SDK。读取正文仍需要具备读取许可的服务 owner，元数据查询可以没有 owner。
+`--fdb-namespace` 显式选择 FDB 模式，要求真实带库序列号及池 UUID，与本地设备模式互斥。挂载固定 namespace，不接受读取过程中切换到另一命名空间。省略 `--fdb-journal-dir` 时强制内核只读，支持目录、普通文件、原始时间/只读属性、二进制 xattr、原生符号链接和 mmap；所有修改均拒绝。使用 `cargo build --release -p tape-fuse` 单独构建，FDB 挂载经 HTTP 访问服务，无需链接 FDB SDK。读取正文仍需要具备读取许可的服务 owner，元数据查询可以没有 owner。
 
 文件属性先获取轻量 stat 与有界原属性，只有 namespace、池、inode、逻辑版本及类型相同才组合；变化时返回 EAGAIN，不拼接另一个节点的属性。文件 stat 的 `generation` 是当前副本的原内容来源代数，元数据更新不会把它改成逻辑版本或最新 S4 代数。目录没有物理卷代数，`FileStat.generation` 为未知；缺少的代数、条码和 SHA-256 不作为虚拟 xattr 暴露，自定义同名属性不能伪造这些字段。MD5 文件按 MD5 校验，不伪装成 SHA-256。
 

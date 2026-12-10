@@ -1,0 +1,18 @@
+[package]
+name = "tape-fuse"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+tape-rs = { path = ".." }
+# fuser 通过 fusermount3 挂载，无需链接 libfuse。
+fuser = { version = "0.18", default-features = false }
+chrono.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+nix.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

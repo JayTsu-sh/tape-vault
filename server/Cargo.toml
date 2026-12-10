@@ -1,0 +1,25 @@
+[package]
+name = "tape-rs-server"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+tape-rs = { path = "..", features = ["fdb"] }
+foundationdb.workspace = true
+clap.workspace = true
+nix.workspace = true
+log.workspace = true
+env_logger.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+protobuf.workspace = true
+raft.workspace = true
+rusqlite.workspace = true
+
+[features]
+hardware-fault-tests = ["tape-rs/hardware-fault-tests"]

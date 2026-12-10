@@ -1,5 +1,5 @@
 //! tape-fuse 的逻辑层：把 FUSE 操作翻译成对 ltfsd 的请求。不依赖 fuser，可以脱离内核测试；
-//! 挂载与 inode/回复的适配在 `src/bin/tape-fuse.rs`。
+//! 挂载与 inode/回复的适配在 `fuse/src/main.rs`。
 //!
 //! 语义见研究笔记 file-contract.md（票据 05）。要点：
 //! - 写入先落到共享本地缓存文件，支持随机写、追加和任意截断；`flush`（close）把整个文件上传到 ltfsd 的暂存区，

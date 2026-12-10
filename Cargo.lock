@@ -1599,6 +1599,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bf256ce5efdfa370213c1dabab5935a12e49f2c58d15e9eac2870d3b4f27263"
 
 [[package]]
+name = "tape-fuse"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "env_logger",
+ "fuser",
+ "nix 0.29.0",
+ "serde_json",
+ "tape-rs",
+ "uuid",
+]
+
+[[package]]
 name = "tape-rs"
 version = "0.1.0"
 dependencies = [
@@ -1610,7 +1624,6 @@ dependencies = [
  "crc32fast",
  "env_logger",
  "foundationdb",
- "fuser",
  "futures-executor",
  "http-body-util",
  "httpdate",
@@ -1632,6 +1645,25 @@ dependencies = [
  "tokio",
  "tokio-util",
  "unicode-width",
+ "uuid",
+]
+
+[[package]]
+name = "tape-rs-server"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "env_logger",
+ "foundationdb",
+ "log",
+ "nix 0.29.0",
+ "protobuf",
+ "raft",
+ "rusqlite",
+ "serde_json",
+ "sha2",
+ "tape-rs",
+ "tokio",
  "uuid",
 ]
 
