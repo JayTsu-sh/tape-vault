@@ -93,7 +93,7 @@ IBM append-only 扩展模式下，普通 DP 追加不受影响，但 IP checkpoi
 先核实真实节点、介质与设备 holder。以下为参数模板，设备节点与序列号必须替换为本次库存核验值；命令的访问可能执行 PR、MOVE、LOAD 和 UNLOAD，但不会自动格式化。
 
 ```sh
-cargo build --release -p tape-rs --features fuse
+cargo build --release -p tape-rs -p tape-fuse
 # 每条命令都携带同一份显式设备参数，执行轮次由运维单调分配。
 ARGS=(--library-changer /dev/sgN --library-changer-serial CHANGER_SERIAL
       --library-drive DRIVE_SERIAL=/dev/sgM --library-state /isolated/library.sqlite

@@ -761,7 +761,7 @@ mod tests {
     mod library_support {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/support/library_fixture.rs"
+            "/../tests/support/library_fixture.rs"
         ));
     }
 

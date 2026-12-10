@@ -1,3 +1,8 @@
+# 接续更新（FUSE 客户端独立构建）
+
+- `tape-fuse` 移入独立 Cargo 包，由该包固定依赖 `fuser`。仓库根目录默认构建含 `tape-fuse`。单独构建用 `cargo build -p tape-fuse`，内核挂载测试用 `cargo test -p tape-fuse -- --ignored`。本机 B 库构建助手已改用 `--features fdb`。 [客户端构建说明](../../docs/file-client.md#文件客户端使用)
+- 单独和工作区默认构建的 `tape-fuse` 均无需链接 FDB C 库，`--help` 与拆包前一致。独立构建的 4 项单测和 7 项隔离内核挂载测试通过。工作区串行测试 1352 项通过、431 项忽略。格式、全目标全特性编译、Clippy、B 库助手的 Cargo 目标选择和 CodeGraph 检查通过，Clippy 有既有告警。验证日志位于 `/work/tmp/tape-fuse-package-8e18113`。未部署或访问真实带库。
+
 # 接续更新（服务端固定依赖 FDB，客户端独立构建）
 
 - `ltfsd` 由 `tape-rs-server` 包构建，固定启用 FDB。根目录默认同时构建两个包。无 FDB C 库时单独选择 `-p tape-rs` 可构建 Rust SDK、`ltfsctl` 和 `tape-fuse`。直连 FDB 的 `ltfsctl fdb init` 仍由 `tape-rs` 的 `fdb` 特性提供。 [构建说明](../../docs/foundationdb.md#运行模式)

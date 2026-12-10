@@ -547,7 +547,8 @@ FDB namespace 模式默认只读；显式提供 `--fdb-journal-dir` 才启用持
 修改 CLI 后，用相应版本的构建产物更新附录：
 
 ```sh
-cargo build --release --all-features --bins
+cargo build --release --bins
+cargo build --release -p tape-rs -p tape-fuse --bin ltfsctl --bin tape-fuse
 python3 tools/generate-cli-reference.py --bin-dir target/release
 ```
 

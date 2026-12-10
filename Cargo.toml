@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace]
-members = ["server"]
-default-members = [".", "server"]
+members = ["server", "fuse"]
+default-members = [".", "server", "fuse"]
 resolver = "3"
 
 [workspace.dependencies]
@@ -14,6 +14,7 @@ clap = { version = "4", features = ["derive"] }
 log = "0.4"
 env_logger = "0.11"
 uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rusqlite = { version = "0.31", features = ["bundled"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -31,7 +32,7 @@ env_logger.workspace = true
 bytes = "1"
 quick-xml = "0.36"
 uuid.workspace = true
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 serde = { version = "1", features = ["derive"] }
@@ -60,19 +61,8 @@ futures-executor = { version = "0.3", optional = true }
 # 集成测试直接查控制存储，验证日志确实被压缩过
 rusqlite.workspace = true
 
-[dependencies.fuser]
-# FUSE 适配器 tape-fuse（`--features fuse`）。不用 libfuse：挂载走 fusermount3，库本身纯 Rust
-version = "0.18"
-optional = true
-default-features = false
-
 [features]
-fuse = ["dep:fuser"]
 # 服务端包固定启用；单独构建 HTTP 客户端时无需启用。
 fdb = ["dep:foundationdb", "dep:futures-executor"]
 # 仅实验室故障验收；正常发行构建不包含设备提交暂停检查点。
 hardware-fault-tests = ["fdb"]
-
-[[bin]]
-name = "tape-fuse"
-required-features = ["fuse"]

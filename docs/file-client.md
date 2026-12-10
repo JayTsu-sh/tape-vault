@@ -70,7 +70,7 @@ ltfsctl -e HOST:7401 task show NAMESPACE:LIBRARY:EPOCH:OPERATION -l SERIAL
 ## 文件客户端使用
 
 ```bash
-cargo build -p tape-rs --bin tape-fuse --features fuse
+cargo build -p tape-fuse
 mkdir -p /tmp/tape-mount /tmp/tape-cache /var/lib/tape-client
 tape-fuse -e NODE1:7401 -e NODE2:7401 -e NODE3:7401 \
   --library SERIAL --pool POOL_UUID --fdb-namespace NAMESPACE_UUID \
@@ -103,7 +103,7 @@ tape-fuse -e NODE1:7401 -e NODE2:7401 -e NODE3:7401 \
 纯软件测试覆盖删除提交、接管、墓碑回收、删除响应丢失不重放，257 MiB 文件上传/下载逐字节校验、提交等待超时后的查询、提前文件标记拒绝短读，以及适配器的关闭/同步、随机写、多写句柄、追加、截断、目录和错误映射。可显式运行使用内存后端的内核挂载测试，不接触磁带：
 
 ```bash
-cargo test -p tape-rs --features fuse --bin tape-fuse -- --ignored
+cargo test -p tape-fuse -- --ignored
 ```
 
 2026-10-20 已在物理节点显式运行四项默认忽略用例：内核 VIP 地址生命周期、VIP 进程暂停/恢复/退出/强杀、增量 XML 导出及官方 XSD 校验、百万文件索引解析，均通过。VIP 使用隔离网络中的真实内核、HTTP 和 ARP，控制日志提交按用例模拟；本轮不访问磁带。结果、资源测量、清理核验及复用步骤见[验收摘要](../.scratch/ltfs-ha/reports/ignored-four-physical-20261020-summary.html)。默认测试的环境门控保持不变。
