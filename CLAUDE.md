@@ -145,3 +145,17 @@ Timeouts are baked into each call site (ms): INQUIRY 10s, MODE SENSE 30s, READ E
 ### Reclaim initialization recovery (2026-09-27)
 
 After migration, reclaim verifies both zero live catalog references to the source and a durable destination for every source-index path. It then proposes `TapeState=reformatting` and waits until that phase has been applied before issuing FORMAT. The phase survives Raft snapshots and takeover: the new executor may initialize the source without mounting its erased or partial labels, but must still check zero catalog references and current pool membership. Failure during this phase ends the execution round without converting the tape back to appendable. Only completion returns it to appendable. Ordinary unreadable `reclaiming` media do not receive implicit authorization to erase. `TapeReclaimed` still accepts legacy reclaiming log entries for replay compatibility. Upgrade all isolated nodes together; old binaries do not implement the new phase, so do not mix versions or roll back while it is pending.
+
+## Agent skills
+
+### Issue tracker
+
+创建、读取或更新规格和任务时使用 GitHub Issues。见 [issue tracker](docs/agents/issue-tracker.md)。
+
+### Triage labels
+
+分派或分类 Issue 时使用 [triage labels](docs/agents/triage-labels.md) 的角色映射。
+
+### Domain docs
+
+设计或修改领域行为前，读取 [domain docs](docs/agents/domain.md) 指向的词汇表和相关 ADR。
