@@ -129,6 +129,7 @@ struct DriveState {
     pos: usize,
     /// MODE SELECT page 0x11 设定、下一次 FORMAT 生效的分区数。
     pending_partitions: usize,
+    fixed_block_bytes: usize,
     densities: Vec<(u8, bool)>,
     /// 待上报的 UNIT ATTENTION (asc, ascq)：下一条非 INQUIRY 命令不执行、先返回它。
     pending_ua: Vec<(u8, u8)>,
@@ -294,6 +295,7 @@ impl SimLibrary {
                 partition: 0,
                 pos: 0,
                 pending_partitions: 1,
+                fixed_block_bytes: 0,
                 densities: vec![
                     (0x58, true),
                     (0x5a, true),
@@ -454,6 +456,7 @@ impl SimLibrary {
         d.partition = 0;
         d.pos = 0;
         d.pr = PrState::default();
+        d.fixed_block_bytes = 0;
         d.pending_ua.push((0x29, 0x00));
     }
 
@@ -473,6 +476,7 @@ impl SimLibrary {
             }
             st.drives[i].partition = 0;
             st.drives[i].pos = 0;
+            st.drives[i].fixed_block_bytes = 0;
         }
     }
 
@@ -505,7 +509,13 @@ enum Target {
 // including zero WRITE FILEMARKS (which may truncate at the current position),
 // conservatively invalidate the shared content proof. Normal READ FILEMARK/ILI
 // and confirmed unsupported read attributes do not change logical content.
-fn changes_content(cdb: &[u8]) -> bool {
+fn changes_content(cdb: &[u8], data_in: Option<&[u8]>) -> bool {
+    // The simulated block descriptor changes the drive's transfer mode only.
+    if cdb.first() == Some(&opcode::MODE_SELECT_10)
+        && data_in.is_some_and(|p| p.len() == 16 && p[6..8] == [0, 8])
+    {
+        return false;
+    }
     crate::scsi::transport::changes_session(cdb)
         && !matches!(
             cdb.first().copied(),
@@ -592,7 +602,7 @@ impl SimTransport {
         })?;
         self.log.lock().unwrap_or_else(|e| e.into_inner()).push(op);
         if let Some(action) = self.take_fault(op) {
-            if changes_content(cdb)
+            if changes_content(cdb, data_in)
                 || matches!(
                     &action,
                     FaultAction::HostError(_)
@@ -628,7 +638,7 @@ impl SimTransport {
         // One shared conservative revision covers this entire Sim library.
         // Target writes therefore invalidate a source proof too. Increment
         // while the same lock still protects the actual modeled mutation.
-        if changes_content(cdb)
+        if changes_content(cdb, data_in)
             || outcome.as_ref().is_err()
             || outcome
                 .as_ref()
@@ -1234,16 +1244,28 @@ fn drive_command(
             let Some(p) = data_in else {
                 return illegal_request();
             };
-            if p.len() >= 12 && p[8] == 0x11 {
+            if p.len() == 16 && p[6..8] == [0, 8] {
+                st.drives[idx].fixed_block_bytes = u24(&p[13..16]) as usize;
+            } else if p.len() >= 12 && p[8] == 0x11 {
                 st.drives[idx].pending_partitions = 1 + p[11] as usize;
             }
             return good(p.len());
         }
         opcode::MODE_SENSE_10 => {
-            if cdb[2] & 0x3F != 0x11 {
+            let page_code = cdb[2] & 0x3F;
+            let alloc = u16::from_be_bytes([cdb[7], cdb[8]]) as usize;
+            if page_code == 0x3f && cdb[1] & 8 == 0 {
+                let drive = &st.drives[idx];
+                let mut data = [0; 16];
+                data[1] = 14;
+                data[3] = 16;
+                data[7] = 8;
+                data[13..].copy_from_slice(&(drive.fixed_block_bytes as u32).to_be_bytes()[1..]);
+                return good(copy_out(out, &data, alloc));
+            }
+            if page_code != 0x11 {
                 return illegal_request();
             }
-            let alloc = u16::from_be_bytes([cdb[7], cdb[8]]) as usize;
             let mut v = vec![0u8; 8];
             v[0..2].copy_from_slice(&(6u16 + 16).to_be_bytes());
             if st.drives[idx]
@@ -1336,11 +1358,34 @@ fn drive_media_command(
             good(n)
         }
         opcode::READ_6 => {
-            if cdb[1] & 0x01 != 0 {
-                return illegal_request();
-            }
             let want = u24(&cdb[2..5]) as usize;
             let p = &cart.partitions[part_idx];
+            if cdb[1] & 0x01 != 0 {
+                let size = d.fixed_block_bytes;
+                let Some(buf) = out.filter(|b| want.checked_mul(size) == Some(b.len())) else {
+                    return illegal_request();
+                };
+                if size == 0 || cdb[1] & 0x02 != 0 {
+                    return illegal_request();
+                }
+                for (i, slot) in buf.chunks_exact_mut(size).enumerate() {
+                    let Some(object) = p.objects.get(d.pos) else {
+                        return check(SENSE_KEY_BLANK_CHECK, 0x00, 0x05);
+                    };
+                    let remaining = Some((want - i) as i32);
+                    d.pos += 1;
+                    match object {
+                        LogicalObject::Filemark => {
+                            return hint_flags(0, 1, 0x80, remaining, i * size);
+                        }
+                        LogicalObject::Record(data) if data.len() != size => {
+                            return hint_flags(0, 0, 0x20, remaining, i * size);
+                        }
+                        LogicalObject::Record(data) => slot.copy_from_slice(data),
+                    }
+                }
+                return good(buf.len());
+            }
             if d.pos >= p.objects.len() {
                 return check(SENSE_KEY_BLANK_CHECK, 0x00, 0x05);
             }

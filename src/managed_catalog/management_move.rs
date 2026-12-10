@@ -289,13 +289,16 @@ pub(in crate::managed_catalog) async fn require_readable_at(
     ns: Uuid,
     serial: &str,
 ) -> Result<()> {
-    reclaim::require_media_idle_at(tr, ns, serial).await?;
-    reclaim::require_layout_idle_at(tr, ns, serial).await?;
-    if pending_at(tr, ns, serial).await?.is_some()
-        || super::automatic_media::pending_at(tr, ns, serial)
-            .await?
-            .is_some()
-    {
+    // Same read version and conflict ranges. Inspect errors in admission order.
+    let (media, layout, explicit, automatic) = tokio::join!(
+        reclaim::require_media_idle_at(tr, ns, serial),
+        reclaim::require_layout_idle_at(tr, ns, serial),
+        pending_at(tr, ns, serial),
+        super::automatic_media::pending_at(tr, ns, serial),
+    );
+    media?;
+    layout?;
+    if explicit?.is_some() || automatic?.is_some() {
         return Err(CatalogError::PoolBusy);
     }
     Ok(())

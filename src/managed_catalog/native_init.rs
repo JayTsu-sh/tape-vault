@@ -306,45 +306,47 @@ pub(super) async fn active_context(
     serial: &str,
     active: ActiveLibraryRoute,
     certificate: &[u8],
-) -> Result<()> {
+) -> Result<u64> {
     let (namespace, proof) = decode(certificate)?;
+    let invalid = || CatalogError::Corrupt("原生目录激活证明或根记录不一致");
     if proof.serial != serial
         || active.route.namespace != namespace
         || active.route.revision != 1
         || active.frozen_index != proof.frozen
         || active.initial_owner_epoch != proof.frozen + 1
         || Sha256::digest(certificate)[..] != active.certificate_sha256
-        || tr.get(&routing::route_key(serial), false).await?.as_deref()
-            != Some(routing::encode_route(active.route).as_slice())
-        || tr.get(&namespace_key(namespace), false).await?.as_deref()
-            != Some(&[NamespaceState::Active as u8])
-        || tr
-            .get(&control::managed_key(namespace), false)
-            .await?
-            .as_deref()
-            != Some(&[])
-        || tr
-            .get(&control::library_key(namespace, serial), false)
-            .await?
-            .as_deref()
-            != Some(&[])
-        || tr
-            .get(&node_key(namespace, Uuid::nil()), false)
-            .await?
-            .as_deref()
-            != Some(root_value().as_slice())
     {
-        return Err(CatalogError::Corrupt("原生目录激活证明或根记录不一致"));
+        return Err(invalid());
     }
-    control::require_managed_layout(tr, namespace).await?;
-    let epoch = tr
-        .get(&owner_key(serial), false)
-        .await?
-        .ok_or(CatalogError::Incomplete)?;
+    let route_key = routing::route_key(serial);
+    let namespace_key = namespace_key(namespace);
+    let managed_key = control::managed_key(namespace);
+    let library_key = control::library_key(namespace, serial);
+    let root_key = node_key(namespace, Uuid::nil());
+    let owner_key = owner_key(serial);
+    let (route, state, managed, library, root, layout, epoch) = tokio::join!(
+        tr.get(&route_key, false),
+        tr.get(&namespace_key, false),
+        tr.get(&managed_key, false),
+        tr.get(&library_key, false),
+        tr.get(&root_key, false),
+        control::require_managed_layout(tr, namespace),
+        tr.get(&owner_key, false),
+    );
+    if route?.as_deref() != Some(routing::encode_route(active.route).as_slice())
+        || state?.as_deref() != Some(&[NamespaceState::Active as u8])
+        || managed?.as_deref() != Some(&[])
+        || library?.as_deref() != Some(&[])
+        || root?.as_deref() != Some(root_value().as_slice())
+    {
+        return Err(invalid());
+    }
+    layout?;
+    let epoch = epoch?.ok_or(CatalogError::Incomplete)?;
     if epoch.len() != 8 || read_u64(&epoch) < active.initial_owner_epoch {
         return Err(CatalogError::Corrupt("原生目录 owner epoch 无效"));
     }
-    Ok(())
+    Ok(read_u64(&epoch))
 }
 
 impl ManagedCatalog {

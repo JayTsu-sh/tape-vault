@@ -2511,7 +2511,7 @@ impl<R: Read> BlockSource for StreamBlocks<'_, R> {
 
 // ---------- 辅助函数 ----------
 
-fn partition_char_to_num(c: char, partitions: [char; 2]) -> Result<u8> {
+pub(crate) fn partition_char_to_num(c: char, partitions: [char; 2]) -> Result<u8> {
     if partitions[0] == partitions[1] {
         return Err(TapeError::Ltfs("卷标 partition 映射重复".into()));
     }

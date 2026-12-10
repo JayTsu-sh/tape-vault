@@ -557,9 +557,14 @@ impl ReadHttpServer {
                                 )
                                 .await
                                 .unwrap_or_else(|error| {
-                                    // SSE consumers may intentionally disconnect mid-response.
+                                    // SSE clients may disconnect, and a range reader
+                                    // can reject the final chunk after headers were sent.
                                     assert!(
-                                        error.is_incomplete_message() || error.is_closed(),
+                                        error.is_incomplete_message()
+                                            || error.is_closed()
+                                            || (error.is_user()
+                                                && error.to_string()
+                                                    == "error from user's Body stream"),
                                         "{error}"
                                     );
                                 });
@@ -847,6 +852,9 @@ impl TapeTransport for ScheduleTransport {
     }
     fn session_epoch(&self) -> Option<u64> {
         self.inner.session_epoch()
+    }
+    fn medium_change_token(&self) -> Option<[u8; 32]> {
+        self.inner.medium_change_token()
     }
     fn identity(&self) -> &str {
         self.inner.identity()

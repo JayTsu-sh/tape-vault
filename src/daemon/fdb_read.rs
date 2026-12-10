@@ -36,7 +36,9 @@ use crate::local_read_storage::{download_file, reclaim_cache_space, retry_after_
 
 #[path = "fdb_read_session.rs"]
 mod session;
-pub(crate) use session::ReadSession;
+pub(crate) use session::{MountedReadLabel, ReadSession};
+#[path = "fdb_read_range.rs"]
+pub(crate) mod range;
 #[path = "fdb_reclaim_raw_read.rs"]
 mod raw_reclaim;
 #[path = "fdb_reclaim_source_session.rs"]
@@ -59,7 +61,7 @@ pub struct ActiveMediaRead {
 }
 
 /// The executor must serialize access to this drive for the entire call.
-/// This reader neither loads media nor changes FDB or on-tape metadata.
+/// Reads can register derived range checksums after verifying the full body.
 pub struct ActiveMediaReader<'a> {
     pub catalog: &'a ManagedCatalog,
     pub device: &'a dyn TapeTransport,
@@ -534,6 +536,11 @@ impl ActiveMediaReader<'_> {
     }
 
     async fn check_readable(&self) -> Result<()> {
+        self.check_published_read_catalog().await?;
+        self.check_device_owner()
+    }
+
+    async fn check_published_read_catalog(&self) -> Result<()> {
         self.catalog
             .require_active_library_readable(self.serial, self.route, self.key.round())
             .await
@@ -548,13 +555,17 @@ impl ActiveMediaReader<'_> {
                 } else {
                     TapeError::Catalog(error.to_string())
                 }
-            })?;
-        self.check_device_owner()
+            })
     }
 
     async fn check_readable_for(&self, authority: ReadAuthority<'_>) -> Result<()> {
+        self.check_read_catalog_for(authority).await?;
+        self.check_device_owner()
+    }
+
+    async fn check_read_catalog_for(&self, authority: ReadAuthority<'_>) -> Result<()> {
         match authority {
-            ReadAuthority::Published => self.check_readable().await,
+            ReadAuthority::Published => self.check_published_read_catalog().await,
             ReadAuthority::LoadedDrive(owner) | ReadAuthority::RecalledDrive(owner) => {
                 if owner.claim.reservation() != self.key {
                     return Err(TapeError::NotReady("驱动器读取不属于本轮执行许可".into()));
@@ -571,12 +582,10 @@ impl ActiveMediaReader<'_> {
                             .await
                     }
                 }
-                .map_err(|error| TapeError::Catalog(error.to_string()))?;
-                self.check_device_owner()
+                .map_err(|error| TapeError::Catalog(error.to_string()))
             }
             ReadAuthority::Reclaim(parent, volume) => {
-                self.check_reclaim_read_lane(parent, volume).await?;
-                self.check_device_owner()
+                self.check_reclaim_read_lane(parent, volume).await
             }
         }
     }
@@ -1049,6 +1058,7 @@ impl ActiveMediaReader<'_> {
                 ContentDigest::Md5(_) => ReadDigest::Md5(Md5::new()),
                 ContentDigest::Sha256(_) => ReadDigest::Sha256(Sha256::new()),
             },
+            range_checksums: None,
         };
         read_extent_plan_to_writer(
             self.device,
@@ -1130,6 +1140,7 @@ struct DigestingFile {
     file: File,
     remaining: u64,
     digest: ReadDigest,
+    range_checksums: Option<crate::managed_catalog::RangeChecksumBuilder>,
 }
 
 impl Write for DigestingFile {
@@ -1142,6 +1153,13 @@ impl Write for DigestingFile {
         }
         let count = self.file.write(bytes)?;
         self.remaining -= count as u64;
+        if self
+            .range_checksums
+            .as_mut()
+            .is_some_and(|builder| !builder.record(&bytes[..count]))
+        {
+            self.range_checksums = None;
+        }
         match &mut self.digest {
             ReadDigest::Unknown => {}
             ReadDigest::Md5(hash) => hash.update(&bytes[..count]),

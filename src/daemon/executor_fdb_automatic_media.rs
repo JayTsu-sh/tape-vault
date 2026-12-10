@@ -126,10 +126,31 @@ pub(super) async fn load(
 ) -> std::result::Result<(), ReadError> {
     guard(owner, permit, control).await?;
     let scope = IoScope::Target(target);
-    if drive_io(owner, permit, control, scope, drive, |device| {
-        TapeDrive::new(device).test_unit_ready()
-    })? {
+    let read = target.read.is_some();
+    let ready = if read {
+        wait_before_read_load(owner, permit, control, scope, drive).await?
+    } else {
+        drive_io(owner, permit, control, scope, drive, |device| {
+            TapeDrive::new(device).test_unit_ready()
+        })?
+    };
+    if ready {
         return Ok(());
+    }
+    if read
+        && !checked_inventory(owner, permit, control, scope)?
+            .drives
+            .iter()
+            .any(|slot| {
+                slot.dev == drive
+                    && slot.addr == address
+                    && slot
+                        .loaded
+                        .as_ref()
+                        .is_some_and(|(barcode, _)| barcode == &target.placement.barcode)
+            })
+    {
+        return Err(lost("发 LOAD 前目标驱动器或条码已改变"));
     }
     run(
         owner,
@@ -139,12 +160,77 @@ pub(super) async fn load(
         &plan(target, owner, drive, address),
         |scope| {
             drive_io(owner, permit, control, scope, drive, |device| {
-                TapeDrive::new(device).load()?;
+                let tape = TapeDrive::new(device);
+                if read {
+                    match tape.set_threaded_once(true) {
+                        Err(TapeError::ScsiCommand {
+                            status: 2,
+                            sense: Some(sense),
+                            ..
+                        }) if sense.current_condition() == Some((6, 0x28, 0)) => {
+                            // This LOAD is already issued. Observe readiness;
+                            // confirmation checks the original inventory row.
+                        }
+                        result => result?,
+                    }
+                } else {
+                    tape.load()?;
+                }
                 wait_ready(device)
             })
         },
     )
     .await
+}
+
+async fn wait_before_read_load(
+    owner: &Active,
+    permit: &Permission,
+    control: &FdbOwnerControl,
+    scope: IoScope<'_>,
+    drive: usize,
+) -> std::result::Result<bool, ReadError> {
+    // The changer can start threading as part of MOVE. This wait precedes
+    // issuing a LOAD intent and leaves the device command timeouts in place.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    // Each TUR also performs the original owner and PR checks. Poll promptly
+    // at first, then back off while the drive continues threading.
+    let mut interval = Duration::from_millis(200);
+    let max_interval = Duration::from_millis(600);
+    loop {
+        let ready = drive_io(owner, permit, control, scope, drive, |device| {
+            Ok(TapeDrive::new(device).test_unit_ready_with_sense())
+        })?;
+        let Err(reason) = ready else {
+            return Ok(true);
+        };
+        let condition = match &reason {
+            TapeError::ScsiCommand {
+                status: 2,
+                sense: Some(sense),
+                ..
+            } => sense.current_condition(),
+            _ => None,
+        };
+        match condition {
+            // The exact cartridge is already confirmed by the changer.
+            // Some drives report no medium until it is threaded.
+            Some((2, 0x04, 0x02) | (2, 0x3a, 0x00)) => return Ok(false),
+            Some((2, 0x04, 0x01)) => {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err(ReadError::Busy(format!(
+                        "驱动器 {} 装载前仍在就绪中: {reason}",
+                        owner.devices[drive].serial
+                    )));
+                }
+                tokio::time::sleep_until((now + interval).min(deadline)).await;
+                interval = (interval * 2).min(max_interval);
+            }
+            Some((2, _, _)) => return Err(ReadError::Failed(reason.to_string())),
+            _ => return Err(lost(reason)),
+        }
+    }
 }
 pub(super) async fn move_in(
     owner: &Active,

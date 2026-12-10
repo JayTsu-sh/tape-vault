@@ -634,6 +634,7 @@ async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
                 &format!("/{pool}{}", object_path(&key)?),
                 req.headers(),
                 req.method() == "HEAD",
+                None,
                 ReadDestination::Library(round),
                 permit,
             )
@@ -995,6 +996,7 @@ fn condition_status(headers: &HeaderMap, etag: &str, modified: Option<i64>) -> S
 }
 #[derive(Clone, Copy)]
 enum ReadDestination<'a> {
+    Metadata,
     Library(u64),
     Loaded(&'a LoadedDriveReader, &'a DriveReadOwner),
 }
@@ -1002,6 +1004,11 @@ enum ReadDestination<'a> {
 impl ReadDestination<'_> {
     async fn check(self, s: &FdbS3, serial: &str) -> S3Result<()> {
         match self {
+            Self::Metadata => s
+                .catalog
+                .drive_ha_admitting(serial, s.routes[serial])
+                .await
+                .map_err(catalog_error),
             Self::Library(round) => check_owner(s, serial, round).await,
             Self::Loaded(drive, owner) => {
                 if local_round(&drive.context) != Some(owner.claim.round) {
@@ -1137,9 +1144,35 @@ async fn dispatch_loaded(
     permit: OwnedSemaphorePermit,
 ) -> S3Result<Response> {
     const EXPECTED: &str = "x-tapers-loaded-drive-round";
-    let ResolvedPath::File { copy, .. } = metadata(s, serial, pool, path).await? else {
+    let before = metadata(s, serial, pool, path).await?;
+    let ResolvedPath::File {
+        id,
+        head,
+        copy,
+        object_metadata,
+        ..
+    } = &before
+    else {
         unreachable!()
     };
+    let head_only = request.method() == "HEAD";
+    let etag = tag(s.routes[serial].route.namespace, *id, head.version);
+    let modified = object_metadata.as_ref().and_then(|meta| meta.modified);
+    let parsed = parse_get(request.headers(), &etag, modified, head.size, head_only)?;
+    if head_only || parsed.status != 200 || parsed.bounds == Some(Err(())) {
+        return get(
+            s,
+            serial,
+            pool,
+            path,
+            request.headers(),
+            head_only,
+            Some(before),
+            ReadDestination::Metadata,
+            permit,
+        )
+        .await;
+    }
     let cold = s.recalls.contains(serial)
         && request.method() == axum::http::Method::GET
         && !request.headers().contains_key("x-tapers-forwarded");
@@ -1192,24 +1225,27 @@ async fn dispatch_loaded(
         pool,
         path,
         request.headers(),
-        request.method() == "HEAD",
+        head_only,
+        Some(before),
         ReadDestination::Loaded(drive, &owner),
         permit,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn get(
-    s: &FdbS3,
-    serial: &str,
-    pool: Uuid,
-    path: &str,
-    headers: &HeaderMap,
+struct ParsedGet<'a> {
+    status: u16,
+    range: Option<&'a str>,
+    bounds: Option<Result<(u64, u64), ()>>,
+}
+
+fn parse_get<'a>(
+    headers: &'a HeaderMap,
+    etag: &str,
+    modified: Option<i64>,
+    total: u64,
     head_only: bool,
-    destination: ReadDestination<'_>,
-    permit: OwnedSemaphorePermit,
-) -> S3Result<Response> {
+) -> S3Result<ParsedGet<'a>> {
     for name in [
         header::RANGE,
         header::IF_MATCH,
@@ -1232,7 +1268,51 @@ async fn get(
             "checksum-mode 须为 ENABLED",
         ));
     }
-    let before = metadata(s, serial, pool, path).await?;
+    let status = condition_status(headers, etag, modified)?;
+    let range = header_text(headers, "range")?;
+    let parsed = range
+        .filter(|_| status == 200)
+        .map(|r| {
+            http::parse_range(r, total)
+                .ok_or_else(|| S3Error::new(400, "InvalidArgument", "只支持单个字节 Range"))
+        })
+        .transpose()?;
+    if !head_only
+        && let Some(Ok((start, end))) = parsed
+        && end - start > super::super::fdb_read::range::MAX_RANGE_BYTES
+    {
+        return Err(S3Error::new(
+            400,
+            "InvalidArgument",
+            format!(
+                "单次 Range 读取上限为 {} MiB",
+                super::super::fdb_read::range::MAX_RANGE_MIB
+            ),
+        ));
+    }
+    Ok(ParsedGet {
+        status,
+        range,
+        bounds: parsed,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn get(
+    s: &FdbS3,
+    serial: &str,
+    pool: Uuid,
+    path: &str,
+    headers: &HeaderMap,
+    head_only: bool,
+    before: Option<ResolvedPath>,
+    destination: ReadDestination<'_>,
+    permit: OwnedSemaphorePermit,
+) -> S3Result<Response> {
+    let before = match before {
+        Some(before) => before,
+        None => metadata(s, serial, pool, path).await?,
+    };
     let ResolvedPath::File {
         id,
         ref head,
@@ -1244,15 +1324,11 @@ async fn get(
     };
     let etag = tag(s.routes[serial].route.namespace, id, head.version);
     let modified = object_metadata.as_ref().and_then(|meta| meta.modified);
-    let status = condition_status(headers, &etag, modified)?;
-    let range = header_text(headers, "range")?;
-    let parsed = range
-        .filter(|_| status == 200)
-        .map(|r| {
-            http::parse_range(r, head.size)
-                .ok_or_else(|| S3Error::new(400, "InvalidArgument", "只支持单个字节 Range"))
-        })
-        .transpose()?;
+    let ParsedGet {
+        status,
+        range,
+        bounds: parsed,
+    } = parse_get(headers, &etag, modified, head.size, head_only)?;
     let mut response = if status == 412 {
         S3Error::new(412, "PreconditionFailed", "对象不满足请求条件").response(head_only)
     } else if status == 304 {
@@ -1281,29 +1357,59 @@ async fn get(
         r
     } else {
         destination.check(s, serial).await?;
-        let r = match destination {
-            ReadDestination::Library(_) => {
-                super::super::fdb_http::read_content(
-                    s.libraries[serial].clone(),
-                    path.into(),
-                    pool.to_string(),
-                    range.map(str::to_owned),
-                    permit,
-                )
-                .await
-            }
-            ReadDestination::Loaded(drive, owner) => {
-                super::super::fdb_http::read_loaded_content(
-                    drive.context.clone(),
-                    owner.clone(),
-                    crate::daemon::executor::LoadedRead::File {
-                        path: path.into(),
-                        pool,
-                    },
-                    range.map(str::to_owned),
-                    permit,
-                )
-                .await
+        let permit = Arc::new(permit);
+        let streamed = if let Some(Ok((start, end))) = parsed {
+            let (context, owner) = match &destination {
+                ReadDestination::Metadata => unreachable!("metadata request cannot read"),
+                ReadDestination::Library(_) => (&s.libraries[serial], None),
+                ReadDestination::Loaded(drive, owner) => (&drive.context, Some((*owner).clone())),
+            };
+            super::super::fdb_http::read_range_content(
+                context,
+                path,
+                pool,
+                owner,
+                super::super::fdb_read::range::RangeRequest {
+                    file: id,
+                    version: head.version,
+                    start,
+                    end,
+                },
+                head.size,
+                permit.clone(),
+            )
+            .await
+        } else {
+            None
+        };
+        let r = if let Some(streamed) = streamed {
+            streamed
+        } else {
+            match destination {
+                ReadDestination::Metadata => unreachable!("metadata request cannot read"),
+                ReadDestination::Library(_) => {
+                    super::super::fdb_http::read_content(
+                        s.libraries[serial].clone(),
+                        path.into(),
+                        pool.to_string(),
+                        range.map(str::to_owned),
+                        permit,
+                    )
+                    .await
+                }
+                ReadDestination::Loaded(drive, owner) => {
+                    super::super::fdb_http::read_loaded_content(
+                        drive.context.clone(),
+                        owner.clone(),
+                        crate::daemon::executor::LoadedRead::File {
+                            path: path.into(),
+                            pool,
+                        },
+                        range.map(str::to_owned),
+                        permit,
+                    )
+                    .await
+                }
             }
         };
         if !matches!(r.status().as_u16(), 200 | 206) {
@@ -1410,6 +1516,24 @@ async fn get(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_get_range_accepts_exactly_256_mib() {
+        let mut headers = HeaderMap::new();
+        let limit = 256 << 20;
+        let total = limit + 10;
+        headers.insert(header::RANGE, format!("bytes=1-{limit}").parse().unwrap());
+        let accepted = parse_get(&headers, "\"etag\"", None, total, false).unwrap();
+        assert!(matches!(accepted.bounds, Some(Ok((1, end))) if end == limit + 1));
+        headers.insert(header::RANGE, format!("bytes=0-{limit}").parse().unwrap());
+        let error = parse_get(&headers, "\"etag\"", None, total, false)
+            .err()
+            .unwrap();
+        assert_eq!(error.status, 400);
+        assert!(error.message.contains("256 MiB"));
+        assert!(parse_get(&headers, "\"etag\"", None, total, true).is_ok());
+    }
+
     #[test]
     fn date_conditions_obey_etag_precedence_and_second_precision() {
         let tag = "\"opaque\"";

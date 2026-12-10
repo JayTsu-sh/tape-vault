@@ -29,6 +29,8 @@ pub(in crate::managed_catalog) use retained::{
 };
 mod read_plan;
 pub use read_plan::{PhysicalPlanProvenance, PlanExtents, VerifiedPhysicalPlan};
+mod range_checksums;
+pub(crate) use range_checksums::{RANGE_CHUNK_BYTES, RangeChecksumBuilder, RangeChecksums};
 
 const CHUNK_BYTES: usize = 32_768;
 const CHUNKS_PER_TRANSACTION: usize = 4;

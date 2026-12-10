@@ -346,7 +346,7 @@ pub(super) async fn active_context(
     tr: &Transaction,
     serial: &str,
     active: ActiveLibraryRoute,
-) -> Result<()> {
+) -> Result<u64> {
     let certificate = tr
         .get(&certificate_key(serial), false)
         .await?
@@ -423,7 +423,7 @@ pub(super) async fn active_context(
     if epoch.len() != 8 || read_u64(&epoch) < active.initial_owner_epoch {
         return Err(CatalogError::Corrupt("活动带库 owner epoch 无效"));
     }
-    Ok(())
+    Ok(read_u64(&epoch))
 }
 
 /// Check the active authority and exact owner fence in the caller's write
@@ -446,15 +446,8 @@ pub(super) async fn require_active_owner(
     if saved[0] == DRIVE_ROUTE_VERSION {
         return Ok(false);
     }
-    active_context(tr, serial, active).await?;
-    let owner = tr
-        .get(&owner_key(serial), false)
-        .await?
-        .ok_or(CatalogError::Incomplete)?;
-    if owner.len() != 8 {
-        return Err(CatalogError::Corrupt("owner epoch 长度"));
-    }
-    Ok(read_u64(&owner) == epoch
+    let owner = active_context(tr, serial, active).await?;
+    Ok(owner == epoch
         && control::management::handoff::allows_owner(tr, namespace, serial, epoch).await?)
 }
 
@@ -474,20 +467,12 @@ pub(super) async fn require_runtime_active_owner(
     if owner_epoch == 0 {
         return Err(CatalogError::Invalid("活动 owner 轮次不能为零"));
     }
-    let namespace = require_expected_active_namespace(tr, serial, Some(expected_route)).await?;
-    if drive_mode_at(tr, serial).await? {
+    let (active, mode, owner) =
+        require_expected_active_route(tr, serial, Some(expected_route)).await?;
+    if mode == DRIVE_ROUTE_VERSION || owner != owner_epoch {
         return Err(CatalogError::OwnerFenced);
     }
-    let owner = tr
-        .get(&owner_key(serial), false)
-        .await?
-        .ok_or(CatalogError::Incomplete)?;
-    if owner.len() != 8 {
-        return Err(CatalogError::Corrupt("活动 owner epoch 长度"));
-    }
-    if read_u64(&owner) != owner_epoch {
-        return Err(CatalogError::OwnerFenced);
-    }
+    let namespace = active.route.namespace;
     if !control::management::handoff::allows_owner(tr, namespace, serial, owner_epoch).await? {
         return Err(CatalogError::OwnerFenced);
     }
@@ -499,6 +484,15 @@ pub(super) async fn require_expected_active_namespace(
     serial: &str,
     expected: Option<ActiveLibraryRoute>,
 ) -> Result<Uuid> {
+    let (active, _, _) = require_expected_active_route(tr, serial, expected).await?;
+    Ok(active.route.namespace)
+}
+
+async fn require_expected_active_route(
+    tr: &Transaction,
+    serial: &str,
+    expected: Option<ActiveLibraryRoute>,
+) -> Result<(ActiveLibraryRoute, u8, u64)> {
     let saved = tr
         .get(&active_key(serial), false)
         .await?
@@ -507,8 +501,8 @@ pub(super) async fn require_expected_active_namespace(
     if expected.is_some_and(|expected| expected != active) {
         return Err(CatalogError::Incomplete);
     }
-    active_context(tr, serial, active).await?;
-    Ok(active.route.namespace)
+    let owner = active_context(tr, serial, active).await?;
+    Ok((active, saved[0], owner))
 }
 
 impl ManagedCatalog {

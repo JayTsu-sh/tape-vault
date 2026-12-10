@@ -8,6 +8,278 @@ use tape_rs::managed_catalog::{
 };
 
 #[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；真实 S3 TCP 和模拟磁带"]
+fn adjacent_s3_ranges_resume_at_the_verified_tape_position() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let f = rt.block_on(fixture_with_pool_layout(&cluster, &[], None, 1, 512 << 10));
+    assert!(f.library.with_cartridge_mut(BARCODES[0], |tape| {
+        tape.mam.insert((0, 7), (0, vec![0, 1]));
+    }));
+    let owner = Owner::start_mode(&f, 12, json!({}), true);
+    let mut context = super::active_pools::context(&owner, 71, 12);
+    Arc::get_mut(&mut context).unwrap().wait_timeout = Duration::from_secs(20);
+    let server = ReadHttpServer::start(s3::fdb_router(
+        f.catalog.clone(),
+        BTreeMap::from([(f.serial.clone(), f.route)]),
+        BTreeMap::from([(f.serial.clone(), context.clone())]),
+        context,
+        HashMap::new(),
+        true,
+    ));
+    let bucket = s3::bucket_name(&f.serial, &f.pools[0].to_string());
+    let path = format!("/{bucket}/sequential-range");
+    let mut bytes = vec![42; (16 << 20) + 17];
+    bytes[2 << 20..8 << 20].fill(73);
+    bytes[8 << 20..].fill(91);
+    let headers = format!("Content-Length: {}\r\nIf-None-Match: *\r\n", bytes.len());
+    let write_start = owner.trace.lock().unwrap().len();
+    let put = server.request_body("PUT", &path, Some(&headers), &bytes);
+    assert_eq!(put.0, 200, "{:?}", String::from_utf8_lossy(&put.2));
+    assert_eq!(
+        owner.trace.lock().unwrap()[write_start..]
+            .iter()
+            .filter(|cdb| cdb.as_slice() == tape_rs::scsi::cdb::write_6(false, 512 << 10))
+            .count(),
+        32
+    );
+    let full = server.request("GET", &path, None);
+    assert_eq!(full.0, 200);
+    assert_eq!(full.2, bytes);
+    let sequential = tape_rs::scsi::cdb::read_6(false, 512 << 10);
+    // The 1 MiB response still verifies one complete 2 MiB chunk. Even a
+    // 6 MiB read is below the batching threshold on this larger object.
+    for (count, records) in [(1 << 20, 4), (6 << 20, 12)] {
+        let before_small = owner.trace.lock().unwrap().len();
+        let range = format!("Range: bytes=0-{}\r\n", count - 1);
+        let small = server.request("GET", &path, Some(&range));
+        assert_eq!(small.0, 206);
+        assert_eq!(small.2, bytes[..count]);
+        let trace = owner.trace.lock().unwrap();
+        assert!(!trace[before_small..].iter().any(|cdb| cdb[0] == 0x55));
+        assert_eq!(
+            trace[before_small..]
+                .iter()
+                .filter(|cdb| cdb[0] == 0x08)
+                .map(Vec::as_slice)
+                .collect::<Vec<_>>(),
+            vec![sequential.as_slice(); records]
+        );
+    }
+    let before = owner.trace.lock().unwrap().len();
+    let first = server.request("GET", &path, Some("Range: bytes=7-8388607\r\n"));
+    assert_eq!(first.0, 206);
+    assert_eq!(first.2, bytes[7..8 << 20]);
+    let middle = owner.trace.lock().unwrap().len();
+    let second = server.request("GET", &path, Some("Range: bytes=8388608-16777215\r\n"));
+    assert_eq!(second.0, 206);
+    assert_eq!(second.2, bytes[8 << 20..16 << 20]);
+    let commands = owner.trace.lock().unwrap()[before..].to_vec();
+    let split = middle - before;
+    let batch = tape_rs::scsi::cdb::read_6(true, 4);
+    assert_eq!(
+        commands[..split]
+            .iter()
+            .filter(|cdb| cdb[0] == 0x08)
+            .map(Vec::as_slice)
+            .collect::<Vec<_>>(),
+        [batch.as_slice(); 4]
+    );
+    let second = &commands[split..];
+    let is_vcr = |cdb: &&Vec<u8>| cdb[0] == 0x8c && cdb[8..10] == [0, 9];
+    let is_list_vcr = |cdb: &&Vec<u8>| cdb[0] == 0x8c && cdb[8..10] == [0, 7];
+    assert_eq!(second.iter().filter(is_vcr).count(), 0);
+    assert_eq!(
+        second
+            .iter()
+            .filter(|cdb| cdb[0] == 0x08)
+            .map(Vec::as_slice)
+            .collect::<Vec<_>>(),
+        [batch.as_slice(); 4]
+    );
+    assert!(second.iter().any(|cdb| cdb[0] == 0x34));
+    assert!(
+        second
+            .iter()
+            .all(|cdb| !matches!(cdb[0], 0x01 | 0x11 | 0x1b | 0x92 | 0xa5))
+    );
+    // Eight full batches and a short tail, with unaligned response boundaries.
+    // The request also has to recycle the original two buffers.
+    let sliced = server.request("GET", &path, Some("Range: bytes=7-16777232\r\n"));
+    assert_eq!(sliced.0, 206);
+    assert_eq!(sliced.2, bytes[7..]);
+    assert!(
+        sliced
+            .1
+            .contains("content-range: bytes 7-16777232/16777233")
+    );
+    let bodies = owner.trace.lock().unwrap()[before + commands.len()..]
+        .iter()
+        .filter(|cdb| cdb[0] == 0x08)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(bodies[..8], [batch; 8]);
+    assert_eq!(bodies[8..], [sequential]);
+    drop(server);
+    drop(owner);
+
+    // A new owner and a tape back in its home slot exercise real cold recall
+    // against the already published range checksums.
+    assert!((0..f.library.drive_count()).all(|drive| f.library.loaded_barcode(drive).is_none()));
+    let owner = Owner::start_mode(&f, 13, json!({}), true);
+    let mut context = super::active_pools::context(&owner, 71, 13);
+    Arc::get_mut(&mut context).unwrap().wait_timeout = Duration::from_secs(20);
+    let server = ReadHttpServer::start(s3::fdb_router(
+        f.catalog.clone(),
+        BTreeMap::from([(f.serial.clone(), f.route)]),
+        BTreeMap::from([(f.serial.clone(), context.clone())]),
+        context,
+        HashMap::new(),
+        true,
+    ));
+    let before = owner.trace.lock().unwrap().len();
+    let cold = server.request("GET", &path, Some("Range: bytes=0-8388607\r\n"));
+    assert_eq!(cold.0, 206);
+    assert_eq!(cold.2, bytes[..8 << 20]);
+    let commands = owner.trace.lock().unwrap()[before..].to_vec();
+    assert_eq!(commands.iter().filter(|cdb| cdb[0] == 0xa5).count(), 1);
+    assert_eq!(commands.iter().filter(is_vcr).count(), 2);
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|cdb| cdb[0] == 0x92
+                && cdb[1] == 0x02
+                && cdb[3] == 0
+                && cdb[4..12] == 2u64.to_be_bytes())
+            .count(),
+        1,
+        "同一次召回应只定位卷标签一次"
+    );
+    for partition in [0, 1] {
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|cdb| cdb[0] == 0x92 && cdb[1] == 0x1a && cdb[3] == partition)
+                .count(),
+            1,
+            "各分区的真实 EOD 应只定位一次"
+        );
+    }
+    owner
+        .range_proof_faults
+        .hide_medium_change_token
+        .store(true, Ordering::SeqCst);
+    let before = owner.trace.lock().unwrap().len();
+    let without_proof = server.request("GET", &path, Some("Range: bytes=8388608-16777215\r\n"));
+    assert_eq!(without_proof.0, 206);
+    assert_eq!(without_proof.2, bytes[8 << 20..16 << 20]);
+    let commands = owner.trace.lock().unwrap()[before..].to_vec();
+    assert_eq!(commands.iter().filter(is_vcr).count(), 1);
+    assert_eq!(commands.iter().filter(is_list_vcr).count(), 2);
+    let last_read = commands.iter().rposition(|cdb| cdb[0] == 0x08).unwrap();
+    assert!(
+        commands[last_read + 1..]
+            .iter()
+            .any(|cdb| is_list_vcr(&cdb))
+    );
+    assert!(!commands[last_read + 1..].iter().any(|cdb| is_vcr(&cdb)));
+    let first = server.request("GET", &path, Some("Range: bytes=0-8388607\r\n"));
+    assert_eq!(first.0, 206);
+    assert_eq!(first.2, bytes[..8 << 20]);
+    let before = owner.trace.lock().unwrap().len();
+    let listed = server.request("GET", &path, Some("Range: bytes=8388608-16777215\r\n"));
+    assert_eq!(listed.0, 206);
+    assert_eq!(listed.2, bytes[8 << 20..16 << 20]);
+    let commands = owner.trace.lock().unwrap()[before..].to_vec();
+    assert_eq!(commands.iter().filter(is_vcr).count(), 0);
+    assert_eq!(commands.iter().filter(is_list_vcr).count(), 2);
+    assert!(
+        commands
+            .iter()
+            .all(|cdb| !matches!(cdb[0], 0x01 | 0x11 | 0x1b | 0x92 | 0xa5))
+    );
+
+    let first_range = Some("Range: bytes=0-8388607\r\n");
+    let next_range = Some("Range: bytes=8388608-16777215\r\n");
+    assert_eq!(
+        server.request("GET", &path, first_range).2,
+        bytes[..8 << 20]
+    );
+    assert!(f.library.with_cartridge_mut(BARCODES[0], |tape| {
+        tape.mam.remove(&(0, 7));
+    }));
+    let before = owner.trace.lock().unwrap().len();
+    let fallback = server.request("GET", &path, next_range);
+    assert_eq!(fallback.0, 206);
+    assert_eq!(fallback.2, bytes[8 << 20..16 << 20]);
+    let commands = owner.trace.lock().unwrap()[before..].to_vec();
+    assert_eq!(commands.iter().filter(is_list_vcr).count(), 1);
+    assert_eq!(commands.iter().filter(is_vcr).count(), 2);
+    assert!(commands.iter().any(|cdb| cdb[0] == 0x92 && cdb[1] == 0x1a));
+
+    assert!(f.library.with_cartridge_mut(BARCODES[0], |tape| {
+        tape.mam.insert((0, 7), (0, vec![0, 1]));
+    }));
+    assert_eq!(
+        server.request("GET", &path, first_range).2,
+        bytes[..8 << 20]
+    );
+    owner
+        .range_proof_faults
+        .change_vcr_after_read
+        .store(true, Ordering::SeqCst);
+    let before = owner.trace.lock().unwrap().len();
+    let changed = server.request("GET", &path, next_range);
+    assert_eq!(changed.0, 206);
+    assert!(bytes[8 << 20..14 << 20].starts_with(&changed.2));
+    let commands = owner.trace.lock().unwrap()[before..].to_vec();
+    assert_eq!(commands.iter().filter(is_list_vcr).count(), 2);
+    assert_eq!(commands.iter().filter(is_vcr).count(), 0);
+
+    // A midstream VCR mismatch fences the reader. Exercise the shared-token
+    // failure under a fresh owner with its own session and execution proof.
+    drop(server);
+    drop(owner);
+    let owner = Owner::start_mode(&f, 14, json!({}), true);
+    let mut context = super::active_pools::context(&owner, 71, 14);
+    Arc::get_mut(&mut context).unwrap().wait_timeout = Duration::from_secs(20);
+    let server = ReadHttpServer::start(s3::fdb_router(
+        f.catalog.clone(),
+        BTreeMap::from([(f.serial.clone(), f.route)]),
+        BTreeMap::from([(f.serial.clone(), context.clone())]),
+        context,
+        HashMap::new(),
+        true,
+    ));
+    let first = server.request("GET", &path, Some("Range: bytes=0-8388607\r\n"));
+    assert_eq!(first.0, 206);
+    assert_eq!(first.2, bytes[..8 << 20]);
+    owner
+        .range_proof_faults
+        .change_medium_after_read
+        .store(true, Ordering::SeqCst);
+    let before = owner.trace.lock().unwrap().len();
+    let changed = server.request("GET", &path, Some("Range: bytes=8388608-16777215\r\n"));
+    assert_eq!(changed.0, 206, "应在开始流式输出后发现介质变化");
+    let prefix = &bytes[8 << 20..14 << 20];
+    assert!(prefix.starts_with(&changed.2), "介质变化后不得发布末块");
+    assert_eq!(
+        owner.trace.lock().unwrap()[before..]
+            .iter()
+            .filter(is_vcr)
+            .count(),
+        0
+    );
+    drop(server);
+    drop(owner);
+    fs::remove_dir_all(f.root).unwrap();
+}
+
+#[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；并发 S3 TCP 合批与模拟磁带，不访问真实设备"]
 fn concurrent_s3_puts_share_s4_and_preserve_individual_checksums() {
     use base64::Engine as _;

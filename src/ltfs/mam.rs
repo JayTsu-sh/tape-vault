@@ -252,8 +252,12 @@ impl<'a> Mam<'a> {
     /// 响应格式：header 4 字节（total length BE）+ attribute entries
     /// （id(2)+fmt(1)+len(2)+value）。
     pub fn read_attribute(&self, attr_id: u16) -> Result<Option<MamAttribute>> {
+        self.read_attribute_from(attr_id, attr_id)
+    }
+
+    fn read_attribute_from(&self, first_id: u16, attr_id: u16) -> Result<Option<MamAttribute>> {
         const ALLOC: u32 = 512;
-        let cdb_bytes = cdb::read_attribute(0x00, self.partition, attr_id, ALLOC);
+        let cdb_bytes = cdb::read_attribute(0x00, self.partition, first_id, ALLOC);
         let mut buf = [0u8; ALLOC as usize];
         let result = retry_unit_attention("READ ATTRIBUTE", || {
             self.device.execute_read(&cdb_bytes, &mut buf, 30_000)
@@ -270,6 +274,9 @@ impl<'a> Mam<'a> {
         }
         let avail = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
         let end = (4 + avail).min(result.transferred);
+        if first_id != attr_id && (end < 9 || buf[4..6] != first_id.to_be_bytes()) {
+            return Ok(None);
+        }
 
         let mut off = 4;
         while off + 5 <= end {
@@ -380,6 +387,30 @@ impl<'a> Mam<'a> {
     /// 读取介质 VCR（0x0009）。驱动器不支持或属性缺失时返回 `None`。
     pub fn read_vcr(&self) -> Result<Option<Bytes>> {
         Ok(self.read_attribute(ATTR_VCR)?.map(|a| a.value))
+    }
+
+    /// 已由直接 VCR 查询建立基准时，从初始化计数开始取新鲜 VCR。
+    /// IBM GA32-0928-06 §6.5.2.2.6 的下一次写入更新规则由直接查询触发。
+    #[cfg(feature = "fdb")]
+    pub(crate) fn read_vcr_from_attribute_list(&self) -> Result<Option<Bytes>> {
+        const INITIALIZATION_COUNT: u16 = 0x0007;
+        match self.read_attribute_from(INITIALIZATION_COUNT, ATTR_VCR) {
+            Ok(attr) => Ok(attr
+                .filter(|a| a.format == AttributeFormat::Binary as u8)
+                .map(|a| a.value)),
+            Err(
+                error @ TapeError::ScsiCommand {
+                    sense_key: 5,
+                    asc: 0x24,
+                    ascq: 0,
+                    ..
+                },
+            ) => {
+                debug!("MAM 初始化计数属性列表不可用: {error}");
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn read_vci(&self) -> Result<Option<VolumeCoherencyInfo>> {

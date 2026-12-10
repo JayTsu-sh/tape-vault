@@ -34,6 +34,17 @@ impl<'a> Tracked<'a> {
             if ownership_lost(error) {
                 return;
             }
+            if cdb.starts_with(&[0x5e, crate::scsi::reservation::SA_IN_READ_FULL_STATUS])
+                && crate::scsi::reservation::full_status_unsupported(error)
+            {
+                return;
+            }
+            if (cdb == crate::scsi::cdb::mode_sense_10(0x3f, 16)
+                || cdb == crate::scsi::cdb::mode_select_10(true, false, 16))
+                && crate::tape::commands::block_mode_rejected(error)
+            {
+                return;
+            }
             let (status, sense_key, asc, ascq) = match error {
                 TapeError::ScsiCommand {
                     status,
@@ -97,6 +108,9 @@ impl TapeTransport for Tracked<'_> {
     }
     fn session_epoch(&self) -> Option<u64> {
         self.device.session_epoch()
+    }
+    fn medium_change_token(&self) -> Option<[u8; 32]> {
+        self.device.medium_change_token()
     }
     fn execution_guard(&self) -> Option<(u64, usize)> {
         self.device.execution_guard()

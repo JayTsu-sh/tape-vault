@@ -605,6 +605,10 @@ fn reject(request: ExecRequest, events: &Sender<ExecEvent>) {
         ExecRequest::FdbReplicaRead { reply, .. } | ExecRequest::ReadLoadedDrive { reply, .. } => {
             let _ = reply.send(Err(ReadError::Failed("控制面节点不能读带".into())));
         }
+        #[cfg(feature = "fdb")]
+        ExecRequest::FdbReadRange { output, .. } => {
+            output.complete(Err(ReadError::Failed("控制面节点不能读带".into())));
+        }
         ExecRequest::ReadTo { reply, .. } => {
             let _ = reply.send(Err(ReadError::Failed(reason)));
         }

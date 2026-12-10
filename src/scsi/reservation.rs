@@ -20,6 +20,8 @@ pub const PR_TYPE_EXCLUSIVE_ACCESS: u8 = 0x03;
 
 const SA_IN_READ_KEYS: u8 = 0x00;
 const SA_IN_READ_RESERVATION: u8 = 0x01;
+#[cfg(feature = "fdb")]
+pub(crate) const SA_IN_READ_FULL_STATUS: u8 = 0x03;
 const SA_OUT_REGISTER: u8 = 0x00;
 const SA_OUT_RESERVE: u8 = 0x01;
 const SA_OUT_RELEASE: u8 = 0x02;
@@ -342,6 +344,87 @@ pub fn verify_holder(dev: &dyn TapeTransport, key: ReservationKey) -> Result<()>
     verify_reported_holder(dev, key, read_status(dev)?)
 }
 
+/// Body reads can check registration and reservation in one device snapshot.
+/// Capability fallback is local to this read and only for a confirmed rejection.
+#[cfg(feature = "fdb")]
+#[derive(Default)]
+pub(crate) struct ReadHolderCheck {
+    legacy: std::cell::Cell<bool>,
+}
+
+#[cfg(feature = "fdb")]
+impl ReadHolderCheck {
+    pub(crate) fn verify(&self, dev: &dyn TapeTransport, key: ReservationKey) -> Result<()> {
+        if !self.legacy.get() {
+            match pr_in_once(dev, SA_IN_READ_FULL_STATUS) {
+                Ok(raw) => return verify_reported_holder(dev, key, parse_full_status(&raw)?),
+                Err(error) if full_status_unsupported(&error) => self.legacy.set(true),
+                Err(error) => return Err(error),
+            }
+        }
+        verify_holder_without_ua_retry(dev, key)
+    }
+}
+
+#[cfg(feature = "fdb")]
+pub(crate) fn full_status_unsupported(error: &TapeError) -> bool {
+    matches!(error, TapeError::ScsiCommand {
+        status: 2,
+        sense: Some(sense),
+        ..
+    } if matches!(sense.current_condition(), Some((0x05, 0x20 | 0x24, 0x00))))
+}
+
+#[cfg(feature = "fdb")]
+fn parse_full_status(raw: &[u8]) -> Result<PrStatus> {
+    const HEADER_BYTES: usize = 8;
+    const DESCRIPTOR_BYTES: usize = 24;
+    let header = raw.get(..HEADER_BYTES).ok_or(TapeError::InvalidResponse {
+        expected: HEADER_BYTES,
+        actual: raw.len(),
+    })?;
+    let generation = u32::from_be_bytes(header[..4].try_into().expect("PR generation"));
+    let payload_bytes = u32::from_be_bytes(header[4..].try_into().expect("PR length")) as usize;
+    let mut remaining =
+        raw[HEADER_BYTES..]
+            .get(..payload_bytes)
+            .ok_or(TapeError::InvalidResponse {
+                expected: HEADER_BYTES.saturating_add(payload_bytes),
+                actual: raw.len(),
+            })?;
+    let mut keys = Vec::new();
+    let mut holder = None;
+    while !remaining.is_empty() {
+        let descriptor = remaining
+            .get(..DESCRIPTOR_BYTES)
+            .ok_or(TapeError::InvalidResponse {
+                expected: DESCRIPTOR_BYTES,
+                actual: remaining.len(),
+            })?;
+        let key = u64::from_be_bytes(descriptor[..8].try_into().expect("registration key"));
+        let transport_bytes =
+            u32::from_be_bytes(descriptor[20..24].try_into().expect("TransportID length")) as usize;
+        remaining = remaining[DESCRIPTOR_BYTES..].get(transport_bytes..).ok_or(
+            TapeError::InvalidResponse {
+                expected: DESCRIPTOR_BYTES.saturating_add(transport_bytes),
+                actual: remaining.len(),
+            },
+        )?;
+        keys.push(key);
+        if descriptor[12] & 1 != 0 {
+            if descriptor[13] >> 4 != 0 || holder.is_some() {
+                return Err(TapeError::NotReady("PR 完整状态持有者描述不一致".into()));
+            }
+            holder = Some((key, descriptor[13] & 0x0f));
+        }
+    }
+    Ok(PrStatus {
+        generation,
+        keys,
+        holder,
+    })
+}
+
 /// For a bracketed read, Unit Attention invalidates the previous observation
 /// even if the current PR holder would still match after a retry.
 #[cfg(any(feature = "fdb", test))]
@@ -500,6 +583,85 @@ pub fn ownership_lost(e: &TapeError) -> bool {
 mod bracketed_read_tests {
     use super::*;
     use crate::scsi::sim::{Fault, FaultAction, SimLibrary};
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn full_status_requires_complete_logical_unit_holder_descriptors() {
+        let key = ReservationKey::new(1, 7).0;
+        let mut raw = vec![0; 8 + 48];
+        raw[..4].copy_from_slice(&7u32.to_be_bytes());
+        raw[4..8].copy_from_slice(&48u32.to_be_bytes());
+        raw[8..16].copy_from_slice(&key.to_be_bytes());
+        raw[20] = 1;
+        raw[21] = PR_TYPE_EXCLUSIVE_ACCESS;
+        raw[28..32].copy_from_slice(&24u32.to_be_bytes());
+        assert_eq!(
+            parse_full_status(&raw).unwrap(),
+            PrStatus {
+                generation: 7,
+                keys: vec![key],
+                holder: Some((key, PR_TYPE_EXCLUSIVE_ACCESS)),
+            }
+        );
+        assert!(parse_full_status(&raw[..55]).is_err());
+        raw[28..32].copy_from_slice(&25u32.to_be_bytes());
+        assert!(parse_full_status(&raw).is_err());
+        raw[28..32].copy_from_slice(&24u32.to_be_bytes());
+        raw[21] = 0x13;
+        assert!(parse_full_status(&raw).is_err());
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn read_holder_check_falls_back_once_on_confirmed_unsupported_service_action() {
+        let drive = SimLibrary::new(1, 1, 1).drive(0);
+        let key = ReservationKey::new(1, 7);
+        fence(&drive, key).unwrap();
+        let check = ReadHolderCheck::default();
+        let start = drive.command_log().len();
+        check.verify(&drive, key).unwrap();
+        assert_eq!(drive.command_log().len(), start + 3);
+        check.verify(&drive, key).unwrap();
+        assert_eq!(
+            drive.command_log()[start..],
+            [cdb::opcode::PERSISTENT_RESERVE_IN; 5]
+        );
+        assert!(ownership_lost(
+            &check.verify(&drive, ReservationKey::new(1, 8)).unwrap_err()
+        ));
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn legacy_read_holder_check_does_not_consume_unit_attention() {
+        let drive = SimLibrary::new(1, 1, 1).drive(0);
+        let key = ReservationKey::new(1, 7);
+        fence(&drive, key).unwrap();
+        let check = ReadHolderCheck::default();
+        check.verify(&drive, key).unwrap();
+
+        let before = drive.command_log().len();
+        drive.inject(Fault {
+            opcode: cdb::opcode::PERSISTENT_RESERVE_IN,
+            action: FaultAction::CheckCondition {
+                sense_key: 6,
+                asc: 0x29,
+                ascq: 0,
+            },
+            after: 0,
+            remaining: 1,
+        });
+        assert!(matches!(
+            check.verify(&drive, key),
+            Err(TapeError::ScsiCommand {
+                sense_key: 6,
+                asc: 0x29,
+                ascq: 0,
+                ..
+            })
+        ));
+        assert_eq!(drive.command_log().len(), before + 1);
+    }
 
     #[test]
     fn reload_loses_a_reserve_race_without_preempting() {

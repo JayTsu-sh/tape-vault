@@ -1067,6 +1067,11 @@ fn automatic_home(
     Ok(reported.or(persisted))
 }
 
+pub(super) struct SelectedDrive {
+    pub drive: usize,
+    pub mounted_label: Option<super::super::fdb_read::MountedReadLabel>,
+}
+
 pub(super) async fn select(
     owner: &mut Active,
     permit: &Permission,
@@ -1074,7 +1079,7 @@ pub(super) async fn select(
     status: &SharedStatus,
     path: &str,
     source: &ActiveReadSource,
-) -> std::result::Result<usize, ReadError> {
+) -> std::result::Result<SelectedDrive, ReadError> {
     select_target(
         owner,
         permit,
@@ -1153,6 +1158,7 @@ pub(super) async fn select_replica(
         },
     )
     .await
+    .map(|selected| selected.drive)
 }
 
 pub(super) async fn select_write(
@@ -1177,6 +1183,7 @@ pub(super) async fn select_write(
         },
     )
     .await
+    .map(|selected| selected.drive)
 }
 
 #[derive(Clone, Copy)]
@@ -1246,7 +1253,7 @@ async fn select_target(
     control: &FdbOwnerControl,
     status: &SharedStatus,
     target: Target<'_>,
-) -> std::result::Result<usize, ReadError> {
+) -> std::result::Result<SelectedDrive, ReadError> {
     let placement = target.placement;
     let barcode = &placement.barcode;
     if target.intake.is_none() && owner.fdb_pending_import.contains(barcode) {
@@ -1369,7 +1376,10 @@ async fn select_target(
             .await?;
             fdb_monitor::write_allowed(owner, control, barcode, false).await?;
         }
-        return Ok(slot.dev);
+        return Ok(SelectedDrive {
+            drive: slot.dev,
+            mounted_label: None,
+        });
     }
     let from = *inventory
         .slots
@@ -1510,19 +1520,23 @@ async fn select_target(
     }
     info!("FDB 只读装载: {barcode} -> {}", owner.devices[drive].serial);
     automatic::move_in(owner, permit, control, target, drive, from, destination).await?;
-    intake_guard(owner, permit, control, target.intake).await?;
-    let after = checked_inventory(owner, permit, control, scope)?;
-    if !after.empty_slots.contains(&from)
-        || !after.drives.iter().any(|slot| {
-            slot.dev == drive
-                && slot.addr == destination
-                && slot
-                    .loaded
-                    .as_ref()
-                    .is_some_and(|(loaded, _)| loaded == barcode)
-        })
-    {
-        return Err(lost("装载后的库存未确认移动结果"));
+    // A read can use the original MOVE confirmation. LOAD admission checks
+    // authority again, observes TUR, and rechecks inventory before issuing LOAD.
+    if target.read.is_none() {
+        intake_guard(owner, permit, control, target.intake).await?;
+        let after = checked_inventory(owner, permit, control, scope)?;
+        if !after.empty_slots.contains(&from)
+            || !after.drives.iter().any(|slot| {
+                slot.dev == drive
+                    && slot.addr == destination
+                    && slot
+                        .loaded
+                        .as_ref()
+                        .is_some_and(|(loaded, _)| loaded == barcode)
+            })
+        {
+            return Err(lost("装载后的库存未确认移动结果"));
+        }
     }
     automatic::load(owner, permit, control, target, drive, destination).await?;
     intake_guard(owner, permit, control, target.intake).await?;
@@ -1530,32 +1544,43 @@ async fn select_target(
         // Intake owns label/format validation and its durable failure/undo.
         // A blank or foreign cartridge is a rejected source, not evidence
         // that the already verified owner or MOVE result was lost.
-        return Ok(drive);
+        return Ok(SelectedDrive {
+            drive,
+            mounted_label: None,
+        });
     }
-    let label = drive_io(
-        owner,
-        permit,
-        control,
-        scope,
-        drive,
-        crate::ltfs::volume::read_label_only,
-    )?;
-    if label.volume_uuid != target.index.volume_uuid {
+    // This observation belongs to the just-completed guarded LOAD and this
+    // request only. The reader checks the drive epoch again before using it.
+    let (volume, mounted_label) = drive_io(owner, permit, control, scope, drive, |device| {
+        let label = crate::ltfs::volume::read_label_only(device)?;
+        let volume = label.volume_uuid;
+        let observed = match target.read {
+            Some((ReadSelection::Path(_), _)) => {
+                super::super::fdb_read::MountedReadLabel::witnessed(label, device)
+            }
+            _ => None,
+        };
+        Ok((volume, observed))
+    })?;
+    if volume != target.index.volume_uuid {
         return Err(lost("装载后磁带 UUID 不匹配"));
     }
     let mount = Mount {
         barcode: barcode.clone(),
-        volume: label.volume_uuid,
+        volume,
         pool: placement.pool_id,
         last_used: Instant::now(),
     };
     binding(owner, control, &mount).await?;
     owner.fdb_reads.insert(drive, mount);
     if target.writable {
-        fdb_monitor::sample(owner, permit, control, drive, barcode, label.volume_uuid).await?;
+        fdb_monitor::sample(owner, permit, control, drive, barcode, volume).await?;
         fdb_monitor::write_allowed(owner, control, barcode, false).await?;
     }
-    Ok(drive)
+    Ok(SelectedDrive {
+        drive,
+        mounted_label,
+    })
 }
 
 /// Recovery obeys the same durable automatic command and per-CDB authority as requests.
