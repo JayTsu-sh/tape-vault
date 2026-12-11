@@ -16,9 +16,17 @@ impl ReadDeadline {
     }
 
     fn check(&self, now: Instant) -> Result<()> {
+        self.while_valid(|| now, || Ok(()))
+    }
+
+    fn while_valid<T>(
+        &self,
+        now: impl FnOnce() -> Instant,
+        action: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         let mut deadline = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        if deadline.is_some_and(|deadline| now < deadline) {
-            return Ok(());
+        if deadline.is_some_and(|deadline| now() < deadline) {
+            return action();
         }
         *deadline = None;
         Err(TapeError::NotReady("正文读取的 FDB 许可已失效".into()))
@@ -91,6 +99,12 @@ impl ReadLease {
     pub(in crate::daemon::media_read) fn check(&self) -> Result<()> {
         self.deadline.check(Instant::now())
     }
+
+    /// The final frame must enter the HTTP channel before revocation can finish.
+    /// The action must be nonblocking and must never call FDB.
+    pub(super) fn publish_frame(&self, enqueue: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.deadline.while_valid(Instant::now, enqueue)
+    }
 }
 
 impl Drop for ReadLease {
@@ -120,6 +134,15 @@ mod tests {
         let lease = ReadDeadline::new(start);
         lease.close();
         assert!(!lease.renew(start + REFRESH, start + REFRESH));
-        assert!(lease.check(start + REFRESH).is_err());
+        assert!(
+            lease
+                .while_valid(
+                    || start + REFRESH,
+                    || -> Result<()> {
+                        panic!("已撤销的读取许可不得发布终帧");
+                    }
+                )
+                .is_err()
+        );
     }
 }

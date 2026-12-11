@@ -38,14 +38,17 @@ pub(super) fn read_whole_body(
         let mut original = Some(buffer);
         let mut offset = 0;
         let mut wait = Duration::ZERO;
-        if let Some((complete, scratch, buffer_wait)) = drive.with_fixed_batches(|| {
-            transfer_fixed_batches(
-                original.take().expect("新批读缓冲"),
-                batch_bytes,
-                |bytes| drive.read_fixed_batch(bytes),
-                |bytes| writer.write_all(bytes),
-            )
-        })? {
+        if let Some((complete, scratch, buffer_wait)) = drive.with_fixed_batches(
+            || Ok(()),
+            || {
+                transfer_fixed_batches(
+                    original.take().expect("新批读缓冲"),
+                    batch_bytes,
+                    |bytes| drive.read_fixed_batch(bytes),
+                    |bytes| writer.write_all(bytes),
+                )
+            },
+        )? {
             original = Some(scratch);
             offset = complete;
             wait = buffer_wait;

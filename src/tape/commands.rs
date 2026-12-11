@@ -359,14 +359,17 @@ impl<'a> TapeDrive<'a> {
     #[cfg(feature = "fdb")]
     pub(crate) fn with_fixed_batches<T>(
         &self,
+        ready: impl Fn() -> Result<()>,
         read: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
+        ready()?;
         let Some((header, size)) = self.block_mode()? else {
             return Ok(None);
         };
         if size != 0 {
             return Err(TapeError::NotReady("读取前的驱动器变长块模式未确认".into()));
         }
+        ready()?;
         let selected = self.select_block_mode(header, BATCH_RECORD_BYTES);
         if matches!(&selected, Ok(Some((observed_header, 0))) if *observed_header == header) {
             return Ok(None);
@@ -921,7 +924,7 @@ mod block_mode_tests {
         let mut data = vec![0xff; BATCH_RECORD_BYTES * BATCH_RECORDS];
         assert_eq!(
             drive
-                .with_fixed_batches(|| drive.read_fixed_batch(&mut data))
+                .with_fixed_batches(|| Ok(()), || drive.read_fixed_batch(&mut data))
                 .unwrap(),
             Some(true)
         );
@@ -931,7 +934,7 @@ mod block_mode_tests {
         assert!(drive.position_matches(0, 4).unwrap());
         assert_eq!(
             drive
-                .with_fixed_batches(|| drive.read_fixed_batch(&mut data))
+                .with_fixed_batches(|| Ok(()), || drive.read_fixed_batch(&mut data))
                 .unwrap(),
             Some(false)
         );
@@ -956,7 +959,7 @@ mod block_mode_tests {
             remaining: 1,
             action: FaultAction::HostError(7),
         });
-        let result = drive.with_fixed_batches(|| Ok(()));
+        let result = drive.with_fixed_batches(|| Ok(()), || Ok(()));
         assert!(matches!(result, Err(TapeError::NotReady(_))));
         let replacement = lib.drive(0);
         let replacement = TapeDrive::new(&replacement);
@@ -983,7 +986,8 @@ mod block_mode_tests {
                 ascq: 0,
             },
         });
-        let result = drive.with_fixed_batches(|| -> Result<()> { panic!("invalid fixed mode") });
+        let result =
+            drive.with_fixed_batches(|| Ok(()), || -> Result<()> { panic!("invalid fixed mode") });
         assert_eq!(result.unwrap(), None);
         assert_eq!(drive.block_mode().unwrap(), Some((16, 0)));
     }

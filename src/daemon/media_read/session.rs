@@ -504,6 +504,7 @@ impl ActiveMediaReader<'_> {
                         timing.as_ref(),
                     ),
                     |writer| {
+                        output.check_live()?;
                         let full_bytes = (end - start) / RANGE_CHUNK_BYTES * RANGE_CHUNK_BYTES;
                         let whole = whole_digest.is_some();
                         if !whole {
@@ -517,40 +518,45 @@ impl ActiveMediaReader<'_> {
                             && full_bytes >= MIN_FIXED_READ_BYTES
                             && let Some(batch_end) = block.checked_add(full_bytes / record_size)
                             && batch_end <= u64::from(u32::MAX)
-                            && let Some(short_at) = drive.with_fixed_batches(|| {
-                                if whole {
-                                    if timing.is_some() {
-                                        tracked.time_body_from_locate();
+                            && let Some(short_at) = drive.with_fixed_batches(
+                                || Ok(output.check_live()?),
+                                || {
+                                    output.check_live()?;
+                                    if whole {
+                                        if timing.is_some() {
+                                            tracked.time_body_from_locate();
+                                        }
+                                        drive.locate(partition, block, true)?;
                                     }
-                                    drive.locate(partition, block, true)?;
-                                }
-                                if !whole || !body_pr_window_enabled() {
-                                    return writer
-                                        .read_batches(|buffer| drive.read_fixed_batch(buffer));
-                                }
-                                checked.verify_proof()?;
-                                let mut verified_at = Instant::now();
-                                let mut batches = 0;
-                                let short_at = writer.read_batches(|buffer| {
-                                    if batches >= BODY_PR_WINDOW_BATCHES
-                                        || verified_at.elapsed() >= BODY_PR_WINDOW_TIME
-                                    {
-                                        checked.verify_proof()?;
-                                        verified_at = Instant::now();
-                                        batches = 0;
+                                    if !whole || !body_pr_window_enabled() {
+                                        return writer
+                                            .read_batches(|buffer| drive.read_fixed_batch(buffer));
                                     }
-                                    batches += 1;
-                                    // Use the same guard as MODE SELECT and the tail. A failed
-                                    // READ must also block the block-mode restoration CDB.
-                                    bracketed_read.set(true);
-                                    let result = drive.read_fixed_batch(buffer);
-                                    bracketed_read.set(false);
-                                    result
-                                })?;
-                                checked.verify_proof()?;
-                                Ok(short_at)
-                            })? {
+                                    checked.verify_proof()?;
+                                    let mut verified_at = Instant::now();
+                                    let mut batches = 0;
+                                    let short_at = writer.read_batches(|buffer| {
+                                        if batches >= BODY_PR_WINDOW_BATCHES
+                                            || verified_at.elapsed() >= BODY_PR_WINDOW_TIME
+                                        {
+                                            checked.verify_proof()?;
+                                            verified_at = Instant::now();
+                                            batches = 0;
+                                        }
+                                        batches += 1;
+                                        // Use the same guard as MODE SELECT and the tail. A failed
+                                        // READ must also block the block-mode restoration CDB.
+                                        bracketed_read.set(true);
+                                        let result = drive.read_fixed_batch(buffer);
+                                        bracketed_read.set(false);
+                                        result
+                                    })?;
+                                    checked.verify_proof()?;
+                                    Ok(short_at)
+                                },
+                            )? {
                             if let Some(short_at) = short_at {
+                                output.check_live()?;
                                 let retry = block + (short_at - start) / record_size;
                                 drive.locate(partition, retry, true)?;
                                 if !drive.position_matches(partition, retry)? {
@@ -566,6 +572,7 @@ impl ActiveMediaReader<'_> {
                             false
                         };
                         if whole && !batched {
+                            output.check_live()?;
                             if timing.is_some() {
                                 tracked.time_body_from_locate();
                             }
@@ -734,11 +741,6 @@ impl ActiveMediaReader<'_> {
         {
             log::warn!("登记可重建的范围摘要失败: {error}");
         }
-        if let (Some((_, output)), Some(last)) = (range, last_frame) {
-            lease.check()?;
-            body_reader.check_device_permission()?;
-            output.finish(last)?;
-        }
         if measure && whole_digest.is_some() {
             log::info!(
                 "整对象最终校验通过 path={:?} bytes={} finish_us={}",
@@ -746,6 +748,12 @@ impl ActiveMediaReader<'_> {
                 plan.length(),
                 completion_started.elapsed().as_micros(),
             );
+        }
+        if let (Some((_, output)), Some(last)) = (range, last_frame) {
+            lease.publish_frame(|| {
+                body_reader.check_device_permission()?;
+                Ok(output.finish(last)?)
+            })?;
         }
         *saved = Some(session);
         Ok(Some(body))
