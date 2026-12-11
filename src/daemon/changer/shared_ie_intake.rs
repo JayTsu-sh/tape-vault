@@ -53,6 +53,9 @@ impl Worker {
                 if !observed.confirms_intake(plan, false, !task.is_return())
                     || device.ie_slot_generation(source) != Some(task.placement)
                     || !config
+                        .verify_issuance(task.principal, task.issuance_scope())
+                        .await?
+                    || !config
                         .authorize_media(task.action(), task.principal, &task.scope)
                         .await?
                 {

@@ -344,26 +344,30 @@ async fn resolve(
         .library
         .as_deref()
         .filter(|serial| routes.contains_key(*serial));
-    let logical_filter = match request
-        .library
-        .as_deref()
-        .filter(|_| explicit_serial.is_none())
-    {
-        Some(scope) => {
-            Some(Uuid::parse_str(scope).map_err(|_| CatalogError::Invalid("带库范围不存在"))?)
-        }
-        None => None,
-    };
-    if logical_filter.is_some_and(|id| id.is_nil()) {
+    let uuid = request.library.as_deref().and_then(|scope| {
+        Uuid::parse_str(scope)
+            .ok()
+            .filter(|id| !id.is_nil() && id.to_string() == scope)
+    });
+    let logical_filter = uuid.filter(|_| explicit_serial.is_none());
+    if request.library.is_some() && explicit_serial.is_none() && logical_filter.is_none() {
         return Err(CatalogError::Invalid("带库范围无效"));
     }
-    // Resolve the authoritative namespaces once for this transaction.
     let mut candidates = Vec::new();
     for (serial, &route) in routes {
-        if explicit_serial.is_some_and(|target| target != serial) {
+        if uuid.is_none() && explicit_serial.is_some_and(|target| target != serial) {
             continue;
         }
         let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
+        if let Some(id) = uuid {
+            let registered = logical_libraries::library_exists_at(tr, ns, serial, id).await?;
+            if registered && (explicit_serial.is_some() || !candidates.is_empty()) {
+                return Err(CatalogError::Invalid("带库标识不唯一"));
+            }
+            if !registered && explicit_serial != Some(serial.as_str()) {
+                continue;
+            }
+        }
         candidates.push((serial, ns));
     }
     let mut result = Vec::new();

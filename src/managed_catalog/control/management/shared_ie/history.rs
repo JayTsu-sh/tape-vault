@@ -29,6 +29,34 @@ struct Coverage {
     map: ElementAddressMap,
 }
 
+// Identity is unique across the management domain. Barcode issuance is scoped
+// to a physical library, so unrelated libraries can still use the same label.
+pub(super) async fn check_identity(
+    tr: &Transaction,
+    serial: &str,
+    barcode: &str,
+    identity: Uuid,
+    bind: bool,
+) -> Result<()> {
+    let by_identity = [PREFIX, b"shared-ie/identity/1/", identity.as_bytes()].concat();
+    let by_label = physical_key(serial, 0x01, barcode.as_bytes());
+    let label = (serial.to_owned(), barcode.to_owned());
+    match (
+        read::<(String, String)>(tr, &by_identity).await?,
+        read::<Uuid>(tr, &by_label).await?,
+    ) {
+        (None, None) if bind => {
+            write(tr, &by_identity, &label)?;
+            write(tr, &by_label, &identity)
+        }
+        (None, None) => Ok(()),
+        (Some(saved), Some(id)) if saved == label && id == identity => Ok(()),
+        _ => Err(CatalogError::Invalid(
+            "介质实物身份与历史条码或物理库不符，须核对换标记录",
+        )),
+    }
+}
+
 fn coverage_key(serial: &str) -> Vec<u8> {
     physical_key(serial, b'F', &[])
 }

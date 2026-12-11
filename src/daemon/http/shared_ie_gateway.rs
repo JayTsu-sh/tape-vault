@@ -95,6 +95,21 @@ impl SharedIeGatewayConfig {
         }
     }
 
+    pub(crate) async fn verify_issuance(
+        &self,
+        principal: Uuid,
+        scope: Option<serde_json::Value>,
+    ) -> crate::error::Result<bool> {
+        let Some(scope) = scope else { return Ok(true) };
+        match authorize_scopes(self, principal, "attest_new_ie_medium", &[scope]).await {
+            Ok(()) => Ok(true),
+            Err((StatusCode::FORBIDDEN, _)) => Ok(false),
+            Err((_, code)) => Err(crate::error::TapeError::NotReady(format!(
+                "入库来源核验不可用（{code}）"
+            ))),
+        }
+    }
+
     pub(crate) async fn authorize_door(
         &self,
         principal: Uuid,
@@ -940,6 +955,12 @@ async fn request_ie_inbound(
         std::slice::from_ref(&intake.scope),
     )
     .await
+    {
+        return error(status, code);
+    }
+    if let Some(scope) = intake.issuance_scope()
+        && let Err((status, code)) =
+            authorize_scopes(&ctx.config, principal, "attest_new_ie_medium", &[scope]).await
     {
         return error(status, code);
     }

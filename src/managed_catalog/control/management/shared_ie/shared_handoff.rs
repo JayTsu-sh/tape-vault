@@ -54,10 +54,10 @@ pub(in crate::managed_catalog::control) async fn require_handoff_manifest_at(
     let Some((layout, current)) = assets(tr, serial).await? else {
         return Ok(());
     };
-    if current.is_empty() {
+    let saved = read::<HandoffManifest>(tr, &manifest_key(serial, release)).await?;
+    if current.is_empty() && saved.is_none() {
         return Ok(());
     }
-    let saved = read::<HandoffManifest>(tr, &manifest_key(serial, release)).await?;
     if let Some(saved) = saved
         && saved.namespace == ns
         && saved.request.release == release

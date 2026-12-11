@@ -196,6 +196,15 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
             counter.fetch_add(1, Ordering::SeqCst);
             assert_eq!(request["principal"], json!(operator));
             assert_eq!(request["management_domain"], json!(domain));
+            if request["action"] == "attest_new_ie_medium" {
+                let scope = &request["scopes"][0];
+                assert_eq!(scope["library_serial"], expected_serial);
+                assert_eq!(scope["logical_library"], json!(logical));
+                assert!(matches!(scope["barcode"].as_str(),Some("T003L8"|"T004L8")));
+                assert!(scope["media_identity"].is_string() && scope["deposit_generation"].is_string());
+                return crate::daemon::http::json_reply(StatusCode::OK,
+                    json!({"version":1,"check_id":request["check_id"],"allow":behavior.load(Ordering::SeqCst)!=4}));
+            }
             if request["action"] == "attest_shared_ie_export_pickup" {
                 let scope = &request["scopes"][0];
                 let allow = controller_attestation.lock().unwrap().as_ref().is_some_and(|facts| {
@@ -1116,6 +1125,15 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
 
     let new_intake_path =
         format!("/libraries/{serial}/admin/tapes/T003L8/intake?management_domain={domain}");
+    decision.store(4, Ordering::SeqCst);
+    let refused = send("POST",&new_intake_path,json!({"request_id":Uuid::new_v4(),"logical_library":logical,"deposit_generation":deposit_new["door_id"]})).await;
+    decision.store(0, Ordering::SeqCst);
+    assert_eq!(
+        refused.0,
+        StatusCode::FORBIDDEN,
+        "unverified issuance: {:?}",
+        refused.1
+    );
     let (status, receipt) = send(
         "POST",
         &new_intake_path,

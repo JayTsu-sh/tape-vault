@@ -40,6 +40,8 @@ pub(crate) struct IntakeTask {
     deposit: Uuid,
     pub(super) assignment: Option<Value>,
     first_intake: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    media_identity: Option<Uuid>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) cancel_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,6 +58,14 @@ impl IntakeTask {
 
     pub(crate) fn is_return(&self) -> bool {
         self.request.handoff_generation.is_some()
+    }
+
+    pub(crate) fn issuance_scope(&self) -> Option<Value> {
+        (self.first_intake && self.phase == IntakePhase::Locking).then(|| json!({
+            "library_serial": self.scope.library_serial, "logical_library": self.request.logical_library,
+            "request_id": self.request.request_id, "barcode": self.plan.barcode,
+            "deposit_generation": self.deposit, "media_identity": self.media_identity,
+        }))
     }
 
     pub(crate) fn action(&self) -> &'static str {
@@ -166,7 +176,7 @@ pub(super) async fn plan(
     {
         return Err(CatalogError::Invalid("I/E 槽与目标逻辑库授权不符"));
     }
-    let (generation, placement) = if let Some(export) = request.handoff_generation {
+    let (generation, placement, identity) = if let Some(export) = request.handoff_generation {
         let record = export_at_address(tr, serial, source)
             .await?
             .filter(|record| {
@@ -184,6 +194,7 @@ pub(super) async fn plan(
         (
             record.binding.operation,
             record.target_placement.ok_or(CatalogError::Incomplete)?,
+            record.media_identity,
         )
     } else {
         let deposit = door::deposit_at(tr, serial, source)
@@ -195,8 +206,19 @@ pub(super) async fn plan(
                     && deposit.layout == layout.generation
             })
             .ok_or(CatalogError::Invalid("条码没有可认领的原放入代次"))?;
-        (deposit.generation, deposit.placement)
+        (
+            deposit.generation,
+            deposit.placement,
+            deposit.media_identity,
+        )
     };
+    let identity = identity
+        .filter(|id| !id.is_nil())
+        .ok_or(CatalogError::Incomplete)?;
+    if !inventory.data_slots.contains(&source) {
+        return Err(CatalogError::Invalid("入库介质类型待核对"));
+    }
+    history::check_identity(tr, serial, barcode, identity, false).await?;
     let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
     let known = history::verified_home(tr, ns, serial, barcode, request.logical_library).await?;
     let first_intake = known.is_none();
@@ -225,6 +247,9 @@ pub(super) async fn plan(
                 (address, map)
             }
         };
+    if inventory.occupied_storage.contains(&home) {
+        return Err(CatalogError::PoolBusy);
+    }
     if logical_libraries::storage_library_at(tr, ns, serial, home)
         .await?
         .is_none_or(|(logical, _)| logical != request.logical_library)
@@ -280,6 +305,7 @@ pub(super) async fn plan(
         deposit: generation,
         assignment: assignment.as_ref().map(TapeAssignment::to_json),
         first_intake,
+        media_identity: Some(identity),
         cancel_requested: false,
         batch: None,
     })
@@ -404,6 +430,14 @@ impl ManagedCatalog {
                             .await?;
                             require_unreserved_barcode_at(&tr, serial, &task.plan.barcode).await?;
                         }
+                        history::check_identity(
+                            &tr,
+                            serial,
+                            &task.plan.barcode,
+                            task.media_identity.ok_or(CatalogError::Incomplete)?,
+                            true,
+                        )
+                        .await?;
                         save(&tr, task)?;
                         Ok(task.receipt())
                     }
@@ -473,6 +507,8 @@ impl ManagedCatalog {
                         if command.is_nil()
                             || !observation.confirms_intake(&task.plan, false, !task.is_return())
                             || observation.target_placement != Some(task.placement)
+                            || observation.target_identity != task.media_identity
+                            || task.media_identity.is_none()
                         {
                             return Err(CatalogError::Incomplete);
                         }
@@ -569,6 +605,8 @@ impl ManagedCatalog {
                                 },
                             ) => {
                                 if lock != observed.continuity
+                                    || task.media_identity.is_none()
+                                    || observed.source_identity != task.media_identity
                                     || !observed.confirms_intake(
                                         &task.plan,
                                         true,

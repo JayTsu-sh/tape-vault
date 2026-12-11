@@ -984,6 +984,7 @@ pub(super) struct IeInventory {
     pub(super) observed_at: String,
     pub(super) slots: BTreeMap<u16, Option<String>>,
     pub(super) occupied_storage: BTreeSet<u16>,
+    pub(super) data_slots: BTreeSet<u16>,
 }
 
 pub(super) async fn current_ie_inventory_at(
@@ -1010,6 +1011,12 @@ pub(super) async fn current_ie_inventory_at(
         slots.insert(address, barcode);
     }
     Ok(Some(IeInventory {
+        data_slots: observation
+            .volumes
+            .iter()
+            .filter(|row| row.element_type == 3 && matches!(row.medium_type, Some(1 | 4)))
+            .map(|row| row.address)
+            .collect(),
         claim,
         slots,
         observed_at: observation.observed_at,

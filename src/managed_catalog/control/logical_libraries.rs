@@ -171,6 +171,18 @@ async fn revision_at(tr: &Transaction, ns: Uuid, serial: &str, id: Uuid) -> Resu
     Ok(read_u64(&raw))
 }
 
+pub(super) async fn library_exists_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    id: Uuid,
+) -> Result<bool> {
+    Ok(tr
+        .get(&by_id(at(ns, serial, b'l'), id), false)
+        .await?
+        .is_some())
+}
+
 pub(in crate::managed_catalog) async fn require_library_at(
     tr: &Transaction,
     ns: Uuid,

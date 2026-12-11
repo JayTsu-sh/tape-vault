@@ -249,6 +249,10 @@ impl ManagedCatalog {
                 .get(&physical_key(serial, b's', &address.to_be_bytes()), false)
                 .await?
                 .is_none()
+                && door::deposit_at(&tr, serial, address).await?.is_none()
+                && door::quarantine_case_at(&tr, serial, address)
+                    .await?
+                    .is_none()
             {
                 targets.push((address, slot));
             }
@@ -447,6 +451,18 @@ impl ManagedCatalog {
                         {
                             return Err(CatalogError::Incomplete);
                         }
+                        let identity = observation
+                            .source_identity
+                            .filter(|id| !id.is_nil())
+                            .ok_or(CatalogError::Incomplete)?;
+                        history::check_identity(
+                            &tr,
+                            serial,
+                            &gate.binding.plan.barcode,
+                            identity,
+                            true,
+                        )
+                        .await?;
                         reserve_export_at(&tr, serial, &gate.binding, observation).await?;
                         if !begin_export_at(&tr, serial, &gate.binding, command, observation)
                             .await?
