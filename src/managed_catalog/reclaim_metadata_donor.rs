@@ -79,7 +79,7 @@ impl Fact {
     pub(super) fn require_plan(&self, plan: &ReclaimMetadataPlan) -> Result<()> {
         node_mutation::id(&self.attempt)?;
         if self.owner == 0
-            || self.owner > 0xFFFF_FFFF_FFFF
+            || (self.owner > 0xFFFF_FFFF_FFFF && !drive_write_owner::is_drive_epoch(self.owner))
             || self.recovery_epoch == 0
             || self.input != plan.0.input
             || self.index != plan.0.previous

@@ -232,6 +232,31 @@ impl ManagedCatalog {
         tapes: &[String],
         confirm_format: bool,
     ) -> Result<Value> {
+        self.admit_selected_pool_in(route, Some(owner), logical, pool, tapes, confirm_format)
+            .await
+    }
+
+    pub(crate) async fn admit_drive_selected_pool(
+        &self,
+        route: ActiveLibraryRoute,
+        logical: Option<Uuid>,
+        pool: &PoolRecord,
+        tapes: &[String],
+        confirm_format: bool,
+    ) -> Result<Value> {
+        self.admit_selected_pool_in(route, None, logical, pool, tapes, confirm_format)
+            .await
+    }
+
+    async fn admit_selected_pool_in(
+        &self,
+        route: ActiveLibraryRoute,
+        library_owner: Option<u64>,
+        logical: Option<Uuid>,
+        pool: &PoolRecord,
+        tapes: &[String],
+        confirm_format: bool,
+    ) -> Result<Value> {
         validate_pool(pool)?;
         logical_libraries::validate_pool_selection(tapes)?;
         if pool.revision != 1 || logical.is_some_and(|id| id.is_nil()) {
@@ -242,8 +267,13 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = routing::require_runtime_active_owner(&tr, serial, route, owner)
-                            .await?;
+                        let ns = match library_owner {
+                            Some(owner) => {
+                                routing::require_runtime_active_owner(&tr, serial, route, owner)
+                                    .await?
+                            }
+                            None => routing::require_drive_ha_namespace(&tr, serial, route).await?,
+                        };
                         let id = id_key(ns, pool.id);
                         if let Some(raw) = tr.get(&id, false).await? {
                             let saved = saved_selection(&raw, pool.id)?;
@@ -277,6 +307,14 @@ impl ManagedCatalog {
                             }
                             return receipt(ns, pool, &saved);
                         }
+                        let owner = match library_owner {
+                            Some(owner) => owner,
+                            None => {
+                                logical_libraries::selection_authority_at(&tr, serial, route, tapes)
+                                    .await?
+                                    .1
+                            }
+                        };
                         admit_at(
                             &tr,
                             ns,
@@ -763,12 +801,49 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         owner: u64,
     ) -> Result<()> {
+        self.advance_selected_pool_in(serial, route, owner, None)
+            .await
+    }
+
+    pub(crate) async fn advance_drive_selected_pool(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DriveReadClaim,
+    ) -> Result<()> {
+        self.advance_selected_pool_in(serial, route, claim.round, Some(claim))
+            .await
+    }
+
+    async fn advance_selected_pool_in(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: u64,
+        claim: Option<DriveReadClaim>,
+    ) -> Result<()> {
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = routing::require_runtime_active_owner(&tr, serial, route, owner)
+                        let ns = if let Some(claim) = claim {
+                            let ns = routing::require_expected_active_namespace(
+                                &tr,
+                                serial,
+                                Some(route),
+                            )
                             .await?;
+                            if !routing::drive_mode_at(&tr, serial).await?
+                                || pending_ids_at(&tr, ns, serial, 1).await?.is_empty()
+                            {
+                                return Ok(());
+                            }
+                            management::rescan::require_changer_inflight_at(&tr, ns, serial, claim)
+                                .await?;
+                            ns
+                        } else {
+                            routing::require_runtime_active_owner(&tr, serial, route, owner).await?
+                        };
                         for pool in pending_ids_at(&tr, ns, serial, 100).await? {
                             if settle_or_enqueue_at(&tr, ns, serial, pool).await? {
                                 break;

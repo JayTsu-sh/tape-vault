@@ -50,7 +50,7 @@ async fn media_assign_journal_pins_format_intent_and_atomic_membership() {
             .create_logical_library(
                 &serial,
                 route,
-                owner,
+                Some(owner),
                 CreateLogicalLibrary {
                     version: 1,
                     id,

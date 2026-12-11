@@ -1,12 +1,83 @@
 use super::*;
-use crate::daemon::{drive_read, drive_recall};
-use crate::managed_catalog::{LibraryHandoffPhase, PoolPolicy, PoolRecord};
+use crate::client::fdb::management::ManagementIntent;
+use crate::daemon::{drive_read, drive_recall, net::NodeInput};
+use crate::managed_catalog::{
+    ChangerRescanSample, DriveReadClaim, LibraryHandoffPhase, ManagementRequest,
+};
 use crate::scsi::{device::ScsiResult, sim::SimTransport};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Devices {
     serial: String,
     library: SimLibrary,
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；模拟逐设备离线交还核验"]
+async fn offline_release_verifies_the_original_device_scope() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let ns = Uuid::new_v4();
+    let serial = format!("SPLIT-OFFLINE-{ns}");
+    let challenge = Uuid::new_v4();
+    let barriers: Vec<_> = (1..=3).map(|id| json!({"version":1,"library_serial":serial,
+        "challenge":challenge,"node_id":id,"term":7,"leader":2,"role":if id==2 {"Leader"} else {"Follower"},
+        "members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,
+        "applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,
+        "catalog_empty":true,"devices":["SIMDRV0000","SIMDRV0001",serial]})).collect();
+    let proof = verify_native_barriers(&serial, challenge, &barriers).unwrap();
+    let route = catalog
+        .initialize_native_drive_library(ns, &proof)
+        .await
+        .unwrap();
+    let library = SimLibrary::new(2, 4, 1);
+    library.enable_changer_pr();
+    let devices = Devices {
+        serial: serial.clone(),
+        library: library.clone(),
+    };
+    let drive = library.drive_as(0, 1);
+    let key = ReservationKey::new(1, 1);
+    reservation::fence(&drive, key).unwrap();
+    let operation = Uuid::new_v4();
+    let release = catalog
+        .begin_drive_ha_release(&serial, route, operation)
+        .await
+        .unwrap();
+    assert!(
+        verify_library_release_offline(&catalog, &serial, ns, operation, &devices)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        catalog.library_handoff(&serial, route, None).await.unwrap(),
+        Some(release)
+    );
+    assert_eq!(
+        reservation::read_handoff_status(&drive).unwrap().keys,
+        [key.0]
+    );
+
+    reservation::release_and_unregister(&drive, key).unwrap();
+    let completed = verify_library_release_offline(&catalog, &serial, ns, operation, &devices)
+        .await
+        .unwrap();
+    assert_eq!(completed.phase, LibraryHandoffPhase::Released);
+    assert_eq!(
+        verify_library_release_offline(&catalog, &serial, ns, operation, &devices)
+            .await
+            .unwrap(),
+        completed,
+    );
+    assert_eq!(
+        catalog
+            .begin_drive_ha_reload(&serial, route, Uuid::new_v4(), operation)
+            .await
+            .unwrap()
+            .phase,
+        LibraryHandoffPhase::Loading
+    );
 }
 
 impl DeviceProvider for Devices {
@@ -36,11 +107,56 @@ struct ReleaseFault {
     armed: AtomicBool,
     applied: AtomicBool,
     return_reply: AtomicBool,
+    unloads: AtomicUsize,
 }
 
 struct LostReleaseReply {
     inner: SimTransport,
     fault: Arc<ReleaseFault>,
+    index: usize,
+}
+
+struct FaultyInventory {
+    inner: SimTransport,
+    fail_scan: Arc<AtomicBool>,
+    hold_scan: Arc<AtomicBool>,
+    scan_entered: mpsc::Sender<()>,
+    moves: Arc<AtomicUsize>,
+}
+
+impl TapeTransport for FaultyInventory {
+    fn identity(&self) -> &str {
+        self.inner.identity()
+    }
+    fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
+        if cdb[0] == crate::scsi::cdb::opcode::MOVE_MEDIUM
+            && self.moves.fetch_add(1, Ordering::AcqRel) == 0
+        {
+            self.inner.execute_no_data(cdb, timeout)?;
+            return Err(TapeError::ScsiHost(3));
+        }
+        self.inner.execute_no_data(cdb, timeout)
+    }
+    fn execute_read(&self, cdb: &[u8], buf: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+        if cdb[0] == crate::scsi::cdb::opcode::READ_ELEMENT_STATUS {
+            if self.fail_scan.load(Ordering::Acquire) {
+                let _ = self.scan_entered.send(());
+                return Err(TapeError::ScsiHost(3));
+            }
+            if self.hold_scan.load(Ordering::Acquire) {
+                let _ = self.scan_entered.send(());
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while self.hold_scan.load(Ordering::Acquire) {
+                    assert!(Instant::now() < deadline, "模拟重扫未解除暂停");
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
+        self.inner.execute_read(cdb, buf, timeout)
+    }
+    fn execute_write(&self, cdb: &[u8], buf: &[u8], timeout: u32) -> Result<ScsiResult> {
+        self.inner.execute_write(cdb, buf, timeout)
+    }
 }
 
 impl TapeTransport for LostReleaseReply {
@@ -48,14 +164,21 @@ impl TapeTransport for LostReleaseReply {
         self.inner.identity()
     }
     fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
-        self.inner.execute_no_data(cdb, timeout)
+        let reply = self.inner.execute_no_data(cdb, timeout)?;
+        if cdb[0] == crate::scsi::cdb::opcode::LOAD_UNLOAD && cdb[4] & 1 == 0 {
+            assert_eq!(self.index, 0, "卸带必须发给原源驱");
+            self.fault.unloads.fetch_add(1, Ordering::AcqRel);
+            return Err(TapeError::ScsiHost(3));
+        }
+        Ok(reply)
     }
     fn execute_read(&self, cdb: &[u8], buf: &mut [u8], timeout: u32) -> Result<ScsiResult> {
         self.inner.execute_read(cdb, buf, timeout)
     }
     fn execute_write(&self, cdb: &[u8], buf: &[u8], timeout: u32) -> Result<ScsiResult> {
         let answer = self.inner.execute_write(cdb, buf, timeout)?;
-        if self.fault.armed.load(Ordering::Acquire)
+        if self.index == 1
+            && self.fault.armed.load(Ordering::Acquire)
             && cdb[0] == crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT
         {
             self.fault.count.fetch_add(1, Ordering::AcqRel);
@@ -72,10 +195,37 @@ impl TapeTransport for LostReleaseReply {
     }
 }
 
+struct LostReserveReply {
+    inner: SimTransport,
+    calls: Arc<AtomicUsize>,
+}
+
+impl TapeTransport for LostReserveReply {
+    fn identity(&self) -> &str {
+        self.inner.identity()
+    }
+    fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
+        self.inner.execute_no_data(cdb, timeout)
+    }
+    fn execute_read(&self, cdb: &[u8], buf: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+        self.inner.execute_read(cdb, buf, timeout)
+    }
+    fn execute_write(&self, cdb: &[u8], buf: &[u8], timeout: u32) -> Result<ScsiResult> {
+        let result = self.inner.execute_write(cdb, buf, timeout)?;
+        if cdb[0] == crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT
+            && cdb[1] & 0x1f == 1
+            && self.calls.fetch_add(1, Ordering::AcqRel) == 0
+        {
+            return Err(TapeError::ScsiHost(3));
+        }
+        Ok(result)
+    }
+}
+
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；设备均为 SimLibrary"]
 fn drive_ha_cutover_and_releases_every_device_with_the_original_receipt() {
-    use super::pool_migration::drive_replica_write::start_drive;
+    use super::drive_replica_write::start_drive;
 
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
@@ -90,9 +240,14 @@ fn drive_ha_cutover_and_releases_every_device_with_the_original_receipt() {
     let barriers: Vec<_> = (1..=3).map(|id| json!({"version":1,"library_serial":serial,
         "challenge":challenge,"node_id":id,"term":7,"leader":2,"role":if id==2 {"Leader"} else {"Follower"},
         "members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,
-        "applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect();
+        "applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true,
+        "devices":["SIMDRV0000","SIMDRV0001",serial]})).collect();
     let proof = verify_native_barriers(&serial, challenge, &barriers).unwrap();
     let sim = SimLibrary::new(2, 4, 1);
+    sim.set_quirks(crate::scsi::sim::SimQuirks {
+        dvcid_vendor_model: true,
+        ..Default::default()
+    });
     sim.enable_changer_pr();
     sim.insert_cartridge(SimCartridge::blank("CUT001L8", 1 << 20), 0)
         .unwrap();
@@ -100,127 +255,25 @@ fn drive_ha_cutover_and_releases_every_device_with_the_original_receipt() {
         serial: serial.clone(),
         library: sim.clone(),
     };
-    let pool = PoolRecord {
-        id: Uuid::new_v4(),
-        library_serial: serial.clone(),
-        name: "original".into(),
-        file_limit: 100,
-        created_at_millis: 1,
-        revision: 1,
-        policy: PoolPolicy::default(),
-    };
-    let route = rt.block_on(async {
-        let route = catalog.initialize_native_library(ns, &proof).await.unwrap();
-        catalog
-            .enable_library_handoff_offline(&serial, ns)
-            .await
-            .unwrap();
-        let epoch = route.initial_owner_epoch;
-        let _ = catalog
-            .create_admin_pool(&serial, route, epoch, None, &pool)
-            .await
-            .unwrap();
-        let opened = devices.open_all().unwrap();
-        let saved = management::observe_devices(&opened, 1, epoch).unwrap();
-        catalog
-            .record_active_library_inventory(&serial, route, epoch, &saved)
-            .await
-            .unwrap();
-        let operation = Uuid::new_v4();
-        let original = LibraryHandoff {
-            library_serial: serial.clone(),
-            namespace: ns,
-            operation,
-            release: None,
-            phase: LibraryHandoffPhase::Releasing,
-            release_key: ReservationKey::new(1, epoch).0,
-            release_retry_used: false,
-            attempt_key: None,
-            owner_epoch: epoch,
-            devices: scope(&opened, &serial).unwrap(),
-            detail: None,
-        };
-        catalog
-            .begin_library_handoff(&original, route)
-            .await
-            .unwrap();
-        assert!(
-            activate_drive_ha_offline(&catalog, &serial, ns, operation, &devices)
-                .await
-                .is_err()
-        );
-        let released = verify_library_release_offline(&catalog, &serial, ns, operation, &devices)
-            .await
-            .unwrap();
-        assert_eq!(released.phase, LibraryHandoffPhase::Released);
-        let changer = sim.changer_as(1);
-        let external = ReservationKey(0x1234);
-        reservation::reserve_for_reload(&changer, external).unwrap();
-        assert!(
-            activate_drive_ha_offline(&catalog, &serial, ns, operation, &devices)
-                .await
-                .is_err()
-        );
-        reservation::clear_reload_registration(&changer, external).unwrap();
-        let mut movement = MediumChanger::new(&changer);
-        let map = movement.load_address_map().unwrap().clone();
-        movement
-            .move_medium(map.storage_start, map.storage_start + 1)
-            .unwrap();
-        assert!(
-            activate_drive_ha_offline(&catalog, &serial, ns, operation, &devices)
-                .await
-                .is_err()
-        );
-        assert!(
-            catalog
-                .drive_ha_devices(&serial, route)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        // Restore the observed inventory without rewriting its FDB facts.
-        movement
-            .move_medium(map.storage_start + 1, map.storage_start)
-            .unwrap();
-        activate_drive_ha_offline(&catalog, &serial, ns, operation, &devices)
-            .await
-            .unwrap();
-        assert_eq!(
-            catalog.active_library_route(&serial).await.unwrap(),
-            Some(route)
-        );
-        assert_eq!(
-            catalog
-                .active_pool_for_route(&serial, route, pool.id)
-                .await
-                .unwrap(),
-            Some(pool.clone())
-        );
-        assert_eq!(
-            catalog
-                .library_handoff(&serial, route, Some(operation))
-                .await
-                .unwrap(),
-            Some(released)
-        );
-        assert!(
-            catalog
-                .claim_active_owner_epoch(&serial, epoch + 1)
-                .await
-                .is_err()
-        );
-        assert!(
-            catalog
-                .begin_handoff_fence(&serial, route, epoch + 1, Uuid::new_v4())
-                .await
-                .is_err()
-        );
-        route
-    });
+    let route = rt
+        .block_on(catalog.initialize_native_drive_library(ns, &proof))
+        .unwrap();
+    assert!(
+        rt.block_on(catalog.claim_active_owner_epoch(&serial, route.initial_owner_epoch + 1))
+            .is_err()
+    );
+    assert!(
+        rt.block_on(catalog.begin_handoff_fence(
+            &serial,
+            route,
+            route.initial_owner_epoch + 1,
+            Uuid::new_v4(),
+        ))
+        .is_err()
+    );
 
     let root = std::env::temp_dir().join(format!("tapers-drive-ha-release-{ns}"));
-    let control = FdbOwnerControl {
+    let control = DeviceCatalog {
         catalog: catalog.clone(),
         serial: serial.clone(),
         route,
@@ -241,14 +294,11 @@ fn drive_ha_cutover_and_releases_every_device_with_the_original_receipt() {
             events,
             move || {
                 let inner = library.drive_as(index, u32::from(node));
-                if index == 1 {
-                    Ok(Box::new(LostReleaseReply {
-                        inner,
-                        fault: injected.clone(),
-                    }))
-                } else {
-                    Ok(Box::new(inner))
-                }
+                Ok(Box::new(LostReleaseReply {
+                    inner,
+                    index,
+                    fault: injected.clone(),
+                }))
             },
         )
         .unwrap();
@@ -270,40 +320,473 @@ fn drive_ha_cutover_and_releases_every_device_with_the_original_receipt() {
 
     let (events, received) = mpsc::channel();
     let library = sim.clone();
+    let drive_serials = vec!["SIMDRV0000".into(), "SIMDRV0001".into()];
     let changer = drive_recall::spawn_drive_recall_changer(
-        control,
-        vec!["SIMDRV0000".into(), "SIMDRV0001".into()],
+        control.clone(),
+        drive_serials.clone(),
         13,
-        FileService::new(root.join("changer")).unwrap(),
         events,
         move || Ok(Box::new(library.changer_as(13))),
     )
     .unwrap();
-    start_drive(&changer, &received, 13, route, 710);
-    actors.push((changer, received));
+    let observed_changer = changer.status.clone();
 
-    let router = fdb_http::writer_router(
+    let router = catalog_http::drive_ha_writer_router(
         catalog.clone(),
         [(serial.clone(), route)].into(),
         Default::default(),
         Default::default(),
-        Default::default(),
+        Vec::new(),
+        [(serial.clone(), observed_changer.clone())].into(),
     )
     .unwrap();
     let listener = rt
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
         .unwrap();
-    let client = FdbClient::new([listener.local_addr().unwrap().to_string()]).unwrap();
+    let client = FdbClient::new([listener.local_addr().unwrap().to_string()])
+        .unwrap()
+        .with_timeouts(Duration::from_secs(3), Duration::from_secs(10));
     let server = rt.spawn(async move { axum::serve(listener, router).await.unwrap() });
+    // Atomic pool metadata remains available before the changer has fenced.
+    let empty_pool = Uuid::new_v4();
+    let create = || client.create_pool(&serial, ns, empty_pool, "empty-split", 100, 1);
+    assert_eq!(create().unwrap()["pool"]["id"], empty_pool.to_string());
+    assert_eq!(create().unwrap()["pool"]["revision"], 1);
+    let policy = root.join("split-pool-rename.json");
+    client
+        .prepare_management(
+            &serial,
+            ManagementIntent::Set {
+                selector: "empty-split".into(),
+                attribute: "name".into(),
+                value: "renamed-split".into(),
+            },
+        )
+        .unwrap()
+        .save_new(&policy)
+        .unwrap();
+    let renamed = client.submit_management(&policy).unwrap();
+    assert_eq!(renamed["status"], "succeeded");
+    assert_eq!(renamed["result"]["pool"]["name"], "renamed-split");
+    assert_eq!(renamed["result"]["pool"]["revision"], 2);
+    assert_eq!(client.submit_management(&policy).unwrap(), renamed);
+    let delete = root.join("split-pool-delete.json");
+    client
+        .prepare_management(
+            &serial,
+            ManagementIntent::Delete {
+                selector: "renamed-split".into(),
+            },
+        )
+        .unwrap()
+        .save_new(&delete)
+        .unwrap();
+    let deleted = client.submit_management(&delete).unwrap();
+    assert_eq!(deleted["status"], "succeeded");
+    assert_eq!(deleted["result"]["deleted"], true);
+    assert_eq!(client.submit_management(&delete).unwrap(), deleted);
+    assert_eq!(
+        client.management_request_status(&delete, true).unwrap(),
+        deleted
+    );
+    let patch_drive = |file: &str, enabled: bool, revision: u64| {
+        let path = root.join(file);
+        client.prepare_control(&serial, ns, json!({
+            "kind":"drive","serial":"SIMDRV0001","patch":{"enabled":enabled},"revision":revision,
+        })).unwrap().save_new(&path).unwrap();
+        let task = client.submit_management(&path).unwrap();
+        assert_eq!(task["status"], "succeeded");
+        assert_eq!(task["result"]["policy"]["enabled"], enabled);
+        assert_eq!(client.submit_management(&path).unwrap(), task);
+        assert_eq!(client.management_request_status(&path, true).unwrap(), task);
+        task["result"]["policy"]["revision"].as_u64().unwrap()
+    };
+    let revision = client
+        .management_policy(&serial, "drive", "SIMDRV0001")
+        .unwrap()["policy"]["revision"]
+        .as_u64()
+        .unwrap();
+    let disabled = patch_drive("idle-drive-disable.json", false, revision);
+    assert_eq!(disabled, revision + 1);
+    assert_eq!(
+        patch_drive("idle-drive-enable.json", true, disabled),
+        disabled + 1
+    );
+    start_drive(&changer, &received, 13, route, 710);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let view = client.library_inventory(&serial).unwrap();
+        let inventory = &view["library"]["inventory"];
+        if inventory["round"] == 710 {
+            assert_eq!(inventory["owner"], 13);
+            assert!(inventory["slot_layout"].is_object());
+            assert_eq!(inventory["drives"].as_array().unwrap().len(), 2);
+            assert_eq!(inventory["volumes"][0]["barcode"], "CUT001L8");
+            assert_eq!(view["library"]["inventory_owner_current"], true);
+            break;
+        }
+        assert!(Instant::now() < deadline, "机械手未发布完整库存：{view}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let rescan = root.join("explicit-rescan.json");
+    client
+        .prepare_management(&serial, ManagementIntent::LibraryRescan)
+        .unwrap()
+        .save_new(&rescan)
+        .unwrap();
+    client.submit_management(&rescan).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let receipt = loop {
+        let task = client.management_request_status(&rescan, false).unwrap();
+        if task["status"] == "succeeded" {
+            assert_eq!(task["result"]["node"], 13);
+            assert_eq!(task["result"]["round"], 710);
+            break task;
+        }
+        assert!(Instant::now() < deadline, "机械手重扫未完成：{task}");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(client.submit_management(&rescan).unwrap(), receipt);
+    let first = client.library_inventory(&serial).unwrap()["library"]["inventory"].clone();
+    assert_eq!(receipt["result"]["captured_at"], first["observed_at"]);
+    let prior = DriveReadClaim {
+        node: 13,
+        round: 710,
+    };
+    let request = ManagementRequest::parse(receipt["request"].clone()).unwrap();
+    let replay = ChangerRescanSample::Failed {
+        captured_at: crate::ltfs::label::ltfs_time_now(),
+        error: "迟到的非原采样".into(),
+    };
+    assert_eq!(
+        rt.block_on(catalog.complete_changer_rescan(&serial, route, prior, &request, &replay))
+            .unwrap(),
+        receipt
+    );
+    let (done, disposed) = mpsc::channel();
+    changer
+        .exec
+        .send(ExecRequest::Shutdown { done: Some(done) })
+        .unwrap();
+    disposed.recv_timeout(Duration::from_secs(5)).unwrap();
+    let prepare = |name: &str| {
+        let path = root.join(name);
+        client
+            .prepare_management(&serial, ManagementIntent::LibraryRescan)
+            .unwrap()
+            .save_new(&path)
+            .unwrap();
+        assert_eq!(client.submit_management(&path).unwrap()["status"], "queued");
+        path
+    };
+    let cancelled = prepare("rescan-cancelled.json");
+    let cancelled_receipt = client.management_request_status(&cancelled, true).unwrap();
+    assert_eq!(cancelled_receipt["status"], "cancelled");
+    assert_eq!(
+        client.submit_management(&cancelled).unwrap(),
+        cancelled_receipt
+    );
+    let recovered = prepare("rescan-recovered.json");
+    let running = rt
+        .block_on(catalog.begin_next_changer_rescan(&serial, route, prior))
+        .unwrap()
+        .unwrap();
+    let before_takeover = client.management_request_status(&recovered, false).unwrap();
+    assert_eq!(before_takeover["status"], "running");
+    assert_eq!(
+        before_takeover["operation"],
+        running.operation().to_string()
+    );
+    assert!(client.management_request_status(&recovered, true).is_err());
+    sim.insert_cartridge(SimCartridge::blank("CUT002L8", 1 << 20), 1)
+        .unwrap();
+    let assigned_barcode = "CUT003L8";
+    sim.insert_cartridge(SimCartridge::blank(assigned_barcode, 64 << 20), 2)
+        .unwrap();
+    let fail_scan = Arc::new(AtomicBool::new(true));
+    let gate = fail_scan.clone();
+    let hold_scan = Arc::new(AtomicBool::new(false));
+    let hold = hold_scan.clone();
+    let (scan_event, scan_entered) = mpsc::channel();
+    let (events, received) = mpsc::channel();
+    let library = sim.clone();
+    let move_count = Arc::new(AtomicUsize::new(0));
+    let moves = move_count.clone();
+    let next =
+        drive_recall::spawn_drive_recall_changer(control, drive_serials, 15, events, move || {
+            Ok(Box::new(FaultyInventory {
+                inner: library.changer_as(15),
+                fail_scan: gate.clone(),
+                hold_scan: hold.clone(),
+                scan_entered: scan_event.clone(),
+                moves: moves.clone(),
+            }))
+        })
+        .unwrap();
+    start_drive(&next, &received, 15, route, 711);
+    *observed_changer.lock().unwrap() = next.status.lock().unwrap().clone();
+    scan_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let failed_receipt = loop {
+        let task = client.management_request_status(&recovered, false).unwrap();
+        if task["status"] == "failed" {
+            assert_eq!(task["owner_epoch"], 711);
+            assert_eq!(task["operation"], before_takeover["operation"]);
+            assert!(
+                task["result"]["error"]
+                    .as_str()
+                    .is_some_and(|error| !error.is_empty())
+            );
+            break task;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "接管后的重扫未记录原错误：{task}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(
+        client.submit_management(&recovered).unwrap(),
+        failed_receipt
+    );
+    let stale = client.library_inventory(&serial).unwrap();
+    assert_eq!(stale["library"]["inventory"], first);
+    assert_eq!(stale["library"]["inventory_owner_current"], false);
+    assert_eq!(
+        stale["library"]["inventory_observation"]["owner_matches_current"],
+        false
+    );
+    let tape = client
+        .tape_inventory_entry(&serial, None, "CUT001L8")
+        .unwrap();
+    assert_eq!(tape["tape"]["observation"]["owner_current"], false);
+    assert!(matches!(
+        rt.block_on(catalog.record_changer_inventory(&serial, route, prior, &first)),
+        Err(crate::managed_catalog::CatalogError::OwnerFenced),
+    ));
+    fail_scan.store(false, Ordering::Release);
+    let native_rescan = root.join("native-rescan.json");
+    client
+        .prepare_control(&serial, ns, json!({"kind":"library-rescan"}))
+        .unwrap()
+        .save_new(&native_rescan)
+        .unwrap();
+    client.submit_management(&native_rescan).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(9);
+    loop {
+        let view = client.library_inventory(&serial).unwrap();
+        let inventory = &view["library"]["inventory"];
+        if inventory["round"] == 711 {
+            assert_eq!(inventory["owner"], 15);
+            assert_eq!(view["library"]["inventory_owner_current"], true);
+            assert_eq!(inventory["volumes"][1]["barcode"], "CUT002L8");
+            break;
+        }
+        assert!(Instant::now() < deadline, "接管后未恢复库存发布：{view}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let recovered_inventory = client
+        .management_request_status(&native_rescan, false)
+        .unwrap();
+    assert_eq!(recovered_inventory["status"], "succeeded");
+    assert_eq!(recovered_inventory["result"]["round"], 711);
+    let tape = client
+        .tape_inventory_entry(&serial, None, "CUT002L8")
+        .unwrap();
+    assert_eq!(tape["tape"]["observation"]["owner_current"], true);
+    assert_eq!(tape["tape"]["address"], 1002);
+    let move_tape = |name: &str, barcode: &str, destination: &str, expected: &str| {
+        let path = root.join(name);
+        client
+            .prepare_management(
+                &serial,
+                ManagementIntent::TapeMove {
+                    barcode: barcode.into(),
+                    destination: destination.into(),
+                    pool_selector: None,
+                },
+            )
+            .unwrap()
+            .save_new(&path)
+            .unwrap();
+        client.submit_management(&path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(7);
+        loop {
+            let task = client.management_request_status(&path, false).unwrap();
+            if task["status"] == expected {
+                assert_eq!(client.submit_management(&path).unwrap(), task);
+                return task;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "原搬带任务未到达期望状态 {expected}：{task}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let ie = crate::scsi::sim::IE_START;
+    let outbound = move_tape("move-to-ie.json", "CUT001L8", "ieslot", "succeeded");
+    assert_eq!(outbound["owner_epoch"], 711);
+    assert_eq!(outbound["result"]["from"], 1001);
+    assert_eq!(outbound["result"]["to"], ie);
+    assert_eq!(outbound["result"]["home_address"], 1001);
+    assert_eq!(move_count.load(Ordering::Acquire), 1);
+    let moved = client
+        .tape_inventory_entry(&serial, None, "CUT001L8")
+        .unwrap();
+    assert_eq!(moved["tape"]["address"], ie);
+    assert_eq!(moved["tape"]["observation"]["owner_current"], true);
+
+    let busy = move_tape("move-ie-occupied.json", "CUT002L8", "ieslot", "failed");
+    assert_eq!(busy["result"]["effects"], "not_started");
+    assert_eq!(move_count.load(Ordering::Acquire), 1);
+
+    let inbound = move_tape("move-to-home.json", "CUT001L8", "homeslot", "succeeded");
+    assert_eq!(inbound["result"]["from"], ie);
+    assert_eq!(inbound["result"]["to"], 1001);
+    assert_eq!(move_count.load(Ordering::Acquire), 2);
+
+    let changer_device = sim.changer_as(15);
+    let mut robot = MediumChanger::new(&changer_device);
+    let map = robot.load_address_map().unwrap().clone();
+    // Place an unassigned cartridge in an idle drive using the simulator fixture.
+    robot
+        .move_medium(map.storage_start + 1, map.dt_start)
+        .unwrap();
+    let loaded = move_tape(
+        "move-loaded-to-home.json",
+        "CUT002L8",
+        "homeslot",
+        "succeeded",
+    );
+    assert_eq!(loaded["result"]["from"], map.dt_start);
+    assert_eq!(loaded["result"]["to"], map.storage_start + 1);
+    assert_eq!(move_count.load(Ordering::Acquire), 3);
+    assert_eq!(fault.unloads.load(Ordering::Acquire), 1);
+
+    let assign = root.join("assign-empty-split.json");
+    client
+        .create_pool(&serial, ns, Uuid::new_v4(), "original", 100, 1)
+        .unwrap();
+    client
+        .prepare_management(
+            &serial,
+            ManagementIntent::TapeAssign {
+                barcode: assigned_barcode.into(),
+                pool_selector: "original".into(),
+                confirm_format: true,
+                force_format: false,
+            },
+        )
+        .unwrap()
+        .save_new(&assign)
+        .unwrap();
+    client.submit_management(&assign).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let task = client.management_request_status(&assign, false).unwrap();
+        if task["status"] == "succeeded" {
+            assert_eq!(task["result"]["barcode"], assigned_barcode);
+            assert_eq!(task["result"]["source"]["files"], 0);
+            assert_eq!(task["result"]["source"]["paths"], 0);
+            assert_eq!(client.submit_management(&assign).unwrap(), task);
+            break;
+        }
+        assert!(Instant::now() < deadline, "逐驱动器分配未结清：{task}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let maintain = |filename: &str, kind: &str, patch: Option<serde_json::Value>| {
+        let assignment = rt
+            .block_on(catalog.tape_assignment(&serial, assigned_barcode))
+            .unwrap()
+            .unwrap();
+        let mut change = json!({
+            "kind":kind,"barcode":assigned_barcode,"pool":assignment.pool_id,
+            "volume":assignment.volume_id,"revision":assignment.revision,
+        });
+        if let Some(patch) = patch {
+            change["patch"] = patch;
+        }
+        let path = root.join(filename);
+        client
+            .prepare_control(&serial, ns, change)
+            .unwrap()
+            .save_new(&path)
+            .unwrap();
+        client.submit_management(&path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let task = client.management_request_status(&path, false).unwrap();
+            if task["status"] == "succeeded" {
+                return task;
+            }
+            assert!(Instant::now() < deadline, "设备维护未结清：{task}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let validated = maintain("split-validate.json", "media-validate", None);
+    assert_eq!(
+        validated["result"]["result"]["validation"]["scope"],
+        "label_and_index"
+    );
+    maintain("split-offline.json", "tape", Some(json!({"online":false})));
+    let online = maintain("split-online.json", "media-online", None);
+    assert_eq!(online["result"]["result"]["validation"]["generation"], 1);
+    assert!(
+        rt.block_on(catalog.tape_assignment(&serial, assigned_barcode))
+            .unwrap()
+            .unwrap()
+            .online
+    );
+    maintain("split-unassign.json", "media-unassign", None);
+    assert!(
+        rt.block_on(catalog.tape_assignment(&serial, assigned_barcode))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fault.unloads.load(Ordering::Acquire), 2);
+
+    actors.push((next, received));
+    hold_scan.store(true, Ordering::Release);
+    let draining_rescan = prepare("rescan-before-release.json");
+    scan_entered.recv_timeout(Duration::from_secs(5)).unwrap();
     let release = Uuid::new_v4();
     fault.armed.store(true, Ordering::Release);
     let initial = client.release_library(&serial, ns, release).unwrap();
     assert_eq!(initial["phase"], "releasing");
     assert_eq!(initial["devices"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        client
+            .management_request_status(&draining_rescan, false)
+            .unwrap()["status"],
+        "running"
+    );
+    assert!(!fault.applied.load(Ordering::Acquire));
+    assert_eq!(
+        client.submit_management(&native_rescan).unwrap(),
+        recovered_inventory
+    );
+    let draining = client.library_inventory(&serial).unwrap();
+    assert_eq!(draining["library"]["inventory"]["round"], 711);
+    assert_eq!(draining["library"]["inventory_owner_current"], false);
     assert!(
         rt.block_on(catalog.drive_ha_admitting(&serial, route))
             .is_err()
     );
+    hold_scan.store(false, Ordering::Release);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let task = client
+            .management_request_status(&draining_rescan, false)
+            .unwrap();
+        if task["status"] == "succeeded" {
+            assert_eq!(task["owner_epoch"], 711);
+            break;
+        }
+        assert!(Instant::now() < deadline, "交还前重扫未结清：{task}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     while !fault.applied.load(Ordering::Acquire) {
         assert!(Instant::now() < deadline, "release did not reach drive 1");
@@ -345,6 +828,297 @@ fn drive_ha_cutover_and_releases_every_device_with_the_original_receipt() {
             .unwrap();
     }
     for _ in 0..actors.len() {
+        disposed.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    let logical = Uuid::new_v4();
+    let preview = rt
+        .block_on(activate_logical_library_offline(
+            &catalog, &serial, ns, logical, release, None, &devices,
+        ))
+        .unwrap();
+    assert_eq!(preview["status"], "preview", "{preview}");
+    assert_eq!(preview["blocking_reasons"], json!([]));
+    let fingerprint = preview["plan_sha256"].as_str().unwrap();
+    let activated = rt
+        .block_on(activate_logical_library_offline(
+            &catalog,
+            &serial,
+            ns,
+            logical,
+            release,
+            Some(fingerprint),
+            &devices,
+        ))
+        .unwrap();
+    assert_eq!(activated["status"], "enabled", "{activated}");
+    assert_eq!(activated["logical_library"]["id"], logical.to_string());
+    assert_eq!(
+        rt.block_on(catalog.drive_ha_devices(&serial, route))
+            .unwrap()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        rt.block_on(activate_logical_library_offline(
+            &catalog,
+            &serial,
+            ns,
+            logical,
+            release,
+            Some(fingerprint),
+            &devices,
+        ))
+        .unwrap(),
+        activated
+    );
+    let external = sim.drive_as(1, 30);
+    let external_key = ReservationKey(0x1234);
+    reservation::reserve_for_reload(&external, external_key).unwrap();
+    let reload = Uuid::new_v4();
+    assert_eq!(
+        client
+            .acquire_library(&serial, ns, reload, release)
+            .unwrap()["phase"],
+        "loading"
+    );
+    let control = DeviceCatalog {
+        catalog: catalog.clone(),
+        serial: serial.clone(),
+        route,
+        storage: Default::default(),
+    };
+    let (events, events_in) = mpsc::channel();
+    let sim_drive = sim.clone();
+    let (blocked, _) = drive_read::spawn_drive_actor(
+        control.clone(),
+        "SIMDRV0001".into(),
+        22,
+        FileService::new(root.join("reload-blocked")).unwrap(),
+        events,
+        true,
+        move || Ok(Box::new(sim_drive.drive_as(1, 22))),
+    )
+    .unwrap();
+    let permit = Arc::new(Permission::default());
+    assert!(permit.renew(
+        1600,
+        Phase::Fencing,
+        Instant::now() + Duration::from_secs(30)
+    ));
+    blocked
+        .exec
+        .send(ExecRequest::AttachPermission { permission: permit })
+        .unwrap();
+    blocked
+        .exec
+        .send(ExecRequest::Takeover { round: 1600 })
+        .unwrap();
+    wait_phase(&client, &serial, ns, reload, "blocked");
+    assert_eq!(
+        reservation::read_handoff_status(&external)
+            .unwrap()
+            .holder
+            .unwrap()
+            .0,
+        external_key.0
+    );
+    let (stopped, stop_ack) = mpsc::channel();
+    blocked
+        .exec
+        .send(ExecRequest::Shutdown {
+            done: Some(stopped),
+        })
+        .unwrap();
+    stop_ack.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(events_in);
+    reservation::clear_reload_registration(&external, external_key).unwrap();
+    assert_eq!(
+        client
+            .acquire_library(&serial, ns, reload, release)
+            .unwrap()["phase"],
+        "loading"
+    );
+
+    // The next owner observes the exact original key installed before
+    // the previous drive worker exited without publishing recovery.
+    let (events, previous_events) = mpsc::channel();
+    let prior_medium = sim.clone();
+    let (prior, _) = drive_read::spawn_drive_actor(
+        control.clone(),
+        "SIMDRV0001".into(),
+        24,
+        FileService::new(root.join("reload-prior-drive")).unwrap(),
+        events,
+        true,
+        move || Ok(Box::new(prior_medium.drive_as(1, 24))),
+    )
+    .unwrap();
+    let prior_permit = Arc::new(Permission::default());
+    let prior_round = 1650;
+    assert!(prior_permit.renew(
+        prior_round,
+        Phase::Fencing,
+        Instant::now() + Duration::from_secs(30)
+    ));
+    prior
+        .exec
+        .send(ExecRequest::AttachPermission {
+            permission: prior_permit.clone(),
+        })
+        .unwrap();
+    prior
+        .exec
+        .send(ExecRequest::Takeover { round: prior_round })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let event = previous_events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        if let NodeInput::Library { event, .. } = event
+            && let NodeInput::Exec(event) = *event
+            && !matches!(event, ExecEvent::Capability { .. })
+        {
+            assert!(
+                matches!(event, ExecEvent::Fenced { round } if round == prior_round),
+                "{event:?}"
+            );
+            break;
+        }
+    }
+    let prior_key = ReservationKey::new(24, prior_round);
+    reservation::verify_holder(&sim.drive_as(1, 24), prior_key).unwrap();
+    prior_permit.close(prior_round);
+    let (done, ack) = mpsc::channel();
+    prior
+        .exec
+        .send(ExecRequest::Shutdown { done: Some(done) })
+        .unwrap();
+    ack.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let mut reloaded = Vec::new();
+    let lost_reserve = Arc::new(AtomicUsize::new(0));
+    for index in 0..2 {
+        let node = 21 + index as u8;
+        let sim = sim.clone();
+        let calls = lost_reserve.clone();
+        let (events, received) = mpsc::channel();
+        let (actor, _) = drive_read::spawn_drive_actor(
+            control.clone(),
+            format!("SIMDRV{index:04}"),
+            node,
+            FileService::new(root.join(format!("reload-drive-{index}"))).unwrap(),
+            events,
+            false,
+            move || {
+                let inner = sim.drive_as(index, u32::from(node));
+                if index == 0 {
+                    Ok(Box::new(LostReserveReply {
+                        inner,
+                        calls: calls.clone(),
+                    }))
+                } else {
+                    Ok(Box::new(inner))
+                }
+            },
+        )
+        .unwrap();
+        start_drive(&actor, &received, node, route, 1700 + index as u64);
+        reloaded.push((actor, received));
+    }
+    assert_eq!(
+        client
+            .library_handoff_status(&serial, ns, reload)
+            .unwrap()
+            .unwrap()["phase"],
+        "loading"
+    );
+    let (events, received) = mpsc::channel();
+    let sim_changer = sim.clone();
+    let changer = drive_recall::spawn_changer_actor(
+        control,
+        vec!["SIMDRV0000".into(), "SIMDRV0001".into()],
+        23,
+        events,
+        false,
+        move || Ok(Box::new(sim_changer.changer_as(23))),
+    )
+    .unwrap();
+    start_drive(&changer, &received, 23, route, 1702);
+    reloaded.push((changer, received));
+    let online = wait_phase(&client, &serial, ns, reload, "online");
+    assert_eq!(
+        client
+            .acquire_library(&serial, ns, reload, release)
+            .unwrap(),
+        online
+    );
+    assert_eq!(
+        client
+            .library_handoff_status(&serial, ns, release)
+            .unwrap()
+            .unwrap(),
+        result
+    );
+    assert_eq!(lost_reserve.load(Ordering::Acquire), 1);
+    for device in devices.open_all().unwrap() {
+        let expected = match device.serial.as_str() {
+            "SIMDRV0000" => ReservationKey::new(21, 1700),
+            "SIMDRV0001" => ReservationKey::new(22, 1701),
+            _ => ReservationKey::new(23, 1702),
+        };
+        reservation::verify_holder(device.dev.as_ref(), expected).unwrap();
+    }
+    use crate::logical_library::{
+        ChangeLogicalLibrary, CreateLogicalLibrary, LogicalLibraryResources, ReplaceLogicalLibrary,
+    };
+    let mut resources: LogicalLibraryResources =
+        serde_json::from_value(activated["logical_library"]["resources"].clone()).unwrap();
+    let empty = resources.storage_slots.pop().unwrap();
+    let change = ChangeLogicalLibrary {
+        version: 1,
+        operation: Uuid::new_v4(),
+        revision: 1,
+        replacement: Some(ReplaceLogicalLibrary {
+            name: "default".into(),
+            resources,
+        }),
+    };
+    let changed = client
+        .change_logical_library(&serial, ns, logical, change.clone())
+        .unwrap();
+    assert_eq!(changed["logical_library"]["revision"], 2);
+    assert_eq!(
+        client
+            .change_logical_library(&serial, ns, logical, change)
+            .unwrap(),
+        changed
+    );
+    let request = CreateLogicalLibrary {
+        version: 1,
+        id: Uuid::new_v4(),
+        name: "aux".into(),
+        resources: LogicalLibraryResources {
+            drives: vec![],
+            storage_slots: vec![empty],
+            ie_slots: vec![],
+        },
+    };
+    let created = client
+        .create_logical_library(&serial, ns, &request)
+        .unwrap();
+    assert_eq!(created["logical_library"]["id"], request.id.to_string());
+    let (done, disposed) = mpsc::channel();
+    for (actor, _) in &reloaded {
+        actor
+            .exec
+            .send(ExecRequest::Shutdown {
+                done: Some(done.clone()),
+            })
+            .unwrap();
+    }
+    for _ in &reloaded {
         disposed.recv_timeout(Duration::from_secs(5)).unwrap();
     }
     server.abort();

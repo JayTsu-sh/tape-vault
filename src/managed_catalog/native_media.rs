@@ -6,8 +6,10 @@ use crate::ltfs::recovery::IndexSourceIdentity;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[path = "native_media_drive.rs"]
+mod drive;
 #[path = "native_media_load.rs"]
-pub(super) mod load;
+pub(in crate::managed_catalog) mod load;
 #[path = "native_media_refresh.rs"]
 mod refresh;
 #[path = "native_media_target.rs"]
@@ -21,6 +23,17 @@ pub struct NativeMediaImport {
     request: ManagementRequest,
     route: ActiveLibraryRoute,
     refresh: Option<refresh::Refresh>,
+    actor: MediaActor,
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::managed_catalog::control) enum MediaActor {
+    Library,
+    Changer(DriveReadClaim),
+    Drive {
+        serial: String,
+        claim: DriveReadClaim,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +52,23 @@ impl NativeMediaSource {
 }
 
 impl NativeMediaImport {
+    async fn require_authority(&self, tr: &Transaction, owner: u64) -> Result<()> {
+        self.actor
+            .require(tr, self.serial(), self.route, owner)
+            .await?;
+        if let MediaActor::Drive { serial, .. } = &self.actor {
+            load::require_drive_at(tr, self, serial).await?;
+        }
+        Ok(())
+    }
+
+    fn require_projection_actor(&self) -> Result<()> {
+        if matches!(self.actor, MediaActor::Changer(_)) {
+            return Err(CatalogError::OwnerFenced);
+        }
+        Ok(())
+    }
+
     pub fn entry(
         &self,
         spool: &ImportSpool,
@@ -245,7 +275,7 @@ fn write_undo(
     tr.set(&import.row(kind, path), &encode(&value));
     Ok(())
 }
-fn source(v: &Value) -> Result<Option<NativeMediaSource>> {
+pub(super) fn source(v: &Value) -> Result<Option<NativeMediaSource>> {
     if v.is_null() {
         return Ok(None);
     }
@@ -274,7 +304,7 @@ async fn state(tr: &Transaction, import: &NativeMediaImport, owner: u64) -> Resu
 // Startup may inspect the original task before start_native_media claims it
 // for the new owner. Projection still requires state() and the claimed epoch.
 async fn pending_state(tr: &Transaction, import: &NativeMediaImport, owner: u64) -> Result<Value> {
-    routing::require_runtime_active_owner(tr, import.serial(), import.route, owner).await?;
+    import.require_authority(tr, owner).await?;
     native_device::require_import_gate_at(tr, import).await?;
     let raw = tr
         .get(&import.gate(), false)
@@ -539,6 +569,7 @@ impl ManagedCatalog {
             request,
             route,
             refresh: None,
+            actor: MediaActor::Library,
         };
         native_device::require_import_gate_at(&tr, &import).await?;
         import.refresh = refresh::load(&tr, &import).await?;
@@ -558,6 +589,7 @@ impl ManagedCatalog {
         entry: &StagedImportEntry,
         write: bool,
     ) -> Result<()> {
+        import.require_projection_actor()?;
         if write {
             self.upload_attributes(import.request.namespace(), &entry.current_attributes)
                 .await?;
@@ -826,9 +858,12 @@ impl ManagedCatalog {
         owner: u64,
         observed: &NativeMediaSource,
     ) -> Result<Value> {
+        import.require_projection_actor()?;
         if import.refresh.is_some() {
             let tr = self.db.create_trx()?;
-            routing::require_runtime_active_owner(&tr, import.serial(), import.route, owner)
+            import
+                .actor
+                .require(&tr, import.serial(), import.route, owner)
                 .await?;
             let saved = management::read_task(&tr, import.serial(), &import.request).await?;
             if saved["status"] == "succeeded" {
@@ -861,7 +896,7 @@ impl ManagedCatalog {
             }
         }
         self.db.run(|tr,_|async move{requests::retry_result(async{
-            routing::require_runtime_active_owner(&tr,import.serial(),import.route,owner).await?;
+            import.actor.require(&tr, import.serial(), import.route, owner).await?;
             let saved=management::read_task(&tr,import.serial(),&import.request).await?;
             if matches!(saved["status"].as_str(),Some("succeeded"|"failed"|"cancelled")) {
                 if saved["status"]=="succeeded" && saved["result"]["source"]!=source_value(observed) {return Err(CatalogError::Invalid("已完成介质任务来源与重试不符"));}
@@ -873,6 +908,7 @@ impl ManagedCatalog {
             target::require_ready(&tr,import,&proof).await?;
             if value["abort"]==true {return Err(CatalogError::PoolImporting);}
             if value["phase"]!="materialize" || value["rows"]!=proof.paths || &proof!=observed {return Err(CatalogError::Incomplete);}
+            drive::publish_drive_at(&tr, import, proof.index().volume_uuid).await?;
             if import.refresh.is_some() {
                 let result = refresh::publish(&tr, import, &proof).await?;
                 native_device::publish_intake_home_at(&tr,import,proof.index().volume_uuid).await?;
@@ -916,8 +952,22 @@ impl ManagedCatalog {
         epoch: u64,
         operation: Uuid,
     ) -> Result<Option<NativeMediaImport>> {
+        self.start_media(serial, route, owner, epoch, operation, MediaActor::Library)
+            .await
+    }
+
+    async fn start_media(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: u64,
+        epoch: u64,
+        operation: Uuid,
+        actor: MediaActor,
+    ) -> Result<Option<NativeMediaImport>> {
+        let actor = &actor;
         self.db.run(|tr,_|async move{requests::retry_result(async{
-            routing::require_runtime_active_owner(&tr,serial,route,owner).await?;
+            actor.require(&tr, serial, route, owner).await?;
             let (request,mut task)=management::task_for_identity(&tr,serial,route.route.namespace,epoch,operation).await?;
             if !matches!(request.value()["change"]["kind"].as_str(),Some("media-import")){return Err(CatalogError::Invalid("不是原生介质任务"));}
             if !matches!(task["status"].as_str(),Some("queued"|"running")){return Ok(None);}
@@ -952,7 +1002,7 @@ impl ManagedCatalog {
                 }
                 tr.clear(&note);
             }
-            let mut import=NativeMediaImport{request,route,refresh:None};
+            let mut import=NativeMediaImport{request,route,refresh:None,actor:actor.clone()};
             if task["status"]=="queued" {
                 let pool=decode_pool(import.pool(),&tr.get(&pool_key(route.route.namespace,import.pool()),false).await?.ok_or(CatalogError::Invalid("目标池不存在"))?)?;
                 require_pool_library(&tr,route.route.namespace,import.pool(),serial).await?;
@@ -1019,6 +1069,7 @@ impl ManagedCatalog {
         entry: &StagedImportEntry,
         body_sha256: [u8; 32],
     ) -> Result<()> {
+        import.require_projection_actor()?;
         use replicated_pools::files::{Content, Kind, Source};
         let current = entry.path.current();
         let candidate = &current.candidate;
@@ -1158,6 +1209,7 @@ impl ManagedCatalog {
         owner: u64,
         volume: Uuid,
     ) -> Result<bool> {
+        import.require_projection_actor()?;
         let nonce = Uuid::new_v4();
         self.db
             .run(|tr, _| async move {
@@ -1252,6 +1304,7 @@ impl ManagedCatalog {
         owner: u64,
         proof: &NativeMediaSource,
     ) -> Result<()> {
+        import.require_projection_actor()?;
         if import.request.value()["change"]["volume"]
             .as_str()
             .is_some_and(|id| id != proof.index().volume_uuid.to_string())
@@ -1344,6 +1397,7 @@ impl ManagedCatalog {
         import: &NativeMediaImport,
         owner: u64,
     ) -> Result<()> {
+        import.require_projection_actor()?;
         let tr = self.db.create_trx()?;
         let value = state(&tr, import, owner).await?;
         if value["abort"] == true {
@@ -1455,13 +1509,10 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        routing::require_runtime_active_owner(
-                            &tr,
-                            import.serial(),
-                            import.route,
-                            owner,
-                        )
-                        .await?;
+                        import
+                            .actor
+                            .require(&tr, import.serial(), import.route, owner)
+                            .await?;
                         let saved =
                             management::read_task(&tr, import.serial(), &import.request).await?;
                         if matches!(saved["status"].as_str(), Some("failed" | "cancelled")) {

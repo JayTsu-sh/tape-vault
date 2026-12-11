@@ -409,54 +409,6 @@ fn failed_periodic_checkpoint_freezes_without_publishing_new_generation() {
 }
 
 #[test]
-fn shutdown_drain_keeps_completed_queue_and_rejects_late_uploads() {
-    use tape_rs::daemon::files::{FileService, ServiceError, TapeIdent, TapeLimits};
-    let dir = std::env::temp_dir().join(format!("ltfs-drain-{}", uuid::Uuid::new_v4()));
-    let files = FileService::new(dir.clone()).unwrap();
-    let index = LtfsIndex::empty(uuid::Uuid::new_v4(), "test".into(), 'b');
-    files.open(
-        1,
-        TapeIdent {
-            barcode: "TEST".into(),
-            pool_uuid: "pool".into(),
-        },
-        TapeLimits {
-            file_limit: 100,
-            usable_capacity: 1024,
-        },
-        &index,
-        1024,
-        true,
-    );
-    let completed = files.begin("/complete", 1).unwrap();
-    std::fs::write(&completed.spool, b"x").unwrap();
-    files.ingest(&completed, 1).unwrap();
-    let task = files.finish(completed, 1).unwrap();
-    let late = files.begin("/late", 1).unwrap();
-    std::fs::write(&late.spool, b"x").unwrap();
-    files.ingest(&late, 1).unwrap();
-    let late_spool = late.spool.clone();
-    files.drain();
-    assert!(matches!(
-        files.begin("/new", 1),
-        Err(ServiceError::NotServing(_))
-    ));
-    assert!(matches!(
-        files.finish(late, 1),
-        Err(ServiceError::NotServing(_))
-    ));
-    assert!(!late_spool.exists());
-    let (_, uploads) = files.take_batch_now(1).unwrap();
-    assert_eq!(uploads.len(), 1);
-    assert_eq!(uploads[0].task, task);
-    assert_eq!(uploads[0].path, "/complete");
-    assert_eq!(std::fs::read(&uploads[0].spool).unwrap(), b"x");
-    files.close("test completed");
-    drop(files);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
 fn failed_rename_commit_recovers_a_whole_namespace_after_power_cut() {
     for after in [0, 1, 2] {
         let (lib, dev) = formatted();

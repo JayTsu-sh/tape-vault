@@ -1,7 +1,7 @@
 //! Real SDK/Sim S4 and public publication phases; corruption is injected only
 //! after the ordinary v2 state has been proven reachable under the real owner.
 use super::*;
-use crate::daemon::fdb_media::{ActiveMediaUpload, commit_active_media_batch};
+use crate::daemon::media_write::{ActiveMediaUpload, commit_active_media_batch};
 use crate::ltfs::volume::LtfsVolume;
 use crate::scsi::reservation::{self, ReservationKey};
 

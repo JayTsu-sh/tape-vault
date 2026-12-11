@@ -158,6 +158,17 @@ pub(in crate::managed_catalog::control) async fn require_available_at(
     ns: Uuid,
     serial: &str,
 ) -> Result<()> {
+    if current_at(tr, ns, serial).await?.is_some() {
+        return Err(CatalogError::PoolBusy);
+    }
+    Ok(())
+}
+
+pub(in crate::managed_catalog::control) async fn current_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<Value>> {
     if let Some(raw) = tr.get(&key(ns, serial), false).await? {
         if raw.len() > 1024 {
             return Err(CatalogError::Corrupt("带库管理互斥记录过大"));
@@ -168,15 +179,17 @@ pub(in crate::managed_catalog::control) async fn require_available_at(
         if encode(&value) != raw.as_ref() {
             return Err(CatalogError::Corrupt("带库管理互斥记录非规范编码"));
         }
-        LibraryTaskClaim::new(value)?.require_owned(tr).await?;
-        return Err(CatalogError::PoolBusy);
+        LibraryTaskClaim::new(value.clone())?
+            .require_owned(tr)
+            .await?;
+        return Ok(Some(value));
     }
     if requests::prefix_has_rows(tr, &marker_prefix(ns, serial)).await? {
         return Err(CatalogError::Corrupt(
             "带库管理互斥占用缺失但原任务索引仍在",
         ));
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]

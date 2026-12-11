@@ -19,8 +19,11 @@ pub enum NodeMutationTaskKind {
 #[path = "node_tasks/rename_api.rs"]
 mod rename_api;
 pub(super) use rename_api::{require_rename_held_at, require_rename_prepared_at};
+#[path = "node_tasks/drive.rs"]
+mod drive;
 #[path = "node_tasks/request.rs"]
 mod request;
+pub(in crate::managed_catalog) use drive::require_node_recall_at;
 use request::LogicalNodeRequest;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -587,6 +590,25 @@ fn matches_request(
         && task.fingerprint == request.fingerprint()
         && task.object == *object
 }
+
+/// The route's activation epoch is an audit value for the logical queue in
+/// drive mode. Physical attempts require a separate, volume-scoped writer.
+pub(in crate::managed_catalog) async fn metadata_namespace(
+    tr: &Transaction,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    owner: u64,
+) -> Result<Uuid> {
+    if owner != route.initial_owner_epoch || !routing::drive_mode_at(tr, serial).await? {
+        return routing::require_runtime_active_owner(tr, serial, route, owner).await;
+    }
+    let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
+    if !management::handoff::drive::allow_inflight(tr, ns, serial).await? {
+        return Err(CatalogError::OwnerFenced);
+    }
+    management::handoff::drive::require_unsealed(tr, ns, serial).await?;
+    Ok(ns)
+}
 async fn known_at(
     tr: &Transaction,
     route: ActiveLibraryRoute,
@@ -595,8 +617,7 @@ async fn known_at(
     object: &NodePlanObject,
 ) -> Result<Option<NodeMutationTask>> {
     let c = request.task_scope();
-    let namespace =
-        routing::require_runtime_active_owner(tr, &c.library_serial, route, owner).await?;
+    let namespace = metadata_namespace(tr, &c.library_serial, route, owner).await?;
     if namespace != c.namespace {
         return Err(CatalogError::Invalid("节点请求不属于当前命名空间"));
     }
@@ -885,7 +906,7 @@ impl ManagedCatalog {
             return Err(CatalogError::Invalid("节点任务分页大小必须在 1..=100"));
         }
         let tr = self.db.create_trx()?;
-        let namespace = routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
+        let namespace = metadata_namespace(&tr, serial, route, owner).await?;
         let window = retained(
             &tr,
             namespace,
@@ -991,8 +1012,7 @@ impl ManagedCatalog {
         valid_identity(epoch, operation)?;
         if kind == NodeMutationTaskKind::Rename {
             let tr = self.db.create_trx()?;
-            let namespace =
-                routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
+            let namespace = metadata_namespace(&tr, serial, route, owner).await?;
             retained(&tr, namespace, epoch).await?;
             let task = task_at(&tr, serial, namespace, epoch, operation).await?;
             drop(tr);
@@ -1012,9 +1032,7 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let namespace =
-                            routing::require_runtime_active_owner(&tr, serial, route, owner)
-                                .await?;
+                        let namespace = metadata_namespace(&tr, serial, route, owner).await?;
                         retained(&tr, namespace, epoch).await?;
                         let mut task = task_at(&tr, serial, namespace, epoch, operation)
                             .await?
@@ -1056,6 +1074,12 @@ impl ManagedCatalog {
                                 .max(task.prepared_at_millis.unwrap_or(task.created_at_millis)),
                         );
                         let encoded = encode(&task)?;
+                        let recall = {
+                            drive_read_owner::recall::node_recall_to_clear(
+                                &tr, namespace, serial, epoch, operation, true,
+                            )
+                            .await?
+                        };
                         tr.set(
                             &identity_key(namespace, serial, b'o', epoch, operation),
                             &encoded,
@@ -1064,6 +1088,9 @@ impl ManagedCatalog {
                         tr.clear(&global_pending_key(namespace, serial, epoch, operation));
                         if prepared {
                             tr.clear(&hold_key(namespace, task.pool));
+                        }
+                        if let Some(key) = recall {
+                            tr.clear(&key);
                         }
                         Ok(task)
                     }
@@ -1087,7 +1114,7 @@ impl ManagedCatalog {
         validate_physical_serial(serial)?;
         valid_identity(epoch, operation)?;
         let tr = self.db.create_trx()?;
-        let namespace = routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
+        let namespace = metadata_namespace(&tr, serial, route, owner).await?;
         retained(&tr, namespace, epoch).await?;
         let task = task_at(&tr, serial, namespace, epoch, operation)
             .await?

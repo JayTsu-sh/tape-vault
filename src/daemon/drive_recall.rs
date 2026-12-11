@@ -10,29 +10,58 @@ use crate::changer::commands::MediumChanger;
 use crate::changer::element::{ElementStatus, ElementType};
 use crate::error::Result;
 use crate::managed_catalog::{
-    DriveReadClaim, DriveRecall, RecallCandidate, RecallPhase, RecallPlan,
+    CatalogError, ChangerRescanSample, DriveReadClaim, DriveRecall, ManagementRequest,
+    RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan,
 };
 use crate::scsi::reservation::{self, FenceOutcome};
 use crate::scsi::transport::TapeTransport;
 
 use super::drive_read::{catalog, recall_density, unavailable};
-use super::executor::{ExecEvent, ExecRequest, FdbOwnerControl};
-use super::files::FileService;
+use super::executor::management::changer_snapshot::Snapshot;
+use super::executor::{DeviceCatalog, ExecEvent, ExecRequest};
 use super::multilib::{LibraryRuntime, scoped_sender};
 use super::net::NodeInput;
 use super::node::NodeStatus;
 use super::permission::{GuardedTransport, Permission, Phase};
 
+#[path = "drive_recall_assign.rs"]
+mod assign;
+#[path = "drive_recall_device.rs"]
+mod device;
+#[path = "drive_recall_intake.rs"]
+mod intake;
+#[path = "drive_recall_move.rs"]
+mod media_move;
+#[path = "drive_recall_reclaim.rs"]
+mod reclaim;
+
 type OpenChanger = dyn Fn() -> Result<Box<dyn TapeTransport + Send>> + Send + Sync;
+const INVENTORY_INTERVAL: Duration = Duration::from_secs(30);
+const INVENTORY_RPC_BUDGET: Duration = Duration::from_secs(5);
+
+fn failed_rescan(captured_at: String, mut error: String) -> ChangerRescanSample {
+    error.truncate(error.floor_char_boundary(2048));
+    ChangerRescanSample::Failed { captured_at, error }
+}
 
 /// In a cluster configured with `with_drive_recalls`, opens only the verified
 /// changer LUN and this node's initiator for that LUN.
 pub fn spawn_drive_recall_changer(
-    control: FdbOwnerControl,
+    control: DeviceCatalog,
     drives: Vec<String>,
     node: u8,
-    files: Arc<FileService>,
     events: mpsc::Sender<NodeInput>,
+    open: impl Fn() -> Result<Box<dyn TapeTransport + Send>> + Send + Sync + 'static,
+) -> Result<LibraryRuntime> {
+    spawn_changer_actor(control, drives, node, events, true, open)
+}
+
+pub fn spawn_changer_actor(
+    control: DeviceCatalog,
+    drives: Vec<String>,
+    node: u8,
+    events: mpsc::Sender<NodeInput>,
+    writable: bool,
     open: impl Fn() -> Result<Box<dyn TapeTransport + Send>> + Send + Sync + 'static,
 ) -> Result<LibraryRuntime> {
     for drive in &drives {
@@ -48,7 +77,6 @@ pub fn spawn_drive_recall_changer(
         directory_file: None,
         exec,
         status: Arc::new(Mutex::new(NodeStatus::default())),
-        files,
     };
     std::thread::Builder::new()
         .name(format!("ltfsd-changer-{}", runtime.id))
@@ -58,6 +86,7 @@ pub fn spawn_drive_recall_changer(
                 drives,
                 node,
                 events: scoped,
+                writable,
             }
             .run(Arc::new(open), inbox)
         })?;
@@ -65,16 +94,30 @@ pub fn spawn_drive_recall_changer(
 }
 
 struct Worker {
-    control: FdbOwnerControl,
+    control: DeviceCatalog,
     drives: Vec<String>,
     node: u8,
     events: mpsc::Sender<NodeInput>,
+    writable: bool,
 }
 
 struct Active {
     claim: DriveReadClaim,
+    reload: Option<uuid::Uuid>,
     device: GuardedTransport,
     observed_recall: Option<(uuid::Uuid, Instant)>,
+    inventory_due: Instant,
+    pending_inventory: Option<serde_json::Value>,
+    rescan_due: Instant,
+    pending_rescan: Option<(ManagementRequest, ChangerRescanSample)>,
+    moves: media_move::MoveProgress,
+    import_due: Instant,
+    assign_due: Instant,
+    device_due: Instant,
+    reclaim_due: Instant,
+    reclaim_cleanup_after: Option<Vec<u8>>,
+    device_command: Option<(uuid::Uuid, uuid::Uuid)>,
+    assign_command: Option<(uuid::Uuid, uuid::Uuid)>,
 }
 
 impl Worker {
@@ -97,28 +140,85 @@ impl Worker {
         }
         let device = GuardedTransport::new(open()?, permit.clone(), round);
         let control = &self.control;
-        let previous = control
-            .catalog
-            .begin_recall_changer(&control.serial, control.route, claim)
-            .await
-            .map_err(catalog)?;
-        match reservation::fence_expected(
-            &device,
-            claim.reservation(),
-            previous.map(DriveReadClaim::reservation),
-        )? {
-            FenceOutcome::Fenced { .. } => Ok(Active {
-                claim,
-                device,
-                observed_recall: None,
-            }),
-            FenceOutcome::Unconfirmed { reason, .. } => Err(unavailable(reason)),
-            _ => Err(unavailable("机械手持久预留未确认")),
+        let reload =
+            super::drive_handoff::fence_reload(control, &control.serial, &device, claim).await?;
+        if reload.is_none() {
+            let observed = reservation::read_handoff_status(&device)?;
+            let previous = control
+                .catalog
+                .begin_recall_changer(&control.serial, control.route, claim, &observed)
+                .await
+                .map_err(catalog)?;
+            match reservation::fence_expected(
+                &device,
+                claim.reservation(),
+                previous.map(DriveReadClaim::reservation),
+            )? {
+                FenceOutcome::Fenced { .. } => {}
+                FenceOutcome::Unconfirmed { reason, .. } => return Err(unavailable(reason)),
+                _ => return Err(unavailable("机械手持久预留未确认")),
+            }
         }
+        Ok(Active {
+            claim,
+            reload,
+            device,
+            observed_recall: None,
+            inventory_due: Instant::now(),
+            pending_inventory: None,
+            rescan_due: Instant::now(),
+            pending_rescan: None,
+            moves: media_move::MoveProgress::default(),
+            import_due: Instant::now(),
+            assign_due: Instant::now(),
+            device_due: Instant::now(),
+            reclaim_due: Instant::now(),
+            reclaim_cleanup_after: None,
+            device_command: None,
+            assign_command: None,
+        })
     }
 
-    async fn recover(&self, active: &Active) -> Result<()> {
+    async fn recover(&self, active: &mut Active, permit: &Permission) -> Result<()> {
         reservation::verify_holder(&active.device, active.claim.reservation())?;
+        if let Some(operation) = active.reload {
+            let claim = active.claim;
+            let control = &self.control;
+            let _activity = permit.begin_device_activity(claim.round)?;
+            let checked = super::executor::fdb_operation_guard::Guard::new(&active.device, || {
+                futures_executor::block_on(control.catalog.require_drive_reload_issue(
+                    &control.serial,
+                    control.route,
+                    &control.serial,
+                    operation,
+                    claim,
+                ))
+                .map_err(catalog)?;
+                reservation::verify_holder(&active.device, claim.reservation())
+            });
+            let snapshot = super::executor::management::capture_changer(
+                &checked,
+                &control.serial,
+                &self.drives,
+                claim.node,
+                claim.round,
+            )?;
+            checked.verify_proof()?;
+            control
+                .catalog
+                .confirm_drive_reload(
+                    &control.serial,
+                    control.route,
+                    &control.serial,
+                    operation,
+                    claim,
+                    &crate::managed_catalog::DeviceReloadEvidence::Changer(snapshot.observation),
+                )
+                .await
+                .map_err(catalog)?;
+            active.reload = None;
+            return Ok(());
+        }
         self.control
             .catalog
             .confirm_recall_changer(&self.control.serial, self.control.route, active.claim)
@@ -126,16 +226,223 @@ impl Worker {
             .map_err(catalog)
     }
 
-    async fn tick(&self, active: &mut Active, permit: &Permission) -> Result<()> {
+    fn inventory_deadline(&self, permit: &Permission, round: u64) -> Result<tokio::time::Instant> {
+        permit
+            .deadline(round, Phase::Serving)
+            .map(|end| {
+                tokio::time::Instant::from_std(end.min(Instant::now() + INVENTORY_RPC_BUDGET))
+            })
+            .ok_or_else(|| crate::error::TapeError::OwnershipLost {
+                device: self.control.serial.clone(),
+                detail: "机械手库存观测的执行许可已失效".into(),
+            })
+    }
+
+    fn capture_inventory(&self, active: &Active, permit: &Permission) -> Result<Snapshot> {
+        let claim = active.claim;
+        let _activity = permit.begin_device_activity(claim.round)?;
+        reservation::verify_holder(&active.device, claim.reservation())?;
+        let sample = super::executor::management::capture_changer(
+            &active.device,
+            &self.control.serial,
+            &self.drives,
+            claim.node,
+            claim.round,
+        )?;
+        reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+        Ok(sample)
+    }
+
+    async fn refresh_inventory(&self, active: &mut Active, permit: &Permission) -> Result<()> {
+        if Instant::now() < active.inventory_due {
+            return Ok(());
+        }
+        active.inventory_due = Instant::now() + INVENTORY_RPC_BUDGET;
+        let claim = active.claim;
         let control = &self.control;
-        let Some(recall) = control
+        let authorized = tokio::time::timeout_at(
+            self.inventory_deadline(permit, claim.round)?,
+            control
+                .catalog
+                .can_observe_changer_inventory(&control.serial, control.route, claim),
+        )
+        .await
+        .map_err(|_| unavailable("机械手库存准入查询超时"))?
+        .map_err(catalog)?;
+        if !authorized {
+            active.pending_inventory = None;
+            active.inventory_due = Instant::now() + INVENTORY_INTERVAL;
+            return Ok(());
+        }
+        if active.pending_inventory.is_none() {
+            active.pending_inventory = Some(self.capture_inventory(active, permit)?.observation);
+        } else {
+            reservation::verify_holder(&active.device, claim.reservation())?;
+        }
+        let value = active
+            .pending_inventory
+            .as_ref()
+            .expect("captured inventory");
+        tokio::time::timeout_at(
+            self.inventory_deadline(permit, claim.round)?,
+            control
+                .catalog
+                .record_changer_inventory(&control.serial, control.route, claim, value),
+        )
+        .await
+        .map_err(|_| unavailable("机械手库存发布回执超时"))?
+        .map_err(catalog)?;
+        active.pending_inventory = None;
+        active.inventory_due = Instant::now() + INVENTORY_INTERVAL;
+        Ok(())
+    }
+
+    async fn poll_rescan(&self, active: &mut Active, permit: &Permission) -> Result<bool> {
+        if Instant::now() < active.rescan_due {
+            return Ok(active.pending_rescan.is_some());
+        }
+        let claim = active.claim;
+        let control = &self.control;
+        active.rescan_due = Instant::now() + Duration::from_secs(1);
+        if active.pending_rescan.is_none() {
+            let request = tokio::time::timeout_at(
+                self.inventory_deadline(permit, claim.round)?,
+                control
+                    .catalog
+                    .begin_next_changer_rescan(&control.serial, control.route, claim),
+            )
+            .await
+            .map_err(|_| unavailable("机械手重扫原任务查询超时"))?;
+            let Some(request) = (match request {
+                Err(error) if matches!(error.domain(), CatalogError::PoolBusy) => {
+                    return Ok(false);
+                }
+                other => other.map_err(catalog)?,
+            }) else {
+                return Ok(false);
+            };
+            let sample = match self.capture_inventory(active, permit) {
+                Ok(value) => ChangerRescanSample::Inventory(value.observation),
+                Err(error) if reservation::ownership_lost(&error) => return Err(error),
+                Err(error) => failed_rescan(crate::ltfs::label::ltfs_time_now(), error.to_string()),
+            };
+            active.pending_rescan = Some((request, sample));
+        }
+        let (request, sample) = active.pending_rescan.as_ref().expect("rescan sample");
+        reservation::verify_holder(&active.device, claim.reservation())?;
+        let result = tokio::time::timeout_at(
+            self.inventory_deadline(permit, claim.round)?,
+            control.catalog.complete_changer_rescan(
+                &control.serial,
+                control.route,
+                claim,
+                request,
+                sample,
+            ),
+        )
+        .await
+        .map_err(|_| unavailable(format!("机械手重扫 {} 发布回执超时", request.operation())))?;
+        if let Err(error) = result {
+            if matches!(error.domain(), CatalogError::Invalid(_))
+                && let ChangerRescanSample::Inventory(value) = sample
+            {
+                // Validation rejected the entire transaction. Keep the original
+                // capture time and report the failure without another device read.
+                let time = value["observed_at"]
+                    .as_str()
+                    .expect("capture time")
+                    .to_owned();
+                active.pending_rescan.as_mut().expect("rescan sample").1 =
+                    failed_rescan(time, error.to_string());
+                return Ok(true);
+            }
+            let detail = format!("机械手重扫 {} 原回执尚未确认：{error}", request.operation());
+            return Err(if matches!(error.domain(), CatalogError::OwnerFenced) {
+                crate::error::TapeError::OwnershipLost {
+                    device: control.serial.clone(),
+                    detail,
+                }
+            } else {
+                unavailable(detail)
+            });
+        }
+        active.pending_rescan = None;
+        active.pending_inventory = None;
+        active.inventory_due = Instant::now() + INVENTORY_INTERVAL;
+        Ok(true)
+    }
+
+    async fn tick(&self, active: &mut Active, permit: &Permission) -> Result<()> {
+        if active.pending_rescan.is_some() {
+            self.poll_rescan(active, permit).await?;
+            return Ok(());
+        }
+        if tokio::time::timeout_at(
+            self.inventory_deadline(permit, active.claim.round)?,
+            self.poll_move(active, permit),
+        )
+        .await
+        .map_err(|_| unavailable("搬带原任务回执超时"))??
+        {
+            return Ok(());
+        }
+        if self.writable
+            && tokio::time::timeout_at(
+                self.inventory_deadline(permit, active.claim.round)?,
+                self.poll_import(active, permit),
+            )
+            .await
+            .map_err(|_| unavailable("导入机械原任务回执超时"))??
+        {
+            return Ok(());
+        }
+        if tokio::time::timeout_at(
+            self.inventory_deadline(permit, active.claim.round)?,
+            self.poll_assign(active, permit),
+        )
+        .await
+        .map_err(|_| unavailable("分配机械任务回执超时"))??
+        {
+            return Ok(());
+        }
+        if self.writable
+            && tokio::time::timeout_at(
+                self.inventory_deadline(permit, active.claim.round)?,
+                self.poll_device_task(active, permit),
+            )
+            .await
+            .map_err(|_| unavailable("介质维护原任务回执超时"))??
+        {
+            return Ok(());
+        }
+        let control = &self.control;
+        if self.writable
+            && tokio::time::timeout_at(
+                self.inventory_deadline(permit, active.claim.round)?,
+                self.prepare_reclaim(active, permit),
+            )
+            .await
+            .map_err(|_| unavailable("原回收布局确认超时"))??
+        {
+            return Ok(());
+        }
+        let recall = control
             .catalog
             .pending_drive_recall(&control.serial, control.route)
-            .await
-            .map_err(catalog)?
-        else {
-            active.observed_recall = None;
-            return Ok(());
+            .await;
+        let Some(recall) = (match recall {
+            Err(error) if matches!(error.domain(), CatalogError::PoolBusy) => return Ok(()),
+            other => other.map_err(catalog)?,
+        }) else {
+            if active.observed_recall.take().is_some() {
+                active.pending_inventory = None;
+                active.inventory_due = Instant::now();
+            }
+            return if self.poll_rescan(active, permit).await? {
+                Ok(())
+            } else {
+                self.refresh_inventory(active, permit).await
+            };
         };
         if active.observed_recall.is_none_or(|(id, _)| id != recall.id) {
             active.observed_recall = Some((recall.id, Instant::now()));
@@ -150,7 +457,9 @@ impl Worker {
             // A deferred upload can requeue with the same original ID
             // immediately after its unstarted recall was cleared.
             active.observed_recall = None;
-            return Ok(());
+            active.pending_inventory = None;
+            active.inventory_due = Instant::now();
+            return self.refresh_inventory(active, permit).await;
         };
         if !matches!(
             recall.phase,
@@ -183,6 +492,7 @@ impl Worker {
         match &recall.phase {
             RecallPhase::Waiting => {
                 if let Some(plan) = self.select(&recall, &inventory).await? {
+                    log::debug!("召回 {} 提议驱动器 {}", recall.id, plan.drive);
                     control
                         .catalog
                         .advance_drive_recall(
@@ -220,6 +530,11 @@ impl Worker {
                 }
             }
             RecallPhase::Returning { plan, .. } if matches_eviction(&inventory, plan, true) => {
+                let next = if plan.eviction_only {
+                    RecallPhase::Waiting
+                } else {
+                    RecallPhase::Accepted { plan: plan.clone() }
+                };
                 control
                     .catalog
                     .advance_drive_recall(
@@ -227,7 +542,7 @@ impl Worker {
                         control.route,
                         active.claim,
                         &recall,
-                        &RecallPhase::Accepted { plan: plan.clone() },
+                        &next,
                     )
                     .await
                     .map_err(catalog)?;
@@ -293,11 +608,30 @@ impl Worker {
         }) else {
             return Ok(None);
         };
-        // Try empty drives, then occupied read drives, then writers past the wait threshold.
-        for (occupied, allow_writer) in [(false, false), (true, false), (true, true)] {
+        let mounted = inventory
+            .iter()
+            .filter(|row| row.element_type == ElementType::DataTransfer && row.full)
+            .filter_map(|row| row.volume_tag.as_deref())
+            .collect::<Vec<_>>();
+        use RecallCandidateKind::{BlockedByMountLimit, FreeMount, Load};
+        let mut empty_destination_blocked = false;
+        // Only free a slot on another drive after seeing a compatible empty
+        // destination and exhausting the direct placements.
+        for (occupied, allow_writer, kind) in [
+            (false, false, Load),
+            (true, false, Load),
+            (true, true, Load),
+            (false, false, BlockedByMountLimit),
+            (true, false, FreeMount),
+            (true, true, FreeMount),
+        ] {
             if allow_writer && !recall.may_rotate_writer() {
+                continue;
+            }
+            if kind == FreeMount && !empty_destination_blocked {
                 break;
             }
+            let mut least_recent: Option<(RecallPlan, i64)> = None;
             for row in inventory
                 .iter()
                 .filter(|row| row.full == occupied && !row.exception && !row.disabled)
@@ -334,7 +668,7 @@ impl Worker {
                 } else {
                     continue;
                 };
-                if let Some(plan) = self
+                if let Some((plan, recent)) = self
                     .control
                     .catalog
                     .select_recall_plan(
@@ -347,15 +681,32 @@ impl Worker {
                             source: source.address,
                             destination: row.address,
                             loaded: loading,
+                            mounted: &mounted,
                             other_drives: if allow_writer { &self.drives } else { &[] },
                             allow_writer,
+                            kind,
                         },
                     )
                     .await
                     .map_err(catalog)?
                 {
-                    return Ok(Some(plan));
+                    if kind == BlockedByMountLimit {
+                        empty_destination_blocked = true;
+                        break;
+                    }
+                    if !occupied || allow_writer {
+                        return Ok(Some(plan));
+                    }
+                    if least_recent
+                        .as_ref()
+                        .is_none_or(|(_, selected)| recent < *selected)
+                    {
+                        least_recent = Some((plan, recent));
+                    }
                 }
+            }
+            if let Some((plan, _)) = least_recent {
+                return Ok(Some(plan));
             }
         }
         Ok(None)
@@ -373,7 +724,14 @@ impl Worker {
             let stop = stop.clone();
             let open = open.clone();
             let events = self.events.clone();
+            let control = self.control.clone();
             move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok();
+                let mut next_placement_check = Instant::now();
+                let mut last_placement = None;
                 while !stop.load(Ordering::Acquire) {
                     let eligible = open().is_ok();
                     if events
@@ -386,6 +744,31 @@ impl Worker {
                         .is_err()
                     {
                         break;
+                    }
+                    if let Some(runtime) = &runtime
+                        && Instant::now() >= next_placement_check
+                    {
+                        next_placement_check = Instant::now() + Duration::from_secs(1);
+                        let pair = runtime.block_on(async {
+                            tokio::time::timeout(
+                                Duration::from_millis(250),
+                                control
+                                    .catalog
+                                    .reclaim_drive_placement(&control.serial, control.route),
+                            )
+                            .await
+                        });
+                        if let Ok(Ok(pair)) = pair
+                            && pair != last_placement
+                        {
+                            last_placement = pair.clone();
+                            if events
+                                .send(NodeInput::Exec(ExecEvent::ReclaimPlacement(pair)))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
                     }
                     std::thread::park_timeout(Duration::from_millis(250));
                 }
@@ -462,10 +845,10 @@ impl Worker {
                 }
                 Ok(ExecRequest::Recover { round }) => {
                     if let (Some(a), Some(permit)) = (
-                        active.as_ref().filter(|a| a.claim.round == round),
+                        active.as_mut().filter(|a| a.claim.round == round),
                         permission.as_ref(),
                     ) {
-                        match runtime.block_on(self.recover(a)) {
+                        match runtime.block_on(self.recover(a, permit)) {
                             Ok(()) => self.event(ExecEvent::Serving {
                                 round,
                                 summary: "机械手 PR 已核验".into(),
@@ -506,7 +889,7 @@ impl Worker {
                                 reason: error.to_string(),
                             });
                         } else {
-                            log::warn!("带库 {} 冷读机械检查未完成：{error}", self.control.serial);
+                            log::warn!("带库 {} 机械手检查未完成：{error}", self.control.serial);
                         }
                     }
                 }

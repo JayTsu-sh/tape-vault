@@ -587,6 +587,10 @@ fn reject(request: ExecRequest, events: &Sender<ExecEvent>) {
     let reason = "显式 control-only 模式禁止业务与设备执行".to_string();
     match request {
         #[cfg(feature = "fdb")]
+        ExecRequest::BorrowReclaimDrive { reply, .. } => {
+            let _ = reply.send(Err(ReadError::Busy(reason)));
+        }
+        #[cfg(feature = "fdb")]
         ExecRequest::ClaimLoadedWriter { reply, .. }
         | ExecRequest::WriteLoadedDrive { reply, .. } => {
             let _ = reply.send(Err(ReadError::Busy("需要驱动器级写入执行器".into())));
@@ -597,37 +601,15 @@ fn reject(request: ExecRequest, events: &Sender<ExecEvent>) {
         ExecRequest::Recover { round } => {
             let _ = events.send(ExecEvent::Lost { round, reason });
         }
-        ExecRequest::Scoped { request, .. } => reject(*request, events),
-        ExecRequest::Read { reply, .. } => {
-            let _ = reply.send(Err(ReadError::Failed(reason)));
-        }
         #[cfg(feature = "fdb")]
-        ExecRequest::FdbReplicaRead { reply, .. } | ExecRequest::ReadLoadedDrive { reply, .. } => {
+        ExecRequest::ReadLoadedDrive { reply, .. } => {
             let _ = reply.send(Err(ReadError::Failed("控制面节点不能读带".into())));
         }
         #[cfg(feature = "fdb")]
         ExecRequest::FdbReadRange { output, .. } => {
             output.complete(Err(ReadError::Failed("控制面节点不能读带".into())));
         }
-        ExecRequest::ReadTo { reply, .. } => {
-            let _ = reply.send(Err(ReadError::Failed(reason)));
-        }
-        ExecRequest::Sync { reply, .. } => {
-            let _ = reply.send(Err(reason));
-        }
-        #[cfg(feature = "fdb")]
-        ExecRequest::FdbPrepare { reply, .. } => {
-            let _ = reply.send(Err(ReadError::Failed(reason)));
-        }
-        #[cfg(feature = "fdb")]
-        ExecRequest::FdbWrite { reply, .. } => {
-            let _ = reply.send(Err(ReadError::Failed(reason)));
-        }
-        #[cfg(feature = "fdb")]
-        ExecRequest::LibraryHandoff { reply, .. } => {
-            let _ = reply.send(Err(ReadError::Failed(reason)));
-        }
-        ExecRequest::AttachPermission { .. } | ExecRequest::Stop { .. } | ExecRequest::Work => {}
+        ExecRequest::AttachPermission { .. } | ExecRequest::Stop { .. } => {}
         ExecRequest::Shutdown { .. } => {}
     }
 }

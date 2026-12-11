@@ -1,6 +1,10 @@
 use super::*;
 use crate::managed_catalog::drive_read_owner::{self, Phase, recall};
 
+#[path = "drive_handoff_reload.rs"]
+mod reload;
+pub(crate) use reload::{DeviceReload, DeviceReloadEvidence};
+
 fn activation_key(ns: Uuid, serial: &str) -> Vec<u8> {
     library_prefix(ns, serial, b'4')
 }
@@ -12,8 +16,9 @@ fn drain_key(ns: Uuid, serial: &str) -> Vec<u8> {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Activation {
-    release: Uuid,
+    release: Option<Uuid>,
     devices: Vec<String>,
 }
 
@@ -78,8 +83,77 @@ pub(in crate::managed_catalog) async fn require_admitting(
     ns: Uuid,
     serial: &str,
 ) -> Result<()> {
-    if routing::drive_mode_at(tr, serial).await? && read_at(tr, ns, serial, None).await?.is_some() {
+    if routing::drive_mode_at(tr, serial).await?
+        && read_at(tr, ns, serial, None)
+            .await?
+            .is_some_and(|row| row.phase != LibraryHandoffPhase::Online)
+    {
         return Err(CatalogError::OwnerFenced);
+    }
+    Ok(())
+}
+
+pub(in crate::managed_catalog) fn publish_native_activation_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    devices: &[String],
+) -> Result<()> {
+    write(
+        tr,
+        &activation_key(ns, serial),
+        &Activation {
+            release: None,
+            devices: devices.to_vec(),
+        },
+    )
+}
+
+async fn activation_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Activation> {
+    let active = load::<Activation>(tr, &activation_key(ns, serial))
+        .await?
+        .ok_or(CatalogError::Corrupt("驱动器级 HA 启用记录缺失"))?;
+    if !(2..=65).contains(&active.devices.len())
+        || !active.devices.windows(2).all(|pair| pair[0] < pair[1])
+        || !active.devices.iter().any(|device| device == serial)
+        || active.release.is_some_and(|id| id.is_nil())
+    {
+        return Err(CatalogError::Corrupt(
+            "驱动器级 HA 启用设备或原交还记录不符",
+        ));
+    }
+    if active.release.is_none() {
+        let certificate = tr
+            .get(&routing::certificate_key(serial), false)
+            .await?
+            .ok_or(CatalogError::Corrupt("原生逐驱激活证明缺失"))?;
+        native_init::native_device_certificate(&certificate, ns, serial, &active.devices)?;
+    }
+    Ok(active)
+}
+
+pub(super) async fn native_activation_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    devices: &[String],
+) -> Result<bool> {
+    if !routing::drive_mode_at(tr, serial).await? {
+        return Ok(false);
+    }
+    let active = activation_at(tr, ns, serial).await?;
+    Ok(active.release.is_none() && active.devices == devices)
+}
+
+pub(in crate::managed_catalog) async fn require_device_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    drive: &str,
+) -> Result<()> {
+    let active = activation_at(tr, ns, serial).await?;
+    if drive == serial || !active.devices.iter().any(|serial| serial == drive) {
+        return Err(CatalogError::Invalid("目标驱动器不属于当前物理带库"));
     }
     Ok(())
 }
@@ -100,95 +174,7 @@ impl ManagedCatalog {
         if !routing::drive_mode_at(&tr, serial).await? {
             return Ok(None);
         }
-        Ok(Some(
-            load::<Activation>(&tr, &activation_key(ns, serial))
-                .await?
-                .ok_or(CatalogError::Corrupt("驱动器级 HA 启用记录缺失"))?
-                .devices,
-        ))
-    }
-
-    /// Called after offline hardware observation, while the legacy release
-    /// still prevents every executor from obtaining new authority.
-    pub(crate) async fn publish_drive_ha_activation(
-        &self,
-        serial: &str,
-        route: ActiveLibraryRoute,
-        release: Uuid,
-        observation: &serde_json::Value,
-    ) -> Result<()> {
-        self.db
-            .run(|tr, _| async move {
-                requests::retry_result(
-                    async {
-                        let ns =
-                            routing::require_expected_active_namespace(&tr, serial, Some(route))
-                                .await?;
-                        let key = activation_key(ns, serial);
-                        if let Some(saved) = load::<Activation>(&tr, &key).await? {
-                            return if saved.release == release
-                                && routing::drive_mode_at(&tr, serial).await?
-                            {
-                                Ok(())
-                            } else {
-                                Err(CatalogError::OwnerFenced)
-                            };
-                        }
-                        let old = read_at(&tr, ns, serial, None)
-                            .await?
-                            .filter(|old| {
-                                old.operation == release
-                                    && old.phase == LibraryHandoffPhase::Released
-                            })
-                            .ok_or(CatalogError::OwnerFenced)?;
-                        require_drained_at(&tr, ns, serial).await?;
-                        let fresh = library_observations::canonical_inventory(
-                            serial,
-                            old.owner_epoch,
-                            observation,
-                        )?;
-                        let (saved, _) =
-                            library_observations::observations_at(&tr, ns, serial).await?;
-                        let saved = saved.ok_or(CatalogError::Incomplete)?;
-                        if fresh["slot_layout"].is_null()
-                            || saved["round"] != fresh["round"]
-                            || [
-                                "slot_layout",
-                                "num_of_slots",
-                                "num_of_ieslots",
-                                "drives",
-                                "volumes",
-                            ]
-                            .iter()
-                            .any(|field| saved[*field] != fresh[*field])
-                        {
-                            return Err(CatalogError::Invalid(
-                                "离线库存与原交还轮次的完整库存不符",
-                            ));
-                        }
-                        let mut devices = fresh["drives"]
-                            .as_array()
-                            .expect("已核验库存")
-                            .iter()
-                            .map(|drive| drive["serial"].as_str().expect("已核验驱动器").to_owned())
-                            .chain(std::iter::once(serial.to_owned()))
-                            .collect::<Vec<_>>();
-                        devices.sort();
-                        if devices != old.devices {
-                            return Err(CatalogError::OwnerFenced);
-                        }
-                        let mut raw = routing::encode_active(route);
-                        raw[0] = routing::DRIVE_ROUTE_VERSION;
-                        write(&tr, &key, &Activation { release, devices })?;
-                        tr.set(&routing::active_key(serial), &raw);
-                        // Keep the original immutable release receipt.
-                        tr.clear(&state_key(ns, serial));
-                        Ok(())
-                    }
-                    .await,
-                )
-            })
-            .await?
+        Ok(Some(activation_at(&tr, ns, serial).await?.devices))
     }
 
     pub(crate) async fn drive_ha_admitting(
@@ -225,26 +211,36 @@ impl ManagedCatalog {
                             };
                         }
                         require_admitting(&tr, ns, serial).await?;
-                        let activation = load::<Activation>(&tr, &activation_key(ns, serial))
+                        let activation = activation_at(&tr, ns, serial).await?;
+                        let fallback = if let Some(release) = activation.release {
+                            let origin = read_at(&tr, ns, serial, Some(release))
+                                .await?
+                                .filter(|row| {
+                                    row.phase == LibraryHandoffPhase::Released
+                                        && row.devices == activation.devices
+                                })
+                                .ok_or(CatalogError::Incomplete)?;
+                            ReservationKey(origin.release_key)
+                        } else {
+                            ReservationKey(0)
+                        };
+                        // A virgin library can have no previous changer claim.
+                        // Each device's actual claim is captured during draining.
+                        let key = recall::release_claim(&tr, ns, serial)
                             .await?
-                            .ok_or(CatalogError::Incomplete)?;
-                        let origin = read_at(&tr, ns, serial, Some(activation.release))
-                            .await?
-                            .filter(|row| row.phase == LibraryHandoffPhase::Released)
-                            .ok_or(CatalogError::Incomplete)?;
-                        // The compatibility receipt carries the actual changer key
-                        // at admission, or the cutover key when it is still idle.
-                        let key = recall::release_claim(&tr, ns, serial).await?.map_or(
-                            ReservationKey(origin.release_key),
-                            DriveReadClaim::reservation,
-                        );
+                            .map_or(fallback, DriveReadClaim::reservation);
                         let original = LibraryHandoff {
+                            library_serial: serial.to_owned(),
+                            namespace: ns,
                             operation,
+                            release: None,
                             phase: LibraryHandoffPhase::Releasing,
                             release_key: key.0,
+                            release_retry_used: false,
+                            attempt_key: None,
                             owner_epoch: key.round(),
+                            devices: activation.devices,
                             detail: Some("正在排空原设备操作".into()),
-                            ..origin
                         };
                         save(&tr, &original);
                         Ok(original)
@@ -411,16 +407,64 @@ impl ManagedCatalog {
         operation: Uuid,
     ) -> Result<()> {
         let tr = self.db.create_trx()?;
-        let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
-        if routing::drive_mode_at(&tr, serial).await? {
-            require_drained_at(&tr, ns, serial).await?;
-            let row = read_at(&tr, ns, serial, None)
-                .await?
-                .ok_or(CatalogError::OwnerFenced)?;
-            if row.operation != operation || row.phase != LibraryHandoffPhase::Releasing {
-                return Err(CatalogError::OwnerFenced);
-            }
+        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+        require_drained_at(&tr, ns, serial).await?;
+        let row = read_at(&tr, ns, serial, None)
+            .await?
+            .ok_or(CatalogError::OwnerFenced)?;
+        if row.operation != operation || row.phase != LibraryHandoffPhase::Releasing {
+            return Err(CatalogError::OwnerFenced);
         }
         Ok(())
+    }
+
+    pub(crate) async fn complete_offline_drive_release(
+        &self,
+        route: ActiveLibraryRoute,
+        original: &LibraryHandoff,
+        observed: &[String],
+    ) -> Result<LibraryHandoff> {
+        let serial = &original.library_serial;
+        if original.phase != LibraryHandoffPhase::Releasing || original.devices != observed {
+            return Err(CatalogError::OwnerFenced);
+        }
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        let mut completed = original.clone();
+                        completed.phase = LibraryHandoffPhase::Released;
+                        completed.detail = None;
+                        if read_at(&tr, ns, serial, Some(original.operation))
+                            .await?
+                            .as_ref()
+                            == Some(&completed)
+                        {
+                            return Ok(completed);
+                        }
+                        if read_at(&tr, ns, serial, None).await?.as_ref() != Some(original)
+                            || activation_at(&tr, ns, serial).await?.devices != observed
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        require_drained_at(&tr, ns, serial).await?;
+                        let drain = Drain {
+                            operation: original.operation,
+                            steps: observed
+                                .iter()
+                                .cloned()
+                                .map(|device| (device, DeviceRelease::Verified))
+                                .collect(),
+                        };
+                        write(&tr, &drain_key(ns, serial), &drain)?;
+                        save(&tr, &completed);
+                        Ok(completed)
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
     }
 }

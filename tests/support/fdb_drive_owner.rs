@@ -6,8 +6,9 @@ use nix::{
 };
 use std::collections::BTreeMap;
 use std::sync::{Condvar, atomic::AtomicUsize};
+use tape_rs::client::fdb::UploadCondition;
 
-use tape_rs::daemon::{drive_read::spawn_loaded_drive_reader, fdb_http, http::HttpContext, s3};
+use tape_rs::daemon::{catalog_http, drive_read::spawn_loaded_drive_reader, http::HttpContext, s3};
 use tape_rs::error::{Result, TapeError};
 use tape_rs::scsi::{device::ScsiResult, reservation};
 
@@ -83,6 +84,7 @@ impl Writes {
                 | b"parallel-b"
                 | b"original-body"
                 | b"fdb-fault"
+                | b"native-drive-body"
                 | b"name-race"
                 | b"published-body"
                 | b"yield-a"
@@ -295,6 +297,7 @@ impl TapeTransport for ObservedChanger {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Scenario {
     Loaded,
+    NativeWrite,
     WriteLoaded,
     WriteParallel,
     WriteCold,
@@ -304,6 +307,7 @@ enum Scenario {
     WriteRecovery,
     WriteFdbFault,
     Cold,
+    ColdMountLimit,
     ChangerFailover,
 }
 
@@ -334,7 +338,7 @@ fn assert_fdb_unavailable_keeps_reservation(f: &Fixture) {
     let (events, replies) = mpsc::channel();
     let library = f.library.clone();
     let (drive, _) = spawn_loaded_drive_reader(
-        FdbOwnerControl {
+        DeviceCatalog {
             catalog: Arc::new(ManagedCatalog::open(cluster.to_str()).unwrap()),
             serial: f.serial.clone(),
             route: f.route,
@@ -400,6 +404,12 @@ fn s3_put_commits_on_loaded_drive_owner() {
 }
 
 #[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；原生文件 HTTP、三节点 Raft 和 SimLibrary"]
+fn native_upload_and_retry_commit_on_loaded_drive_owner() {
+    run_drive_reads(Scenario::NativeWrite);
+}
+
+#[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；并行写带与低负载卷复用"]
 fn s3_put_overlaps_on_distinct_drive_owners() {
     run_drive_reads(Scenario::WriteParallel);
@@ -430,6 +440,12 @@ fn s3_get_recalls_two_cold_volumes() {
 }
 
 #[test]
+#[ignore = "需要隔离 FDB；用异构驱动器验证冷读按池挂载上限退带"]
+fn s3_cold_get_frees_mount_capacity_on_another_drive() {
+    run_drive_reads(Scenario::ColdMountLimit);
+}
+
+#[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；模拟 MOVE 回执丢失、库存不可用和机械手接管"]
 fn s3_cold_get_recovers_original_move_after_changer_takeover() {
     run_drive_reads(Scenario::ChangerFailover);
@@ -453,6 +469,221 @@ fn s3_cold_get_preserves_waiting_recall_across_changer_takeover() {
     run_drive_reads(Scenario::WriteYieldTakeover);
 }
 
+const SEED_NODE: u8 = 74;
+
+fn drive_fixture(
+    rt: &tokio::runtime::Runtime,
+    cluster: &str,
+    third_tape_pool: usize,
+    mount_limit: bool,
+) -> Fixture {
+    use super::native_init::{start_native_actor, stop_native_actors};
+    use tape_rs::client::fdb::FdbClient;
+    use tape_rs::daemon::drive_recall::spawn_drive_recall_changer;
+
+    let catalog = Arc::new(ManagedCatalog::open(Some(cluster)).unwrap());
+    let namespace = Uuid::new_v4();
+    let serial = format!("SIM-DRIVES-{namespace}");
+    let root = std::env::temp_dir().join(format!("tape-rs-drive-fixture-{namespace}"));
+    fs::create_dir(&root).unwrap();
+    let pools = [Uuid::new_v4(), Uuid::new_v4()];
+    let drive_serials = ["SIMDRV0000", "SIMDRV0001"];
+    let challenge = Uuid::new_v4();
+    let barriers = (1..=3)
+        .map(|id| {
+            json!({
+                "version":1,"library_serial":serial,"challenge":challenge,"node_id":id,"term":7,
+                "leader":2,"role":if id==2 {"Leader"} else {"Follower"},
+                "members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,
+                "applied_index":92,"executor_absent":true,"catalog_pending":false,
+                "shutting_down":false,"catalog_empty":true,
+                "devices":[serial,drive_serials[0],drive_serials[1]],
+            })
+        })
+        .collect::<Vec<_>>();
+    let route = rt
+        .block_on(
+            catalog.initialize_native_drive_library(
+                namespace,
+                &tape_rs::managed_catalog::verify_native_barriers(&serial, challenge, &barriers)
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
+    let control = DeviceCatalog {
+        catalog: catalog.clone(),
+        serial: serial.clone(),
+        route,
+        storage: Default::default(),
+    };
+    let library = SimLibrary::new(2, 8, 1);
+    library.enable_changer_pr();
+    let mut volumes = Vec::new();
+    for (index, barcode) in BARCODES.iter().enumerate() {
+        let medium = SimLibrary::new(1, 1, 0);
+        medium
+            .insert_cartridge(SimCartridge::blank(barcode, 128 << 20), 0)
+            .unwrap();
+        medium.load_into_drive(barcode, 0).unwrap();
+        let tape = medium.drive(0);
+        let id = mkltfs(
+            &tape,
+            &MkltfsOptions {
+                volume_id: format!("READ{index:02}"),
+                block_size: 64 << 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut volume = LtfsVolume::mount(&tape).unwrap();
+        volume
+            .append_file(
+                &format!("/file-{index}"),
+                &mut format!("content-{index}").as_bytes(),
+            )
+            .unwrap();
+        volume.commit().unwrap();
+        TapeDrive::new(&tape).unload().unwrap();
+        library
+            .insert_cartridge(medium.cartridge(barcode).unwrap(), index)
+            .unwrap();
+        volumes.push(id);
+    }
+
+    // Seed through a different initiator before the three real Raft actors
+    // take over. Each scope has its own round sequence.
+    let node = SEED_NODE;
+    let setup_round = 1;
+    let (events, receive) = channel();
+    let changer = spawn_drive_recall_changer(
+        control.clone(),
+        drive_serials.iter().map(ToString::to_string).collect(),
+        node,
+        events,
+        {
+            let sim = library.clone();
+            move || Ok(Box::new(sim.changer_as(u32::from(node))))
+        },
+    )
+    .unwrap();
+    start_native_actor(&changer, &receive, node, route.frozen_index, setup_round);
+    let changers = [(serial.clone(), changer.status.clone())].into();
+    let mut actors = vec![changer];
+    let mut readers = Vec::new();
+    for (index, drive) in drive_serials.iter().enumerate() {
+        let (events, receive) = channel();
+        let (runtime, reader) = spawn_loaded_drive_reader(
+            control.clone(),
+            (*drive).into(),
+            node,
+            FileService::new(root.join(format!("setup-{drive}"))).unwrap(),
+            events,
+            {
+                let sim = library.clone();
+                move || Ok(Box::new(sim.drive_as(index, u32::from(node))))
+            },
+        )
+        .unwrap();
+        start_native_actor(&runtime, &receive, node, route.frozen_index, setup_round);
+        actors.push(runtime);
+        readers.push(reader);
+    }
+    let server = ReadHttpServer::start(
+        tape_rs::daemon::catalog_http::drive_ha_writer_router(
+            catalog.clone(),
+            [(serial.clone(), route)].into(),
+            Default::default(),
+            Default::default(),
+            readers,
+            changers,
+        )
+        .unwrap(),
+    );
+    let client = FdbClient::new([server.address.clone()]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while rt
+        .block_on(catalog.active_library_inventory(&serial, route))
+        .unwrap()
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "逐驱夹具未发布库存");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for (index, pool) in pools.iter().enumerate() {
+        client
+            .create_pool(
+                &serial,
+                namespace,
+                *pool,
+                &format!("read-pool-{index}"),
+                1_000_000,
+                1,
+            )
+            .unwrap();
+    }
+    for (index, (barcode, volume)) in BARCODES.iter().zip(volumes).enumerate() {
+        let pool = pools[if index == 2 { third_tape_pool } else { 0 }];
+        let request = root.join(format!("seed-import-{barcode}.json"));
+        client.prepare_control(&serial, namespace, json!({
+            "kind":"media-import","barcode":barcode,"volume":volume,"pool":pool,"path":"/","merge_tapes":true
+        })).unwrap().save_new(&request).unwrap();
+        client.submit_management(&request).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            let status = client.management_request_status(&request, false).unwrap();
+            if status["status"] == "succeeded" {
+                break;
+            }
+            assert_ne!(status["status"], "failed", "{status}");
+            assert!(Instant::now() < deadline, "逐驱夹具导入未结清：{status}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    if mount_limit {
+        let request = root.join("mount-limit.json");
+        client
+            .prepare_control(
+                &serial,
+                namespace,
+                json!({"kind":"pool","id":pools[0],"revision":1,"patch":{"mount_limit":1}}),
+            )
+            .unwrap()
+            .save_new(&request)
+            .unwrap();
+        client.submit_management(&request).unwrap();
+        assert_eq!(
+            client.management_request_status(&request, false).unwrap()["status"],
+            "succeeded"
+        );
+    }
+
+    drop(server);
+    stop_native_actors(actors);
+    let changer = library.changer_as(u32::from(node));
+    let mut robot = tape_rs::changer::commands::MediumChanger::new(&changer);
+    let map = robot.load_address_map().unwrap().clone();
+    for index in 0..drive_serials.len() {
+        let tape = library.drive_as(index, u32::from(node));
+        if let Some(barcode) = library.loaded_barcode(index) {
+            let home = BARCODES.iter().position(|entry| *entry == barcode).unwrap();
+            TapeDrive::new(&tape).unload().unwrap();
+            robot
+                .move_medium(map.dt_start + index as u16, map.storage_start + home as u16)
+                .unwrap();
+        }
+    }
+    // Stopping an actor leaves its original PR for the next owner to fence.
+    // Removing it here would make the FDB claim disagree with the device.
+    Fixture {
+        root,
+        library,
+        catalog,
+        serial,
+        route,
+        pools,
+    }
+}
+
 fn run_drive_reads(scenario: Scenario) {
     let _ = env_logger::builder().is_test(true).try_init();
     let write_yield = matches!(
@@ -462,7 +693,10 @@ fn run_drive_reads(scenario: Scenario) {
     let cold = write_yield
         || matches!(
             scenario,
-            Scenario::Cold | Scenario::ChangerFailover | Scenario::WriteCold
+            Scenario::Cold
+                | Scenario::ColdMountLimit
+                | Scenario::ChangerFailover
+                | Scenario::WriteCold
         );
     let cluster = std::env::var("FDB_TEST_CLUSTER").expect("需要隔离 FDB");
     let isolated_fdb =
@@ -472,17 +706,19 @@ fn run_drive_reads(scenario: Scenario) {
         .enable_all()
         .build()
         .unwrap();
-    let f = rt.block_on(fixture_with_pool_layout(
+    let f = drive_fixture(
+        &rt,
         &cluster,
-        &[],
-        None,
         usize::from(!write_yield),
-        64 << 10,
-    ));
+        scenario == Scenario::ColdMountLimit,
+    );
     if cold {
         for drive in 0..2 {
             f.library.set_drive_densities(drive, vec![(0x5e, true)]);
         }
+    }
+    if scenario == Scenario::ColdMountLimit {
+        f.library.set_drive_densities(1, vec![(0x60, true)]);
     }
     if !cold {
         for (drive, barcode) in BARCODES[..2].iter().enumerate() {
@@ -497,14 +733,14 @@ fn run_drive_reads(scenario: Scenario) {
         f.library.load_into_drive(BARCODES[0], 0).unwrap();
     } else if write_yield {
         use tape_rs::changer::commands::MediumChanger;
-        let changer = f.library.changer();
+        let changer = f.library.changer_as(u32::from(SEED_NODE));
         let mut changer = MediumChanger::new(&changer);
         let map = changer.load_address_map().unwrap().clone();
         for index in 0..2 {
             changer
                 .move_medium(map.storage_start + index, map.dt_start + index)
                 .unwrap();
-            TapeDrive::new(&f.library.drive(index as usize))
+            TapeDrive::new(&f.library.drive_as(index as usize, u32::from(SEED_NODE)))
                 .load()
                 .unwrap();
         }
@@ -568,7 +804,7 @@ fn run_drive_reads(scenario: Scenario) {
             let reads = reads.clone();
             let writes = writes.clone();
             let (runtime, handle) = spawn_loaded_drive_reader(
-                FdbOwnerControl {
+                DeviceCatalog {
                     catalog: f.catalog.clone(),
                     serial: f.serial.clone(),
                     route: f.route,
@@ -587,7 +823,8 @@ fn run_drive_reads(scenario: Scenario) {
                         bit: 1 << index,
                         require_overlap: scenario == Scenario::Loaded,
                         trace_ranges: scenario == Scenario::WriteLoaded && index == 0,
-                        writes: scenario.writes().then(|| (writes.clone(), id, index)),
+                        writes: (scenario.writes() || scenario == Scenario::NativeWrite)
+                            .then(|| (writes.clone(), id, index)),
                     };
                     drive.check_path()?;
                     Ok(Box::new(drive))
@@ -603,7 +840,7 @@ fn run_drive_reads(scenario: Scenario) {
             let enabled = changer_paths[&id].clone();
             runtimes.push(
                 tape_rs::daemon::drive_recall::spawn_drive_recall_changer(
-                    FdbOwnerControl {
+                    DeviceCatalog {
                         catalog: f.catalog.clone(),
                         serial: f.serial.clone(),
                         route: f.route,
@@ -611,7 +848,6 @@ fn run_drive_reads(scenario: Scenario) {
                     },
                     serials.iter().map(ToString::to_string).collect(),
                     id as u8,
-                    FileService::new(dir.join("changer")).unwrap(),
                     sender.clone(),
                     move || {
                         if enabled.load(Ordering::SeqCst) {
@@ -670,16 +906,30 @@ fn run_drive_reads(scenario: Scenario) {
             directory_file: None,
             exec,
             status,
-            files,
         });
         let monitor = listener.is_some().then(|| {
-            ReadHttpServer::start(fdb_http::loaded_drive_status_router(
+            ReadHttpServer::start(catalog_http::loaded_drive_status_router(
                 f.catalog.clone(),
                 routes.clone(),
                 workers.clone(),
             ))
         });
         let server = listener.map(|listener| {
+            let native = matches!(
+                scenario,
+                Scenario::Cold | Scenario::ChangerFailover | Scenario::NativeWrite
+            )
+            .then(|| {
+                catalog_http::drive_ha_writer_router(
+                    f.catalog.clone(),
+                    routes.clone(),
+                    addresses.clone(),
+                    Default::default(),
+                    workers.clone(),
+                    Default::default(),
+                )
+                .unwrap()
+            });
             let router = if scenario.writes() {
                 s3::fdb_drive_write_router(
                     f.catalog.clone(),
@@ -733,6 +983,10 @@ fn run_drive_reads(scenario: Scenario) {
             } else {
                 router
             };
+            let router = match native {
+                Some(native) => router.merge(native),
+                None => router,
+            };
             ReadHttpServer::start_on(listener, router)
         });
 
@@ -742,7 +996,7 @@ fn run_drive_reads(scenario: Scenario) {
             tick: Duration::from_millis(25),
             election_ticks: 30,
             heartbeat_ticks: 3,
-            status_file: None,
+            status_file: Some(dir.join("status.json")),
             directory_file: None,
             cooldown: Duration::from_millis(200),
             snapshot: SnapshotPolicy {
@@ -790,7 +1044,9 @@ fn run_drive_reads(scenario: Scenario) {
             }
             assert!(
                 Instant::now() < deadline,
-                "驱动器 {index} 未取得所需状态: {state}"
+                "驱动器 {index} 未取得所需状态: {state}\n{}",
+                fs::read_to_string(f.root.join(format!("drive-node-{node}/status.json")))
+                    .unwrap_or_default()
             );
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -818,7 +1074,81 @@ fn run_drive_reads(scenario: Scenario) {
         assert_eq!(response.0, 200, "{}", String::from_utf8_lossy(&response.2));
         assert_eq!(response.2, format!("content-{index}").as_bytes());
     };
-    if scenario.writes() {
+    let native_path = format!(
+        "/v1/fdb/files/{}?pool={}&path=L2ZpbGUtMA",
+        f.serial, f.pools[0]
+    );
+    let native_get = |headers| servers[&73].request("GET", &native_path, headers);
+    let expect_native_body = || {
+        let response = native_get(None);
+        assert_eq!(response.0, 200, "{}", String::from_utf8_lossy(&response.2));
+        assert_eq!(response.2, b"content-0");
+    };
+    if scenario == Scenario::NativeWrite {
+        use tape_rs::client::fdb::FdbClient;
+        wait_status(73, 0, &|s| s["state"] == "ready" && s["owner"] == 71);
+        let client = FdbClient::new([addresses[&73].clone()]).unwrap();
+        let pool = f.pools[0];
+        let parent = client.stat(&f.serial, pool, "/").unwrap().unwrap();
+        let condition = UploadCondition::Create {
+            namespace: f.route.route.namespace,
+            parent: parent["id"].as_str().unwrap().parse().unwrap(),
+        };
+        let source = f.root.join("native-upload-source");
+        let journal = f.root.join("native-upload-journal");
+        let path = "/native-drive-write";
+        let body = b"native-drive-body";
+        fs::write(&source, body).unwrap();
+        let prepared = client
+            .prepare_file(
+                &f.serial,
+                pool,
+                path,
+                &source,
+                condition,
+                Some(BARCODES[0]),
+                &journal,
+            )
+            .unwrap();
+        assert!(writes.arrival.lock().unwrap().is_empty());
+        let until = Instant::now() + Duration::from_secs(15);
+        let committed = loop {
+            match client.upload_saved(&journal) {
+                Ok(done) => break done,
+                Err(error) if Instant::now() < until => {
+                    assert!(
+                        matches!(error, tape_rs::client::ClientError::Indeterminate(_)),
+                        "{error}"
+                    );
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(error) => panic!("原上传未能完成：{error}"),
+            }
+        };
+        assert_eq!(committed.details()["barcode"], BARCODES[0]);
+        assert_eq!(committed.details()["version"], 1);
+        assert_eq!(
+            client.upload_receipt(&prepared).unwrap().unwrap(),
+            committed.details().clone()
+        );
+        assert_eq!(
+            client.upload_saved(&journal).unwrap().operation(),
+            committed.operation()
+        );
+        let target = f.root.join("verified-native-download");
+        client.download_new(&f.serial, pool, path, &target).unwrap();
+        assert_eq!(fs::read(target).unwrap(), body);
+        assert_eq!(
+            writes
+                .arrival
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(node, drive, data)| { *node == 71 && *drive == 0 && data == body })
+                .count(),
+            1
+        );
+    } else if scenario.writes() {
         wait_status(71, 0, &|s| s["state"] == "ready" && s["owner"] == 71);
         wait_status(73, 0, &|s| s["state"] == "ready" && s["owner"] == 71);
         let bucket = s3::bucket_name(&f.serial, &f.pools[0].to_string());
@@ -1260,9 +1590,30 @@ fn run_drive_reads(scenario: Scenario) {
             }
         }
     } else if scenario == Scenario::Cold {
+        wait_status(73, 0, &|s| s["state"] == "idle" && s["owner"] == 71);
+        wait_status(73, 1, &|s| s["state"] == "idle" && s["owner"] == 72);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let buckets = servers[&73].request("GET", "/", None);
+            let xml = String::from_utf8_lossy(&buckets.2);
+            if buckets.0 == 200 {
+                for pool in f.pools {
+                    let bucket = s3::bucket_name(&f.serial, &pool.to_string());
+                    assert!(xml.contains(&format!("<Name>{bucket}</Name>")), "{xml}");
+                }
+                break;
+            }
+            assert!(buckets.0 == 503 && Instant::now() < deadline, "{xml}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
         assert_eq!(get(0, Some("If-Match: \"stale\"\r\n")).0, 412);
         assert_eq!(get(0, Some("Range: bytes=200-\r\n")).0, 416);
+        assert_eq!(native_get(Some("Range: bytes=200-\r\n")).0, 416);
+        assert_eq!(native_get(Some("X-Tapers-Forwarded: 1\r\n")).0, 503);
         assert!(changer.moves.lock().unwrap().is_empty());
+        expect_native_body();
+        let range = native_get(Some("Range: bytes=2-5\r\n"));
+        assert_eq!((range.0, range.2.as_slice()), (206, b"nten".as_slice()));
         std::thread::scope(|scope| {
             scope.spawn(|| expect_body(0));
             scope.spawn(|| expect_body(1));
@@ -1280,12 +1631,14 @@ fn run_drive_reads(scenario: Scenario) {
         assert_ne!(moves[0].2, moves[1].2);
 
         // A third tape requires closing one read session before returning its cartridge.
+        expect_body(0);
         expect_body(2);
         let moves = changer.moves.lock().unwrap().clone();
         assert_eq!(moves.len(), 4);
         assert_eq!(moves[2].1, moves[3].2);
         assert!(moves.iter().all(|(node, _, _)| *node == 73));
-        assert_eq!(f.library.loaded_barcode(0).as_deref(), Some(BARCODES[2]));
+        assert_eq!(f.library.loaded_barcode(0).as_deref(), Some(BARCODES[0]));
+        assert_eq!(f.library.loaded_barcode(1).as_deref(), Some(BARCODES[2]));
         let status = get(3, None);
         assert_eq!(status.0, 503);
         assert_eq!(
@@ -1293,12 +1646,23 @@ fn run_drive_reads(scenario: Scenario) {
             4,
             "LTO-9 不应进入 LTO-8 驱动器"
         );
+    } else if scenario == Scenario::ColdMountLimit {
+        wait_status(73, 0, &|s| s["state"] == "idle" && s["owner"] == 71);
+        wait_status(73, 1, &|s| s["state"] == "idle" && s["owner"] == 72);
+        expect_body(0);
+        expect_body(3);
+        assert!(f.library.loaded_barcode(0).is_none());
+        assert_eq!(f.library.loaded_barcode(1).as_deref(), Some(BARCODES[3]));
+        let moves = changer.moves.lock().unwrap();
+        assert_eq!(moves.len(), 3);
+        assert_eq!(moves[0], (73, moves[1].2, moves[1].1));
+        assert_ne!(moves[0].2, moves[2].2);
     } else if scenario == Scenario::ChangerFailover {
         wait_status(72, 1, &|s| s["state"] == "ready");
         changer.hide_postcondition.store(true, Ordering::SeqCst);
         changer.lose_owner.store(true, Ordering::SeqCst);
         std::thread::scope(|scope| {
-            let cold_get = scope.spawn(|| expect_body(0));
+            let cold_get = scope.spawn(expect_native_body);
             let deadline = Instant::now() + Duration::from_secs(7);
             while changer.moves.lock().unwrap().is_empty() {
                 assert!(Instant::now() < deadline, "原机械手没有发出移动");

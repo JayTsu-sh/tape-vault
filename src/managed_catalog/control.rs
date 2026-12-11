@@ -13,6 +13,7 @@ pub use management_request::ManagementRequest;
 
 #[path = "library_observations.rs"]
 mod library_observations;
+pub(crate) use library_observations::ChangerRescanSample;
 #[path = "logical_libraries.rs"]
 pub(super) mod logical_libraries;
 pub(crate) use logical_libraries::{

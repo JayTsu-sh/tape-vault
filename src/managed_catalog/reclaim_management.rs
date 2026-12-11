@@ -92,8 +92,15 @@ pub(in super::super) async fn cancel_reserved_management_at(
     {
         return Err(CatalogError::Corrupt("回收取消改变原父任务身份"));
     }
-    let parent = record_at(tr, &reservation, owner).await?;
-    isolation::require_normal_mutation_at(tr, &reservation, owner).await?;
+    let split = routing::drive_mode_at(tr, serial).await?;
+    let layout = layout::at(tr, &reservation).await?;
+    let parent = if split && !drive_write_owner::is_drive_epoch(owner) {
+        record_with_current_claim_at(tr, &reservation).await?
+    } else {
+        let parent = record_at(tr, &reservation, owner).await?;
+        isolation::require_normal_mutation_at(tr, &reservation, owner).await?;
+        parent
+    };
     if parent["owner_epoch"] != owner {
         return Err(CatalogError::OwnerFenced);
     }
@@ -117,7 +124,9 @@ pub(in super::super) async fn cancel_reserved_management_at(
     }
     source_state_at(tr, &reservation).await?;
     mechanics::require_parent_idle_at(tr, &reservation).await?;
-    layout::at(tr, &reservation).await?;
+    if split && layout.is_some() && drive_write_owner::is_drive_epoch(owner) {
+        mechanics::require_safe_drive_cancellation_at(tr, &reservation, owner).await?;
+    }
     source::require_metadata_idle_at(tr, &reservation).await?;
     copy_groups::require_no_unsettled_at(tr, &reservation).await?;
     destination_history::clear_parent_at(tr, &reservation, owner).await?;
@@ -193,6 +202,122 @@ pub(in super::super) async fn management_progress_at(
     ))
 }
 impl ManagedCatalog {
+    pub async fn admit_drive_reclaim(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        request: &ManagementRequest,
+    ) -> Result<Value> {
+        if request.value()["library"] != serial
+            || request.namespace() != route.route.namespace
+            || request.value()["change"]["kind"] != "media-reclaim"
+        {
+            return Err(CatalogError::Invalid("回收请求与当前带库或命名空间不符"));
+        }
+        let spec = ReclaimSpec::parse(&request.value()["change"])?;
+        self.db
+            .run(|tr, _| {
+                let spec = &spec;
+                async move {
+                    requests::retry_result(
+                        async {
+                            let ns =
+                                routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                            if let Some(saved) = management::read_task_at(
+                                &tr,
+                                ns,
+                                serial,
+                                request.epoch(),
+                                request.operation(),
+                            )
+                            .await?
+                            {
+                                if saved["fingerprint"] != request.fingerprint() {
+                                    return Err(CatalogError::Invalid(
+                                        "回收任务 UUID 已用于另一份内容",
+                                    ));
+                                }
+                                return Ok(saved);
+                            }
+                            management::handoff::drive::require_admitting(&tr, ns, serial).await?;
+                            if drive_read_owner::recall::ready_changer_at(&tr, ns, serial)
+                                .await?
+                                .is_none()
+                            {
+                                return Err(CatalogError::OwnerFenced);
+                            }
+                            if request.epoch() != management::window(&tr, ns).await?.accepting {
+                                return Err(CatalogError::Invalid("管理请求代次已关闭"));
+                            }
+                            logical_libraries::require_pool_scope_at(
+                                &tr,
+                                ns,
+                                serial,
+                                spec.pool(),
+                                spec.logical_library(),
+                            )
+                            .await?;
+                            let source =
+                                ManagedCatalog::verified_assignment(&tr, serial, spec.barcode())
+                                    .await?
+                                    .ok_or(CatalogError::MediaUnavailable)?;
+                            spec.require_assignment(&source, ns, serial)?;
+                            management::enqueue_at(&tr, serial, request).await
+                        }
+                        .await
+                        .map_err(notifications::atomic_error),
+                    )
+                }
+            })
+            .await?
+    }
+
+    pub(crate) async fn next_changer_reclaim_preparation(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DriveReadClaim,
+    ) -> Result<Option<ReclaimReservation>> {
+        let starter = ReclaimStarter::Changer(claim);
+        let tr = self.db.create_trx()?;
+        let ns = starter.namespace(&tr, serial, route).await?;
+        if tr.get(&layout::gate(ns, serial), false).await?.is_some()
+            || drive_read_owner::recall::pending(&tr, ns, serial)
+                .await?
+                .is_some()
+            || management::moves::pending_at(&tr, ns, serial)
+                .await?
+                .is_some()
+        {
+            return Ok(None);
+        }
+        let identity =
+            if let Some(current) = management::exclusion::current_at(&tr, ns, serial).await? {
+                if current["kind"] != "media-reclaim" {
+                    return Ok(None);
+                }
+                let epoch = current["epoch"]
+                    .as_u64()
+                    .ok_or(CatalogError::Corrupt("回收互斥请求代次缺失"))?;
+                let operation = current["operation"]
+                    .as_str()
+                    .and_then(|v| Uuid::parse_str(v).ok())
+                    .ok_or(CatalogError::Corrupt("回收互斥请求身份缺失"))?;
+                (epoch, operation)
+            } else {
+                let Some((request, _)) =
+                    management::rescan::queued_changer_task_at(&tr, ns, serial, "media-reclaim")
+                        .await?
+                else {
+                    return Ok(None);
+                };
+                (request.epoch(), request.operation())
+            };
+        drop(tr);
+        self.start_reclaim_management_protocol(serial, route, starter, identity, 1)
+            .await
+    }
+
     /// Compare and update only this owner's original diagnostic. No-op calls
     /// preserve both the reason and its observed_at_millis timestamp.
     pub(crate) async fn update_reclaim_dependency_if(
@@ -371,8 +496,14 @@ impl ManagedCatalog {
         epoch: u64,
         operation: Uuid,
     ) -> Result<Option<ReclaimReservation>> {
-        self.start_reclaim_management_protocol(serial, route, owner, (epoch, operation), 1)
-            .await
+        self.start_reclaim_management_protocol(
+            serial,
+            route,
+            ReclaimStarter::Library(owner),
+            (epoch, operation),
+            1,
+        )
+        .await
     }
 
     /// Internal orchestration only. No default caller selects version2 until
@@ -385,14 +516,20 @@ impl ManagedCatalog {
         epoch: u64,
         operation: Uuid,
     ) -> Result<Option<ReclaimReservation>> {
-        self.start_reclaim_management_protocol(serial, route, owner, (epoch, operation), 2)
-            .await
+        self.start_reclaim_management_protocol(
+            serial,
+            route,
+            ReclaimStarter::Library(owner),
+            (epoch, operation),
+            2,
+        )
+        .await
     }
     fn start_reclaim_management_protocol<'a>(
         &'a self,
         serial: &'a str,
         route: ActiveLibraryRoute,
-        owner: u64,
+        starter: ReclaimStarter,
         identity: (u64, Uuid),
         fresh_version: u8,
     ) -> std::pin::Pin<
@@ -400,13 +537,13 @@ impl ManagedCatalog {
     > {
         Box::pin(async move {
             let (epoch, operation) = identity;
+            let owner = starter.epoch();
             self.db
             .run(|tr, _| {
                 Box::pin(async move {
                     requests::retry_result(
                         async {
-                            routing::require_runtime_active_owner(&tr, serial, route, owner)
-                                .await?;
+                            starter.namespace(&tr, serial, route).await?;
                             let (request, mut task) = management::task_for_identity(
                                 &tr,
                                 serial,
@@ -442,7 +579,7 @@ impl ManagedCatalog {
                             {
                                 require_unstarted_at(&tr, &request).await?;
                             }
-                            let reservation = match reserve_at_version(&tr, serial, route, owner, (epoch, operation), &spec, fresh_version).await {
+                            let reservation = match reserve_at_version(&tr, serial, route, starter, (epoch, operation), &spec, fresh_version).await {
                                 Ok(parent) => parent,
                                 Err(error) if task["status"] == "queued"
                                     && matches!(error.domain(), CatalogError::Invalid(_) | CatalogError::MediaUnavailable) => {

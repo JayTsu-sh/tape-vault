@@ -10,6 +10,10 @@ pub(super) struct NodeTaskScope {
     pub kind: NodeMutationTaskKind,
 }
 
+async fn require_admitting(tr: &Transaction, scope: &NodeTaskScope) -> Result<()> {
+    management::handoff::drive::require_admitting(tr, scope.namespace, &scope.library_serial).await
+}
+
 pub(super) trait LogicalNodeRequest: Sync {
     fn task_scope(&self) -> NodeTaskScope;
     fn encode(&self) -> Result<Vec<u8>>;
@@ -96,6 +100,7 @@ impl ManagedCatalog {
         if let Some(task) = known_at(&preflight, route, owner, request, &object).await? {
             return Ok(task);
         }
+        require_admitting(&preflight, &c).await?;
         control::logical_libraries::require_business_pool_at(
             &preflight,
             c.namespace,
@@ -122,6 +127,7 @@ impl ManagedCatalog {
                             {
                                 return Ok(task);
                             }
+                            require_admitting(&tr, c).await?;
                             control::logical_libraries::require_business_pool_at(
                                 &tr,
                                 c.namespace,
@@ -218,7 +224,10 @@ impl ManagedCatalog {
                             if task.state != NodeMutationTaskState::Queued {
                                 return Ok(task);
                             }
-                            require_pool_writable_at(&tr, task.namespace, task.pool).await?;
+                            let drive_scoped =
+                                routing::drive_mode_at(&tr, &c.library_serial).await?;
+                            require_pool_writable_in(&tr, task.namespace, task.pool, drive_scoped)
+                                .await?;
                             if requests::has_file_holds(&tr, task.namespace).await? {
                                 return Err(CatalogError::Incomplete);
                             }

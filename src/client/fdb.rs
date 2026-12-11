@@ -244,6 +244,14 @@ fn validate_path(path: &str) -> Result<()> {
     Ok(())
 }
 
+struct ScratchCopy(std::path::PathBuf);
+
+impl Drop for ScratchCopy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 pub struct FdbClient {
     transport: Client,
     logical_library: Option<String>,

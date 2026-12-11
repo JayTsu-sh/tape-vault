@@ -78,14 +78,12 @@ impl DriveRecall {
         self.can_yield_writer() && self.timing().writer_yield_ready
     }
 
-    fn rotates_for_replica(&self) -> bool {
-        self.write
-            .as_ref()
-            .is_some_and(|write| write.rotate_writer && write.member.is_some())
+    fn rotates_for_write(&self) -> bool {
+        self.write.as_ref().is_some_and(|write| write.rotate_writer)
     }
 
     pub(crate) fn may_rotate_writer(&self) -> bool {
-        self.rotates_for_replica() || self.may_yield_writer()
+        self.rotates_for_write() || self.may_yield_writer()
     }
 }
 
@@ -159,6 +157,8 @@ pub(crate) struct RecallPlan {
     pub(crate) source: u16,
     pub(crate) destination: u16,
     pub(crate) eviction: Option<RecallEviction>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) eviction_only: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -183,6 +183,9 @@ pub(crate) struct WriteRecall {
     pub(crate) resume: Option<(String, u8)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) member: Option<Uuid>,
+    /// The original management epoch for a node task whose UUID is `recall.id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) node_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) rotate_writer: bool,
 }
@@ -202,12 +205,82 @@ pub(crate) struct RecallCandidate<'a> {
     pub(crate) source: u16,
     pub(crate) destination: u16,
     pub(crate) loaded: Option<(&'a str, u16)>,
+    pub(crate) mounted: &'a [&'a str],
     pub(crate) other_drives: &'a [String],
     pub(crate) allow_writer: bool,
+    pub(crate) kind: RecallCandidateKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecallCandidateKind {
+    Load,
+    BlockedByMountLimit,
+    FreeMount,
 }
 
 fn recall_key(ns: Uuid, serial: &str) -> Vec<u8> {
     [PREFIX, b"drive-recall/1/", ns.as_bytes(), serial.as_bytes()].concat()
+}
+
+fn recent_read_key(ns: Uuid, serial: &str, drive: &str) -> Vec<u8> {
+    [
+        PREFIX,
+        b"drive-read-recency/1/",
+        ns.as_bytes(),
+        serial.as_bytes(),
+        b"/",
+        drive.as_bytes(),
+    ]
+    .concat()
+}
+
+#[derive(Deserialize, Serialize)]
+struct RecentRead {
+    claim: DriveReadClaim,
+    volume: Uuid,
+    version: i64,
+}
+
+pub(in crate::managed_catalog) async fn record_access_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    owner: &DriveReadOwner,
+) -> Result<()> {
+    let version = tr.get_read_version().await?;
+    write(
+        tr,
+        &recent_read_key(ns, serial, &owner.drive),
+        &RecentRead {
+            claim: owner.claim,
+            volume: owner.volume,
+            version,
+        },
+    )
+}
+
+pub(in crate::managed_catalog) async fn node_recall_to_clear(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    epoch: u64,
+    operation: Uuid,
+    finishing: bool,
+) -> Result<Option<Vec<u8>>> {
+    let Some(recall) = pending(tr, ns, serial).await?.filter(|recall| {
+        recall.id == operation
+            && recall.write.as_ref().and_then(|write| write.node_epoch) == Some(epoch)
+    }) else {
+        return Ok(None);
+    };
+    if recall.unstarted() {
+        return Ok(Some(recall_key(ns, serial)));
+    }
+    if finishing {
+        Ok(None)
+    } else {
+        Err(CatalogError::Incomplete)
+    }
 }
 
 fn changer_key(ns: Uuid, serial: &str) -> Vec<u8> {
@@ -290,7 +363,10 @@ pub(in crate::managed_catalog) async fn pending(
         || !valid_timing
         || recall.write.as_ref().is_some_and(|write| {
             write.member.is_some_and(|member| member.is_nil())
-                || write.rotate_writer && write.member.is_none()
+                || write.rotate_writer && write.member.is_none() && write.node_epoch.is_none()
+                || write
+                    .node_epoch
+                    .is_some_and(|epoch| epoch == 0 || write.member.is_some())
         })
         || matches!(recall.phase, RecallPhase::Waiting) != recall.admitted_step.is_none()
         || recall.admitted_step.is_some_and(|id| id.is_nil())
@@ -304,12 +380,27 @@ pub(in crate::managed_catalog) async fn pending(
         if plan.source == plan.destination || !plan.density.is_power_of_two() {
             return Err(invalid());
         }
+        if plan.eviction_only
+            && (plan
+                .eviction
+                .as_ref()
+                .is_none_or(|old| old.pool != recall.pool)
+                || !matches!(
+                    recall.phase,
+                    RecallPhase::Offered { .. }
+                        | RecallPhase::Unthreading { .. }
+                        | RecallPhase::Unthreaded { .. }
+                        | RecallPhase::Returning { .. }
+                ))
+        {
+            return Err(invalid());
+        }
         if let Some(eviction) = &plan.eviction {
             control::validate_barcode(&eviction.barcode)?;
             if let Some(drive) = &eviction.other_writer {
                 control::validate_physical_serial(drive)?;
             }
-            if (!recall.rotates_for_replica()
+            if (!recall.rotates_for_write()
                 && eviction.writer_epoch.is_some() != eviction.other_writer.is_some())
                 || eviction.other_writer.as_ref() == Some(&plan.drive)
                 || eviction.volume.is_nil()
@@ -319,7 +410,7 @@ pub(in crate::managed_catalog) async fn pending(
                 || eviction.home == plan.source
                 || eviction.home == plan.destination
                 || eviction.writer_epoch.is_some_and(|epoch| {
-                    (!recall.rotates_for_replica() && !recall.can_yield_writer())
+                    (!recall.rotates_for_write() && !recall.can_yield_writer())
                         || !drive_write_owner::is_drive_epoch(epoch)
                 })
             {
@@ -351,19 +442,62 @@ async fn changer_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<C
     Ok(value)
 }
 
-async fn require_changer(
+pub(in crate::managed_catalog) async fn store_reloaded_changer_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     claim: DriveReadClaim,
 ) -> Result<()> {
-    if !changer_at(tr, ns, serial)
+    if changer_at(tr, ns, serial)
         .await?
-        .is_some_and(|c| c.claim == claim && c.ready)
+        .is_some_and(|old| old.claim.round >= claim.round)
     {
         return Err(CatalogError::OwnerFenced);
     }
+    write(
+        tr,
+        &changer_key(ns, serial),
+        &Changer {
+            claim,
+            previous: None,
+            ready: true,
+        },
+    )
+}
+
+pub(in crate::managed_catalog) async fn require_changer(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    claim: DriveReadClaim,
+) -> Result<()> {
+    if ready_changer_at(tr, ns, serial).await? != Some(claim) {
+        return Err(CatalogError::OwnerFenced);
+    }
     Ok(())
+}
+
+pub(in crate::managed_catalog) async fn ready_changer_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<DriveReadClaim>> {
+    Ok(changer_at(tr, ns, serial)
+        .await?
+        .filter(|changer| changer.ready)
+        .map(|changer| changer.claim))
+}
+
+pub(in crate::managed_catalog) async fn inventory_changer_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<DriveReadClaim>> {
+    match control::management::handoff::drive::require_admitting(tr, ns, serial).await {
+        Ok(()) => ready_changer_at(tr, ns, serial).await,
+        Err(CatalogError::OwnerFenced) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) async fn require_drive_fence_available(
@@ -415,6 +549,14 @@ async fn require_target(
         return Err(CatalogError::OwnerFenced);
     }
     if let Some(write) = &recall.write {
+        if let Some(epoch) = write.node_epoch {
+            // Once admitted for a physical step, finish from the immutable
+            // placement even if the logical node task was subsequently canceled.
+            if recall.unstarted() {
+                control::node_tasks::require_node_recall_at(tr, ns, serial, epoch, recall).await?;
+            }
+            return Ok(());
+        }
         if write.rotate_writer
             && !control::replicated_pools::archive::authorize_recall(
                 tr,
@@ -479,24 +621,35 @@ async fn require_plan(
 ) -> Result<Record> {
     require_target(tr, ns, serial, recall).await?;
     require_read_role(tr, ns, &plan.drive).await?;
-    control::logical_libraries::require_automatic_resource_claims(
-        tr,
-        ns,
-        serial,
-        recall.pool,
-        &plan.drive,
-        Some(plan.source),
-    )
-    .await?;
+    if !plan.eviction_only {
+        control::logical_libraries::require_automatic_resource_claims(
+            tr,
+            ns,
+            serial,
+            recall.pool,
+            &plan.drive,
+            Some(plan.source),
+        )
+        .await?;
+    }
+    if plan.eviction_only
+        && (expected == Phase::Idle
+            || plan
+                .eviction
+                .as_ref()
+                .is_none_or(|old| old.pool != recall.pool))
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
     let state = current(tr, &owner_key(ns, serial, &plan.drive))
         .await?
         .filter(|record| {
             record.claim == plan.claim
                 && record.phase == expected
-                && record.densities & plan.density != 0
+                && (plan.eviction_only || record.densities & plan.density != 0)
         })
         .ok_or(CatalogError::OwnerFenced)?;
-    if let Some(write) = &recall.write {
+    if let Some(write) = recall.write.as_ref().filter(|_| !plan.eviction_only) {
         if let Some((drive, node)) = &write.resume {
             if *drive != plan.drive || *node != plan.claim.node {
                 return Err(CatalogError::OwnerFenced);
@@ -594,13 +747,18 @@ impl ManagedCatalog {
         serial: &str,
         route: ActiveLibraryRoute,
         claim: DriveReadClaim,
+        observed: &PrStatus,
     ) -> Result<Option<DriveReadClaim>> {
         claim.validate()?;
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = read_namespace(&tr, serial, route).await?;
+                        let ns = inflight_namespace(&tr, serial, route).await?;
+                        if !control::reclaim::drive_pair::has_layout_at(&tr, ns, serial).await? {
+                            control::management::moves::require_drive_readable_at(&tr, ns, serial)
+                                .await?;
+                        }
                         control::management::handoff::drive::require_unsealed(&tr, ns, serial)
                             .await?;
                         let previous = match changer_at(&tr, ns, serial).await? {
@@ -613,6 +771,14 @@ impl ManagedCatalog {
                                     && old.claim.round < claim.round =>
                             {
                                 Some(old.claim)
+                            }
+                            Some(old) if !old.ready && old.claim.round < claim.round => {
+                                confirmed_fence_predecessor(
+                                    claim,
+                                    old.claim,
+                                    old.previous,
+                                    observed,
+                                )?
                             }
                             Some(_) => return Err(CatalogError::OwnerFenced),
                             None => None,
@@ -644,7 +810,11 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = read_namespace(&tr, serial, route).await?;
+                        let ns = inflight_namespace(&tr, serial, route).await?;
+                        if !control::reclaim::drive_pair::has_layout_at(&tr, ns, serial).await? {
+                            control::management::moves::require_drive_readable_at(&tr, ns, serial)
+                                .await?;
+                        }
                         let saved = changer_at(&tr, ns, serial)
                             .await?
                             .filter(|c| c.claim == claim)
@@ -687,7 +857,7 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = read_namespace(&tr, serial, route).await?;
+                        let ns = drive_namespace(&tr, serial, route).await?;
                         require_read_role(&tr, ns, drive).await?;
                         let key = owner_key(ns, serial, drive);
                         let record = current(&tr, &key).await?.ok_or(CatalogError::OwnerFenced)?;
@@ -735,9 +905,28 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         recall: &DriveRecall,
         candidate: RecallCandidate<'_>,
-    ) -> Result<Option<RecallPlan>> {
+    ) -> Result<Option<(RecallPlan, i64)>> {
         let tr = self.db.create_trx()?;
         let ns = read_namespace(&tr, serial, route).await?;
+        let pool = control::decode_pool(
+            recall.pool,
+            &tr.get(&control::pool_key(ns, recall.pool), false)
+                .await?
+                .ok_or(CatalogError::Incomplete)?,
+        )?;
+        let mut occupied = 0;
+        if pool.policy.mount_limit != 0 {
+            for barcode in candidate.mounted {
+                if let Some(assignment) =
+                    ManagedCatalog::verified_assignment(&tr, serial, barcode).await?
+                {
+                    if assignment.namespace != ns {
+                        return Err(CatalogError::OwnerFenced);
+                    }
+                    occupied += usize::from(assignment.pool_id == recall.pool);
+                }
+            }
+        }
         let Some(record) = current(&tr, &owner_key(ns, serial, candidate.drive)).await? else {
             return Ok(None);
         };
@@ -767,7 +956,7 @@ impl ManagedCatalog {
                 if writer_epoch.is_some() && !candidate.allow_writer {
                     return Ok(None);
                 }
-                if writer_epoch.is_some() && !recall.rotates_for_replica() {
+                if writer_epoch.is_some() && !recall.rotates_for_write() {
                     if !recall.may_yield_writer() {
                         return Ok(None);
                     }
@@ -803,9 +992,34 @@ impl ManagedCatalog {
             source: candidate.source,
             destination: candidate.destination,
             eviction,
+            eviction_only: candidate.kind == RecallCandidateKind::FreeMount,
         };
+        let evicts_same_pool = plan
+            .eviction
+            .as_ref()
+            .is_some_and(|old| old.pool == recall.pool);
+        let limit = usize::from(pool.policy.mount_limit);
+        let exceeds = limit != 0 && occupied + usize::from(!evicts_same_pool) > limit;
+        let eligible = match candidate.kind {
+            RecallCandidateKind::Load => !exceeds,
+            RecallCandidateKind::BlockedByMountLimit => exceeds && plan.eviction.is_none(),
+            RecallCandidateKind::FreeMount => limit != 0 && occupied >= limit && evicts_same_pool,
+        };
+        if !eligible {
+            return Ok(None);
+        }
         match require_plan(&tr, ns, serial, recall, &plan, record.phase).await {
-            Ok(_) => Ok(Some(plan)),
+            Ok(_) => {
+                let recent = if let Some(old) = &plan.eviction {
+                    load::<RecentRead>(&tr, &recent_read_key(ns, serial, candidate.drive))
+                        .await?
+                        .filter(|read| read.claim == record.claim && read.volume == old.volume)
+                        .map_or(0, |read| read.version)
+                } else {
+                    0
+                };
+                Ok(Some((plan, recent)))
+            }
             Err(error)
                 if matches!(
                     error.domain(),
@@ -848,8 +1062,14 @@ impl ManagedCatalog {
                         if let Some(recall) = pending(&tr, ns, serial).await? {
                             return Ok(Some(recall));
                         }
-                        control::management::handoff::drive::require_admitting(&tr, ns, serial)
-                            .await?;
+                        if request
+                            .write
+                            .as_ref()
+                            .is_none_or(|write| write.node_epoch.is_none())
+                        {
+                            control::management::handoff::drive::require_admitting(&tr, ns, serial)
+                                .await?;
+                        }
                         for drive in drives {
                             if current(&tr, &owner_key(ns, serial, drive))
                                 .await?
@@ -990,7 +1210,7 @@ impl ManagedCatalog {
         next: &RecallPhase,
         index: Option<ActiveIndexIdentity>,
     ) -> Result<bool> {
-        let admitted_step = Some(Uuid::new_v4());
+        let admitted_step = (!matches!(next, RecallPhase::Waiting)).then(Uuid::new_v4);
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
@@ -1000,13 +1220,17 @@ impl ManagedCatalog {
                         if saved.as_ref() != Some(original) {
                             // Only the invocation that durably advanced the step can
                             // dispatch it, including when FDB retries a lost commit reply.
-                            return Ok(saved.is_some_and(|r| {
-                                r.id == original.id
-                                    && r.phase == *next
-                                    && r.admitted_step == admitted_step
-                            }));
+                            return Ok(admitted_step.is_some()
+                                && saved.is_some_and(|r| {
+                                    r.id == original.id
+                                        && r.phase == *next
+                                        && r.admitted_step == admitted_step
+                                }));
                         }
-                        let expected = next.plan().ok_or(CatalogError::OwnerFenced)?;
+                        let expected = next
+                            .plan()
+                            .or_else(|| original.phase.plan())
+                            .ok_or(CatalogError::OwnerFenced)?;
                         let eviction = expected.eviction.as_ref();
                         let reading = || {
                             eviction
@@ -1063,7 +1287,17 @@ impl ManagedCatalog {
                             (
                                 RecallPhase::Returning { changer, .. },
                                 RecallPhase::Accepted { .. },
-                            ) if is_original_plan && authority.round >= changer.round => {
+                            ) if is_original_plan
+                                && !expected.eviction_only
+                                && authority.round >= changer.round =>
+                            {
+                                require_changer(&tr, ns, serial, authority).await?;
+                                drive_change = Some(Phase::Idle);
+                                draining()?
+                            }
+                            (RecallPhase::Returning { changer, .. }, RecallPhase::Waiting)
+                                if expected.eviction_only && authority.round >= changer.round =>
+                            {
                                 require_changer(&tr, ns, serial, authority).await?;
                                 drive_change = Some(Phase::Idle);
                                 draining()?

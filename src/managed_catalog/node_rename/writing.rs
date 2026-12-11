@@ -7,7 +7,7 @@ pub(super) async fn require_held_original_at(
     manifest: &NodeRenameManifest,
 ) -> Result<NodeMutationTask> {
     let namespace =
-        routing::require_runtime_active_owner(tr, manifest.request.library(), route, owner).await?;
+        node_tasks::metadata_namespace(tr, manifest.request.library(), route, owner).await?;
     if namespace != manifest.task.namespace {
         return Err(invalid_attempt());
     }
@@ -395,43 +395,69 @@ impl ManagedCatalog {
         attempt: &NodeRenameAttempt,
         intent: &NodeRenameVolumeIntent,
     ) -> Result<()> {
-        let global = &attempt.global;
-        let manifest = &global.manifest;
-        let tr = self.db.create_trx()?;
-        let task = require_held_original_at(&tr, route, owner, manifest).await?;
-        original_global_at(&tr, manifest, &global.header).await?;
-        let group = current_group_at(&tr, manifest, &global.header)
+        let audit = node_attempts::metadata_epoch(route, owner);
+        if !drive_write_owner::is_drive_epoch(owner) {
+            let tr = self.db.create_trx()?;
+            authority::authorize(&tr, route, owner, intent).await?;
+            return require_write_intent_at(&tr, route, audit, attempt, intent).await;
+        }
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        authority::authorize(&tr, route, owner, intent).await?;
+                        require_write_intent_at(&tr, route, audit, attempt, intent).await?;
+                        authority::bind_writer(&tr, intent, owner).await
+                    }
+                    .await,
+                )
+            })
             .await?
-            .ok_or_else(invalid_attempt)?;
-        if task.state != NodeMutationTaskState::Writing
-            || group.phase != NodeRenameAttemptPhase::Writing
-            || record_id(&group.id)? != attempt.id()
-            || group.owner > owner
-            || intent.record.owner != owner
-        {
-            return Err(CatalogError::OwnerFenced);
-        }
-        let reference = intent.record.original_reference()?;
-        let original = rebase::current_intent_at(
-            &tr,
-            manifest,
-            &global.header,
-            &group,
-            &reference,
-            intent.record.page,
-            true,
-        )
-        .await?;
-        if original != *intent {
-            return Err(invalid_attempt());
-        }
-        if closure::at(&tr, intent).await?.is_some() {
-            return Err(invalid("rename 原按卷尝试已关闭，不能重放"));
-        }
-        let binding = live_guard::binding_at(&tr, &manifest.request, intent.volume()).await?;
-        if binding != intent.plan.recipe().record.facts.binding()? {
-            return Err(invalid("rename 原卷来源或策略修订已改变"));
-        }
-        Ok(())
     }
+}
+
+async fn require_write_intent_at(
+    tr: &Transaction,
+    route: ActiveLibraryRoute,
+    owner: u64,
+    attempt: &NodeRenameAttempt,
+    intent: &NodeRenameVolumeIntent,
+) -> Result<()> {
+    let global = &attempt.global;
+    let manifest = &global.manifest;
+    let task = require_held_original_at(tr, route, owner, manifest).await?;
+    original_global_at(tr, manifest, &global.header).await?;
+    let group = current_group_at(tr, manifest, &global.header)
+        .await?
+        .ok_or_else(invalid_attempt)?;
+    if task.state != NodeMutationTaskState::Writing
+        || group.phase != NodeRenameAttemptPhase::Writing
+        || record_id(&group.id)? != attempt.id()
+        || group.owner > owner
+        || intent.record.owner != owner
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
+    let reference = intent.record.original_reference()?;
+    let original = rebase::current_intent_at(
+        tr,
+        manifest,
+        &global.header,
+        &group,
+        &reference,
+        intent.record.page,
+        true,
+    )
+    .await?;
+    if original != *intent {
+        return Err(invalid_attempt());
+    }
+    if closure::at(tr, intent).await?.is_some() {
+        return Err(invalid("rename 原按卷尝试已关闭，不能重放"));
+    }
+    let binding = live_guard::binding_at(tr, &manifest.request, intent.volume()).await?;
+    if binding != intent.plan.recipe().record.facts.binding()? {
+        return Err(invalid("rename 原卷来源或策略修订已改变"));
+    }
+    Ok(())
 }

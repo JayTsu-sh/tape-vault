@@ -1,5 +1,7 @@
 //! FDB authority for append and recovery on one loaded data drive.
-use super::drive_read_owner::{Phase, Record, current, owner_key, read_namespace, require_volume};
+use super::drive_read_owner::{
+    Phase, Record, current, drive_namespace, owner_key, read_namespace, require_volume,
+};
 use super::*;
 
 const DRIVE_EPOCH: u64 = 1 << 63;
@@ -74,10 +76,23 @@ pub(super) async fn plan_space_debit(
     if !is_drive_epoch(intent.owner_epoch) {
         return Ok(None);
     }
-    let mut writer = writer_at(tr, intent.namespace, intent.volume_id)
+    let Some(mut writer) = writer_at(tr, intent.namespace, intent.volume_id)
         .await?
         .filter(|writer| writer.epoch == intent.owner_epoch)
-        .ok_or(CatalogError::OwnerFenced)?;
+    else {
+        if control::reclaim::drive_pair::is_reclaim_destination_at(
+            tr,
+            intent.namespace,
+            &intent.library_serial,
+            intent.owner_epoch,
+            intent.volume_id,
+        )
+        .await?
+        {
+            return Ok(None);
+        }
+        return Err(CatalogError::OwnerFenced);
+    };
     let space = writer
         .space
         .as_mut()
@@ -97,6 +112,19 @@ pub(super) async fn plan_space_debit(
 
 pub(super) fn is_drive_epoch(epoch: u64) -> bool {
     epoch & DRIVE_EPOCH != 0
+}
+
+pub(super) async fn next_epoch_at(tr: &Transaction, ns: Uuid) -> Result<(Vec<u8>, u64)> {
+    let key = [PREFIX, b"drive-write-epoch/1/", ns.as_bytes()].concat();
+    let prior = match tr.get(&key, false).await? {
+        Some(raw) if raw.len() == 8 && read_u64(&raw) > DRIVE_EPOCH => read_u64(&raw),
+        Some(_) => return Err(CatalogError::Corrupt("写驱目录代次计数损坏")),
+        None => DRIVE_EPOCH,
+    };
+    let next = prior
+        .checked_add(1)
+        .ok_or(CatalogError::Invalid("写驱目录代次溢出"))?;
+    Ok((key, next))
 }
 
 pub(super) async fn volume_has_writer(tr: &Transaction, ns: Uuid, volume: Uuid) -> Result<bool> {
@@ -125,6 +153,7 @@ pub(super) async fn require_settled_eviction(
     volume: Uuid,
     index: ActiveIndexIdentity,
 ) -> Result<()> {
+    control::node_attempts::require_drive_eviction_at(tr, volume).await?;
     let (_, current) = active_volume::observed_at(tr, serial, volume).await?;
     let next = current
         .generation
@@ -205,7 +234,10 @@ pub(super) async fn require_volume_owner(
         };
     }
     let Some(writer) = writer.filter(|writer| writer.epoch == epoch) else {
-        return Ok(false);
+        return control::reclaim::drive_pair::is_reclaim_destination_at(
+            tr, ns, serial, epoch, volume,
+        )
+        .await;
     };
     let route = routing::require_expected_active_namespace(tr, serial, None).await?;
     if route != ns {
@@ -214,7 +246,7 @@ pub(super) async fn require_volume_owner(
     if !control::management::handoff::drive::allow_inflight(tr, ns, serial).await? {
         return Ok(false);
     }
-    control::management::moves::require_readable_at(tr, ns, serial).await?;
+    control::management::moves::require_drive_readable_at(tr, ns, serial).await?;
     check_loaded(
         tr,
         ns,
@@ -259,6 +291,36 @@ pub(super) async fn require_for_barcode(
         .and_then(|assignment| assignment.volume_id)
         .ok_or(CatalogError::OwnerFenced)?;
     require_for_route(tr, serial, route, epoch, volume).await
+}
+
+pub(super) async fn require_for_intent(
+    tr: &Transaction,
+    route: ActiveLibraryRoute,
+    intent: &ActiveFileIntent,
+) -> Result<Uuid> {
+    let ns = require_for_route(
+        tr,
+        &intent.library_serial,
+        route,
+        intent.owner_epoch,
+        intent.volume_id,
+    )
+    .await?;
+    if is_drive_epoch(intent.owner_epoch) {
+        control::verified_placement(tr, intent.volume_id)
+            .await?
+            .filter(|placement| {
+                placement.namespace == ns
+                    && placement.library_serial == intent.library_serial
+                    && Some(placement.pool_id) == intent.pool_id
+                    && intent
+                        .barcode_constraint
+                        .as_ref()
+                        .is_none_or(|barcode| *barcode == placement.barcode)
+            })
+            .ok_or(CatalogError::OwnerFenced)?;
+    }
+    Ok(ns)
 }
 
 pub(super) async fn require_for_request(
@@ -509,7 +571,7 @@ impl ManagedCatalog {
         pool: &PoolRecord,
     ) -> Result<Option<LoadedWriteCandidate>> {
         let tr = self.db.create_trx()?;
-        let ns = read_namespace(&tr, serial, route).await?;
+        let ns = drive_namespace(&tr, serial, route).await?;
         let Some(Record {
             claim,
             phase: Phase::Reading { volume },
@@ -599,7 +661,7 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = read_namespace(&tr, serial, route).await?;
+                        let ns = drive_namespace(&tr, serial, route).await?;
                         check_loaded(&tr, ns, serial, owner).await?;
                         let previous = writer_at(&tr, ns, owner.volume).await?;
                         if let Some(previous) = &previous {
@@ -618,17 +680,7 @@ impl ManagedCatalog {
                         {
                             return Err(CatalogError::PoolBusy);
                         }
-                        let counter = [PREFIX, b"drive-write-epoch/1/", ns.as_bytes()].concat();
-                        let last_epoch = match tr.get(&counter, false).await? {
-                            Some(raw) if raw.len() == 8 && read_u64(&raw) > DRIVE_EPOCH => {
-                                read_u64(&raw)
-                            }
-                            Some(_) => return Err(CatalogError::Corrupt("写驱目录代次计数损坏")),
-                            None => DRIVE_EPOCH,
-                        };
-                        let epoch = last_epoch
-                            .checked_add(1)
-                            .ok_or(CatalogError::Invalid("写驱目录代次溢出"))?;
+                        let (counter, epoch) = next_epoch_at(&tr, ns).await?;
                         tr.set(&counter, &epoch.to_be_bytes());
                         store_writer(
                             &tr,
@@ -699,7 +751,7 @@ impl ManagedCatalog {
         owner: &DriveReadOwner,
     ) -> Result<Option<u64>> {
         let tr = self.db.create_trx()?;
-        let ns = read_namespace(&tr, serial, route).await?;
+        let ns = drive_namespace(&tr, serial, route).await?;
         check_loaded(&tr, ns, serial, owner).await?;
         Ok(writer_at(&tr, ns, owner.volume)
             .await?
@@ -714,7 +766,7 @@ impl ManagedCatalog {
         volume: Uuid,
     ) -> Result<bool> {
         let tr = self.db.create_trx()?;
-        let ns = read_namespace(&tr, serial, route).await?;
+        let ns = drive_namespace(&tr, serial, route).await?;
         volume_has_writer(&tr, ns, volume).await
     }
 

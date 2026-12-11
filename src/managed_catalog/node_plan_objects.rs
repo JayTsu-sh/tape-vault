@@ -1,5 +1,6 @@
 //! Immutable, owner-fenced payload storage for node plans. Stored bytes are
 //! inert: a sealed object is neither a mutation admission nor an S4 proof.
+use super::control::{node_attempts, node_tasks};
 use super::*;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -172,7 +173,7 @@ async fn live(
     if route.route.namespace != object.namespace {
         return Err(CatalogError::Invalid("节点计划对象与当前命名空间不符"));
     }
-    routing::require_runtime_active_owner(tr, &object.library, route, owner).await?;
+    node_tasks::metadata_namespace(tr, &object.library, route, owner).await?;
     Ok(())
 }
 async fn progress_at(tr: &Transaction, object: &NodePlanObject) -> Result<Progress> {
@@ -214,6 +215,15 @@ impl ManagedCatalog {
         if plan.context().owner_epoch != owner {
             return Err(CatalogError::OwnerFenced);
         }
+        let c = plan.context();
+        node_attempts::media_namespace(
+            &self.db.create_trx()?,
+            &c.library_serial,
+            route,
+            owner,
+            c.previous.volume_uuid,
+        )
+        .await?;
         let bytes = plan.encode()?;
         let object = NodePlanObject::for_bytes(
             &plan.context().library_serial,
@@ -221,8 +231,13 @@ impl ManagedCatalog {
             &bytes,
             max_bytes,
         )?;
-        self.upload_node_plan_object(route, owner, &object, &mut bytes.as_slice())
-            .await?;
+        self.upload_node_plan_object(
+            route,
+            node_attempts::metadata_epoch(route, owner),
+            &object,
+            &mut bytes.as_slice(),
+        )
+        .await?;
         Ok(object)
     }
 

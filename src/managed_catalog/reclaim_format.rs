@@ -4,7 +4,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 
 #[path = "reclaim_format_home.rs"]
-mod home;
+pub(super) mod home;
 #[path = "reclaim_format_publication.rs"]
 mod publication;
 pub use home::ReclaimFormatHomeEvidence;
@@ -224,7 +224,7 @@ impl ReclaimFormatCommitEvidence {
     pub(crate) fn from_verified_reset(
         plan: &ReclaimFormatPlan,
         owner: u64,
-        actual: crate::daemon::fdb_reclaim_format::VerifiedEmptyReset,
+        actual: crate::daemon::reclaim_format::VerifiedEmptyReset,
     ) -> Result<Self> {
         Self::from_empty_head(plan, owner, actual.head())
     }
@@ -394,6 +394,14 @@ async fn gates_after_parent_at(
             || destination.requires_validation
         {
             return Err(CatalogError::MediaUnavailable);
+        }
+        if drive_write_owner::is_drive_epoch(owner) {
+            let (_, index) =
+                active_volume::observed_at(tr, reservation.serial(), layout.destination.volume)
+                    .await?;
+            if destination.verified_generation != Some(index.generation) {
+                return Err(CatalogError::Incomplete);
+            }
         }
     } else if reservation.spec().logical_library().is_some() {
         return Err(CatalogError::Invalid("逻辑带库回收缺少原驱动器布局"));

@@ -38,7 +38,7 @@ serde_json.workspace = true
 serde = { version = "1", features = ["derive"] }
 md-5 = "0.10"
 sha2.workspace = true
-crc32fast = "1.5"
+crc32fast = { version = "1.5", optional = true }
 raft.workspace = true
 protobuf.workspace = true
 slog = "2"
@@ -63,6 +63,6 @@ rusqlite.workspace = true
 
 [features]
 # 服务端包固定启用；单独构建 HTTP 客户端时无需启用。
-fdb = ["dep:foundationdb", "dep:futures-executor"]
+fdb = ["dep:foundationdb", "dep:futures-executor", "dep:crc32fast"]
 # 仅实验室故障验收；正常发行构建不包含设备提交暂停检查点。
 hardware-fault-tests = ["fdb"]

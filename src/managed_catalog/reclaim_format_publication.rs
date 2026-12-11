@@ -69,7 +69,7 @@ impl ReclaimFormatResult {
         }
         if self.0.version != 2
             || self.0.owner == 0
-            || self.0.owner > 0xFFFF_FFFF_FFFF
+            || (self.0.owner > 0xFFFF_FFFF_FFFF && !drive_write_owner::is_drive_epoch(self.0.owner))
             || !self.0.goal.issued
             || i["library"] != self.0.library
             || i["namespace"] != self.0.namespace
@@ -169,9 +169,17 @@ impl ManagedCatalog {
         owner: u64,
     ) -> Result<Option<ReclaimFormatResult>> {
         let tr = self.db.create_trx()?;
-        routing::require_runtime_active_owner(&tr, reservation.serial(), reservation.route, owner)
-            .await?;
-        result_at(&tr, reservation).await
+        routing::require_expected_active_namespace(
+            &tr,
+            reservation.serial(),
+            Some(reservation.route),
+        )
+        .await?;
+        if let Some(result) = result_at(&tr, reservation).await? {
+            return Ok(Some(result));
+        }
+        drive_pair::require_execution_at(&tr, reservation, owner).await?;
+        Ok(None)
     }
     /// Publish only the actual fixed empty baseline, exact source retirement,
     /// original task result and notifications. Every mutation is one atomic
@@ -193,11 +201,12 @@ impl ManagedCatalog {
             .transpose()?;
         let expected_home = &expected_home;
         self.db.run(|tr,_| Box::pin(async move { requests::retry_result(async {
-            routing::require_runtime_active_owner(&tr,reservation.serial(),reservation.route,owner).await?;
+            routing::require_expected_active_namespace(&tr,reservation.serial(),Some(reservation.route)).await?;
             if let Some(result)=result_at(&tr,reservation).await? {
                 if result.0.goal!=plan.goal || result.source()!=*proof.source() || result.0.returned_home!=*expected_home {return Err(CatalogError::Invalid("回收完成重试改变原初始化或归位结果"));}
                 return Ok(result);
             }
+            drive_pair::require_execution_at(&tr,reservation,owner).await?;
             let saved=at(&tr,reservation,owner).await?.ok_or(CatalogError::Incomplete)?;
             if saved!=*plan || gates_at(&tr,reservation,owner,Some(&saved.goal)).await?!=saved.goal.coverage {return Err(CatalogError::Invalid("回收完成原目标或双门槛改变"));}
             let spec=reservation.spec(); let ns=reservation.namespace(); let serial=reservation.serial();
@@ -259,6 +268,10 @@ impl ManagedCatalog {
             tr.set(&cleanup::key(reservation), reservation.token().to_string().as_bytes());
             tr.clear(&node_attempts::volume_key(spec.volume()));
             tr.clear(&native_media::volume_claim_key(plan.output()));
+            if drive_write_owner::is_drive_epoch(owner) {
+                drive_pair::finish_drives_at(&tr,reservation,owner,plan.output(),spec.unassign()).await?;
+            }
+            home::clear_empty_at(&tr,reservation);
             layout::clear_at(&tr,reservation);
             tr.clear(&gate_key(ns,spec.pool())); claim.release(&tr);
             if let Some(task)=task {management::write_task(&tr,&request,&task).await?;management::clear_queued(&tr,&request);}

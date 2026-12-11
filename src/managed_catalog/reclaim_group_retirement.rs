@@ -357,7 +357,7 @@ pub(super) async fn from_readback_at<'tr>(
     group: &ReclaimCopyGroup,
     plan: &ReclaimIndexAugmentation,
     observed: &Observed,
-    readback: &crate::daemon::fdb_read::ReclaimGroupMemberReadback,
+    readback: &crate::daemon::media_read::ReclaimGroupMemberReadback,
 ) -> Result<GroupRetirementPins<'tr>> {
     let context = readback.context();
     require_readback_binding(

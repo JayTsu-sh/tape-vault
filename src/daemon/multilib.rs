@@ -972,7 +972,6 @@ pub struct LibraryRuntime {
     pub directory_file: Option<PathBuf>,
     pub exec: Sender<ExecRequest>,
     pub status: SharedStatus,
-    pub files: Arc<FileService>,
 }
 
 /// 把现有 HTTP/执行输入绑定到库，不允许调用方影响另一库。
@@ -1262,11 +1261,6 @@ pub fn run(
     if running.keys().collect::<BTreeSet<_>>() != expected_running {
         return Err(invalid("运行时与配置库集合不一致"));
     }
-    for (id, r) in &running {
-        r.runtime
-            .files
-            .set_catalog_quiesced(state.controls[id].catalog_quiesce_index.is_some());
-    }
     if legacy_snapshot
         && running
             .get(&config.default_library)
@@ -1310,6 +1304,8 @@ pub fn run(
     let mut next_fetch = Instant::now();
     let mut next_tick = Instant::now() + cfg.tick;
     let mut waiters: HashMap<u64, Sender<AdminReply>> = HashMap::new();
+    #[cfg(feature = "fdb")]
+    let mut reclaim_placements = BTreeMap::new();
     let mut request_id = 0u64;
     let mut shutdown: Option<(Instant, Vec<Receiver<()>>)> = None;
     let mut shutdown_vips = super::vip::ShutdownVips::default();
@@ -1400,6 +1396,26 @@ pub fn run(
                     let _ = node.step(*m);
                 }
             }
+            #[cfg(feature = "fdb")]
+            Some(NodeInput::Exec(ExecEvent::ReclaimPlacement(pair))) => {
+                if config
+                    .libraries
+                    .iter()
+                    .any(|library| library.changer_serial == scope)
+                {
+                    if let Some((source, destination)) = pair {
+                        reclaim_placements.insert(
+                            scope.clone(),
+                            (
+                                super::drive_read::scope(&scope, &source)?,
+                                super::drive_read::scope(&scope, &destination)?,
+                            ),
+                        );
+                    } else {
+                        reclaim_placements.remove(&scope);
+                    }
+                }
+            }
             Some(NodeInput::Exec(event)) => {
                 let r = running
                     .get_mut(&scope)
@@ -1482,13 +1498,7 @@ pub fn run(
                         if entry.get_entry_type() == EntryType::EntryNormal
                             && !entry.data.is_empty()
                         {
-                            apply_entry_for_replay(
-                                &mut shadow,
-                                &mut running,
-                                entry.index,
-                                &entry.data,
-                                true,
-                            )?;
+                            apply_entry(&mut shadow, &mut running, entry.index, &entry.data, true)?;
                         }
                     }
                     // 空 Raft 条目也必须推进各目录索引。
@@ -1509,18 +1519,21 @@ pub fn run(
         if node.raft.state != StateRole::Leader {
             waiters.clear();
         }
-        let plan = placement::spread(
-            &running
-                .iter()
-                .filter(|(id, _)| id.as_str() != GATEWAY)
-                .map(|(id, r)| {
-                    (
-                        id.clone(),
-                        r.coordinator.placement_input(&state.controls[id]),
-                    )
-                })
-                .collect(),
-        );
+        let placement_input = running
+            .iter()
+            .filter(|(id, _)| id.as_str() != GATEWAY)
+            .map(|(id, r)| {
+                (
+                    id.clone(),
+                    r.coordinator.placement_input(&state.controls[id]),
+                )
+            })
+            .collect();
+        #[cfg(feature = "fdb")]
+        let plan =
+            placement::with_reclaim_pairs(placement_input, reclaim_placements.values().cloned());
+        #[cfg(not(feature = "fdb"))]
+        let plan = placement::spread(&placement_input);
         for (id, r) in &mut running {
             if id != GATEWAY {
                 r.coordinator.set_placement(
@@ -1549,11 +1562,6 @@ pub fn run(
             applied = snapshot.get_metadata().index;
             let (new_state, source, index) = ClusterState::restore(&config, snapshot.get_data())?;
             state = new_state;
-            for (id, r) in &running {
-                r.runtime
-                    .files
-                    .set_catalog_quiesced(state.controls[id].catalog_quiesce_index.is_some());
-            }
             // FDB/control-only runtimes have no local directory bundle to fetch.
             // Waiting for one would permanently block ReadIndex permissions
             // after snapshot catchup, even though the control state is applied.
@@ -1609,9 +1617,6 @@ pub fn run(
         node.advance_apply_to(applied);
         for (id, r) in &mut running {
             let idle = directory_idle(r);
-            r.runtime
-                .files
-                .set_catalog_quiesced(state.controls[id].catalog_quiesce_index.is_some());
             r.coordinator.observe(&state.controls[id], idle);
             r.runtime
                 .status
@@ -1697,38 +1702,12 @@ fn apply_entry(
     data: &[u8],
     write: bool,
 ) -> Result<Applied> {
-    apply_entry_inner(state, running, index, data, write, true)
-}
-
-fn apply_entry_for_replay(
-    state: &mut ClusterState,
-    running: &mut BTreeMap<String, Running>,
-    index: u64,
-    data: &[u8],
-    write: bool,
-) -> Result<Applied> {
-    apply_entry_inner(state, running, index, data, write, false)
-}
-
-fn apply_entry_inner(
-    state: &mut ClusterState,
-    running: &mut BTreeMap<String, Running>,
-    index: u64,
-    data: &[u8],
-    write: bool,
-    live_gate: bool,
-) -> Result<Applied> {
     let (scope, command) = decode_command(data, &state.default_library)?;
     let control = state
         .controls
         .get_mut(&scope)
         .ok_or_else(|| invalid(format!("日志引用未配置的库 {scope}")))?;
     let outcome = control.apply(index, &command);
-    if live_gate && let Some(r) = running.get(&scope) {
-        r.runtime
-            .files
-            .set_catalog_quiesced(control.catalog_quiesce_index.is_some());
-    }
     state.reconcile_drive_replacements(&scope)?;
     if write
         && let Some(r) = running
@@ -1785,7 +1764,7 @@ pub(crate) fn readonly_control_replay(
     let (mut state, source, directory_index) = ClusterState::restore(config, snapshot_data)?;
     let mut running = BTreeMap::<String, Running>::new();
     for (index, data) in entries {
-        apply_entry_for_replay(&mut state, &mut running, *index, data, false)?;
+        apply_entry(&mut state, &mut running, *index, data, false)?;
     }
     debug_assert!(running.is_empty());
     Ok((source, directory_index, state.controls))
@@ -2846,16 +2825,7 @@ mod tests {
         assert!(state.controls[GATEWAY].vips[&address].holder.is_none());
     }
     #[test]
-    fn local_vip_withdrawal_without_quorum_finishes_single_node_shutdown() {
-        shutdown_without_quorum(false);
-    }
-
-    #[test]
     fn local_vip_withdrawal_without_quorum_finishes_multilib_shutdown() {
-        shutdown_without_quorum(true);
-    }
-
-    fn shutdown_without_quorum(multiple: bool) {
         struct Offline;
         impl Network for Offline {
             fn send(&self, _: raft::eraftpb::Message) {}
@@ -2875,20 +2845,11 @@ mod tests {
                 expected_token: 0,
             },
         );
-        let data = if multiple {
-            let mut state = ClusterState::new(&libraries);
-            for value in state.controls.values_mut() {
-                *value = control.clone();
-            }
-            state.snapshot(1, 0)
-        } else {
-            ControlSnapshot {
-                control,
-                source: 1,
-                directory_index: 0,
-            }
-            .encode()
-        };
+        let mut state = ClusterState::new(&libraries);
+        for value in state.controls.values_mut() {
+            *value = control.clone();
+        }
+        let data = state.snapshot(1, 0);
         let path = root.join("raft.db");
         let mut store = RaftStore::open(&path, &[1, 2, 3]).unwrap();
         let mut snapshot = raft::eraftpb::Snapshot::default();
@@ -2931,16 +2892,12 @@ mod tests {
         let mut finish_rx = Some(finish_rx);
         let mut workers = Vec::new();
         let mut runtimes = Vec::new();
-        let names = if multiple {
-            libraries
-                .libraries
-                .iter()
-                .map(|l| l.changer_serial.clone())
-                .chain(std::iter::once(GATEWAY.to_owned()))
-                .collect::<Vec<_>>()
-        } else {
-            vec!["a".to_owned()]
-        };
+        let names = libraries
+            .libraries
+            .iter()
+            .map(|l| l.changer_serial.clone())
+            .chain(std::iter::once(GATEWAY.to_owned()))
+            .collect::<Vec<_>>();
         let count = names.len();
         for name in names {
             let (exec, requests) = mpsc::channel();
@@ -2965,34 +2922,21 @@ mod tests {
                 directory_file: None,
                 exec,
                 status: Arc::new(Mutex::new(NodeStatus::default())),
-                files: FileService::new(root.join(format!("spool-{name}"))).unwrap(),
             });
         }
         let (completed, result) = mpsc::channel();
         let sender = tx.clone();
         let node = std::thread::spawn(move || {
-            let outcome = if multiple {
-                run(
-                    cfg,
-                    libraries,
-                    store,
-                    Box::new(Offline),
-                    None,
-                    sender,
-                    rx,
-                    runtimes,
-                )
-            } else {
-                let runtime = runtimes.remove(0);
-                super::super::node::run(
-                    cfg,
-                    store,
-                    Box::new(Offline),
-                    rx,
-                    runtime.exec,
-                    runtime.status,
-                )
-            };
+            let outcome = run(
+                cfg,
+                libraries,
+                store,
+                Box::new(Offline),
+                None,
+                sender,
+                rx,
+                runtimes,
+            );
             completed.send(outcome).unwrap();
         });
         tx.send(NodeInput::Shutdown).unwrap();
@@ -3007,22 +2951,10 @@ mod tests {
                 token,
             })
         };
-        if multiple {
-            tx.send(proof(1, 9, 10)).unwrap();
-        } else {
-            for invalid in [proof(2, 9, 10), proof(1, 8, 10), proof(1, 9, 9)] {
-                tx.send(invalid).unwrap();
-            }
-        }
+        tx.send(proof(1, 9, 10)).unwrap();
         std::thread::sleep(Duration::from_millis(60));
         let waited_for_worker = !node.is_finished();
         finish_tx.send(()).unwrap();
-        let mut waited_for_proof = true;
-        if !multiple {
-            std::thread::sleep(Duration::from_millis(80));
-            waited_for_proof = !node.is_finished();
-            let _ = tx.send(proof(1, 9, 10));
-        }
         let early = match result.recv_timeout(Duration::from_millis(800)) {
             Ok(outcome) => {
                 outcome.unwrap();
@@ -3045,21 +2977,14 @@ mod tests {
         let store = RaftStore::open(&path, &[1, 2, 3]).unwrap();
         assert_eq!(store.snapshot_index(), 10);
         let bytes = store.loaded_snapshot().unwrap().get_data();
-        let held = if multiple {
-            ClusterState::restore(&config(), bytes).unwrap().0.controls[GATEWAY].vips[&address]
-                .clone()
-        } else {
-            ControlSnapshot::decode(bytes).unwrap().control.vips[&address].clone()
-        };
+        let held = ClusterState::restore(&config(), bytes).unwrap().0.controls[GATEWAY].vips
+            [&address]
+            .clone();
         assert_eq!(held.token, 10);
         assert_eq!(held.holder.unwrap().node, 1);
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
         assert!(waited_for_worker, "设备执行线程未结束时禁止提前退出");
-        assert!(
-            waited_for_proof,
-            "其他节点、旧轮次或旧 token 的撤址确认无效"
-        );
         assert!(
             early,
             "设备已结束且本机确认撤址后，不应因失去多数派等满停机宽限"
@@ -3084,7 +3009,6 @@ mod tests {
             directory_file: Some(path.clone()),
             exec,
             status: Arc::new(Mutex::new(NodeStatus::default())),
-            files: FileService::new(root.join(format!("{id}-spool"))).unwrap(),
         };
         let cfg = NodeConfig {
             id: 1,
@@ -3119,22 +3043,6 @@ mod tests {
             .into_iter()
             .map(|id| (id.to_owned(), running(&root, id)))
             .collect();
-        let files = running["a"].runtime.files.clone();
-        let index = crate::ltfs::index::LtfsIndex::empty(uuid::Uuid::new_v4(), "test".into(), 'b');
-        files.open(
-            1,
-            crate::daemon::files::TapeIdent {
-                pool_uuid: "p".into(),
-                barcode: "TEST01L8".into(),
-            },
-            crate::daemon::files::TapeLimits {
-                file_limit: 100,
-                usable_capacity: 100,
-            },
-            &index,
-            100,
-            true,
-        );
         let mut state = ClusterState::new(&config());
         let apply = |state: &mut ClusterState,
                      running: &mut BTreeMap<String, Running>,
@@ -3147,12 +3055,6 @@ mod tests {
             apply(&mut state, &mut running, "a", 1, Command::CatalogQuiesce),
             Applied::Admin(Ok(_))
         ));
-        let denied = running["a"].runtime.files.begin("/new", 0);
-        let detail = format!("{:?}", denied.as_ref().err());
-        assert!(
-            matches!(denied, Err(crate::daemon::files::ServiceError::NotServing(reason)) if reason.contains("旧目录已暂停")),
-            "{detail}"
-        );
         assert!(matches!(
             apply(
                 &mut state,
@@ -3202,7 +3104,7 @@ mod tests {
         assert_eq!(restored.controls["a"].catalog_frozen_index, Some(2));
         assert_eq!(restored.controls["b"].catalog_frozen_index, None);
         let mut shadow = ClusterState::new(&config());
-        apply_entry_for_replay(
+        apply_entry(
             &mut shadow,
             &mut running,
             5,
@@ -3217,10 +3119,17 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(matches!(
-            files.begin("/still-frozen", 0),
-            Err(crate::daemon::files::ServiceError::NotServing(reason)) if reason.contains("旧目录已暂停")
-        ));
+        assert_eq!(state.controls["a"].catalog_frozen_index, Some(2));
+        assert_eq!(
+            running["a"]
+                .directory
+                .as_ref()
+                .unwrap()
+                .cutover_audit()
+                .unwrap()
+                .frozen_index,
+            Some(2)
+        );
         drop(running);
         std::fs::remove_dir_all(root).unwrap();
     }

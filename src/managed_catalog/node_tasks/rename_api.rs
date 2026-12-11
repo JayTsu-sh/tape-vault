@@ -43,7 +43,7 @@ impl ManagedCatalog {
         validate_physical_serial(serial)?;
         valid_identity(epoch, operation)?;
         let tr = self.db.create_trx()?;
-        let namespace = routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
+        let namespace = metadata_namespace(&tr, serial, route, owner).await?;
         retained(&tr, namespace, epoch).await?;
         let task = task_at(&tr, serial, namespace, epoch, operation)
             .await?

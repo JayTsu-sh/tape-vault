@@ -3,6 +3,7 @@
 use super::*;
 use crate::changer::element::{ElementAddressMap, ElementStatus, ElementType};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +24,12 @@ pub struct ReclaimLayout {
     pub source: ReclaimDriveBinding,
     pub destination: ReclaimDriveBinding,
     pub map: ElementAddressMap,
+}
+
+pub(crate) struct ReclaimLayoutScope {
+    pub(crate) pool: PoolRecord,
+    pub(crate) drives: BTreeMap<String, u16>,
+    pub(crate) resources: Option<crate::logical_library::LogicalLibraryResources>,
 }
 impl ReclaimLayout {
     fn validate(&self) -> Result<()> {
@@ -269,6 +276,28 @@ pub(in crate::managed_catalog::control) async fn require_idle_at(
     }
     Ok(())
 }
+
+impl ManagedCatalog {
+    /// Routing input only. The two drive executors must each obtain and check
+    /// their normal device permission before operating on this retained layout.
+    pub(crate) async fn reclaim_drive_placement(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+    ) -> Result<Option<(String, String)>> {
+        let tr = self.db.create_trx()?;
+        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+        let Some(raw) = tr.get(&gate(ns, serial), false).await? else {
+            return Ok(None);
+        };
+        let layout = ReclaimLayout::decode(&raw)?;
+        let source = layout.source.drive_serial;
+        let destination = layout.destination.drive_serial;
+        management::handoff::drive::require_device_at(&tr, ns, serial, &source).await?;
+        management::handoff::drive::require_device_at(&tr, ns, serial, &destination).await?;
+        Ok(Some((source, destination)))
+    }
+}
 pub(super) async fn at(
     tr: &Transaction,
     reservation: &ReclaimReservation,
@@ -288,6 +317,8 @@ pub(super) async fn at(
     }
 }
 pub(super) fn clear_at(tr: &Transaction, reservation: &ReclaimReservation) {
+    drive_pair::clear_at(tr, reservation);
+    mechanics::clear_drive_positions_at(tr, reservation);
     tr.clear(&key(reservation));
     tr.clear(&gate(reservation.namespace(), reservation.serial()));
 }
@@ -314,6 +345,83 @@ impl ManagedCatalog {
         owner: u64,
         evidence: &ReclaimLayoutEvidence,
     ) -> Result<ReclaimLayout> {
+        self.prepare_reclaim_layout_as(reservation, ReclaimStarter::Library(owner), evidence)
+            .await
+    }
+
+    pub(crate) async fn prepare_drive_reclaim_layout(
+        &self,
+        reservation: &ReclaimReservation,
+        claim: DriveReadClaim,
+        evidence: &ReclaimLayoutEvidence,
+    ) -> Result<ReclaimLayout> {
+        self.prepare_reclaim_layout_as(reservation, ReclaimStarter::Changer(claim), evidence)
+            .await
+    }
+
+    pub(crate) async fn drive_reclaim_layout_scope(
+        &self,
+        reservation: &ReclaimReservation,
+        claim: DriveReadClaim,
+        drives: &[String],
+    ) -> Result<ReclaimLayoutScope> {
+        let tr = self.db.create_trx()?;
+        let serial = reservation.serial();
+        let ns = ReclaimStarter::Changer(claim)
+            .namespace(&tr, serial, reservation.route)
+            .await?;
+        let parent = record_with_current_claim_at(&tr, reservation).await?;
+        if parent["owner_epoch"] != claim.round {
+            return Err(CatalogError::OwnerFenced);
+        }
+        let pool = reservation.spec().pool();
+        let pool = decode_pool(
+            pool,
+            &tr.get(&pool_key(ns, pool), false)
+                .await?
+                .ok_or(CatalogError::Incomplete)?,
+        )?;
+        let resources = logical_libraries::pool_resources_at(&tr, ns, serial, pool.id).await?;
+        let mut eligible = BTreeMap::new();
+        for drive in drives
+            .iter()
+            .filter(|drive| resources.as_ref().is_none_or(|r| r.drives.contains(*drive)))
+        {
+            let key = drive_read_owner::owner_key(ns, serial, drive);
+            if let Some(record) = drive_read_owner::current(&tr, &key)
+                .await?
+                .filter(|record| {
+                    record.write_densities != 0
+                        && matches!(
+                            record.phase,
+                            drive_read_owner::Phase::Idle | drive_read_owner::Phase::Reading { .. }
+                        )
+                })
+            {
+                let policy = management::extensions::settings(&tr, ns, drive).await?;
+                if policy["enabled"] == true
+                    && policy["role"].as_str().is_some_and(|role| {
+                        role.contains('m') && (resources.is_none() || role.contains('g'))
+                    })
+                {
+                    eligible.insert(drive.clone(), record.write_densities);
+                }
+            }
+        }
+        Ok(ReclaimLayoutScope {
+            pool,
+            drives: eligible,
+            resources,
+        })
+    }
+
+    async fn prepare_reclaim_layout_as(
+        &self,
+        reservation: &ReclaimReservation,
+        starter: ReclaimStarter,
+        evidence: &ReclaimLayoutEvidence,
+    ) -> Result<ReclaimLayout> {
+        let owner = starter.epoch();
         if evidence.owner != owner {
             return Err(CatalogError::OwnerFenced);
         }
@@ -325,7 +433,10 @@ impl ManagedCatalog {
                 Box::pin(async move {
                     requests::retry_result(
                         async {
-                            let parent = record_at(&tr, reservation, owner).await?;
+                            let ns = starter
+                                .namespace(&tr, reservation.serial(), reservation.route)
+                                .await?;
+                            let parent = record_with_current_claim_at(&tr, reservation).await?;
                             if parent["owner_epoch"] != owner {
                                 return Err(CatalogError::OwnerFenced);
                             }
@@ -333,6 +444,26 @@ impl ManagedCatalog {
                                 .layout
                                 .require_resource_scope_at(&tr, reservation)
                                 .await?;
+                            if matches!(starter, ReclaimStarter::Changer(_)) {
+                                for binding in
+                                    [&evidence.layout.source, &evidence.layout.destination]
+                                {
+                                    management::handoff::drive::require_device_at(
+                                        &tr,
+                                        ns,
+                                        reservation.serial(),
+                                        &binding.drive_serial,
+                                    )
+                                    .await?;
+                                    drive_pair::require_maintenance_drive_at(
+                                        &tr,
+                                        ns,
+                                        reservation.serial(),
+                                        binding,
+                                    )
+                                    .await?;
+                                }
+                            }
                             if let Some(layout) = at(&tr, reservation).await? {
                                 if layout != evidence.layout {
                                     return Err(CatalogError::Invalid("不能更换原回收驱动布局"));
@@ -398,55 +529,64 @@ impl ManagedCatalog {
         volume: Uuid,
     ) -> Result<()> {
         let tr = self.db.create_trx()?;
-        let parent = record_at(&tr, reservation, owner).await?;
-        if parent["owner_epoch"] != owner {
-            return Err(CatalogError::OwnerFenced);
-        }
-        if !matches!(parent["phase"].as_str(), Some("reserved" | "copying")) {
-            return Err(CatalogError::Invalid(
-                "初始化阶段不能继续读取迁移正文或节点",
-            ));
-        }
-        source_state_at(&tr, reservation).await?;
-        mechanics::require_parent_idle_at(&tr, reservation).await?;
-        if tr
-            .get(
-                &native_device::library_gate(reservation.namespace(), reservation.serial()),
-                false,
-            )
+        require_read_lane_at(&tr, reservation, owner, volume).await
+    }
+}
+
+pub(in crate::managed_catalog) async fn require_read_lane_at(
+    tr: &Transaction,
+    reservation: &ReclaimReservation,
+    owner: u64,
+    volume: Uuid,
+) -> Result<()> {
+    let parent = record_at(tr, reservation, owner).await?;
+    if parent["owner_epoch"] != owner {
+        return Err(CatalogError::OwnerFenced);
+    }
+    if !matches!(parent["phase"].as_str(), Some("reserved" | "copying")) {
+        return Err(CatalogError::Invalid(
+            "初始化阶段不能继续读取迁移正文或节点",
+        ));
+    }
+    source_state_at(tr, reservation).await?;
+    mechanics::require_parent_idle_at(tr, reservation).await?;
+    if tr
+        .get(
+            &native_device::library_gate(reservation.namespace(), reservation.serial()),
+            false,
+        )
+        .await?
+        .is_some()
+        || automatic_media::pending_at(tr, reservation.namespace(), reservation.serial())
             .await?
             .is_some()
-            || automatic_media::pending_at(&tr, reservation.namespace(), reservation.serial())
-                .await?
-                .is_some()
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    if let Some(layout) = at(tr, reservation).await?
+        && volume != layout.source.volume
+        && volume != layout.destination.volume
+    {
+        return Err(CatalogError::Invalid("读取卷不属于原固定回收布局"));
+    }
+    if volume != reservation.spec().volume() {
+        let placement = verified_placement(tr, volume)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        if placement.namespace != reservation.namespace()
+            || placement.library_serial != reservation.serial()
+            || placement.pool_id != reservation.spec().pool()
         {
-            return Err(CatalogError::PoolBusy);
+            return Err(CatalogError::Invalid("回收读取目的不属于原带库和池"));
         }
-        if let Some(layout) = at(&tr, reservation).await?
-            && volume != layout.source.volume
-            && volume != layout.destination.volume
-        {
-            return Err(CatalogError::Invalid("读取卷不属于原固定回收布局"));
-        }
-        if volume != reservation.spec().volume() {
-            let placement = verified_placement(&tr, volume)
+        let assignment =
+            ManagedCatalog::verified_assignment(tr, reservation.serial(), &placement.barcode)
                 .await?
                 .ok_or(CatalogError::Incomplete)?;
-            if placement.namespace != reservation.namespace()
-                || placement.library_serial != reservation.serial()
-                || placement.pool_id != reservation.spec().pool()
-            {
-                return Err(CatalogError::Invalid("回收读取目的不属于原带库和池"));
-            }
-            let assignment =
-                ManagedCatalog::verified_assignment(&tr, reservation.serial(), &placement.barcode)
-                    .await?
-                    .ok_or(CatalogError::Incomplete)?;
-            if assignment.volume_id != Some(volume) || !assignment.allows_io() {
-                return Err(CatalogError::MediaUnavailable);
-            }
-            active_volume::observed_at(&tr, reservation.serial(), volume).await?;
+        if assignment.volume_id != Some(volume) || !assignment.allows_io() {
+            return Err(CatalogError::MediaUnavailable);
         }
-        Ok(())
+        active_volume::observed_at(tr, reservation.serial(), volume).await?;
     }
+    Ok(())
 }

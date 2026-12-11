@@ -355,112 +355,90 @@ impl ManagedCatalog {
         error: Option<&TapeMonitorError>,
         index: Option<(ActiveIndexIdentity, bool)>,
     ) -> Result<TapeMonitorRecord> {
+        self.merge_tape_monitor(
+            serial,
+            route,
+            MonitorOwner::Epoch(owner),
+            barcode,
+            volume,
+            sample,
+            error,
+            index,
+        )
+        .await
+    }
+
+    pub(crate) async fn record_loaded_tape_monitor(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: &DriveReadOwner,
+        barcode: &str,
+        sample: Option<&TapeMonitorSample>,
+        error: Option<&TapeMonitorError>,
+        index: Option<ActiveIndexIdentity>,
+    ) -> Result<TapeMonitorRecord> {
+        self.merge_tape_monitor(
+            serial,
+            route,
+            MonitorOwner::Drive(owner),
+            barcode,
+            owner.volume,
+            sample,
+            error,
+            index.map(|index| (index, false)),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn merge_tape_monitor(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: MonitorOwner<'_>,
+        barcode: &str,
+        volume: Uuid,
+        sample: Option<&TapeMonitorSample>,
+        error: Option<&TapeMonitorError>,
+        index: Option<(ActiveIndexIdentity, bool)>,
+    ) -> Result<TapeMonitorRecord> {
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = routing::require_runtime_active_owner(&tr, serial, route, owner)
-                            .await?;
-                        let assignment = Self::verified_assignment(&tr, serial, barcode)
-                            .await?
-                            .filter(|a| a.namespace == ns && a.volume_id == Some(volume))
-                            .ok_or(CatalogError::Invalid("监控磁带与当前分配身份不符"))?;
-                        let _ = assignment;
-                        let now = crate::ltfs::label::ltfs_time_now();
-                        let mut record =
-                            read_at(&tr, ns, serial, barcode)
-                                .await?
-                                .unwrap_or(TapeMonitorRecord {
-                                    version: 1,
-                                    namespace: ns,
-                                    library: serial.into(),
-                                    barcode: barcode.into(),
-                                    volume,
-                                    owner_epoch: owner,
-                                    observed_at: now.clone(),
-                                    last_success: None,
-                                    sample: None,
-                                    alert_history: Vec::new(),
-                                    media_fault: None,
-                                    media_fault_evidence: None,
-                                    last_error: None,
-                                    import_required: false,
-                                    requires_validation: false,
-                                    verified_generation: None,
-                                });
-                        if record.volume != volume {
-                            // Keep any diagnosis across barcode reuse. Formatting alone is
-                            // not evidence that a previously bad cartridge was replaced.
-                            record.sample = None;
-                            record.last_success = None;
-                            record.verified_generation = None;
-                            record.volume = volume;
-                        }
-                        record.owner_epoch = owner;
-                        record.observed_at = now;
-                        if let Some(sample) = sample {
-                            let mut flags: std::collections::BTreeSet<_> =
-                                record.alert_history.iter().copied().collect();
-                            flags.extend(sample.alerts.iter().flatten().copied());
-                            record.alert_history = flags.into_iter().collect();
-                            record.sample = Some(sample.clone());
-                            if sample.errors.is_empty()
-                                && sample.alerts.is_some()
-                                && sample.write_protected.is_some()
-                                && sample.data.is_some()
-                                && sample.index.is_some()
-                            {
-                                record.last_success = Some(sample.observed_at.clone());
+                        let (ns, epoch) = match owner {
+                            MonitorOwner::Drive(drive) => {
+                                if sample.is_some_and(|value| value.drive_serial != drive.drive) {
+                                    return Err(CatalogError::OwnerFenced);
+                                }
+                                let ns =
+                                    drive_read_owner::require_at(&tr, serial, route, drive).await?;
+                                if sample.is_none() && error.is_none() && index.is_some() {
+                                    drive_read_owner::recall::record_access_at(
+                                        &tr, ns, serial, drive,
+                                    )
+                                    .await?;
+                                }
+                                (ns, drive.claim.round)
                             }
-                        }
-                        if let Some(error) = error {
-                            let fault = media_fault(error);
-                            if record.media_fault != Some(TapeMediaFault::RequireReplace)
-                                && fault.is_some()
-                            {
-                                record.media_fault = fault;
-                                record.media_fault_evidence = Some(error.clone());
+                            MonitorOwner::Epoch(epoch) => {
+                                let ns = if drive_write_owner::is_drive_epoch(epoch) {
+                                    drive_write_owner::require_for_route(
+                                        &tr, serial, route, epoch, volume,
+                                    )
+                                    .await?
+                                } else {
+                                    routing::require_runtime_active_owner(&tr, serial, route, epoch)
+                                        .await?
+                                };
+                                (ns, epoch)
                             }
-                            record.last_error = Some(error.clone());
-                            record.requires_validation = true;
-                        }
-                        if let Some((index, import_required)) = index {
-                            if index.volume_uuid != volume
-                                || active_volume::observed_at(&tr, serial, volume).await?.1 != index
-                            {
-                                return Err(CatalogError::Invalid("监控索引与FDB已发布身份不符"));
-                            }
-                            record.import_required = import_required;
-                            if !import_required {
-                                record.verified_generation = Some(index.generation);
-                                record.requires_validation = false;
-                            }
-                        }
-                        validate(&record)?;
-                        let bytes = serde_json::to_value(&record)
-                            .map_err(|_| CatalogError::Invalid("监控编码失败"))?
-                            .to_string();
-                        if bytes.len() > 16_384 {
-                            return Err(CatalogError::Invalid("磁带监控记录超过上限"));
-                        }
-                        let capacity =
-                            tape_capacity::sample_mutation(&tr, &record, sample.is_some()).await?;
-                        tr.set(&record_key(ns, serial, barcode), bytes.as_bytes());
-                        if let Some((key, value)) = capacity {
-                            match value {
-                                Some(raw) => tr.set(&key, &raw),
-                                None => tr.clear(&key),
-                            }
-                        }
-                        notifications::tape_changed_at(
-                            &tr,
-                            ns,
-                            serial,
-                            barcode,
-                            "monitor_observed",
+                        };
+                        merge_at(
+                            &tr, ns, serial, epoch, barcode, volume, sample, error, index,
                         )
-                        .await?;
-                        Ok(record)
+                        .await
                     }
                     .await,
                 )
@@ -479,6 +457,128 @@ impl ManagedCatalog {
         let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
         read_at(&tr, ns, serial, barcode).await
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::managed_catalog) async fn merge_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    epoch: u64,
+    barcode: &str,
+    volume: Uuid,
+    sample: Option<&TapeMonitorSample>,
+    error: Option<&TapeMonitorError>,
+    index: Option<(ActiveIndexIdentity, bool)>,
+) -> Result<TapeMonitorRecord> {
+    ManagedCatalog::verified_assignment(tr, serial, barcode)
+        .await?
+        .filter(|a| a.namespace == ns && a.volume_id == Some(volume))
+        .ok_or(CatalogError::Invalid("监控磁带与当前分配身份不符"))?;
+    if let Some((head, _)) = index
+        && (head.volume_uuid != volume
+            || active_volume::observed_at(tr, serial, volume).await?.1 != head)
+    {
+        return Err(CatalogError::Invalid("监控索引与FDB已发布身份不符"));
+    }
+    let now = crate::ltfs::label::ltfs_time_now();
+    let mut record = read_at(tr, ns, serial, barcode)
+        .await?
+        .unwrap_or(TapeMonitorRecord {
+            version: 1,
+            namespace: ns,
+            library: serial.into(),
+            barcode: barcode.into(),
+            volume,
+            owner_epoch: epoch,
+            observed_at: now.clone(),
+            last_success: None,
+            sample: None,
+            alert_history: Vec::new(),
+            media_fault: None,
+            media_fault_evidence: None,
+            last_error: None,
+            import_required: false,
+            requires_validation: false,
+            verified_generation: None,
+        });
+    // A consumed TapeAlert sample can be retried after an unknown
+    // FDB commit without duplicating the original notification.
+    if record.owner_epoch == epoch
+        && record.volume == volume
+        && sample.is_none_or(|value| record.sample.as_ref() == Some(value))
+        && error.is_none_or(|value| record.last_error.as_ref() == Some(value))
+        && index.is_none_or(|(head, importing)| {
+            record.import_required == importing
+                && record.verified_generation == Some(head.generation)
+                && !record.requires_validation
+        })
+    {
+        return Ok(record);
+    }
+    if record.volume != volume {
+        // Keep diagnoses across barcode reuse until replacement is proved.
+        record.sample = None;
+        record.last_success = None;
+        record.verified_generation = None;
+        record.volume = volume;
+    }
+    record.owner_epoch = epoch;
+    record.observed_at = now;
+    if let Some(sample) = sample {
+        let mut flags: std::collections::BTreeSet<_> =
+            record.alert_history.iter().copied().collect();
+        flags.extend(sample.alerts.iter().flatten().copied());
+        record.alert_history = flags.into_iter().collect();
+        record.sample = Some(sample.clone());
+        if sample.errors.is_empty()
+            && sample.alerts.is_some()
+            && sample.write_protected.is_some()
+            && sample.data.is_some()
+            && sample.index.is_some()
+        {
+            record.last_success = Some(sample.observed_at.clone());
+        }
+    }
+    if let Some(error) = error {
+        let fault = media_fault(error);
+        if record.media_fault != Some(TapeMediaFault::RequireReplace) && fault.is_some() {
+            record.media_fault = fault;
+            record.media_fault_evidence = Some(error.clone());
+        }
+        record.last_error = Some(error.clone());
+        record.requires_validation = true;
+    }
+    if let Some((index, import_required)) = index {
+        record.import_required = import_required;
+        if !import_required {
+            record.verified_generation = Some(index.generation);
+            record.requires_validation = false;
+        }
+    }
+    validate(&record)?;
+    let bytes = serde_json::to_value(&record)
+        .map_err(|_| CatalogError::Invalid("监控编码失败"))?
+        .to_string();
+    if bytes.len() > 16_384 {
+        return Err(CatalogError::Invalid("磁带监控记录超过上限"));
+    }
+    let capacity = tape_capacity::sample_mutation(tr, &record, sample.is_some()).await?;
+    tr.set(&record_key(ns, serial, barcode), bytes.as_bytes());
+    if let Some((key, value)) = capacity {
+        match value {
+            Some(raw) => tr.set(&key, &raw),
+            None => tr.clear(&key),
+        }
+    }
+    notifications::tape_changed_at(tr, ns, serial, barcode, "monitor_observed").await?;
+    Ok(record)
+}
+
+#[derive(Clone, Copy)]
+enum MonitorOwner<'a> {
+    Epoch(u64),
+    Drive(&'a DriveReadOwner),
 }
 
 pub(in crate::managed_catalog) async fn require_data_writable(

@@ -201,7 +201,7 @@ impl ReclaimMetadataWrite {
         if self.0.version != 7
             || (self.recovering() || self.resolved()) != (self.0.recovery_epoch > 0)
             || self.0.owner == 0
-            || self.0.owner > 0xFFFF_FFFF_FFFF
+            || (self.0.owner > 0xFFFF_FFFF_FFFF && !drive_write_owner::is_drive_epoch(self.0.owner))
         {
             return Err(CatalogError::Corrupt("回收元数据任务版本或 owner 无效"));
         }

@@ -1,7 +1,12 @@
 //! Persistent plans for explicit mechanical moves; no blind replay on takeover.
 use super::*;
+use crate::managed_catalog::DriveReadClaim;
+use crate::managed_catalog::drive_read_owner::recall::{pending, ready_changer_at};
+#[path = "management_move_drive.rs"]
+mod drive;
 #[path = "management_move_plan.rs"]
 mod plan;
+pub(in crate::managed_catalog) use drive::require_move_drive_record;
 pub use plan::{MoveExecution, MoveLocation, MoveLocationKind, MovePhase, MovePlan};
 
 pub(super) fn validate_execution(task: &Value, request: &ManagementRequest) -> Result<()> {
@@ -289,6 +294,23 @@ pub(in crate::managed_catalog) async fn require_readable_at(
     ns: Uuid,
     serial: &str,
 ) -> Result<()> {
+    require_readable_in(tr, ns, serial, false).await
+}
+
+pub(in crate::managed_catalog) async fn require_drive_readable_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<()> {
+    require_readable_in(tr, ns, serial, routing::drive_mode_at(tr, serial).await?).await
+}
+
+async fn require_readable_in(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    drive_scope: bool,
+) -> Result<()> {
     // Same read version and conflict ranges. Inspect errors in admission order.
     let (media, layout, explicit, automatic) = tokio::join!(
         reclaim::require_media_idle_at(tr, ns, serial),
@@ -298,13 +320,255 @@ pub(in crate::managed_catalog) async fn require_readable_at(
     );
     media?;
     layout?;
-    if explicit?.is_some() || automatic?.is_some() {
+    if explicit?.is_some_and(|task| {
+        !drive_scope
+            || !matches!(
+                task["request"]["change"]["kind"].as_str(),
+                Some(
+                    "media-move"
+                        | "media-import"
+                        | "media-assign"
+                        | "media-validate"
+                        | "media-online"
+                        | "media-unassign"
+                )
+            )
+    }) || automatic?.is_some()
+    {
         return Err(CatalogError::PoolBusy);
     }
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum MoveAuthority {
+    Library(u64),
+    Changer(DriveReadClaim),
+}
+
+impl MoveAuthority {
+    fn preserve_legacy_error(self, error: CatalogError) -> CatalogError {
+        match self {
+            Self::Library(_) => error,
+            Self::Changer(_) => notifications::atomic_error(error),
+        }
+    }
+
+    fn round(self) -> u64 {
+        match self {
+            Self::Library(round) => round,
+            Self::Changer(claim) => claim.round,
+        }
+    }
+
+    async fn require(
+        self,
+        tr: &Transaction,
+        serial: &str,
+        route: ActiveLibraryRoute,
+    ) -> Result<Uuid> {
+        match self {
+            Self::Library(round) => {
+                routing::require_runtime_active_owner(tr, serial, route, round).await
+            }
+            Self::Changer(claim) => {
+                let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
+                rescan::require_changer_inflight_at(tr, ns, serial, claim).await?;
+                Ok(ns)
+            }
+        }
+    }
+}
+
+pub(crate) struct ChangerMove {
+    pub(crate) request: ManagementRequest,
+    pub(crate) execution: Option<MoveExecution>,
+    pub(crate) home: Option<MovePlan>,
+    pub(crate) resources: Option<crate::logical_library::LogicalLibraryResources>,
+}
+
+#[derive(Clone, Copy)]
+enum MoveObservation<'a> {
+    Library {
+        round: u64,
+        captured_at: &'a str,
+    },
+    Changer {
+        claim: DriveReadClaim,
+        value: &'a Value,
+    },
+}
+
 impl ManagedCatalog {
+    pub(crate) async fn admit_changer_move(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        request: &ManagementRequest,
+    ) -> Result<Value> {
+        require_request(serial, route, request)?;
+        let barcode = request.value()["change"]["barcode"]
+            .as_str()
+            .expect("barcode");
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        if let Some(task) =
+                            read_task_at(&tr, ns, serial, request.epoch(), request.operation())
+                                .await?
+                        {
+                            if task["fingerprint"] != request.fingerprint() {
+                                return Err(CatalogError::Invalid("管理请求身份已由不同参数使用"));
+                            }
+                            return Ok(task);
+                        }
+                        handoff::drive::require_admitting(&tr, ns, serial).await?;
+                        if ready_changer_at(&tr, ns, serial).await?.is_none() {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        if request.epoch() != window(&tr, ns).await?.accepting {
+                            return Err(CatalogError::Invalid("管理请求代次已关闭"));
+                        }
+                        selected_pool::require_tape_available(&tr, ns, serial, barcode).await?;
+                        assignment_at(&tr, ns, serial, request).await?;
+                        logical_libraries::require_business_scope_at(
+                            &tr,
+                            ns,
+                            serial,
+                            request.logical_library(),
+                        )
+                        .await?;
+                        logical_libraries::mechanical_resources_at(&tr, ns, serial, request)
+                            .await?;
+                        enqueue_at(&tr, serial, request).await
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn next_changer_move(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DriveReadClaim,
+    ) -> Result<Option<ChangerMove>> {
+        let tr = self.db.create_trx()?;
+        let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        if !routing::drive_mode_at(&tr, serial).await? {
+            return Ok(None);
+        }
+        if let Some(task) = pending_at(&tr, ns, serial).await? {
+            if task["request"]["change"]["kind"] != "media-move" {
+                return Ok(None);
+            }
+            rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
+            let request = ManagementRequest::parse(task["request"].clone())?;
+            let execution = MoveExecution::parse(task["execution"].clone(), &request)?;
+            return Ok(Some(ChangerMove {
+                request,
+                execution: Some(execution),
+                home: None,
+                resources: None,
+            }));
+        }
+        if exclusion::current_at(&tr, ns, serial).await?.is_some()
+            || pending(&tr, ns, serial).await?.is_some()
+        {
+            return Ok(None);
+        }
+        let Some((request, _)) =
+            rescan::queued_changer_task_at(&tr, ns, serial, "media-move").await?
+        else {
+            return Ok(None);
+        };
+        rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
+        let barcode = request.value()["change"]["barcode"]
+            .as_str()
+            .expect("barcode");
+        let home = home_at(&tr, ns, serial, barcode).await?;
+        let resources =
+            logical_libraries::mechanical_resources_at(&tr, ns, serial, &request).await?;
+        Ok(Some(ChangerMove {
+            request,
+            execution: None,
+            home,
+            resources,
+        }))
+    }
+
+    pub(crate) async fn prepare_changer_move(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DriveReadClaim,
+        request: &ManagementRequest,
+        plan: &MovePlan,
+    ) -> Result<Value> {
+        self.prepare_move(serial, route, MoveAuthority::Changer(claim), request, plan)
+            .await
+    }
+
+    pub(crate) async fn stage_changer_move(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DriveReadClaim,
+        request: &ManagementRequest,
+        command: Uuid,
+    ) -> Result<bool> {
+        self.stage_move(
+            serial,
+            route,
+            MoveAuthority::Changer(claim),
+            request,
+            MovePhase::Moving,
+            Some(command),
+        )
+        .await
+        .map(|(_, started)| started)
+    }
+
+    pub(crate) async fn note_changer_move_failure(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DriveReadClaim,
+        request: &ManagementRequest,
+        prepared: bool,
+        detail: &str,
+    ) -> Result<Value> {
+        let authority = MoveAuthority::Changer(claim);
+        if prepared {
+            self.defer_move(serial, route, authority, request, detail)
+                .await
+        } else {
+            self.fail_unprepared_move(serial, route, authority, request, detail)
+                .await
+        }
+    }
+
+    pub(crate) async fn complete_changer_move(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DriveReadClaim,
+        request: &ManagementRequest,
+        value: &Value,
+    ) -> Result<Value> {
+        self.complete_move(
+            serial,
+            route,
+            request,
+            MoveObservation::Changer { claim, value },
+        )
+        .await
+    }
+
     /// Device readers and automatic loaders must yield to the original
     /// mechanical checkpoint. Metadata/task inspection remains available.
     pub async fn require_active_library_readable(
@@ -357,11 +621,24 @@ impl ManagedCatalog {
         request: &ManagementRequest,
         plan: &MovePlan,
     ) -> Result<Value> {
+        self.prepare_move(serial, route, MoveAuthority::Library(owner), request, plan)
+            .await
+    }
+
+    async fn prepare_move(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        authority: MoveAuthority,
+        request: &ManagementRequest,
+        plan: &MovePlan,
+    ) -> Result<Value> {
+        let owner = authority.round();
         require_request(serial, route, request)?;
         plan.matches(request)?;
         self.db.run(|tr, _| async move {
             let outcome: Result<Value> = async {
-                let ns = routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
+                let ns = authority.require(&tr, serial, route).await?;
                 let mut task = original(&tr, serial, request).await?;
                 if !matches!(task["status"].as_str(), Some("queued" | "running")) { return Ok(task); }
                 if task["status"] == "running" {
@@ -372,13 +649,23 @@ impl ManagedCatalog {
                     // Adopt recovery even if an assignment changed. Every command
                     // stage and final receipt still check the pinned assignment;
                     // the new owner can then persist the unresolved diagnostic.
-                    task["owner_epoch"] = json!(owner);
-                    write_task(&tr, request, &task).await?;
+                    if task["owner_epoch"] != owner {
+                        task["owner_epoch"] = json!(owner);
+                        write_task(&tr, request, &task).await?;
+                    }
                     return Ok(task);
+                }
+                if matches!(authority, MoveAuthority::Changer(_)) {
+                    if exclusion::current_at(&tr, ns, serial).await?.is_some() {
+                        return Err(CatalogError::PoolBusy);
+                    }
                 }
                 assignment_at(&tr, ns, serial, request).await?;
                 require_move_scope(&tr, ns, serial, request, plan).await?;
                 native_device::require_library_available(&tr, ns, serial).await?;
+                if matches!(authority, MoveAuthority::Changer(_)) {
+                    drive::require_prepare_at(&tr, ns, serial, request, plan).await?;
+                }
                 let home = home_at(&tr, ns, serial, &plan.barcode).await?;
                 if let Some(home) = home {
                     if home.map != plan.map || home.home_address != plan.home_address { return Err(CatalogError::Invalid("原home与当前计划map或地址不符")); }
@@ -391,11 +678,11 @@ impl ManagedCatalog {
                 }
                 task["status"] = json!("running");
                 task["owner_epoch"] = json!(owner);
-                save(&tr, request, &mut task, &MoveExecution { version:1, plan:plan.clone(), phase:MovePhase::Prepared, error:None }).await?;
+                save(&tr, request, &mut task, &MoveExecution { version:1, plan:plan.clone(), phase:MovePhase::Prepared, error:None, command:None, unload:None }).await?;
                 tr.set(&native_device::library_gate(ns, serial), &encode(&json!({"version":1,"epoch":request.epoch(),"operation":request.operation().to_string(),"fingerprint":request.fingerprint()})));
                 Ok(task)
             }.await;
-            requests::retry_result(outcome)
+            requests::retry_result(outcome.map_err(|error| authority.preserve_legacy_error(error)))
         })
         .await?
     }
@@ -408,16 +695,37 @@ impl ManagedCatalog {
         request: &ManagementRequest,
         next: MovePhase,
     ) -> Result<Value> {
+        self.stage_move(
+            serial,
+            route,
+            MoveAuthority::Library(owner),
+            request,
+            next,
+            None,
+        )
+        .await
+        .map(|(task, _)| task)
+    }
+
+    async fn stage_move(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        authority: MoveAuthority,
+        request: &ManagementRequest,
+        next: MovePhase,
+        command: Option<Uuid>,
+    ) -> Result<(Value, bool)> {
+        let owner = authority.round();
         require_request(serial, route, request)?;
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = routing::require_runtime_active_owner(&tr, serial, route, owner)
-                            .await?;
+                        let ns = authority.require(&tr, serial, route).await?;
                         let mut task = original(&tr, serial, request).await?;
                         if !matches!(task["status"].as_str(), Some("queued" | "running")) {
-                            return Ok(task);
+                            return Ok((task, false));
                         }
                         require_gate(&tr, ns, serial, request).await?;
                         if task["status"] != "running" || task["owner_epoch"] != owner {
@@ -445,13 +753,25 @@ impl ManagedCatalog {
                         {
                             return Err(CatalogError::Invalid("搬带阶段不能回退或跳过机械检查点"));
                         }
+                        if matches!(authority, MoveAuthority::Changer(_))
+                            && execution.plan.source.kind == MoveLocationKind::Drive
+                        {
+                            drive::require_unloaded_at(&tr, ns, serial, &execution).await?;
+                        }
+                        let fresh_command = next != execution.phase;
+                        if matches!(authority, MoveAuthority::Changer(_)) && !fresh_command {
+                            // A prior attempt may have submitted the same command.
+                            return Ok((task, execution.command == command));
+                        }
                         logical_libraries::note_mechanical_observation_stale(&tr, ns, serial);
                         execution.phase = next;
                         execution.error = None;
+                        execution.command = command;
                         save(&tr, request, &mut task, &execution).await?;
-                        Ok(task)
+                        Ok((task, fresh_command))
                     }
-                    .await,
+                    .await
+                    .map_err(|error| authority.preserve_legacy_error(error)),
                 )
             })
             .await?
@@ -466,6 +786,25 @@ impl ManagedCatalog {
         request: &ManagementRequest,
         detail: &str,
     ) -> Result<Value> {
+        self.defer_move(
+            serial,
+            route,
+            MoveAuthority::Library(owner),
+            request,
+            detail,
+        )
+        .await
+    }
+
+    async fn defer_move(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        authority: MoveAuthority,
+        request: &ManagementRequest,
+        detail: &str,
+    ) -> Result<Value> {
+        let owner = authority.round();
         require_request(serial, route, request)?;
         if detail.is_empty() || detail.len() > 2048 {
             return Err(CatalogError::Invalid("搬带诊断长度无效"));
@@ -474,8 +813,7 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = routing::require_runtime_active_owner(&tr, serial, route, owner)
-                            .await?;
+                        let ns = authority.require(&tr, serial, route).await?;
                         let mut task = original(&tr, serial, request).await?;
                         if task["status"] != "running" || task["owner_epoch"] != owner {
                             return Err(CatalogError::OwnerFenced);
@@ -483,11 +821,15 @@ impl ManagedCatalog {
                         require_gate(&tr, ns, serial, request).await?;
                         let mut execution =
                             MoveExecution::parse(task["execution"].clone(), request)?;
+                        if execution.error.as_deref() == Some(detail) {
+                            return Ok(task);
+                        }
                         execution.error = Some(detail.into());
                         save(&tr, request, &mut task, &execution).await?;
                         Ok(task)
                     }
-                    .await,
+                    .await
+                    .map_err(|error| authority.preserve_legacy_error(error)),
                 )
             })
             .await?
@@ -500,6 +842,25 @@ impl ManagedCatalog {
         request: &ManagementRequest,
         detail: &str,
     ) -> Result<Value> {
+        self.fail_unprepared_move(
+            serial,
+            route,
+            MoveAuthority::Library(owner),
+            request,
+            detail,
+        )
+        .await
+    }
+
+    async fn fail_unprepared_move(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        authority: MoveAuthority,
+        request: &ManagementRequest,
+        detail: &str,
+    ) -> Result<Value> {
+        let owner = authority.round();
         require_request(serial, route, request)?;
         if detail.is_empty() || detail.len() > 2048 {
             return Err(CatalogError::Invalid("搬带准备诊断长度无效"));
@@ -508,8 +869,7 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = routing::require_runtime_active_owner(&tr, serial, route, owner)
-                            .await?;
+                        let ns = authority.require(&tr, serial, route).await?;
                         let mut task = original(&tr, serial, request).await?;
                         if !matches!(task["status"].as_str(), Some("queued" | "running")) {
                             return Ok(task);
@@ -540,7 +900,8 @@ impl ManagedCatalog {
                         ));
                         Ok(task)
                     }
-                    .await,
+                    .await
+                    .map_err(|error| authority.preserve_legacy_error(error)),
                 )
             })
             .await?
@@ -553,13 +914,36 @@ impl ManagedCatalog {
         request: &ManagementRequest,
         captured_at: &str,
     ) -> Result<Value> {
+        self.complete_move(
+            serial,
+            route,
+            request,
+            MoveObservation::Library {
+                round: owner,
+                captured_at,
+            },
+        )
+        .await
+    }
+
+    async fn complete_move(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        request: &ManagementRequest,
+        sample: MoveObservation<'_>,
+    ) -> Result<Value> {
+        let authority = match sample {
+            MoveObservation::Library { round, .. } => MoveAuthority::Library(round),
+            MoveObservation::Changer { claim, .. } => MoveAuthority::Changer(claim),
+        };
+        let owner = authority.round();
         require_request(serial, route, request)?;
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = routing::require_runtime_active_owner(&tr, serial, route, owner)
-                            .await?;
+                        let ns = authority.require(&tr, serial, route).await?;
                         let mut task = original(&tr, serial, request).await?;
                         if !matches!(task["status"].as_str(), Some("queued" | "running")) {
                             return Ok(task);
@@ -571,19 +955,34 @@ impl ManagedCatalog {
                         assignment_at(&tr, ns, serial, request).await?;
                         let mut execution =
                             MoveExecution::parse(task["execution"].clone(), request)?;
-                        let mut result = library_observations::rescan_result_at(
-                            &tr,
-                            ns,
-                            serial,
-                            owner,
-                            captured_at,
-                            None,
-                        )
-                        .await?;
-                        let (inventory, _) =
-                            library_observations::observations_at(&tr, ns, serial).await?;
-                        let inventory =
-                            inventory.ok_or(CatalogError::Corrupt("搬带完成缺少确认库存"))?;
+                        if matches!(authority, MoveAuthority::Changer(_)) {
+                            require_move_scope(&tr, ns, serial, request, &execution.plan).await?;
+                        }
+                        let (mut result, inventory) = match sample {
+                            MoveObservation::Library { captured_at, .. } => {
+                                let result = library_observations::rescan_result_at(
+                                    &tr,
+                                    ns,
+                                    serial,
+                                    owner,
+                                    captured_at,
+                                    None,
+                                )
+                                .await?;
+                                let (inventory, _) =
+                                    library_observations::observations_at(&tr, ns, serial).await?;
+                                let inventory = inventory
+                                    .ok_or(CatalogError::Corrupt("搬带完成缺少确认库存"))?;
+                                (result, inventory)
+                            }
+                            MoveObservation::Changer { claim, value } => {
+                                let result = library_observations::commit_changer_inventory_at(
+                                    &tr, ns, serial, claim, value,
+                                )
+                                .await?;
+                                (result, value.clone())
+                            }
+                        };
                         let volumes = inventory["volumes"]
                             .as_array()
                             .ok_or(CatalogError::Corrupt("搬带完成库存格式无效"))?;
@@ -610,12 +1009,19 @@ impl ManagedCatalog {
                         result["from"] = json!(plan.source.address);
                         result["to"] = json!(plan.destination.address);
                         result["home_address"] = json!(plan.home_address);
+                        if matches!(authority, MoveAuthority::Changer(_))
+                            && execution.plan.source.kind == MoveLocationKind::Drive
+                        {
+                            drive::settle_source_at(&tr, ns, serial, &execution).await?;
+                        }
                         task["status"] = json!("succeeded");
                         task["result"] = result;
                         task["completed_at_millis"] =
                             json!(now().max(task["created_at_millis"].as_u64().expect("time")));
                         execution.phase = MovePhase::Confirmed;
                         execution.error = None;
+                        execution.command = None;
+                        execution.unload = None;
                         save(&tr, request, &mut task, &execution).await?;
                         tr.clear(&identity_key(
                             ns,
@@ -627,7 +1033,8 @@ impl ManagedCatalog {
                         tr.clear(&native_device::library_gate(ns, serial));
                         Ok(task)
                     }
-                    .await,
+                    .await
+                    .map_err(|error| authority.preserve_legacy_error(error)),
                 )
             })
             .await?

@@ -574,7 +574,7 @@ impl ManagedCatalog {
                             tr.set_option(foundationdb::options::TransactionOption::SizeLimit(
                                 512_000,
                             ))?;
-                            let namespace = routing::require_runtime_active_owner(
+                            let namespace = node_tasks::metadata_namespace(
                                 &tr,
                                 request.library(),
                                 route,

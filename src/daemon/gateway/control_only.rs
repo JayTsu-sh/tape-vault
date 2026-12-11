@@ -68,7 +68,7 @@ async fn dispatch(State(g): State<Gateway>, req: Request) -> Response {
     }
     match suffix {
         "admin/catalog/native-barrier" => {
-            native_barrier::respond(serial, &g.peers, ctx, g.requests, req).await
+            native_barrier::respond(serial, &g.peers, ctx, g.requests, req, None).await
         }
         "admin/catalog/current" | "admin/catalog/audit" if req.uri().query().is_none() => {
             let current = suffix.ends_with("current");

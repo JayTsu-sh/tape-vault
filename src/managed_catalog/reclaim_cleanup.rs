@@ -16,6 +16,18 @@ impl ManagedCatalog {
         after: Option<&[u8]>,
         limit: usize,
     ) -> Result<Page<ReclaimReservation>> {
+        self.reclaim_cleanup_page_with(serial, route, ReclaimStarter::Library(owner), after, limit)
+            .await
+    }
+
+    async fn reclaim_cleanup_page_with(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        starter: ReclaimStarter,
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Page<ReclaimReservation>> {
         if !(1..=16).contains(&limit) {
             return Err(CatalogError::Invalid("回收完成清理分页须在 1..=16"));
         }
@@ -25,7 +37,7 @@ impl ManagedCatalog {
             return Err(CatalogError::Invalid("回收完成清理游标无效"));
         }
         let tr = self.db.create_trx()?;
-        routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
+        starter.namespace(&tr, serial, route).await?;
         let page = read_page(&tr, &prefix, after, limit, false).await?;
         let mut items = Vec::new();
         for (pending, raw) in page.items {
@@ -70,22 +82,49 @@ impl ManagedCatalog {
         reservation: &ReclaimReservation,
         owner: u64,
     ) -> Result<bool> {
+        self.step_reclaim_cleanup_with(reservation, ReclaimStarter::Library(owner))
+            .await
+    }
+
+    pub(crate) async fn poll_drive_reclaim_cleanup(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DriveReadClaim,
+        after: Option<&[u8]>,
+    ) -> Result<(bool, Option<Vec<u8>>)> {
+        let starter = ReclaimStarter::Changer(claim);
+        let page = self
+            .reclaim_cleanup_page_with(serial, route, starter, after, 16)
+            .await?;
+        if let Some(reservation) = page.items.first() {
+            self.step_reclaim_cleanup_with(reservation, starter).await?;
+            return Ok((true, after.map(<[u8]>::to_vec)));
+        }
+        Ok((false, page.next))
+    }
+
+    async fn step_reclaim_cleanup_with(
+        &self,
+        reservation: &ReclaimReservation,
+        starter: ReclaimStarter,
+    ) -> Result<bool> {
         self.db
             .run(|tr, _| {
                 Box::pin(async move {
                     requests::retry_result(
                         async {
-                            routing::require_runtime_active_owner(
-                                &tr,
-                                reservation.serial(),
-                                reservation.route,
-                                owner,
-                            )
-                            .await?;
-                            isolation::require_normal_mutation_at(&tr, reservation, owner).await?;
-                            result_at(&tr, reservation)
+                            starter
+                                .namespace(&tr, reservation.serial(), reservation.route)
+                                .await?;
+                            let result = result_at(&tr, reservation)
                                 .await?
                                 .ok_or(CatalogError::Incomplete)?;
+                            let owner = match starter {
+                                ReclaimStarter::Library(owner) => owner,
+                                ReclaimStarter::Changer(_) => result.0.owner,
+                            };
+                            isolation::require_normal_mutation_at(&tr, reservation, owner).await?;
                             management::exclusion::LibraryTaskClaim::for_reclaim(
                                 &reservation.token(),
                             )?
@@ -132,6 +171,7 @@ impl ManagedCatalog {
                                     return Ok(false);
                                 }
                             }
+                            mechanics::clear_finished_at(&tr, reservation);
                             tr.clear(&reservation.journal_key());
                             tr.clear(&key(reservation));
                             Ok(true)

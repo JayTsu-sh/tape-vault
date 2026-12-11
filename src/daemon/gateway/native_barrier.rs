@@ -83,6 +83,7 @@ pub(super) async fn respond(
     ctx: Arc<HttpContext>,
     requests: Arc<Semaphore>,
     req: Request,
+    devices: Option<Vec<String>>,
 ) -> Response {
     if req.method() != "GET" {
         return response(405, json!({"error":"method_not_allowed"}));
@@ -133,7 +134,12 @@ pub(super) async fn respond(
     })
     .await
     {
-        Ok(Ok(Ok(value))) => response(200, value),
+        Ok(Ok(Ok(mut value))) => {
+            if let Some(devices) = devices {
+                value["devices"] = json!(devices);
+            }
+            response(200, value)
+        }
         Ok(Ok(Err(detail))) => response(
             409,
             json!({"error":"native_barrier_not_ready","detail":detail}),

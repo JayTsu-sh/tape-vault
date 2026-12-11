@@ -15,6 +15,12 @@ pub enum ActivePoolCreation {
     Retired,
 }
 
+#[derive(Clone, Copy)]
+enum PoolAuthority {
+    Library(u64),
+    DriveHa,
+}
+
 pub(super) fn root_id(namespace: Uuid, pool: Uuid) -> Uuid {
     import_materialize::import_inode(namespace, pool, "/")
 }
@@ -146,8 +152,15 @@ impl ManagedCatalog {
         epoch: u64,
         pool: &PoolRecord,
     ) -> Result<ActivePoolCreation> {
-        self.publish_active_pool(serial, route, epoch, None, false, pool)
-            .await
+        self.publish_active_pool(
+            serial,
+            route,
+            PoolAuthority::Library(epoch),
+            None,
+            false,
+            pool,
+        )
+        .await
     }
 
     pub(crate) async fn create_admin_pool(
@@ -158,7 +171,25 @@ impl ManagedCatalog {
         logical: Option<Uuid>,
         pool: &PoolRecord,
     ) -> Result<ActivePoolCreation> {
-        self.publish_active_pool(serial, route, epoch, logical, true, pool)
+        self.publish_active_pool(
+            serial,
+            route,
+            PoolAuthority::Library(epoch),
+            logical,
+            true,
+            pool,
+        )
+        .await
+    }
+
+    pub(crate) async fn create_drive_admin_pool(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        logical: Option<Uuid>,
+        pool: &PoolRecord,
+    ) -> Result<ActivePoolCreation> {
+        self.publish_active_pool(serial, route, PoolAuthority::DriveHa, logical, true, pool)
             .await
     }
 
@@ -166,7 +197,7 @@ impl ManagedCatalog {
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
-        epoch: u64,
+        authority: PoolAuthority,
         logical: Option<Uuid>,
         admin: bool,
         pool: &PoolRecord,
@@ -182,9 +213,21 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let namespace =
-                            routing::require_runtime_active_owner(&tr, serial, route, epoch)
+                        let namespace = match authority {
+                            PoolAuthority::Library(epoch) => {
+                                routing::require_runtime_active_owner(&tr, serial, route, epoch)
+                                    .await?
+                            }
+                            PoolAuthority::DriveHa => {
+                                let ns =
+                                    routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                                control::management::handoff::drive::require_admitting(
+                                    &tr, ns, serial,
+                                )
                                 .await?;
+                                ns
+                            }
+                        };
                         create_pool_at(&tr, namespace, logical, admin, false, pool).await
                     }
                     .await,

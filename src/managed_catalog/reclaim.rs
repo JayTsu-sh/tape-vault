@@ -93,6 +93,9 @@ mod upload_recovery;
 
 pub(super) use managed_task::{cancel_reserved_management_at, management_progress_at};
 
+#[path = "reclaim_drive_pair.rs"]
+pub(in crate::managed_catalog) mod drive_pair;
+pub(crate) use drive_pair::{DriveReclaimWork, ReclaimPairClaim};
 #[path = "reclaim_format.rs"]
 mod format;
 #[path = "reclaim_layout.rs"]
@@ -104,6 +107,7 @@ pub use format::{
     ReclaimFormatPlan, ReclaimFormatResult, ReclaimFormatRetryEvidence,
 };
 pub(super) use layout::require_idle_at as require_layout_idle_at;
+pub(in crate::managed_catalog) use layout::require_read_lane_at;
 pub use layout::{ReclaimDriveBinding, ReclaimLayout, ReclaimLayoutEvidence};
 pub(super) use mechanics::require_idle_at as require_media_idle_at;
 pub use mechanics::{
@@ -291,8 +295,6 @@ async fn require_reclaim_file_path(
     if components.first().copied() != Some(reservation.spec().pool().to_string().as_bytes()) {
         return Err(CatalogError::Invalid("回收文件路径与原池不同"));
     }
-    routing::require_runtime_active_owner(tr, reservation.serial(), reservation.route, owner)
-        .await?;
     let state = record_at(tr, reservation, owner).await?;
     if !matches!(state["phase"].as_str(), Some("reserved" | "copying")) {
         return Err(CatalogError::Invalid("原回收任务不可继续访问文件"));
@@ -399,8 +401,15 @@ async fn record_at(
     owner: u64,
 ) -> Result<Value> {
     validate_parent_intent(&reservation.intent)?;
-    routing::require_runtime_active_owner(tr, reservation.serial(), reservation.route, owner)
-        .await?;
+    drive_pair::require_execution_at(tr, reservation, owner).await?;
+    record_with_current_claim_at(tr, reservation).await
+}
+
+async fn record_with_current_claim_at(
+    tr: &Transaction,
+    reservation: &ReclaimReservation,
+) -> Result<Value> {
+    validate_parent_intent(&reservation.intent)?;
     let value = decode(
         &tr.get(&reservation.journal_key(), false)
             .await?
@@ -473,22 +482,76 @@ async fn reserve_at(
     operation: Uuid,
     spec: &ReclaimSpec,
 ) -> Result<ReclaimReservation> {
-    reserve_at_version(tr, serial, route, owner, (epoch, operation), spec, 1).await
+    reserve_at_version(
+        tr,
+        serial,
+        route,
+        ReclaimStarter::Library(owner),
+        (epoch, operation),
+        spec,
+        1,
+    )
+    .await
 }
+
+#[derive(Clone, Copy)]
+enum ReclaimStarter {
+    Library(u64),
+    Changer(DriveReadClaim),
+}
+
+impl ReclaimStarter {
+    fn epoch(self) -> u64 {
+        match self {
+            Self::Library(owner) => owner,
+            Self::Changer(claim) => claim.round,
+        }
+    }
+
+    async fn namespace(
+        self,
+        tr: &Transaction,
+        serial: &str,
+        route: ActiveLibraryRoute,
+    ) -> Result<Uuid> {
+        match self {
+            Self::Library(owner) => {
+                routing::require_runtime_active_owner(tr, serial, route, owner).await
+            }
+            Self::Changer(claim) => {
+                let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
+                management::rescan::require_changer_inflight_at(tr, ns, serial, claim).await?;
+                Ok(ns)
+            }
+        }
+    }
+}
+
 async fn reserve_at_version(
     tr: &Transaction,
     serial: &str,
     route: ActiveLibraryRoute,
-    owner: u64,
+    starter: ReclaimStarter,
     identity: (u64, Uuid),
     spec: &ReclaimSpec,
     fresh_version: u8,
 ) -> Result<ReclaimReservation> {
     let (epoch, operation) = identity;
+    let owner = starter.epoch();
     if !matches!(fresh_version, 1 | 2) {
         return Err(CatalogError::Invalid("回收fresh协议无效"));
     }
-    let ns = routing::require_runtime_active_owner(tr, serial, route, owner).await?;
+    let ns = starter.namespace(tr, serial, route).await?;
+    if matches!(starter, ReclaimStarter::Changer(_))
+        && (drive_read_owner::recall::pending(tr, ns, serial)
+            .await?
+            .is_some()
+            || management::moves::pending_at(tr, ns, serial)
+                .await?
+                .is_some())
+    {
+        return Err(CatalogError::PoolBusy);
+    }
     logical_libraries::require_pool_scope_at(tr, ns, serial, spec.pool, spec.logical_library)
         .await?;
     // Restore the saved protocol/index before looking at today's scan. A retry
@@ -512,7 +575,7 @@ async fn reserve_at_version(
         if reservation.intent()["version"] == 2 {
             copy_groups::group_layout_marker_at(tr, &reservation).await?;
         }
-        let mut value = record_at(tr, &reservation, owner).await?;
+        let mut value = record_with_current_claim_at(tr, &reservation).await?;
         if value["owner_epoch"]
             .as_u64()
             .is_none_or(|saved| saved > owner)
@@ -544,7 +607,12 @@ async fn reserve_at_version(
         return Err(CatalogError::Invalid("回收管理请求代次已关闭"));
     }
     replicated_pools::require_reclaim_at(tr, ns, spec.pool, spec.unassign()).await?;
-    require_pool_mutation_barriers_at(tr, ns, spec.pool).await?;
+    match starter {
+        ReclaimStarter::Library(_) => require_pool_mutation_barriers_at(tr, ns, spec.pool).await?,
+        ReclaimStarter::Changer(_) => {
+            node_tasks::require_pool_mutation_barriers_in(tr, ns, spec.pool, true).await?
+        }
+    }
     require_pool_write_at(tr, ns, spec.pool).await?;
     management::exclusion::require_available_at(tr, ns, serial).await?;
     let claim = management::exclusion::LibraryTaskClaim::for_reclaim(&reservation.token())?;
@@ -646,8 +714,18 @@ impl ManagedCatalog {
         owner: u64,
     ) -> Result<Value> {
         let tr = self.db.create_trx()?;
-        routing::require_runtime_active_owner(&tr, reservation.serial(), reservation.route, owner)
+        if !drive_write_owner::is_drive_epoch(owner) {
+            routing::require_runtime_active_owner(
+                &tr,
+                reservation.serial(),
+                reservation.route,
+                owner,
+            )
             .await?;
+        } else {
+            routing::require_drive_ha_namespace(&tr, reservation.serial(), reservation.route)
+                .await?;
+        }
         if let Some(result) = format::result_at(&tr, reservation).await? {
             return Ok(result.value());
         }

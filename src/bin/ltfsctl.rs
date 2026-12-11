@@ -3,8 +3,6 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use tape_rs::client::Client;
 
-#[path = "ltfsctl/fdb_rename.rs"]
-mod fdb_rename;
 #[path = "ltfsctl/inventory.rs"]
 mod inventory;
 #[path = "ltfsctl/lifecycle.rs"]
@@ -17,6 +15,8 @@ mod notify;
 mod pool;
 #[path = "ltfsctl/reading.rs"]
 mod reading;
+#[path = "ltfsctl/rename.rs"]
+mod rename;
 #[path = "ltfsctl/table.rs"]
 mod table;
 #[path = "ltfsctl/tape_import.rs"]
@@ -31,7 +31,7 @@ struct Args {
     /// 目标带库的真实 changer 序列号；省略时访问默认库
     #[arg(short = 'l', long, global = true)]
     library: Option<String>,
-    /// 文件命名空间的池名称或 UUID；库内有多个池时必填
+    /// 目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
     #[arg(short = 'p', long, global = true)]
     pool: Option<String>,
     #[command(subcommand)]
@@ -53,35 +53,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: FdbCmd,
     },
-    /// 上传本地文件并等到落带（默认替换已有版本）
-    Put {
-        file: String,
-        path: String,
-        /// 只创建：路径已有已提交版本时失败
-        #[arg(long)]
-        new: bool,
-    },
-    /// 把已提交普通文件的内容校验后复制到另一库/池的空路径；后续改写不会自动同步
-    Copy {
-        source_path: String,
-        destination_path: String,
-        #[arg(long)]
-        to_library: String,
-        #[arg(long)]
-        to_pool: String,
-        /// 本地临时文件目录；需容纳整个源文件
-        #[arg(long)]
-        spool_dir: Option<std::path::PathBuf>,
-    },
     /// 从 FDB 查询并校验下载已提交文件；必须指定 --library 和 --pool UUID，不覆盖本地文件
     Get { path: String, output: String },
-    /// 删除文件并等墓碑落带（不立即回收介质空间）
-    Delete {
-        path: String,
-        /// 仅当当前文件仍是指定的 round.sequence 版本时删除
-        #[arg(long)]
-        if_version: Option<String>,
-    },
     /// 查询 FDB 中已提交的路径；必须指定 --library 和 --pool UUID，不存在时失败
     Stat { path: String },
     /// 分页列出 FDB 中已提交的文件；--dir 只列直接子项，必须指定 --library 和 --pool UUID
@@ -111,8 +84,6 @@ enum Cmd {
         #[command(subcommand)]
         cmd: TaskCmd,
     },
-    /// 查询文件操作任务
-    FileTask { id: u64 },
     /// 调用指定带库的 HTTP 管理写入接口；设备任务返回 ID 后须查询终态
     Admin {
         #[arg(value_enum)]
@@ -148,7 +119,7 @@ enum FdbCmd {
     /// 原双路径重命名；持久准备、运行、查询或取消
     Rename {
         #[command(subcommand)]
-        cmd: fdb_rename::Command,
+        cmd: rename::Command,
     },
     /// 文件、目录和链接变更；先保存逻辑请求，再提交或查询原请求
     Fs {
@@ -372,9 +343,6 @@ struct LibraryHandoffArgs {
 enum DriveCmd {
     List,
     Show { id: String },
-    Up { id: String },
-    Down { id: String },
-    Role { id: String, role: String },
 }
 
 #[derive(Subcommand)]
@@ -442,9 +410,6 @@ fn main() {
         if let Some(serial) = &args.library {
             c = c.with_library(serial.clone())?;
         }
-        if let Some(pool) = &args.pool {
-            c = c.with_pool(pool.clone())?;
-        }
         match args.cmd {
             Cmd::Fdb {
                 logical_library,
@@ -459,12 +424,9 @@ fn main() {
                     None => client,
                 };
                 match cmd {
-                    FdbCmd::Rename { cmd } => fdb_rename::run(
-                        &client,
-                        args.library.as_deref(),
-                        args.pool.as_deref(),
-                        cmd,
-                    )?,
+                    FdbCmd::Rename { cmd } => {
+                        rename::run(&client, args.library.as_deref(), args.pool.as_deref(), cmd)?
+                    }
                     FdbCmd::Fs { cmd } => {
                         if let FdbFilesystemCmd::Attributes { path } = cmd {
                             let library = args
@@ -667,6 +629,12 @@ fn main() {
                         let active = if let Some(active) = runtime
                             .block_on(catalog.native_initialization_status(serial, namespace))?
                         {
+                            if runtime
+                                .block_on(catalog.drive_ha_devices(serial, active))?
+                                .is_none()
+                            {
+                                return Err("原初始化记录缺少逐设备作用域".into());
+                            }
                             active
                         } else {
                             let challenge = uuid::Uuid::new_v4();
@@ -682,8 +650,9 @@ fn main() {
                             let proof = tape_rs::managed_catalog::verify_native_barriers(
                                 serial, challenge, &replies,
                             )?;
-                            runtime
-                                .block_on(catalog.initialize_native_library(namespace, &proof))?
+                            runtime.block_on(
+                                catalog.initialize_native_drive_library(namespace, &proof),
+                            )?
                         };
                         print_json(
                             serde_json::json!({"library_serial":serial,"namespace":active.route.namespace.to_string(),"frozen_index":active.frozen_index,"initial_owner_epoch":active.initial_owner_epoch}),
@@ -897,48 +866,6 @@ fn main() {
                 args.pool.as_deref(),
                 cmd,
             )?,
-            Cmd::Put { file, path, new } => {
-                let local = std::path::Path::new(&file);
-                let len = std::fs::metadata(local)?.len();
-                let o = c.put_file(&path, local, new, true)?;
-                println!(
-                    "已提交 {} ({} 字节) 索引代数 {}  请求次数 {}{}",
-                    path,
-                    len,
-                    o.generation,
-                    o.attempts,
-                    if o.resolved_by_query {
-                        "  (经查询判定)"
-                    } else {
-                        ""
-                    }
-                );
-            }
-            Cmd::Copy {
-                source_path,
-                destination_path,
-                to_library,
-                to_pool,
-                spool_dir,
-            } => {
-                if args.library.is_none() || args.pool.is_none() {
-                    return Err("跨库复制必须用 --library 和 --pool 指定源库及源池".into());
-                }
-                let mut target = Client::new(args.endpoints.clone())
-                    .with_library(to_library)?
-                    .with_pool(to_pool)?;
-                let scratch = spool_dir.unwrap_or_else(std::env::temp_dir);
-                let outcome =
-                    c.copy_verified_to(&mut target, &source_path, &destination_path, &scratch)?;
-                println!(
-                    "已复制并校验 {} -> {} ({} 字节，SHA-256 {}，源版本 {})；后续改写不会自动同步",
-                    source_path,
-                    destination_path,
-                    outcome.destination.length,
-                    outcome.destination.sha256,
-                    outcome.source.version
-                );
-            }
             Cmd::Get { path, output } => {
                 let (library, pool) =
                     reading::scope(args.library.as_deref(), args.pool.as_deref())?;
@@ -946,22 +873,6 @@ fn main() {
                 let size =
                     client.download_new(library, pool, &path, std::path::Path::new(&output))?;
                 println!("已校验下载 {size} 字节至 {output}");
-            }
-            Cmd::Delete { path, if_version } => {
-                if let Some(version) = if_version {
-                    let (round, sequence) =
-                        version.split_once('.').ok_or("版本应为 round.sequence")?;
-                    c.delete_if_version(
-                        &path,
-                        tape_rs::client::FileVersion::Raft {
-                            round: round.parse()?,
-                            sequence: sequence.parse()?,
-                        },
-                    )?;
-                } else {
-                    c.delete(&path)?;
-                }
-                println!("已删除 {}（墓碑已落带）", path);
             }
             Cmd::Stat { path } => {
                 let (library, pool) =
@@ -1077,21 +988,6 @@ fn main() {
                             .operational_inventory(&library, "drives", Some(&id))?,
                     );
                 }
-                DriveCmd::Up { id } => print_json(c.admin_request(
-                    "POST",
-                    &format!("/admin/drives/{id}/up"),
-                    serde_json::json!({}),
-                )?),
-                DriveCmd::Down { id } => print_json(c.admin_request(
-                    "POST",
-                    &format!("/admin/drives/{id}/down"),
-                    serde_json::json!({}),
-                )?),
-                DriveCmd::Role { id, role } => print_json(c.admin_request(
-                    "POST",
-                    &format!("/admin/drives/{id}/role"),
-                    serde_json::json!({"role":role}),
-                )?),
             },
             Cmd::Node { cmd } => match cmd {
                 NodeCmd::List => {
@@ -1173,7 +1069,6 @@ fn main() {
                     }
                 }
             }
-            Cmd::FileTask { id } => print_json(c.file_task(id)?),
             Cmd::Admin {
                 method,
                 route,

@@ -1,7 +1,7 @@
 //! Reuses the Active media commit protocol under the exact loaded drive owner.
 use super::*;
 use crate::daemon::executor::{fdb_operation_guard::Guard, fdb_write_queue::QueuedWrite};
-use crate::daemon::fdb_media::{
+use crate::daemon::media_write::{
     ActiveMediaUpload, commit_active_media_batch, publish_active_media_batch,
     reconcile_active_media_on_takeover,
 };
@@ -20,6 +20,10 @@ impl Worker {
         permission: &Permission,
         owner: &DriveReadOwner,
     ) -> Result<()> {
+        if !self.writable {
+            // Read-only recovery still verifies the physical head before Serving.
+            return Ok(());
+        }
         let control = &self.control;
         if control
             .catalog
@@ -45,6 +49,30 @@ impl Worker {
             });
             let mut volume = LtfsVolume::mount(&checked)?;
             volume.set_reservation_guard(Some(active.claim.reservation()));
+            let rename = control
+                .catalog
+                .pending_node_rename_task(
+                    &control.serial,
+                    control.route,
+                    control.route.initial_owner_epoch,
+                    owner.volume,
+                )
+                .await
+                .map_err(catalog)?;
+            volume = match rename {
+                Some(task) => {
+                    Box::pin(self.recover_rename(
+                        volume,
+                        active,
+                        permission,
+                        epoch,
+                        &task,
+                        owner.volume,
+                    ))
+                    .await?
+                }
+                None => Box::pin(self.recover_node(volume, active, epoch, owner.volume)).await?,
+            };
             let recovered = reconcile_active_media_on_takeover(
                 &control.catalog,
                 volume,
@@ -170,6 +198,7 @@ impl Worker {
                             avoid_node: None,
                             resume: Some((self.drive.clone(), self.node)),
                             member: Some(request.operation_id),
+                            node_epoch: None,
                             rotate_writer: false,
                         }),
                     },
@@ -438,7 +467,7 @@ impl Worker {
         if uploads.is_empty() {
             return Ok(results);
         }
-        self.commit_group(active, head, file_count, &uploads)
+        self.commit_group(active, permit, head, file_count, &uploads)
             .await?;
         for (index, upload) in positions.into_iter().zip(uploads) {
             let request = upload.intent.request();
@@ -459,6 +488,7 @@ impl Worker {
     async fn commit_group(
         &self,
         active: &mut ActiveDrive,
+        permit: &Permission,
         head: ActiveLoadedVolumeHead,
         file_count: u64,
         uploads: &[ActiveMediaUpload],
@@ -469,7 +499,8 @@ impl Worker {
         let epoch = intents[0].owner_epoch;
         let key = active.claim.reservation();
         let seen = std::cell::RefCell::new(vec![false; intents.len()]);
-        let checked = Guard::new(&active.device, || {
+        let tracked = crate::daemon::executor::fdb_monitor::Tracked::new(&active.device, "write");
+        let checked = Guard::new(&tracked, || {
             let observed = futures_executor::block_on(control.catalog.check_active_write_group(
                 &control.serial,
                 control.route,
@@ -485,58 +516,75 @@ impl Worker {
             }
             reservation::verify_holder(&active.device, key)
         });
-        let mut volume = match active.session.take().filter(|session| {
-            session.matches_device(&checked, key)
-                && ActiveIndexIdentity::from(session.committed_index_construct()) == head.index
-        }) {
-            Some(session) => session.resume(&checked, key),
-            None => LtfsVolume::mount(&checked),
-        }
-        .map_err(lost)?;
-        volume.set_reservation_guard(Some(key));
-        let tape = TapeDrive::new(&checked);
-        let data = crate::daemon::executor::fdb_monitor::capacity(&checked, 1).map_err(lost)?;
-        let index = crate::daemon::executor::fdb_monitor::capacity(&checked, 0).map_err(lost)?;
-        let capacity = serde_json::json!({
-            "maximum":data.maximum, "remaining":data.remaining,
-            "index_capacity":{"maximum":index.maximum, "remaining":index.remaining}
-        });
-        let (_, remaining) = crate::daemon::scheduling::write_budget(
-            &capacity,
-            file_count.saturating_add(uploads.len() as u64),
-        )
-        .ok_or_else(|| ReadError::Busy("目标写卷容量不可用".into()))?;
-        if tape.write_protected().map_err(lost)?
-            || !volume.writable()
-            || uploads
-                .iter()
-                .try_fold(0u64, |sum, upload| {
-                    sum.checked_add(upload.intent.expected_size)
-                })
-                .is_none_or(|bytes| bytes > remaining)
-        {
-            return Err(ReadError::Busy("目标卷只读或剩余容量不足".into()));
-        }
-        control
-            .catalog
-            .record_drive_write_space(&control.serial, control.route, epoch, head.index, remaining)
-            .await
-            .map_err(catalog)
+        let result = async {
+            let mut volume = match active.session.take().filter(|session| {
+                session.matches_device(&checked, key)
+                    && ActiveIndexIdentity::from(session.committed_index_construct()) == head.index
+            }) {
+                Some(session) => session.resume(&checked, key),
+                None => LtfsVolume::mount(&checked),
+            }
             .map_err(lost)?;
-        let committed = commit_active_media_batch(
-            &control.catalog,
-            volume,
-            uuid::Uuid::new_v4(),
-            uploads,
-            usize::try_from(control.storage.index_bytes)
-                .map_err(|error| ReadError::Failed(error.to_string()))?,
-        )
-        .await
-        .map_err(lost)?;
-        let committed = publish_active_media_batch(&control.catalog, committed)
+            volume.set_reservation_guard(Some(key));
+            let tape = TapeDrive::new(&checked);
+            let data = crate::daemon::executor::fdb_monitor::capacity(&checked, 1).map_err(lost)?;
+            let index =
+                crate::daemon::executor::fdb_monitor::capacity(&checked, 0).map_err(lost)?;
+            let capacity = serde_json::json!({
+                "maximum":data.maximum, "remaining":data.remaining,
+                "index_capacity":{"maximum":index.maximum, "remaining":index.remaining}
+            });
+            let (_, remaining) = crate::daemon::scheduling::write_budget(
+                &capacity,
+                file_count.saturating_add(uploads.len() as u64),
+            )
+            .ok_or_else(|| ReadError::Busy("目标写卷容量不可用".into()))?;
+            if tape.write_protected().map_err(lost)?
+                || !volume.writable()
+                || uploads
+                    .iter()
+                    .try_fold(0u64, |sum, upload| {
+                        sum.checked_add(upload.intent.expected_size)
+                    })
+                    .is_none_or(|bytes| bytes > remaining)
+            {
+                return Err(ReadError::Busy("目标卷只读或剩余容量不足".into()));
+            }
+            control
+                .catalog
+                .record_drive_write_space(
+                    &control.serial,
+                    control.route,
+                    epoch,
+                    head.index,
+                    remaining,
+                )
+                .await
+                .map_err(catalog)
+                .map_err(lost)?;
+            let committed = commit_active_media_batch(
+                &control.catalog,
+                volume,
+                uuid::Uuid::new_v4(),
+                uploads,
+                usize::try_from(control.storage.index_bytes)
+                    .map_err(|error| ReadError::Failed(error.to_string()))?,
+            )
             .await
             .map_err(lost)?;
-        active.session = committed.into_volume().into_session();
-        Ok(())
+            let committed = publish_active_media_batch(&control.catalog, committed)
+                .await
+                .map_err(lost)?;
+            let volume = committed.into_volume();
+            let index = ActiveIndexIdentity::from(volume.committed_index_construct());
+            active.session = volume.into_session();
+            Ok(index)
+        }
+        .await;
+        if let Some(owner) = &active.owner {
+            self.note_tape_io(owner, permit, &tracked, result.as_ref().ok().copied())
+                .await;
+        }
+        result.map(|_| ())
     }
 }

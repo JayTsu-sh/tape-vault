@@ -9,9 +9,10 @@
 //! 恢复卷 → 提交 `ExecutorReady` → ReadIndex 服务许可。每条 CDB 均有本地时效门控。
 //! 许可超时不能代替设备隔离，不会取消已经进入内核的命令，也不授权重放硬件操作。
 //!
-//! `ltfsd` 默认使用新协议；`NodeConfig::coordination=None` 仅保留旧公开调用者的兼容行为。
-//! 不支持旧协议节点与新协议节点混合运行。
+//! FDB owner 受多数派许可、设备 PR 和 FDB owner epoch 约束。
 
+#[cfg(feature = "fdb")]
+pub mod catalog_http;
 pub mod control_only;
 mod coordinator;
 pub mod directory;
@@ -24,30 +25,26 @@ pub mod drive_recall;
 #[cfg(feature = "fdb")]
 mod drive_upload_spool;
 pub mod executor;
-#[cfg(feature = "fdb")]
-pub mod fdb_http;
-#[cfg(feature = "fdb")]
-pub mod fdb_media;
-#[cfg(feature = "fdb")]
-pub mod fdb_node_media;
-#[cfg(feature = "fdb")]
-pub mod fdb_read;
-#[cfg(feature = "fdb")]
-pub mod fdb_reclaim_format;
-#[cfg(feature = "fdb")]
-pub mod fdb_reclaim_mechanics;
-#[cfg(feature = "fdb")]
-pub mod fdb_reclaim_media;
-#[cfg(feature = "fdb")]
-pub mod fdb_rename_media;
 pub mod files;
 pub mod gateway;
 pub mod http;
 pub mod management;
+#[cfg(feature = "fdb")]
+pub mod media_read;
+#[cfg(feature = "fdb")]
+pub mod media_write;
 pub mod multilib;
 pub mod net;
 pub mod node;
+#[cfg(feature = "fdb")]
+pub mod node_media;
 pub mod permission;
+#[cfg(feature = "fdb")]
+pub mod reclaim_format;
+#[cfg(feature = "fdb")]
+pub mod reclaim_media;
+#[cfg(feature = "fdb")]
+pub mod rename_media;
 pub mod s3;
 pub mod state;
 pub mod store;

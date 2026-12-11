@@ -4,7 +4,7 @@
 
 本页由 `tools/generate-cli-reference.py` 从实际构建产物递归采集 `--help` 生成，不表示所有服务模式均支持所有命令，也不表示列出的操作均已完成硬件验收。可选命令随构建特性变化，下面的帮助为本次构建内容。
 
-构建产物 SHA256：`3efbf9aa1fda993d8f6dc8b75d9872b3e2ab2db64f5641ca106ce8491ad60cab`。共 82 个帮助入口。
+构建产物 SHA256：`fc08ecc194f71024e849690a29a177a0b5e0dd3a8466576c2a815668731e68ea`。共 97 个帮助入口。
 
 ## 目录
 
@@ -38,6 +38,7 @@
 - [ltfsctl fdb drive](#ltfsctl-fdb-drive)
 - [ltfsctl fdb drive show](#ltfsctl-fdb-drive-show)
 - [ltfsctl fdb drive set](#ltfsctl-fdb-drive-set)
+- [ltfsctl fdb init](#ltfsctl-fdb-init)
 - [ltfsctl fdb stat](#ltfsctl-fdb-stat)
 - [ltfsctl fdb list](#ltfsctl-fdb-list)
 - [ltfsctl fdb children](#ltfsctl-fdb-children)
@@ -45,10 +46,7 @@
 - [ltfsctl fdb prepare](#ltfsctl-fdb-prepare)
 - [ltfsctl fdb upload](#ltfsctl-fdb-upload)
 - [ltfsctl fdb status](#ltfsctl-fdb-status)
-- [ltfsctl put](#ltfsctl-put)
-- [ltfsctl copy](#ltfsctl-copy)
 - [ltfsctl get](#ltfsctl-get)
-- [ltfsctl delete](#ltfsctl-delete)
 - [ltfsctl stat](#ltfsctl-stat)
 - [ltfsctl list](#ltfsctl-list)
 - [ltfsctl cluster](#ltfsctl-cluster)
@@ -57,12 +55,12 @@
 - [ltfsctl library list](#ltfsctl-library-list)
 - [ltfsctl library show](#ltfsctl-library-show)
 - [ltfsctl library rescan](#ltfsctl-library-rescan)
+- [ltfsctl library release](#ltfsctl-library-release)
+- [ltfsctl library acquire](#ltfsctl-library-acquire)
+- [ltfsctl library handoff-status](#ltfsctl-library-handoff-status)
 - [ltfsctl drive](#ltfsctl-drive)
 - [ltfsctl drive list](#ltfsctl-drive-list)
 - [ltfsctl drive show](#ltfsctl-drive-show)
-- [ltfsctl drive up](#ltfsctl-drive-up)
-- [ltfsctl drive down](#ltfsctl-drive-down)
-- [ltfsctl drive role](#ltfsctl-drive-role)
 - [ltfsctl node](#ltfsctl-node)
 - [ltfsctl node list](#ltfsctl-node-list)
 - [ltfsctl node show](#ltfsctl-node-show)
@@ -70,14 +68,31 @@
 - [ltfsctl task list](#ltfsctl-task-list)
 - [ltfsctl task show](#ltfsctl-task-show)
 - [ltfsctl task cancel](#ltfsctl-task-cancel)
-- [ltfsctl file-task](#ltfsctl-file-task)
 - [ltfsctl admin](#ltfsctl-admin)
 - [ltfsctl pool](#ltfsctl-pool)
+- [ltfsctl pool replicated](#ltfsctl-pool-replicated)
+- [ltfsctl pool replicated create](#ltfsctl-pool-replicated-create)
+- [ltfsctl pool replicated show](#ltfsctl-pool-replicated-show)
+- [ltfsctl pool replicated files](#ltfsctl-pool-replicated-files)
+- [ltfsctl pool replicated resolve](#ltfsctl-pool-replicated-resolve)
+- [ltfsctl pool replicated archive](#ltfsctl-pool-replicated-archive)
+- [ltfsctl pool replicated archive-status](#ltfsctl-pool-replicated-archive-status)
+- [ltfsctl pool replicated archive-cancel](#ltfsctl-pool-replicated-archive-cancel)
+- [ltfsctl pool replicated stat](#ltfsctl-pool-replicated-stat)
+- [ltfsctl pool replicated get](#ltfsctl-pool-replicated-get)
 - [ltfsctl pool create](#ltfsctl-pool-create)
+- [ltfsctl pool create-status](#ltfsctl-pool-create-status)
 - [ltfsctl pool list](#ltfsctl-pool-list)
 - [ltfsctl pool show](#ltfsctl-pool-show)
 - [ltfsctl pool set](#ltfsctl-pool-set)
 - [ltfsctl pool delete](#ltfsctl-pool-delete)
+- [ltfsctl logical-library](#ltfsctl-logical-library)
+- [ltfsctl logical-library create](#ltfsctl-logical-library-create)
+- [ltfsctl logical-library list](#ltfsctl-logical-library-list)
+- [ltfsctl logical-library show](#ltfsctl-logical-library-show)
+- [ltfsctl logical-library set](#ltfsctl-logical-library-set)
+- [ltfsctl logical-library delete](#ltfsctl-logical-library-delete)
+- [ltfsctl logical-library change-status](#ltfsctl-logical-library-change-status)
 - [ltfsctl tape](#ltfsctl-tape)
 - [ltfsctl tape import](#ltfsctl-tape-import)
 - [ltfsctl tape list](#ltfsctl-tape-list)
@@ -99,29 +114,26 @@ ltfsd 客户端
 Usage: ltfsctl [OPTIONS] --endpoint <ENDPOINTS> <COMMAND>
 
 Commands:
-  notify     外部系统通知：持久订阅、SSE 接收和显式确认
-  fdb        FDB 服务：查询、校验下载和持久上传
-  put        上传本地文件并等到落带（默认替换已有版本）
-  copy       把已提交普通文件的内容校验后复制到另一库/池的空路径；后续改写不会自动同步
-  get        从 FDB 查询并校验下载已提交文件；必须指定 --library 和 --pool UUID，不覆盖本地文件
-  delete     删除文件并等墓碑落带（不立即回收介质空间）
-  stat       查询 FDB 中已提交的路径；必须指定 --library 和 --pool UUID，不存在时失败
-  list       分页列出 FDB 中已提交的文件；--dir 只列直接子项，必须指定 --library 和 --pool UUID
-  cluster    各节点的自述
-  library    带库管理状态
-  drive      驱动器管理状态
-  node       节点管理状态
-  task       集群管理任务
-  file-task  查询文件操作任务
-  admin      调用指定带库的 HTTP 管理写入接口；设备任务返回 ID 后须查询终态
-  pool       池管理
-  tape       磁带归属
-  help       Print this message or the help of the given subcommand(s)
+  notify           外部系统通知：持久订阅、SSE 接收和显式确认
+  fdb              FDB 服务：查询、校验下载和持久上传
+  get              从 FDB 查询并校验下载已提交文件；必须指定 --library 和 --pool UUID，不覆盖本地文件
+  stat             查询 FDB 中已提交的路径；必须指定 --library 和 --pool UUID，不存在时失败
+  list             分页列出 FDB 中已提交的文件；--dir 只列直接子项，必须指定 --library 和 --pool UUID
+  cluster          各节点的自述
+  library          带库管理状态
+  drive            驱动器管理状态
+  node             节点管理状态
+  task             集群管理任务
+  admin            调用指定带库的 HTTP 管理写入接口；设备任务返回 ID 后须查询终态
+  pool             池管理
+  logical-library  创建和查看物理带库内的逻辑带库
+  tape             磁带归属
+  help             Print this message or the help of the given subcommand(s)
 
 Options:
   -e, --endpoint <ENDPOINTS>  节点的客户端接口地址，重复给出
   -l, --library <LIBRARY>     目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>           文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>           目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help                  Print help
 ```
 
@@ -145,7 +157,7 @@ Commands:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -161,7 +173,7 @@ Options:
       --event-type <EVENT_TYPE>
   -l, --library <LIBRARY>        目标带库的真实 changer 序列号；省略时访问默认库
       --data <DATA>              事件data对象的JSON，最大8KiB
-  -p, --pool <POOL>              文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>              目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help                     Print help
 ```
 
@@ -180,7 +192,7 @@ Options:
       --barcode <BARCODES>
   -l, --library <LIBRARY>         目标带库的真实 changer 序列号；省略时访问默认库
       --event-type <EVENT_TYPES>
-  -p, --pool <POOL>               文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>               目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help                      Print help
 ```
 
@@ -193,7 +205,7 @@ Usage: ltfsctl notify list [OPTIONS]
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -209,7 +221,7 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -226,7 +238,7 @@ Arguments:
 Options:
       --generation <GENERATION>
   -l, --library <LIBRARY>        目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>              文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>              目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help                     Print help
 ```
 
@@ -245,7 +257,7 @@ Options:
       --event-type <EVENT_TYPES>  指定包含原订阅类型的集合；允许扩大，不允许缩小
   -l, --library <LIBRARY>         目标带库的真实 changer 序列号；省略时访问默认库
       --all-event-types           扩大到全部事件类型
-  -p, --pool <POOL>               文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>               目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help                      Print help
 ```
 
@@ -263,7 +275,7 @@ Options:
       --generation <GENERATION>
       --delivery-id <DELIVERY_ID>
   -l, --library <LIBRARY>          目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>                文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>                目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --through <THROUGH>
   -h, --help                       Print help
 ```
@@ -282,7 +294,7 @@ Options:
       --generation <GENERATION>
       --abandon-unacknowledged
   -l, --library <LIBRARY>        目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>              文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>              目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help                     Print help
 ```
 
@@ -298,6 +310,7 @@ Commands:
   fs        文件、目录和链接变更；先保存逻辑请求，再提交或查询原请求
   control   FDB 持久化管理任务：查询、重试及取消原请求
   drive     FDB 驱动器策略
+  init      从三节点冻结屏障初始化全新空目录；需 fdb 特性，不导入旧目录、不操作磁带
   stat      查询库级命名空间的路径元数据（不读磁带）
   list      按 S3 ListObjectsV2 规则列举池内对象；完整对象键字典序
   children  库级目录的一页直接子项；内部诊断用途
@@ -308,9 +321,10 @@ Commands:
   help      Print this message or the help of the given subcommand(s)
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
-  -h, --help               Print help
+      --logical-library <LOGICAL_LIBRARY>  原生文件读取和上传使用的逻辑带库 UUID
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
 ```
 
 ## ltfsctl fdb rename
@@ -329,7 +343,7 @@ Commands:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -349,7 +363,7 @@ Options:
       --expected-target-version <EXPECTED_TARGET_VERSION>  替换目标时必须指定其原逻辑版本；省略表示原目标不存在
   -l, --library <LIBRARY>                                  目标带库的真实 changer 序列号；省略时访问默认库
       --no-replace                                         明确要求目标不存在
-  -p, --pool <POOL>                                        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>                                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --namespace <NAMESPACE>                              预期的 Active namespace，防止切换后误改另一目录
       --request <REQUEST>                                  原请求的保存位置；目标必须不存在，文件系统变更使用目录
   -h, --help                                               Print help
@@ -367,7 +381,7 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -383,7 +397,7 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -399,7 +413,7 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -420,7 +434,7 @@ Commands:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -436,7 +450,7 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -455,7 +469,7 @@ Options:
       --change <CHANGE>                      类型化逻辑变更 JSON，例如 {"kind":"create-directory"}
   -l, --library <LIBRARY>                    目标带库的真实 changer 序列号；省略时访问默认库
       --namespace <NAMESPACE>                预期的 Active namespace，防止切换后误改另一目录
-  -p, --pool <POOL>                          文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>                          目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --request <REQUEST>                    原请求的保存位置；目标必须不存在，文件系统变更使用目录
   -h, --help                                 Print help
 ```
@@ -472,7 +486,7 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -488,7 +502,7 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -504,7 +518,7 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -524,7 +538,7 @@ Commands:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -540,7 +554,7 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -556,7 +570,7 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -572,7 +586,7 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -585,7 +599,7 @@ Options:
       --limit <LIMIT>      管理任务分页目前固定为 100 条 [default: 100]
       --after <AFTER>
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -603,7 +617,7 @@ Commands:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -617,7 +631,7 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -635,9 +649,26 @@ Options:
       --patch <PATCH>
   -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
       --namespace <NAMESPACE>  预期的 Active namespace，防止切换后误改另一目录
-  -p, --pool <POOL>            文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --request <REQUEST>      原请求的保存位置；目标必须不存在，文件系统变更使用目录
   -h, --help                   Print help
+```
+
+## ltfsctl fdb init
+
+三节点的冻结水位、物理库序列号和驱动器配置必须一致。初始化一次性发布空 FoundationDB 目录与逐驱动器路由。启动设备服务后，机械手和每台驱动器分别取得本轮许可与持久预留。设备为空或尚未连接时，可以先完成目录初始化。
+
+```text
+从三节点冻结屏障初始化全新空目录；需 fdb 特性，不导入旧目录、不操作磁带
+
+Usage: ltfsctl fdb init [OPTIONS] --cluster-file <CLUSTER_FILE> --namespace <NAMESPACE>
+
+Options:
+      --cluster-file <CLUSTER_FILE>
+  -l, --library <LIBRARY>            目标带库的真实 changer 序列号；省略时访问默认库
+      --namespace <NAMESPACE>        稳定初始化身份；重复执行必须使用同一 UUID
+  -p, --pool <POOL>                  目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                         Print help
 ```
 
 ## ltfsctl fdb stat
@@ -652,7 +683,7 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -668,7 +699,7 @@ Options:
       --delimiter <DELIMITER>                    [default: ""]
   -l, --library <LIBRARY>                        目标带库的真实 changer 序列号；省略时访问默认库
       --max-keys <MAX_KEYS>                      [default: 1000]
-  -p, --pool <POOL>                              文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>                              目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --continuation-token <CONTINUATION_TOKEN>
       --start-after <START_AFTER>
   -h, --help                                     Print help
@@ -688,7 +719,7 @@ Options:
       --limit <LIMIT>      [default: 100]
       --after <AFTER>
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -705,7 +736,7 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -725,7 +756,7 @@ Options:
       --expected-version <EXPECTED_VERSION>  覆盖时必须给出当前 FDB 文件版本
   -l, --library <LIBRARY>                    目标带库的真实 changer 序列号；省略时访问默认库
       --barcode <BARCODE>                    可选诊断约束；省略时由服务端从所选池自动选带
-  -p, --pool <POOL>                          文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>                          目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help                                 Print help
 ```
 
@@ -741,7 +772,7 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -758,46 +789,8 @@ Arguments:
 Options:
       --details            查询原提交的完整属性与物理身份，无需当前路径或 owner
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
-```
-
-## ltfsctl put
-
-```text
-上传本地文件并等到落带（默认替换已有版本）
-
-Usage: ltfsctl --endpoint <ENDPOINTS> put [OPTIONS] <FILE> <PATH>
-
-Arguments:
-  <FILE>
-  <PATH>
-
-Options:
-      --new                只创建：路径已有已提交版本时失败
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
-  -h, --help               Print help
-```
-
-## ltfsctl copy
-
-```text
-把已提交普通文件的内容校验后复制到另一库/池的空路径；后续改写不会自动同步
-
-Usage: ltfsctl --endpoint <ENDPOINTS> copy [OPTIONS] --to-library <TO_LIBRARY> --to-pool <TO_POOL> <SOURCE_PATH> <DESTINATION_PATH>
-
-Arguments:
-  <SOURCE_PATH>
-  <DESTINATION_PATH>
-
-Options:
-      --to-library <TO_LIBRARY>
-  -l, --library <LIBRARY>        目标带库的真实 changer 序列号；省略时访问默认库
-      --to-pool <TO_POOL>
-  -p, --pool <POOL>              文件命名空间的池名称或 UUID；库内有多个池时必填
-      --spool-dir <SPOOL_DIR>    本地临时文件目录；需容纳整个源文件
-  -h, --help                     Print help
 ```
 
 ## ltfsctl get
@@ -813,25 +806,8 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
-```
-
-## ltfsctl delete
-
-```text
-删除文件并等墓碑落带（不立即回收介质空间）
-
-Usage: ltfsctl --endpoint <ENDPOINTS> delete [OPTIONS] <PATH>
-
-Arguments:
-  <PATH>
-
-Options:
-      --if-version <IF_VERSION>  仅当当前文件仍是指定的 round.sequence 版本时删除
-  -l, --library <LIBRARY>        目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>              文件命名空间的池名称或 UUID；库内有多个池时必填
-  -h, --help                     Print help
 ```
 
 ## ltfsctl stat
@@ -846,7 +822,7 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -860,7 +836,7 @@ Usage: ltfsctl --endpoint <ENDPOINTS> list [OPTIONS]
 Options:
       --dir <DIR>
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -873,7 +849,7 @@ Usage: ltfsctl --endpoint <ENDPOINTS> cluster [OPTIONS]
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -889,11 +865,14 @@ Commands:
   list            列出集群内所有带库
   show            查询一台带库；单库可省略，多库须指定此参数或 --library
   rescan          显式刷新当前库的设备库存
+  release         将整座带库交给外部应用，保留驱动器内的磁带
+  acquire         外部应用停止使用后，引用交还回执重新取得整座带库
+  handoff-status  按原操作 ID 查询带库交还或加载状态
   help            Print this message or the help of the given subcommand(s)
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -907,7 +886,7 @@ Usage: ltfsctl library native-barrier [OPTIONS] --challenge <CHALLENGE>
 Options:
       --challenge <CHALLENGE>
   -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>            文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help                   Print help
 ```
 
@@ -923,7 +902,7 @@ Options:
       --jsonpp
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
       --no-header
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -942,7 +921,7 @@ Options:
       --json
   -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
       --jsonpp
-  -p, --pool <POOL>            文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help                   Print help
 ```
 
@@ -956,8 +935,54 @@ Usage: ltfsctl library rescan [OPTIONS]
 Options:
       --request <REQUEST>  原请求文件；多库新扫描时为各库请求的目录
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
+```
+
+## ltfsctl library release
+
+```text
+将整座带库交给外部应用，保留驱动器内的磁带
+
+Usage: ltfsctl library release [OPTIONS] --namespace <NAMESPACE> --operation <OPERATION>
+
+Options:
+      --namespace <NAMESPACE>
+  -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
+      --operation <OPERATION>
+  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                   Print help
+```
+
+## ltfsctl library acquire
+
+```text
+外部应用停止使用后，引用交还回执重新取得整座带库
+
+Usage: ltfsctl library acquire [OPTIONS] --namespace <NAMESPACE> --operation <OPERATION> --release <RELEASE>
+
+Options:
+      --namespace <NAMESPACE>
+  -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
+      --operation <OPERATION>
+  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --release <RELEASE>
+  -h, --help                   Print help
+```
+
+## ltfsctl library handoff-status
+
+```text
+按原操作 ID 查询带库交还或加载状态
+
+Usage: ltfsctl library handoff-status [OPTIONS] --namespace <NAMESPACE> --operation <OPERATION>
+
+Options:
+      --namespace <NAMESPACE>
+  -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
+      --operation <OPERATION>
+  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                   Print help
 ```
 
 ## ltfsctl drive
@@ -970,14 +995,11 @@ Usage: ltfsctl --endpoint <ENDPOINTS> drive [OPTIONS] <COMMAND>
 Commands:
   list
   show
-  up
-  down
-  role
   help  Print this message or the help of the given subcommand(s)
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -988,7 +1010,7 @@ Usage: ltfsctl drive list [OPTIONS]
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -1002,50 +1024,7 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
-  -h, --help               Print help
-```
-
-## ltfsctl drive up
-
-```text
-Usage: ltfsctl drive up [OPTIONS] <ID>
-
-Arguments:
-  <ID>
-
-Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
-  -h, --help               Print help
-```
-
-## ltfsctl drive down
-
-```text
-Usage: ltfsctl drive down [OPTIONS] <ID>
-
-Arguments:
-  <ID>
-
-Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
-  -h, --help               Print help
-```
-
-## ltfsctl drive role
-
-```text
-Usage: ltfsctl drive role [OPTIONS] <ID> <ROLE>
-
-Arguments:
-  <ID>
-  <ROLE>
-
-Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -1063,7 +1042,7 @@ Commands:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -1074,7 +1053,7 @@ Usage: ltfsctl node list [OPTIONS]
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -1088,7 +1067,7 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -1107,7 +1086,7 @@ Commands:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -1118,7 +1097,7 @@ Usage: ltfsctl task list [OPTIONS]
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -1132,7 +1111,7 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -1146,23 +1125,7 @@ Arguments:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
-  -h, --help               Print help
-```
-
-## ltfsctl file-task
-
-```text
-查询文件操作任务
-
-Usage: ltfsctl --endpoint <ENDPOINTS> file-task [OPTIONS] <ID>
-
-Arguments:
-  <ID>
-
-Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -1180,7 +1143,7 @@ Arguments:
 Options:
       --body <BODY>        JSON 请求体；省略时发送空对象
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -1192,23 +1155,216 @@ Options:
 Usage: ltfsctl --endpoint <ENDPOINTS> pool [OPTIONS] <COMMAND>
 
 Commands:
-  create  原子创建池及其根目录；不分配或格式化磁带
-  list    列出当前带库的全部FDB池
+  replicated     创建多副本池、处理导入冲突及归档文件
+  create         创建空池或指定磁带的普通池
+  create-status  按原 UUID 查询指定磁带的建池任务
+  list           列出当前带库的全部FDB池
   show
-  set     提交异步策略修改；属性使用HTTP字段名，例如media_restriction L8
-  delete  提交删除空池任务；目录或磁带归属非空时失败
-  help    Print this message or the help of the given subcommand(s)
+  set            提交异步策略修改；属性使用HTTP字段名，例如media_restriction L8
+  delete         提交删除空池任务；目录或磁带归属非空时失败
+  help           Print this message or the help of the given subcommand(s)
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
-  -h, --help               Print help
+      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
+```
+
+## ltfsctl pool replicated
+
+```text
+创建多副本池、处理导入冲突及归档文件
+
+Usage: ltfsctl pool replicated [OPTIONS] <COMMAND>
+
+Commands:
+  create          从包含原 UUID、底层池范围和条码的 JSON 文件提交创建
+  show            按 UUID 查看原任务、底层池和物理故障范围
+  files           分页查看已发布路径及各文件的实际副本数
+  resolve         处理同路径内容冲突，选定原卷的版本
+  archive         从原请求文件归档或恢复。省略 source 时从已提交副本恢复
+  archive-status  按原 UUID 查询归档与各成员提交证明
+  archive-cancel  请求取消原归档并保留已确认的成员提交
+  stat            查看当前已发布文件版本
+  get             验证并下载文件，可固定一个底层池冷读
+  help            Print this message or the help of the given subcommand(s)
+
+Options:
+      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
+```
+
+## ltfsctl pool replicated create
+
+```text
+从包含原 UUID、底层池范围和条码的 JSON 文件提交创建
+
+Usage: ltfsctl pool replicated create [OPTIONS] --request <REQUEST>
+
+Options:
+      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+      --request <REQUEST>
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
+```
+
+## ltfsctl pool replicated show
+
+```text
+按 UUID 查看原任务、底层池和物理故障范围
+
+Usage: ltfsctl pool replicated show [OPTIONS] <ID>
+
+Arguments:
+  <ID>
+
+Options:
+      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
+```
+
+## ltfsctl pool replicated files
+
+```text
+分页查看已发布路径及各文件的实际副本数
+
+Usage: ltfsctl pool replicated files [OPTIONS] <ID>
+
+Arguments:
+  <ID>
+
+Options:
+      --after <AFTER>
+      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+      --limit <LIMIT>                      [default: 100]
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
+```
+
+## ltfsctl pool replicated resolve
+
+```text
+处理同路径内容冲突，选定原卷的版本
+
+Usage: ltfsctl pool replicated resolve [OPTIONS] --path <PATH> --revision <REVISION> --volume <VOLUME> <ID>
+
+Arguments:
+  <ID>
+
+Options:
+      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+      --path <PATH>
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+      --revision <REVISION>
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --volume <VOLUME>
+  -h, --help                               Print help
+```
+
+## ltfsctl pool replicated archive
+
+```text
+从原请求文件归档或恢复。省略 source 时从已提交副本恢复
+
+Usage: ltfsctl pool replicated archive [OPTIONS] --request <REQUEST> <ID>
+
+Arguments:
+  <ID>
+
+Options:
+      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+      --request <REQUEST>
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+      --source <SOURCE>
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
+```
+
+## ltfsctl pool replicated archive-status
+
+```text
+按原 UUID 查询归档与各成员提交证明
+
+Usage: ltfsctl pool replicated archive-status [OPTIONS] <ID> <OPERATION>
+
+Arguments:
+  <ID>
+  <OPERATION>
+
+Options:
+      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
+```
+
+## ltfsctl pool replicated archive-cancel
+
+```text
+请求取消原归档并保留已确认的成员提交
+
+Usage: ltfsctl pool replicated archive-cancel [OPTIONS] <ID> <OPERATION>
+
+Arguments:
+  <ID>
+  <OPERATION>
+
+Options:
+      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
+```
+
+## ltfsctl pool replicated stat
+
+```text
+查看当前已发布文件版本
+
+Usage: ltfsctl pool replicated stat [OPTIONS] <ID> <PATH>
+
+Arguments:
+  <ID>
+  <PATH>
+
+Options:
+      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
+```
+
+## ltfsctl pool replicated get
+
+```text
+验证并下载文件，可固定一个底层池冷读
+
+Usage: ltfsctl pool replicated get [OPTIONS] <ID> <PATH> <OUTPUT>
+
+Arguments:
+  <ID>
+  <PATH>
+  <OUTPUT>
+
+Options:
+      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+      --member <MEMBER>
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
 ```
 
 ## ltfsctl pool create
 
 ```text
-原子创建池及其根目录；不分配或格式化磁带
+创建空池或指定磁带的普通池
 
 Usage: ltfsctl pool create [OPTIONS] <NAME>
 
@@ -1216,11 +1372,33 @@ Arguments:
   <NAME>
 
 Options:
-      --file-limit <FILE_LIMIT>  [default: 200000]
-  -l, --library <LIBRARY>        目标带库的真实 changer 序列号；省略时访问默认库
-      --request <REQUEST>        首次调用前保存请求身份；重试须用相同文件和参数
-  -p, --pool <POOL>              文件命名空间的池名称或 UUID；库内有多个池时必填
-  -h, --help                     Print help
+      --file-limit <FILE_LIMIT>            [default: 200000]
+      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+      --preview                            只读检查池名称和磁带清单
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --tape <TAPES>                       指定磁带条码，可重复指定
+      --confirm-format                     允许初始化经验证的空白磁带
+      --request <REQUEST>                  首次调用前保存请求身份；重试须用相同文件和参数
+  -h, --help                               Print help
+```
+
+## ltfsctl pool create-status
+
+```text
+按原 UUID 查询指定磁带的建池任务
+
+Usage: ltfsctl pool create-status [OPTIONS] --namespace <NAMESPACE> <ID>
+
+Arguments:
+  <ID>
+
+Options:
+      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+      --namespace <NAMESPACE>
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
 ```
 
 ## ltfsctl pool list
@@ -1232,9 +1410,10 @@ Usage: ltfsctl pool list [OPTIONS]
 
 Options:
       --json
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
-  -h, --help               Print help
+      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
 ```
 
 ## ltfsctl pool show
@@ -1246,9 +1425,10 @@ Arguments:
   <SELECTOR>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
-  -h, --help               Print help
+      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
 ```
 
 ## ltfsctl pool set
@@ -1264,10 +1444,11 @@ Arguments:
   <VALUE>
 
 Options:
+      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
       --request <REQUEST>
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
-  -h, --help               Print help
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
 ```
 
 ## ltfsctl pool delete
@@ -1281,10 +1462,145 @@ Arguments:
   <SELECTOR>
 
 Options:
+      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
       --request <REQUEST>
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
+```
+
+## ltfsctl logical-library
+
+```text
+创建和查看物理带库内的逻辑带库
+
+Usage: ltfsctl --endpoint <ENDPOINTS> logical-library [OPTIONS] <COMMAND>
+
+Commands:
+  create         为逻辑带库分配物理资源
+  list           列出逻辑带库和未分配资源
+  show           查看逻辑带库的配置和库存观测
+  set            按当前修订号提交完整名称和资源配置
+  delete         删除无引用的逻辑带库并释放空闲资源
+  change-status  按原操作 UUID 查询修改或删除回执
+  help           Print this message or the help of the given subcommand(s)
+
+Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
+```
+
+## ltfsctl logical-library create
+
+```text
+为逻辑带库分配物理资源
+
+Usage: ltfsctl logical-library create [OPTIONS] --namespace <NAMESPACE> --id <ID> <NAME>
+
+Arguments:
+  <NAME>
+
+Options:
+      --namespace <NAMESPACE>
+      --id <ID>                       预先生成并保存此 UUID，结果未知时使用相同请求重试
+  -l, --library <LIBRARY>             目标带库的真实 changer 序列号；省略时访问默认库
+      --drive <DRIVES>                驱动器序列号，可重复指定
+  -p, --pool <POOL>                   目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --storage-slot <STORAGE_SLOTS>  物理库存中的存储元素地址，可重复指定
+      --ie-slot <IE_SLOTS>            物理库存中的 I/E 元素地址，可重复指定
+  -h, --help                          Print help
+```
+
+## ltfsctl logical-library list
+
+```text
+列出逻辑带库和未分配资源
+
+Usage: ltfsctl logical-library list [OPTIONS] --namespace <NAMESPACE>
+
+Options:
+      --namespace <NAMESPACE>
+  -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
+  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                   Print help
+```
+
+## ltfsctl logical-library show
+
+```text
+查看逻辑带库的配置和库存观测
+
+Usage: ltfsctl logical-library show [OPTIONS] --namespace <NAMESPACE> <SELECTOR>
+
+Arguments:
+  <SELECTOR>
+
+Options:
+      --namespace <NAMESPACE>
+  -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
+  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                   Print help
+```
+
+## ltfsctl logical-library set
+
+```text
+按当前修订号提交完整名称和资源配置
+
+Usage: ltfsctl logical-library set [OPTIONS] --namespace <NAMESPACE> --revision <REVISION> --operation <OPERATION> --name <NAME> <ID>
+
+Arguments:
+  <ID>
+
+Options:
+      --namespace <NAMESPACE>
+  -l, --library <LIBRARY>             目标带库的真实 changer 序列号；省略时访问默认库
+      --revision <REVISION>           原配置的修订号
+      --operation <OPERATION>         保存此 UUID，按原操作查询或重试
+  -p, --pool <POOL>                   目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --name <NAME>
+      --drive <DRIVES>                驱动器序列号，可重复指定
+      --storage-slot <STORAGE_SLOTS>  物理库存中的存储元素地址，可重复指定
+      --ie-slot <IE_SLOTS>            物理库存中的 I/E 元素地址，可重复指定
+  -h, --help                          Print help
+```
+
+## ltfsctl logical-library delete
+
+```text
+删除无引用的逻辑带库并释放空闲资源
+
+Usage: ltfsctl logical-library delete [OPTIONS] --namespace <NAMESPACE> --revision <REVISION> --operation <OPERATION> <ID>
+
+Arguments:
+  <ID>
+
+Options:
+      --namespace <NAMESPACE>
+  -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
+      --revision <REVISION>    原配置的修订号
+      --operation <OPERATION>  保存此 UUID，按原操作查询或重试
+  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                   Print help
+```
+
+## ltfsctl logical-library change-status
+
+```text
+按原操作 UUID 查询修改或删除回执
+
+Usage: ltfsctl logical-library change-status [OPTIONS] --namespace <NAMESPACE> --operation <OPERATION> <ID>
+
+Arguments:
+  <ID>
+
+Options:
+      --namespace <NAMESPACE>
+  -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
+      --operation <OPERATION>
+  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                   Print help
 ```
 
 ## ltfsctl tape
@@ -1310,7 +1626,7 @@ Commands:
 
 Options:
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help               Print help
 ```
 
@@ -1325,12 +1641,13 @@ Arguments:
   [BARCODES]...  要导入的条码；使用 --request 恢复原请求时省略
 
 Options:
-      --request <REQUEST>  单盘请求文件或多盘请求目录；省略时在本机状态目录自动保存
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -P, --path <PATH>        首次导入的池内目录，默认 /IMPORT；已分配卷刷新沿用原路径映射
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
-  -R, --merge-tapes        首次导入直接合并到目录，不追加条码；刷新不另建导入目录
-  -h, --help               Print help
+      --logical-library <LOGICAL_LIBRARY>  逻辑带库 UUID
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+      --request <REQUEST>                  单盘请求文件或多盘请求目录；省略时在本机状态目录自动保存
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -P, --path <PATH>                        首次导入的池内目录，默认 /IMPORT；已分配卷刷新沿用原路径映射
+  -R, --merge-tapes                        首次导入直接合并到目录，不追加条码；刷新不另建导入目录
+  -h, --help                               Print help
 ```
 
 ## ltfsctl tape list
@@ -1345,7 +1662,7 @@ Options:
       --jsonpp
   -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
       --no-header
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --unit <UNIT>        [possible values: decimal, binary]
   -h, --help               Print help
 ```
@@ -1365,7 +1682,7 @@ Options:
       --json
   -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
       --jsonpp
-  -p, --pool <POOL>            文件命名空间的池名称或 UUID；库内有多个池时必填
+  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help                   Print help
 ```
 
@@ -1380,12 +1697,13 @@ Arguments:
   [BARCODES]...  目标条码；恢复时省略并指定原请求文件
 
 Options:
-      --request <REQUEST>  单盘原请求文件，或多盘新请求目录
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-      --yes                确认允许初始化/格式化指定介质
-  -f, --force-format       允许格式化已有文件的介质；必须同时 --yes
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
-  -h, --help               Print help
+      --logical-library <LOGICAL_LIBRARY>  逻辑带库 UUID
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+      --request <REQUEST>                  单盘原请求文件，或多盘新请求目录
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --yes                                确认允许初始化/格式化指定介质
+  -f, --force-format                       允许格式化已有文件的介质；必须同时 --yes
+  -h, --help                               Print help
 ```
 
 ## ltfsctl tape unassign
@@ -1399,10 +1717,11 @@ Arguments:
   [BARCODES]...  目标条码；恢复时省略并指定原请求文件
 
 Options:
-      --request <REQUEST>  单盘原请求文件，或多盘新请求目录
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
-  -h, --help               Print help
+      --logical-library <LOGICAL_LIBRARY>  逻辑带库 UUID
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+      --request <REQUEST>                  单盘原请求文件，或多盘新请求目录
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
 ```
 
 ## ltfsctl tape move
@@ -1416,11 +1735,12 @@ Arguments:
   [BARCODES]...  目标条码；恢复时省略并指定原请求文件
 
 Options:
-      --request <REQUEST>    单盘原请求文件，或多盘新请求目录
-  -l, --library <LIBRARY>    目标带库的真实 changer 序列号；省略时访问默认库
-  -L, --location <LOCATION>  目的位置；已分池卷出库前须 offline [possible values: homeslot, ieslot]
-  -p, --pool <POOL>          文件命名空间的池名称或 UUID；库内有多个池时必填
-  -h, --help                 Print help
+      --logical-library <LOGICAL_LIBRARY>  逻辑带库 UUID
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+      --request <REQUEST>                  单盘原请求文件，或多盘新请求目录
+  -L, --location <LOCATION>                目的位置；已分池卷出库前须 offline [possible values: homeslot, ieslot]
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
 ```
 
 ## ltfsctl tape offline
@@ -1434,11 +1754,12 @@ Arguments:
   [BARCODES]...  目标条码；恢复时省略并指定原请求文件
 
 Options:
-      --request <REQUEST>      单盘原请求文件，或多盘新请求目录
-  -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
-  -o, --offline-msg <MESSAGE>  离线说明，1–63 个英文字母、数字、空格、下划线或连字符；默认当天日期
-  -p, --pool <POOL>            文件命名空间的池名称或 UUID；库内有多个池时必填
-  -h, --help                   Print help
+      --logical-library <LOGICAL_LIBRARY>  逻辑带库 UUID
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+      --request <REQUEST>                  单盘原请求文件，或多盘新请求目录
+  -o, --offline-msg <MESSAGE>              离线说明，1–63 个英文字母、数字、空格、下划线或连字符；默认当天日期
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
 ```
 
 ## ltfsctl tape online
@@ -1452,10 +1773,11 @@ Arguments:
   [BARCODES]...  目标条码；恢复时省略并指定原请求文件
 
 Options:
-      --request <REQUEST>  单盘原请求文件，或多盘新请求目录
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
-  -h, --help               Print help
+      --logical-library <LOGICAL_LIBRARY>  逻辑带库 UUID
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+      --request <REQUEST>                  单盘原请求文件，或多盘新请求目录
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
 ```
 
 ## ltfsctl tape set
@@ -1469,11 +1791,12 @@ Arguments:
   [BARCODES]...  目标条码；恢复时省略并指定原请求文件
 
 Options:
-      --request <REQUEST>  单盘原请求文件，或多盘新请求目录
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-      --patch <PATCH>      JSON 属性：blacklisted、online=false、offline_message
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
-  -h, --help               Print help
+      --logical-library <LOGICAL_LIBRARY>  逻辑带库 UUID
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+      --request <REQUEST>                  单盘原请求文件，或多盘新请求目录
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --patch <PATCH>                      JSON 属性：blacklisted、online=false、offline_message
+  -h, --help                               Print help
 ```
 
 ## ltfsctl tape validate
@@ -1487,10 +1810,11 @@ Arguments:
   [BARCODES]...  目标条码；恢复时省略并指定原请求文件
 
 Options:
-      --request <REQUEST>  单盘原请求文件，或多盘新请求目录
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
-  -h, --help               Print help
+      --logical-library <LOGICAL_LIBRARY>  逻辑带库 UUID
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+      --request <REQUEST>                  单盘原请求文件，或多盘新请求目录
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -h, --help                               Print help
 ```
 
 ## ltfsctl tape reclaim
@@ -1504,10 +1828,12 @@ Arguments:
   [BARCODES]...  目标条码；恢复时省略并指定原请求文件
 
 Options:
-      --request <REQUEST>  单盘原请求文件，或多盘新请求目录
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-      --yes                确认迁移校验完成后重新初始化源带
-  -p, --pool <POOL>        文件命名空间的池名称或 UUID；库内有多个池时必填
-  -u, --unassign           完成后将源带归槽并解除池归属
-  -h, --help               Print help
+      --logical-library <LOGICAL_LIBRARY>  逻辑带库 UUID
+  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+      --request <REQUEST>                  单盘原请求文件，或多盘新请求目录
+  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --yes                                确认迁移校验完成后重新初始化源带
+  -u, --unassign                           完成后将源带归槽并解除池归属
+      --group-only                         仅执行完整输入能装入单组的普通managed文件回收；不支持时保留原请求
+  -h, --help                               Print help
 ```

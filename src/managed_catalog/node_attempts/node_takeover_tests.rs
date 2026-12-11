@@ -1,5 +1,5 @@
 use super::*;
-use crate::daemon::fdb_media::establish_active_media_owner;
+use crate::daemon::media_write::establish_active_media_owner;
 use crate::daemon::permission::{GuardedTransport, Permission, Phase};
 use crate::scsi::cdb::opcode;
 use crate::scsi::device::ScsiResult;

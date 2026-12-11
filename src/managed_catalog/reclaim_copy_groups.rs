@@ -1334,7 +1334,7 @@ impl ManagedCatalog {
             return Ok(None);
         }
         let tr = self.db.create_trx()?;
-        routing::require_runtime_active_owner(&tr, parent.serial(), parent.route, owner).await?;
+        drive_pair::require_execution_at(&tr, parent, owner).await?;
         parent_at(&tr, parent, owner).await?;
         let Some((group_id, scan_id, head)) =
             source::group_only::planned_preflight_at(&tr, parent, layout).await?
@@ -1431,7 +1431,7 @@ impl ManagedCatalog {
         expected: &ReclaimCopyGroup,
         layout: &ReclaimLayout,
     ) -> Result<()> {
-        routing::require_runtime_active_owner(tr, parent.serial(), parent.route, owner).await?;
+        drive_pair::require_execution_at(tr, parent, owner).await?;
         let group = load_at(tr, parent, owner)
             .await?
             .ok_or(CatalogError::Incomplete)?;

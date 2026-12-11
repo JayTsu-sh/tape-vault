@@ -182,6 +182,7 @@ pub(crate) struct VolumeSession {
 }
 
 /// 已挂载只读介质的索引快照，不持有设备，也不允许写入。
+#[cfg(test)]
 pub(crate) struct ReadView {
     index: LtfsIndex,
     block_size: u32,
@@ -254,6 +255,7 @@ impl VolumeSession {
     }
 }
 
+#[cfg(test)]
 impl ReadView {
     pub(crate) fn read_file_to_writer<W: Write>(
         &self,
@@ -1276,6 +1278,7 @@ impl<'a> LtfsVolume<'a> {
     }
 
     /// 只读驱动器装载期间保留已验证的索引；换带或失去执行资格后必须丢弃。
+    #[cfg(test)]
     pub(crate) fn read_view(&self) -> ReadView {
         ReadView {
             index: self.index.clone(),
@@ -1627,73 +1630,9 @@ impl<'a> LtfsVolume<'a> {
         Ok(())
     }
 
-    /// 守护进程已按池内最新视图验证路径可替换后，丢弃本带的旧命名空间副本。
-    /// 只改工作索引；不回收数据块，失败提交仍由卷冻结保护。
-    pub(crate) fn discard_catalog_path(&mut self, path: &str) -> Result<()> {
-        self.ensure_writable()?;
-        let (parents, name) = split_path(path)?;
-        let mut d = &mut self.working.root;
-        for p in parents {
-            let Some(child) = d.subdirs.iter_mut().find(|d| d.name == p) else {
-                return Ok(());
-            };
-            d = child;
-        }
-        d.files.retain(|f| f.name != name);
-        d.subdirs.retain(|d| d.name != name);
-        self.dirty = true;
-        Ok(())
-    }
-
-    pub(crate) fn put_catalog_directory(
-        &mut self,
-        path: &str,
-        version: &str,
-        metadata: &FileMetadata,
-    ) -> Result<()> {
-        self.ensure_writable()?;
-        if self.working.find_directory(path).is_none() {
-            self.remove_file(path)?;
-            self.working.create_directory(path)?;
-        }
-        let (parents, name) = split_path(path)?;
-        let mut d = &mut self.working.root;
-        for p in parents {
-            d = d
-                .subdirs
-                .iter_mut()
-                .find(|d| d.name == p)
-                .expect("父目录已创建");
-        }
-        let d = d
-            .subdirs
-            .iter_mut()
-            .find(|d| d.name == name)
-            .expect("目录已创建");
-        let uid = d.meta.file_uid;
-        d.meta = metadata.meta.clone();
-        d.meta.file_uid = uid;
-        d.xattrs = metadata.xattrs.clone();
-        d.xattrs.retain(|x| x.key != XATTR_VERSION);
-        d.xattrs.push(Xattr {
-            key: XATTR_VERSION.into(),
-            value: version.into(),
-            base64: false,
-        });
-        self.dirty = true;
-        Ok(())
-    }
-
     pub fn remove_directory(&mut self, path: &str) -> Result<()> {
         self.ensure_writable()?;
         self.working.remove_directory(path)?;
-        self.dirty = true;
-        Ok(())
-    }
-
-    pub(crate) fn set_catalog_version(&mut self, path: &str, version: &str) -> Result<()> {
-        self.ensure_writable()?;
-        self.working.set_catalog_version(path, version)?;
         self.dirty = true;
         Ok(())
     }
@@ -2020,6 +1959,7 @@ impl<'a> LtfsVolume<'a> {
         self.append_file_inner(path, r, &[], Some(metadata))
     }
 
+    #[cfg(test)]
     pub(crate) fn append_relocated_file<R: Read>(
         &mut self,
         path: &str,

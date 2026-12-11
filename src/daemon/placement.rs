@@ -6,6 +6,49 @@ pub(crate) struct Library {
     pub owner: Option<u64>,
 }
 
+/// Reclaim can use a common node only when both independent drive scopes
+/// advertise a live candidate there. Preserve an already co-located pair.
+#[cfg(feature = "fdb")]
+pub(crate) fn with_reclaim_pairs(
+    mut libraries: BTreeMap<String, Library>,
+    pairs: impl IntoIterator<Item = (String, String)>,
+) -> BTreeMap<String, u64> {
+    let mut assigned = BTreeSet::new();
+    for (source, destination) in pairs {
+        if source == destination || assigned.contains(&source) || assigned.contains(&destination) {
+            continue;
+        }
+        let (Some(left), Some(right)) = (libraries.get(&source), libraries.get(&destination))
+        else {
+            continue;
+        };
+        let Some(node) = left
+            .candidates
+            .intersection(&right.candidates)
+            .copied()
+            .min_by_key(|node| {
+                let moves = usize::from(left.owner != Some(*node))
+                    + usize::from(right.owner != Some(*node));
+                let load = libraries
+                    .values()
+                    .filter(|library| library.owner == Some(*node))
+                    .count();
+                (moves, load, *node)
+            })
+        else {
+            continue;
+        };
+        for scope in [source, destination] {
+            libraries
+                .get_mut(&scope)
+                .expect("known live scope")
+                .candidates = BTreeSet::from([node]);
+            assigned.insert(scope);
+        }
+    }
+    spread(&libraries)
+}
+
 /// 优先降低节点负载平方和，其次保留健康 owner；输入按库/节点排序以稳定决策。
 pub(crate) fn spread(libraries: &BTreeMap<String, Library>) -> BTreeMap<String, u64> {
     let libraries: Vec<_> = libraries
@@ -135,6 +178,38 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn reclaim_pair_uses_a_common_candidate_and_keeps_an_existing_pair() {
+        let pair = [("source".into(), "destination".into())];
+        let plan = with_reclaim_pairs(
+            libraries(&[
+                ("source", &[1, 2], Some(1)),
+                ("destination", &[2, 3], Some(3)),
+                ("unrelated", &[2, 3], Some(2)),
+            ]),
+            pair.clone(),
+        );
+        assert_eq!(plan["source"], 2);
+        assert_eq!(plan["destination"], 2);
+        assert_eq!(plan["unrelated"], 3);
+        let plan = with_reclaim_pairs(
+            libraries(&[
+                ("source", &[1, 2], Some(2)),
+                ("destination", &[1, 2], Some(2)),
+            ]),
+            pair.clone(),
+        );
+        assert_eq!(plan["source"], 2);
+        assert_eq!(plan["destination"], 2);
+        let plan = with_reclaim_pairs(
+            libraries(&[("source", &[1], Some(1)), ("destination", &[3], Some(3))]),
+            pair,
+        );
+        assert_eq!(plan["source"], 1);
+        assert_eq!(plan["destination"], 3);
     }
 
     #[test]

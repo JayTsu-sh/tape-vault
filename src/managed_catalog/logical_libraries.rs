@@ -53,8 +53,14 @@ async fn logical_business_enabled_at(tr: &Transaction, serial: &str) -> Result<b
         .get(&routing::active_key(serial), false)
         .await?
         .ok_or(CatalogError::Incomplete)?;
-    routing::decode_active(&route)?;
-    Ok(route[0] == routing::LOGICAL_ROUTE_VERSION)
+    let active = routing::decode_active(&route)?;
+    match route[0] {
+        routing::LOGICAL_ROUTE_VERSION => Ok(true),
+        routing::DRIVE_ROUTE_VERSION => {
+            requests::prefix_has_rows(tr, &at(active.route.namespace, serial, b'E')).await
+        }
+        _ => Ok(false),
+    }
 }
 
 pub(super) async fn require_explicit_scope_at(tr: &Transaction, serial: &str) -> Result<()> {
@@ -437,8 +443,19 @@ impl Inventory {
                 false
             };
         let fresh = age >= TimeDelta::seconds(-5) && age <= TimeDelta::seconds(90);
-        let owner_current = observation["round"].as_u64() == Some(epoch)
-            && management::handoff::allows_owner(tr, ns, serial, epoch).await?;
+        let owner_current = if routing::drive_mode_at(tr, serial).await? {
+            let claim =
+                crate::managed_catalog::drive_read_owner::recall::ready_changer_at(tr, ns, serial)
+                    .await?;
+            if let Some(claim) = claim.filter(|claim| claim.round == epoch) {
+                library_observations::matches_changer_inventory_at(tr, ns, serial, claim).await?
+            } else {
+                false
+            }
+        } else {
+            observation["round"].as_u64() == Some(epoch)
+                && management::handoff::allows_owner(tr, ns, serial, epoch).await?
+        };
         let recent_failure = monitor.is_some_and(|monitor| {
             monitor["owner_epoch"].as_u64() == Some(epoch)
                 && !monitor["error"].is_null()
@@ -710,6 +727,57 @@ pub(super) async fn pool_selection_at(
     Ok((observation["observed_at"].clone(), results))
 }
 
+pub(super) async fn selection_authority_at(
+    tr: &Transaction,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    tapes: &[String],
+) -> Result<(Uuid, u64)> {
+    let ns = routing::require_expected_active_namespace(tr, serial, Some(route)).await?;
+    if routing::drive_mode_at(tr, serial).await? {
+        management::handoff::drive::require_admitting(tr, ns, serial).await?;
+        if tapes.is_empty() {
+            return Ok((ns, route.initial_owner_epoch));
+        }
+        let claim =
+            crate::managed_catalog::drive_read_owner::recall::ready_changer_at(tr, ns, serial)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+        return Ok((ns, claim.round));
+    }
+    let raw = tr
+        .get(&owner_key(serial), false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if raw.len() != 8 || read_u64(&raw) == 0 {
+        return Err(CatalogError::Corrupt("带库 owner 轮次无效"));
+    }
+    let owner = read_u64(&raw);
+    routing::require_runtime_active_owner(tr, serial, route, owner).await?;
+    Ok((ns, owner))
+}
+
+async fn logical_mutation_epoch(
+    tr: &Transaction,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    library_epoch: Option<u64>,
+) -> Result<(Uuid, u64)> {
+    if let Some(epoch) = library_epoch {
+        let ns = routing::require_runtime_active_owner(tr, serial, route, epoch).await?;
+        return Ok((ns, epoch));
+    }
+    let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
+    management::handoff::drive::require_admitting(tr, ns, serial).await?;
+    management::moves::require_readable_at(tr, ns, serial).await?;
+    let changer =
+        crate::managed_catalog::drive_read_owner::recall::ready_changer_at(tr, ns, serial)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+    management::rescan::require_changer_inflight_at(tr, ns, serial, changer).await?;
+    Ok((ns, changer.round))
+}
+
 impl ManagedCatalog {
     /// Verify a proposed tape list against one read version of the current
     /// owner's inventory. The result neither reserves media nor proves format.
@@ -727,13 +795,8 @@ impl ManagedCatalog {
             return Err(CatalogError::Invalid("池文件上限须大于零"));
         }
         validate_pool_selection(tapes)?;
-        let (_, owner) = self
-            .active_library_owner(serial)
-            .await?
-            .filter(|(actual, _)| *actual == route)
-            .ok_or(CatalogError::Incomplete)?;
         let tr = self.db.create_trx()?;
-        let ns = routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
+        let (ns, owner) = selection_authority_at(&tr, serial, route, tapes).await?;
         let (observed_at, results) =
             pool_selection_at(&tr, ns, serial, owner, logical, tapes).await?;
         let name_available = tr.get(&pool_name_key(ns, name), false).await?.is_none()
@@ -843,7 +906,7 @@ impl ManagedCatalog {
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
-        epoch: u64,
+        library_epoch: Option<u64>,
         mut request: CreateLogicalLibrary,
     ) -> Result<Creation> {
         request.normalize().map_err(CatalogError::Invalid)?;
@@ -859,9 +922,8 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
-                            let ns =
-                                routing::require_runtime_active_owner(&tr, serial, route, epoch)
-                                    .await?;
+                            let (ns, epoch) =
+                                logical_mutation_epoch(&tr, serial, route, library_epoch).await?;
                             let receipt = by_id(at(ns, serial, b'c'), request.id);
                             if let Some(raw) = tr.get(&receipt, false).await? {
                                 let original = decode(request.id, &raw)?;
@@ -1181,7 +1243,7 @@ impl ManagedCatalog {
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
-        epoch: u64,
+        library_epoch: Option<u64>,
         id: Uuid,
         request: ChangeLogicalLibrary,
     ) -> Result<Change> {
@@ -1216,7 +1278,7 @@ impl ManagedCatalog {
             let replacement = &replacement;
             let fingerprint = &fingerprint;
             async move { requests::retry_result(async {
-                let ns = routing::require_runtime_active_owner(&tr, serial, route, epoch).await?;
+                let (ns, epoch) = logical_mutation_epoch(&tr, serial, route, library_epoch).await?;
                 if let Some(saved) = saved_change_at(&tr, ns, serial, request.operation).await? {
                     return Ok(if saved["fingerprint"] == *fingerprint {
                         Change::Applied(saved)

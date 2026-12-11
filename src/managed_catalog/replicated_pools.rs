@@ -287,7 +287,17 @@ async fn view_at(tr: &Transaction, creation: &Creation, current_scope: bool) -> 
                 Some("succeeded" | "blocked" | "failed" | "cancelled")
             )
         {
-            let owner = owner_at(tr, &member.library_serial).await?;
+            let owner = if routing::drive_mode_at(tr, &member.library_serial).await? {
+                crate::managed_catalog::drive_read_owner::recall::ready_changer_at(
+                    tr,
+                    member.namespace,
+                    &member.library_serial,
+                )
+                .await?
+                .map_or(0, |claim| claim.round)
+            } else {
+                owner_at(tr, &member.library_serial).await?
+            };
             row["current_owner_epoch"] = json!(owner);
             row["inventory_status"] = json!(
                 logical_libraries::pool_creation_inventory_status(
@@ -374,12 +384,11 @@ impl ManagedCatalog {
                         }
                         for member in &input.members {
                             let route = routes[&member.library_serial];
-                            let owner = owner_at(&tr, &member.library_serial).await?;
-                            let ns = routing::require_runtime_active_owner(
+                            let (ns, owner) = logical_libraries::selection_authority_at(
                                 &tr,
                                 &member.library_serial,
                                 route,
-                                owner,
+                                &member.tapes,
                             )
                             .await?;
                             require_independent_at(&tr, ns, member.pool_id).await?;

@@ -1,0 +1,214 @@
+//! All probes run on the existing fenced owner, between foreground requests.
+//! Never LOAD, position, MOVE, write, or mount a cartridge just for monitoring.
+use super::*;
+use crate::ltfs::mam::{ATTR_MAXIMUM_CAPACITY, ATTR_REMAINING_CAPACITY, Mam};
+use crate::managed_catalog::{TapeCapacity, TapeMonitorError, TapeMonitorSample};
+use std::sync::Mutex;
+
+/// Captures the actual failing opcode, rather than guessing from an outer
+/// upload/read label (mount and commit also issue MAM and positioning CDBs).
+pub(in crate::daemon) struct Tracked<'a> {
+    device: &'a dyn TapeTransport,
+    operation: &'a str,
+    error: Mutex<Option<TapeMonitorError>>,
+}
+impl<'a> Tracked<'a> {
+    pub fn new(device: &'a dyn TapeTransport, operation: &'a str) -> Self {
+        Self {
+            device,
+            operation,
+            error: Mutex::new(None),
+        }
+    }
+    fn returned(&self, cdb: &[u8], result: &Result<crate::scsi::device::ScsiResult>) {
+        if let Err(error) = result {
+            // Reservation loss belongs to the execution fence, not the tape.
+            if ownership_lost(error) {
+                return;
+            }
+            if cdb.starts_with(&[0x5e, crate::scsi::reservation::SA_IN_READ_FULL_STATUS])
+                && crate::scsi::reservation::full_status_unsupported(error)
+            {
+                return;
+            }
+            if (cdb == crate::scsi::cdb::mode_sense_10(0x3f, 16)
+                || cdb == crate::scsi::cdb::mode_select_10(true, false, 16))
+                && crate::tape::commands::block_mode_rejected(error)
+            {
+                return;
+            }
+            let (status, sense_key, asc, ascq) = match error {
+                TapeError::ScsiCommand {
+                    status,
+                    sense_key,
+                    asc,
+                    ascq,
+                    ..
+                } => (Some(*status), Some(*sense_key), Some(*asc), Some(*ascq)),
+                _ => (None, None, None, None),
+            };
+            let sense = match error {
+                TapeError::ScsiCommand { sense, .. } => sense.as_ref(),
+                _ => None,
+            };
+            *self.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(TapeMonitorError {
+                operation: self.operation.into(),
+                cdb: cdb.to_vec(),
+                observed_at: crate::ltfs::label::ltfs_time_now(),
+                status,
+                sense_key,
+                asc,
+                ascq,
+                raw_sense: sense.map(|s| s.raw_bytes().to_vec()).unwrap_or_default(),
+                received_sense_len: sense.map_or(0, |s| s.received_len()),
+                message: error.to_string().chars().take(500).collect(),
+            });
+        }
+    }
+    pub fn error(&self) -> Option<TapeMonitorError> {
+        self.error.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+impl TapeTransport for Tracked<'_> {
+    fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<crate::scsi::device::ScsiResult> {
+        let result = self.device.execute_no_data(cdb, timeout);
+        self.returned(cdb, &result);
+        result
+    }
+    fn execute_read(
+        &self,
+        cdb: &[u8],
+        out: &mut [u8],
+        timeout: u32,
+    ) -> Result<crate::scsi::device::ScsiResult> {
+        let result = self.device.execute_read(cdb, out, timeout);
+        self.returned(cdb, &result);
+        result
+    }
+    fn execute_write(
+        &self,
+        cdb: &[u8],
+        data: &[u8],
+        timeout: u32,
+    ) -> Result<crate::scsi::device::ScsiResult> {
+        let result = self.device.execute_write(cdb, data, timeout);
+        self.returned(cdb, &result);
+        result
+    }
+    fn identity(&self) -> &str {
+        self.device.identity()
+    }
+    fn session_epoch(&self) -> Option<u64> {
+        self.device.session_epoch()
+    }
+    fn medium_change_token(&self) -> Option<[u8; 32]> {
+        self.device.medium_change_token()
+    }
+    fn execution_guard(&self) -> Option<(u64, usize)> {
+        self.device.execution_guard()
+    }
+}
+
+fn lost(error: impl std::fmt::Display) -> ReadError {
+    ReadError::Lost(format!("磁带监控权威不可用: {error}"))
+}
+
+pub(super) async fn index_state(
+    epoch: u64,
+    control: &DeviceCatalog,
+    barcode: &str,
+    index: crate::managed_catalog::ActiveIndexIdentity,
+    import_required: bool,
+) -> std::result::Result<(), ReadError> {
+    control
+        .catalog
+        .record_tape_monitor(
+            &control.serial,
+            control.route,
+            epoch,
+            barcode,
+            index.volume_uuid,
+            None,
+            None,
+            Some((index, import_required)),
+        )
+        .await
+        .map_err(lost)?;
+    Ok(())
+}
+
+pub(in crate::daemon) fn capacity(
+    device: &dyn TapeTransport,
+    partition: u8,
+) -> Result<TapeCapacity> {
+    let mam = Mam::with_partition(device, partition);
+    // Both values must be present and checked. Never substitute zero for an
+    // unavailable attribute or use saturating arithmetic as a capacity proof.
+    let maximum = mam.read_u64(ATTR_MAXIMUM_CAPACITY)?;
+    let remaining = mam.read_u64(ATTR_REMAINING_CAPACITY)?;
+    let (maximum, remaining) = maximum
+        .zip(remaining)
+        .and_then(|(m, r)| m.checked_mul(1 << 20).zip(r.checked_mul(1 << 20)))
+        .filter(|(m, r)| *m > 0 && *m <= i64::MAX as u64 && r <= m)
+        .ok_or_else(|| {
+            TapeError::NotReady(format!("分区 {partition} 的真实 MAM 容量缺失或无效"))
+        })?;
+    Ok(TapeCapacity {
+        partition,
+        maximum,
+        remaining,
+    })
+}
+
+fn collect<T>(
+    result: Result<T>,
+    errors: &mut Vec<String>,
+) -> std::result::Result<Option<T>, ReadError> {
+    match result {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if ownership_lost(&e) => Err(lost(e)),
+        Err(e) => {
+            errors.push(e.to_string().chars().take(240).collect());
+            Ok(None)
+        }
+    }
+}
+
+pub(in crate::daemon) fn capture_sample(
+    device: &dyn TapeTransport,
+    drive: &str,
+) -> std::result::Result<TapeMonitorSample, ReadError> {
+    let tape = TapeDrive::new(device);
+    let mut errors = Vec::new();
+    // Ready is checked without loading. Unthreaded or absent cartridges are
+    // not grounds to attribute a previous medium's alerts to this barcode.
+    let ready = collect(tape.test_unit_ready(), &mut errors)? == Some(true);
+    if !ready && errors.is_empty() {
+        errors.push("磁带未就绪，保留未知状态".into());
+    }
+    let (alerts, write_protected, data, index) = if ready {
+        // Single, full-size LOG SENSE only. No automatic retry after a possibly
+        // consumed TapeAlert response, including malformed/truncated replies.
+        let mut alerts = collect(tape.read_tape_alerts(), &mut errors)?;
+        if let Some(alerts) = alerts.as_mut() {
+            alerts.sort_unstable();
+        }
+        let wp = collect(tape.write_protected(), &mut errors)?;
+        // This project's LTFS labels fix a=index/P0 and b=data/P1. We only
+        // sample sessions already identity-verified by this owner.
+        let data = collect(capacity(device, 1), &mut errors)?;
+        let index = collect(capacity(device, 0), &mut errors)?;
+        (alerts, wp, data, index)
+    } else {
+        (None, None, None, None)
+    };
+    Ok(TapeMonitorSample {
+        drive_serial: drive.into(),
+        observed_at: crate::ltfs::label::ltfs_time_now(),
+        write_protected,
+        data,
+        index,
+        alerts,
+        errors,
+    })
+}

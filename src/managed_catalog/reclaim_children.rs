@@ -283,7 +283,6 @@ pub(super) async fn child_at(
             .await?
             .ok_or(CatalogError::Incomplete)?,
     )?;
-    routing::require_runtime_active_owner(tr, &intent.library_serial, route, owner).await?;
     let reservation = ReclaimReservation {
         intent: parent["intent"].clone(),
         route,
@@ -345,7 +344,6 @@ async fn parent_for_request_at(
     if route.route.namespace != request.namespace {
         return Err(CatalogError::OwnerFenced);
     }
-    routing::require_runtime_active_owner(tr, &request.library_serial, route, owner).await?;
     let mut journal = domain(request.namespace, b'j');
     journal.extend_from_slice(
         &token["epoch"]
@@ -465,15 +463,16 @@ impl ManagedCatalog {
     pub(crate) async fn reclaim_upload_read_source(
         &self,
         route: ActiveLibraryRoute,
-        owner: u64,
-        request: &ActiveFileRequest,
+        intent: &ActiveFileIntent,
     ) -> Result<Option<ReclaimReadSource>> {
         let tr = self.db.create_trx()?;
-        drive_write_owner::require_for_request(&tr, route, owner, request).await?;
-        let Some(parent) = parent_for_request_at(&tr, request, owner).await? else {
+        drive_write_owner::require_for_intent(&tr, route, intent).await?;
+        let request = intent.request();
+        let owner = intent.owner_epoch;
+        let Some(parent) = parent_for_request_at(&tr, &request, owner).await? else {
             return Ok(None);
         };
-        Box::pin(read_source_at(&tr, &parent, owner, request))
+        Box::pin(read_source_at(&tr, &parent, owner, &request))
             .await
             .map(Some)
     }
@@ -1179,6 +1178,25 @@ impl ManagedCatalog {
             .await
     }
 
+    pub(crate) async fn check_active_upload_intent_gate(
+        &self,
+        route: ActiveLibraryRoute,
+        intent: &ActiveFileIntent,
+    ) -> Result<()> {
+        let request = intent.request();
+        request.validate()?;
+        let tr = self.db.create_trx()?;
+        let ns = drive_write_owner::require_for_intent(&tr, route, intent).await?;
+        check_upload_gate_at(
+            &tr,
+            ns,
+            &request,
+            intent.owner_epoch,
+            ReclaimProtocolContext::Single,
+        )
+        .await
+    }
+
     pub(crate) async fn check_reclaim_upload_gate(
         &self,
         route: ActiveLibraryRoute,
@@ -1205,20 +1223,7 @@ impl ManagedCatalog {
         request.validate()?;
         let tr = self.db.create_trx()?;
         let ns = drive_write_owner::require_for_request(&tr, route, owner, request).await?;
-        if request.namespace != ns {
-            return Err(CatalogError::Invalid("写入请求命名空间改变"));
-        }
-        if let Some(pool) = request.pool_id {
-            require_pool_library(&tr, ns, pool, &request.library_serial).await?;
-            logical_libraries::require_pool_inventory_ready_at(
-                &tr,
-                ns,
-                &request.library_serial,
-                pool,
-            )
-            .await?;
-        }
-        require_request_in(&tr, request, owner, context).await
+        check_upload_gate_at(&tr, ns, request, owner, context).await
     }
 
     /// Return the sealed first physical attempt, without selecting another
@@ -1234,7 +1239,6 @@ impl ManagedCatalog {
             return Ok(None);
         };
         let tr = self.db.create_trx()?;
-        routing::require_runtime_active_owner(&tr, &request.library_serial, route, owner).await?;
         let saved = child_at(
             &tr,
             request.namespace,
@@ -1253,6 +1257,24 @@ impl ManagedCatalog {
         }
         Ok(saved)
     }
+}
+
+async fn check_upload_gate_at(
+    tr: &Transaction,
+    ns: Uuid,
+    request: &ActiveFileRequest,
+    owner: u64,
+    context: ReclaimProtocolContext<'_>,
+) -> Result<()> {
+    if request.namespace != ns {
+        return Err(CatalogError::Invalid("写入请求命名空间改变"));
+    }
+    if let Some(pool) = request.pool_id {
+        require_pool_library(tr, ns, pool, &request.library_serial).await?;
+        logical_libraries::require_pool_inventory_ready_at(tr, ns, &request.library_serial, pool)
+            .await?;
+    }
+    require_request_in(tr, request, owner, context).await
 }
 
 /// Same transaction kernel for the original source/pin/quota/child rows.

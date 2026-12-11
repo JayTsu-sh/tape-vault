@@ -20,7 +20,7 @@ fn require_readback_binding(
     group_id: Uuid,
     attempt: Uuid,
     ordinal: u8,
-    readback: &crate::daemon::fdb_read::ReclaimGroupMemberReadback,
+    readback: &crate::daemon::media_read::ReclaimGroupMemberReadback,
 ) -> Result<()> {
     let context = readback.context();
     if context.owner() != owner
@@ -275,7 +275,7 @@ impl ManagedCatalog {
         group_id: Uuid,
         attempt: Uuid,
         ordinal: u8,
-        readback: &crate::daemon::fdb_read::ReclaimGroupMemberReadback,
+        readback: &crate::daemon::media_read::ReclaimGroupMemberReadback,
     ) -> Result<walk::ReclaimWalk> {
         self.db
             .run(|tr, _| {

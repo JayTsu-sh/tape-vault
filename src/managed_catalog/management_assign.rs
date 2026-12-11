@@ -1,5 +1,8 @@
 //! Assignment owns the same mechanical exclusion as moves; formatting is never replayed here.
+use super::super::native_media::MediaActor;
 use super::*;
+#[path = "management_assign_drive.rs"]
+mod drive;
 #[path = "management_assign_plan.rs"]
 mod plan;
 pub use plan::{AssignExecution, AssignPhase, AssignPlan};
@@ -173,6 +176,19 @@ fn finish(tr: &Transaction, serial: &str, request: &ManagementRequest) {
     ));
     tr.clear(&native_device::library_gate(request.namespace(), serial));
 }
+struct AssignScope<'a> {
+    serial: &'a str,
+    route: ActiveLibraryRoute,
+    owner: u64,
+    actor: MediaActor,
+}
+
+#[derive(Clone, Copy)]
+enum AssignInventory<'a> {
+    Published(&'a str),
+    Changer(DriveReadClaim, &'a Value),
+}
+
 impl ManagedCatalog {
     /// Acknowledge an immutable plan before loading or formatting. Taking over
     /// adopts it for diagnosis as well as recovery; it grants no replay permission.
@@ -184,11 +200,37 @@ impl ManagedCatalog {
         request: &ManagementRequest,
         plan: &AssignPlan,
     ) -> Result<Value> {
+        self.prepare_assign(
+            AssignScope {
+                serial,
+                route,
+                owner,
+                actor: MediaActor::Library,
+            },
+            request,
+            plan,
+        )
+        .await
+    }
+
+    async fn prepare_assign(
+        &self,
+        scope: AssignScope<'_>,
+        request: &ManagementRequest,
+        plan: &AssignPlan,
+    ) -> Result<Value> {
+        let AssignScope {
+            serial,
+            route,
+            owner,
+            actor,
+        } = scope;
+        let actor = &actor;
         require_request(serial, route, request)?;
         plan.matches(request)?;
         self.db.run(|tr, _| async move {
             requests::retry_result(async {
-                let ns = routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
+                let ns = actor.require(&tr, serial, route, owner).await?;
                 let mut task = original(&tr, serial, request).await?;
                 if !matches!(task["status"].as_str(), Some("queued" | "running")) { return Ok(task); }
                 if task["status"] == "running" {
@@ -199,12 +241,16 @@ impl ManagedCatalog {
                     }
                     task["owner_epoch"] = json!(owner);
                 } else {
+                    if !matches!(actor, MediaActor::Library)
+                        && exclusion::current_at(&tr, ns, serial).await?.is_some() {
+                        return Err(CatalogError::PoolBusy);
+                    }
                     eligible(&tr, serial, request, plan).await?;
                     native_device::require_library_available(&tr, ns, serial).await?;
                     tr.set(&volume_claim_key(request),&volume_claim(request));
                     task["status"] = json!("running");
                     task["owner_epoch"] = json!(owner);
-                    task["execution"] = AssignExecution { version:1, plan:plan.clone(), phase:AssignPhase::Prepared, error:None }.value();
+                    task["execution"] = AssignExecution { version:1, plan:plan.clone(), phase:AssignPhase::Prepared, error:None, command:None }.value();
                     tr.set(&native_device::library_gate(ns, serial), &encode(&json!({"version":1,"epoch":request.epoch(),"operation":request.operation().to_string(),"fingerprint":request.fingerprint()})));
                 }
                 write_task(&tr, request, &task).await?;
@@ -221,15 +267,45 @@ impl ManagedCatalog {
         request: &ManagementRequest,
         next: AssignPhase,
     ) -> Result<Value> {
+        self.stage_assign(
+            AssignScope {
+                serial,
+                route,
+                owner,
+                actor: MediaActor::Library,
+            },
+            request,
+            next,
+            None,
+        )
+        .await
+        .map(|(task, _)| task)
+    }
+
+    async fn stage_assign(
+        &self,
+        scope: AssignScope<'_>,
+        request: &ManagementRequest,
+        next: AssignPhase,
+        command: Option<Uuid>,
+    ) -> Result<(Value, bool)> {
+        let AssignScope {
+            serial,
+            route,
+            owner,
+            actor,
+        } = scope;
+        let actor = &actor;
         require_request(serial, route, request)?;
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = routing::require_runtime_active_owner(&tr, serial, route, owner)
-                            .await?;
+                        let ns = actor.require(&tr, serial, route, owner).await?;
                         let (mut task, mut execution) =
                             owned(&tr, serial, ns, owner, request).await?;
+                        drive::require_actor_stage(&tr, ns, serial, actor, &execution, next)
+                            .await?;
                         eligible(&tr, serial, request, &execution.plan).await?;
                         let valid = next == execution.phase
                             || matches!(
@@ -251,12 +327,22 @@ impl ManagedCatalog {
                         {
                             return Err(CatalogError::Invalid("分配阶段不能回退或跳过检查点"));
                         }
+                        let new_stage = next != execution.phase;
+                        if !matches!(actor, MediaActor::Library)
+                            && !new_stage
+                            && (next != AssignPhase::Threading
+                                || execution.command.is_some()
+                                || command.is_none())
+                        {
+                            return Ok((task, command.is_some() && execution.command == command));
+                        }
                         logical_libraries::note_mechanical_observation_stale(&tr, ns, serial);
                         execution.phase = next;
+                        execution.command = command;
                         execution.error = None;
                         task["execution"] = execution.value();
                         write_task(&tr, request, &task).await?;
-                        Ok(task)
+                        Ok((task, true))
                     }
                     .await
                     .map_err(notifications::atomic_error),
@@ -272,6 +358,32 @@ impl ManagedCatalog {
         request: &ManagementRequest,
         detail: &str,
     ) -> Result<Value> {
+        self.defer_assign(
+            AssignScope {
+                serial,
+                route,
+                owner,
+                actor: MediaActor::Library,
+            },
+            request,
+            detail,
+        )
+        .await
+    }
+
+    async fn defer_assign(
+        &self,
+        scope: AssignScope<'_>,
+        request: &ManagementRequest,
+        detail: &str,
+    ) -> Result<Value> {
+        let AssignScope {
+            serial,
+            route,
+            owner,
+            actor,
+        } = scope;
+        let actor = &actor;
         require_request(serial, route, request)?;
         if detail.is_empty() || detail.len() > 2048 {
             return Err(CatalogError::Invalid("分配诊断长度无效"));
@@ -280,8 +392,7 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = routing::require_runtime_active_owner(&tr, serial, route, owner)
-                            .await?;
+                        let ns = actor.require(&tr, serial, route, owner).await?;
                         let (mut task, mut execution) =
                             owned(&tr, serial, ns, owner, request).await?;
                         execution.error = Some(detail.into());
@@ -305,6 +416,32 @@ impl ManagedCatalog {
         request: &ManagementRequest,
         detail: &str,
     ) -> Result<Value> {
+        self.reject_assign(
+            AssignScope {
+                serial,
+                route,
+                owner,
+                actor: MediaActor::Library,
+            },
+            request,
+            detail,
+        )
+        .await
+    }
+
+    async fn reject_assign(
+        &self,
+        scope: AssignScope<'_>,
+        request: &ManagementRequest,
+        detail: &str,
+    ) -> Result<Value> {
+        let AssignScope {
+            serial,
+            route,
+            owner,
+            actor,
+        } = scope;
+        let actor = &actor;
         require_request(serial, route, request)?;
         if detail.is_empty() || detail.len() > 2048 {
             return Err(CatalogError::Invalid("分配拒绝诊断长度无效"));
@@ -313,8 +450,7 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = routing::require_runtime_active_owner(&tr, serial, route, owner)
-                            .await?;
+                        let ns = actor.require(&tr, serial, route, owner).await?;
                         let mut task = original(&tr, serial, request).await?;
                         if !matches!(task["status"].as_str(), Some("queued" | "running")) {
                             return Ok(task);
@@ -370,6 +506,34 @@ impl ManagedCatalog {
         source: &NativeMediaSource,
         captured_at: &str,
     ) -> Result<Value> {
+        self.complete_assign(
+            AssignScope {
+                serial,
+                route,
+                owner,
+                actor: MediaActor::Library,
+            },
+            request,
+            source,
+            AssignInventory::Published(captured_at),
+        )
+        .await
+    }
+
+    async fn complete_assign(
+        &self,
+        scope: AssignScope<'_>,
+        request: &ManagementRequest,
+        source: &NativeMediaSource,
+        observation: AssignInventory<'_>,
+    ) -> Result<Value> {
+        let AssignScope {
+            serial,
+            route,
+            owner,
+            actor,
+        } = scope;
+        let actor = &actor;
         require_request(serial, route, request)?;
         let volume = Uuid::parse_str(
             request.value()["change"]["volume"]
@@ -396,8 +560,7 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = routing::require_runtime_active_owner(&tr, serial, route, owner)
-                            .await?;
+                        let ns = actor.require(&tr, serial, route, owner).await?;
                         let mut task = original(&tr, serial, request).await?;
                         if !matches!(task["status"].as_str(), Some("queued" | "running")) {
                             if task["status"] == "succeeded"
@@ -412,19 +575,33 @@ impl ManagedCatalog {
                             return Err(CatalogError::Invalid("分配尚未到达格式化确认阶段"));
                         }
                         eligible(&tr, serial, request, &execution.plan).await?;
-                        let mut result = library_observations::rescan_result_at(
-                            &tr,
-                            ns,
-                            serial,
-                            owner,
-                            captured_at,
-                            None,
-                        )
-                        .await?;
-                        let (inventory, _) =
-                            library_observations::observations_at(&tr, ns, serial).await?;
-                        let inventory =
-                            inventory.ok_or(CatalogError::Corrupt("分配完成缺少库存确认"))?;
+                        let (mut result, inventory) = match observation {
+                            AssignInventory::Published(captured_at) => {
+                                let result = library_observations::rescan_result_at(
+                                    &tr,
+                                    ns,
+                                    serial,
+                                    owner,
+                                    captured_at,
+                                    None,
+                                )
+                                .await?;
+                                let (inventory, _) =
+                                    library_observations::observations_at(&tr, ns, serial).await?;
+                                (
+                                    result,
+                                    inventory
+                                        .ok_or(CatalogError::Corrupt("分配完成缺少库存确认"))?,
+                                )
+                            }
+                            AssignInventory::Changer(claim, value) => {
+                                let result = library_observations::commit_changer_inventory_at(
+                                    &tr, ns, serial, claim, value,
+                                )
+                                .await?;
+                                (result, value.clone())
+                            }
+                        };
                         let drive = &execution.plan.drive;
                         if !inventory["drives"].as_array().is_some_and(|rows| {
                             rows.iter().any(|d| {
@@ -506,6 +683,7 @@ impl ManagedCatalog {
                             json!(now().max(task["created_at_millis"].as_u64().expect("time")));
                         execution.phase = AssignPhase::Confirmed;
                         execution.error = None;
+                        execution.command = None;
                         task["execution"] = execution.value();
                         write_task(&tr, request, &task).await?;
                         native_device::record_native_assign_home_at(
@@ -514,6 +692,17 @@ impl ManagedCatalog {
                             volume,
                             execution.plan.home_address,
                         );
+                        if matches!(observation, AssignInventory::Changer(_, _)) {
+                            drive::publish_assigned_drive_at(
+                                &tr,
+                                ns,
+                                serial,
+                                request,
+                                &execution.plan,
+                                source,
+                            )
+                            .await?;
+                        }
                         finish(&tr, serial, request);
                         namespace_visibility::publish(&tr, ns);
                         notifications::tape_changed_at(

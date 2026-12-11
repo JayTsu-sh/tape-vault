@@ -4,7 +4,7 @@
 
 本页由 `tools/generate-cli-reference.py` 从实际构建产物递归采集 `--help` 生成，不表示所有服务模式均支持所有命令，也不表示列出的操作均已完成硬件验收。可选命令随构建特性变化，下面的帮助为本次构建内容。
 
-构建产物 SHA256：`75ca23d6a0dd286fd39334e76e590cd04924b0fe197ce87e87ca5a1b7dfa658c`。共 1 个帮助入口。
+构建产物 SHA256：`f876c201a252426675942d1564f90e90265d2bf7e801bd56a1c40f9ce80dca95`。共 1 个帮助入口。
 
 ## 目录
 
@@ -13,7 +13,7 @@
 ## ltfsd
 
 ```text
-磁带库高可用守护进程（骨架）：Raft 选主 + 设备层隔离 + 自动接管
+磁带库高可用守护进程：Raft 控制面、设备隔离与 FDB 业务服务
 
 Usage: ltfsd [OPTIONS] --id <ID> --listen <LISTEN> --data-dir <DATA_DIR>
 
@@ -27,13 +27,33 @@ Options:
       --data-dir <DATA_DIR>
           控制存储与状态文件所在目录
       --fdb-cluster-file <PATH>
-          FDB 集群连接文件；用于权威预检和显式 FDB 运行模式
+          FDB 集群连接文件；服务启动与目录初始化均需要
+      --verify-library-release-offline <SERIAL>
+          全体执行器停机且原命令排空后，核验现有逐驱动器交还操作
+      --handoff-namespace <HANDOFF_NAMESPACE>
+          原交还所属的 FDB namespace
+      --verify-release-operation <UUID>
+          已发起且待核验的原交还操作 UUID
+      --activate-logical-library-offline <SERIAL>
+          已完成整库交还并停止所有成员后，预览现有 pool 的离线迁移
+      --logical-library-namespace <UUID>
+          首次启用的当前 FDB namespace
+      --logical-library-operation <UUID>
+          首次启用的原操作 UUID，同时用作默认逻辑带库 UUID
+      --logical-library-release <UUID>
+          已完成的原交还操作 UUID
+      --commit-logical-library-plan <SHA256>
+          确认提交刚预览的计划，传入原 plan_sha256
+      --fdb-control-only
+          显式无业务控制副本：只观察原 Frozen 空目录，永不打开设备或暂存区
+      --control-binding <FILE>
+          该节点原链、Frozen 目录与 FDB 原路由的不可变绑定 JSON
       --fdb-metadata-readonly
-          只读 FDB 目录元数据入口；不启动旧 Raft/SQLite 文件服务或设备执行器
+          只读 FDB 目录元数据入口
       --fdb-owner-readonly
-          FDB Raft/PR owner 只读文件服务（会按需装卸磁带）及池运维；不启用旧目录或文件写入
+          逐驱动器只读文件服务及池运维，按需装卸磁带
       --fdb-owner-writable
-          FDB 可写 owner；仅向显式已归属卷提交上传，并在接任时恢复未确认批次
+          逐驱动器读写服务，向已归属卷提交上传并恢复原批次
       --fdb-s3
           在独立 S3 端口提供 FDB 对象访问；写操作要求可写 owner，可共用受管理 VIP
       --fdb-read-index-mib <FDB_READ_INDEX_MIB>
@@ -45,7 +65,7 @@ Options:
       --fdb-read-headroom-mib <FDB_READ_HEADROOM_MIB>
           FDB owner 本地读取预留文件系统余量（MiB；默认 1024，可为 0）
       --libraries-config <LIBRARIES_CONFIG>
-          多库 JSON 配置（default_library、libraries）；与单库设备参数互斥
+          带库 JSON 配置（default_library、libraries）；空库初始化使用同一配置
       --expand-libraries-offline
           全集群停机后逐节点执行，仅新增带库或驱动；写入显式扩容记录并退出
       --replace-drive-offline <OLD=NEW>
@@ -53,21 +73,7 @@ Options:
       --remove-drive-offline <SERIAL>
           全集群停机后逐节点执行；从指定库移除一台非末台驱动（真实 VPD 序列号）
       --changer-serial <CHANGER_SERIAL>
-          受管逻辑库换带器的序列号（VPD 0x80）
-      --changer-target-port <CHANGER_TARGET_PORT>
-          换带器的 FC 目标端口 WWPN；固定各节点使用同一设备预留域
-      --drive-serial <DRIVE_SERIALS>
-          受管驱动器的序列号，重复给出
-      --interval-ms <INTERVAL_MS>
-          服务期间的工作周期（毫秒）：持有者自检，以及可选的演示写入 [default: 3000]
-      --demo-write
-          周期性向卷里追加一个小文件，用于故障演练
-      --block-size <BLOCK_SIZE>
-          自动格式化空白带时用的块大小（字节） [default: 524288]
-      --read-idle-ms <READ_IDLE_MS>
-          为读请求装载的带空闲这么久后卸回槽位（毫秒） [default: 300000]
-      --salvage
-          自动收尾时打捞未索引数据（默认放弃）
+          仅元数据模式可用，查询单个真实带库的 FDB 路由
       --batch-mib <BATCH_MIB>
           合批：队列累计字节数达到即提交（MiB） [default: 8192]
       --batch-files <BATCH_FILES>
