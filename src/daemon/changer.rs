@@ -91,7 +91,7 @@ struct Active {
     device: GuardedTransport,
     observed_recall: Option<(uuid::Uuid, Instant)>,
     inventory_due: Instant,
-    pending_inventory: Option<serde_json::Value>,
+    pending_inventory: Option<Snapshot>,
     rescan_due: Instant,
     pending_rescan: Option<(ManagementRequest, ChangerRescanSample)>,
     moves: media_move::MoveProgress,
@@ -258,20 +258,33 @@ impl Worker {
             active.inventory_due = Instant::now() + INVENTORY_INTERVAL;
             return Ok(());
         }
-        if active.pending_inventory.is_none() {
-            active.pending_inventory = Some(self.capture_inventory(active, permit)?.observation);
+        if active.pending_inventory.is_none()
+            || active
+                .pending_inventory
+                .as_ref()
+                .and_then(|sample| sample.storage_placements.as_ref())
+                .is_some_and(|placements| {
+                    active.device.changer_inventory_revision()
+                        != Some(placements.inventory_revision)
+                })
+        {
+            active.pending_inventory = Some(self.capture_inventory(active, permit)?);
         } else {
             reservation::verify_holder(&active.device, claim.reservation())?;
         }
-        let value = active
+        let sample = active
             .pending_inventory
             .as_ref()
             .expect("captured inventory");
         tokio::time::timeout_at(
             self.inventory_deadline(permit, claim.round)?,
-            control
-                .catalog
-                .record_changer_inventory(&control.serial, control.route, claim, value),
+            control.catalog.record_changer_inventory_sample(
+                &control.serial,
+                control.route,
+                claim,
+                &sample.observation,
+                sample.storage_placements.as_ref().map(|proof| &proof.slots),
+            ),
         )
         .await
         .map_err(|_| unavailable("机械手库存发布回执超时"))?

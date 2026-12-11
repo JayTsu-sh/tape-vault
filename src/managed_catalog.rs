@@ -54,6 +54,7 @@ pub(crate) use control::reclaim::{
     RetainedLedgerAuthority,
 };
 use control::tape_monitor;
+pub(crate) use control::validate_physical_serial;
 pub use tape_monitor::{
     TapeCapacity, TapeMediaFault, TapeMonitorError, TapeMonitorRecord, TapeMonitorSample,
 };
@@ -65,6 +66,7 @@ mod volume_write_binding;
 pub(crate) use control::management::handoff::drive::{
     DeviceAcquireEvidence, DeviceAcquireWork, DeviceReleaseWork,
 };
+pub(crate) use control::management::shared_ie::SharedIeLayoutIntent;
 pub(crate) use drive_ownership::recall::{
     DriveRecall, RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan, RecallRequest,
     WriteRecall,

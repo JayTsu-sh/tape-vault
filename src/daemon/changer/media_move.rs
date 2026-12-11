@@ -22,10 +22,22 @@ impl Worker {
         let claim = active.claim;
         if let Some((request, observation)) = active.moves.completion.as_ref() {
             reservation::verify_holder(&active.device, claim.reservation())?;
-            catalog
+            let completed = catalog
                 .complete_changer_move(serial, route, claim, request, observation)
-                .await
-                .map_err(super::catalog)?;
+                .await;
+            if let Err(error) = completed {
+                // A policy change can invalidate an in-place Prepared move
+                // before the inventory receipt commits. Moving still needs
+                // its original outcome and inventory for reconciliation.
+                if !matches!(error.domain(), CatalogError::Invalid(_))
+                    || !catalog
+                        .reject_obsolete_prepared_move(serial, route, claim, request)
+                        .await
+                        .map_err(super::catalog)?
+                {
+                    return Err(super::catalog(error));
+                }
+            }
             active.moves.completion = None;
             active.moves.command = None;
             active.pending_inventory = None;
@@ -49,7 +61,12 @@ impl Worker {
         let plan = if let Some(execution) = &job.execution {
             execution.plan.clone()
         } else {
-            match snapshot.plan(request, job.home.as_ref(), job.resources.as_ref()) {
+            match snapshot.plan(
+                request,
+                job.home.as_ref(),
+                job.resources.as_ref(),
+                &job.shared_ie_addresses,
+            ) {
                 Ok(plan) => plan,
                 Err(error) => {
                     self.note_move_failure(active, request, false, error)
@@ -74,6 +91,28 @@ impl Worker {
                 return Ok(true);
             }
             Err(error) => return Err(super::catalog(error)),
+        }
+        if job
+            .execution
+            .as_ref()
+            .is_some_and(|execution| execution.phase == MovePhase::Prepared)
+            && catalog
+                .reject_obsolete_prepared_move(serial, route, claim, request)
+                .await
+                .map_err(super::catalog)?
+        {
+            active.moves.command = None;
+            return Ok(true);
+        }
+        if plan.is_direct_drive_export() {
+            let error = match snapshot.reconcile(&plan) {
+                Ok(true) => unavailable("旧版直出已观察到目标条码，缺少原交接的连续性证明"),
+                Ok(false) => unavailable("旧版直出待核对，保留原检查点和占用"),
+                Err(error) => error,
+            };
+            self.note_move_failure(active, request, true, error).await?;
+            active.moves.command = None;
+            return Ok(true);
         }
         if plan.source.kind == MoveLocationKind::Drive
             && job
@@ -116,6 +155,10 @@ impl Worker {
         {
             return Ok(true);
         }
+        if let Err(error) = snapshot.require_move_capabilities(&plan) {
+            self.note_move_failure(active, request, true, error).await?;
+            return Ok(true);
+        }
         let _activity = permit.begin_device_activity(claim.round)?;
         let command = active
             .moves
@@ -150,6 +193,10 @@ impl Worker {
                 self.note_move_failure(active, request, true, error).await?;
                 return Ok(true);
             }
+        }
+        if let Err(error) = fresh.require_move_capabilities(&plan) {
+            self.note_move_failure(active, request, true, error).await?;
+            return Ok(true);
         }
         Snapshot::enabled(fresh.at(plan.source.address)?, true)?;
         let checked = super::super::executor::operation_guard::Guard::new(&active.device, || {

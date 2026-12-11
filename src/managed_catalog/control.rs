@@ -423,7 +423,7 @@ pub(super) fn validate_barcode(barcode: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_physical_serial(serial: &str) -> Result<()> {
+pub(crate) fn validate_physical_serial(serial: &str) -> Result<()> {
     validate_serial(serial)?;
     if serial.len() > 64
         || !serial

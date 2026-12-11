@@ -41,7 +41,7 @@ ltfsctl -e HOST:7401 -l LIBRARY pool list --logical-library LOGICAL_UUID --json
 
 ## 搬带、分池和介质维护
 
-在逻辑带库内执行 `tape move` 或 `tape assign` 时使用 `--logical-library LOGICAL_UUID`。分池须明确指定所属 pool。移动已分池介质时同样指定该 pool。未分池介质可直接指定逻辑带库和条码。
+在逻辑带库内执行 `tape move` 或 `tape assign` 时使用 `--logical-library LOGICAL_UUID`。分池须明确指定所属 pool。`tape move` 从原归属填入池、卷和修订号，提供 `--pool` 时校验其与当前池一致。未分池介质可直接指定逻辑带库和条码。
 
 ```sh
 ltfsctl -e HOST:7401 -l LIBRARY tape move --logical-library LOGICAL_UUID -L ieslot BARCODE

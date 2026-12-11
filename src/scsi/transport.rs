@@ -40,6 +40,29 @@ pub trait ScsiTransport {
         None
     }
 
+    /// Opaque evidence for the station containing this I/E element. Equal
+    /// proofs exclude operator access and interruptions of station observation
+    /// between samples, including across initiators. Ordinary robot movement
+    /// under the mechanical gate may preserve the proof. A closed-door
+    /// snapshot by itself cannot implement this contract.
+    fn ie_station_continuity(&self, _address: u16) -> Option<[u8; 24]> {
+        None
+    }
+
+    /// Inventory generation that changes on robot movement, operator access,
+    /// and loss of observation. Used to validate a complete inventory sample.
+    fn changer_inventory_revision(&self) -> Option<[u8; 24]> {
+        None
+    }
+
+    /// Opaque generation of the current occupancy of a storage element.
+    /// Vacant elements and devices without continuous evidence return None.
+    /// A departure followed by replacement must invalidate the old generation,
+    /// even when the barcode stays the same.
+    fn storage_placement(&self, _address: u16) -> Option<[u8; 24]> {
+        None
+    }
+
     /// Raft round and opaque permission-object identity checked for every CDB.
     /// The identity is compared only while both borrowed objects are alive.
     fn execution_guard(&self) -> Option<(u64, usize)> {

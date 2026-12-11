@@ -377,7 +377,7 @@ enum TapeCmd {
     Assign(lifecycle::Assign),
     /// 异步证明无引用后解除池归属，不擦除介质
     Unassign(lifecycle::Targets),
-    /// 异步移动介质到 homeslot 或 ieslot
+    /// 移动介质到 homeslot 或 ieslot，默认等待任务结果
     Move(lifecycle::Move),
     /// 将已分配磁带设为离线；返回管理任务号
     Offline(lifecycle::Offline),
@@ -1128,13 +1128,16 @@ fn main() {
             )?,
             Cmd::Tape {
                 cmd: TapeCmd::Move(command),
-            } => lifecycle::move_tape(
-                &tape_rs::client::fdb::FdbClient::new(args.endpoints.clone())?,
-                &mut c,
-                args.library.as_deref(),
-                args.pool.as_deref(),
-                command,
-            )?,
+            } => {
+                lifecycle::validate_move_library_option(std::env::args_os().skip(1))?;
+                lifecycle::move_tape(
+                    &tape_rs::client::fdb::FdbClient::new(args.endpoints.clone())?,
+                    &mut c,
+                    args.library.as_deref(),
+                    args.pool.as_deref(),
+                    command,
+                )?;
+            }
             Cmd::Tape {
                 cmd: TapeCmd::Offline(command),
             } => lifecycle::offline(
@@ -1295,6 +1298,9 @@ mod inventory_cli_tests {
             vec!["tape", "validate", "TAPE00L8", "-l", "LIB", "-p", "archive"],
             vec!["tape", "unassign", "TAPE00L8", "-l", "LIB", "-p", "archive"],
             vec!["tape", "move", "TAPE00L8", "-l", "LIB", "-L", "ieslot"],
+            vec![
+                "tape", "move", "TAPE00L8", "-l", "LIB", "-L", "ieslot", "--async",
+            ],
             vec!["tape", "move", "--request", "original.json"],
             vec![
                 "tape",

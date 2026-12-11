@@ -200,7 +200,7 @@ impl ManagedCatalog {
                         }
                         let active = routing::active_key(serial);
                         let raw = tr.get(&active, false).await?.ok_or(CatalogError::Incomplete)?;
-                        if !matches!(raw[0], routing::HANDOFF_ROUTE_VERSION | routing::DRIVE_ROUTE_VERSION) {
+                        if raw[0] != routing::HANDOFF_ROUTE_VERSION && !routing::is_drive_route(raw[0]) {
                             return Err(CatalogError::Invalid("首次启用逻辑带库须采用受保护的交还路由"));
                         }
                         if release.phase != LibraryHandoffPhase::Released
@@ -209,6 +209,9 @@ impl ManagedCatalog {
                             return Err(CatalogError::Invalid("首次启用逻辑带库须引用当前已完成的原交还"));
                         }
                         management::handoff::require_drained_at(&tr, ns, serial).await?;
+                        if !management::shared_ie::configured_ie_at(&tr, serial).await?.is_empty() {
+                            return Err(CatalogError::Invalid("须先启用逻辑带库，再配置共享 I/E 布局"));
+                        }
                         for &kind in b"lnrpmcE" {
                             let prefix = at(ns, serial, kind);
                             if !read_page(&tr, &prefix, None, 1, false).await?.items.is_empty() {

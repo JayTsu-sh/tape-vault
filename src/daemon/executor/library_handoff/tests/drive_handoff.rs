@@ -344,6 +344,7 @@ impl ScsiTransport for LostReserveReply {
 fn drive_ha_cutover_and_releases_every_device_with_the_original_receipt() {
     use super::drive_replica_write::start_drive;
 
+    let _ = env_logger::builder().is_test(true).try_init();
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -772,6 +773,17 @@ fn drive_ha_cutover_and_releases_every_device_with_the_original_receipt() {
     robot
         .move_medium(map.storage_start + 1, map.dt_start)
         .unwrap();
+    let direct = move_tape("move-loaded-to-ie.json", "CUT002L8", "ieslot", "failed");
+    assert_eq!(direct["result"]["effects"], "not_started");
+    assert!(
+        direct["result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("先归槽")
+    );
+    assert_eq!(move_count.load(Ordering::Acquire), 2);
+    assert_eq!(fault.unloads.load(Ordering::Acquire), 0);
+
     let loaded = move_tape(
         "move-loaded-to-home.json",
         "CUT002L8",
@@ -849,6 +861,26 @@ fn drive_ha_cutover_and_releases_every_device_with_the_original_receipt() {
         validated["result"]["result"]["validation"]["scope"],
         "label_and_index"
     );
+    let online_export = root.join("online-export.json");
+    client
+        .prepare_management(
+            &serial,
+            ManagementIntent::TapeMove {
+                barcode: assigned_barcode.into(),
+                destination: "ieslot".into(),
+                pool_selector: None,
+            },
+        )
+        .unwrap()
+        .save_new(&online_export)
+        .unwrap();
+    let moves_before = move_count.load(Ordering::Acquire);
+    let unloads_before = fault.unloads.load(Ordering::Acquire);
+    let refused = client.submit_management(&online_export).unwrap_err();
+    assert!(refused.to_string().contains("离线"), "{refused}");
+    assert_eq!(move_count.load(Ordering::Acquire), moves_before);
+    assert_eq!(fault.unloads.load(Ordering::Acquire), unloads_before);
+
     maintain("split-offline.json", "tape", Some(json!({"online":false})));
     let online = maintain("split-online.json", "media-online", None);
     assert_eq!(online["result"]["result"]["validation"]["generation"], 1);

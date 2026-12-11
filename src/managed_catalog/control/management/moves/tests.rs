@@ -284,3 +284,122 @@ async fn media_move_journal_keeps_original_plan_and_gate_until_confirmed() {
             .is_none()
     );
 }
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；验证旧版直出检查点升级，无硬件操作"]
+async fn legacy_drive_export_closes_only_without_a_command_intent() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let c = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let ns = Uuid::new_v4();
+    let serial = format!("OLD-MOVE-{ns}");
+    let challenge = Uuid::new_v4();
+    let replies: Vec<_> = (1..=3)
+        .map(|node| {
+            json!({"version":1,"library_serial":serial,"challenge":challenge,
+            "node_id":node,"term":7,"leader":2,"role":if node==2 {"Leader"} else {"Follower"},
+            "members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,
+            "applied_index":92,"executor_absent":true,"catalog_pending":false,
+            "shutting_down":false,"catalog_empty":true,"devices":[serial,"SIMDRV0000"]})
+        })
+        .collect();
+    let proof =
+        crate::managed_catalog::verify_native_barriers(&serial, challenge, &replies).unwrap();
+    let route = c.initialize_native_drive_library(ns, &proof).await.unwrap();
+    let claim = DeviceClaim {
+        node: 2,
+        round: 100,
+    };
+    c.begin_recall_changer(
+        &serial,
+        route,
+        claim,
+        &crate::scsi::reservation::PrStatus {
+            generation: 0,
+            keys: Vec::new(),
+            holder: None,
+        },
+    )
+    .await
+    .unwrap();
+    c.confirm_recall_changer(&serial, route, claim)
+        .await
+        .unwrap();
+
+    let mut original_plan = plan();
+    original_plan.source = MoveLocation {
+        address: 1,
+        kind: MoveLocationKind::Drive,
+        drive_serial: Some("SIMDRV0000".into()),
+    };
+    for phase in [MovePhase::Prepared, MovePhase::Moving] {
+        let original_request = request(ns, &serial, "ieslot");
+        let mut task = c
+            .admit_changer_move(&serial, route, &original_request)
+            .await
+            .unwrap();
+        assert_eq!(task["status"], "queued");
+        // Restore the v1 checkpoint a previous daemon could have written.
+        let tr = c.db.create_trx().unwrap();
+        task["status"] = json!("running");
+        task["owner_epoch"] = json!(claim.round);
+        let execution = MoveExecution {
+            version: 1,
+            plan: original_plan.clone(),
+            phase,
+            error: None,
+            command: (phase == MovePhase::Moving).then(Uuid::new_v4),
+            unload: None,
+        };
+        save(&tr, &original_request, &mut task, &execution)
+            .await
+            .unwrap();
+        tr.set(
+            &native_device::library_gate(ns, &serial),
+            &encode(&json!({"version":1,
+            "epoch":original_request.epoch(),"operation":original_request.operation(),
+            "fingerprint":original_request.fingerprint()})),
+        );
+        if phase == MovePhase::Prepared {
+            tr.set(&home_key(ns, &serial, &original_plan.barcode), &encode(&json!({"version":1,
+                "epoch":original_request.epoch(),"operation":original_request.operation(),"address":1001})));
+        }
+        tr.commit().await.unwrap();
+
+        let rejected = c
+            .reject_obsolete_prepared_move(&serial, route, claim, &original_request)
+            .await
+            .unwrap();
+        assert_eq!(rejected, phase == MovePhase::Prepared);
+        let replay = c
+            .admit_changer_move(&serial, route, &original_request)
+            .await
+            .unwrap();
+        let tr = c.db.create_trx().unwrap();
+        if phase == MovePhase::Prepared {
+            assert_eq!(replay["status"], "failed");
+            assert_eq!(replay["result"]["effects"], "not_started");
+            assert!(pending_at(&tr, ns, &serial).await.unwrap().is_none());
+            assert_eq!(
+                home_at(&tr, ns, &serial, &original_plan.barcode)
+                    .await
+                    .unwrap(),
+                Some(original_plan.clone())
+            );
+        } else {
+            assert_eq!(replay, task);
+            assert_eq!(pending_at(&tr, ns, &serial).await.unwrap(), Some(task));
+            assert!(
+                c.require_changer_move_command(
+                    &serial,
+                    route,
+                    claim,
+                    &original_request,
+                    execution.command.unwrap()
+                )
+                .await
+                .is_err()
+            );
+        }
+    }
+}

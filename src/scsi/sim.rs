@@ -189,7 +189,12 @@ struct LibState {
     serial: String,
     cartridges: BTreeMap<String, SimCartridge>,
     storage: Vec<Option<String>>,
+    storage_revisions: Vec<Option<u64>>,
     ie: Vec<Option<String>>,
+    ie_operator_inserted: Vec<bool>,
+    ie_station_open: bool,
+    ie_station_locked: bool,
+    ie_station_revision: Option<u64>,
     drives: Vec<DriveState>,
 }
 
@@ -204,6 +209,23 @@ enum ElemRef {
 impl LibState {
     fn invalidate_change_evidence(&mut self) {
         self.change_revision = self.change_revision.and_then(|v| v.checked_add(1));
+    }
+
+    fn invalidate_ie_station_continuity(&mut self) {
+        self.ie_station_locked = false;
+        self.ie_station_revision = self.ie_station_revision.and_then(|v| v.checked_add(1));
+    }
+
+    fn invalidate_changer_evidence(&mut self) {
+        self.invalidate_ie_station_continuity();
+        for revision in &mut self.storage_revisions {
+            *revision = revision.and_then(|v| v.checked_add(1));
+        }
+    }
+
+    fn replace_storage(&mut self, slot: usize, value: Option<String>) {
+        self.storage[slot] = value;
+        self.storage_revisions[slot] = self.storage_revisions[slot].and_then(|v| v.checked_add(1));
     }
 
     fn resolve(&self, addr: u16) -> Option<ElemRef> {
@@ -269,6 +291,20 @@ pub struct SimLibrary {
     state: Arc<Mutex<LibState>>,
 }
 
+pub struct SimIeInterlock {
+    state: Arc<Mutex<LibState>>,
+    revision: u64,
+}
+
+impl Drop for SimIeInterlock {
+    fn drop(&mut self) {
+        let mut state = lock(&self.state);
+        if state.ie_station_revision == Some(self.revision) {
+            state.invalidate_ie_station_continuity();
+        }
+    }
+}
+
 fn lock(m: &Mutex<LibState>) -> MutexGuard<'_, LibState> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -319,7 +355,12 @@ impl SimLibrary {
                 serial: "SIMLIB0000000001".to_string(),
                 cartridges: BTreeMap::new(),
                 storage: vec![None; storage_slots],
+                storage_revisions: vec![Some(0); storage_slots],
                 ie: vec![None; ie_slots],
+                ie_operator_inserted: vec![false; ie_slots],
+                ie_station_open: false,
+                ie_station_locked: false,
+                ie_station_revision: Some(0),
                 drives,
             })),
         }
@@ -351,7 +392,7 @@ impl SimLibrary {
         }
         let bc = cart.barcode.clone();
         st.cartridges.insert(bc.clone(), cart);
-        st.storage[slot] = Some(bc);
+        st.replace_storage(slot, Some(bc));
         Ok(())
     }
 
@@ -374,11 +415,21 @@ impl SimLibrary {
                 reason: format!("驱动器 {} 已有介质", drive),
             });
         }
-        let LibState { storage, ie, .. } = &mut *st;
-        for s in storage.iter_mut().chain(ie.iter_mut()) {
-            if s.as_deref() == Some(barcode) {
-                *s = None;
-            }
+        if let Some(slot) = st
+            .storage
+            .iter()
+            .position(|item| item.as_deref() == Some(barcode))
+        {
+            st.replace_storage(slot, None);
+        }
+        if let Some(slot) = st
+            .ie
+            .iter()
+            .position(|item| item.as_deref() == Some(barcode))
+        {
+            st.ie[slot] = None;
+            st.ie_operator_inserted[slot] = false;
+            st.invalidate_ie_station_continuity();
         }
         let d = &mut st.drives[drive];
         d.cartridge = Some(barcode.to_string());
@@ -404,6 +455,79 @@ impl SimLibrary {
 
     pub fn changer(&self) -> SimTransport {
         self.changer_as(0)
+    }
+
+    /// Acquire the simulator's one interlock for all its I/E elements.
+    pub fn lock_ie_station(&self) -> Result<SimIeInterlock> {
+        let mut state = lock(&self.state);
+        let revision = state
+            .ie_station_revision
+            .filter(|_| !state.ie.is_empty() && !state.ie_station_open && !state.ie_station_locked)
+            .ok_or_else(|| TapeError::Refused {
+                reason: "模拟 I/E 站互锁不可用".into(),
+            })?;
+        state.ie_station_locked = true;
+        Ok(SimIeInterlock {
+            state: self.state.clone(),
+            revision,
+        })
+    }
+
+    /// All I/E elements of the simulator share one operator door.
+    pub fn set_ie_station_open(&self, open: bool) -> Result<()> {
+        let mut state = lock(&self.state);
+        if open && state.ie_station_locked {
+            return Err(TapeError::Refused {
+                reason: "模拟 I/E 站已锁定".into(),
+            });
+        }
+        if state.ie_station_open != open {
+            state.ie_station_open = open;
+            state.invalidate_ie_station_continuity();
+            state.invalidate_change_evidence();
+        }
+        Ok(())
+    }
+
+    /// Take a cartridge out through the open station door. The slot is zero-based.
+    pub fn remove_from_ie(&self, slot: usize) -> Result<SimCartridge> {
+        let mut state = lock(&self.state);
+        let refused = || TapeError::Refused {
+            reason: "模拟 I/E 槽不可取带".into(),
+        };
+        if !state.ie_station_open {
+            return Err(refused());
+        }
+        let barcode = state
+            .ie
+            .get(slot)
+            .and_then(Option::as_ref)
+            .ok_or_else(refused)?
+            .clone();
+        let cartridge = state.cartridges.remove(&barcode).ok_or_else(refused)?;
+        state.ie[slot] = None;
+        state.ie_operator_inserted[slot] = false;
+        state.invalidate_change_evidence();
+        Ok(cartridge)
+    }
+
+    /// Put a cartridge into a vacant I/E slot through the open station door.
+    pub fn insert_into_ie(&self, cartridge: SimCartridge, slot: usize) -> Result<()> {
+        let mut state = lock(&self.state);
+        if !state.ie_station_open
+            || !matches!(state.ie.get(slot), Some(None))
+            || state.cartridges.contains_key(&cartridge.barcode)
+        {
+            return Err(TapeError::Refused {
+                reason: "模拟 I/E 槽不可放带或条码重复".into(),
+            });
+        }
+        let barcode = cartridge.barcode.clone();
+        state.cartridges.insert(barcode.clone(), cartridge);
+        state.ie[slot] = Some(barcode);
+        state.ie_operator_inserted[slot] = true;
+        state.invalidate_change_evidence();
+        Ok(())
     }
 
     /// 显式启用换带器 PR 模型；默认仍模拟不支持 PR 的旧设备。
@@ -466,6 +590,7 @@ impl SimLibrary {
     pub fn power_cut(&self) {
         let mut st = lock(&self.state);
         st.invalidate_change_evidence();
+        st.invalidate_changer_evidence();
         for i in 0..st.drives.len() {
             let d = st.drives[i].clone();
             if let Some(bc) = d.cartridge
@@ -612,7 +737,17 @@ impl SimTransport {
                         | FaultAction::CheckCondition { sense_key: 6, .. }
                 )
             {
-                lock(&self.lib).invalidate_change_evidence();
+                let mut state = lock(&self.lib);
+                state.invalidate_change_evidence();
+                if matches!(self.target, Target::Changer)
+                    && matches!(
+                        &action,
+                        FaultAction::HostError(_)
+                            | FaultAction::CheckCondition { sense_key: 6, .. }
+                    )
+                {
+                    state.invalidate_changer_evidence();
+                }
             }
             return match action {
                 FaultAction::CheckCondition {
@@ -660,6 +795,46 @@ impl SimTransport {
 }
 
 impl ScsiTransport for SimTransport {
+    fn changer_inventory_revision(&self) -> Option<[u8; 24]> {
+        if !matches!(self.target, Target::Changer) {
+            return None;
+        }
+        let state = lock(&self.lib);
+        let mut proof = [0; 24];
+        proof[..16].copy_from_slice(&state.change_scope);
+        proof[16..].copy_from_slice(&state.change_revision?.to_be_bytes());
+        Some(proof)
+    }
+
+    fn storage_placement(&self, address: u16) -> Option<[u8; 24]> {
+        let state = lock(&self.lib);
+        let Some(ElemRef::Storage(slot)) = state.resolve(address) else {
+            return None;
+        };
+        if !matches!(self.target, Target::Changer) || state.storage[slot].is_none() {
+            return None;
+        }
+        let mut proof = [0; 24];
+        proof[..16].copy_from_slice(&state.change_scope);
+        proof[16..].copy_from_slice(&state.storage_revisions[slot]?.to_be_bytes());
+        Some(proof)
+    }
+
+    fn ie_station_continuity(&self, address: u16) -> Option<[u8; 24]> {
+        let state = lock(&self.lib);
+        if !matches!(self.target, Target::Changer)
+            || !matches!(state.resolve(address), Some(ElemRef::Ie(_)))
+            || state.ie_station_open
+            || !state.ie_station_locked
+        {
+            return None;
+        }
+        let mut proof = [0; 24];
+        proof[..16].copy_from_slice(&state.change_scope);
+        proof[16..].copy_from_slice(&state.ie_station_revision?.to_be_bytes());
+        Some(proof)
+    }
+
     fn medium_change_token(&self) -> Option<[u8; 32]> {
         let st = lock(&self.lib);
         let Target::Drive(drive) = self.target else {
@@ -909,6 +1084,11 @@ fn changer_command(st: &mut LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
             if matches!(s, ElemRef::Transport) || matches!(d, ElemRef::Transport) {
                 return illegal_request();
             }
+            if st.ie_station_open && (matches!(s, ElemRef::Ie(_)) || matches!(d, ElemRef::Ie(_))) {
+                return Err(TapeError::Refused {
+                    reason: "模拟 I/E 站门已打开".into(),
+                });
+            }
             let Some(bc) = st.slot_mut(s).and_then(|x| x.clone()) else {
                 // 源为空
                 return check(SENSE_KEY_ILLEGAL_REQUEST, 0x3B, 0x0E);
@@ -923,8 +1103,16 @@ fn changer_command(st: &mut LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
                 st.drives[i].pos = 0;
                 st.drives[i].partition = 0;
             }
-            *st.slot_mut(s).unwrap() = None;
-            *st.slot_mut(d).unwrap() = Some(bc);
+            for (element, value) in [(s, None), (d, Some(bc))] {
+                if let ElemRef::Storage(slot) = element {
+                    st.replace_storage(slot, value);
+                } else {
+                    *st.slot_mut(element).unwrap() = value;
+                    if let ElemRef::Ie(slot) = element {
+                        st.ie_operator_inserted[slot] = false;
+                    }
+                }
+            }
             if let ElemRef::Drive(i) = d {
                 st.drives[i].loaded = !st.quirks.changer_leaves_drive_unthreaded;
                 st.drives[i].source_address = Some(src);
@@ -1006,8 +1194,17 @@ fn read_element_status(st: &LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
             let mut d = vec![0u8; desc_len as usize];
             d[0..2].copy_from_slice(&addr.to_be_bytes());
             d[2] = if bc.is_some() { 0x01 } else { 0x00 };
+            if *t == 3 {
+                d[2] |= 0x30;
+                if st.ie_operator_inserted[(*addr - IE_START) as usize] {
+                    d[2] |= 0x02;
+                }
+            }
             // 已穿带的驱动不允许机械手访问；UNLOAD 后才可移出。
-            if *t != 1 && (*t != 4 || !st.drives[(*addr - DT_START) as usize].loaded) {
+            if *t != 1
+                && (*t != 4 || !st.drives[(*addr - DT_START) as usize].loaded)
+                && (*t != 3 || !st.ie_station_open)
+            {
                 d[2] |= 0x08;
             }
             d[9] = bc
@@ -1682,6 +1879,98 @@ fn drive_media_command(
 mod tests {
     use super::*;
     use crate::scsi::cdb;
+
+    #[test]
+    fn storage_placement_expires_after_same_barcode_returns() {
+        use crate::changer::commands::MediumChanger;
+
+        let library = SimLibrary::new(0, 3, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("T00001L8", 1 << 20), 0)
+            .unwrap();
+        library
+            .insert_cartridge(SimCartridge::blank("T00002L8", 1 << 20), 2)
+            .unwrap();
+        let device = library.changer();
+        let original = device.storage_placement(STORAGE_START).unwrap();
+        let unrelated = device.storage_placement(STORAGE_START + 2).unwrap();
+        let mut changer = MediumChanger::new(&device);
+        changer.load_address_map().unwrap();
+        changer
+            .move_medium(STORAGE_START, STORAGE_START + 1)
+            .unwrap();
+        assert_eq!(device.storage_placement(STORAGE_START), None);
+        changer
+            .move_medium(STORAGE_START + 1, STORAGE_START)
+            .unwrap();
+        assert_ne!(device.storage_placement(STORAGE_START), Some(original));
+        assert_eq!(device.storage_placement(STORAGE_START + 2), Some(unrelated));
+    }
+
+    #[test]
+    fn ie_continuity_survives_robot_motion_but_expires_when_opened() {
+        use crate::changer::commands::MediumChanger;
+
+        let library = SimLibrary::new(0, 1, 2);
+        library
+            .insert_cartridge(SimCartridge::blank("T00001L8", 1 << 20), 0)
+            .unwrap();
+        let device = library.changer_as(1);
+        let successor = library.changer_as(2);
+        let mut changer = MediumChanger::new(&device);
+        changer.load_address_map().unwrap();
+        assert_eq!(device.ie_station_continuity(IE_START), None);
+        let interlock = library.lock_ie_station().unwrap();
+        let before = device.ie_station_continuity(IE_START).unwrap();
+        let inventory = device.changer_inventory_revision().unwrap();
+        assert_eq!(successor.ie_station_continuity(IE_START + 1), Some(before));
+        changer.move_medium(STORAGE_START, IE_START).unwrap();
+        assert_eq!(device.ie_station_continuity(IE_START), Some(before));
+        assert_ne!(successor.changer_inventory_revision(), Some(inventory));
+
+        assert!(library.set_ie_station_open(true).is_err());
+        assert!(library.lock_ie_station().is_err());
+        drop(interlock);
+        library.set_ie_station_open(true).unwrap();
+        assert_eq!(device.ie_station_continuity(IE_START), None);
+        assert!(changer.move_medium(IE_START, STORAGE_START).is_err());
+        assert_eq!(
+            changer
+                .read_all_status()
+                .unwrap()
+                .iter()
+                .find(|row| row.address == IE_START)
+                .unwrap()
+                .accessible,
+            Some(false)
+        );
+        library.set_ie_station_open(false).unwrap();
+        let previous_interlock = library.lock_ie_station().unwrap();
+        let after = successor.ie_station_continuity(IE_START).unwrap();
+        assert_ne!(before, after);
+        device.inject(Fault {
+            opcode: opcode::READ_ELEMENT_STATUS,
+            action: FaultAction::CheckCondition {
+                sense_key: 6,
+                asc: 0x29,
+                ascq: 0,
+            },
+            after: 0,
+            remaining: 1,
+        });
+        // READ ELEMENT STATUS retries the reset, but evidence from before it expires.
+        changer.read_all_status().unwrap();
+        assert_eq!(successor.ie_station_continuity(IE_START), None);
+        let successor_interlock = library.lock_ie_station().unwrap();
+        let after_reset = successor.ie_station_continuity(IE_START).unwrap();
+        assert_ne!(after_reset, after);
+        drop(previous_interlock);
+        assert_eq!(successor.ie_station_continuity(IE_START), Some(after_reset));
+        library.power_cut();
+        assert_eq!(successor.ie_station_continuity(IE_START), None);
+        drop(successor_interlock);
+        assert_eq!(device.ie_station_continuity(STORAGE_START), None);
+    }
 
     fn one_drive() -> (SimLibrary, SimTransport) {
         let lib = SimLibrary::new(1, 2, 1);

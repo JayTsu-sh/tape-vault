@@ -130,6 +130,20 @@ impl MovePlan {
         }
         Ok(())
     }
+    pub(crate) fn is_direct_drive_export(&self) -> bool {
+        self.source.kind == MoveLocationKind::Drive
+            && self.destination.kind == MoveLocationKind::ImportExport
+    }
+
+    pub(super) fn require_allowed_command(&self) -> Result<()> {
+        if self.is_direct_drive_export() {
+            return Err(CatalogError::Invalid(
+                crate::library::DRIVE_EXPORT_REQUIRES_HOME,
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn matches(&self, request: &ManagementRequest) -> Result<()> {
         self.validate()?;
         let change = &request.value()["change"];

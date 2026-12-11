@@ -252,6 +252,7 @@ impl Drop for ScratchCopy {
     }
 }
 
+#[derive(Clone)]
 pub struct FdbClient {
     transport: Client,
     logical_library: Option<String>,

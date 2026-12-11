@@ -141,6 +141,24 @@ fn ie_roundtrip_requires_offline_and_preserves_assignment_and_home() {
 }
 
 #[test]
+fn offline_tape_in_drive_must_return_home_before_export() {
+    let f = Fixture::new();
+    let mut lib = f.open();
+    lib.assign("pool", "LIB001L8").unwrap();
+    lib.tape_offline("LIB001L8", "export test").unwrap();
+    f.sim.load_into_drive("LIB001L8", 0).unwrap();
+    let changer_before = f.changer.command_log().len();
+    let drive_before = f.drive.command_log().len();
+
+    let error = lib.tape_move("LIB001L8", "ieslot").unwrap_err();
+    assert!(error.to_string().contains("先归槽"));
+    assert_eq!(f.sim.loaded_barcode(0).as_deref(), Some("LIB001L8"));
+    assert!(!f.changer.command_log()[changer_before..].contains(&0xa5));
+    assert!(!f.drive.command_log()[drive_before..].contains(&0x1b));
+    lib.close().unwrap();
+}
+
+#[test]
 fn misplaced_target_and_full_ie_do_not_trigger_move_or_unload_another_volume() {
     let f = Fixture::new();
     let mut lib = f.formatted();

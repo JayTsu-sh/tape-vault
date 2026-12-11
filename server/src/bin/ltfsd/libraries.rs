@@ -364,6 +364,14 @@ pub(super) fn run_libraries(
                 client_addrs.clone(),
             )?;
         } else if let Some(mode) = drive_service {
+            if let Some(path) = &args.shared_ie_gateway_config {
+                use tape_rs::daemon::http::shared_ie_gateway;
+                shared_ie_gateway::serve(
+                    shared_ie_gateway::SharedIeGatewayConfig::load(path)?,
+                    mode.catalog.clone(),
+                    mode.routes.clone(),
+                )?;
+            }
             let cluster = args
                 .fdb_cluster_file
                 .as_ref()

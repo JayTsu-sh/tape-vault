@@ -1727,7 +1727,7 @@ Options:
 ## ltfsctl tape move
 
 ```text
-异步移动介质到 homeslot 或 ieslot
+移动介质到 homeslot 或 ieslot，默认等待任务结果
 
 Usage: ltfsctl tape move [OPTIONS] [BARCODES]...
 
@@ -1739,6 +1739,7 @@ Options:
   -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
       --request <REQUEST>                  单盘原请求文件，或多盘新请求目录
   -L, --location <LOCATION>                目的位置；已分池卷出库前须 offline [possible values: homeslot, ieslot]
+      --async                              持久受理后立即返回任务号
   -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -h, --help                               Print help
 ```

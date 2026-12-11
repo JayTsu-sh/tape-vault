@@ -234,7 +234,10 @@ impl ManagedCatalog {
                         else {
                             return Ok(false);
                         };
-                        assignment_at(&tr, ns, serial, &request).await?;
+                        if execution.plan.is_direct_drive_export() {
+                            return Ok(false);
+                        }
+                        require_command_assignment_at(&tr, ns, serial, &request).await?;
                         require_move_scope(&tr, ns, serial, &request, &execution.plan).await?;
                         if execution.phase == MovePhase::Unloading {
                             let same = execution.unload.is_some_and(|step| {

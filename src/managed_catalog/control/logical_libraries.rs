@@ -8,7 +8,7 @@ use crate::logical_library::{
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod reconciliation;
 pub(super) use reconciliation::{reconcile_after_acquire, require_acquire_reconciliation};
@@ -54,7 +54,7 @@ async fn logical_business_enabled_at(tr: &Transaction, serial: &str) -> Result<b
     let active = routing::decode_active(&route)?;
     match route[0] {
         routing::LOGICAL_ROUTE_VERSION => Ok(true),
-        routing::DRIVE_ROUTE_VERSION => {
+        mode if routing::is_drive_route(mode) => {
             requests::prefix_has_rows(tr, &at(active.route.namespace, serial, b'E')).await
         }
         _ => Ok(false),
@@ -185,6 +185,65 @@ pub(in crate::managed_catalog) async fn require_library_at(
     Ok(())
 }
 
+pub(in crate::managed_catalog) async fn transfer_ie_slots_to_shared(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    addresses: impl Iterator<Item = u16>,
+) -> Result<()> {
+    let prefix = at(ns, serial, b'r');
+    let mut released = BTreeMap::<Uuid, BTreeSet<u16>>::new();
+    for address in addresses {
+        let key = slot_key(&prefix, b'i', address);
+        if let Some(raw) = tr.get(&key, false).await? {
+            released
+                .entry(uuid_from(&raw)?)
+                .or_default()
+                .insert(address);
+            tr.clear(&key);
+        }
+    }
+    for (library, slots) in released {
+        let key = by_id(at(ns, serial, b'l'), library);
+        let raw = tr
+            .get(&key, false)
+            .await?
+            .ok_or(CatalogError::Corrupt("共享 I/E 原独占库不存在"))?;
+        let mut record = decode(library, &raw)?;
+        if slots
+            .iter()
+            .any(|address| !record.resources.ie_slots.contains(address))
+        {
+            return Err(CatalogError::Corrupt("共享 I/E 原独占索引不符"));
+        }
+        record
+            .resources
+            .ie_slots
+            .retain(|address| !slots.contains(address));
+        record.normalize().map_err(CatalogError::Invalid)?;
+        let revision = revision_at(tr, ns, serial, library)
+            .await?
+            .checked_add(1)
+            .ok_or(CatalogError::Invalid("逻辑带库修订号超限"))?;
+        let encoded = serde_json::to_vec(&record).expect("logical library serializes");
+        tr.set(&key, &encoded);
+        tr.set(
+            &by_id(at(ns, serial, b'v'), library),
+            &revision.to_be_bytes(),
+        );
+    }
+    Ok(())
+}
+
+pub(in crate::managed_catalog) async fn require_shared_ie_original_layout(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    observation: &Value,
+) -> Result<()> {
+    reconciliation::establish_layout(tr, ns, serial, observation).await
+}
+
 pub(super) async fn require_pool_scope_at(
     tr: &Transaction,
     ns: Uuid,
@@ -264,13 +323,21 @@ pub(super) async fn require_mechanical_locations(
             .and_then(|id| Uuid::parse_str(id).ok())
     });
     if let Some(home) = home {
-        selected_pool::require_home_available(tr, ns, serial, home, own_pool).await?;
+        tokio::try_join!(
+            management::shared_ie::require_unreserved_storage_at(tr, serial, home),
+            selected_pool::require_home_available(tr, ns, serial, home, own_pool),
+        )?;
         keys.push(slot_key(&prefix, b's', home));
     }
     for location in locations {
-        if location.kind == MoveLocationKind::Storage {
-            selected_pool::require_home_available(tr, ns, serial, location.address, own_pool)
-                .await?;
+        if location.kind == MoveLocationKind::ImportExport {
+            management::shared_ie::require_exclusive_ie_at(tr, serial, location.address).await?;
+        }
+        if location.kind == MoveLocationKind::Storage && Some(location.address) != home {
+            tokio::try_join!(
+                management::shared_ie::require_unreserved_storage_at(tr, serial, location.address),
+                selected_pool::require_home_available(tr, ns, serial, location.address, own_pool),
+            )?;
         }
         keys.push(match location.kind {
             MoveLocationKind::Storage => slot_key(&prefix, b's', location.address),
@@ -403,6 +470,7 @@ pub(in crate::managed_catalog) fn note_mechanical_observation_stale(
     ns: Uuid,
     serial: &str,
 ) {
+    library_observations::invalidate_storage_placements(tr, ns, serial);
     tr.set(
         &at(ns, serial, b't'),
         crate::ltfs::label::ltfs_time_now().as_bytes(),
@@ -936,6 +1004,10 @@ impl ManagedCatalog {
                                 return Ok(Creation::InventoryUnavailable);
                             };
                             ensure_subset(&request.resources, physical)?;
+                            for &slot in &request.resources.ie_slots {
+                                management::shared_ie::require_exclusive_ie_at(&tr, serial, slot)
+                                    .await?;
+                            }
                             require_resources_available(
                                 &tr,
                                 ns,
@@ -1059,6 +1131,7 @@ impl ManagedCatalog {
             .iter()
             .flat_map(|r| resource_keys(&resource_prefix, &r.resources))
             .collect::<BTreeSet<_>>();
+        let shared = management::shared_ie::configured_ie_at(&tr, serial).await?;
         let available = inventory.resources.clone().map(|mut resources| {
             resources
                 .drives
@@ -1069,6 +1142,9 @@ impl ManagedCatalog {
             ] {
                 slots.retain(|&addr| !allocated.contains(&slot_key(&resource_prefix, kind, addr)));
             }
+            resources
+                .ie_slots
+                .retain(|addr| shared.binary_search(addr).is_err());
             resources
         });
         let mut items = Vec::with_capacity(records.len());
@@ -1106,6 +1182,12 @@ async fn require_resources_available(
     logical: Uuid,
     resources: &[&LogicalLibraryResources],
 ) -> Result<()> {
+    for &slot in resources
+        .iter()
+        .flat_map(|resource| &resource.storage_slots)
+    {
+        management::shared_ie::require_unreserved_storage_at(tr, serial, slot).await?;
+    }
     if selected_pool::pending_in_scope(tr, ns, serial, logical).await? {
         return Err(CatalogError::PoolBusy);
     }
@@ -1267,6 +1349,9 @@ impl ManagedCatalog {
                     let added = replacement.as_ref()
                         .map(|next| next.resources.removed_by(Some(&old.resources)))
                         .unwrap_or_default();
+                    for &slot in &added.ie_slots {
+                        management::shared_ie::require_exclusive_ie_at(&tr, serial, slot).await?;
+                    }
                     require_resources_available(&tr, ns, serial, id, &[&removed, &added]).await?;
                     if !resources_idle(&tr, ns, serial, &inventory, &removed).await? {
                         return Ok(Change::Conflict("待释放资源仍有介质占用或 home 引用"));

@@ -1,11 +1,14 @@
-//! Durable operational device requests. Submission never waits for tape work.
+//! Durable operational device requests.
 use clap::Args;
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use tape_rs::client::{
-    Client,
+    Client, ClientError,
     fdb::{FdbClient, PreparedManagementRequest},
 };
+use tape_rs::management_task_id::ManagementTaskId;
 use uuid::Uuid;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -52,6 +55,9 @@ pub struct Move {
     /// 目的位置；已分池卷出库前须 offline
     #[arg(short='L',long,value_parser=["homeslot","ieslot"])]
     location: Option<String>,
+    /// 持久受理后立即返回任务号
+    #[arg(long = "async")]
+    asynchronous: bool,
 }
 #[derive(Args)]
 pub struct Offline {
@@ -87,6 +93,7 @@ enum Action {
     },
     Move {
         location: Option<String>,
+        asynchronous: bool,
     },
     Unassign,
     Validate,
@@ -125,6 +132,16 @@ impl Action {
                 | Self::Policy { patch: Some(_) }
         )
     }
+
+    fn waits_for_completion(&self) -> bool {
+        matches!(
+            self,
+            Self::Move {
+                asynchronous: false,
+                ..
+            }
+        )
+    }
 }
 fn submitted(client: &FdbClient, path: &std::path::Path) -> Result<Value> {
     let task = client.submit_management_saved(path)?;
@@ -150,32 +167,80 @@ fn paths(request: Option<PathBuf>, count: usize) -> Result<(PathBuf, bool)> {
         .create(&path)?;
     Ok((path, true))
 }
-fn submit_all(client: &FdbClient, requests: Vec<PathBuf>) -> Result<()> {
-    let mut failed = false;
-    let mut results = Vec::new();
+fn wait_for_moves(client: &FdbClient, results: &mut [Value], budget: Duration) -> Result<()> {
+    let deadline = Instant::now() + budget;
+    loop {
+        let mut pending = false;
+        for result in results.iter_mut().filter(|result| {
+            result["wait_error"].is_null()
+                && matches!(
+                    result["task"]["status"].as_str(),
+                    Some("queued" | "running")
+                )
+        }) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                result["wait_error"] = json!("wait_timeout");
+                continue;
+            }
+            let id = ManagementTaskId::from_receipt(&result["task"])?;
+            let rpc_timeout = remaining.min(Duration::from_secs(3));
+            match client
+                .clone()
+                .with_timeouts(rpc_timeout, rpc_timeout)
+                .management_task_by_id(&id)
+            {
+                Ok(Some(task)) if task["fingerprint"] == result["task"]["fingerprint"] => {
+                    pending |= matches!(task["status"].as_str(), Some("queued" | "running"));
+                    result["task"] = task;
+                }
+                Ok(Some(_)) => result["wait_error"] = json!("任务回执与原请求指纹不符"),
+                Err(ClientError::NoLeader(_)) => pending = true,
+                Ok(None) => result["wait_error"] = json!("未找到已受理任务的回执"),
+                Err(error) => result["wait_error"] = json!(error.to_string()),
+            }
+        }
+        if !pending {
+            return Ok(());
+        }
+        std::thread::sleep(
+            Duration::from_secs(1).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+}
+
+fn submit_all(client: &FdbClient, requests: Vec<PathBuf>, wait: bool) -> Result<()> {
+    let mut results = Vec::with_capacity(requests.len());
     for path in requests {
         match submitted(client, &path) {
-            Ok(result) => {
-                failed |= matches!(
-                    result["task"]["status"].as_str(),
-                    Some("failed" | "cancelled")
-                );
-                results.push(result);
-            }
+            Ok(result) => results.push(result),
             Err(error) => {
-                failed = true;
                 results.push(json!({"request_file":path,"error":error.to_string()}));
             }
         }
     }
+    if wait {
+        wait_for_moves(client, &mut results, Duration::from_secs(900))?;
+    }
+    let failed = results.iter().any(|result| {
+        !result["error"].is_null()
+            || !result["wait_error"].is_null()
+            || matches!(
+                result["task"]["status"].as_str(),
+                Some("failed" | "cancelled")
+            )
+    });
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({"requests":results}))?
     );
     if failed {
-        return Err(
-            "部分任务失败或受理结果未定；保留原请求并查询 task show，不生成新请求代替".into(),
-        );
+        let detail = if wait {
+            "部分任务失败、等待超时或结果待核对；保留原请求并使用 task show 查询"
+        } else {
+            "部分任务失败或受理结果未定；保留原请求并查询 task show，不生成新请求代替"
+        };
+        return Err(detail.into());
     }
     Ok(())
 }
@@ -207,7 +272,7 @@ fn run(
         {
             return Err("原任务类型、带库或池与选择不符".into());
         }
-        return submit_all(client, vec![path]);
+        return submit_all(client, vec![path], action.waits_for_completion());
     }
     if targets
         .barcodes
@@ -283,8 +348,11 @@ fn run(
                     }
                     json!({"kind":action.kind(),"pool":null,"barcode":barcode,"volume":null,"revision":null,"destination":location.as_deref().unwrap()})
                 } else {
-                    if pool.map(|id| id.to_string()).as_deref() != assignment["pool"].as_str() {
-                        return Err("已分池磁带须显式选择其所属 --pool".into());
+                    if pool.is_some_and(|id| assignment["pool"] != id.to_string()) {
+                        return Err("指定的 --pool 与磁带当前归属不符".into());
+                    }
+                    if assignment["volume"].is_null() {
+                        return Err("已分池磁带尚未绑定卷身份，不能准备搬带请求".into());
                     }
                     json!({"kind":action.kind(),"pool":assignment["pool"],"barcode":barcode,"volume":assignment["volume"],"revision":assignment["revision"],"destination":location.as_deref().unwrap()})
                 }
@@ -335,7 +403,7 @@ fn run(
         eprintln!("磁带 {barcode} 的原请求已保存至 {}", file.display());
         saved.push(file);
     }
-    submit_all(client, saved)
+    submit_all(client, saved, action.waits_for_completion())
 }
 pub fn reclaim(
     client: &FdbClient,
@@ -446,8 +514,29 @@ pub fn move_tape(
         command.targets,
         Action::Move {
             location: command.location,
+            asynchronous: command.asynchronous,
         },
     )
+}
+
+pub(super) fn validate_move_library_option(
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> Result<()> {
+    // Clap propagates global values between command levels and can replace
+    // a root-level occurrence with a subcommand occurrence.
+    let repeated = args
+        .into_iter()
+        .take_while(|arg| arg.as_ref() != "--")
+        .filter(|arg| {
+            let bytes = arg.as_ref().as_encoded_bytes();
+            bytes == b"--library" || bytes.starts_with(b"--library=") || bytes.starts_with(b"-l")
+        })
+        .nth(1)
+        .is_some();
+    if repeated {
+        return Err("tape move 只接受一次 -l / --library".into());
+    }
+    Ok(())
 }
 pub fn unassign(
     client: &FdbClient,
@@ -480,7 +569,7 @@ pub fn rescan(
         {
             return Err("原扫描请求与所选库或操作不符".into());
         }
-        return submit_all(client, vec![path.clone()]);
+        return submit_all(client, vec![path.clone()], false);
     }
     let libraries = if let Some(library) = library {
         vec![library.to_owned()]
@@ -523,5 +612,36 @@ pub fn rescan(
         eprintln!("带库 {library} 的扫描原请求已保存至 {}", file.display());
         saved.push(file);
     }
-    submit_all(client, saved)
+    submit_all(client, saved, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_wait_timeout_keeps_original_receipts() {
+        let client = FdbClient::new(["127.0.0.1:1"]).unwrap();
+        let mut results = [
+            json!({"task_id":"original-running", "request_file":"running.json", "task":{"status":"running"}}),
+            json!({"task_id":"original-success", "request_file":"success.json", "task":{"status":"succeeded"}}),
+        ];
+        let original = results.clone();
+        wait_for_moves(&client, &mut results, Duration::ZERO).unwrap();
+        assert_eq!(results[0]["task"], original[0]["task"]);
+        assert_eq!(results[0]["task_id"], original[0]["task_id"]);
+        assert_eq!(results[0]["request_file"], original[0]["request_file"]);
+        assert_eq!(results[0]["wait_error"], "wait_timeout");
+        assert_eq!(results[1], original[1]);
+    }
+
+    #[test]
+    fn move_rejects_repeated_library_options_across_command_levels() {
+        for option in ["-lUUID", "--library=UUID", "--library"] {
+            assert!(validate_move_library_option(["-lSERIAL", "tape", "move", option]).is_err());
+        }
+        assert!(
+            validate_move_library_option(["-lSERIAL", "tape", "move", "--", "-lBARCODE"]).is_ok()
+        );
+    }
 }

@@ -388,13 +388,13 @@ mod observations_fixture;
 #[cfg(feature = "fdb")]
 mod library_handoff;
 #[cfg(feature = "fdb")]
-pub(crate) use library_handoff::OfflineLogicalLibraryInventory;
-#[cfg(feature = "fdb")]
 pub(super) use library_handoff::require_handoff_released;
 #[cfg(feature = "fdb")]
+pub(crate) use library_handoff::{OfflineLogicalLibraryInventory, OfflineSharedIeInventory};
+#[cfg(feature = "fdb")]
 pub use library_handoff::{
-    activate_logical_library_offline, verify_library_acquire_offline,
-    verify_library_release_offline,
+    activate_logical_library_offline, apply_shared_ie_layout_offline,
+    verify_library_acquire_offline, verify_library_release_offline,
 };
 
 /// Shared catalog identity for independently fenced physical actors.

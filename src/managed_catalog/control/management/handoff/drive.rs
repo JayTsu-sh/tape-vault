@@ -210,6 +210,10 @@ impl ManagedCatalog {
                             };
                         }
                         require_admitting(&tr, ns, serial).await?;
+                        let blocking = shared_ie::blocking_exports_at(&tr, serial).await?;
+                        if !blocking.is_empty() {
+                            return Err(CatalogError::LibraryHandoffBusy(blocking));
+                        }
                         let activation = activation_at(&tr, ns, serial).await?;
                         let fallback = if let Some(release) = activation.release {
                             let origin = read_at(&tr, ns, serial, Some(release))
@@ -241,6 +245,7 @@ impl ManagedCatalog {
                             devices: activation.devices,
                             detail: Some("正在排空原设备操作".into()),
                         };
+                        crate::managed_catalog::control::library_observations::invalidate_storage_placements(&tr, ns, serial);
                         save(&tr, &original);
                         Ok(original)
                     }

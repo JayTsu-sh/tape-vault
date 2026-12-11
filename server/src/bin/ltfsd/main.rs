@@ -63,6 +63,20 @@ struct Args {
     /// 已发起且待核验的原交还操作 UUID
     #[arg(long, requires = "verify_library_release_offline", value_name = "UUID")]
     verify_release_operation: Option<uuid::Uuid>,
+    /// 在原整库交还完成并排空设备命令后，核验并发布原共享 I/E 布局申请
+    #[arg(long, group = "verify_library_handoff_offline", value_name = "SERIAL",
+        requires_all = ["fdb_cluster_file", "libraries_config", "handoff_namespace", "shared_ie_layout_operation", "shared_ie_layout_authorization", "confirm_layout_commands_drained"],
+        conflicts_with_all = ["activate_logical_library_offline", "fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
+    apply_shared_ie_layout_offline: Option<String>,
+    /// 可信网关受理的原共享 I/E 布局申请 UUID
+    #[arg(long, requires = "apply_shared_ie_layout_offline", value_name = "UUID")]
+    shared_ie_layout_operation: Option<uuid::Uuid>,
+    /// 可信网关的 JSON 配置，用于核对管理域和原操作者当前权限
+    #[arg(long, requires = "apply_shared_ie_layout_offline", value_name = "FILE")]
+    shared_ie_layout_authorization: Option<PathBuf>,
+    /// 确认所有设备访问已停止，原命令已排空，发布前保持离线
+    #[arg(long, requires = "apply_shared_ie_layout_offline")]
+    confirm_layout_commands_drained: bool,
     /// 已完成整库交还并停止所有成员后，预览现有 pool 的离线迁移
     #[arg(long, value_name = "SERIAL", requires_all = ["fdb_cluster_file", "libraries_config", "logical_library_namespace", "logical_library_operation", "logical_library_release"],
         conflicts_with_all = ["verify_library_release_offline", "fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
@@ -131,6 +145,9 @@ struct Args {
     #[arg(long, group = "fdb_owner_mode", requires_all = ["fdb_cluster_file", "client_listen", "libraries_config"],
         conflicts_with_all = ["fdb_metadata_readonly", "fdb_owner_readonly", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
     fdb_owner_writable: bool,
+    /// 共享 I/E 可信 Unix 网关的 JSON 配置
+    #[arg(long, value_name = "FILE", requires = "fdb_owner_writable")]
+    shared_ie_gateway_config: Option<PathBuf>,
     /// 在独立 S3 端口提供 FDB 对象访问；写操作要求可写 owner，可共用受管理 VIP
     #[arg(long, group = "s3_access_mode", requires_all = ["s3_listen", "fdb_owner_mode"])]
     fdb_s3: bool,
@@ -407,6 +424,7 @@ fn main() {
         .as_ref()
         .or(args.verify_library_acquire_offline.as_ref())
         .or(args.activate_logical_library_offline.as_ref())
+        .or(args.apply_shared_ie_layout_offline.as_ref())
     {
         let result = (|| -> tape_rs::error::Result<()> {
             use tape_rs::daemon::multilib::LibrariesConfig;
@@ -483,6 +501,25 @@ fn main() {
                 changer_target_port: library.changer_target_port.clone(),
                 drive_serials: library.drive_serials.clone(),
             });
+            if let Some(operation) = args.shared_ie_layout_operation {
+                let authorization =
+                    tape_rs::daemon::http::shared_ie_gateway::SharedIeGatewayConfig::load(
+                        args.shared_ie_layout_authorization.as_deref().unwrap(),
+                    )?;
+                let applied = runtime.block_on(executor::apply_shared_ie_layout_offline(
+                    &catalog,
+                    serial,
+                    namespace,
+                    operation,
+                    &authorization,
+                    &provider,
+                ))?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&applied).expect("共享 I/E 布局回执可编码")
+                );
+                return Ok(());
+            }
             if let Some(operation) = args.verify_acquire_operation {
                 let mut configured = library.drive_serials.clone();
                 configured.push(serial.clone());
@@ -762,6 +799,7 @@ fn is_catalog_bootstrap_mode(args: &Args) -> bool {
         || args.verify_library_release_offline.is_some()
         || args.verify_library_acquire_offline.is_some()
         || args.activate_logical_library_offline.is_some()
+        || args.apply_shared_ie_layout_offline.is_some()
         || args.expand_libraries_offline
         || args.replace_drive_offline.is_some()
         || args.remove_drive_offline.is_some())

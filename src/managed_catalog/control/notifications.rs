@@ -479,7 +479,7 @@ pub(super) async fn tape_changed_at(
         if routing::decode_active(&active)?.route.namespace != ns { return Ok(()); }
         let data = inventory::inventory_entry(tr, serial, ns, barcode).await?
             .unwrap_or_else(|| json!({"barcode":barcode,"assignment":null,"pool":null}));
-        let (observation, owner_matches) = if active[0] == routing::DRIVE_ROUTE_VERSION {
+        let (observation, owner_matches) = if routing::is_drive_route(active[0]) {
             let (inventory, current) = library_observations::management_inventory_at(
                 tr, ns, serial, None, true,
             ).await?;

@@ -175,6 +175,7 @@ pub(in crate::managed_catalog) async fn require_drained_at(
     let mut uploads = key(b'0');
     uploads.extend_from_slice(ns.as_bytes());
     let mut blocking = selected_pool::pending_ids_at(tr, ns, serial, 16).await?;
+    blocking.extend(shared_ie::blocking_exports_at(tr, serial).await?);
     if let Some(recall) =
         crate::managed_catalog::drive_ownership::recall::pending(tr, ns, serial).await?
     {
@@ -247,7 +248,7 @@ impl ManagedCatalog {
                             .get(&routing::active_key(serial), false)
                             .await?
                             .ok_or(CatalogError::Incomplete)?;
-                        if raw[0] == routing::DRIVE_ROUTE_VERSION {
+                        if routing::is_drive_route(raw[0]) {
                             return Err(CatalogError::OwnerFenced);
                         }
                         if !routing::supports_handoff(raw[0]) {

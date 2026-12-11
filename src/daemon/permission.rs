@@ -204,6 +204,18 @@ impl ScsiTransport for GuardedTransport {
     fn medium_change_token(&self) -> Option<[u8; 32]> {
         self.inner.medium_change_token()
     }
+    fn ie_station_continuity(&self, address: u16) -> Option<[u8; 24]> {
+        self.check(&[]).ok()?;
+        self.inner.ie_station_continuity(address)
+    }
+    fn changer_inventory_revision(&self) -> Option<[u8; 24]> {
+        self.check(&[]).ok()?;
+        self.inner.changer_inventory_revision()
+    }
+    fn storage_placement(&self, address: u16) -> Option<[u8; 24]> {
+        self.check(&[]).ok()?;
+        self.inner.storage_placement(address)
+    }
     fn session_epoch(&self) -> Option<u64> {
         self.inner.session_epoch()
     }

@@ -62,6 +62,40 @@ fn offline_acquire_requires_the_original_operation_and_drain_confirmation() {
 }
 
 #[test]
+fn shared_ie_layout_offline_requires_approval_configuration_and_drain_confirmation() {
+    let namespace = uuid::Uuid::new_v4().to_string();
+    let operation = uuid::Uuid::new_v4().to_string();
+    let mut argv = vec![
+        "ltfsd",
+        "--id",
+        "1",
+        "--listen",
+        "127.0.0.1:7400",
+        "--data-dir",
+        "/tmp/node",
+        "--libraries-config",
+        "/tmp/libraries.json",
+        "--fdb-cluster-file",
+        "/tmp/fdb.cluster",
+        "--apply-shared-ie-layout-offline",
+        "B",
+        "--handoff-namespace",
+        &namespace,
+        "--shared-ie-layout-operation",
+        &operation,
+    ];
+    assert!(Args::try_parse_from(&argv).is_err());
+    argv.extend(["--shared-ie-layout-authorization", "/tmp/gateway.json"]);
+    assert!(Args::try_parse_from(&argv).is_err());
+    argv.push("--confirm-layout-commands-drained");
+    let args = Args::try_parse_from(&argv).unwrap();
+    assert!(!is_catalog_bootstrap_mode(&args));
+    assert!(require_startup_mode(&args).is_ok());
+    argv.extend(["--fdb-owner-writable", "--client-listen", "127.0.0.1:7500"]);
+    assert!(Args::try_parse_from(&argv).is_err());
+}
+
+#[test]
 fn verify_release_requires_original_identity_and_offline_peers() {
     let mut args = vec![
         "ltfsd",

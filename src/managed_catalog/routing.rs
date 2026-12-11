@@ -74,12 +74,14 @@ pub(super) fn active_key(serial: &str) -> Vec<u8> {
 pub(super) const HANDOFF_ROUTE_VERSION: u8 = 2;
 pub(super) const LOGICAL_ROUTE_VERSION: u8 = 3;
 pub(super) const DRIVE_ROUTE_VERSION: u8 = 4;
+pub(super) const SHARED_IE_ROUTE_VERSION: u8 = 5;
+
+pub(super) fn is_drive_route(version: u8) -> bool {
+    matches!(version, DRIVE_ROUTE_VERSION | SHARED_IE_ROUTE_VERSION)
+}
 
 pub(super) fn supports_handoff(version: u8) -> bool {
-    matches!(
-        version,
-        HANDOFF_ROUTE_VERSION | LOGICAL_ROUTE_VERSION | DRIVE_ROUTE_VERSION
-    )
+    matches!(version, HANDOFF_ROUTE_VERSION | LOGICAL_ROUTE_VERSION) || is_drive_route(version)
 }
 
 pub(super) async fn drive_mode_at(tr: &Transaction, serial: &str) -> Result<bool> {
@@ -88,7 +90,24 @@ pub(super) async fn drive_mode_at(tr: &Transaction, serial: &str) -> Result<bool
         .await?
         .ok_or(CatalogError::Incomplete)?;
     decode_active(&raw)?;
-    Ok(raw[0] == DRIVE_ROUTE_VERSION)
+    Ok(is_drive_route(raw[0]))
+}
+
+/// Older binaries must reject the authority pointer before they can use a
+/// shared slot as an unallocated exclusive resource.
+pub(super) async fn mark_shared_ie_route(tr: &Transaction, serial: &str) -> Result<()> {
+    let key = active_key(serial);
+    let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
+    decode_active(&raw)?;
+    if !is_drive_route(raw[0]) {
+        return Err(CatalogError::OwnerFenced);
+    }
+    if raw[0] != SHARED_IE_ROUTE_VERSION {
+        let mut updated = raw.to_vec();
+        updated[0] = SHARED_IE_ROUTE_VERSION;
+        tr.set(&key, &updated);
+    }
+    Ok(())
 }
 
 pub(super) fn encode_active(value: ActiveLibraryRoute) -> [u8; ACTIVE_ROUTE_LEN] {
@@ -443,7 +462,7 @@ pub(super) async fn require_active_owner(
     if active.route.namespace != namespace {
         return Err(CatalogError::Invalid("活动带库与请求命名空间不一致"));
     }
-    if saved[0] == DRIVE_ROUTE_VERSION {
+    if is_drive_route(saved[0]) {
         return Ok(false);
     }
     let owner = active_context(tr, serial, active).await?;
@@ -469,7 +488,7 @@ pub(super) async fn require_runtime_active_owner(
     }
     let (active, mode, owner) =
         require_expected_active_route(tr, serial, Some(expected_route)).await?;
-    if mode == DRIVE_ROUTE_VERSION || owner != owner_epoch {
+    if is_drive_route(mode) || owner != owner_epoch {
         return Err(CatalogError::OwnerFenced);
     }
     let namespace = active.route.namespace;
@@ -494,7 +513,7 @@ pub(super) async fn require_drive_ha_namespace(
     expected: ActiveLibraryRoute,
 ) -> Result<Uuid> {
     let (active, mode, _) = require_expected_active_route(tr, serial, Some(expected)).await?;
-    if mode != DRIVE_ROUTE_VERSION {
+    if !is_drive_route(mode) {
         return Err(CatalogError::OwnerFenced);
     }
     Ok(active.route.namespace)
@@ -544,7 +563,7 @@ impl ManagedCatalog {
                                 .ok_or(CatalogError::Incomplete)?;
                             let active = decode_active(&saved)?;
                             active_context(&tr, &serial, active).await?;
-                            if saved[0] == DRIVE_ROUTE_VERSION {
+                            if is_drive_route(saved[0]) {
                                 return Err(CatalogError::OwnerFenced);
                             }
                             if !control::management::handoff::allows_owner(
@@ -1015,6 +1034,13 @@ mod tests {
         assert!(!matches!(protected[0], 1 | HANDOFF_ROUTE_VERSION));
         protected[0] = DRIVE_ROUTE_VERSION;
         assert_eq!(decode_active(&protected).unwrap(), value);
+        protected[0] = SHARED_IE_ROUTE_VERSION;
+        assert_eq!(decode_active(&protected).unwrap(), value);
+        assert!(is_drive_route(protected[0]));
+        assert!(!matches!(
+            protected[0],
+            1 | HANDOFF_ROUTE_VERSION | LOGICAL_ROUTE_VERSION | DRIVE_ROUTE_VERSION
+        ));
         corrupt = encoded;
         corrupt[65..73].fill(0);
         assert!(decode_active(&corrupt).is_err());
