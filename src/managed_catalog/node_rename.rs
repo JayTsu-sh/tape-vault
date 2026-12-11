@@ -245,7 +245,7 @@ pub(super) async fn baseline_at(
 ) -> Result<NodeRenameBaseline> {
     let (from, to) = validate(spec)?;
     control::validate_physical_serial(serial)?;
-    let namespace = routing::require_runtime_active_owner(tr, serial, route, owner).await?;
+    let namespace = node_tasks::metadata_namespace(tr, serial, route, owner).await?;
     if namespace != spec.source.namespace {
         return Err(invalid("rename 原 namespace 与活动路由不符"));
     }

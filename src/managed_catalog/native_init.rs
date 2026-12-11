@@ -14,6 +14,7 @@ pub struct VerifiedNativeBarrier {
     challenge: Uuid,
     frozen: u64,
     replies: Vec<Value>,
+    devices: Option<Vec<String>>,
 }
 
 /// Replies must come directly from the three configured management endpoints.
@@ -64,6 +65,25 @@ pub fn verify_native_barriers(
     {
         return Err(CatalogError::Invalid("原生初始化要求三个不同的已配置节点"));
     }
+    let devices = first
+        .get("devices")
+        .map(|value| {
+            let devices: Vec<String> = serde_json::from_value(value.clone())
+                .map_err(|_| CatalogError::Invalid("原生逐驱初始化设备配置无效"))?;
+            if !(2..=65).contains(&devices.len())
+                || !devices.windows(2).all(|pair| pair[0] < pair[1])
+                || !devices.iter().any(|device| device == serial)
+            {
+                return Err(CatalogError::Invalid(
+                    "原生逐驱初始化必须绑定换带器与已配置驱动器",
+                ));
+            }
+            for device in &devices {
+                control::validate_physical_serial(device)?;
+            }
+            Ok(devices)
+        })
+        .transpose()?;
     let mut observed = BTreeSet::new();
     for reply in &replies {
         let id = reply["node_id"]
@@ -85,6 +105,7 @@ pub fn verify_native_barriers(
             || reply["catalog_empty"] != true
             || reply["role"].as_str() != Some(if id == leader { "Leader" } else { "Follower" })
             || reply["members"] != first["members"]
+            || reply.get("devices") != first.get("devices")
         {
             return Err(CatalogError::Invalid(
                 "三节点冻结屏障、成员配置或来源不一致",
@@ -96,6 +117,7 @@ pub fn verify_native_barriers(
         challenge,
         frozen,
         replies,
+        devices,
     };
     if proof.value().to_string().len() > LIMIT - 128 {
         return Err(CatalogError::Invalid("原生初始化屏障过大"));
@@ -147,6 +169,19 @@ fn decode(bytes: &[u8]) -> Result<(Uuid, VerifiedNativeBarrier)> {
         return Err(CatalogError::Corrupt("原生激活证明非规范编码"));
     }
     Ok((namespace, proof))
+}
+
+pub(super) fn native_device_certificate(
+    certificate: &[u8],
+    ns: Uuid,
+    serial: &str,
+    devices: &[String],
+) -> Result<()> {
+    let (actual_ns, proof) = decode(certificate)?;
+    if actual_ns != ns || proof.serial != serial || proof.devices.as_deref() != Some(devices) {
+        return Err(CatalogError::Corrupt("原生逐驱激活设备与原冻结屏障不符"));
+    }
+    Ok(())
 }
 
 fn root_value() -> Vec<u8> {
@@ -379,6 +414,23 @@ impl ManagedCatalog {
 
     /// Publish a virgin, empty namespace atomically. Existing namespaces and
     /// active authorities are never reset. No tape or device API is called.
+    pub async fn initialize_native_drive_library(
+        &self,
+        namespace: Uuid,
+        proof: &VerifiedNativeBarrier,
+    ) -> Result<ActiveLibraryRoute> {
+        let devices = proof.devices.as_ref().ok_or(CatalogError::Invalid(
+            "三个引导节点须提供同一组物理设备序列号",
+        ))?;
+        let active = self.initialize_native_library(namespace, proof).await?;
+        if self.drive_ha_devices(&proof.serial, active).await?.as_ref() != Some(devices) {
+            return Err(CatalogError::Invalid(
+                "初始化记录的逐设备作用域与引导证明不符",
+            ));
+        }
+        Ok(active)
+    }
+
     pub async fn initialize_native_library(
         &self,
         namespace: Uuid,
@@ -417,6 +469,16 @@ impl ManagedCatalog {
                                     return Err(CatalogError::Invalid(
                                         "带库已由不同初始化请求激活",
                                     ));
+                                }
+                                if let Some(devices) = &proof.devices {
+                                    native_device_certificate(&saved, namespace, serial, devices)
+                                        .map_err(|_| {
+                                        CatalogError::Invalid(
+                                            "原生逐驱初始化设备范围与已激活记录不符",
+                                        )
+                                    })?;
+                                    routing::require_drive_ha_namespace(&tr, serial, existing)
+                                        .await?;
                                 }
                                 return Ok(existing);
                             }
@@ -476,10 +538,15 @@ impl ManagedCatalog {
                                 &routing::encode_route(active.route),
                             );
                             tr.set(&routing::certificate_key(serial), certificate);
-                            tr.set(
-                                &routing::active_key(serial),
-                                &routing::encode_active(active),
-                            );
+                            let mut raw = routing::encode_active(active);
+                            if let Some(devices) = &proof.devices {
+                                control::management::handoff::drive::publish_native_activation_at(
+                                    &tr, namespace, serial, devices,
+                                )
+                                .map_err(control::notifications::atomic_error)?;
+                                raw[0] = routing::DRIVE_ROUTE_VERSION;
+                            }
+                            tr.set(&routing::active_key(serial), &raw);
                             Ok(active)
                         }
                         .await,
@@ -555,6 +622,90 @@ mod tests {
         let mut missing = good;
         missing[0].as_object_mut().unwrap().remove("library_serial");
         assert!(verify_native_barriers("SIM-A", challenge, &missing).is_err());
+    }
+
+    #[test]
+    fn direct_drive_barrier_pins_the_same_ordered_devices_on_every_member() {
+        let serial = "NATIVE-CHANGER";
+        let challenge = Uuid::new_v4();
+        let mut observations = replies(serial, challenge);
+        for observation in &mut observations {
+            observation["devices"] = json!(["DRIVE-A", "DRIVE-B", serial]);
+        }
+        let proof = verify_native_barriers(serial, challenge, &observations).unwrap();
+        let ns = Uuid::new_v4();
+        let certificate = proof.certificate(ns);
+        native_device_certificate(&certificate, ns, serial, proof.devices.as_ref().unwrap())
+            .unwrap();
+        assert!(native_device_certificate(
+            &certificate, ns, serial, &["DRIVE-C".into(), serial.into()],
+        ).is_err());
+        observations[1]["devices"] = json!(["DRIVE-C", serial]);
+        assert!(verify_native_barriers(serial, challenge, &observations).is_err());
+        observations[1].as_object_mut().unwrap().remove("devices");
+        assert!(verify_native_barriers(serial, challenge, &observations).is_err());
+        for observation in &mut observations {
+            observation["devices"] = json!(["DRIVE-A", "DRIVE-A", serial]);
+        }
+        assert!(verify_native_barriers(serial, challenge, &observations).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开设备"]
+    async fn virgin_native_drive_route_requires_no_fabricated_library_release() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let ns = Uuid::new_v4();
+        let serial = format!("NATIVE-{ns}");
+        let challenge = Uuid::new_v4();
+        let mut observations = replies(&serial, challenge);
+        let devices = vec!["DRIVE-A".to_owned(), serial.clone()];
+        for observation in &mut observations {
+            observation["devices"] = json!(devices);
+        }
+        let proof = verify_native_barriers(&serial, challenge, &observations).unwrap();
+        let route = catalog.initialize_native_library(ns, &proof).await.unwrap();
+        assert_eq!(
+            catalog
+                .native_initialization_status(&serial, ns)
+                .await
+                .unwrap(),
+            Some(route)
+        );
+        assert_eq!(
+            catalog.drive_ha_devices(&serial, route).await.unwrap(),
+            Some(devices)
+        );
+        catalog.drive_ha_admitting(&serial, route).await.unwrap();
+        assert!(
+            catalog
+                .library_handoff(&serial, route, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            catalog
+                .claim_active_owner_epoch(&serial, route.initial_owner_epoch)
+                .await
+                .is_err()
+        );
+
+        let operation = Uuid::new_v4();
+        let receipt = catalog
+            .begin_drive_ha_release(&serial, route, operation)
+            .await
+            .unwrap();
+        assert_eq!(receipt.release_key, 0);
+        assert_eq!(receipt.owner_epoch, 0);
+        assert_eq!(
+            catalog
+                .begin_drive_ha_release(&serial, route, operation)
+                .await
+                .unwrap(),
+            receipt
+        );
     }
 
     #[test]

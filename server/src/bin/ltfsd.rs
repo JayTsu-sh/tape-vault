@@ -1,10 +1,4 @@
-//! ltfsd：三节点 Raft + 设备层隔离的守护进程骨架。
-//!
-//! 例：
-//!   ltfsd --id 1 --listen 10.10.2.71:7400 \
-//!         --peer 1=10.10.2.71:7400 --peer 2=10.10.2.72:7400 --peer 3=10.10.2.74:7400 \
-//!         --data-dir /var/lib/ltfsd --changer-serial IBMtaper2287_LL3 \
-//!         --drive-serial IBMtaper2287 --drive-serial IBMtaper3D5E --demo-write
+//! ltfsd：三节点 Raft 控制面、设备隔离与 FDB 业务服务。
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -16,18 +10,18 @@ use std::time::Duration;
 
 use clap::Parser;
 use sha2::{Digest, Sha256};
-use tape_rs::daemon::executor::{self, ExecOptions, SgProvider};
+use tape_rs::daemon::executor::{self, SgProvider};
 use tape_rs::daemon::files::{BatchPolicy, FileService};
-use tape_rs::daemon::http::{self, HttpContext};
+use tape_rs::daemon::http::HttpContext;
 use tape_rs::daemon::net::{NodeInput, TcpNet};
-use tape_rs::daemon::node::{self, CoordinationConfig, NodeConfig, NodeStatus};
+use tape_rs::daemon::node::{CoordinationConfig, NodeConfig, NodeStatus};
 use tape_rs::daemon::store::RaftStore;
 use tape_rs::daemon::vip::{HttpVip, VipConfig};
 
 #[derive(Parser)]
 #[command(
     name = "ltfsd",
-    about = "磁带库高可用守护进程（骨架）：Raft 选主 + 设备层隔离 + 自动接管",
+    about = "磁带库高可用守护进程：Raft 控制面、设备隔离与 FDB 业务服务",
     group(clap::ArgGroup::new("s3_access_mode").multiple(true))
 )]
 struct Args {
@@ -43,32 +37,32 @@ struct Args {
     /// 控制存储与状态文件所在目录
     #[arg(long)]
     data_dir: PathBuf,
-    /// FDB 集群连接文件；用于权威预检和显式 FDB 运行模式
+    /// FDB 集群连接文件；服务启动与目录初始化均需要
     #[arg(long, value_name = "PATH")]
     fdb_cluster_file: Option<PathBuf>,
-    /// 全体设备执行器停机且待执行设备命令已排空后，为指定带库离线启用交还协议并退出
-    #[arg(long, value_name = "SERIAL", requires_all = ["fdb_cluster_file", "libraries_config", "handoff_namespace"],
+    /// 全体执行器停机且原命令排空后，核验现有逐驱动器交还操作
+    #[arg(long, group = "verify_library_handoff_offline", value_name = "SERIAL", requires_all = ["fdb_cluster_file", "libraries_config", "handoff_namespace", "verify_release_operation"],
         conflicts_with_all = ["fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
-    enable_library_handoff_offline: Option<String>,
-    /// 离线启用的原带库 FDB namespace
-    #[arg(long, requires = "enable_library_handoff_offline")]
+    verify_library_release_offline: Option<String>,
+    /// 停止所有设备访问并排空命令后，核验逐驱动器原加载的空 PR 状态
+    #[arg(long, group = "verify_library_handoff_offline", value_name = "SERIAL", requires_all = ["fdb_cluster_file", "libraries_config", "handoff_namespace", "verify_acquire_operation", "confirm_acquire_commands_drained"],
+        conflicts_with_all = ["verify_library_release_offline", "activate_logical_library_offline", "fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
+    verify_library_acquire_offline: Option<String>,
+    /// 已发起且结果未知的原加载操作 UUID
+    #[arg(long, requires = "verify_library_acquire_offline", value_name = "UUID")]
+    verify_acquire_operation: Option<uuid::Uuid>,
+    /// 确认全部执行器和外部应用已停机，设备上的原命令已经排空
+    #[arg(long, requires = "verify_library_acquire_offline")]
+    confirm_acquire_commands_drained: bool,
+    /// 原交还或加载所属的 FDB namespace
+    #[arg(long, requires = "verify_library_handoff_offline")]
     handoff_namespace: Option<uuid::Uuid>,
-    /// 同一停机和排空条件下，只读核验已发起的交还，并补存原操作回执
-    #[arg(long, requires = "enable_library_handoff_offline", value_name = "UUID")]
+    /// 已发起且待核验的原交还操作 UUID
+    #[arg(long, requires = "verify_library_release_offline", value_name = "UUID")]
     verify_release_operation: Option<uuid::Uuid>,
-    /// 整库交还并停止所有成员后，核验库存并离线启用目标库的驱动器级 HA
-    #[arg(long, value_name = "SERIAL", requires_all = ["fdb_cluster_file", "libraries_config", "drive_ha_namespace", "drive_ha_release"],
-        conflicts_with_all = ["enable_library_handoff_offline", "activate_logical_library_offline", "fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
-    activate_drive_ha_offline: Option<String>,
-    /// 启用驱动器级 HA 的现有 namespace
-    #[arg(long, requires = "activate_drive_ha_offline")]
-    drive_ha_namespace: Option<uuid::Uuid>,
-    /// 维护窗口开始时已完成的原整库交还操作
-    #[arg(long, requires = "activate_drive_ha_offline")]
-    drive_ha_release: Option<uuid::Uuid>,
     /// 已完成整库交还并停止所有成员后，预览现有 pool 的离线迁移
     #[arg(long, value_name = "SERIAL", requires_all = ["fdb_cluster_file", "libraries_config", "logical_library_namespace", "logical_library_operation", "logical_library_release"],
-        conflicts_with_all = ["enable_library_handoff_offline", "fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
+        conflicts_with_all = ["verify_library_release_offline", "fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
     activate_logical_library_offline: Option<String>,
     /// 首次启用的当前 FDB namespace
     #[arg(
@@ -100,42 +94,39 @@ struct Args {
     commit_logical_library_plan: Option<String>,
     /// 显式无业务控制副本：只观察原 Frozen 空目录，永不打开设备或暂存区
     #[arg(long, requires_all = ["fdb_cluster_file", "libraries_config", "control_binding"],
-        conflicts_with_all = ["fdb_metadata_readonly", "fdb_owner_readonly", "fdb_owner_writable", "fdb_s3", "s3_listen", "http_vip", "demo_write", "salvage", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
+        conflicts_with_all = ["fdb_metadata_readonly", "fdb_owner_readonly", "fdb_owner_writable", "fdb_s3", "s3_listen", "http_vip", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
     fdb_control_only: bool,
     /// 该节点原链、Frozen 目录与 FDB 原路由的不可变绑定 JSON
     #[arg(long, requires = "fdb_control_only", value_name = "FILE")]
     control_binding: Option<PathBuf>,
-    /// 只读 FDB 目录元数据入口；不启动旧 Raft/SQLite 文件服务或设备执行器
+    /// 只读 FDB 目录元数据入口
     #[arg(
         long,
         requires_all = ["fdb_cluster_file", "client_listen"],
         conflicts_with_all = [
             "http_vip",
-            "demo_write",
             "expand_libraries_offline",
             "replace_drive_offline",
             "remove_drive_offline"
         ]
     )]
     fdb_metadata_readonly: bool,
-    /// FDB Raft/PR owner 只读文件服务（会按需装卸磁带）及池运维；不启用旧目录或文件写入
+    /// 逐驱动器只读文件服务及池运维，按需装卸磁带
     #[arg(
         long,
         group = "fdb_owner_mode",
         requires_all = ["fdb_cluster_file", "client_listen", "libraries_config"],
         conflicts_with_all = [
             "fdb_metadata_readonly",
-            "demo_write",
-            "salvage",
             "expand_libraries_offline",
             "replace_drive_offline",
             "remove_drive_offline"
         ]
     )]
     fdb_owner_readonly: bool,
-    /// FDB 可写 owner；仅向显式已归属卷提交上传，并在接任时恢复未确认批次
+    /// 逐驱动器读写服务，向已归属卷提交上传并恢复原批次
     #[arg(long, group = "fdb_owner_mode", requires_all = ["fdb_cluster_file", "client_listen", "libraries_config"],
-        conflicts_with_all = ["fdb_metadata_readonly", "fdb_owner_readonly", "demo_write", "salvage", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
+        conflicts_with_all = ["fdb_metadata_readonly", "fdb_owner_readonly", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
     fdb_owner_writable: bool,
     /// 在独立 S3 端口提供 FDB 对象访问；写操作要求可写 owner，可共用受管理 VIP
     #[arg(long, group = "s3_access_mode", requires_all = ["s3_listen", "fdb_owner_mode"])]
@@ -152,52 +143,31 @@ struct Args {
     /// FDB owner 本地读取预留文件系统余量（MiB；默认 1024，可为 0）
     #[arg(long, requires = "fdb_owner_mode", value_parser = clap::value_parser!(u64).range(..=8796093022207))]
     fdb_read_headroom_mib: Option<u64>,
-    /// 多库 JSON 配置（default_library、libraries）；与单库设备参数互斥
-    #[arg(long, conflicts_with_all = ["changer_serial", "drive_serials"])]
+    /// 带库 JSON 配置（default_library、libraries）；空库初始化使用同一配置
+    #[arg(long, conflicts_with = "changer_serial")]
     libraries_config: Option<PathBuf>,
-    /// 全集群停机后逐节点执行，仅新增带库或驱动；写入显式扩容记录并退出
-    #[arg(long, alias = "add-libraries-offline", requires = "libraries_config")]
+    /// 全集群停机后逐节点执行，将新带库写入本地 Raft 配置记录后退出
+    #[arg(long, alias = "add-libraries-offline", requires_all = ["libraries_config", "fdb_cluster_file"])]
     expand_libraries_offline: bool,
-    /// 全集群停机后逐节点执行，格式 OLD=NEW；仅更换同一库的一台驱动
+    /// 记录原离线换驱参数，格式 OLD=NEW；活动设备变更需要 FDB 身份迁移
     #[arg(
         long,
         value_name = "OLD=NEW",
-        requires = "libraries_config",
+        requires_all = ["libraries_config", "fdb_cluster_file"],
         conflicts_with_all = ["expand_libraries_offline", "remove_drive_offline"]
     )]
     replace_drive_offline: Option<String>,
-    /// 全集群停机后逐节点执行；从指定库移除一台非末台驱动（真实 VPD 序列号）
+    /// 记录原离线退役参数，使用真实 VPD 序列号；活动设备变更需要 FDB 身份迁移
     #[arg(
         long,
         value_name = "SERIAL",
-        requires = "libraries_config",
+        requires_all = ["libraries_config", "fdb_cluster_file"],
         conflicts_with = "expand_libraries_offline"
     )]
     remove_drive_offline: Option<String>,
-    /// 受管逻辑库换带器的序列号（VPD 0x80）
-    #[arg(long)]
+    /// 仅元数据模式可用，查询单个真实带库的 FDB 路由
+    #[arg(long, requires = "fdb_metadata_readonly")]
     changer_serial: Option<String>,
-    /// 换带器的 FC 目标端口 WWPN；固定各节点使用同一设备预留域
-    #[arg(long, requires = "changer_serial", conflicts_with = "libraries_config")]
-    changer_target_port: Option<String>,
-    /// 受管驱动器的序列号，重复给出
-    #[arg(long = "drive-serial")]
-    drive_serials: Vec<String>,
-    /// 服务期间的工作周期（毫秒）：持有者自检，以及可选的演示写入
-    #[arg(long, default_value_t = 3000)]
-    interval_ms: u64,
-    /// 周期性向卷里追加一个小文件，用于故障演练
-    #[arg(long)]
-    demo_write: bool,
-    /// 自动格式化空白带时用的块大小（字节）
-    #[arg(long, default_value_t = 524_288)]
-    block_size: u32,
-    /// 为读请求装载的带空闲这么久后卸回槽位（毫秒）
-    #[arg(long, default_value_t = 300_000)]
-    read_idle_ms: u64,
-    /// 自动收尾时打捞未索引数据（默认放弃）
-    #[arg(long)]
-    salvage: bool,
     /// 合批：队列累计字节数达到即提交（MiB）
     #[arg(long, default_value_t = 8192)]
     batch_mib: u64,
@@ -319,16 +289,8 @@ fn main() {
         eprintln!("S3 监听配置失败：{error}");
         std::process::exit(2);
     }
-    if args.s3_listen.is_some() && args.libraries_config.is_none() && args.changer_serial.is_none()
-    {
-        eprintln!("S3 入口必须配置 --changer-serial 或 --libraries-config，以稳定标识带库");
-        std::process::exit(2);
-    }
-    if args.s3_listen.is_some()
-        && (args.fdb_metadata_readonly || args.fdb_owner_readonly || args.fdb_owner_writable)
-        && !args.fdb_s3
-    {
-        eprintln!("S3 入口要求显式配置 --fdb-s3 和 FDB owner 模式");
+    if let Err(error) = require_startup_mode(&args) {
+        eprintln!("{error}");
         std::process::exit(2);
     }
     let mut peers: HashMap<u64, String> = HashMap::new();
@@ -342,6 +304,10 @@ fn main() {
     let me = args.id as u64;
     if !peers.contains_key(&me) || peers.len() < 3 {
         eprintln!("--peer 必须列出包含本节点在内的至少三个成员");
+        std::process::exit(2);
+    }
+    if catalog_bootstrap(&args) && (peers.len() != 3 || peers.get(&me) != Some(&args.listen)) {
+        eprintln!("初始化要求三个 Raft 成员，且 --listen 与本节点的 --peer 地址一致");
         std::process::exit(2);
     }
     // 在任何目录创建、VIP/provider、网络及 spool 操作之前验证原始来源。
@@ -379,7 +345,7 @@ fn main() {
     } else {
         None
     };
-    let mut http_vip = args
+    let http_vip = args
         .http_vip
         .filter(|_| {
             !args.expand_libraries_offline
@@ -432,10 +398,10 @@ fn main() {
             }
         };
     if let Some(serial) = args
-        .enable_library_handoff_offline
+        .verify_library_release_offline
         .as_ref()
+        .or(args.verify_library_acquire_offline.as_ref())
         .or(args.activate_logical_library_offline.as_ref())
-        .or(args.activate_drive_ha_offline.as_ref())
     {
         let result = (|| -> tape_rs::error::Result<()> {
             use tape_rs::daemon::multilib::LibrariesConfig;
@@ -444,15 +410,8 @@ fn main() {
                 serde_json::from_slice(&std::fs::read(args.libraries_config.as_ref().unwrap())?)
                     .map_err(|e| TapeError::Ltfs(format!("多库配置 JSON 无效：{e}")))?;
             let config = LibrariesConfig::parse(&value)?;
-            let config = if args.activate_drive_ha_offline.is_some() {
-                if !args.data_dir.join("libraries.json").is_file() {
-                    return Err(TapeError::NotReady("缺少旧执行器的多库配置记录".into()));
-                }
-                config.check_manifest(&args.data_dir)?;
-                config.load_additions(&args.data_dir)?
-            } else {
-                config
-            };
+            config.check_manifest(&args.data_dir)?;
+            let config = config.load_additions(&args.data_dir)?;
             let library = config
                 .libraries
                 .iter()
@@ -477,23 +436,6 @@ fn main() {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            if args.activate_drive_ha_offline.is_some() {
-                let _locks = lock_library_devices(library)?;
-                let provider = executor::OfflineSgProvider(SgProvider {
-                    changer_serial: Some(library.changer_serial.clone()),
-                    changer_target_port: library.changer_target_port.clone(),
-                    drive_serials: library.drive_serials.clone(),
-                });
-                runtime.block_on(executor::activate_drive_ha_offline(
-                    &catalog,
-                    serial,
-                    args.drive_ha_namespace.unwrap(),
-                    args.drive_ha_release.unwrap(),
-                    &provider,
-                ))?;
-                println!("带库 {serial} 的驱动器级 HA 已启用");
-                return Ok(());
-            }
             if args.activate_logical_library_offline.is_some() {
                 let namespace = args.logical_library_namespace.unwrap();
                 let operation = args.logical_library_operation.unwrap();
@@ -531,31 +473,34 @@ fn main() {
                 return Ok(());
             }
             let namespace = args.handoff_namespace.unwrap();
-            if let Some(operation) = args.verify_release_operation {
-                let provider = tape_rs::daemon::executor::OfflineSgProvider(
-                    tape_rs::daemon::executor::SgProvider {
-                        changer_serial: Some(library.changer_serial.clone()),
-                        changer_target_port: library.changer_target_port.clone(),
-                        drive_serials: library.drive_serials.clone(),
-                    },
-                );
-                runtime.block_on(tape_rs::daemon::executor::verify_library_release_offline(
+            let provider = executor::OfflineSgProvider(SgProvider {
+                changer_serial: Some(library.changer_serial.clone()),
+                changer_target_port: library.changer_target_port.clone(),
+                drive_serials: library.drive_serials.clone(),
+            });
+            if let Some(operation) = args.verify_acquire_operation {
+                let mut configured = library.drive_serials.clone();
+                configured.push(serial.clone());
+                configured.sort_unstable();
+                runtime.block_on(executor::verify_library_acquire_offline(
+                    &catalog,
+                    serial,
+                    namespace,
+                    operation,
+                    &configured,
+                    &provider,
+                ))?;
+                println!("带库 {serial} 原加载 {operation} 已回到等待逐设备核验");
+            } else {
+                let operation = args.verify_release_operation.unwrap();
+                runtime.block_on(executor::verify_library_release_offline(
                     &catalog, serial, namespace, operation, &provider,
                 ))?;
                 println!("带库 {serial} 原交还 {operation} 回执已确认");
-                return Ok(());
             }
-            runtime
-                .block_on(catalog.enable_library_handoff_offline(serial, namespace))
-                .map_err(|e| TapeError::Catalog(e.to_string()))
+            Ok(())
         })();
         match result {
-            Ok(())
-                if args.enable_library_handoff_offline.is_some()
-                    && args.verify_release_operation.is_none() =>
-            {
-                println!("带库 {serial} 的交还协议已启用")
-            }
             Ok(()) => {}
             Err(error) => {
                 eprintln!("带库离线操作失败：{error}");
@@ -569,25 +514,32 @@ fn main() {
         || args.remove_drive_offline.is_some()
     {
         let result = (|| -> tape_rs::error::Result<u64> {
-            use std::net::{TcpStream, ToSocketAddrs};
-            for (&id, address) in &peers {
-                if id == me {
-                    continue;
-                }
-                for socket in address.to_socket_addrs()? {
-                    if TcpStream::connect_timeout(&socket, Duration::from_millis(500)).is_ok() {
-                        return Err(tape_rs::error::TapeError::Ltfs(format!(
-                            "节点 {id} 的 Raft 端口仍可连接；先停掉全部成员"
-                        )));
-                    }
-                }
-            }
+            require_handoff_peers_offline(&peers)?;
             let value =
                 serde_json::from_slice(&std::fs::read(args.libraries_config.as_ref().unwrap())?)
                     .map_err(|e| {
                         tape_rs::error::TapeError::Ltfs(format!("多库配置 JSON 无效：{e}"))
                     })?;
             let config = tape_rs::daemon::multilib::LibrariesConfig::parse(&value)?;
+            let cluster_file = args.fdb_cluster_file.as_ref().expect("clap offline FDB");
+            let cluster = cluster_file.to_str().ok_or_else(|| {
+                tape_rs::error::TapeError::NotReady("FDB 集群文件路径需要有效 UTF-8".into())
+            })?;
+            let _network = unsafe { foundationdb::boot() };
+            let catalog = tape_rs::managed_catalog::ManagedCatalog::open(Some(cluster))
+                .map_err(|error| tape_rs::error::TapeError::Catalog(error.to_string()))?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let manifest = args.data_dir.join("libraries.json");
+            let original = serde_json::from_slice(&std::fs::read(&manifest)?).map_err(|error| {
+                tape_rs::error::TapeError::Ltfs(format!("原带库配置无效：{error}"))
+            })?;
+            let original = tape_rs::daemon::multilib::LibrariesConfig::parse(&original)?
+                .load_additions(&args.data_dir)?;
+            runtime.block_on(require_offline_configuration_scope(
+                &catalog, &original, &config,
+            ))?;
             if let Some(spec) = &args.replace_drive_offline {
                 let (old, new) = spec.split_once('=').ok_or_else(|| {
                     tape_rs::error::TapeError::Ltfs("驱动更换格式应为 OLD=NEW".into())
@@ -615,8 +567,7 @@ fn main() {
         }
         return;
     }
-    // FDB 已激活的库不能再由旧 Raft/SQLite 文件服务接管。此检查必须
-    // 早于设备锁、网络、执行线程和 FileService 的暂存区清理。
+    // 启动设备执行器前验证 FDB 路由；初始化屏障仅能为尚无活动路由的库创建。
     let mut fdb_routes = None;
     let mut control_authority = None;
     let _fdb_network = if let Some(cluster_file) = args.fdb_cluster_file.as_ref() {
@@ -677,7 +628,7 @@ fn main() {
             .client_listen
             .as_deref()
             .expect("clap 已检查 HTTP 地址");
-        if let Err(error) = tape_rs::daemon::fdb_http::serve(
+        if let Err(error) = tape_rs::daemon::catalog_http::serve(
             listen,
             catalog,
             fdb_routes.expect("FDB 目录权威预检已经通过"),
@@ -742,210 +693,86 @@ fn main() {
         }
         ControlOnlyMode { audits }
     });
-    if args.libraries_config.is_some() {
-        let result = run_libraries(args, peers, http_vip, control, fdb_owner);
-        if let Err(e) = result {
-            eprintln!("多库 ltfsd 退出：{e}");
-            std::process::exit(1);
-        }
-        return;
-    }
-    if args.data_dir.join("libraries.json").exists() {
-        eprintln!("该数据目录已经启用多库，必须提供 --libraries-config，禁止按单库重放多库日志");
-        std::process::exit(2);
-    }
-    let mut devices = args.drive_serials.clone();
-    devices.sort();
-    if devices.windows(2).any(|w| w[0] == w[1]) || devices.iter().any(String::is_empty) {
-        eprintln!("驱动器序列号不得重复或为空");
-        std::process::exit(2);
-    }
-    let group_devices = if let Some(port) = &args.changer_target_port {
-        let port = tape_rs::scsi::inquiry::normalize_fc_target_port(port).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(2);
-        });
-        serde_json::to_vec(&(args.changer_serial.as_ref(), &devices, port))
-    } else {
-        serde_json::to_vec(&(args.changer_serial.as_ref(), &devices))
-    }
-    .expect("设备组编码");
-    let group = format!("{:x}", Sha256::digest(group_devices));
-    // 同一主机不同 data-dir 也不能同时操作同一设备组（同 I_T nexus 的 PR 不能区分进程）。
-    let lock_dir = std::path::Path::new("/run/lock/tape-rs");
-    std::fs::create_dir_all(lock_dir).expect("创建设备组锁目录");
-    if let Some(changer) = &args.changer_serial {
-        devices.push(changer.clone());
-    }
-    devices.sort();
-    devices.dedup();
-    let mut _device_locks = Vec::new();
-    for serial in devices {
-        let name = format!("ltfsd-{:x}.lock", Sha256::digest(serial.as_bytes()));
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_dir.join(name))
-            .expect("打开设备锁");
-        _device_locks.push(
-            nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock)
-                .unwrap_or_else(|(_, e)| {
-                    eprintln!("本机已有实例管理设备 {serial}：{e}");
-                    std::process::exit(2)
-                }),
-        );
-    }
-
-    let (inbox_tx, inbox_rx) = channel::<NodeInput>();
-    let others: HashMap<u64, String> = peers
-        .iter()
-        .filter(|(id, _)| **id != me)
-        .map(|(i, a)| (*i, a.clone()))
-        .collect();
-    let directory_file = args.data_dir.join("directory.db");
-    let net = TcpNet::start(
-        &args.listen,
-        &others,
-        inbox_tx.clone(),
-        Some(tape_rs::daemon::directory::Directory::snapshot_path(
-            &directory_file,
-        )),
-    )
-    .expect("启动节点间通信");
-    let fetcher = net.fetcher();
-
-    let (exec_tx, exec_rx) = channel();
-    let (ev_tx, ev_rx) = channel();
-    let provider = Box::new(SgProvider {
-        changer_serial: args.changer_serial.clone(),
-        changer_target_port: args.changer_target_port.clone(),
-        drive_serials: args.drive_serials.clone(),
-    });
-    let provider = match http_vip.as_ref() {
-        Some(vip) => vip.guard_provider(provider),
-        None => provider,
-    };
-    let eopts = ExecOptions {
-        node_id: args.id,
-        interval: Duration::from_millis(args.interval_ms),
-        demo_write: args.demo_write,
-        salvage: args.salvage,
-        block_size: args.block_size,
-        read_idle: Duration::from_millis(args.read_idle_ms),
-    };
-    let policy = BatchPolicy {
-        max_bytes: args.batch_mib << 20,
-        max_files: args.batch_files,
-        idle: Duration::from_millis(args.batch_idle_ms),
-        max_wait: Duration::from_millis(args.batch_max_wait_ms),
-    };
-    let files = FileService::with_options(
-        args.data_dir.join("spool"),
-        policy,
-        Some(directory_file.clone()),
-    )
-    .expect("创建暂存区");
-    let status = Arc::new(Mutex::new(NodeStatus::default()));
-    let status_for_exec = status.clone();
-    files.set_executor(exec_tx.clone());
-    files.set_task_events(ev_tx.clone());
-    let files_for_exec = files.clone();
-    thread::Builder::new()
-        .name("ltfsd-exec".into())
-        .spawn(move || {
-            executor::run(
-                provider,
-                eopts,
-                exec_rx,
-                ev_tx,
-                files_for_exec,
-                status_for_exec,
-            )
-        })
-        .expect("执行线程");
-    let inbox_for_events = inbox_tx.clone();
-    thread::Builder::new()
-        .name("ltfsd-exec-events".into())
-        .spawn(move || {
-            for ev in ev_rx {
-                if inbox_for_events.send(NodeInput::Exec(ev)).is_err() {
-                    break;
-                }
-            }
-        })
-        .expect("事件转发线程");
-
-    let store = RaftStore::open(&args.data_dir.join("raft.db"), &ids).expect("打开控制存储");
-    let cfg = NodeConfig {
-        coordination: Some(CoordinationConfig {
-            group,
-            validity: Duration::from_millis(args.execution_permit_ms),
-        }),
-        id: me,
-        peers: ids,
-        tick: Duration::from_millis(args.tick_ms),
-        election_ticks: 10,
-        heartbeat_ticks: 1,
-        status_file: Some(args.data_dir.join("status.json")),
-        directory_file: Some(directory_file),
-        cooldown: Duration::from_secs(20),
-        shutdown_grace: Duration::from_secs(args.shutdown_grace_s),
-        drives: args.drive_serials.len(),
-        snapshot: tape_rs::daemon::store::SnapshotPolicy {
-            entries: args.snapshot_entries,
-            bytes: args.snapshot_mib << 20,
-        },
-    };
-    if let Some(listen) = &args.client_listen {
-        let client_addrs = peers
-            .iter()
-            .map(|(id, addr)| {
-                (
-                    *id,
-                    format!(
-                        "{}:{}",
-                        addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr),
-                        args.client_port
-                    ),
-                )
-            })
-            .collect();
-        let ctx = Arc::new(HttpContext {
-            files: files.clone(),
-            status: status.clone(),
-            exec: Mutex::new(exec_tx.clone()),
-            node: Mutex::new(inbox_tx.clone()),
-            client_addrs,
-            wait_timeout: Duration::from_secs(600),
-        });
-        http::serve(listen, ctx).expect("启动客户端接口");
-        if let Some(vip) = http_vip.as_mut() {
-            vip.start(status.clone(), files.clone(), inbox_tx.clone())
-                .expect("启动 HTTP VIP");
-        }
-    }
-    install_signal_handler(inbox_tx.clone());
-    if let Err(e) = node::run_with_catalog(
-        cfg,
-        store,
-        Box::new(net),
-        Some(fetcher),
-        Some(inbox_tx.clone()),
-        inbox_rx,
-        exec_tx,
-        status,
-        Some(files.clone()),
-    ) {
-        eprintln!("ltfsd 退出: {}", e);
-        drop(http_vip);
+    if let Err(error) = run_libraries(args, peers, http_vip, control, fdb_owner) {
+        eprintln!("多库 ltfsd 退出：{error}");
         std::process::exit(1);
     }
 }
 
-/// 切换后拒绝旧文件服务重启；FDB 不可达或活动证明损坏均失败关闭。
-/// 本函数不授予 FDB 读写权限，正式切换仍需独立的运行时实现。
+/// Local Raft configuration records cannot alter an activated FDB device set.
+async fn require_offline_configuration_scope(
+    catalog: &tape_rs::managed_catalog::ManagedCatalog,
+    original: &tape_rs::daemon::multilib::LibrariesConfig,
+    config: &tape_rs::daemon::multilib::LibrariesConfig,
+) -> tape_rs::error::Result<()> {
+    use tape_rs::error::TapeError;
+
+    for library in &original.libraries {
+        let serial = &library.changer_serial;
+        let desired = config
+            .libraries
+            .iter()
+            .find(|entry| &entry.changer_serial == serial);
+        if !desired.is_some_and(|entry| entry.drive_serials == library.drive_serials) {
+            return Err(TapeError::NotReady(format!(
+                "带库 {serial} 的设备变更需要 FDB 设备身份迁移，离线 Raft 命令无法执行"
+            )));
+        }
+    }
+    for library in &config.libraries {
+        let serial = &library.changer_serial;
+        let route = catalog
+            .active_library_route(serial)
+            .await
+            .map_err(|error| TapeError::Catalog(error.to_string()))?;
+        if let Some(route) = route {
+            let devices = catalog
+                .drive_ha_devices(serial, route)
+                .await
+                .map_err(|error| TapeError::Catalog(error.to_string()))?;
+            let mut desired = library.drive_serials.clone();
+            desired.push(serial.clone());
+            desired.sort();
+            if devices.as_ref() != Some(&desired) {
+                return Err(TapeError::NotReady(format!(
+                    "带库 {serial} 已有 FDB 活动路由，离线 Raft 配置命令不能修改其活动设备集合"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn catalog_bootstrap(args: &Args) -> bool {
+    !(args.fdb_metadata_readonly
+        || args.fdb_owner_readonly
+        || args.fdb_owner_writable
+        || args.fdb_control_only
+        || args.verify_library_release_offline.is_some()
+        || args.verify_library_acquire_offline.is_some()
+        || args.activate_logical_library_offline.is_some()
+        || args.expand_libraries_offline
+        || args.replace_drive_offline.is_some()
+        || args.remove_drive_offline.is_some())
+}
+
+fn require_startup_mode(args: &Args) -> Result<(), &'static str> {
+    if !catalog_bootstrap(args) {
+        return Ok(());
+    }
+    if args.fdb_cluster_file.is_none()
+        || args.libraries_config.is_none()
+        || args.client_listen.is_none()
+    {
+        return Err("初始化启动要求 --fdb-cluster-file、--libraries-config 和 --client-listen");
+    }
+    if args.http_vip.is_some() {
+        return Err("初始化启动只监听各节点的 HTTP 地址，不能启用 VIP");
+    }
+    Ok(())
+}
+
+/// 启动前确认 FDB 路由，连接失败或活动路由损坏时停止。
 fn preflight_catalog(
     args: &Args,
     cluster_file: &std::path::Path,
@@ -965,9 +792,7 @@ fn preflight_catalog(
         let value = serde_json::from_slice(&std::fs::read(path)?)
             .map_err(|error| TapeError::Ltfs(format!("多库配置 JSON 无效：{error}")))?;
         let config = LibrariesConfig::parse(&value)?;
-        if !args.fdb_control_only {
-            config.check_manifest(&args.data_dir)?;
-        }
+        config.check_manifest(&args.data_dir)?;
         config
             .load_additions(&args.data_dir)?
             .libraries
@@ -994,27 +819,25 @@ fn preflight_catalog(
         let active = runtime
             .block_on(catalog.active_library_route(serial))
             .map_err(|error| TapeError::Ltfs(format!("带库 {serial} 的 FDB 路由无效：{error}")))?;
-        if args.fdb_metadata_readonly
-            || args.fdb_owner_readonly
-            || args.fdb_owner_writable
-            || args.fdb_control_only
-        {
+        if catalog_bootstrap(args) {
+            if active.is_some() {
+                return Err(TapeError::Ltfs(format!(
+                    "带库 {serial} 已有 FDB 活动路由，禁止再启动初始化屏障"
+                )));
+            }
+        } else {
             let route = active.ok_or_else(|| {
                 TapeError::Ltfs(format!(
                     "带库 {serial} 尚未激活 FDB 路由，禁止启动 FDB 运行时"
                 ))
             })?;
             active_routes.insert(serial.clone(), route);
-        } else if active.is_some() {
-            return Err(TapeError::Ltfs(format!(
-                "带库 {serial} 已切换到 FDB，禁止启动旧 Raft/SQLite 文件服务"
-            )));
         }
     }
     Ok(active_routes)
 }
 
-fn fdb_read_budget(args: &Args) -> Result<tape_rs::daemon::fdb_read::ReadStorageBudget, String> {
+fn fdb_read_budget(args: &Args) -> Result<tape_rs::daemon::media_read::ReadStorageBudget, String> {
     let bytes = |value: Option<u64>, default, name: &str, zero: bool| {
         let value = value.unwrap_or(default);
         if !zero && value == 0 {
@@ -1025,7 +848,7 @@ fn fdb_read_budget(args: &Args) -> Result<tape_rs::daemon::fdb_read::ReadStorage
             .filter(|n| *n <= i64::MAX as u64)
             .ok_or_else(|| format!("{name} 超过本地文件长度上限"))
     };
-    Ok(tape_rs::daemon::fdb_read::ReadStorageBudget {
+    Ok(tape_rs::daemon::media_read::ReadStorageBudget {
         index_bytes: bytes(args.fdb_read_index_mib, 131072, "索引临时库", false)?,
         cache_bytes: bytes(args.fdb_read_cache_mib, 131072, "extent 缓存", false)?,
         download_bytes: bytes(args.fdb_read_spool_mib, 131072, "下载暂存", false)?,
@@ -1035,7 +858,7 @@ fn fdb_read_budget(args: &Args) -> Result<tape_rs::daemon::fdb_read::ReadStorage
 
 struct FdbOwnerMode {
     writable: bool,
-    storage: tape_rs::daemon::fdb_read::ReadStorageBudget,
+    storage: tape_rs::daemon::media_read::ReadStorageBudget,
     catalog: Arc<tape_rs::managed_catalog::ManagedCatalog>,
     routes: std::collections::BTreeMap<String, tape_rs::managed_catalog::ActiveLibraryRoute>,
 }
@@ -1146,20 +969,23 @@ fn run_libraries(
             for library in &config.libraries {
                 let serial = &library.changer_serial;
                 let route = mode.routes[serial];
-                if let Some(devices) = rt
+                let devices = rt
                     .block_on(mode.catalog.drive_ha_devices(serial, route))
                     .map_err(|error| tape_rs::error::TapeError::Catalog(error.to_string()))?
-                {
-                    let mut expected = library.drive_serials.clone();
-                    expected.push(serial.clone());
-                    expected.sort();
-                    if devices != expected || !mode.writable || args.s3_listen.is_none() {
-                        return Err(tape_rs::error::TapeError::NotReady(format!(
-                            "带库 {serial} 的驱动器级 HA 要求原设备配置、FDB writer 与 S3 入口"
-                        )));
-                    }
-                    split.insert(serial.clone());
+                    .ok_or_else(|| {
+                        tape_rs::error::TapeError::NotReady(format!(
+                            "带库 {serial} 缺少逐驱动器 FDB 活动路由"
+                        ))
+                    })?;
+                let mut expected = library.drive_serials.clone();
+                expected.push(serial.clone());
+                expected.sort();
+                if devices != expected {
+                    return Err(tape_rs::error::TapeError::NotReady(format!(
+                        "带库 {serial} 的实际配置与逐驱动器 FDB 路由不符"
+                    )));
                 }
+                split.insert(serial.clone());
             }
         }
         for serial in &split {
@@ -1167,9 +993,9 @@ fn run_libraries(
         }
         (config, split)
     };
-    let fdb_active = fdb_owner.is_some() || control.is_some();
+    let bootstrap = catalog_bootstrap(&args);
     let mut locks = Vec::new();
-    for l in config.libraries.iter().filter(|_| control.is_none()) {
+    for l in config.libraries.iter().filter(|_| fdb_owner.is_some()) {
         locks.extend(lock_library_devices(l)?);
     }
     let (tx, rx) = channel();
@@ -1183,7 +1009,7 @@ fn run_libraries(
         &args.listen,
         &others,
         tx.clone(),
-        (!fdb_active).then(|| tape_rs::daemon::directory::Directory::snapshot_path(&bundle)),
+        bootstrap.then(|| tape_rs::daemon::directory::Directory::snapshot_path(&bundle)),
     )?;
     let fetcher = net.fetcher();
     let validity = Duration::from_millis(args.execution_permit_ms);
@@ -1194,6 +1020,7 @@ fn run_libraries(
     let mut contexts = BTreeMap::new();
     let mut runtimes = Vec::new();
     let mut loaded_drives = Vec::new();
+    let mut changer_statuses = BTreeMap::new();
     let client_addrs: HashMap<u64, String> = peers
         .iter()
         .map(|(id, addr)| {
@@ -1232,19 +1059,20 @@ fn run_libraries(
             use tape_rs::daemon::{drive_read, drive_recall};
             let mode = fdb_owner.as_ref().expect("驱动器级 HA 需 FDB writer");
             let serial = &library.changer_serial;
-            let owner = executor::FdbOwnerControl {
+            let owner = executor::DeviceCatalog {
                 serial: serial.clone(),
                 route: mode.routes[serial],
                 catalog: mode.catalog.clone(),
                 storage: mode.storage,
             };
+            let first_drive = loaded_drives.len();
             for drive in &library.drive_serials {
                 let provider = executor::OfflineSgProvider(SgProvider {
                     changer_serial: None,
                     changer_target_port: None,
                     drive_serials: vec![drive.clone()],
                 });
-                let (runtime, reader) = drive_read::spawn_loaded_drive_reader(
+                let (runtime, reader) = drive_read::spawn_drive_actor(
                     owner.clone(),
                     drive.clone(),
                     args.id,
@@ -1254,98 +1082,52 @@ fn run_libraries(
                         None,
                     )?,
                     tx.clone(),
+                    mode.writable,
                     move || open_device(&provider),
                 )?;
                 runtimes.push(runtime);
                 loaded_drives.push(reader);
+            }
+            if mode.writable {
+                drive_read::spawn_local_reclaim(
+                    owner.clone(),
+                    args.id,
+                    loaded_drives[first_drive..].to_vec(),
+                )?;
             }
             let provider = executor::OfflineSgProvider(SgProvider {
                 changer_serial: Some(serial.clone()),
                 changer_target_port: library.changer_target_port.clone(),
                 drive_serials: Vec::new(),
             });
-            let changer = drive_recall::spawn_drive_recall_changer(
+            let changer = drive_recall::spawn_changer_actor(
                 owner,
                 library.drive_serials.clone(),
                 args.id,
-                FileService::with_options(dir.join("fdb-changer"), policy, None)?,
                 tx.clone(),
+                mode.writable,
                 move || open_device(&provider),
             )?;
+            changer_statuses.insert(serial.clone(), changer.status.clone());
             runtimes.push(changer);
             continue;
         }
-        let directory_file = (!fdb_active).then(|| dir.join("directory.db"));
+        let directory_file = bootstrap.then(|| dir.join("directory.db"));
         if let Some(path) = directory_file.as_ref() {
-            // 旧目录模式先创建目录，HTTP reader 可在协调线程之前打开。
+            // 初始化屏障的审计可在协调线程之前打开目录。
             drop(tape_rs::daemon::directory::Directory::open(path)?);
         }
         let files = if let Some(mode) = control.as_ref() {
             FileService::control_only(Some(mode.audits[&library.changer_serial].clone()))
         } else {
-            FileService::with_options(
-                dir.join(if fdb_active {
-                    "fdb-owner-spool"
-                } else {
-                    "spool"
-                }),
-                policy,
-                directory_file.clone(),
-            )?
+            FileService::catalog_bootstrap(directory_file.clone().expect("空库初始化控制目录"))
         };
         let status = Arc::new(Mutex::new(NodeStatus::default()));
         let (exec, requests) = channel();
         let (events, event_rx) = channel();
-        files.set_executor(exec.clone());
-        files.set_task_events(events.clone());
-        let provider = control.is_none().then(|| {
-            #[cfg(test)]
-            CONTROL_ONLY_PROVIDER_CONSTRUCTIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Box::new(SgProvider {
-                changer_serial: Some(library.changer_serial.clone()),
-                changer_target_port: library.changer_target_port.clone(),
-                drive_serials: library.drive_serials.clone(),
-            })
-        });
-        let opts = ExecOptions {
-            node_id: args.id,
-            interval: Duration::from_millis(args.interval_ms),
-            demo_write: args.demo_write,
-            salvage: args.salvage,
-            block_size: args.block_size,
-            read_idle: Duration::from_millis(args.read_idle_ms),
-        };
-        let (f, s) = (files.clone(), status.clone());
-        let fdb_control =
-            fdb_owner
-                .as_ref()
-                .map(|mode| tape_rs::daemon::executor::FdbOwnerControl {
-                    storage: mode.storage,
-                    catalog: mode.catalog.clone(),
-                    serial: library.changer_serial.clone(),
-                    route: *mode
-                        .routes
-                        .get(&library.changer_serial)
-                        .expect("已预检全部带库活动路由"),
-                });
-        let fdb_writable = fdb_owner.as_ref().is_some_and(|mode| mode.writable);
         thread::Builder::new()
             .name(format!("ltfsd-{}", library.changer_serial))
-            .spawn(move || {
-                let Some(provider) = provider else {
-                    tape_rs::daemon::control_only::run_deny(requests, events);
-                    return;
-                };
-                if let Some(control) = fdb_control {
-                    if fdb_writable {
-                        executor::run_fdb_writer(provider, opts, requests, events, f, s, control);
-                    } else {
-                        executor::run_fdb_owner(provider, opts, requests, events, f, s, control);
-                    }
-                    return;
-                }
-                executor::run(provider, opts, requests, events, f, s);
-            })?;
+            .spawn(move || tape_rs::daemon::control_only::run_deny(requests, events))?;
         let scoped = multilib::scoped_sender(library.changer_serial.clone(), tx.clone());
         let forward = scoped.clone();
         thread::spawn(move || {
@@ -1374,26 +1156,17 @@ fn run_libraries(
             directory_file,
             exec,
             status,
-            files: ctx.files.clone(),
         });
     }
-    let gateway_files = if control.is_some() {
-        FileService::control_only(None)
+    let gateway_files = if fdb_owner.is_some() {
+        FileService::with_options(args.data_dir.join("fdb-gateway-spool"), policy, None)?
     } else {
-        FileService::with_options(
-            args.data_dir.join(if fdb_active {
-                "fdb-gateway-spool"
-            } else {
-                "gateway-spool"
-            }),
-            policy,
-            None,
-        )?
+        FileService::control_only(None)
     };
     let gateway_status = Arc::new(Mutex::new(NodeStatus::default()));
     let (exec, requests) = channel();
     let (events, event_rx) = channel();
-    if control.is_some() {
+    if fdb_owner.is_none() {
         thread::spawn(move || tape_rs::daemon::control_only::run_deny(requests, events));
     } else {
         #[cfg(test)]
@@ -1422,7 +1195,6 @@ fn run_libraries(
         directory_file: None,
         exec: exec.clone(),
         status: gateway_status.clone(),
-        files: gateway_files.clone(),
     });
     let gateway = Arc::new(HttpContext {
         files: gateway_files.clone(),
@@ -1441,7 +1213,6 @@ fn run_libraries(
                 listen,
                 mode.catalog.clone(),
                 mode.routes.clone(),
-                contexts.clone(),
                 gateway.clone(),
                 s3_peer_addrs(&args, &peers),
                 client_addrs.clone(),
@@ -1461,47 +1232,40 @@ fn run_libraries(
                 gateway.clone(),
                 client_addrs.clone(),
             )?;
+        } else if let Some(mode) = fdb_owner.as_ref() {
+            let cluster = args
+                .fdb_cluster_file
+                .as_ref()
+                .and_then(|path| path.to_str())
+                .expect("clap 已检查 FDB 集群文件路径");
+            let catalog = tape_rs::managed_catalog::ManagedCatalog::open(Some(cluster))
+                .map_err(|error| tape_rs::error::TapeError::Catalog(error.to_string()))?;
+            let control = gateway::control_router(
+                config.clone(),
+                runtimes
+                    .iter()
+                    .map(|runtime| (runtime.id.clone(), runtime.status.clone()))
+                    .collect(),
+                gateway.status.clone(),
+            );
+            tape_rs::daemon::catalog_http::serve_drive_ha(
+                listen,
+                Arc::new(catalog),
+                mode.routes.clone(),
+                client_addrs,
+                mode.writable.then_some(mode.storage),
+                control,
+                loaded_drives,
+                changer_statuses,
+            )?;
         } else {
-            if let Some(mode) = fdb_owner.as_ref() {
-                let cluster = args
-                    .fdb_cluster_file
-                    .as_ref()
-                    .and_then(|path| path.to_str())
-                    .expect("clap 已检查 FDB 集群文件路径");
-                let catalog = tape_rs::managed_catalog::ManagedCatalog::open(Some(cluster))
-                    .map_err(|error| tape_rs::error::TapeError::Catalog(error.to_string()))?;
-                let control = gateway::control_router(
-                    config.clone(),
-                    runtimes
-                        .iter()
-                        .map(|runtime| (runtime.id.clone(), runtime.status.clone()))
-                        .collect(),
-                    gateway.status.clone(),
-                );
-                if mode.writable {
-                    tape_rs::daemon::fdb_http::serve_writer_with_drive_ha(
-                        listen,
-                        Arc::new(catalog),
-                        mode.routes.clone(),
-                        contexts,
-                        client_addrs,
-                        mode.storage,
-                        control,
-                        loaded_drives,
-                    )?;
-                } else {
-                    tape_rs::daemon::fdb_http::serve_owner(
-                        listen,
-                        Arc::new(catalog),
-                        mode.routes.clone(),
-                        contexts,
-                        client_addrs,
-                        control,
-                    )?;
-                }
-            } else {
-                gateway::serve(listen, config.clone(), contexts, gateway, client_addrs)?;
-            }
+            gateway::serve_catalog_bootstrap(
+                listen,
+                config.clone(),
+                contexts,
+                gateway,
+                client_addrs,
+            )?;
         }
         if let Some(vip) = vip.as_mut() {
             vip.start(gateway_status, gateway_files, tx.clone())?;
@@ -1517,7 +1281,7 @@ fn run_libraries(
         election_ticks: 10,
         heartbeat_ticks: 1,
         status_file: Some(args.data_dir.join("status.json")),
-        directory_file: (!fdb_active).then_some(bundle),
+        directory_file: bootstrap.then_some(bundle),
         cooldown: Duration::from_secs(20),
         snapshot: tape_rs::daemon::store::SnapshotPolicy {
             entries: args.snapshot_entries,
@@ -1548,7 +1312,68 @@ mod fdb_owner_cli_tests {
     use super::*;
 
     #[test]
-    fn handoff_enable_requires_an_offline_scope_and_rejects_a_live_peer() {
+    fn startup_without_a_business_mode_requires_the_catalog_bootstrap_configuration() {
+        let mut argv = vec![
+            "ltfsd",
+            "--id",
+            "1",
+            "--listen",
+            "127.0.0.1:7400",
+            "--data-dir",
+            "/tmp/bootstrap",
+        ];
+        let args = Args::try_parse_from(&argv).unwrap();
+        assert!(require_startup_mode(&args).is_err());
+        argv.extend([
+            "--fdb-cluster-file",
+            "fdb.cluster",
+            "--libraries-config",
+            "libraries.json",
+            "--client-listen",
+            "127.0.0.1:7401",
+        ]);
+        let args = Args::try_parse_from(&argv).unwrap();
+        assert!(require_startup_mode(&args).is_ok());
+        assert!(catalog_bootstrap(&args));
+        argv.extend(["--http-vip", "127.0.0.2", "--http-vip-interface", "lo"]);
+        assert!(require_startup_mode(&Args::try_parse_from(&argv).unwrap()).is_err());
+        argv.push("--fdb-owner-writable");
+        let args = Args::try_parse_from(&argv).unwrap();
+        assert!(require_startup_mode(&args).is_ok());
+        assert!(!catalog_bootstrap(&args));
+    }
+
+    #[test]
+    fn offline_acquire_requires_the_original_operation_and_drain_confirmation() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut argv = vec![
+            "ltfsd",
+            "--id",
+            "1",
+            "--listen",
+            "127.0.0.1:7400",
+            "--data-dir",
+            "/tmp/node",
+            "--libraries-config",
+            "/tmp/libraries.json",
+            "--fdb-cluster-file",
+            "/tmp/fdb.cluster",
+            "--verify-library-acquire-offline",
+            "B",
+            "--handoff-namespace",
+            &id,
+            "--verify-acquire-operation",
+            &id,
+        ];
+        assert!(Args::try_parse_from(&argv).is_err());
+        argv.push("--confirm-acquire-commands-drained");
+        let args = Args::try_parse_from(&argv).unwrap();
+        assert!(!catalog_bootstrap(&args));
+        assert!(require_startup_mode(&args).is_ok());
+    }
+
+    #[test]
+    fn verify_release_requires_original_identity_and_offline_peers() {
         let mut args = vec![
             "ltfsd",
             "--id",
@@ -1561,13 +1386,18 @@ mod fdb_owner_cli_tests {
             "/tmp/libraries.json",
             "--fdb-cluster-file",
             "/tmp/fdb.cluster",
-            "--enable-library-handoff-offline",
+            "--verify-library-release-offline",
             "CHANGER",
         ];
         assert!(Args::try_parse_from(&args).is_err());
         args.extend([
             "--handoff-namespace",
             "c95fd1f3-c445-4f01-bcec-d3d4b2e3228e",
+        ]);
+        assert!(Args::try_parse_from(&args).is_err());
+        args.extend([
+            "--verify-release-operation",
+            "dc3f4c57-44dd-4eb1-a98d-1f9ad41b6e76",
         ]);
         assert!(Args::try_parse_from(&args).is_ok());
         args.extend(["--fdb-owner-writable", "--client-listen", "127.0.0.1:7500"]);

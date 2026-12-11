@@ -479,10 +479,18 @@ pub(super) async fn tape_changed_at(
         if routing::decode_active(&active)?.route.namespace != ns { return Ok(()); }
         let data = inventory::inventory_entry(tr, serial, ns, barcode).await?
             .unwrap_or_else(|| json!({"barcode":barcode,"assignment":null,"pool":null}));
-        let observation = inventory::read_at(tr, serial, ns).await?.unwrap_or(Value::Null);
-        let owner = tr.get(&owner_key(serial), false).await?;
-        let owner_matches = owner.as_deref().is_some_and(|v| v.len() == 8
-            && observation["round"].as_u64() == Some(read_u64(v)));
+        let (observation, owner_matches) = if active[0] == routing::DRIVE_ROUTE_VERSION {
+            let (inventory, current) = library_observations::management_inventory_at(
+                tr, ns, serial, None, true,
+            ).await?;
+            (inventory.unwrap_or(Value::Null), current == Some(true))
+        } else {
+            let observation = inventory::read_at(tr, serial, ns).await?.unwrap_or(Value::Null);
+            let owner = tr.get(&owner_key(serial), false).await?;
+            let owner_matches = owner.as_deref().is_some_and(|v| v.len() == 8
+                && observation["round"].as_u64() == Some(read_u64(v)));
+            (observation, owner_matches)
+        };
         let state = tape_inventory_state(&data, &observation, owner_matches);
         let locations: Vec<_> = observation["volumes"].as_array().into_iter().flatten()
             .filter(|v| v["barcode"] == barcode)

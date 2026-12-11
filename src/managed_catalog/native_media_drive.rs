@@ -1,0 +1,396 @@
+use super::super::drive_read_owner::{self, Phase};
+use super::management::{handoff::drive, rescan};
+use super::*;
+
+impl MediaActor {
+    pub(in crate::managed_catalog::control) async fn require(
+        &self,
+        tr: &Transaction,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: u64,
+    ) -> Result<Uuid> {
+        if matches!(self, Self::Library) {
+            return routing::require_runtime_active_owner(tr, serial, route, owner).await;
+        }
+        let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
+        match self {
+            Self::Changer(claim) if claim.round == owner => {
+                rescan::require_changer_inflight_at(tr, ns, serial, *claim).await?;
+            }
+            Self::Drive {
+                serial: drive_serial,
+                claim,
+            } => {
+                if !drive::allow_inflight(tr, ns, serial).await? {
+                    return Err(CatalogError::OwnerFenced);
+                }
+                drive::require_unsealed(tr, ns, serial).await?;
+                if !drive_read_owner::current(
+                    tr,
+                    &drive_read_owner::owner_key(ns, serial, drive_serial),
+                )
+                .await?
+                .is_some_and(|record| record.claim == *claim && record.phase == Phase::Idle)
+                {
+                    return Err(CatalogError::OwnerFenced);
+                }
+            }
+            _ => return Err(CatalogError::OwnerFenced),
+        }
+        Ok(ns)
+    }
+}
+
+pub(super) async fn publish_drive_at(
+    tr: &Transaction,
+    import: &NativeMediaImport,
+    volume: Uuid,
+) -> Result<()> {
+    let MediaActor::Drive {
+        serial: drive,
+        claim,
+    } = &import.actor
+    else {
+        return Ok(());
+    };
+    let key = drive_read_owner::owner_key(import.request.namespace(), import.serial(), drive);
+    let record = drive_read_owner::current(tr, &key)
+        .await?
+        .filter(|record| record.claim == *claim && record.phase == Phase::Idle)
+        .ok_or(CatalogError::OwnerFenced)?;
+    let progress = load::drive_progress(tr, import, drive)
+        .await?
+        .ok_or(CatalogError::OwnerFenced)?;
+    if progress.phase != NativeMediaLoadPhase::Loaded {
+        return Err(CatalogError::Incomplete);
+    }
+    drive_read_owner::store(
+        tr,
+        &key,
+        drive_read_owner::Record {
+            phase: Phase::Reading { volume },
+            ..record
+        },
+    )
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn next_changer_media_import(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DriveReadClaim,
+    ) -> Result<Option<NativeMediaImport>> {
+        let tr = self.db.create_trx()?;
+        let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        if !routing::drive_mode_at(&tr, serial).await? {
+            return Ok(None);
+        }
+        let task = management::moves::pending_at(&tr, ns, serial).await?;
+        let request = if let Some(task) = task {
+            if task["request"]["change"]["kind"] != "media-import" {
+                return Ok(None);
+            }
+            ManagementRequest::parse(task["request"].clone())?
+        } else {
+            match management::exclusion::require_available_at(&tr, ns, serial).await {
+                Ok(()) => {}
+                Err(CatalogError::PoolBusy) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+            if drive_read_owner::recall::pending(&tr, ns, serial)
+                .await?
+                .is_some()
+            {
+                return Ok(None);
+            }
+            let Some((request, _)) =
+                rescan::queued_changer_task_at(&tr, ns, serial, "media-import").await?
+            else {
+                return Ok(None);
+            };
+            request
+        };
+        self.start_media(
+            serial,
+            route,
+            claim.round,
+            request.epoch(),
+            request.operation(),
+            MediaActor::Changer(claim),
+        )
+        .await
+    }
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn admit_drive_media_import(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        request: &ManagementRequest,
+    ) -> Result<Value> {
+        if request.value()["library"] != serial
+            || request.namespace() != route.route.namespace
+            || request.value()["change"]["kind"] != "media-import"
+        {
+            return Err(CatalogError::Invalid("原生导入请求与带库或命名空间不符"));
+        }
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        if let Some(saved) = management::read_task_at(
+                            &tr,
+                            ns,
+                            serial,
+                            request.epoch(),
+                            request.operation(),
+                        )
+                        .await?
+                        {
+                            if saved["fingerprint"] != request.fingerprint() {
+                                return Err(CatalogError::Invalid(
+                                    "原导入任务身份已由不同参数使用",
+                                ));
+                            }
+                            return Ok(saved);
+                        }
+                        drive::require_admitting(&tr, ns, serial).await?;
+                        if drive_read_owner::recall::ready_changer_at(&tr, ns, serial)
+                            .await?
+                            .is_none()
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        if request.epoch() != requests::window(&tr, ns).await?.accepting {
+                            return Err(CatalogError::Invalid("管理请求代次已关闭"));
+                        }
+                        let barcode = request.value()["change"]["barcode"]
+                            .as_str()
+                            .expect("barcode");
+                        let pool = request.value()["change"]["pool"].as_str().expect("pool");
+                        selected_pool::require_tape_available(&tr, ns, serial, barcode).await?;
+                        replicated_pools::require_independent_at(
+                            &tr,
+                            ns,
+                            Uuid::parse_str(pool).expect("validated pool ID"),
+                        )
+                        .await?;
+                        logical_libraries::require_business_scope_at(
+                            &tr,
+                            ns,
+                            serial,
+                            request.logical_library(),
+                        )
+                        .await?;
+                        logical_libraries::mechanical_resources_at(&tr, ns, serial, request)
+                            .await?;
+                        management::enqueue_at(&tr, serial, request).await
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn native_intake_drive_candidates(
+        &self,
+        import: &NativeMediaImport,
+        owner: u64,
+        drives: &[String],
+        density: u16,
+        allow_occupied: bool,
+    ) -> Result<Vec<String>> {
+        let tr = self.db.create_trx()?;
+        let state = state(&tr, import, owner).await?;
+        if state["abort"] == true {
+            return Ok(Vec::new());
+        }
+        let ns = import.request.namespace();
+        let serial = import.serial();
+        let resources =
+            logical_libraries::mechanical_resources_at(&tr, ns, serial, &import.request).await?;
+        let assignment = ManagedCatalog::verified_assignment(&tr, serial, import.barcode())
+            .await?
+            .ok_or(CatalogError::Corrupt("原导入的磁带归属缺失"))?;
+        if !assignment.allows_io() {
+            return Ok(Vec::new());
+        }
+        let mut available = Vec::new();
+        for drive in drives {
+            if resources
+                .as_ref()
+                .is_some_and(|resources| !resources.drives.contains(drive))
+                || !drive_read_owner::current(&tr, &drive_read_owner::owner_key(ns, serial, drive))
+                    .await?
+                    .is_some_and(|record| {
+                        (record.phase == Phase::Idle
+                            || allow_occupied && matches!(record.phase, Phase::Reading { .. }))
+                            && record.densities & density != 0
+                    })
+            {
+                continue;
+            }
+            let policy = management::extensions::settings(&tr, ns, drive).await?;
+            if policy["enabled"] == true
+                && policy["role"]
+                    .as_str()
+                    .is_some_and(|role| role.contains('r'))
+            {
+                available.push(drive.clone());
+            }
+        }
+        Ok(available)
+    }
+
+    pub(crate) async fn drive_media_import(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        drive_serial: &str,
+        claim: DriveReadClaim,
+    ) -> Result<Option<(NativeMediaImport, u64, NativeMediaLoadProgress)>> {
+        let tr = self.db.create_trx()?;
+        let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        if !routing::drive_mode_at(&tr, serial).await? {
+            return Ok(None);
+        }
+        let Some(task) = management::moves::pending_at(&tr, ns, serial).await? else {
+            return Ok(None);
+        };
+        if task["request"]["change"]["kind"] != "media-import" {
+            return Ok(None);
+        }
+        let owner = task["owner_epoch"]
+            .as_u64()
+            .ok_or(CatalogError::Corrupt("原导入任务轮次缺失"))?;
+        let mut import = NativeMediaImport {
+            request: ManagementRequest::parse(task["request"].clone())?,
+            route,
+            refresh: None,
+            actor: MediaActor::Drive {
+                serial: drive_serial.into(),
+                claim,
+            },
+        };
+        import.refresh = refresh::load(&tr, &import).await?;
+        let Some(progress) = load::drive_progress(&tr, &import, drive_serial).await? else {
+            return Ok(None);
+        };
+        state(&tr, &import, owner).await?;
+        Ok(Some((import, owner, progress)))
+    }
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn recover_drive_intake(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        drive_serial: &str,
+        claim: DriveReadClaim,
+        densities: (u16, u16),
+    ) -> Result<bool> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns =
+                            routing::require_expected_active_namespace(&tr, serial, Some(route))
+                                .await?;
+                        if !routing::drive_mode_at(&tr, serial).await? {
+                            return Ok(false);
+                        }
+                        let Some(task) = management::moves::pending_at(&tr, ns, serial).await?
+                        else {
+                            return Ok(false);
+                        };
+                        if task["request"]["change"]["kind"] != "media-import" {
+                            return Ok(false);
+                        }
+                        let import = NativeMediaImport {
+                            request: ManagementRequest::parse(task["request"].clone())?,
+                            route,
+                            refresh: None,
+                            actor: MediaActor::Drive {
+                                serial: drive_serial.into(),
+                                claim,
+                            },
+                        };
+                        let draining =
+                            load::eviction::draining_volume_at(&tr, serial, route, drive_serial)
+                                .await?;
+                        if draining.is_none()
+                            && !load::planned_drive(&tr, &import, drive_serial).await?
+                        {
+                            return Ok(false);
+                        }
+                        if !drive::allow_inflight(&tr, ns, serial).await? {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        drive::require_unsealed(&tr, ns, serial).await?;
+                        let key = drive_read_owner::owner_key(ns, serial, drive_serial);
+                        let record = drive_read_owner::current(&tr, &key)
+                            .await?
+                            .filter(|record| record.claim == claim)
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        let phase =
+                            draining.map_or(Phase::Idle, |volume| Phase::Draining { volume });
+                        if record.phase == phase {
+                            return Ok(true);
+                        }
+                        if !matches!(record.phase, Phase::Fencing { .. }) {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        let refreshed =
+                            load::eviction::refresh_volume_at(&tr, &import, drive_serial).await?;
+                        if let Some(volume) = refreshed {
+                            load::eviction::require_refresh_quiet_at(&tr, serial, volume).await?;
+                        }
+                        drive_read_owner::store(
+                            &tr,
+                            &key,
+                            drive_read_owner::Record {
+                                phase,
+                                densities: densities.0,
+                                write_densities: densities.1,
+                                ..record
+                            },
+                        )?;
+                        if let Some(volume) = refreshed {
+                            drive_write_owner::retire_evicted_writer(&tr, ns, volume);
+                        }
+                        Ok(true)
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn drive_intake_format_allowed(
+        &self,
+        import: &NativeMediaImport,
+        owner: u64,
+    ) -> Result<bool> {
+        let MediaActor::Drive { serial: drive, .. } = &import.actor else {
+            return Err(CatalogError::OwnerFenced);
+        };
+        let tr = self.db.create_trx()?;
+        let state = state(&tr, import, owner).await?;
+        let ns = import.request.namespace();
+        let policy = management::extensions::settings(&tr, ns, drive).await?;
+        let tape =
+            ManagedCatalog::verified_assignment(&tr, import.serial(), import.barcode()).await?;
+        Ok(state["abort"] == false
+            && policy["enabled"] == true
+            && policy["role"]
+                .as_str()
+                .is_some_and(|role| role.contains('m'))
+            && tape.is_some_and(|tape| tape.allows_io()))
+    }
+}

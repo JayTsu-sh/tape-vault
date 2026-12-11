@@ -274,6 +274,8 @@ impl Coordinator {
         local: &mut String,
     ) {
         match event {
+            #[cfg(feature = "fdb")]
+            ExecEvent::ReclaimPlacement(_) => {}
             ExecEvent::Management { round, command } => self.report(round, command),
             ExecEvent::FileTask {
                 task,

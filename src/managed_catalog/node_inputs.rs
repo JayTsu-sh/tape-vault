@@ -297,12 +297,21 @@ impl ManagedCatalog {
     pub(crate) async fn prepare_node_mutation_plan(
         &self,
         route: ActiveLibraryRoute,
+        owner: u64,
         inputs: &PreparedNodeMutationInputs,
         source: ActiveIndexIdentity,
         index: &crate::ltfs::index::LtfsIndex,
     ) -> Result<NodeMutationPlan> {
         let baseline = &inputs.baseline;
         let tr = self.db.create_trx()?;
+        node_attempts::media_namespace(
+            &tr,
+            &baseline.library_serial,
+            route,
+            owner,
+            source.volume_uuid,
+        )
+        .await?;
         require_inputs_at(&tr, route, baseline.owner_epoch, inputs).await?;
         let placement = verified_placement(&tr, source.volume_uuid)
             .await?
@@ -347,7 +356,7 @@ impl ManagedCatalog {
                 pool: baseline.pool,
                 operation: baseline.operation,
                 request_epoch: baseline.request_epoch,
-                owner_epoch: baseline.owner_epoch,
+                owner_epoch: owner,
                 parent: baseline.parent.id,
                 parent_version: baseline.parent.version,
                 node: baseline.node,
@@ -362,7 +371,7 @@ impl ManagedCatalog {
             &inputs.ancestors,
             target,
         )?;
-        plan.validate_prepared_inputs(inputs)?;
+        plan.validate_prepared_inputs_for_owner(inputs, owner)?;
         if let Some(ResolvedPath::File { copy, .. }) = &baseline.current {
             plan.validate_source_copy(copy)?;
         }

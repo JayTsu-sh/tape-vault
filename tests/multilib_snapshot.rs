@@ -9,7 +9,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use tape_rs::daemon::{
-    files::{BatchPolicy, FileService},
+    files::FileService,
     multilib::{self, GATEWAY, GatewayProvider, LibrariesConfig, LibraryRuntime},
     net::{AdminReply, Network, NodeInput},
     node::{CoordinationConfig, NodeConfig, NodeStatus, SharedStatus},
@@ -70,12 +70,6 @@ fn control_only_snapshot_catchup_restores_owner_permission_without_sqlite_bundle
             statuses.insert((id, name.into()), status.clone());
             let (exec, requests) = mpsc::channel();
             let (events, event_rx) = mpsc::channel();
-            let files = FileService::with_options(
-                dir.join(format!("spool-{name}")),
-                BatchPolicy::default(),
-                None,
-            )
-            .unwrap();
             let forward = multilib::scoped_sender(name.into(), peers[&id].clone());
             std::thread::spawn(move || {
                 for event in event_rx {
@@ -84,7 +78,7 @@ fn control_only_snapshot_catchup_restores_owner_permission_without_sqlite_bundle
                     }
                 }
             });
-            let worker_files = files.clone();
+            let worker_files = FileService::control_only(None);
             std::thread::spawn(move || {
                 multilib::run_gateway(Box::new(GatewayProvider), requests, events, worker_files)
             });
@@ -94,7 +88,6 @@ fn control_only_snapshot_catchup_restores_owner_permission_without_sqlite_bundle
                 drives: 0,
                 directory_file: None,
                 exec,
-                files,
                 status,
             });
         }

@@ -306,8 +306,14 @@ impl ManagedCatalog {
         attempt: &NodeMutationAttempt,
     ) -> Result<Option<NodeMutationObservation>> {
         let tr = self.db.create_trx()?;
-        let namespace =
-            routing::require_runtime_active_owner(&tr, &attempt.library, route, owner).await?;
+        let namespace = media_namespace(
+            &tr,
+            &attempt.library,
+            route,
+            owner,
+            attempt.previous.volume_uuid,
+        )
+        .await?;
         if namespace != attempt.namespace {
             return Err(CatalogError::Invalid("节点观察与活动命名空间不符"));
         }

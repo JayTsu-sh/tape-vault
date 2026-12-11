@@ -10,13 +10,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::Parser;
 use fuser::*;
 use nix::libc;
-use tape_rs::client::Client;
-use tape_rs::tapefs::{Attr, Backend, ClientBackend, Res, TapeFs};
+use tape_rs::tapefs::{Attr, Backend, Res, TapeFs};
 #[cfg(test)]
 use tape_rs::tapefs::{UploadOutcome, UploadState};
 
 #[derive(Parser)]
-#[command(name = "tape-fuse", about = "挂载 ltfsd 文件服务；fsync 确认落带")]
+#[command(
+    name = "tape-fuse",
+    about = "挂载 ltfsd 文件服务；fsync 确认落带",
+    group(clap::ArgGroup::new("mount_mode")
+        .args(["library_changer", "fdb_namespace", "replicated_pool"])
+        .required(true))
+)]
 struct Args {
     /// 节点的客户端接口地址，可重复指定
     #[arg(
@@ -26,10 +31,10 @@ struct Args {
         conflicts_with = "library_changer"
     )]
     endpoints: Vec<String>,
-    /// 目标带库的真实 changer 序列号；省略时访问默认库
+    /// 挂载 FDB namespace 时使用的真实带库序列号
     #[arg(long = "library", conflicts_with = "library_changer")]
     library_serial: Option<String>,
-    /// 文件命名空间的池名称或 UUID；库内有多个池时必填
+    /// 挂载 FDB namespace 时使用的池 UUID
     #[arg(long, conflicts_with = "library_changer")]
     pool: Option<String>,
     /// 固定 FDB 命名空间；须指定 --library 和 UUID 格式的 --pool，默认只读
@@ -582,7 +587,8 @@ fn main() {
             .map_err(std::io::Error::other)?;
             let fs = TapeFs::new(backend, args.cache_dir)?;
             fuser::mount(Adapter::new(fs), args.mountpoint, &config)
-        } else if let Some(namespace) = args.fdb_namespace {
+        } else {
+            let namespace = args.fdb_namespace.expect("已校验挂载模式");
             let serial = args
                 .library_serial
                 .ok_or_else(|| std::io::Error::other("FDB 挂载必须指定 --library"))?;
@@ -609,16 +615,6 @@ fn main() {
             }
             .map_err(std::io::Error::other)?;
             let fs = TapeFs::new(backend, args.cache_dir)?;
-            fuser::mount(Adapter::new(fs), args.mountpoint, &config)
-        } else {
-            let mut client = Client::new(args.endpoints);
-            if let Some(serial) = args.library_serial {
-                client = client.with_library(serial).map_err(std::io::Error::other)?;
-            }
-            if let Some(pool) = args.pool {
-                client = client.with_pool(pool).map_err(std::io::Error::other)?;
-            }
-            let fs = TapeFs::new(ClientBackend::new(client), args.cache_dir)?;
             fuser::mount(Adapter::new(fs), args.mountpoint, &config)
         }
     })();
@@ -672,7 +668,7 @@ mod tests {
             .unwrap();
         writable.drain(index..index + 2);
         assert!(Args::try_parse_from(writable).is_err());
-        for flag in ["--library", "--pool"] {
+        for flag in ["--library", "--pool", "--fdb-namespace"] {
             let mut missing = arguments.clone();
             let index = missing
                 .iter()
@@ -719,43 +715,6 @@ mod tests {
                 "{option:?}"
             );
         }
-    }
-
-    #[test]
-    fn remote_mount_selects_serial_and_cannot_mix_local_device_mode() {
-        let args = Args::try_parse_from([
-            "tape-fuse",
-            "-e",
-            "127.0.0.1:7401",
-            "--library",
-            "55L3A78011W9LL01",
-            "--cache-dir",
-            "/tmp/cache",
-            "/tmp/mount",
-        ])
-        .unwrap();
-        assert_eq!(args.library_serial.as_deref(), Some("55L3A78011W9LL01"));
-        assert!(
-            Args::try_parse_from([
-                "tape-fuse",
-                "--library",
-                "55L3A78011W9LL01",
-                "--library-changer",
-                "/dev/sg0",
-                "--library-changer-serial",
-                "55L3A78011W9LL01",
-                "--library-state",
-                "/tmp/state",
-                "--library-drive",
-                "drive=/dev/sg1",
-                "--library-round",
-                "1",
-                "--cache-dir",
-                "/tmp/cache",
-                "/tmp/mount",
-            ])
-            .is_err()
-        );
     }
 
     mod library_support {

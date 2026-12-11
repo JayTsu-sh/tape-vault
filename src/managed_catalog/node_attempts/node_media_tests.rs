@@ -1,5 +1,5 @@
 use super::*;
-use crate::daemon::fdb_node_media::{NodeMediaResult, execute_node_mutation};
+use crate::daemon::node_media::{NodeMediaResult, execute_node_mutation};
 use crate::scsi::cdb::opcode;
 use crate::scsi::sim::{Fault, FaultAction, SimTransport};
 
@@ -31,7 +31,7 @@ async fn run<'a>(
     scope: &Scope<'_>,
     volume: LtfsVolume<'a>,
     task: &NodeMutationTask,
-) -> crate::error::Result<crate::daemon::fdb_node_media::NodeMediaCommit<'a>> {
+) -> crate::error::Result<crate::daemon::node_media::NodeMediaCommit<'a>> {
     Box::pin(execute_node_mutation(
         scope.catalog,
         volume,
@@ -421,13 +421,11 @@ async fn attributes_http(scope: &Scope<'_>, path: &str) -> serde_json::Value {
     use base64::Engine as _;
     use http_body_util::BodyExt as _;
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
-    let router = crate::daemon::fdb_http::owner_router(
+    let router = crate::daemon::catalog_http::loaded_drive_status_router(
         std::sync::Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap()),
         std::collections::BTreeMap::from([(scope.serial.to_string(), scope.route)]),
-        Default::default(),
-        Default::default(),
-    )
-    .unwrap();
+        Vec::new(),
+    );
     let request = axum::http::Request::builder()
         .uri(format!(
             "/v1/fdb/attributes/{}?pool={}&path={}",

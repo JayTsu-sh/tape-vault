@@ -1359,7 +1359,7 @@ impl ManagedCatalog {
             return Ok(());
         }
         let tr = self.db.create_trx()?;
-        if routing::require_runtime_active_owner(&tr, &task.library_serial, route, owner).await?
+        if node_tasks::metadata_namespace(&tr, &task.library_serial, route, owner).await?
             != task.namespace
         {
             return Err(invalid_attempt());
@@ -1498,6 +1498,8 @@ pub(in crate::managed_catalog) async fn require_no_missing_prepared_claim_at(
     Ok(())
 }
 
+#[path = "authority.rs"]
+mod authority;
 #[path = "writing.rs"]
 mod writing;
 pub(in crate::managed_catalog) use writing::require_writing_task_at;

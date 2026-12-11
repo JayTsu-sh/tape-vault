@@ -1,7 +1,6 @@
 pub mod catalog;
 pub mod changer;
 pub mod client;
-pub mod core;
 pub mod daemon;
 pub mod error;
 pub mod library;

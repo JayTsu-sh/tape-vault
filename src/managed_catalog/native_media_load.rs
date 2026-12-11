@@ -2,6 +2,9 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+#[path = "native_media_eviction.rs"]
+pub(in crate::managed_catalog) mod eviction;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeMediaLoadPlan {
@@ -41,6 +44,8 @@ pub enum NativeMediaLoadPhase {
 pub struct NativeMediaLoadProgress {
     pub plan: NativeMediaLoadPlan,
     pub phase: NativeMediaLoadPhase,
+    pub(crate) unload_started: bool,
+    pub(crate) unload_observed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -60,6 +65,8 @@ struct Record {
     plan: NativeMediaLoadPlan,
     phase: NativeMediaLoadPhase,
     attempt: Option<Attempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drive_unload: Option<eviction::DriveUnload>,
 }
 fn key(import: &NativeMediaImport) -> Vec<u8> {
     let mut key = management::prefix(import.request().namespace(), b'K');
@@ -87,6 +94,13 @@ fn validate_plan(plan: &NativeMediaLoadPlan) -> Result<()> {
             return Err(CatalogError::Invalid(
                 "导入退带计划的卷、池或驱动器地址无效",
             ));
+        }
+        if eviction.source == plan.source
+            || eviction.home == plan.source
+            || eviction.home == eviction.source
+            || eviction.home == plan.destination
+        {
+            return Err(CatalogError::Invalid("导入退带与原目标驱动器或 home 不符"));
         }
     }
     Ok(())
@@ -176,6 +190,7 @@ async fn read_at(tr: &Transaction, import: &NativeMediaImport) -> Result<Option<
                 .attempt
                 .as_ref()
                 .is_some_and(|a| a.command == "evict")))
+        || (record.drive_unload.is_some() && record.plan.eviction.is_none())
     {
         return Err(CatalogError::Corrupt("导入原机械计划、阶段或命令身份不符"));
     }
@@ -185,6 +200,10 @@ fn progress(record: Record) -> NativeMediaLoadProgress {
     NativeMediaLoadProgress {
         plan: record.plan,
         phase: record.phase,
+        unload_started: record.drive_unload.is_some(),
+        unload_observed: record
+            .drive_unload
+            .is_some_and(|unload| unload.observed.is_some()),
     }
 }
 async fn active_at(
@@ -203,17 +222,64 @@ async fn active_at(
     }
     Ok((state, record))
 }
+pub(super) async fn planned_drive(
+    tr: &Transaction,
+    import: &NativeMediaImport,
+    drive: &str,
+) -> Result<bool> {
+    Ok(read_at(tr, import).await?.is_some_and(|record| {
+        record.plan.drive_serial == drive
+            && !record.plan.eviction.as_ref().is_some_and(|victim| {
+                victim.drive_serial == drive && record.phase == NativeMediaLoadPhase::Planned
+            })
+    }))
+}
+
+pub(super) async fn require_drive_at(
+    tr: &Transaction,
+    import: &NativeMediaImport,
+    drive: &str,
+) -> Result<()> {
+    drive_progress(tr, import, drive)
+        .await?
+        .ok_or(CatalogError::OwnerFenced)?;
+    Ok(())
+}
+
+pub(super) async fn drive_progress(
+    tr: &Transaction,
+    import: &NativeMediaImport,
+    drive: &str,
+) -> Result<Option<NativeMediaLoadProgress>> {
+    let Some(record) = read_at(tr, import).await? else {
+        return Ok(None);
+    };
+    if record.plan.drive_serial != drive
+        || !matches!(
+            record.phase,
+            NativeMediaLoadPhase::Moved
+                | NativeMediaLoadPhase::LoadIssued
+                | NativeMediaLoadPhase::Loaded
+        )
+    {
+        return Ok(None);
+    }
+    require_plan_scope(tr, import, &record.plan).await?;
+    Ok(Some(progress(record)))
+}
+
 pub(in super::super) async fn require_settled_at(
     tr: &Transaction,
     import: &NativeMediaImport,
 ) -> Result<()> {
     if read_at(tr, import).await?.is_some_and(|r| {
-        matches!(
-            r.phase,
-            NativeMediaLoadPhase::EvictionIssued
-                | NativeMediaLoadPhase::MoveIssued
-                | NativeMediaLoadPhase::LoadIssued
-        )
+        (r.phase == NativeMediaLoadPhase::Planned && r.drive_unload.is_some())
+            || matches!(
+                r.phase,
+                NativeMediaLoadPhase::EvictionIssued
+                    | NativeMediaLoadPhase::MoveIssued
+                    | NativeMediaLoadPhase::LoadIssued
+            )
     }) {
         return Err(CatalogError::Incomplete);
     }
@@ -233,6 +299,51 @@ pub(super) async fn require_loaded_at(
         || !plan.is_some_and(|plan| plan.phase == NativeMediaLoadPhase::Loaded)
     {
         return Err(CatalogError::Incomplete);
+    }
+    Ok(())
+}
+
+fn require_media_mechanical_actor(
+    import: &NativeMediaImport,
+    phase: NativeMediaLoadPhase,
+) -> Result<()> {
+    let allowed = match import.actor {
+        MediaActor::Library => true,
+        MediaActor::Changer(_) => matches!(
+            phase,
+            NativeMediaLoadPhase::MoveIssued
+                | NativeMediaLoadPhase::Moved
+                | NativeMediaLoadPhase::EvictionIssued
+                | NativeMediaLoadPhase::Evicted
+        ),
+        MediaActor::Drive { .. } => matches!(
+            phase,
+            NativeMediaLoadPhase::LoadIssued | NativeMediaLoadPhase::Loaded
+        ),
+    };
+    if !allowed {
+        return Err(CatalogError::OwnerFenced);
+    }
+    Ok(())
+}
+
+async fn require_idle_destination(
+    tr: &Transaction,
+    import: &NativeMediaImport,
+    plan: &NativeMediaLoadPlan,
+) -> Result<()> {
+    use crate::managed_catalog::drive_read_owner::{Phase, current, owner_key};
+
+    let key = owner_key(
+        import.request.namespace(),
+        import.serial(),
+        &plan.drive_serial,
+    );
+    if !current(tr, &key)
+        .await?
+        .is_some_and(|drive| drive.phase == Phase::Idle)
+    {
+        return Err(CatalogError::PoolBusy);
     }
     Ok(())
 }
@@ -258,6 +369,9 @@ impl ManagedCatalog {
         owner: u64,
         plan: &NativeMediaLoadPlan,
     ) -> Result<NativeMediaLoadProgress> {
+        if matches!(import.actor, MediaActor::Drive { .. }) {
+            return Err(CatalogError::OwnerFenced);
+        }
         validate_plan(plan)?;
         self.db
             .run(|tr, _| async move {
@@ -288,7 +402,11 @@ impl ManagedCatalog {
                             plan: plan.clone(),
                             phase: NativeMediaLoadPhase::Planned,
                             attempt: None,
+                            drive_unload: None,
                         };
+                        if matches!(import.actor, MediaActor::Changer(_)) {
+                            eviction::require_original_drive_at(&tr, import, plan).await?;
+                        }
                         if let Some(home) = plan.home {
                             native_device::stage_intake_home_at(&tr, import, home).await?;
                         }
@@ -303,11 +421,11 @@ impl ManagedCatalog {
     }
 
     /// 每次调用的 nonce 在事务重试之间固定，不能由下一次调用或接管复用。
-    pub async fn issue_native_media_eviction(
+    pub(crate) async fn issue_native_media_eviction(
         &self,
         import: &NativeMediaImport,
         owner: u64,
-    ) -> Result<bool> {
+    ) -> Result<Option<Uuid>> {
         self.issue_native_media_command(
             import,
             owner,
@@ -317,11 +435,11 @@ impl ManagedCatalog {
         )
         .await
     }
-    pub async fn issue_native_media_move(
+    pub(crate) async fn issue_native_media_move(
         &self,
         import: &NativeMediaImport,
         owner: u64,
-    ) -> Result<bool> {
+    ) -> Result<Option<Uuid>> {
         self.issue_native_media_command(
             import,
             owner,
@@ -344,6 +462,7 @@ impl ManagedCatalog {
             NativeMediaLoadPhase::LoadIssued,
         )
         .await
+        .map(|command| command.is_some())
     }
     async fn issue_native_media_command(
         &self,
@@ -352,21 +471,35 @@ impl ManagedCatalog {
         command: &str,
         from: NativeMediaLoadPhase,
         to: NativeMediaLoadPhase,
-    ) -> Result<bool> {
+    ) -> Result<Option<Uuid>> {
+        require_media_mechanical_actor(import, to)?;
         let nonce = Uuid::new_v4();
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
                         let (state, record) = active_at(&tr, import, owner).await?;
-                        if state["abort"] == true {
+                        if state["abort"] == true
+                            && (to != NativeMediaLoadPhase::EvictionIssued
+                                || !matches!(import.actor, MediaActor::Changer(_)))
+                        {
                             return Err(CatalogError::PoolImporting);
                         }
                         let mut record = record.ok_or(CatalogError::Incomplete)?;
                         require_plan_scope(&tr, import, &record.plan).await?;
+                        if matches!(import.actor, MediaActor::Changer(_))
+                            && to == NativeMediaLoadPhase::EvictionIssued
+                        {
+                            eviction::require_unloaded_at(&tr, import, &record).await?;
+                        } else if matches!(import.actor, MediaActor::Changer(_)) {
+                            require_idle_destination(&tr, import, &record.plan).await?;
+                        }
                         if record.phase == to {
-                            return Ok(record.attempt.as_ref().is_some_and(|a| {
-                                a.nonce == nonce && a.owner == owner && a.command == command
+                            return Ok(record.attempt.as_ref().and_then(|attempt| {
+                                (attempt.nonce == nonce
+                                    && attempt.owner == owner
+                                    && attempt.command == command)
+                                    .then_some(nonce)
                             }));
                         }
                         let phase_matches = if command == "move" && record.plan.eviction.is_some() {
@@ -392,7 +525,7 @@ impl ManagedCatalog {
                             command: command.into(),
                         });
                         tr.set(&key(import), &bytes(&record)?);
-                        Ok(true)
+                        Ok(Some(nonce))
                     }
                     .await
                     .map_err(notifications::atomic_error),
@@ -400,6 +533,43 @@ impl ManagedCatalog {
             })
             .await?
     }
+    pub(crate) async fn require_native_media_changer_command(
+        &self,
+        import: &NativeMediaImport,
+        owner: u64,
+        phase: NativeMediaLoadPhase,
+        nonce: Uuid,
+    ) -> Result<()> {
+        let command = match phase {
+            NativeMediaLoadPhase::EvictionIssued => "evict",
+            NativeMediaLoadPhase::MoveIssued => "move",
+            _ => return Err(CatalogError::OwnerFenced),
+        };
+        if !matches!(import.actor, MediaActor::Changer(_)) {
+            return Err(CatalogError::OwnerFenced);
+        }
+        let tr = self.db.create_trx()?;
+        let (state, record) = active_at(&tr, import, owner).await?;
+        let record = record.ok_or(CatalogError::Incomplete)?;
+        if record.phase != phase
+            || !record.attempt.as_ref().is_some_and(|attempt| {
+                attempt.nonce == nonce && attempt.owner == owner && attempt.command == command
+            })
+        {
+            return Err(CatalogError::OwnerFenced);
+        }
+        require_plan_scope(&tr, import, &record.plan).await?;
+        if phase == NativeMediaLoadPhase::EvictionIssued {
+            eviction::require_unloaded_at(&tr, import, &record).await?;
+        } else {
+            if state["abort"] == true {
+                return Err(CatalogError::PoolImporting);
+            }
+            require_idle_destination(&tr, import, &record.plan).await?;
+        }
+        Ok(())
+    }
+
     pub async fn confirm_native_media_moved(
         &self,
         import: &NativeMediaImport,
@@ -430,6 +600,7 @@ impl ManagedCatalog {
         owner: u64,
         to: NativeMediaLoadPhase,
     ) -> Result<()> {
+        require_media_mechanical_actor(import, to)?;
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
@@ -458,7 +629,13 @@ impl ManagedCatalog {
                             return Err(CatalogError::Invalid("原导入机械完成阶段不符"));
                         }
                         record.phase = to;
-                        tr.set(&key(import), &bytes(&record)?);
+                        let encoded = bytes(&record)?;
+                        if matches!(import.actor, MediaActor::Changer(_))
+                            && to == NativeMediaLoadPhase::Evicted
+                        {
+                            eviction::confirm_return_at(&tr, import, &record).await?;
+                        }
+                        tr.set(&key(import), &encoded);
                         Ok(())
                     }
                     .await

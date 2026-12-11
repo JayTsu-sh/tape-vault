@@ -404,11 +404,11 @@ async fn retained_live_and_retired_layout_keep_original_child_bytes_and_reject_r
     volume.set_reservation_guard(Some(key));
     let body = root.join("body.bin");
     std::fs::write(&body, &source_bytes).unwrap();
-    let committed = Box::pin(crate::daemon::fdb_media::commit_active_media_batch(
+    let committed = Box::pin(crate::daemon::media_write::commit_active_media_batch(
         &c,
         volume,
         Uuid::new_v4(),
-        &[crate::daemon::fdb_media::ActiveMediaUpload {
+        &[crate::daemon::media_write::ActiveMediaUpload {
             intent: intent.clone(),
             spool: body,
         }],
@@ -416,7 +416,7 @@ async fn retained_live_and_retired_layout_keep_original_child_bytes_and_reject_r
     ))
     .await
     .unwrap();
-    let committed = Box::pin(crate::daemon::fdb_media::publish_active_media_batch(
+    let committed = Box::pin(crate::daemon::media_write::publish_active_media_batch(
         &c, committed,
     ))
     .await
@@ -434,7 +434,8 @@ async fn retained_live_and_retired_layout_keep_original_child_bytes_and_reject_r
         permission.clone(),
         100,
     );
-    let reader = crate::daemon::fdb_read::ActiveMediaReader {
+    let reader = crate::daemon::media_read::ActiveMediaReader {
+        reclaim: None,
         catalog: &c,
         device: &guarded,
         serial: &serial,
@@ -530,7 +531,7 @@ async fn retained_live_and_retired_layout_keep_original_child_bytes_and_reject_r
         permission.clone(),
         100,
     );
-    let source_reader = crate::daemon::fdb_read::ActiveMediaReader {
+    let source_reader = crate::daemon::media_read::ActiveMediaReader {
         device: &source_guarded,
         ..reader
     };

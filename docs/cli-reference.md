@@ -491,7 +491,7 @@ FDB namespace 模式默认只读；显式提供 `--fdb-journal-dir` 才启用持
 
 生产配置按节点固定，带库按真实设备序列号绑定。`--fdb-metadata-readonly`、`--fdb-owner-readonly` 与 `--fdb-owner-writable` 分别对应不同服务能力。正常停止使用部署单位的 `systemctl stop tape-rs-physical.service`，由服务完成提交、退带和释放预留；停机宽限不是机械 CDB 超时。
 
-`ltfsctl fdb init` 是新空 namespace 的初始化工具，要求冻结屏障、固定初始化 UUID 和直接 FDB 连接，不是现有磁带导入入口。已有正常工作的集群不需为了使用管理命令再次 init。部署步骤见 [FoundationDB](foundationdb.md)。
+`ltfsctl fdb init` 初始化新的空 namespace。启动三个节点时提供 FDB、多库和 HTTP 地址，省略 FDB 服务模式参数，即可为尚无 Active 路由的库启动无设备控制面。初始化仍需三节点冻结屏障及固定 UUID，完成后显式启动 FDB owner。部署步骤见 [FoundationDB](foundationdb.md)。
 
 ## 常用操作流程
 

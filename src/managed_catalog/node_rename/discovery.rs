@@ -15,7 +15,7 @@ impl ManagedCatalog {
             return Err(invalid("rename 待恢复卷身份为空"));
         }
         let tr = self.db.create_trx()?;
-        let namespace = routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
+        let namespace = node_tasks::metadata_namespace(&tr, serial, route, owner).await?;
         let Some(placement) = verified_placement(&tr, volume).await? else {
             return Ok(None);
         };

@@ -1265,7 +1265,7 @@ mod tests {
                     }
                 }
             });
-            super::super::http::serve(
+            super::super::http::serve_test_readiness(
                 "0.0.0.0:27401",
                 Arc::new(super::super::http::HttpContext {
                     files: files.clone(),

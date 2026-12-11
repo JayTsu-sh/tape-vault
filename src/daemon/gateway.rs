@@ -1,4 +1,4 @@
-//! 固定 HTTP 入口按库转发到 owner（数据）或 Raft Leader（管理写入）。
+//! HTTP 控制入口和按库选择目标后的单次转发。
 //! 每次请求只选择一次目标；发送后无论何种错误都不重发请求体。
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -36,29 +36,108 @@ struct Gateway {
     requests: Arc<Semaphore>,
 }
 
-pub fn serve(
+/// 原生初始化只开放 Raft 屏障与本节点证据查询。
+pub fn serve_catalog_bootstrap(
     listen: &str,
     config: LibrariesConfig,
     libraries: BTreeMap<String, Arc<HttpContext>>,
     gateway: Arc<HttpContext>,
     peers: HashMap<u64, String>,
 ) -> std::io::Result<()> {
-    http::serve_router(listen, router(config, libraries, gateway, peers))
+    http::serve_router(
+        listen,
+        catalog_bootstrap_router(config, libraries, gateway, peers),
+    )
 }
 
-pub fn router(
+pub fn catalog_bootstrap_router(
     config: LibrariesConfig,
     libraries: BTreeMap<String, Arc<HttpContext>>,
     gateway: Arc<HttpContext>,
     peers: HashMap<u64, String>,
 ) -> Router {
-    Router::new().fallback(dispatch).with_state(Gateway {
-        config,
-        libraries,
-        gateway,
-        peers,
-        requests: Arc::new(Semaphore::new(32)),
-    })
+    Router::new()
+        .fallback(dispatch_catalog_bootstrap)
+        .with_state(Gateway {
+            config,
+            libraries,
+            gateway,
+            peers,
+            requests: Arc::new(Semaphore::new(32)),
+        })
+}
+
+async fn dispatch_catalog_bootstrap(State(g): State<Gateway>, mut req: Request) -> Response {
+    const PREFIX: &str = "/admin/catalog/current";
+    let path = req.uri().path();
+    if req.method() == "GET" && path == "/cluster" {
+        return cluster_response(&g.config, &g.gateway.status, |serial| {
+            g.libraries.get(serial).map(|library| &library.status)
+        });
+    }
+    if req.method() == "GET" && path == "/readyz" {
+        return response(
+            503,
+            json!({"mode":"catalog_bootstrap","business_ready":false}),
+        );
+    }
+    let Some((selector, action)) = path
+        .strip_prefix("/libraries/")
+        .and_then(|path| path.split_once('/'))
+        .and_then(|(serial, path)| {
+            path.strip_prefix("admin/catalog/current")
+                .map(|action| (serial, action))
+        })
+    else {
+        return response(404, json!({"error":"not_found"}));
+    };
+    let selector = http::percent_decode(selector);
+    let Some(library) = g.config.resolve_library(&selector) else {
+        return response(
+            404,
+            json!({"error":"library_not_found","library_id":selector}),
+        );
+    };
+    let serial = &library.changer_serial;
+    let ctx = g.libraries[serial].clone();
+    if action == "/native-barrier" {
+        let mut devices = library.drive_serials.clone();
+        devices.push(serial.clone());
+        devices.sort_unstable();
+        return native_barrier::respond(serial, &g.peers, ctx, g.requests, req, Some(devices))
+            .await;
+    }
+    let status = ctx.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let target = match (req.method().as_str(), action) {
+        ("GET", "" | "/audit") => status.id,
+        ("POST", "/quiesce" | "/freeze") => status.leader,
+        _ => return response(404, json!({"error":"not_found"})),
+    };
+    if target != 0 && target == status.id {
+        *req.uri_mut() = format!("{PREFIX}{action}").parse().unwrap();
+        return http::dispatch_catalog_context(ctx, g.requests, req).await;
+    }
+    let Some(address) = g.peers.get(&target) else {
+        return response(
+            503,
+            json!({"error":"not_serving","detail":"目录控制 Leader 未就绪"}),
+        );
+    };
+    if req.headers().contains_key(HOP) {
+        return response(
+            503,
+            json!({"error":"not_serving","detail":"目录控制 Leader 已变化"}),
+        );
+    }
+    let Ok(permit) = g.requests.try_acquire_owned() else {
+        return response(503, json!({"error":"http_busy"}));
+    };
+    let uri = format!(
+        "/libraries/{}{PREFIX}{action}",
+        crate::client::encode_query(serial)
+    );
+    *req.uri_mut() = uri.parse().unwrap();
+    forward_request(req, address, permit, serial).await
 }
 
 /// FDB 模式只共享只读控制发现，不开放旧目录和文件写入路由。
@@ -109,130 +188,6 @@ fn response(code: u16, value: serde_json::Value) -> Response {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(value.to_string()))
         .unwrap()
-}
-
-/// 返回 (库标识, 库内路径)；默认库入口兼容旧单库 URL。
-fn route<'a>(path: &'a str, default: &'a str) -> Option<(&'a str, String)> {
-    if let Some(rest) = path.strip_prefix("/libraries/") {
-        let (library, rest) = rest.split_once('/').unwrap_or((rest, ""));
-        if library.is_empty() {
-            return None;
-        }
-        Some((library, format!("/{rest}")))
-    } else if let Some(rest) = path.strip_prefix("/admin/libraries/") {
-        let (library, rest) = rest.split_once('/').unwrap_or((rest, ""));
-        if library.is_empty() {
-            return None;
-        }
-        Some((
-            library,
-            if rest == "rescan" {
-                "/admin/libraries/current/rescan".into()
-            } else if rest.is_empty() {
-                "/admin/libraries/current".into()
-            } else {
-                format!("/admin/{rest}")
-            },
-        ))
-    } else {
-        Some((default, path.to_owned()))
-    }
-}
-
-/// 文件任务终态已写入每个节点的复制目录；无设备 owner 时仍可从入口本地查询。
-fn local_file_task_query(method: &axum::http::Method, path: &str) -> bool {
-    if method != axum::http::Method::GET {
-        return false;
-    }
-    let task = path.strip_prefix("/tasks/").or_else(|| {
-        path.strip_prefix("/pools/")
-            .and_then(|rest| rest.split_once('/'))
-            .and_then(|(pool, rest)| (!pool.is_empty()).then_some(rest))
-            .and_then(|rest| rest.strip_prefix("tasks/"))
-    });
-    task.is_some_and(|id| id.parse::<u64>().is_ok())
-}
-
-async fn dispatch(State(g): State<Gateway>, mut req: Request) -> Response {
-    let path = req.uri().path().to_owned();
-    if req.method() == "GET" && path == "/readyz" {
-        return http::dispatch_context(g.gateway, g.requests, req).await;
-    }
-    if req.method() == "GET" && (path == "/admin/libraries" || path == "/cluster") {
-        return cluster_response(&g.config, &g.gateway.status, |serial| {
-            g.libraries.get(serial).map(|library| &library.status)
-        });
-    }
-    let Some((id, local_path)) = route(&path, &g.config.default_library) else {
-        return response(404, json!({"error":"library_not_found"}));
-    };
-    let selector = http::percent_decode(id);
-    let Some(library) = g.config.resolve_library(&selector) else {
-        return response(404, json!({"error":"library_not_found","library_id":id}));
-    };
-    let id = &library.changer_serial;
-    let ctx = g.libraries[&library.changer_serial].clone();
-    if local_path == "/admin/catalog/current/native-barrier" {
-        return native_barrier::respond(id, &g.peers, ctx, g.requests, req).await;
-    }
-    let status = ctx.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let admin = local_path.starts_with("/admin/");
-    let target = if local_file_task_query(req.method(), &local_path) {
-        status.id
-    } else if admin {
-        // POST export 只读取本节点已冻结的目录；转发会把三节点证据变成
-        // 同一个 Leader 的三份导出，不能用于切换证书。
-        if req.method() == "GET"
-            || req.method() == "POST" && local_path == "/admin/catalog/current/export"
-        {
-            status.id
-        } else {
-            status.leader
-        }
-    } else {
-        status
-            .executor
-            .as_ref()
-            .filter(|_| status.executor_ready)
-            .map_or(0, |e| e.node)
-    };
-    if target == 0 {
-        return response(
-            503,
-            json!({"error":"not_serving","detail":"目标带库正在恢复或没有可用 owner","library_id":id}),
-        );
-    }
-    let query = req
-        .uri()
-        .query()
-        .map(|q| format!("?{q}"))
-        .unwrap_or_default();
-    if target == status.id {
-        *req.uri_mut() = format!("{local_path}{query}").parse().unwrap();
-        return http::dispatch_context(ctx, g.requests, req).await;
-    }
-    if req.headers().contains_key(HOP) {
-        return response(
-            503,
-            json!({"error":"not_serving","detail":"目标库 owner 或 Leader 已变化，请稍后查询","library_id":id}),
-        );
-    }
-    let Some(address) = g.peers.get(&target) else {
-        return response(
-            503,
-            json!({"error":"not_serving","detail":"目标节点尚未配置 HTTP 地址"}),
-        );
-    };
-    let Ok(permit) = g.requests.clone().try_acquire_owned() else {
-        return response(503, json!({"error":"http_busy"}));
-    };
-    // 保持库作用域直到远端入口。库内路径中可能包含任意文件名，保留原始百分号编码。
-    let uri = format!(
-        "/libraries/{}{local_path}{query}",
-        crate::client::encode_query(id)
-    );
-    *req.uri_mut() = uri.parse().unwrap();
-    forward_request(req, address, permit, id).await
 }
 
 /// 已选择目标的单次转发。调用方负责库作用域、环路检查与并发准入。
@@ -419,86 +374,6 @@ mod tests {
     }
 
     #[test]
-    fn frozen_catalog_export_is_local_even_when_another_node_is_leader() {
-        use super::super::{
-            directory::Directory,
-            files::{BatchPolicy, FileService},
-            node::NodeStatus,
-            state::{Command, ControlState},
-        };
-        use http_body_util::BodyExt;
-        use std::sync::{Mutex, mpsc};
-        let root = std::env::temp_dir().join(format!("gateway-export-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        let path = root.join("directory.db");
-        let mut directory = Directory::open(&path).unwrap();
-        let mut control = ControlState::default();
-        for (index, command) in [
-            (1, Command::CatalogQuiesce),
-            (2, Command::CatalogFreeze { quiesce_index: 1 }),
-        ] {
-            let outcome = control.apply(index, &command);
-            directory.apply(index, &command, &outcome).unwrap();
-        }
-        let files =
-            FileService::with_options(root.join("spool"), BatchPolicy::default(), Some(path))
-                .unwrap();
-        let (exec, _) = mpsc::channel();
-        let (node, received) = mpsc::channel();
-        let ctx = Arc::new(HttpContext {
-            files,
-            status: Arc::new(Mutex::new(NodeStatus {
-                id: 2,
-                leader: 1,
-                applied_index: 2,
-                catalog_quiesce_index: Some(1),
-                catalog_frozen_index: Some(2),
-                ..Default::default()
-            })),
-            exec: Mutex::new(exec),
-            node: Mutex::new(node),
-            client_addrs: HashMap::new(),
-            wait_timeout: Duration::from_secs(1),
-        });
-        let gateway = Gateway {
-            config: LibrariesConfig::parse(&json!({"default_library":"L","libraries":[{"changer_serial":"L","drive_serials":["D"]}]})).unwrap(),
-            libraries: BTreeMap::from([("L".into(), ctx.clone())]), gateway: ctx.clone(), peers: HashMap::new(), requests: Arc::new(Semaphore::new(1)),
-        };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let request = Request::builder()
-                .method("POST")
-                .uri("/libraries/L/admin/catalog/current/export")
-                .header(header::CONTENT_LENGTH, "0")
-                .body(Body::empty())
-                .unwrap();
-            let response = dispatch(State(gateway), request).await;
-            assert_eq!(response.status(), 200);
-            assert_eq!(response.headers()["x-tapers-source-node"], "2");
-            assert_eq!(response.headers()["x-tapers-freeze-index"], "2");
-            assert!(
-                !response
-                    .into_body()
-                    .collect()
-                    .await
-                    .unwrap()
-                    .to_bytes()
-                    .is_empty()
-            );
-        });
-        assert!(
-            received.try_recv().is_err(),
-            "只读导出不得作为管理写命令提交"
-        );
-        drop(ctx);
-        drop(directory);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn native_barriers_are_bound_to_the_selected_library_and_local_physical_node() {
         use crate::daemon::{
             directory::Directory,
@@ -566,7 +441,7 @@ mod tests {
                     status.role = if id == 1 { "Leader" } else { "Follower" }.into();
                 }
                 let request = Request::builder().uri(&path).body(Body::empty()).unwrap();
-                let response = dispatch(State(g.clone()), request).await;
+                let response = dispatch_catalog_bootstrap(State(g.clone()), request).await;
                 assert_eq!(response.status(), 200);
                 let v: serde_json::Value = serde_json::from_slice(
                     &response.into_body().collect().await.unwrap().to_bytes(),
@@ -574,6 +449,7 @@ mod tests {
                 .unwrap();
                 assert_eq!(v["node_id"], id);
                 assert_eq!(v["library_serial"], "LIB-B");
+                assert_eq!(v["devices"], json!(["D", "LIB-B"]));
                 assert_eq!(v["members"][id.to_string()], g.peers[&id]);
                 replies.push(v);
             }
@@ -600,25 +476,45 @@ mod tests {
                     ))
                     .body(Body::empty())
                     .unwrap();
-                assert_eq!(dispatch(State(g.clone()), request).await.status(), 400);
+                assert_eq!(
+                    dispatch_catalog_bootstrap(State(g.clone()), request)
+                        .await
+                        .status(),
+                    400
+                );
             }
             let request = Request::builder()
                 .method("POST")
                 .uri(&path)
                 .body(Body::empty())
                 .unwrap();
-            assert_eq!(dispatch(State(g.clone()), request).await.status(), 405);
+            assert_eq!(
+                dispatch_catalog_bootstrap(State(g.clone()), request)
+                    .await
+                    .status(),
+                405
+            );
             let request = Request::builder()
                 .uri(&path)
                 .header(header::CONTENT_LENGTH, "1")
                 .body(Body::from("x"))
                 .unwrap();
-            assert_eq!(dispatch(State(g.clone()), request).await.status(), 400);
+            assert_eq!(
+                dispatch_catalog_bootstrap(State(g.clone()), request)
+                    .await
+                    .status(),
+                400
+            );
             let request = Request::builder()
                 .uri(path.replace("LIB-B", "LIB-A"))
                 .body(Body::empty())
                 .unwrap();
-            assert_eq!(dispatch(State(g.clone()), request).await.status(), 404);
+            assert_eq!(
+                dispatch_catalog_bootstrap(State(g.clone()), request)
+                    .await
+                    .status(),
+                404
+            );
         });
         assert!(execution.try_recv().is_err());
         assert!(received.try_recv().is_err());
@@ -629,43 +525,9 @@ mod tests {
     }
 
     #[test]
-    fn routes_keep_library_identity_and_query_outside_path() {
-        assert_eq!(
-            route("/libraries/b/files/a%2Fb", "a"),
-            Some(("b", "/files/a%2Fb".into()))
-        );
-        assert_eq!(
-            route("/admin/libraries/b/tapes/T1", "a"),
-            Some(("b", "/admin/tapes/T1".into()))
-        );
-        assert_eq!(
-            route("/admin/libraries/b", "a"),
-            Some(("b", "/admin/libraries/current".into()))
-        );
-        assert_eq!(route("/files/a", "a"), Some(("a", "/files/a".into())));
-        assert_eq!(route("/libraries//files/x", "a"), None);
-        assert!(local_file_task_query(
-            &axum::http::Method::GET,
-            "/pools/p/tasks/123"
-        ));
-        assert!(local_file_task_query(
-            &axum::http::Method::GET,
-            "/tasks/123"
-        ));
-        assert!(!local_file_task_query(
-            &axum::http::Method::POST,
-            "/pools/p/tasks/123"
-        ));
-        assert!(!local_file_task_query(
-            &axum::http::Method::GET,
-            "/pools/p/tasks/invalid"
-        ));
-    }
-    #[test]
     fn a_broken_forwarded_write_is_indeterminate_and_is_never_sent_twice() {
-        use super::super::{files::FileService, node::NodeStatus, state::Executor};
         use std::io::Read;
-        use std::sync::{Mutex, mpsc};
+        use std::sync::mpsc;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let (observed, rx) = mpsc::channel();
@@ -693,37 +555,6 @@ mod tests {
             listener.set_nonblocking(true).unwrap();
             assert!(listener.accept().is_err());
         });
-        let dir = std::env::temp_dir().join(format!("gateway-lost-{}", uuid::Uuid::new_v4()));
-        let files = FileService::new(dir.clone()).unwrap();
-        let (exec, _) = std::sync::mpsc::channel();
-        let (node, _) = std::sync::mpsc::channel();
-        let ctx = Arc::new(HttpContext {
-            files,
-            status: Arc::new(Mutex::new(NodeStatus {
-                id: 1,
-                leader: 1,
-                executor: Some(Executor {
-                    node: 2,
-                    round: 1,
-                    term: 1,
-                    fenced: true,
-                }),
-                executor_ready: true,
-                ..Default::default()
-            })),
-            exec: Mutex::new(exec),
-            node: Mutex::new(node),
-            client_addrs: HashMap::new(),
-            wait_timeout: Duration::from_secs(1),
-        });
-        let config=LibrariesConfig::parse(&json!({"default_library":"a","libraries":[{"changer_serial":"a","drive_serials":["d"]}]})).unwrap();
-        let gateway = Gateway {
-            config,
-            libraries: BTreeMap::from([("a".into(), ctx.clone())]),
-            gateway: ctx,
-            peers: HashMap::from([(2, addr)]),
-            requests: Arc::new(Semaphore::new(32)),
-        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -731,13 +562,14 @@ mod tests {
         runtime.block_on(async move {
             let request = Request::builder()
                 .method("PUT")
-                .uri("/libraries/a/files/once?wait=1")
+                .uri("/v1/fdb/libraries/a/upload")
                 .header("host", "vip")
                 .header("content-length", "4")
                 .header("expect", "100-continue")
                 .body(Body::from("once"))
                 .unwrap();
-            let response = dispatch(State(gateway), request).await;
+            let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+            let response = forward_request(request, &addr, permit, "a").await;
             assert_eq!(response.status(), 504);
             use http_body_util::BodyExt;
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -747,14 +579,13 @@ mod tests {
             );
         });
         let (headers, body) = rx.recv().unwrap();
-        assert!(headers.starts_with("PUT /libraries/a/files/once?wait=1 HTTP/1.1"));
+        assert!(headers.starts_with("PUT /v1/fdb/libraries/a/upload HTTP/1.1"));
         assert!(
             !headers.to_ascii_lowercase().contains("expect:"),
             "网关已接受请求体后，转发给 owner 时不能再次使用延迟准入"
         );
         assert_eq!(&body, b"once");
         server.join().unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -785,8 +616,15 @@ pub(crate) async fn native_barrier_test_adapter(
         ))
         .body(Body::empty())
         .unwrap();
-    native_barrier::respond(serial, members, ctx, Arc::new(Semaphore::new(1)), request)
-        .await
-        .status()
-        .as_u16()
+    native_barrier::respond(
+        serial,
+        members,
+        ctx,
+        Arc::new(Semaphore::new(1)),
+        request,
+        None,
+    )
+    .await
+    .status()
+    .as_u16()
 }

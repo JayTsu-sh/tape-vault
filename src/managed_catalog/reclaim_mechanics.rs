@@ -152,7 +152,9 @@ impl ReclaimMediaPlan {
                 full(source)
                     && empty(destination)
                     && (source.element_type != ElementType::DataTransfer
-                        || source.source_address == Some(self.home) && ready == Some(false))
+                        || source.accessible == Some(true)
+                            && source.source_address == Some(self.home)
+                            && ready == Some(false))
             }
             ReclaimMediaAction::Load => {
                 full(source) && ready == Some(completed) && source.source_address == Some(self.home)
@@ -222,6 +224,7 @@ impl ReclaimMediaCommand {
 pub struct ReclaimMediaPreparation {
     plan: ReclaimMediaPlan,
     owner: u64,
+    drive: Option<DriveReadClaim>,
 }
 impl ReclaimMediaPreparation {
     pub(crate) fn from_read(
@@ -237,6 +240,7 @@ impl ReclaimMediaPreparation {
         Ok(Self {
             plan: plan.clone(),
             owner,
+            drive: None,
         })
     }
 }
@@ -244,6 +248,7 @@ impl ReclaimMediaPreparation {
 pub struct ReclaimMediaObservation {
     command: ReclaimMediaCommand,
     owner: u64,
+    drive: Option<DriveReadClaim>,
 }
 impl ReclaimMediaObservation {
     pub(crate) fn from_read(
@@ -259,9 +264,211 @@ impl ReclaimMediaObservation {
         Ok(Self {
             command: command.clone(),
             owner,
+            drive: None,
         })
     }
 }
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DrivePosition {
+    plan: ReclaimMediaPlan,
+    changer: DriveReadClaim,
+    owner: u64,
+}
+
+fn position_prefix(reservation: &ReclaimReservation) -> Vec<u8> {
+    let mut key = reservation.journal_key();
+    key.push(b's');
+    key
+}
+
+fn position_key(reservation: &ReclaimReservation, volume: Uuid) -> Vec<u8> {
+    let mut key = position_prefix(reservation);
+    key.extend_from_slice(volume.as_bytes());
+    key
+}
+
+pub(super) fn clear_drive_positions_at(tr: &Transaction, reservation: &ReclaimReservation) {
+    let prefix = position_prefix(reservation);
+    tr.clear_range(&prefix, &prefix_end(&prefix));
+}
+
+async fn require_drive_position_at(
+    tr: &Transaction,
+    reservation: &ReclaimReservation,
+    owner: u64,
+    plan: &ReclaimMediaPlan,
+    drive: Option<DriveReadClaim>,
+) -> Result<()> {
+    if !drive_write_owner::is_drive_epoch(owner) || plan.action == ReclaimMediaAction::Move {
+        return Ok(());
+    }
+    let drive = drive.ok_or(CatalogError::OwnerFenced)?;
+    drive_pair::require_actor_at(tr, reservation, owner, &plan.drive_serial, drive).await?;
+    let raw = tr
+        .get(&position_key(reservation, plan.volume), false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let saved: DrivePosition = serde_json::from_slice(&raw)
+        .map_err(|_| CatalogError::Corrupt("回收驱动器到位证明无效"))?;
+    if saved.plan != *plan || saved.owner != owner {
+        return Err(CatalogError::OwnerFenced);
+    }
+    ReclaimStarter::Changer(saved.changer)
+        .namespace(tr, reservation.serial(), reservation.route)
+        .await?;
+    Ok(())
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn record_reclaim_drive_position(
+        &self,
+        reservation: &ReclaimReservation,
+        owner: u64,
+        changer: DriveReadClaim,
+        plan: &ReclaimMediaPlan,
+        map: &ElementAddressMap,
+        rows: &[ElementStatus],
+    ) -> Result<()> {
+        // These two flags select the position predicate only. The target drive
+        // separately proves readiness before declaring LOAD issued or complete.
+        let ready = match plan.action {
+            ReclaimMediaAction::Load => false,
+            ReclaimMediaAction::Unload => true,
+            ReclaimMediaAction::Move => return Err(CatalogError::OwnerFenced),
+        };
+        if !plan.condition(map, rows, Some(ready), false)? {
+            return Err(CatalogError::Incomplete);
+        }
+        let encoded = serde_json::to_vec(&DrivePosition {
+            plan: plan.clone(),
+            changer,
+            owner,
+        })
+        .map_err(|error| CatalogError::Cache(error.to_string()))?;
+        self.db
+            .run(|tr, _| {
+                let encoded = &encoded;
+                async move {
+                    requests::retry_result(
+                        async {
+                            ReclaimStarter::Changer(changer)
+                                .namespace(&tr, reservation.serial(), reservation.route)
+                                .await?;
+                            scope(&tr, reservation, owner, plan).await?;
+                            let key = position_key(reservation, plan.volume);
+                            if tr.get(&key, false).await?.as_deref() != Some(encoded.as_slice()) {
+                                tr.set(&key, encoded);
+                            }
+                            Ok(())
+                        }
+                        .await,
+                    )
+                }
+            })
+            .await?
+    }
+
+    pub(crate) async fn issue_reclaim_drive_command(
+        &self,
+        reservation: &ReclaimReservation,
+        owner: u64,
+        drive: DriveReadClaim,
+        plan: &ReclaimMediaPlan,
+    ) -> Result<(ReclaimMediaCommand, bool)> {
+        if plan.action == ReclaimMediaAction::Move || !drive_write_owner::is_drive_epoch(owner) {
+            return Err(CatalogError::OwnerFenced);
+        }
+        self.issue_reclaim_media(
+            reservation,
+            owner,
+            &ReclaimMediaPreparation {
+                plan: plan.clone(),
+                owner,
+                drive: Some(drive),
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn confirm_reclaim_already_loaded(
+        &self,
+        reservation: &ReclaimReservation,
+        owner: u64,
+        drive: DriveReadClaim,
+        plan: &ReclaimMediaPlan,
+        loaded_volume: Uuid,
+    ) -> Result<()> {
+        if plan.action != ReclaimMediaAction::Load || loaded_volume != plan.volume {
+            return Err(CatalogError::OwnerFenced);
+        }
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        require_parent_idle_at(&tr, reservation).await?;
+                        scope(&tr, reservation, owner, plan).await?;
+                        require_drive_position_at(&tr, reservation, owner, plan, Some(drive))
+                            .await?;
+                        store_loaded_at(&tr, reservation, plan, drive).await
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn confirm_reclaim_drive_command(
+        &self,
+        reservation: &ReclaimReservation,
+        owner: u64,
+        drive: DriveReadClaim,
+        command: &ReclaimMediaCommand,
+        loaded_volume: Option<Uuid>,
+    ) -> Result<()> {
+        let proven = match command.plan().action {
+            ReclaimMediaAction::Load => loaded_volume == Some(command.plan().volume),
+            ReclaimMediaAction::Unload => loaded_volume.is_none(),
+            ReclaimMediaAction::Move => false,
+        };
+        if !proven || !drive_write_owner::is_drive_epoch(owner) {
+            return Err(CatalogError::OwnerFenced);
+        }
+        self.confirm_reclaim_media(
+            reservation,
+            owner,
+            command,
+            &ReclaimMediaObservation {
+                command: command.clone(),
+                owner,
+                drive: Some(drive),
+            },
+        )
+        .await
+    }
+}
+async fn store_loaded_at(
+    tr: &Transaction,
+    reservation: &ReclaimReservation,
+    plan: &ReclaimMediaPlan,
+    drive: DriveReadClaim,
+) -> Result<()> {
+    let key = drive_read_owner::owner_key(
+        reservation.namespace(),
+        reservation.serial(),
+        &plan.drive_serial,
+    );
+    let mut record = drive_read_owner::current(tr, &key)
+        .await?
+        .filter(|record| record.claim == drive)
+        .ok_or(CatalogError::OwnerFenced)?;
+    record.phase = drive_read_owner::Phase::Reading {
+        volume: plan.volume,
+    };
+    drive_read_owner::store(tr, &key, record)
+}
+
 fn own_key(reservation: &ReclaimReservation) -> Vec<u8> {
     let mut key = reservation.journal_key();
     key[domain(reservation.namespace(), b'j').len() - 1] = b'M';
@@ -275,6 +482,38 @@ fn last_key(reservation: &ReclaimReservation) -> Vec<u8> {
 pub(super) fn clear_finished_at(tr: &Transaction, reservation: &ReclaimReservation) {
     tr.clear(&last_key(reservation));
 }
+pub(super) async fn require_safe_drive_cancellation_at(
+    tr: &Transaction,
+    reservation: &ReclaimReservation,
+    owner: u64,
+) -> Result<()> {
+    drive_pair::require_execution_at(tr, reservation, owner).await?;
+    require_parent_idle_at(tr, reservation).await?;
+    if tr.get(&last_key(reservation), false).await?.is_some() {
+        let layout = layout::at(tr, reservation)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        for binding in [&layout.source, &layout.destination] {
+            let key = drive_read_owner::owner_key(
+                reservation.namespace(),
+                reservation.serial(),
+                &binding.drive_serial,
+            );
+            let record = drive_read_owner::current(tr, &key)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            if record.phase
+                != (drive_read_owner::Phase::Reading {
+                    volume: binding.volume,
+                })
+            {
+                return Err(CatalogError::PoolBusy);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn require_confirmed_at(
     tr: &Transaction,
     reservation: &ReclaimReservation,
@@ -357,6 +596,22 @@ async fn scope(
             return Err(CatalogError::Invalid("回收机械源条码改变"));
         }
         source_state_at(tr, reservation).await?;
+        if drive_write_owner::is_drive_epoch(owner) {
+            let returning = plan.action == ReclaimMediaAction::Unload
+                || (plan.action == ReclaimMediaAction::Move && plan.destination == plan.home);
+            if returning {
+                if parent["phase"] != "reformatting"
+                    || !spec.unassign()
+                    || format::home::empty_at(tr, reservation, owner)
+                        .await?
+                        .is_none()
+                {
+                    return Err(CatalogError::Incomplete);
+                }
+            } else if parent["phase"] == "reformatting" {
+                return Err(CatalogError::Invalid("源初始化后只允许原归位命令"));
+            }
+        }
     } else {
         if parent["phase"] == "reformatting" {
             return Err(CatalogError::Invalid("初始化阶段禁止移动其他磁带"));
@@ -389,7 +644,7 @@ async fn scope(
     }
     Ok(())
 }
-async fn pending_at(
+pub(super) async fn reclaim_command_at(
     tr: &Transaction,
     reservation: &ReclaimReservation,
     owner: u64,
@@ -475,7 +730,18 @@ impl ManagedCatalog {
         if command.intent() != reservation.intent() || command.owner() > owner {
             return Err(CatalogError::OwnerFenced);
         }
-        scope(&tr, reservation, owner, command.plan()).await?;
+        if drive_write_owner::is_drive_epoch(owner) {
+            let parent = record_at(&tr, reservation, owner).await?;
+            if parent["owner_epoch"] != owner {
+                return Err(CatalogError::OwnerFenced);
+            }
+            layout::at(&tr, reservation)
+                .await?
+                .ok_or(CatalogError::Incomplete)?
+                .require_plan(command.plan())?;
+        } else {
+            scope(&tr, reservation, owner, command.plan()).await?;
+        }
         Ok(Some(command))
     }
     pub async fn reclaim_media_pending(
@@ -483,7 +749,7 @@ impl ManagedCatalog {
         reservation: &ReclaimReservation,
         owner: u64,
     ) -> Result<Option<ReclaimMediaCommand>> {
-        pending_at(&self.db.create_trx()?, reservation, owner).await
+        reclaim_command_at(&self.db.create_trx()?, reservation, owner).await
     }
     pub async fn issue_reclaim_media(
         &self,
@@ -509,7 +775,9 @@ impl ManagedCatalog {
                 Box::pin(async move {
                     requests::retry_result(
                         async {
-                            if let Some(command) = pending_at(&tr, reservation, owner).await? {
+                            if let Some(command) =
+                                reclaim_command_at(&tr, reservation, owner).await?
+                            {
                                 if command.plan() != &proof.plan {
                                     return Err(CatalogError::PoolBusy);
                                 }
@@ -517,6 +785,32 @@ impl ManagedCatalog {
                                 return Ok((command, granted));
                             }
                             scope(&tr, reservation, owner, &proof.plan).await?;
+                            require_drive_position_at(
+                                &tr,
+                                reservation,
+                                owner,
+                                &proof.plan,
+                                proof.drive,
+                            )
+                            .await?;
+                            if drive_write_owner::is_drive_epoch(owner)
+                                && proof.plan.action == ReclaimMediaAction::Move
+                                && proof.plan.destination == proof.plan.home
+                            {
+                                let raw = tr
+                                    .get(&last_key(reservation), false)
+                                    .await?
+                                    .ok_or(CatalogError::Incomplete)?;
+                                let unload = ReclaimMediaCommand::decode(&raw)?;
+                                let mut expected = proof.plan.clone();
+                                expected.action = ReclaimMediaAction::Unload;
+                                expected.destination = expected.source;
+                                if unload.intent() != reservation.intent()
+                                    || unload.plan() != &expected
+                                {
+                                    return Err(CatalogError::Incomplete);
+                                }
+                            }
                             logical_libraries::note_mechanical_observation_stale(
                                 &tr,
                                 reservation.namespace(),
@@ -539,7 +833,7 @@ impl ManagedCatalog {
         owner: u64,
         original: &ReclaimMediaCommand,
     ) -> Result<()> {
-        if pending_at(&self.db.create_trx()?, reservation, owner)
+        if reclaim_command_at(&self.db.create_trx()?, reservation, owner)
             .await?
             .as_ref()
             != Some(original)
@@ -563,7 +857,7 @@ impl ManagedCatalog {
                 Box::pin(async move {
                     requests::retry_result(
                         async {
-                            let pending = pending_at(&tr, reservation, owner).await?;
+                            let pending = reclaim_command_at(&tr, reservation, owner).await?;
                             let raw = original.encode()?;
                             if pending.is_none()
                                 && tr.get(&last_key(reservation), false).await?.as_deref()
@@ -573,6 +867,19 @@ impl ManagedCatalog {
                             }
                             if pending.as_ref() != Some(original) {
                                 return Err(CatalogError::OwnerFenced);
+                            }
+                            require_drive_position_at(
+                                &tr,
+                                reservation,
+                                owner,
+                                original.plan(),
+                                proof.drive,
+                            )
+                            .await?;
+                            if original.plan().action == ReclaimMediaAction::Load
+                                && let Some(drive) = proof.drive
+                            {
+                                store_loaded_at(&tr, reservation, original.plan(), drive).await?;
                             }
                             tr.set(&last_key(reservation), &raw);
                             tr.clear(&gate(reservation.namespace(), reservation.serial()));
@@ -698,6 +1005,12 @@ mod tests {
         assert!(
             plan.condition(&plan.map, &rows, Some(false), false)
                 .is_err()
+        );
+        rows[0].accessible = None;
+        assert!(
+            !plan
+                .condition(&plan.map, &rows, Some(false), false)
+                .unwrap()
         );
         rows[0].accessible = Some(true);
         rows[0].source_address = Some(101);

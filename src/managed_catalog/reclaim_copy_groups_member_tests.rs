@@ -2,7 +2,7 @@
 //! this capability. Actual source body reads precede original proof binding.
 use super::*;
 use crate::changer::commands::MediumChanger;
-use crate::daemon::fdb_media::{
+use crate::daemon::media_write::{
     ActiveMediaUpload, commit_active_media_batch, publish_active_media_batch,
 };
 use crate::ltfs::volume::LtfsVolume;

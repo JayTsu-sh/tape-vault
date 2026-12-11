@@ -289,7 +289,149 @@ async fn apply_change(
     }
 }
 
+async fn require_policy_writer_idle(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    volume: Uuid,
+) -> Result<()> {
+    if drive_write_owner::volume_has_writer(tr, ns, volume).await? {
+        let (_, index) = active_volume::observed_at(tr, serial, volume).await?;
+        drive_write_owner::require_settled_eviction(tr, serial, volume, index)
+            .await
+            .map_err(|error| match error {
+                CatalogError::Incomplete => CatalogError::PoolBusy,
+                other => other,
+            })?;
+    }
+    Ok(())
+}
+
+async fn require_drive_policy_change(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    request: &ManagementRequest,
+) -> Result<()> {
+    use crate::managed_catalog::drive_read_owner::{Phase, current, owner_key};
+    let change = &request.value()["change"];
+    match text(change, "kind")? {
+        "tape" => {
+            selected_pool::require_tape_available(tr, ns, serial, text(change, "barcode")?).await?;
+            logical_libraries::require_business_scope_at(tr, ns, serial, request.logical_library())
+                .await?;
+            if change["patch"]["online"] == false || change["patch"]["blacklisted"] == true {
+                require_policy_writer_idle(tr, ns, serial, id(change, "volume")?).await?;
+            }
+        }
+        "drive" => {
+            let drive = text(change, "serial")?;
+            handoff::drive::require_device_at(tr, ns, serial, drive).await?;
+            if change["patch"].get("role").is_some() || change["patch"]["enabled"] == false {
+                // An in-flight mechanical action or unsettled writer keeps the
+                // policy stable until its original creator can finish.
+                native_device::require_library_available(tr, ns, serial).await?;
+                if let Some(record) = current(tr, &owner_key(ns, serial, drive)).await? {
+                    match record.phase {
+                        Phase::Idle => {}
+                        Phase::Reading { volume } => {
+                            require_policy_writer_idle(tr, ns, serial, volume).await?;
+                        }
+                        _ => return Err(CatalogError::PoolBusy),
+                    }
+                }
+            }
+        }
+        _ => return Err(CatalogError::Invalid("非设备策略请求")),
+    }
+    Ok(())
+}
+
+async fn finish_policy_at(
+    tr: &Transaction,
+    serial: &str,
+    owner: u64,
+    request: &ManagementRequest,
+    mut value: Value,
+    cancel: bool,
+) -> Result<Value> {
+    let (status, result) = if cancel {
+        ("cancelled", json!({"cancelled":true}))
+    } else {
+        match apply_change(tr, request.namespace(), serial, request).await {
+            Ok(result) => ("succeeded", result),
+            Err(CatalogError::Invalid(reason)) => ("failed", json!({"error":reason})),
+            Err(error) => return Err(error),
+        }
+    };
+    value["status"] = json!(status);
+    value["result"] = result;
+    value["owner_epoch"] = json!(owner);
+    value["completed_at_millis"] =
+        json!(now().max(value["created_at_millis"].as_u64().expect("validated time")));
+    write_task(tr, request, &value).await?;
+    clear_queued(tr, request);
+    if request.value()["change"]["kind"] == "tape" {
+        notifications::tape_changed_at(
+            tr,
+            request.namespace(),
+            serial,
+            text(&request.value()["change"], "barcode")?,
+            "policy_changed",
+        )
+        .await?;
+    }
+    Ok(value)
+}
+
 impl ManagedCatalog {
+    pub(crate) async fn admit_drive_policy(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        request: &ManagementRequest,
+    ) -> Result<Value> {
+        if request.value()["library"] != serial || request.namespace() != route.route.namespace {
+            return Err(CatalogError::Invalid("设备策略请求与带库或命名空间不符"));
+        }
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        if let Some(saved) =
+                            read_task_at(&tr, ns, serial, request.epoch(), request.operation())
+                                .await?
+                        {
+                            if saved["fingerprint"] != request.fingerprint() {
+                                return Err(CatalogError::Invalid("管理请求身份已由不同参数使用"));
+                            }
+                            return Ok(saved);
+                        }
+                        handoff::drive::require_admitting(&tr, ns, serial).await?;
+                        if request.epoch() != window(&tr, ns).await?.accepting {
+                            return Err(CatalogError::Invalid("管理请求代次已关闭"));
+                        }
+                        validate_admission_change(&request.value()["change"])?;
+                        require_drive_policy_change(&tr, ns, serial, request).await?;
+                        let task = enqueue_at(&tr, serial, request).await?;
+                        finish_policy_at(
+                            &tr,
+                            serial,
+                            route.initial_owner_epoch,
+                            request,
+                            task,
+                            false,
+                        )
+                        .await
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
     async fn finish_extended_management(
         &self,
         serial: &str,
@@ -310,8 +452,7 @@ impl ManagedCatalog {
                             .get(&key, false)
                             .await?
                             .ok_or(CatalogError::Invalid("管理请求不存在"))?;
-                        let mut value =
-                            task(&raw, serial, route.route.namespace, epoch, operation)?;
+                        let value = task(&raw, serial, route.route.namespace, epoch, operation)?;
                         require_queue(&tr, route.route.namespace, serial, epoch, operation, &value)
                             .await?;
                         if value["status"] == "running" && cancel {
@@ -354,36 +495,7 @@ impl ManagedCatalog {
                         if tr.get(&queued, false).await?.as_deref() != Some(&[]) {
                             return Err(CatalogError::Corrupt("排队管理请求索引缺失"));
                         }
-                        let (status, result) = if cancel {
-                            ("cancelled", json!({"cancelled":true}))
-                        } else {
-                            match apply_change(&tr, request.namespace(), serial, &request).await {
-                                Ok(result) => ("succeeded", result),
-                                Err(CatalogError::Invalid(reason)) => {
-                                    ("failed", json!({"error":reason}))
-                                }
-                                Err(e) => return Err(e),
-                            }
-                        };
-                        value["status"] = json!(status);
-                        value["result"] = result;
-                        value["owner_epoch"] = json!(owner);
-                        value["completed_at_millis"] = json!(
-                            now().max(value["created_at_millis"].as_u64().expect("validated time"))
-                        );
-                        write_task(&tr, &request, &value).await?;
-                        tr.clear(&queued);
-                        if request.value()["change"]["kind"] == "tape" {
-                            notifications::tape_changed_at(
-                                &tr,
-                                request.namespace(),
-                                serial,
-                                text(&request.value()["change"], "barcode")?,
-                                "policy_changed",
-                            )
-                            .await?;
-                        }
-                        Ok(value)
+                        finish_policy_at(&tr, serial, owner, &request, value, cancel).await
                     }
                     .await,
                 )

@@ -1,42 +1,23 @@
-//! Simulated drives and real S3, archive queries, and FoundationDB.
+//! Simulated drives exercised through native HTTP, S3 and FoundationDB.
 use super::*;
 use crate::daemon::{
     drive_read::spawn_loaded_drive_reader, multilib::LibraryRuntime, net::NodeInput, s3,
 };
+use crate::managed_catalog::{ActiveLibraryRoute, DriveReadClaim};
 use crate::replicated_pool::{CreateReplicatedPool, ReplicatedPoolMember};
 use crate::scsi::device::ScsiResult;
+use crate::scsi::reservation::FenceOutcome;
 use http_body_util::BodyExt;
+use sha2::{Digest, Sha256};
 use std::sync::Condvar;
+
+#[path = "executor_drive_fuse_crash_tests.rs"]
+mod fuse_crash;
 
 const PAYLOAD: &[u8] = b"each member has the whole object";
 const REPLACEMENT: &[u8] = b"replacement is complete on each member";
 const SINGLE_DRIVE: &[u8] = b"same body on the sole available drive";
 const IMPORTED: &[u8] = b"body imported from the original LTFS index";
-
-struct NativeDevices {
-    library: SimLibrary,
-    serial: String,
-}
-
-impl DeviceProvider for NativeDevices {
-    fn open_all(&self) -> Result<Vec<ManagedDevice>> {
-        let mut devices = vec![ManagedDevice {
-            name: "模拟机械手".into(),
-            serial: self.serial.clone(),
-            kind: DeviceKind::Changer,
-            dev: Box::new(self.library.changer_as(2)),
-        }];
-        for drive in 0..2 {
-            devices.push(ManagedDevice {
-                name: format!("模拟驱动器 {drive}"),
-                serial: format!("SIMDRV{drive:04}"),
-                kind: DeviceKind::Drive,
-                dev: Box::new(self.library.drive_as(drive, 2)),
-            });
-        }
-        Ok(devices)
-    }
-}
 
 #[derive(Default)]
 struct Writes {
@@ -204,28 +185,108 @@ async fn s3_request_with_headers(
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，使用同一模拟带库的双驱"]
 fn s3_replica_members_write_complete_bodies_in_parallel() {
-    run_replica_writes(false);
+    run_replica_writes(false, false);
 }
 
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，使用模拟带库的一台驱动器"]
 fn s3_replica_members_rotate_a_single_drive() {
-    run_replica_writes(true);
+    run_replica_writes(true, false);
 }
 
-fn run_replica_writes(single: bool) {
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，使用模拟单驱与原生 HTTP"]
+fn native_replica_resumes_from_committed_member_on_single_drive() {
+    run_replica_writes(true, true);
+}
+
+fn assert_fuse_remount_recovers_archive(
+    root: &std::path::Path,
+    pool: Uuid,
+    fault_address: std::net::SocketAddr,
+    address: std::net::SocketAddr,
+    writes: &Writes,
+) {
+    use crate::tapefs::{ROOT_INO, ReplicatedBackend, TapeFs};
+
+    const NAME: &str = "fuse-lost-reply";
+    const PATH: &str = "/fuse-lost-reply";
+    let journal = root.join("fuse-journal");
+    let mount = |address: std::net::SocketAddr, cache| {
+        let client = FdbClient::new([address.to_string()])
+            .unwrap()
+            .with_timeouts(Duration::ZERO, Duration::from_secs(30));
+        let backend = ReplicatedBackend::new(client, pool, Some(&journal)).unwrap();
+        TapeFs::new(backend, root.join(cache)).unwrap()
+    };
+    let before = writes.serial.lock().unwrap().len();
+    let fs = mount(fault_address, "fuse-cache-before");
+    let (_, handle) = fs.create(ROOT_INO, NAME, true).unwrap();
+    assert_eq!(
+        fs.write(handle, 0, SINGLE_DRIVE).unwrap() as usize,
+        SINGLE_DRIVE.len()
+    );
+    assert!(fs.flush(handle).is_err(), "FUSE 收到了应被拦截的提交回执");
+    drop(fs);
+
+    let entries = std::fs::read_dir(&journal)
+        .unwrap()
+        .collect::<std::io::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    let saved = entries[0].path();
+    let operation = Uuid::parse_str(entries[0].file_name().to_str().unwrap()).unwrap();
+    let request = std::fs::read(saved.join("request.json")).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&request).unwrap();
+    assert_eq!(record["pool"], json!(pool));
+    assert_eq!(record["input"]["operation"], json!(operation));
+    assert_eq!(record["input"]["path"], PATH);
+    assert_eq!(std::fs::read(saved.join("payload")).unwrap(), SINGLE_DRIVE);
+    assert!(!saved.join("committed").exists());
+
+    let observer = FdbClient::new([address.to_string()]).unwrap();
+    let receipt = observer.replicated_archive_status(pool, operation).unwrap();
+    assert_eq!(receipt["status"], "committed");
+    assert_eq!(receipt["path"], PATH);
+    assert_eq!(receipt["file_version"], 1);
+    assert_eq!(writes.serial.lock().unwrap().len(), before + 2);
+
+    let fs = mount(address, "fuse-cache-after");
+    assert_eq!(std::fs::read(saved.join("request.json")).unwrap(), request);
+    assert!(saved.join("committed").is_file());
+    assert!(!saved.join("payload").exists());
+    assert_eq!(
+        observer.replicated_archive_status(pool, operation).unwrap(),
+        receipt
+    );
+    let file = fs.lookup(ROOT_INO, NAME).unwrap();
+    let handle = fs.open(file.ino, nix::libc::O_RDONLY).unwrap();
+    assert_eq!(fs.read(handle, 0, 4096).unwrap(), SINGLE_DRIVE);
+    fs.release(handle);
+    assert_eq!(writes.serial.lock().unwrap().len(), before + 2);
+}
+
+fn run_replica_writes(single: bool, native: bool) {
+    run_native_sim(single, native, None);
+}
+
+fn run_native_sim(single: bool, native: bool, ordinary_fuse: Option<fuse_crash::Mode>) {
     let _ = env_logger::builder().is_test(true).try_init();
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    if ordinary_fuse.is_some() {
+        fuse_crash::assert_local_cluster(&cluster);
+    }
     let _network = unsafe { foundationdb::boot() };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(3)
         .enable_all()
         .build()
         .unwrap();
-    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
     let ns = Uuid::new_v4();
     let serial = format!("REPD-{ns}");
     let challenge = Uuid::new_v4();
+    let drive_serials = ["SIMDRV0000", "SIMDRV0001"];
     let barriers: Vec<_> = (1..=3)
         .map(|id| {
             json!({
@@ -233,7 +294,8 @@ fn run_replica_writes(single: bool) {
                 "leader":2,"role":if id==2 {"Leader"} else {"Follower"},
                 "members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,
                 "applied_index":92,"executor_absent":true,"catalog_pending":false,
-                "shutting_down":false,"catalog_empty":true
+                "shutting_down":false,"catalog_empty":true,
+                "devices":[serial, drive_serials[0], drive_serials[1]]
             })
         })
         .collect();
@@ -264,28 +326,108 @@ fn run_replica_writes(single: bool) {
             .unwrap();
     }
     let root = std::env::temp_dir().join(format!("tapers-drive-replica-{ns}"));
-    let round = route.initial_owner_epoch;
-    let owner = start_owner(&rt, &root, &catalog, &serial, route, round, |_| {
-        NativeDevices {
-            library: sim.clone(),
-            serial: serial.clone(),
+    let routes = std::collections::BTreeMap::from([(serial.clone(), route)]);
+    let control = DeviceCatalog {
+        catalog: catalog.clone(),
+        serial: serial.clone(),
+        route,
+        storage: Default::default(),
+    };
+    let start_http = |router: axum::Router| {
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        (
+            address,
+            rt.spawn(async move { axum::serve(listener, router).await.unwrap() }),
+        )
+    };
+    let base_round = 100;
+    let (events, received) = mpsc::channel();
+    let changer = crate::daemon::drive_recall::spawn_drive_recall_changer(
+        control.clone(),
+        drive_serials.iter().map(ToString::to_string).collect(),
+        2,
+        events,
+        {
+            let sim = sim.clone();
+            move || Ok(Box::new(sim.changer_as(2)))
+        },
+    )
+    .unwrap();
+    start_drive(&changer, &received, 2, route, base_round + 2);
+    let mut setup = Vec::new();
+    let mut readers = Vec::new();
+    for (index, drive) in drive_serials.iter().enumerate() {
+        let (events, received) = mpsc::channel();
+        let (runtime, reader) = spawn_loaded_drive_reader(
+            control.clone(),
+            (*drive).into(),
+            2,
+            FileService::new(root.join(format!("setup-drive-{index}"))).unwrap(),
+            events,
+            {
+                let sim = sim.clone();
+                move || Ok(Box::new(sim.drive_as(index, 2)))
+            },
+        )
+        .unwrap();
+        setup.push((runtime, received));
+        readers.push(reader);
+    }
+    let stop = |runtime: LibraryRuntime| {
+        let (done, stopped) = mpsc::channel();
+        runtime.status.lock().unwrap().shutting_down = true;
+        runtime
+            .exec
+            .send(ExecRequest::Shutdown { done: Some(done) })
+            .unwrap();
+        stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+    };
+    let gateway = readers[0].context.clone();
+    let admin = catalog_http::drive_ha_writer_router(
+        catalog.clone(),
+        routes.clone(),
+        Default::default(),
+        Default::default(),
+        readers,
+        [(serial.clone(), changer.status.clone())].into(),
+    )
+    .unwrap();
+    let (address, setup_server) = start_http(admin.clone());
+    let setup_client = FdbClient::new([address.to_string()]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !rt
+        .block_on(catalog.active_library_inventory(&serial, route))
+        .unwrap()
+        .is_some_and(|inventory| inventory["drives"].as_array().is_some())
+    {
+        assert!(Instant::now() < deadline, "机械手未发布原生库存");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if let Some(mode) = ordinary_fuse {
+        for (index, (runtime, received)) in setup.iter().enumerate() {
+            start_drive(runtime, received, 2, route, base_round + index as u64);
         }
-    });
-    owner.take_over(round);
-    run_management(
-        &owner.client,
-        &serial,
-        ManagementIntent::LibraryRescan,
-        &root.join("rescan.json"),
-    );
+        fuse_crash::run(
+            mode, &root, &serial, ns, tapes[0], address, admin, start_http,
+        );
+        setup_server.abort();
+        for (runtime, _) in setup {
+            stop(runtime);
+        }
+        stop(changer);
+        std::fs::remove_dir_all(root).unwrap();
+        return;
+    }
     let pool = Uuid::new_v4();
     let members = [Uuid::new_v4(), Uuid::new_v4()];
-    owner
-        .client
+    setup_client
         .create_replicated_pool(&CreateReplicatedPool {
             version: 1,
             id: pool,
-            name: "drive-replicas".into(),
+            name: format!("drive-replicas-{ns}"),
             created_at_millis: 1,
             members: tapes
                 .into_iter()
@@ -302,43 +444,129 @@ fn run_replica_writes(single: bool) {
                 .collect(),
         })
         .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let job = setup_client.replicated_pool_status(pool).unwrap();
+        if job["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|member| member["active_tape"]["progress"]["phase"] == "source_pending")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "原介质导入未开始：{job}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (changer, setup_changer_node) = if native {
+        stop(changer);
+        let interrupted = DriveReadClaim {
+            node: 4,
+            round: base_round + 3,
+        };
+        let device = sim.changer_as(u32::from(interrupted.node));
+        let before = reservation::read_handoff_status(&device).unwrap();
+        let previous = rt
+            .block_on(catalog.begin_recall_changer(&serial, route, interrupted, &before))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            reservation::fence_expected(
+                &device,
+                interrupted.reservation(),
+                Some(previous.reservation()),
+            )
+            .unwrap(),
+            FenceOutcome::Fenced { .. }
+        ));
+        let node = 3;
+        let (events, received) = mpsc::channel();
+        let library = sim.clone();
+        let replacement = crate::daemon::drive_recall::spawn_drive_recall_changer(
+            control.clone(),
+            drive_serials.iter().map(ToString::to_string).collect(),
+            node,
+            events,
+            move || Ok(Box::new(library.changer_as(u32::from(node)))),
+        )
+        .unwrap();
+        start_drive(&replacement, &received, node, route, base_round + 4);
+        (replacement, node)
+    } else {
+        (changer, 2)
+    };
+    // Both empty drives must be able to enter service while the already
+    // admitted import is waiting for an eligible drive.
+    if native {
+        let interrupted = DriveReadClaim {
+            node: 1,
+            round: base_round - 1,
+        };
+        let device = sim.drive_as(0, u32::from(interrupted.node));
+        let before = reservation::read_handoff_status(&device).unwrap();
+        let previous = rt
+            .block_on(catalog.begin_drive_read_fence(
+                &serial,
+                route,
+                drive_serials[0],
+                interrupted,
+                &before,
+            ))
+            .unwrap();
+        assert!(previous.is_none());
+        assert!(matches!(
+            reservation::fence_expected(&device, interrupted.reservation(), None).unwrap(),
+            FenceOutcome::Fenced { .. }
+        ));
+        // The device completed fencing before the controller published the
+        // idle drive in FDB.
+    }
+    for (index, (runtime, received)) in setup.iter().enumerate() {
+        start_drive(runtime, received, 2, route, base_round + index as u64);
+    }
     let deadline = Instant::now() + Duration::from_secs(40);
     loop {
-        let job = owner.client.replicated_pool_status(pool).unwrap();
+        let job = setup_client.replicated_pool_status(pool).unwrap();
         if job["status"] == "succeeded" {
             break;
         }
         assert!(Instant::now() < deadline, "建池未结清 {job}");
         std::thread::sleep(Duration::from_millis(50));
     }
-    let gateway = owner.http.clone();
-    owner.stop();
+    setup_server.abort();
+    for (drive, _) in setup {
+        stop(drive);
+    }
+    stop(changer);
     // Use the changer to attach native home addresses to both loaded cartridges.
-    let changer = sim.changer_as(2);
+    let changer = sim.changer_as(u32::from(setup_changer_node));
     let mut changer = MediumChanger::new(&changer);
     let map = changer.load_address_map().unwrap().clone();
+    let inventory = changer.read_all_status().unwrap();
     for (index, tape) in tapes.into_iter().enumerate() {
-        let inventory = changer.read_all_status().unwrap();
         let row = inventory
             .iter()
             .find(|row| row.volume_tag.as_deref() == Some(tape))
             .unwrap();
-        let destination = if single && index == 1 {
-            map.storage_start + index as u16
-        } else {
-            map.dt_start + index as u16
-        };
-        if row.address != destination {
-            if row.element_type == crate::changer::element::ElementType::DataTransfer {
-                TapeDrive::new(&sim.drive_as(usize::from(row.address - map.dt_start), 2))
-                    .unload()
-                    .unwrap();
-            }
-            changer.move_medium(row.address, destination).unwrap();
+        if row.element_type == crate::changer::element::ElementType::DataTransfer {
+            TapeDrive::new(&sim.drive_as(usize::from(row.address - map.dt_start), 2))
+                .unload()
+                .unwrap();
+            changer
+                .move_medium(row.address, map.storage_start + index as u16)
+                .unwrap();
         }
-        if !single || index == 0 {
-            TapeDrive::new(&sim.drive_as(index, 2)).load().unwrap();
+    }
+    for index in 0..tapes.len() {
+        if !single || index == usize::from(native) {
+            let destination = map.dt_start + if single { 0 } else { index as u16 };
+            changer
+                .move_medium(map.storage_start + index as u16, destination)
+                .unwrap();
         }
+    }
+    for index in 0..if single { 1 } else { 2 } {
+        TapeDrive::new(&sim.drive_as(index, 2)).load().unwrap();
     }
     let writes = Arc::new(Writes::default());
     let mut runtimes = Vec::new();
@@ -348,7 +576,7 @@ fn run_replica_writes(single: bool) {
         let library = sim.clone();
         let observed = writes.clone();
         let (runtime, handle) = spawn_loaded_drive_reader(
-            FdbOwnerControl {
+            DeviceCatalog {
                 catalog: catalog.clone(),
                 serial: serial.clone(),
                 route,
@@ -375,11 +603,12 @@ fn run_replica_writes(single: bool) {
         handles.push(handle);
         runtimes.push((runtime, received));
     }
-    let routes = std::collections::BTreeMap::from([(serial.clone(), route)]);
-    let admin_router = fdb_http::owner_router(
+    let admin_router = catalog_http::drive_ha_router(
         catalog.clone(),
         routes.clone(),
         Default::default(),
+        None,
+        Vec::new(),
         Default::default(),
     )
     .unwrap();
@@ -389,16 +618,6 @@ fn run_replica_writes(single: bool) {
     let admin_address = listener.local_addr().unwrap();
     let admin_server = rt.spawn(async move { axum::serve(listener, admin_router).await.unwrap() });
     let client = FdbClient::new([admin_address.to_string()]).unwrap();
-    let start_http = |router: axum::Router| {
-        let listener = rt
-            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-            .unwrap();
-        let address = listener.local_addr().unwrap();
-        (
-            address,
-            rt.spawn(async move { axum::serve(listener, router).await.unwrap() }),
-        )
-    };
     type Drives = Vec<crate::daemon::drive_read::LoadedDriveReader>;
     let router = |handles: Drives, recalls: bool, peers: std::collections::HashMap<u64, String>| {
         s3::fdb_drive_write_router(
@@ -456,34 +675,102 @@ fn run_replica_writes(single: bool) {
         ));
         ((ingress, server), (peer_address, peer_server))
     };
-    let stop = |runtime: LibraryRuntime| {
-        let (done, stopped) = mpsc::channel();
-        runtime
-            .exec
-            .send(ExecRequest::Shutdown { done: Some(done) })
-            .unwrap();
-        stopped.recv_timeout(Duration::from_secs(5)).unwrap();
-    };
     if single {
         let (events, received) = mpsc::channel();
         let library = sim.clone();
         let changer_runtime = crate::daemon::drive_recall::spawn_drive_recall_changer(
-            FdbOwnerControl {
+            DeviceCatalog {
                 catalog: catalog.clone(),
                 serial: serial.clone(),
                 route,
                 storage: Default::default(),
             },
-            vec!["SIMDRV0000".into()],
+            vec!["SIMDRV0000".into(), "SIMDRV0001".into()],
             13,
-            FileService::new(root.join("replica-changer")).unwrap(),
             events,
             move || Ok(Box::new(library.changer_as(13))),
         )
         .unwrap();
         start_drive(&changer_runtime, &received, 13, route, 700);
         runtimes.push((changer_runtime, received));
-        let (address, server) = start_http(router(handles.clone(), true, Default::default()));
+        let native_router = |drives: Drives, peers| {
+            catalog_http::drive_ha_writer_router(
+                catalog.clone(),
+                routes.clone(),
+                peers,
+                Default::default(),
+                drives,
+                Default::default(),
+            )
+            .unwrap()
+        };
+        let lost_ack = Arc::new(AtomicBool::new(true));
+        let (app, peer) = if native {
+            let flag = lost_ack.clone();
+            let peer = native_router(handles.clone(), Default::default()).layer(
+                axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        let flag = flag.clone();
+                        async move {
+                            let member =
+                                req.method() == "PUT" && req.uri().path().contains("/members/");
+                            if member {
+                                assert!(req.headers().contains_key("x-tapers-forwarded"));
+                            }
+                            let response = next.run(req).await;
+                            if member
+                                && response.status() == 202
+                                && flag.swap(false, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                use axum::response::IntoResponse;
+                                axum::http::StatusCode::GATEWAY_TIMEOUT.into_response()
+                            } else {
+                                response
+                            }
+                        }
+                    },
+                ),
+            );
+            let (address, peer) = start_http(peer);
+            let mut views = handles.clone();
+            let context = views[0].context.clone();
+            let mut status = context.status.lock().unwrap().clone();
+            status.id = 14;
+            views[0].context = Arc::new(HttpContext {
+                files: context.files.clone(),
+                status: Arc::new(Mutex::new(status)),
+                exec: Mutex::new(context.exec.lock().unwrap().clone()),
+                node: Mutex::new(context.node.lock().unwrap().clone()),
+                client_addrs: Default::default(),
+                wait_timeout: context.wait_timeout,
+            });
+            (
+                native_router(views, [(10, address.to_string())].into()),
+                Some((address, peer)),
+            )
+        } else {
+            (router(handles.clone(), true, Default::default()), None)
+        };
+        let fault_app = native.then(|| {
+            app.clone().layer(axum::middleware::from_fn(
+                |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                    use axum::response::IntoResponse;
+
+                    let archive = req.uri().path().contains("/archives/");
+                    let read_status = req.method() == "GET";
+                    let upload = req.method() == "PUT";
+                    let response = next.run(req).await;
+                    // The final member has committed. Withhold both its
+                    // successful reply and the client's status fallback.
+                    if archive && (read_status || upload && response.status() == 200) {
+                        axum::http::StatusCode::GATEWAY_TIMEOUT.into_response()
+                    } else {
+                        response
+                    }
+                },
+            ))
+        });
+        let (address, server) = start_http(app);
         let imported = rt
             .block_on(catalog.replica_file(pool, "/imported", &routes))
             .unwrap()
@@ -506,27 +793,187 @@ fn run_replica_writes(single: bool) {
                 .unwrap();
             assert!(source.layout_binding().is_none());
         };
-        assert_no_layout();
-        let (status, _, body) = rt.block_on(s3_request(
-            address,
-            "GET",
-            &format!("/replica-{pool}/imported"),
-            None,
-            b"",
-        ));
-        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
-        assert_eq!(body, IMPORTED);
-        assert_no_layout();
         let serial_op = Uuid::new_v4();
-        let result = rt.block_on(s3_request(
-            address,
-            "PUT",
-            &format!("/replica-{pool}/single"),
-            Some(serial_op),
-            SINGLE_DRIVE,
-        ));
-        assert_eq!(result.0, 200, "{}", String::from_utf8_lossy(&result.2));
-        assert_eq!(writes.serial.lock().unwrap().as_slice(), &[0, 0]);
+        if native {
+            use crate::replicated_pool::ReplicatedArchive;
+            use sha2::{Digest, Sha256};
+
+            let native = FdbClient::new([address.to_string()])
+                .unwrap()
+                .with_timeouts(Duration::ZERO, Duration::from_secs(30));
+            let path = root.join("native-imported");
+            assert_eq!(sim.loaded_barcode(0).as_deref(), Some(tapes[1]));
+            native
+                .download_replicated_new(pool, "/imported", Some(members[0]), &path)
+                .unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), IMPORTED);
+            assert_eq!(sim.loaded_barcode(0).as_deref(), Some(tapes[0]));
+            assert_no_layout();
+
+            let source = root.join("native-archive");
+            std::fs::write(&source, SINGLE_DRIVE).unwrap();
+            let input = ReplicatedArchive {
+                operation: serial_op,
+                path: "/single".into(),
+                previous: None,
+                size: SINGLE_DRIVE.len() as u64,
+                sha256: Sha256::digest(SINGLE_DRIVE).into(),
+            };
+            native.admit_replicated_archive(pool, &input).unwrap();
+            let member_path = format!(
+                "/v1/fdb/replicated-pools/{pool}/archives/{serial_op}/members/{}",
+                members[0]
+            );
+            let corrupt = vec![b'x'; SINGLE_DRIVE.len()];
+            let rejected = rt.block_on(s3_request(address, "PUT", &member_path, None, &corrupt));
+            assert_eq!(rejected.0, 422, "{}", String::from_utf8_lossy(&rejected.2));
+            assert!(writes.serial.lock().unwrap().is_empty());
+            let body = std::fs::File::open(&source).unwrap();
+            let first = native
+                .upload_replicated_member(pool, &input, members[0], &body)
+                .unwrap();
+            assert_eq!(first["status"], "waiting");
+            assert!(!lost_ack.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(
+                native
+                    .replicated_file_stat(pool, "/single")
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                native
+                    .upload_replicated_member(pool, &input, members[0], &body)
+                    .unwrap(),
+                first
+            );
+            drop(body);
+            std::fs::remove_file(source).unwrap();
+            let done = native.archive_replicated(pool, &input, None).unwrap();
+            assert_eq!(done["status"], "committed");
+            assert_eq!(done["members"][0]["commit"], first["members"][0]["commit"]);
+            let download = root.join("native-download");
+            native
+                .download_replicated_new(pool, "/single", None, &download)
+                .unwrap();
+            assert_eq!(std::fs::read(download).unwrap(), SINGLE_DRIVE);
+            let version = done["file_version"].as_u64().unwrap();
+            let path = format!(
+                "/v1/fdb/replicated-pools/{pool}/file?path=L3NpbmdsZQ&member={}&version={version}",
+                members[1]
+            );
+            let (status, headers, bytes) = rt.block_on(s3_request_with_headers(
+                address,
+                "GET",
+                &path,
+                None,
+                b"",
+                &[("range", "bytes=1-3")],
+            ));
+            assert_eq!(status, 206, "{}", String::from_utf8_lossy(&bytes));
+            assert_eq!(headers["x-tapers-file-version"], version.to_string());
+            assert_eq!(bytes, SINGLE_DRIVE[1..4]);
+            let (peer_address, peer_server) = peer.unwrap();
+            let rejected = rt.block_on(s3_request_with_headers(
+                peer_address,
+                "GET",
+                &path,
+                None,
+                b"",
+                &[
+                    ("x-tapers-forwarded", "1"),
+                    ("x-tapers-native-replica-drive", "stale-target"),
+                ],
+            ));
+            assert_eq!(rejected.0, 503, "{}", String::from_utf8_lossy(&rejected.2));
+            let barcode = sim.loaded_barcode(0).expect("第二份副本已装载");
+            assert_eq!(barcode, tapes[1]);
+            let assignment = rt
+                .block_on(catalog.tape_assignment(&serial, &barcode))
+                .unwrap()
+                .unwrap();
+            let window = rt
+                .block_on(catalog.active_management_window(&serial, route))
+                .unwrap();
+            let operation = Uuid::new_v4();
+            let request = crate::managed_catalog::ManagementRequest::parse(json!({
+                "version":1,"library":serial,"namespace":ns,"operation":operation,
+                "epoch":window.accepting,"change":{
+                    "kind":"media-move","barcode":barcode,"destination":"homeslot",
+                    "volume":assignment.volume_id,"pool":assignment.pool_id,"revision":assignment.revision,
+                }
+            })).unwrap();
+            rt.block_on(catalog.admit_changer_move(&serial, route, &request))
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+            loop {
+                let task = rt
+                    .block_on(catalog.management_task(&serial, route, window.accepting, operation))
+                    .unwrap()
+                    .unwrap();
+                if task["status"] == "succeeded" {
+                    assert_eq!(task["result"]["barcode"], barcode);
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "写驱原搬带任务未结清：{task}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert_eq!(sim.loaded_barcode(0), None);
+            let reread = rt.block_on(s3_request(address, "GET", &path, None, b""));
+            assert_eq!(reread.0, 200);
+            assert_eq!(reread.2, SINGLE_DRIVE);
+            let (fault_address, fault_server) = start_http(fault_app.unwrap());
+            assert_fuse_remount_recovers_archive(&root, pool, fault_address, address, &writes);
+            fault_server.abort();
+            let policy = crate::managed_catalog::ManagementRequest::parse(json!({
+                "version":1,"library":serial,"namespace":ns,"operation":Uuid::new_v4(),
+                "epoch":window.accepting,"change":{
+                    "kind":"tape","barcode":barcode,"patch":{"online":false},
+                    "volume":assignment.volume_id,"pool":assignment.pool_id,"revision":assignment.revision,
+                }
+            })).unwrap();
+            let offline = rt
+                .block_on(catalog.admit_drive_policy(&serial, route, &policy))
+                .unwrap();
+            assert_eq!(offline["status"], "succeeded");
+            assert_eq!(offline["result"]["tape"]["online"], false);
+            assert_eq!(
+                rt.block_on(catalog.admit_drive_policy(&serial, route, &policy))
+                    .unwrap(),
+                offline
+            );
+            peer_server.abort();
+        } else {
+            assert_no_layout();
+            let (status, _, body) = rt.block_on(s3_request(
+                address,
+                "GET",
+                &format!("/replica-{pool}/imported"),
+                None,
+                b"",
+            ));
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            assert_eq!(body, IMPORTED);
+            assert_no_layout();
+            let result = rt.block_on(s3_request(
+                address,
+                "PUT",
+                &format!("/replica-{pool}/single"),
+                Some(serial_op),
+                SINGLE_DRIVE,
+            ));
+            assert_eq!(result.0, 200, "{}", String::from_utf8_lossy(&result.2));
+        }
+        assert_eq!(
+            writes.serial.lock().unwrap().as_slice(),
+            if native {
+                &[0, 0, 0, 0][..]
+            } else {
+                &[0, 0][..]
+            }
+        );
         let receipt = client.replicated_archive_status(pool, serial_op).unwrap();
         assert_eq!(receipt["status"], "committed");
         for (index, member) in receipt["members"].as_array().unwrap().iter().enumerate() {

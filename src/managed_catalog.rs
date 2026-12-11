@@ -41,15 +41,16 @@ use copy_records::{
     StoredCopy, decode_copy, decode_stored_copy, encode_physical_copy, encode_reclaimed_copy,
 };
 mod control;
+pub(crate) use control::ChangerRescanSample;
 pub use control::management::handoff::{LibraryHandoff, LibraryHandoffPhase};
 pub use control::notifications::tape_inventory_state;
 pub(crate) use control::reclaim::{
-    DestinationHistoryContext, OriginalAttemptObservation, OriginalCheckpointContext,
-    OriginalCheckpointPublication, OriginalObservationPermit, ReclaimCopyGroup,
-    ReclaimCopyGroupAdmission, ReclaimCopyGroupChoice, ReclaimCopyGroupLimits,
+    DestinationHistoryContext, DriveReclaimWork, OriginalAttemptObservation,
+    OriginalCheckpointContext, OriginalCheckpointPublication, OriginalObservationPermit,
+    ReclaimCopyGroup, ReclaimCopyGroupAdmission, ReclaimCopyGroupChoice, ReclaimCopyGroupLimits,
     ReclaimCopyGroupSelection, ReclaimExecutionGate, ReclaimGroupExecution,
     ReclaimGroupMemberReadContext, ReclaimGroupObservation, ReclaimGroupOnlyDraft,
-    ReclaimGroupOnlyQualification, ReclaimIndexAugmentation, ReclaimIndexIntent,
+    ReclaimGroupOnlyQualification, ReclaimIndexAugmentation, ReclaimIndexIntent, ReclaimPairClaim,
     RetainedLedgerAuthority,
 };
 use control::tape_monitor;
@@ -59,9 +60,12 @@ pub use tape_monitor::{
 mod cutover;
 mod drive_read_owner;
 mod drive_write_owner;
-pub(crate) use control::management::handoff::drive::ReleaseWork;
+pub(crate) use control::management::handoff::drive::{
+    DeviceReload, DeviceReloadEvidence, ReleaseWork,
+};
 pub(crate) use drive_read_owner::recall::{
-    DriveRecall, RecallCandidate, RecallPhase, RecallPlan, RecallRequest, WriteRecall,
+    DriveRecall, RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan, RecallRequest,
+    WriteRecall,
 };
 pub(crate) use drive_read_owner::{DriveReadClaim, DriveReadOwner, ReadCatalogFence};
 mod ee_internal;

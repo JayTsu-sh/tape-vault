@@ -30,13 +30,7 @@ impl ReclaimGroupObservation {
     }
 
     pub(super) async fn require_at(&self, tr: &Transaction) -> Result<()> {
-        routing::require_runtime_active_owner(
-            tr,
-            self.parent.serial(),
-            self.parent.route,
-            self.owner,
-        )
-        .await?;
+        drive_pair::require_execution_at(tr, &self.parent, self.owner).await?;
         parent_at(tr, &self.parent, self.owner).await?;
         require_parent_pool_at(tr, &self.parent).await?;
         source_state_at(tr, &self.parent).await?;

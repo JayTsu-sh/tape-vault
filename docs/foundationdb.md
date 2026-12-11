@@ -6,7 +6,7 @@
 
 逻辑归属为 **Library → Pool → Tape**：一个带库包含多个池，每个池只属于一个带库，每盘数据带同时最多属于一个池。库中尚未分池的介质作为 `unassigned` 库存显示，清洗带单独标识；它们不是可直接写入的池成员。`tape import` 固定带库、池 UUID 和条码，发布成功时原子建立介质归属与文件索引。跨库池或重复分配请求必须拒绝。
 
-FDB 是活动命名空间中的文件、池和物理副本目录权威。Raft 负责多数派执行许可，设备 PR 负责隔离，FDB owner epoch 绑定当前执行轮次。提供内容之前同时验证 Active 路由、冻结水位、owner、Serving 许可及介质证据。任一不确定状态返回失败，不退回 SQLite 读取，不把目录不可用转换成不存在或空列表。
+FDB 是活动命名空间中的文件、池、物理副本和管理任务的权威。机械手和每台驱动器各有独立的 Raft 多数派许可、设备 PR 和 FDB 执行轮次，可以由不同节点承接。机械手负责库存和搬带，驱动器负责装载、读写和核验。提供内容前校验 Active 路由、冻结水位、原驱动器的轮次、Serving 许可及介质证据。任一授权或证据不确定都返回失败。
 
 节点主记录采用必需的 `N` 标记与版本1编码。目录持有非零的属性版本，普通文件的版本仍由 `FileHead.version` 唯一决定；目录 stat 返回 `version`，SDK 拒绝缺失、零值或非整数。目录属性版本不代替目录项范围读取、非空检查及路径/卷互斥。旧无版本节点不读取、不补1，开发库按本版重建。节点变更计划还强制绑定父目录属性版本，缺失字段的原型计划直接拒绝。
 
@@ -18,6 +18,8 @@ FDB 是活动命名空间中的文件、池和物理副本目录权威。Raft �
 
 导入依据可信 LTFS 索引、卷身份和目录核验建立副本，所有已注册池均生成池根，包括没有分配磁带的空池。激活前核验完整命名空间和副本来源；未通过核验的目录不可见。新增上传只使用已归属、扫描就绪并有可信来源的卷；不自动认领、格式化或擦除介质。
 
+SQLite 仍用于本地 `raft.db`、原生初始化的目录证明、LTFS 索引缓存与作业暂存，以及独占设备的单机工具。集群文件、池、物理副本及管理任务的业务记录由 FDB 保存。
+
 ## 运行模式
 
 服务端和客户端均不要求安装 GPFS 或 IBM EE。导入直接读取 LTFS 索引并将目录、范围和原始介质来源发布到 FDB；不生成或召回 GPFS stub。`tape import -P` 指定池内逻辑目录，FUSE 挂载的是本项目提供的目录视图，不是 GPFS。具体边界见[运行时依赖约束](adr/0002-gpfs-independent-runtime.md)。
@@ -27,8 +29,8 @@ FDB 是活动命名空间中的文件、池和物理副本目录权威。Raft �
 在没有 FDB C 客户端库的机器上，运行 `cargo build --release -p tape-rs --bin ltfsctl` 构建 HTTP 客户端，或用 `cargo build --release -p tape-rs --lib` 构建 Rust SDK。下游 Rust 项目仍可直接依赖 `tape-rs` 包，使用 `tape_rs::client` 模块。
 
 - `--fdb-metadata-readonly`：仅 FDB 元数据查询，不启动设备执行器。
-- `--fdb-owner-readonly`：Raft/PR owner 接任和按需内容读取，可能装卸磁带。
-- `--fdb-owner-writable`：恢复并提交 FDB 上传，含未确认 S4 的处理。
+- `--fdb-owner-readonly` 提供逐驱动器内容读取和池管理，按需装卸磁带。
+- `--fdb-owner-writable` 提供逐驱动器读写和介质管理，接管时核对原未确认 S4。
 - `--fdb-s3 --s3-listen 0.0.0.0:7402`：开放匿名 path-style S3；只读 owner 提供读取；可写 owner 支持 PutObject、DeleteObject 和 RenameObject。
 
 owner 模式要求 FDB 集群文件、多库配置及客户端 HTTP 地址。S3 端口须与各节点 `--s3-port` 一致。FDB owner 模式可显式共用 `--http-vip` 与 `--http-vip-interface`。多库 VIP 沿用 Raft 入口 owner 的多数派许可和严格撤址确认，FDB 数据仍通过原 `/v1/fdb` 路由访问；共享 `/cluster` 控制发现及规范库、池、磁带管理入口，不开放旧 SQLite 文件或管理写入路由。owner-readonly 的文件内容只读，仍允许持久池管理以及显式 rescan、assign、move；import、unassign、validate、online 等介质生命周期任务和文件写入需要 owner-writable。metadata-readonly 不执行管理变更。S3 同时指定 `--fdb-s3`。这些开关不构成现场操作授权。
@@ -37,7 +39,15 @@ owner 模式要求 FDB 集群文件、多库配置及客户端 HTTP 地址。S3 
 
 全新空带库先完成三节点 Raft 的 `catalog/current/quiesce` 与 `catalog/current/freeze` 控制屏障；冻结时必须没有设备 owner、未完成目录投影或活动任务。管理 POST 仍要求显式 `confirm=true`，freeze 还须提供已提交的 `quiesce_index`。这些操作须使用明确的带库作用域，等待全部节点应用冻结水位。
 
-quiesce 关闭新目录变更，不会自动结束健康设备 owner。初始化时先正常停机完成设备释放，再运行仅控制阶段的三节点 Raft/HTTP，保持候选不可访问设备，完成 freeze 和屏障核验。本轮物理部署以临时 systemd `DevicePolicy=closed` 实现这一阶段；原生初始化后正常停止控制实例，以最终 FDB owner 单位启动并恢复设备权限。它不导出旧 SQLite 文件目录。
+三个节点用原 `--id`、`--listen`、`--peer` 和 `--data-dir`，并提供 `--libraries-config`、`--client-listen` 与 `--fdb-cluster-file`。省略 FDB 服务模式时，只有 FDB 可达且配置中的库均无 Active 路由，才启动初始化控制面。该模式不启用 VIP、设备执行器、文件 API 或业务暂存区。向各节点的 HTTP 地址查询控制状态和屏障，并在明确的库作用域内提交 quiesce、freeze。保留的 SQLite 投影用于核对空目录及冻结水位。
+
+```sh
+ltfsctl -e NODE:7401 --library SERIAL admin post /admin/catalog/current/quiesce \
+  --body '{"confirm":true}'
+# 将 123 替换为上一步返回的 quiesce_index
+ltfsctl -e NODE:7401 --library SERIAL admin post /admin/catalog/current/freeze \
+  --body '{"confirm":true,"quiesce_index":123}'
+```
 
 `ltfsctl fdb init` 直接连接 FDB，应使用 `cargo build --release -p tape-rs --features fdb --bin ltfsctl` 构建管理版。使用固定且非 nil 的 namespace UUID：
 
@@ -46,15 +56,17 @@ ltfsctl -e NODE1:7401 -e NODE2:7401 -e NODE3:7401 --library SERIAL fdb init \
   --cluster-file /path/to/fdb.cluster --namespace NAMESPACE_UUID
 ```
 
-命令直接读取三个指定节点的 `GET /libraries/SERIAL/admin/catalog/current/native-barrier?challenge=CHALLENGE_UUID`，要求同一成员配置、term、leader、暂停/冻结水位和三个不同节点身份，各节点均已应用冻结记录、无 owner、无池与磁带目录。管理节点地址的认证沿用部署侧管理网络边界。命令只读取控制状态，不自动暂停服务或操作介质。
+命令直接读取三个指定节点的 `GET /libraries/SERIAL/admin/catalog/current/native-barrier?challenge=CHALLENGE_UUID`，要求同一成员配置、term、leader、暂停和冻结水位，以及机械手和驱动器序列号集合。三个不同节点均须应用冻结记录，且设备执行器、池与磁带目录均为空。管理节点地址的认证沿用部署侧管理网络边界。初始化只读取控制状态并写入 FDB。
 
-FDB 在一个事务中建立空根、物理带库、请求窗口、维护状态和 Active 路由。初始化要求未使用且没有孤立记录的 namespace，不降低已有 owner epoch。初始 epoch 为冻结水位加一；设备执行器随后仍须取得有效的新 Raft 轮次、PR 和 Serving 许可。无需 SQLite 目录导出；已删除原型 `fdb_empty_cutover` 辅助入口。
+FDB 在一个事务中建立空根、物理带库、请求窗口、维护状态和 Active 路由。初始化要求未使用且没有孤立记录的 namespace，不降低已有 owner epoch。初始 epoch 为冻结水位加一；设备执行器随后仍须取得有效的新 Raft 轮次、PR 和 Serving 许可。此流程无需导出 SQLite 目录。
 
 重试必须使用相同带库与 namespace。已有成功结果通过完整原生激活证明核对后返回，保留后来推进的 owner epoch；成功后无需再次读取已重启节点的冻结屏障。已有其他 namespace、导入来源、损坏证明或根记录均拒绝覆盖。当前激活证明明确区分原生与介质导入来源，不接受无来源前缀的原型编码。
 
 受管 namespace 必须有布局版本2标记。磁带反向归属键固定包含 namespace、版本2、池 UUID、带库和条码，使空池检查可以按池进行有界查询。原生与导入初始化均只建立新布局；活动路由、owner 接任与归属操作拒绝缺失、旧版本1或未知版本，不自动回填。初始化也拒绝无 namespace 主记录却残留归属、写前预约或其他所属记录的状态。首版不读取旧反向键，原型开发数据须清除并重建，不提供迁移或兼容路径。
 
 初始化后目录为空，可启动 owner、创建 Active 池，并通过原生介质接入任务登记已有干净 Full 或完整增量链的 LTFS 磁带。通过显式确认的 tape assign 初始化空白介质，其他运维命令见下文管理模型。
+
+先正常停止三个初始化控制实例，再以显式 FDB owner 模式启动。初始化实例在路由激活后仍保持无设备运行。
 
 ## Active 池
 
@@ -66,7 +78,7 @@ ltfsctl -e NODE:7401 --library SERIAL pool show archive
 ltfsctl -e NODE:7401 --library SERIAL pool list --json
 ```
 
-CLI 只读捕获 namespace 并在原文件中固定池 UUID；重试使用同一 namespace、UUID、名称和上限。创建仅在 FDB owner 模式受理，入口最多转发一次到当前 owner；本机须有已恢复的 owner 与 Serving 许可。写事务重新核对 Active 路由和 FDB owner epoch，原子登记池主记录、名称索引、虚拟根 inode 和目录项。默认策略为无介质限制及默认告警策略。已有相同属性返回原记录；UUID 或名称冲突返回409，不更新已有池或创建时间。创建不分配磁带、不装卸、不写介质，也不创建旧 Raft/SQLite 池记录。
+CLI 只读捕获 namespace 并在原文件中固定池 UUID，重试使用同一 namespace、UUID、名称和上限。空池创建在任一设备服务模式的 HTTP 节点受理。FDB 事务核对当前逐驱路由和管理准入，原子登记池主记录、名称索引、虚拟根 inode 和目录项。默认策略为无介质限制及默认告警策略。已有相同属性返回原记录，UUID 或名称冲突返回 409。指定介质的建池请求进入持久任务，由机械手和选中的驱动器按各自许可执行。
 
 HTTP 使用 `POST /libraries/SERIAL/admin/pools`，携带 `x-tapers-catalog-namespace: NAMESPACE_UUID`，正文包含 `version=1`、固定 `id`、`name`、`file_limit`、`created_at_millis` 和完整 `policy`，最多4 KiB；创建返回201，原请求重试返回200。SDK 不确定响应时保留原 UUID 和创建时间；切换 namespace 后拒绝原请求。提交后执行许可失效可能返回504，应按原 UUID 查询。详情为 `GET /libraries/SERIAL/admin/pools/POOL_UUID`；列表为 `GET /libraries/SERIAL/admin/pools?limit=100&after=TOKEN`，默认及最多100条，按池 UUID 排序。游标绑定库和 namespace，跨页不保证同一快照。
 
@@ -710,7 +722,7 @@ Publishing 禁止新介质写入、S4 接纳、逐卷关闭和重试，保留全
 
 ### rename 逐卷执行与接任恢复组件
 
-`daemon::fdb_rename_media::NodeRenameExecution` 串行处理一个原 Writing 组的当前逐卷意图。它要求当前 FDB owner、完整 held 记录，以及设备守护中与调用方完全一致的多数派 Permission 对象和代次。该组件不抢占设备、不移动介质，不格式化或 salvage；装卸和 fencing 仍由 owner 调度层负责。
+`daemon::rename_media::NodeRenameExecution` 处理原 Writing 组的当前逐卷意图。每卷执行需要当前驱动器的 FDB claim、完整 held 记录，以及设备守护中与调用方一致的多数派 Permission 对象和代次。机械手和驱动器各自完成对应的装卸和隔离步骤。
 
 执行先重取当前原组和意图，再验证实际卷身份、PR 和恢复构造。已有原 S4 或关闭记录须与实际干净介质相符；发现已提交但尚未记录的原 S4 时只接纳，不重写。旧 owner 的未发生意图关闭后必须用新物理 UUID 重试；T1/T2 仅在当前追加策略允许且原来源严格匹配时显式修尾，并保存关闭结果。未知较高构造拒绝，不自动导入、丢弃或更换原请求。
 
@@ -736,7 +748,7 @@ Publishing 禁止新介质写入、S4 接纳、逐卷关闭和重试，保留全
 
 执行逐卷使用现有受许可装卸和 PR 守护。已有原 S4 观察的卷保留成功结果；未发生的旧 owner 意图必须关闭并用新 UUID 基于当前已验证来源重试。T1/T2 仅执行明确的 Discard，未知较高构造仍拒绝。全部原 S4 封口后，逐页释放共享占用，再一次性发布命名空间与原两路径回执。Publishing 重试不重新写带，Writing 错误不会被转为未写拒绝。
 
-启动 Execution 阶段先识别已装载卷的原 Rename hold，恢复该卷的原意图，再执行正常的精确 DP/IP 与前驱证明并登记可调度挂载。完成初始挂载核验后再串行恢复剩余原任务，最终核对多数派许可和 FDB owner 才进入 Serving；通用 SingleNode/文件恢复不能接管 Rename 的共享占用。
+驱动器在 Execution 阶段先识别本机已装载卷的 Rename hold，恢复该卷的原意图，完成精确 DP/IP 和前驱证明后登记挂载。进入 Serving 后，每个参与卷由实际持有它的驱动器恢复和写入，最后用原任务回执发布共享命名空间结果。通用 SingleNode 和文件恢复不能接管 Rename 的共享占用。
 
 DP 原构造仍须通过原始 SHA、卷/代数/位置、完整 closing FM、最新 EOD 和必要增量链校验。IP 在重写 opening FM 后、首条 XML 前中断时，只接受精确的标签结束标记、opening FM 和 EOD 空构造，结果 `ip_generation=None` 明示待维护。Full 的当前文件引用和增量链的全部必要来源均不得引用 IP 数据；部分 XML、其他尾部形状、IP 领先及同代不一致仍拒绝。该校验不补写 IP、不产生新 DP 代数，也不重放原物理意图。`verify_dp_ip_head`、`verify_ip_not_ahead` 和捕获来源的 IP 代数直接使用可空结果，不保留旧返回类型。
 

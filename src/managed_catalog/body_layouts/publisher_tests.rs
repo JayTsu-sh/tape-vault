@@ -1,11 +1,11 @@
 //! Small producer/read fixture using the actual Sim transport and an isolated FDB.
 use super::*;
 use crate::catalog::volume_extents::{ExpectedIndex, VolumeExtentCache};
-use crate::daemon::fdb_media::{
+use crate::daemon::media_read::ActiveMediaReader;
+use crate::daemon::media_write::{
     ActiveMediaUpload, commit_active_media_batch, publish_active_media_batch,
     recover_sealed_active_media_batch, resume_observed_active_media_batch,
 };
-use crate::daemon::fdb_read::ActiveMediaReader;
 use crate::daemon::permission::{GuardedTransport, Permission, Phase};
 use std::fs;
 use std::io::Read;
@@ -717,6 +717,7 @@ async fn overlay_read(f: &Fixture) {
     ));
     let guarded = GuardedTransport::new(Box::new(f.library.drive(0)), permission.clone(), 11);
     let reader = ActiveMediaReader {
+        reclaim: None,
         catalog: &f.catalog,
         device: &guarded,
         serial: &f.serial,
@@ -1057,6 +1058,7 @@ async fn legacy_read(f: &Fixture) {
     ));
     let guarded = GuardedTransport::new(Box::new(f.library.drive(0)), permission.clone(), 11);
     let reader = ActiveMediaReader {
+        reclaim: None,
         catalog: &f.catalog,
         device: &guarded,
         serial: &f.serial,

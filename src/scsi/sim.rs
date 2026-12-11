@@ -152,6 +152,8 @@ struct PrState {
 /// 已知设备偏差的模拟开关（用于回归：上层必须在这些偏差下仍然正确）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SimQuirks {
+    /// A changer places the cartridge in the drive without threading it.
+    pub changer_leaves_drive_unthreaded: bool,
     /// Holo-VTL：读到文件标记时只置 FM 位，不报 residual（sg 看起来传满缓冲区），
     /// 无 VALID/INFORMATION，ASC/ASCQ 为 00/00。
     pub filemark_without_residual: bool,
@@ -924,7 +926,7 @@ fn changer_command(st: &mut LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
             *st.slot_mut(s).unwrap() = None;
             *st.slot_mut(d).unwrap() = Some(bc);
             if let ElemRef::Drive(i) = d {
-                st.drives[i].loaded = true;
+                st.drives[i].loaded = !st.quirks.changer_leaves_drive_unthreaded;
                 st.drives[i].source_address = Some(src);
                 st.drives[i].pos = 0;
                 st.drives[i].partition = 0;

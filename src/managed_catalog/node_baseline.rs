@@ -121,7 +121,7 @@ pub(super) async fn baseline_for_epoch_at(
 ) -> Result<NodeMutationBaseline> {
     let catalog_path = validate_spec(spec)?;
     control::validate_physical_serial(serial)?;
-    let namespace = routing::require_runtime_active_owner(tr, serial, route, owner).await?;
+    let namespace = node_tasks::metadata_namespace(tr, serial, route, owner).await?;
     control::require_pool_library(tr, namespace, spec.pool, serial).await?;
     let pool = control::decode_pool(
         spec.pool,

@@ -2,7 +2,7 @@
 //! until that exact attempt has a confirmed device result.
 
 use super::*;
-use crate::scsi::reservation::ReservationKey;
+use crate::scsi::reservation::{PR_TYPE_EXCLUSIVE_ACCESS, PrStatus, ReservationKey};
 
 #[path = "drive_recall.rs"]
 pub(super) mod recall;
@@ -18,11 +18,34 @@ impl DriveReadClaim {
         ReservationKey::new(self.node, self.round)
     }
 
-    fn validate(self) -> Result<()> {
+    pub(super) fn validate(self) -> Result<()> {
         if self.node == 0 || !(1..=0xffff_ffff_ffff).contains(&self.round) {
             return Err(CatalogError::Invalid("驱动器 owner 节点或代次无效"));
         }
         Ok(())
+    }
+}
+
+fn confirmed_fence_predecessor(
+    successor: DriveReadClaim,
+    interrupted: DriveReadClaim,
+    prior: Option<DriveReadClaim>,
+    observed: &PrStatus,
+) -> Result<Option<DriveReadClaim>> {
+    if interrupted.node == successor.node {
+        return Err(CatalogError::OwnerFenced);
+    }
+    match observed.holder {
+        Some((key, PR_TYPE_EXCLUSIVE_ACCESS)) if observed.keys.as_slice() == [key] => {
+            [Some(interrupted), prior]
+                .into_iter()
+                .flatten()
+                .find(|claim| claim.node != successor.node && claim.reservation().0 == key)
+                .map(Some)
+                .ok_or(CatalogError::OwnerFenced)
+        }
+        None if prior.is_none() && observed.keys.is_empty() => Ok(None),
+        _ => Err(CatalogError::OwnerFenced),
     }
 }
 
@@ -39,6 +62,7 @@ pub(crate) enum ReadCatalogFence<'a> {
     Drive(&'a DriveReadOwner),
     Recalled(&'a DriveReadOwner),
     Writing(u64, &'a str),
+    Reclaim(&'a ReclaimReservation, u64, Uuid, &'a str, DriveReadClaim),
 }
 
 impl ReadCatalogFence<'_> {
@@ -57,11 +81,26 @@ impl ReadCatalogFence<'_> {
             Self::Writing(epoch, barcode) => {
                 drive_write_owner::require_for_barcode(tr, serial, route, epoch, barcode).await
             }
+            Self::Reclaim(parent, epoch, volume, drive, claim) => {
+                let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
+                if parent.serial() != serial || parent.namespace() != ns {
+                    return Err(CatalogError::OwnerFenced);
+                }
+                control::reclaim::drive_pair::require_actor_volume_at(
+                    tr, parent, epoch, drive, claim, volume,
+                )
+                .await?;
+                control::reclaim::require_read_lane_at(tr, parent, epoch, volume).await?;
+                Ok(ns)
+            }
         }
     }
 
     pub(super) fn require_volume(self, volume: Uuid) -> Result<()> {
         if matches!(self, Self::Drive(owner) | Self::Recalled(owner) if owner.volume != volume) {
+            return Err(CatalogError::OwnerFenced);
+        }
+        if matches!(self, Self::Reclaim(_, _, expected, _, _) if expected != volume) {
             return Err(CatalogError::OwnerFenced);
         }
         Ok(())
@@ -127,14 +166,96 @@ pub(super) async fn current(tr: &Transaction, key: &[u8]) -> Result<Option<Recor
         .transpose()
 }
 
-fn store(tr: &Transaction, key: &[u8], record: Record) -> Result<()> {
+pub(super) fn store(tr: &Transaction, key: &[u8], record: Record) -> Result<()> {
     let bytes = serde_json::to_vec(&record)
         .map_err(|_| CatalogError::Invalid("驱动器 owner 记录无法编码"))?;
     tr.set(key, &bytes);
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn interrupted_fence_requires_an_exact_known_registration_from_a_different_node() {
+    let prior = DriveReadClaim { node: 1, round: 10 };
+    let interrupted = DriveReadClaim { node: 2, round: 20 };
+    let successor = DriveReadClaim { node: 3, round: 30 };
+    let report = |claim: DriveReadClaim| PrStatus {
+        generation: 1,
+        keys: vec![claim.reservation().0],
+        holder: Some((claim.reservation().0, PR_TYPE_EXCLUSIVE_ACCESS)),
+    };
+    for observed in [prior, interrupted] {
+        assert_eq!(
+            confirmed_fence_predecessor(successor, interrupted, Some(prior), &report(observed))
+                .unwrap(),
+            Some(observed)
+        );
+    }
+    let foreign = DriveReadClaim { node: 4, round: 12 };
+    let mut extra = report(interrupted);
+    extra.keys.push(foreign.reservation().0);
+    for observed in [report(foreign), extra] {
+        assert!(
+            confirmed_fence_predecessor(successor, interrupted, Some(prior), &observed).is_err()
+        );
+    }
+    let same_node = DriveReadClaim { node: 2, round: 30 };
+    assert!(
+        confirmed_fence_predecessor(same_node, interrupted, Some(prior), &report(interrupted))
+            .is_err()
+    );
+    assert!(
+        confirmed_fence_predecessor(same_node, interrupted, Some(prior), &report(prior)).is_err()
+    );
+    let empty = PrStatus {
+        generation: 1,
+        keys: Vec::new(),
+        holder: None,
+    };
+    assert_eq!(
+        confirmed_fence_predecessor(successor, interrupted, None, &empty).unwrap(),
+        None
+    );
+    assert!(confirmed_fence_predecessor(successor, interrupted, Some(prior), &empty).is_err());
+}
+
 pub(super) async fn read_namespace(
+    tr: &Transaction,
+    serial: &str,
+    route: ActiveLibraryRoute,
+) -> Result<Uuid> {
+    let ns = inflight_namespace(tr, serial, route).await?;
+    control::management::moves::require_readable_at(tr, ns, serial).await?;
+    Ok(ns)
+}
+
+pub(super) async fn drive_namespace(
+    tr: &Transaction,
+    serial: &str,
+    route: ActiveLibraryRoute,
+) -> Result<Uuid> {
+    let ns = inflight_namespace(tr, serial, route).await?;
+    control::management::moves::require_drive_readable_at(tr, ns, serial).await?;
+    Ok(ns)
+}
+
+async fn fencing_namespace(
+    tr: &Transaction,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    drive: &str,
+) -> Result<Uuid> {
+    let ns = inflight_namespace(tr, serial, route).await?;
+    if control::reclaim::drive_pair::reserved_volume_at(tr, ns, serial, drive)
+        .await?
+        .is_none()
+    {
+        control::management::moves::require_drive_readable_at(tr, ns, serial).await?;
+    }
+    Ok(ns)
+}
+
+async fn inflight_namespace(
     tr: &Transaction,
     serial: &str,
     route: ActiveLibraryRoute,
@@ -144,7 +265,6 @@ pub(super) async fn read_namespace(
     if !control::management::handoff::drive::allow_inflight(tr, ns, serial).await? {
         return Err(CatalogError::OwnerFenced);
     }
-    control::management::moves::require_readable_at(tr, ns, serial).await?;
     Ok(ns)
 }
 
@@ -188,7 +308,7 @@ pub(in crate::managed_catalog) async fn require_at(
     route: ActiveLibraryRoute,
     owner: &DriveReadOwner,
 ) -> Result<Uuid> {
-    let ns = read_namespace(tr, serial, route).await?;
+    let ns = drive_namespace(tr, serial, route).await?;
     let key = owner_key(ns, serial, &owner.drive);
     if !current(tr, &key).await?.is_some_and(|r| {
         r.claim == owner.claim
@@ -212,7 +332,7 @@ impl ManagedCatalog {
         claim: DriveReadClaim,
     ) -> Result<()> {
         let tr = self.db.create_trx()?;
-        let ns = read_namespace(&tr, serial, route).await?;
+        let ns = fencing_namespace(&tr, serial, route, drive).await?;
         require_read_role(&tr, ns, drive).await?;
         if !current(&tr, &owner_key(ns, serial, drive))
             .await?
@@ -231,6 +351,7 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         drive: &str,
         claim: DriveReadClaim,
+        observed: &PrStatus,
     ) -> Result<Option<DriveReadClaim>> {
         control::validate_physical_serial(drive)?;
         claim.validate()?;
@@ -238,7 +359,7 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = read_namespace(&tr, serial, route).await?;
+                        let ns = fencing_namespace(&tr, serial, route, drive).await?;
                         control::management::handoff::drive::require_unsealed(&tr, ns, serial)
                             .await?;
                         require_read_role(&tr, ns, drive).await?;
@@ -255,11 +376,10 @@ impl ManagedCatalog {
                                 return Err(CatalogError::OwnerFenced);
                             }
                             Some(Record {
-                                phase: Phase::Fencing { .. },
+                                claim: interrupted,
+                                phase: Phase::Fencing { prior },
                                 ..
-                            }) => {
-                                return Err(CatalogError::OwnerFenced);
-                            }
+                            }) => confirmed_fence_predecessor(claim, interrupted, prior, observed)?,
                             Some(Record {
                                 claim: saved,
                                 phase: Phase::Reading { .. } | Phase::Idle,
@@ -271,11 +391,24 @@ impl ManagedCatalog {
                                 Some(saved)
                             }
                             None => None,
-                            Some(Record {
-                                phase: Phase::Draining { .. },
-                                ..
-                            }) => {
-                                return Err(CatalogError::OwnerFenced);
+                            Some(record) => {
+                                if record.claim.node == claim.node
+                                    || !control::management::moves::require_move_drive_record(
+                                        &tr, ns, serial, drive, record,
+                                    )
+                                    .await?
+                                        && !control::native_device::recoverable_unassign_record(
+                                            &tr, ns, serial, route, drive, record,
+                                        )
+                                        .await?
+                                        && !matches!(record.phase, Phase::Draining { volume } if
+                                            control::native_media::load::eviction::draining_volume_at(&tr, serial, route, drive).await? == Some(volume))
+                                        && !matches!(record.phase, Phase::Draining { volume } if
+                                            control::reclaim::drive_pair::reserved_volume_at(&tr, ns, serial, drive).await? == Some(volume))
+                                {
+                                    return Err(CatalogError::OwnerFenced);
+                                }
+                                Some(record.claim)
                             }
                         };
                         store(
@@ -297,6 +430,58 @@ impl ManagedCatalog {
             .await?
     }
 
+    pub(crate) async fn recover_reclaim_drive(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        drive: &str,
+        claim: DriveReadClaim,
+        densities: (u16, u16),
+    ) -> Result<bool> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = inflight_namespace(&tr, serial, route).await?;
+                        let Some(volume) = control::reclaim::drive_pair::reserved_volume_at(
+                            &tr, ns, serial, drive,
+                        )
+                        .await?
+                        else {
+                            return Ok(false);
+                        };
+                        control::management::handoff::drive::require_unsealed(&tr, ns, serial)
+                            .await?;
+                        let key = owner_key(ns, serial, drive);
+                        let original = current(&tr, &key)
+                            .await?
+                            .filter(|owner| owner.claim == claim)
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        let phase = Phase::Draining { volume };
+                        if original.phase == phase {
+                            return Ok(true);
+                        }
+                        if !matches!(original.phase, Phase::Fencing { .. }) {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        store(
+                            &tr,
+                            &key,
+                            Record {
+                                phase,
+                                densities: densities.0,
+                                write_densities: densities.1,
+                                ..original
+                            },
+                        )?;
+                        Ok(true)
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
     pub(crate) async fn confirm_drive_read_owner(
         &self,
         serial: &str,
@@ -308,7 +493,7 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let ns = read_namespace(&tr, serial, route).await?;
+                        let ns = drive_namespace(&tr, serial, route).await?;
                         require_volume(&tr, ns, serial, owner).await?;
                         let key = owner_key(ns, serial, &owner.drive);
                         let record = current(&tr, &key).await?.ok_or(CatalogError::OwnerFenced)?;

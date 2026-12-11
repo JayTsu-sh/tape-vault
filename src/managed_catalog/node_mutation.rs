@@ -730,6 +730,14 @@ impl NodeMutationPlan {
         &self,
         inputs: &super::PreparedNodeMutationInputs,
     ) -> Result<()> {
+        self.validate_prepared_inputs_for_owner(inputs, inputs.baseline.owner_epoch)
+    }
+
+    pub(super) fn validate_prepared_inputs_for_owner(
+        &self,
+        inputs: &super::PreparedNodeMutationInputs,
+        owner: u64,
+    ) -> Result<()> {
         let c = &self.context;
         let b = &inputs.baseline;
         let request = &inputs.request;
@@ -752,7 +760,7 @@ impl NodeMutationPlan {
             || c.library_serial != b.library_serial
             || c.namespace != b.namespace
             || c.pool != b.pool
-            || c.owner_epoch != b.owner_epoch
+            || c.owner_epoch != owner
             || c.operation != b.operation
             || c.request_epoch != b.request_epoch
             || c.parent != b.parent.id

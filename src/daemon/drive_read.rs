@@ -11,14 +11,38 @@ use crate::scsi::reservation::{self, FenceOutcome};
 use crate::scsi::transport::{TapeTransport, retry_unit_attention};
 use crate::tape::commands::TapeDrive;
 
-use super::executor::{ExecEvent, ExecRequest, FdbOwnerControl, LoadedRead, ReadError};
-use super::fdb_read::ActiveMediaReader;
+use super::executor::{DeviceCatalog, ExecEvent, ExecRequest, LoadedRead, ReadError};
 use super::files::FileService;
 use super::http::HttpContext;
+use super::media_read::ActiveMediaReader;
 use super::multilib::{LibraryRuntime, scoped_sender};
 use super::net::NodeInput;
 use super::node::NodeStatus;
 use super::permission::{GuardedTransport, Permission, Phase};
+
+mod routing;
+pub(super) use routing::{DriveAccessError, DriveReadRouting};
+
+#[path = "drive_read/assign.rs"]
+mod assign;
+#[path = "drive_read/intake.rs"]
+mod intake;
+#[path = "drive_read/monitor.rs"]
+mod monitor;
+#[path = "drive_read/move_source.rs"]
+mod move_source;
+#[path = "drive_read/nodes.rs"]
+mod nodes;
+#[path = "drive_read/reclaim.rs"]
+mod reclaim;
+pub use reclaim::BorrowedReclaimDrive;
+pub use reclaim::spawn_local_reclaim;
+#[path = "drive_read/renames.rs"]
+mod renames;
+#[path = "drive_read/unassign.rs"]
+mod unassign;
+#[path = "drive_read/validate.rs"]
+mod validate;
 
 #[path = "drive_write.rs"]
 mod writing;
@@ -49,11 +73,23 @@ pub struct LoadedDriveReader {
 }
 
 pub fn spawn_loaded_drive_reader(
-    control: FdbOwnerControl,
+    control: DeviceCatalog,
     drive: String,
     node: u8,
     files: Arc<FileService>,
     events: mpsc::Sender<NodeInput>,
+    open: impl Fn() -> Result<Box<dyn TapeTransport + Send>> + Send + Sync + 'static,
+) -> Result<(LibraryRuntime, LoadedDriveReader)> {
+    spawn_drive_actor(control, drive, node, files, events, true, open)
+}
+
+pub fn spawn_drive_actor(
+    control: DeviceCatalog,
+    drive: String,
+    node: u8,
+    files: Arc<FileService>,
+    events: mpsc::Sender<NodeInput>,
+    writable: bool,
     open: impl Fn() -> Result<Box<dyn TapeTransport + Send>> + Send + Sync + 'static,
 ) -> Result<(LibraryRuntime, LoadedDriveReader)> {
     let scope = scope(&control.serial, &drive)?;
@@ -79,7 +115,6 @@ pub fn spawn_loaded_drive_reader(
         directory_file: None,
         exec,
         status: context.status.clone(),
-        files: files.clone(),
     };
     std::thread::Builder::new()
         .name(format!("ltfsd-drive-{drive}"))
@@ -90,6 +125,7 @@ pub fn spawn_loaded_drive_reader(
                 node,
                 files,
                 events: scoped,
+                writable,
             }
             .run(Arc::new(open), requests)
         })?;
@@ -97,22 +133,33 @@ pub fn spawn_loaded_drive_reader(
 }
 
 struct Worker {
-    control: FdbOwnerControl,
+    control: DeviceCatalog,
     drive: String,
     node: u8,
     files: Arc<FileService>,
     events: mpsc::Sender<NodeInput>,
+    writable: bool,
 }
 
 struct ActiveDrive {
     claim: DriveReadClaim,
+    reload: Option<uuid::Uuid>,
     device: GuardedTransport,
     owner: Option<DriveReadOwner>,
     writer: Option<u64>,
     session: Option<VolumeSession>,
-    read_session: Option<super::fdb_read::ReadSession>,
+    read_session: Option<super::media_read::ReadSession>,
     yielded: Option<(u64, uuid::Uuid)>,
     recalled_at: Option<Instant>,
+    move_command: Option<(uuid::Uuid, uuid::Uuid)>,
+    validation_command: Option<(uuid::Uuid, uuid::Uuid)>,
+    validation_proof: Option<(uuid::Uuid, validate::ValidationProof)>,
+    unassign_command: Option<(uuid::Uuid, uuid::Uuid)>,
+    assign_command: Option<(uuid::Uuid, crate::managed_catalog::AssignPhase, uuid::Uuid)>,
+    intake_unload: Option<(uuid::Uuid, uuid::Uuid)>,
+    reclaim_due: Instant,
+    reclaim_loan: Option<Arc<AtomicBool>>,
+    tape_poll: monitor::TapePoll,
 }
 
 pub(super) fn catalog(error: crate::managed_catalog::CatalogError) -> TapeError {
@@ -126,6 +173,33 @@ pub(super) fn unavailable(reason: impl Into<String>) -> TapeError {
 impl Worker {
     fn event(&self, event: ExecEvent) {
         let _ = self.events.send(NodeInput::Exec(event));
+    }
+
+    async fn read_drive<'a>(
+        &self,
+        active: Option<&'a mut ActiveDrive>,
+        round: u64,
+        volume: uuid::Uuid,
+    ) -> std::result::Result<&'a mut ActiveDrive, ReadError> {
+        let busy = |error: &dyn std::fmt::Display| ReadError::Busy(error.to_string());
+        self.control
+            .catalog
+            .drive_ha_admitting(&self.control.serial, self.control.route)
+            .await
+            .map_err(|error| busy(&error))?;
+        let drive = active.ok_or_else(|| ReadError::Busy("目标驱动器已停止".into()))?;
+        self.refresh_reclaim_owner(drive)
+            .await
+            .map_err(|error| busy(&error))?;
+        if drive.reclaim_borrowed()
+            || drive
+                .owner
+                .as_ref()
+                .is_none_or(|owner| owner.claim.round != round || owner.volume != volume)
+        {
+            return Err(ReadError::Busy("目标驱动器 owner 已变化".into()));
+        }
+        Ok(drive)
     }
 
     async fn fence(
@@ -143,22 +217,36 @@ impl Worker {
         }
         let device = GuardedTransport::new(open()?, permission.clone(), round);
         let control = &self.control;
-        let prior = control
-            .catalog
-            .begin_drive_read_fence(&control.serial, control.route, &self.drive, claim)
-            .await
-            .map_err(catalog)?;
-        match reservation::fence_expected(
-            &device,
-            claim.reservation(),
-            prior.map(|p| p.reservation()),
-        )? {
-            FenceOutcome::Fenced { .. } => {}
-            FenceOutcome::Unconfirmed { reason, .. } => return Err(unavailable(reason)),
-            _ => return Err(unavailable("驱动器持久预留未确认")),
+        let reload =
+            super::drive_handoff::fence_reload(control, &self.drive, &device, claim).await?;
+        if reload.is_none() {
+            // A predecessor may have fenced the LUN and lost its FDB receipt.
+            // Verify the exact holder before accepting a successor intent.
+            let observed = reservation::read_handoff_status(&device)?;
+            let prior = control
+                .catalog
+                .begin_drive_read_fence(
+                    &control.serial,
+                    control.route,
+                    &self.drive,
+                    claim,
+                    &observed,
+                )
+                .await
+                .map_err(catalog)?;
+            match reservation::fence_expected(
+                &device,
+                claim.reservation(),
+                prior.map(|p| p.reservation()),
+            )? {
+                FenceOutcome::Fenced { .. } => {}
+                FenceOutcome::Unconfirmed { reason, .. } => return Err(unavailable(reason)),
+                _ => return Err(unavailable("驱动器持久预留未确认")),
+            }
         }
         Ok(ActiveDrive {
             claim,
+            reload,
             device,
             owner: None,
             writer: None,
@@ -166,6 +254,15 @@ impl Worker {
             read_session: None,
             yielded: None,
             recalled_at: None,
+            move_command: None,
+            assign_command: None,
+            intake_unload: None,
+            reclaim_due: Instant::now(),
+            reclaim_loan: None,
+            validation_command: None,
+            validation_proof: None,
+            unassign_command: None,
+            tape_poll: monitor::TapePoll::new(),
         })
     }
 
@@ -174,12 +271,22 @@ impl Worker {
         active: &'a ActiveDrive,
         permission: &'a Permission,
     ) -> ActiveMediaReader<'a> {
+        self.reader_on(&active.device, active.claim, permission)
+    }
+
+    fn reader_on<'a>(
+        &'a self,
+        device: &'a dyn TapeTransport,
+        claim: DriveReadClaim,
+        permission: &'a Permission,
+    ) -> ActiveMediaReader<'a> {
         ActiveMediaReader {
+            reclaim: None,
             catalog: &self.control.catalog,
-            device: &active.device,
+            device,
             serial: &self.control.serial,
             route: self.control.route,
-            key: active.claim.reservation(),
+            key: claim.reservation(),
             permission,
             storage: self.control.storage,
         }
@@ -194,6 +301,57 @@ impl Worker {
         if !permission.allows(active.claim.round, Phase::Execution) {
             return Err(unavailable("驱动器缺少本轮恢复许可"));
         }
+        if let Some(operation) = active.reload {
+            let claim = active.claim;
+            let checked = super::executor::fdb_operation_guard::Guard::new(&active.device, || {
+                futures_executor::block_on(control.catalog.require_drive_reload_issue(
+                    &control.serial,
+                    control.route,
+                    &self.drive,
+                    operation,
+                    claim,
+                ))
+                .map_err(catalog)?;
+                reservation::verify_holder(&active.device, claim.reservation())
+            });
+            let _activity = permission.begin_device_activity(claim.round)?;
+            TapeDrive::new(&checked).restore_variable_blocks()?;
+            let densities = self.densities(&checked)?;
+            let volume = if no_medium(&checked)? {
+                None
+            } else {
+                let label = read_label_only(&checked)?;
+                control
+                    .catalog
+                    .volume_placement(label.volume_uuid)
+                    .await
+                    .map_err(catalog)?
+                    .filter(|p| {
+                        p.library_serial == control.serial
+                            && p.namespace == control.route.route.namespace
+                    })
+                    .map(|p| p.volume_id)
+            };
+            checked.verify_proof()?;
+            control
+                .catalog
+                .confirm_drive_reload(
+                    &control.serial,
+                    control.route,
+                    &self.drive,
+                    operation,
+                    claim,
+                    &crate::managed_catalog::DeviceReloadEvidence::Drive { volume, densities },
+                )
+                .await
+                .map_err(catalog)?;
+            active.reload = None;
+            return Ok(volume.map(|volume| DriveReadOwner {
+                drive: self.drive.clone(),
+                claim,
+                volume,
+            }));
+        }
         control
             .catalog
             .require_drive_read_fence(&control.serial, control.route, &self.drive, active.claim)
@@ -203,7 +361,94 @@ impl Worker {
         TapeDrive::new(&active.device).restore_variable_blocks()?;
         reservation::verify_holder(&active.device, active.claim.reservation())?;
         let mask = self.densities(&active.device);
-        if no_medium(&active.device)? {
+        if control
+            .catalog
+            .recover_reclaim_drive(
+                &control.serial,
+                control.route,
+                &self.drive,
+                active.claim,
+                mask.as_ref().copied().unwrap_or_default(),
+            )
+            .await
+            .map_err(catalog)?
+        {
+            return Ok(None);
+        }
+        let empty = no_medium(&active.device)?;
+        if control
+            .catalog
+            .recover_device_unassign(
+                &control.serial,
+                control.route,
+                &self.drive,
+                active.claim,
+                empty,
+                mask.as_ref().copied().unwrap_or_default(),
+            )
+            .await
+            .map_err(catalog)?
+        {
+            return Ok(None);
+        }
+        if control
+            .catalog
+            .recover_device_validation(
+                &control.serial,
+                control.route,
+                &self.drive,
+                active.claim,
+                mask.as_ref().copied().unwrap_or_default(),
+            )
+            .await
+            .map_err(catalog)?
+        {
+            return Ok(None);
+        }
+        if control
+            .catalog
+            .recover_drive_assign(
+                &control.serial,
+                control.route,
+                &self.drive,
+                active.claim,
+                mask.as_ref().copied().unwrap_or_default(),
+            )
+            .await
+            .map_err(catalog)?
+        {
+            return Ok(None);
+        }
+        if control
+            .catalog
+            .recover_drive_intake(
+                &control.serial,
+                control.route,
+                &self.drive,
+                active.claim,
+                mask.as_ref().copied().unwrap_or_default(),
+            )
+            .await
+            .map_err(catalog)?
+        {
+            return Ok(None);
+        }
+        if control
+            .catalog
+            .recover_drive_move(
+                &control.serial,
+                control.route,
+                &self.drive,
+                active.claim,
+                empty,
+                mask.as_ref().copied().unwrap_or_default(),
+            )
+            .await
+            .map_err(catalog)?
+        {
+            return Ok(None);
+        }
+        if empty {
             let mask = mask?;
             control
                 .catalog
@@ -244,7 +489,8 @@ impl Worker {
             .await
             .map_err(catalog)?;
         self.recover_writer(active, permission, &owner).await?;
-        self.reader(active, permission)
+        let index = self
+            .reader(active, permission)
             .verify_loaded_drive(
                 &owner,
                 &placement.barcode,
@@ -254,6 +500,19 @@ impl Worker {
             )
             .await?;
         if let Some(epoch) = active.writer {
+            control
+                .catalog
+                .record_loaded_tape_monitor(
+                    &control.serial,
+                    control.route,
+                    &owner,
+                    &placement.barcode,
+                    None,
+                    None,
+                    Some(index),
+                )
+                .await
+                .map_err(catalog)?;
             control
                 .catalog
                 .confirm_recovered_writer(&control.serial, control.route, epoch, owner.volume)
@@ -278,6 +537,27 @@ impl Worker {
     }
 
     async fn recall(&self, active: &mut ActiveDrive, permit: &Permission) -> Result<()> {
+        if self.writable && self.poll_reclaim_drive(active, permit).await? {
+            return Ok(());
+        }
+        if self.unload_for_move(active, permit).await? {
+            return Ok(());
+        }
+        if self.writable
+            && (self.unassign_media(active, permit).await?
+                || self.validate_media(active, permit).await?)
+        {
+            return Ok(());
+        }
+        if self.assign_media(active, permit).await? {
+            return Ok(());
+        }
+        if self.writable
+            && (self.evict_for_intake(active, permit).await?
+                || self.import_media(active, permit).await?)
+        {
+            return Ok(());
+        }
         let control = &self.control;
         let Some(recall) = control
             .catalog
@@ -374,7 +654,9 @@ impl Worker {
                     }
                 }
             }
-            RecallPhase::Unthreading { .. } if no_medium(&active.device)? => {
+            RecallPhase::Unthreading { .. }
+                if observed_media_unthreaded(&TapeDrive::new(&active.device))? =>
+            {
                 control
                     .catalog
                     .advance_drive_recall(
@@ -501,14 +783,20 @@ impl Worker {
         let mut deferred = None;
         let mut stopped_writer = None;
         let mut last_spool_sweep = Instant::now();
+        let mut node_cursor = None;
         let mut last_release_check = Instant::now();
         let mut spools = super::drive_upload_spool::SpoolSweep::default();
         loop {
-            if last_release_check.elapsed() >= Duration::from_secs(1) {
+            if last_release_check.elapsed() >= Duration::from_secs(1)
+                && active
+                    .as_ref()
+                    .is_none_or(|drive| !drive.reclaim_borrowed())
+            {
                 last_release_check = Instant::now();
                 let held = active
                     .as_ref()
                     .zip(permission.as_deref())
+                    .filter(|(a, _)| !a.reclaim_borrowed())
                     .and_then(|(a, permit)| {
                         permit
                             .allows(a.claim.round, Phase::Serving)
@@ -543,12 +831,13 @@ impl Worker {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if let (Some(drive), Some(permit)) = (active.as_mut(), permission.as_deref())
+                        && !drive.reclaim_borrowed()
                         && permit.allows(drive.claim.round, Phase::Serving)
                         && let Err(error) = runtime.block_on(self.recall(drive, permit))
                     {
                         log::debug!("驱动器 {} 冷读检查未完成：{error}", self.drive);
                     }
-                    if last_spool_sweep.elapsed() >= Duration::from_secs(1) {
+                    if self.writable && last_spool_sweep.elapsed() >= Duration::from_secs(1) {
                         last_spool_sweep = Instant::now();
                         let queued = runtime.block_on(async {
                             tokio::time::timeout(
@@ -565,6 +854,7 @@ impl Worker {
                         });
                         if let Some(((drive, permit), queued)) =
                             active.as_mut().zip(permission.as_deref()).zip(queued)
+                            && !drive.reclaim_borrowed()
                             && permit.allows(drive.claim.round, Phase::Serving)
                         {
                             let round = drive.claim.round;
@@ -580,6 +870,34 @@ impl Worker {
                                 }
                             }
                         }
+                        if let Some((drive, permit)) = active.as_mut().zip(permission.as_deref())
+                            && !drive.reclaim_borrowed()
+                            && permit.allows(drive.claim.round, Phase::Serving)
+                        {
+                            let round = drive.claim.round;
+                            match runtime.block_on(self.advance_node(
+                                drive,
+                                permit,
+                                &mut node_cursor,
+                            )) {
+                                Err(ReadError::Lost(reason)) => {
+                                    active = None;
+                                    permit.close(round);
+                                    self.event(ExecEvent::Lost { round, reason });
+                                }
+                                Err(error) => {
+                                    log::debug!("驱动器 {} 节点任务等待：{error}", self.drive)
+                                }
+                                Ok(()) => {}
+                            }
+                        }
+                    }
+                    if let Some((drive, permit)) = active.as_mut().zip(permission.as_deref())
+                        && !drive.reclaim_borrowed()
+                        && permit.allows(drive.claim.round, Phase::Serving)
+                        && let Err(error) = runtime.block_on(self.poll_tape(drive, permit))
+                    {
+                        log::debug!("驱动器 {} 磁带监控待核验：{error}", self.drive);
                     }
                     continue;
                 }
@@ -594,6 +912,7 @@ impl Worker {
                         continue;
                     }
                     active = None;
+                    node_cursor = None;
                     let result = permission
                         .as_ref()
                         .ok_or_else(|| unavailable("驱动器缺少执行许可"))
@@ -654,10 +973,18 @@ impl Worker {
                     volume,
                     reply,
                 } => {
+                    if !self.writable {
+                        let _ = reply.send(Err(ReadError::Failed("驱动器运行于只读模式".into())));
+                        continue;
+                    }
                     let result = match (active.as_mut(), permission.as_deref()) {
-                        (Some(drive), Some(permit)) => {
-                            runtime.block_on(self.claim_writer(drive, permit, round, volume))
-                        }
+                        (Some(drive), Some(permit)) if !drive.reclaim_borrowed() => runtime
+                            .block_on(async {
+                                self.refresh_reclaim_owner(drive)
+                                    .await
+                                    .map_err(|error| ReadError::Busy(error.to_string()))?;
+                                self.claim_writer(drive, permit, round, volume).await
+                            }),
                         _ => Err(ReadError::Busy("驱动器没有多数派许可".into())),
                     };
                     if let Err(ReadError::Lost(reason)) = &result
@@ -672,6 +999,32 @@ impl Worker {
                     }
                     let _ = reply.send(result);
                 }
+                ExecRequest::BorrowReclaimDrive {
+                    parent,
+                    epoch,
+                    round,
+                    reply,
+                } => {
+                    if !self.writable {
+                        let _ = reply.send(Err(ReadError::Failed("只读驱动器不执行回收".into())));
+                        continue;
+                    }
+                    let result = match (active.as_mut(), permission.as_ref()) {
+                        (Some(drive), Some(permit))
+                            if drive.claim.round == round && !drive.reclaim_borrowed() =>
+                        {
+                            runtime.block_on(self.borrow_reclaim_drive(
+                                drive,
+                                permit,
+                                open.as_ref(),
+                                &parent,
+                                epoch,
+                            ))
+                        }
+                        _ => Err(ReadError::Busy("回收驱动器当前不可出借".into())),
+                    };
+                    let _ = reply.send(result);
+                }
                 ExecRequest::WriteLoadedDrive {
                     round,
                     epoch,
@@ -679,12 +1032,18 @@ impl Worker {
                     file,
                     reply,
                 } => {
+                    if !self.writable {
+                        let _ = reply.send(Err(ReadError::Failed("驱动器运行于只读模式".into())));
+                        continue;
+                    }
                     let Some((drive, permit)) =
                         active
                             .as_mut()
                             .zip(permission.as_deref())
                             .filter(|(drive, permit)| {
-                                drive.claim.round == round && permit.allows(round, Phase::Serving)
+                                !drive.reclaim_borrowed()
+                                    && drive.claim.round == round
+                                    && permit.allows(round, Phase::Serving)
                             })
                     else {
                         let result = match stopped_writer {
@@ -719,7 +1078,7 @@ impl Worker {
                         &requests,
                         &mut deferred,
                         self.files.policy(),
-                        Some((round, epoch)),
+                        (round, epoch),
                     );
                     let binding = drive
                         .owner
@@ -744,25 +1103,9 @@ impl Worker {
                         output
                             .check_live()
                             .map_err(|error| ReadError::Failed(error.to_string()))?;
-                        runtime
-                            .block_on(
-                                self.control
-                                    .catalog
-                                    .drive_ha_admitting(&self.control.serial, self.control.route),
-                            )
-                            .map_err(|error| ReadError::Busy(error.to_string()))?;
-                        let (round, volume) = owner
-                            .ok_or_else(|| ReadError::Busy("范围读取缺少驱动器 owner".into()))?;
-                        let drive = active
-                            .as_mut()
-                            .filter(|drive| {
-                                drive.owner.as_ref().is_some_and(|owner| {
-                                    owner.claim.round == round && owner.volume == volume
-                                })
-                            })
-                            .ok_or_else(|| {
-                                ReadError::Busy("范围读取的驱动器 owner 已变化".into())
-                            })?;
+                        let (round, volume) = owner;
+                        let drive =
+                            runtime.block_on(self.read_drive(active.as_mut(), round, volume))?;
                         let permit = permission
                             .as_deref()
                             .filter(|p| p.allows(round, Phase::Serving))
@@ -772,15 +1115,28 @@ impl Worker {
                             .map_err(|e| ReadError::Busy(e.to_string()))?;
                         let expected = drive.owner.clone().expect("verified owner");
                         let mut saved = drive.read_session.take();
-                        let result =
-                            runtime.block_on(self.reader(drive, permit).read_range_with_session(
-                                path.as_bytes(),
-                                pool,
-                                Some(&expected),
-                                self.files.spool_dir(),
-                                (&mut saved, None),
-                                (request, &output),
-                            ));
+                        let result = runtime.block_on(async {
+                            let tracked =
+                                super::executor::fdb_monitor::Tracked::new(&drive.device, "read");
+                            let result = self
+                                .reader_on(&tracked, drive.claim, permit)
+                                .read_range_with_session(
+                                    path.as_bytes(),
+                                    pool,
+                                    Some(&expected),
+                                    self.files.spool_dir(),
+                                    (&mut saved, None),
+                                    (request, &output),
+                                )
+                                .await;
+                            let index = result
+                                .as_ref()
+                                .ok()
+                                .and_then(Option::as_ref)
+                                .map(|(index, _)| *index);
+                            self.note_tape_io(&expected, permit, &tracked, index).await;
+                            result
+                        });
                         drive.read_session = saved;
                         result
                             .map(|value| value.map(|(_, bytes)| bytes))
@@ -818,21 +1174,8 @@ impl Worker {
                     reply,
                 } => {
                     let result = (|| {
-                        runtime
-                            .block_on(
-                                self.control
-                                    .catalog
-                                    .drive_ha_admitting(&self.control.serial, self.control.route),
-                            )
-                            .map_err(|error| ReadError::Busy(error.to_string()))?;
-                        let drive = active
-                            .as_mut()
-                            .filter(|drive| {
-                                drive.owner.as_ref().is_some_and(|owner| {
-                                    owner.claim.round == round && owner.volume == volume
-                                })
-                            })
-                            .ok_or_else(|| ReadError::Busy("目标驱动器 owner 已变化".into()))?;
+                        let drive =
+                            runtime.block_on(self.read_drive(active.as_mut(), round, volume))?;
                         let owner = drive.owner.clone().expect("verified owner");
                         let permit = permission
                             .as_deref()
@@ -843,9 +1186,11 @@ impl Worker {
                             .map_err(|e| ReadError::Busy(e.to_string()))?;
                         let mut saved = drive.read_session.take();
                         let result = runtime.block_on(async {
-                            let reader = self.reader(drive, permit);
+                            let tracked =
+                                super::executor::fdb_monitor::Tracked::new(&drive.device, "read");
+                            let reader = self.reader_on(&tracked, drive.claim, permit);
                             let spool = self.files.spool_dir();
-                            match &target {
+                            let result = match &target {
                                 LoadedRead::File { path, pool } => {
                                     reader
                                         .read_loaded_with_session(
@@ -860,7 +1205,14 @@ impl Worker {
                                 LoadedRead::Replica(selection) => {
                                     reader.read_loaded_replica(&owner, selection, spool).await
                                 }
-                            }
+                            };
+                            let index = result
+                                .as_ref()
+                                .ok()
+                                .and_then(Option::as_ref)
+                                .map(|read| read.verified_head);
+                            self.note_tape_io(&owner, permit, &tracked, index).await;
+                            result
                         });
                         drive.read_session = saved;
                         result
@@ -939,6 +1291,28 @@ fn no_medium(device: &dyn TapeTransport) -> Result<bool> {
             ..
         }) => Ok(true),
         Err(TapeError::ScsiCommand { sense_key: 2, .. }) | Ok(_) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn observed_media_unthreaded(tape: &TapeDrive<'_>) -> Result<bool> {
+    match tape.test_unit_ready_with_sense() {
+        // IBM LTO reports 04/02 with a cartridge parked for the robot.
+        // Callers use this to settle an issued UNLOAD. A MOVE also requires
+        // the changer to verify the original cartridge identity and Access.
+        Err(TapeError::ScsiCommand {
+            sense_key: 2,
+            asc: 0x04,
+            ascq: 0x02,
+            ..
+        })
+        | Err(TapeError::ScsiCommand {
+            sense_key: 2,
+            asc: 0x3a,
+            ascq: 0,
+            ..
+        }) => Ok(true),
+        Err(TapeError::ScsiCommand { sense_key: 2, .. }) | Ok(()) => Ok(false),
         Err(error) => Err(error),
     }
 }

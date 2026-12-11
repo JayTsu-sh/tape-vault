@@ -1,6 +1,8 @@
 //! Owner-fenced historical observations, never an authority to issue device I/O.
 //! Only semantic changes append events; poll timestamps remain in the cache.
 use super::*;
+use crate::managed_catalog::DriveReadClaim;
+use crate::managed_catalog::drive_read_owner::recall::inventory_changer_at;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,6 +16,13 @@ const INVENTORY_ENTITY: &str = "library-inventory";
 const MONITOR_ENTITY: &str = "library-monitor";
 const INVENTORY_EVENT: &str = "library.inventory.changed";
 const MONITOR_EVENT: &str = "library.monitor.changed";
+const LIBRARY_INVENTORY: u8 = 1;
+const CHANGER_INVENTORY: u8 = 2;
+
+pub(crate) enum ChangerRescanSample {
+    Inventory(Value),
+    Failed { captured_at: String, error: String },
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -311,7 +320,12 @@ async fn inventory_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option
         }
         let mut r: InventoryRecord =
             serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("带库观测编码"))?;
-        if r.version != 1 || r.namespace != ns.to_string() {
+        if !matches!(r.version, LIBRARY_INVENTORY | CHANGER_INVENTORY)
+            || r.namespace != ns.to_string()
+            || r.version == CHANGER_INVENTORY
+                && (r.observation.slot_layout.is_none()
+                    || u8::try_from(r.observation.owner).is_err())
+        {
             return Err(CatalogError::Corrupt("带库观测作用域"));
         }
         normalize(&mut r.observation, serial, r.owner_epoch)
@@ -425,11 +439,55 @@ pub(super) async fn rescan_result_at(
     if inventory.owner_epoch != owner || inventory.observation.observed_at != captured_at {
         return Err(CatalogError::Corrupt("rescan库存事实与原采样不符"));
     }
-    let mut result = inventory_view(&inventory.observation);
-    result["captured_at"] = json!(captured_at);
-    result["node"] = json!(inventory.observation.owner);
-    result["round"] = json!(inventory.observation.round);
-    Ok(result)
+    Ok(rescan_receipt(&inventory.observation))
+}
+
+fn rescan_receipt(observation: &Observation) -> Value {
+    let mut result = inventory_view(observation);
+    result["captured_at"] = json!(observation.observed_at);
+    result["node"] = json!(observation.owner);
+    result["round"] = json!(observation.round);
+    result
+}
+
+pub(super) async fn commit_changer_rescan_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    claim: DriveReadClaim,
+    sample: &ChangerRescanSample,
+) -> Result<Value> {
+    match sample {
+        ChangerRescanSample::Inventory(value) => {
+            commit_changer_inventory_at(tr, ns, serial, claim, value).await
+        }
+        ChangerRescanSample::Failed { captured_at, error } => {
+            validate_monitor(claim.round, captured_at, Some(error))?;
+            record_monitor_at(tr, ns, serial, claim.round, captured_at, Some(error)).await?;
+            Ok(json!({"captured_at":captured_at,"error":error}))
+        }
+    }
+}
+
+pub(super) async fn commit_changer_inventory_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    claim: DriveReadClaim,
+    value: &Value,
+) -> Result<Value> {
+    let observation = changer_inventory(serial, claim, value)?;
+    record_inventory(tr, serial, ns, claim.round, value, CHANGER_INVENTORY).await?;
+    record_monitor_at(tr, ns, serial, claim.round, &observation.observed_at, None).await?;
+    Ok(rescan_receipt(&observation))
+}
+
+fn changer_inventory(serial: &str, claim: DriveReadClaim, value: &Value) -> Result<Observation> {
+    let observation = input(serial, claim.round, value)?;
+    if observation.owner != u64::from(claim.node) || observation.slot_layout.is_none() {
+        return Err(CatalogError::Invalid("机械手库存身份或布局不完整"));
+    }
+    Ok(observation)
 }
 
 pub(super) fn canonical_inventory(serial: &str, owner: u64, value: &Value) -> Result<Value> {
@@ -443,9 +501,20 @@ pub(super) async fn record_inventory_at(
     owner: u64,
     value: &Value,
 ) -> Result<()> {
+    record_inventory(tr, serial, ns, owner, value, LIBRARY_INVENTORY).await
+}
+
+async fn record_inventory(
+    tr: &Transaction,
+    serial: &str,
+    ns: Uuid,
+    owner: u64,
+    value: &Value,
+    version: u8,
+) -> Result<()> {
     let observation = input(serial, owner, value)?;
     let record = InventoryRecord {
-        version: 1,
+        version,
         namespace: ns.to_string(),
         owner_epoch: owner,
         observation,
@@ -485,7 +554,158 @@ pub(super) async fn record_inventory_at(
     Ok(())
 }
 
+pub(super) async fn matches_changer_inventory_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    claim: DriveReadClaim,
+) -> Result<bool> {
+    Ok(inventory_at(tr, ns, serial).await?.is_some_and(|record| {
+        record.version == CHANGER_INVENTORY
+            && record.owner_epoch == claim.round
+            && record.observation.owner == u64::from(claim.node)
+    }))
+}
+
+pub(super) async fn management_inventory_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    owner: Option<u64>,
+    drive_ha: bool,
+) -> Result<(Option<Value>, Option<bool>)> {
+    let inventory = inventory_at(tr, ns, serial).await?;
+    let current = match &inventory {
+        Some(record) if drive_ha => Some(
+            record.version == CHANGER_INVENTORY
+                && inventory_changer_at(tr, ns, serial)
+                    .await?
+                    .is_some_and(|claim| {
+                        u64::from(claim.node) == record.observation.owner
+                            && claim.round == record.owner_epoch
+                    }),
+        ),
+        Some(record) => {
+            Some(record.version == LIBRARY_INVENTORY && Some(record.owner_epoch) == owner)
+        }
+        None => None,
+    };
+    Ok((
+        inventory.map(|record| json_value(&record.observation)),
+        current,
+    ))
+}
+
+pub(super) async fn management_observations_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    owner: u64,
+    drive_ha: bool,
+) -> Result<(Option<Value>, Option<Value>, Option<bool>)> {
+    let (inventory, current) =
+        management_inventory_at(tr, ns, serial, Some(owner), drive_ha).await?;
+    let monitor = monitor_at(tr, ns, serial).await?.map(|r| json_value(&r));
+    Ok((inventory, monitor, current))
+}
+
+fn validate_monitor(owner: u64, captured_at: &str, error: Option<&str>) -> Result<()> {
+    if owner == 0
+        || owner > MAX_OWNER_EPOCH
+        || !valid_time(captured_at)
+        || error.is_some_and(|s| s.len() > 2048)
+    {
+        return Err(CatalogError::Invalid(
+            "带库巡检轮次、采样时间或错误长度无效",
+        ));
+    }
+    Ok(())
+}
+
+async fn record_monitor_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    owner: u64,
+    captured_at: &str,
+    error: Option<&str>,
+) -> Result<()> {
+    let old = monitor_at(tr, ns, serial).await?;
+    let record = MonitorRecord {
+        version: 1,
+        namespace: ns.to_string(),
+        library_serial: serial.into(),
+        owner_epoch: owner,
+        interval_seconds: 30,
+        last_attempt: captured_at.into(),
+        last_success: if error.is_none() {
+            Some(captured_at.into())
+        } else {
+            old.as_ref().and_then(|r| r.last_success.clone())
+        },
+        error: error.map(str::to_owned),
+    };
+    let raw = encode(&record)?;
+    if raw.len() > MAX_MONITOR_RECORD {
+        return Err(CatalogError::Invalid("带库巡检记录超过上限"));
+    }
+    let before = old.as_ref().map(monitor_view);
+    notifications::changed_at(
+        tr,
+        ns,
+        serial,
+        MONITOR_ENTITY,
+        MONITOR_EVENT,
+        before.as_ref(),
+        monitor_view(&record),
+    )
+    .await?;
+    tr.set(&monitor_key(ns, serial), &raw);
+    Ok(())
+}
+
 impl ManagedCatalog {
+    pub(crate) async fn can_observe_changer_inventory(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DriveReadClaim,
+    ) -> Result<bool> {
+        let tr = self.db.create_trx()?;
+        let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        Ok(routing::drive_mode_at(&tr, serial).await?
+            && inventory_changer_at(&tr, ns, serial).await? == Some(claim))
+    }
+
+    pub(crate) async fn record_changer_inventory(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DriveReadClaim,
+        value: &Value,
+    ) -> Result<()> {
+        changer_inventory(serial, claim, value)?;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns =
+                            routing::require_expected_active_namespace(&tr, serial, Some(route))
+                                .await?;
+                        if !routing::drive_mode_at(&tr, serial).await?
+                            || inventory_changer_at(&tr, ns, serial).await? != Some(claim)
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        record_inventory(&tr, serial, ns, claim.round, value, CHANGER_INVENTORY)
+                            .await
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
     /// Persist one complete observation from a current, externally guarded owner.
     /// Identical physical inventory updates its timestamp without another event.
     pub async fn record_active_library_inventory(
@@ -531,53 +751,14 @@ impl ManagedCatalog {
         captured_at: &str,
         error: Option<&str>,
     ) -> Result<()> {
-        if owner == 0
-            || owner > MAX_OWNER_EPOCH
-            || !valid_time(captured_at)
-            || error.is_some_and(|s| s.len() > 2048)
-        {
-            return Err(CatalogError::Invalid(
-                "带库巡检轮次、采样时间或错误长度无效",
-            ));
-        }
+        validate_monitor(owner, captured_at, error)?;
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
                         let ns = routing::require_runtime_active_owner(&tr, serial, route, owner)
                             .await?;
-                        let old = monitor_at(&tr, ns, serial).await?;
-                        let record = MonitorRecord {
-                            version: 1,
-                            namespace: ns.to_string(),
-                            library_serial: serial.into(),
-                            owner_epoch: owner,
-                            interval_seconds: 30,
-                            last_attempt: captured_at.into(),
-                            last_success: if error.is_none() {
-                                Some(captured_at.into())
-                            } else {
-                                old.as_ref().and_then(|r| r.last_success.clone())
-                            },
-                            error: error.map(str::to_owned),
-                        };
-                        let raw = encode(&record)?;
-                        if raw.len() > MAX_MONITOR_RECORD {
-                            return Err(CatalogError::Invalid("带库巡检记录超过上限"));
-                        }
-                        let before = old.as_ref().map(monitor_view);
-                        notifications::changed_at(
-                            &tr,
-                            ns,
-                            serial,
-                            MONITOR_ENTITY,
-                            MONITOR_EVENT,
-                            before.as_ref(),
-                            monitor_view(&record),
-                        )
-                        .await?;
-                        tr.set(&monitor_key(ns, serial), &raw);
-                        Ok(())
+                        record_monitor_at(&tr, ns, serial, owner, captured_at, error).await
                     }
                     .await,
                 )

@@ -156,7 +156,7 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
-                            if routing::require_runtime_active_owner(
+                            if control::node_tasks::metadata_namespace(
                                 &tr,
                                 &input.library,
                                 route,

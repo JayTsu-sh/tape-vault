@@ -310,6 +310,23 @@ pub(in crate::managed_catalog) async fn require_no_pending_at(
     Ok(())
 }
 
+/// Rename can visit more volumes than there are drives. The caller separately
+/// proves a clean tape and an exact observed cursor before retiring the writer.
+pub(in crate::managed_catalog) async fn require_drive_eviction_at(
+    tr: &Transaction,
+    volume: Uuid,
+) -> Result<()> {
+    if let Some(raw) = tr.get(&volume_key(volume), false).await?
+        && let node_claims::NodeVolumeClaim::Rename(value) = node_claims::decode(&raw)?
+    {
+        let placement = verified_placement(tr, volume)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        return node_rename::require_prepared_volume_claim_at(tr, &placement, &value).await;
+    }
+    require_no_pending_at(tr, volume).await
+}
+
 async fn pending_at(
     tr: &Transaction,
     placement: &VolumePlacement,
@@ -360,6 +377,29 @@ async fn pending_at(
     Ok(Some(value))
 }
 
+pub(in crate::managed_catalog) fn metadata_epoch(route: ActiveLibraryRoute, owner: u64) -> u64 {
+    if drive_write_owner::is_drive_epoch(owner) {
+        route.initial_owner_epoch
+    } else {
+        owner
+    }
+}
+
+pub(in crate::managed_catalog) async fn media_namespace(
+    tr: &Transaction,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    owner: u64,
+    volume: Uuid,
+) -> Result<Uuid> {
+    if !drive_write_owner::is_drive_epoch(owner) {
+        return routing::require_runtime_active_owner(tr, serial, route, owner).await;
+    }
+    let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
+    management::handoff::drive::require_unsealed(tr, ns, serial).await?;
+    drive_write_owner::require_for_route(tr, serial, route, owner, volume).await
+}
+
 async fn current_task_at(
     tr: &Transaction,
     route: ActiveLibraryRoute,
@@ -368,7 +408,7 @@ async fn current_task_at(
 ) -> Result<NodeMutationTask> {
     let c = plan.context();
     let namespace =
-        routing::require_runtime_active_owner(tr, &c.library_serial, route, owner).await?;
+        media_namespace(tr, &c.library_serial, route, owner, c.previous.volume_uuid).await?;
     if namespace != c.namespace {
         return Err(CatalogError::Invalid("节点尝试与活动命名空间不符"));
     }
@@ -415,7 +455,7 @@ impl ManagedCatalog {
         if id.is_nil() {
             return Err(CatalogError::Invalid("节点物理尝试身份为空"));
         }
-        plan.validate_prepared_inputs(inputs)?;
+        plan.validate_prepared_inputs_for_owner(inputs, owner)?;
         let c = plan.context();
         let object =
             NodePlanObject::for_bytes(&c.library_serial, c.namespace, &plan.encode()?, max_bytes)?;
@@ -427,7 +467,8 @@ impl ManagedCatalog {
         if let Some(saved) = known_at(&tr, &task, id, &object).await? {
             return Ok(saved);
         }
-        node_inputs::require_inputs_at(&tr, route, owner, inputs).await?;
+        let audit = metadata_epoch(route, owner);
+        node_inputs::require_inputs_at(&tr, route, audit, inputs).await?;
         drop(tr);
         self.upload_node_mutation_plan(route, owner, plan, max_bytes)
             .await?;
@@ -447,7 +488,7 @@ impl ManagedCatalog {
                             if let Some(saved) = known_at(&tr, &task, id, object).await? {
                                 return Ok(saved);
                             }
-                            node_inputs::require_inputs_at(&tr, route, owner, inputs).await?;
+                            node_inputs::require_inputs_at(&tr, route, audit, inputs).await?;
                             node_plan_objects::require_sealed_at(&tr, object).await?;
                             if c.owner_epoch != owner {
                                 return Err(CatalogError::OwnerFenced);
@@ -581,7 +622,23 @@ impl ManagedCatalog {
                                 return Err(CatalogError::Corrupt("未绑定任务已存在同名节点尝试"));
                             }
                             // Every fallible check and encoding precedes the first set.
+                            let recall = if drive_write_owner::is_drive_epoch(owner) {
+                                drive_read_owner::recall::node_recall_to_clear(
+                                    &tr,
+                                    c.namespace,
+                                    &c.library_serial,
+                                    c.request_epoch,
+                                    c.operation,
+                                    false,
+                                )
+                                .await?
+                            } else {
+                                None
+                            };
                             node_tasks::mark_writing_at(&tr, &task, id)?;
+                            if let Some(key) = recall {
+                                tr.clear(&key);
+                            }
                             tr.set(&record, &encoded);
                             tr.set(&volume_key(previous.volume_uuid), &volume_claim);
                             Ok(attempt)
@@ -607,7 +664,7 @@ impl ManagedCatalog {
             return Err(CatalogError::Invalid("节点物理尝试任务身份无效"));
         }
         let tr = self.db.create_trx()?;
-        let namespace = routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
+        let namespace = node_tasks::metadata_namespace(&tr, serial, route, owner).await?;
         node_tasks::retained(&tr, namespace, epoch).await?;
         let Some(task) = node_tasks::task_at(&tr, serial, namespace, epoch, operation).await?
         else {
@@ -635,7 +692,7 @@ impl ManagedCatalog {
             return Err(CatalogError::Invalid("节点待恢复卷身份为空"));
         }
         let tr = self.db.create_trx()?;
-        let namespace = routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
+        let namespace = media_namespace(&tr, serial, route, owner, volume).await?;
         let Some(placement) = verified_placement(&tr, volume).await? else {
             return Ok(None);
         };
@@ -656,6 +713,7 @@ impl ManagedCatalog {
         attempt: &NodeMutationAttempt,
         max_bytes: usize,
     ) -> Result<NodeMutationPlan> {
+        let owner = metadata_epoch(route, owner);
         let saved = self
             .node_mutation_attempt(
                 &attempt.library,

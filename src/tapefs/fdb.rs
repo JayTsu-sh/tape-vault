@@ -388,7 +388,10 @@ impl Backend for FdbBackend {
         self.client
             .upload_journal(saved)
             .map(UploadOutcome::Fdb)
-            .map_err(|e| errno_of(&e))
+            .map_err(|error| {
+                log::warn!("FDB 上传 {} 的原请求未确认：{error}", path);
+                errno_of(&error)
+            })
     }
     fn mutate_node(&self, state: &mut NodeState) -> Res<NodeOutcome> {
         let store = self.uploads.as_ref().ok_or(libc::EROFS)?;

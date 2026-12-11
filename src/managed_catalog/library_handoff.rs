@@ -75,6 +75,10 @@ pub(in crate::managed_catalog) async fn read_at(
     let value: LibraryHandoff =
         serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("带库交还记录损坏"))?;
     let release_key = ReservationKey(value.release_key);
+    let missing_previous_claim = value.release_key == 0
+        && !value.release_retry_used
+        && (value.attempt_key.is_some() || value.owner_epoch == 0)
+        && drive::native_activation_at(tr, ns, serial, &value.devices).await?;
     if value.library_serial != serial
         || value.namespace != ns
         || value.operation.is_nil()
@@ -82,11 +86,12 @@ pub(in crate::managed_catalog) async fn read_at(
         || value
             .release
             .is_some_and(|id| id.is_nil() || id == value.operation)
-        || value.owner_epoch == 0
-        || !release_key.is_ours()
-        || release_key.node() == 0
-        || release_key.round() == 0
-        || (value.release.is_none() && release_key.round() != value.owner_epoch)
+        || (!missing_previous_claim
+            && (value.owner_epoch == 0
+                || !release_key.is_ours()
+                || release_key.node() == 0
+                || release_key.round() == 0
+                || (value.release.is_none() && release_key.round() != value.owner_epoch)))
         || value.devices.is_empty()
         || value.attempt_key.is_some_and(|key| {
             let key = ReservationKey(key);
@@ -472,58 +477,6 @@ impl ManagedCatalog {
                         require_protected_route(&tr, serial).await?;
                         save(&tr, original);
                         Ok(original.clone())
-                    }
-                    .await,
-                )
-            })
-            .await?
-    }
-
-    pub(crate) async fn begin_library_reload(
-        &self,
-        serial: &str,
-        route: ActiveLibraryRoute,
-        operation: Uuid,
-        release: Uuid,
-    ) -> Result<LibraryHandoff> {
-        self.db
-            .run(|tr, _| async move {
-                requests::retry_result(
-                    async {
-                        let ns =
-                            routing::require_expected_active_namespace(&tr, serial, Some(route))
-                                .await?;
-                        require_protected_route(&tr, serial).await?;
-                        if routing::drive_mode_at(&tr, serial).await? {
-                            return Err(CatalogError::Invalid(
-                                "驱动器级 HA 当前只支持交还，重新加载须单独协调",
-                            ));
-                        }
-                        if let Some(mut saved) = read_at(&tr, ns, serial, Some(operation)).await? {
-                            if saved.release != Some(release) {
-                                return Err(CatalogError::Invalid("操作 ID 已用于其他交还或加载"));
-                            }
-                            if saved.phase == LibraryHandoffPhase::Blocked
-                                && saved.attempt_key.is_none()
-                                && read_at(&tr, ns, serial, None).await?.as_ref() == Some(&saved)
-                            {
-                                saved.phase = LibraryHandoffPhase::Loading;
-                                save(&tr, &saved);
-                            }
-                            return Ok(saved);
-                        }
-                        let mut value = read_at(&tr, ns, serial, None)
-                            .await?
-                            .filter(|r| {
-                                r.phase == LibraryHandoffPhase::Released && r.operation == release
-                            })
-                            .ok_or(CatalogError::Invalid("必须引用当前已完成的交还回执"))?;
-                        value.operation = operation;
-                        value.release = Some(release);
-                        value.phase = LibraryHandoffPhase::Loading;
-                        value.detail = None;
-                        save(&tr, &value);
-                        Ok(value)
                     }
                     .await,
                 )

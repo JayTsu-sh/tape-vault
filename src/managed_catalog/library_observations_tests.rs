@@ -49,6 +49,94 @@ async fn setup(c: &ManagedCatalog) -> (Uuid, String, ActiveLibraryRoute) {
         .unwrap();
     (ns, serial, route)
 }
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；合成机械手声明及 FDB 巡检记录错误，不访问设备"]
+async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (ns, serial, route) = setup(&catalog).await;
+    let tr = catalog.db.create_trx().unwrap();
+    let mut active = routing::encode_active(route);
+    active[0] = routing::DRIVE_ROUTE_VERSION;
+    tr.set(&routing::active_key(&serial), &active);
+    tr.commit().await.unwrap();
+    let claim = DriveReadClaim {
+        node: 1,
+        round: 100,
+    };
+    catalog
+        .begin_recall_changer(
+            &serial,
+            route,
+            claim,
+            &crate::scsi::reservation::PrStatus {
+                generation: 0,
+                keys: Vec::new(),
+                holder: None,
+            },
+        )
+        .await
+        .unwrap();
+    catalog
+        .confirm_recall_changer(&serial, route, claim)
+        .await
+        .unwrap();
+    let request = ManagementRequest::parse(json!({
+        "version":1,"library":serial,"namespace":ns,"epoch":1,"operation":Uuid::new_v4(),
+        "change":{"kind":"library-rescan"}
+    }))
+    .unwrap();
+    catalog
+        .admit_changer_rescan(&serial, route, &request)
+        .await
+        .unwrap();
+    assert!(
+        catalog
+            .begin_next_changer_rescan(&serial, route, claim)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let mut original = observation(&serial, claim.round);
+    original["slot_layout"] = json!({"storage_start":1001,"ie_start":501});
+    catalog
+        .record_changer_inventory(&serial, route, claim, &original)
+        .await
+        .unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&monitor_key(ns, &serial), b"invalid-monitor");
+    tr.commit().await.unwrap();
+    let mut changed = original.clone();
+    changed["observed_at"] = json!("2026-11-05T00:00:15Z");
+    changed["volumes"].as_array_mut().unwrap().pop();
+    let sample = ChangerRescanSample::Inventory(changed.clone());
+    let keys = [inventory_key(ns, &serial), notify_key(ns, &serial, b'h')];
+    let before = rows(&catalog, &keys).await;
+    let error = catalog
+        .complete_changer_rescan(&serial, route, claim, &request, &sample)
+        .await
+        .unwrap_err();
+    assert!(matches!(error.domain(), CatalogError::Corrupt(_)));
+    assert_eq!(rows(&catalog, &keys).await, before);
+    let tr = catalog.db.create_trx().unwrap();
+    tr.clear(&monitor_key(ns, &serial));
+    tr.commit().await.unwrap();
+    let receipt = catalog
+        .complete_changer_rescan(&serial, route, claim, &request, &sample)
+        .await
+        .unwrap();
+    assert_eq!(receipt["status"], "succeeded");
+    assert_eq!(receipt["result"]["captured_at"], changed["observed_at"]);
+    assert_eq!(
+        catalog
+            .active_library_inventory(&serial, route)
+            .await
+            .unwrap(),
+        Some(changed)
+    );
+}
 #[test]
 fn inventory_semantics_ignore_order_owner_and_poll_time_but_detect_slot_moves() {
     let original = observation("LIB", 100);

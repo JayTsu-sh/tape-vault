@@ -51,18 +51,6 @@ pub(super) fn compatible(densities: &BTreeMap<u8, bool>, barcode: &str, write: b
         .is_some_and(|density| densities.get(&density).is_some_and(|w| !write || *w))
 }
 
-/// 已用物理容量比例降序；活文件长度不能代表重写和旧索引实际占用的带空间。
-pub(super) fn fill_order(x: Option<(u64, u64)>, y: Option<(u64, u64)>) -> std::cmp::Ordering {
-    match (x, y) {
-        (Some((xu, xt)), Some((yu, yt))) => {
-            (u128::from(yu) * u128::from(xt)).cmp(&(u128::from(xu) * u128::from(yt)))
-        }
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    }
-}
-
 /// 仅真实、完整的 MAM 采样能形成预算；未知绝不能伪造为零使用量或超大容量。
 pub(super) fn write_budget(capacity: &serde_json::Value, index_entries: u64) -> Option<(u64, u64)> {
     let total = capacity["maximum"].as_u64()?;
@@ -92,14 +80,6 @@ pub(super) fn write_budget(capacity: &serde_json::Value, index_entries: u64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn fill_ranking_uses_physical_fraction_and_handles_large_values() {
-        assert!(fill_order(Some((9, 10)), Some((80, 100))).is_lt());
-        assert!(fill_order(Some((1, 10)), Some((80, 100))).is_gt());
-        assert!(fill_order(Some((u64::MAX - 1, u64::MAX)), Some((1, 2))).is_lt());
-        assert!(fill_order(None, Some((0, 100))).is_gt());
-    }
-
     #[test]
     fn density_response_validates_lengths_and_write_permission() {
         let mut raw = vec![0; 108];

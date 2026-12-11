@@ -1,7 +1,12 @@
 //! Durable, fenced physical maintenance. Device intentions survive ownership changes;
 //! terminal results retain the last observation, never a fictitious media rollback.
+use super::native_media::MediaActor;
 use super::*;
 use serde_json::{Value, json};
+
+#[path = "native_device_drive.rs"]
+mod drive;
+pub(in crate::managed_catalog) use drive::recoverable_unassign_record;
 
 const MAX_STATE: usize = 48_000;
 
@@ -9,11 +14,16 @@ const MAX_STATE: usize = 48_000;
 pub struct NativeDeviceTask {
     request: ManagementRequest,
     route: ActiveLibraryRoute,
+    actor: MediaActor,
 }
 impl NativeDeviceTask {
     pub fn request(&self) -> &ManagementRequest {
         &self.request
     }
+    pub(crate) fn operation_kind(&self) -> &str {
+        self.kind()
+    }
+
     pub fn route(&self) -> ActiveLibraryRoute {
         self.route
     }
@@ -475,7 +485,7 @@ fn validate_observation(task: &NativeDeviceTask, value: &Value, phase: &str) -> 
     Ok(())
 }
 async fn read_state(tr: &Transaction, task: &NativeDeviceTask, owner: u64) -> Result<Value> {
-    routing::require_runtime_active_owner(tr, task.serial(), task.route, owner).await?;
+    drive::require_task_authority(tr, task, owner).await?;
     let receipt = management::read_task(tr, task.serial(), &task.request).await?;
     if receipt["status"] != "running" || receipt["owner_epoch"] != owner {
         return Err(CatalogError::OwnerFenced);
@@ -504,6 +514,11 @@ async fn read_state(tr: &Transaction, task: &NativeDeviceTask, owner: u64) -> Re
         return Err(CatalogError::Corrupt("设备任务检查点编码不规范"));
     }
     validate_state(&value, task)?;
+    if let MediaActor::Drive { serial, .. } = &task.actor
+        && value["plan"]["drive_serial"].as_str() != Some(serial)
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
     Ok(value)
 }
 /// Called by all existing pool admission/lookup barriers; no maintenance state
@@ -532,7 +547,14 @@ pub(in crate::managed_catalog) async fn require_library_available_in(
 ) -> Result<()> {
     reclaim::require_media_idle_at(tr, ns, serial).await?;
     reclaim::require_layout_idle_at(tr, ns, serial).await?;
-    if tr.get(&library_gate(ns, serial), false).await?.is_some()
+    let explicit_busy = if drive_scoped && routing::drive_mode_at(tr, serial).await? {
+        management::moves::pending_at(tr, ns, serial)
+            .await?
+            .is_some_and(|task| task["request"]["change"]["kind"] != "media-move")
+    } else {
+        tr.get(&library_gate(ns, serial), false).await?.is_some()
+    };
+    if explicit_busy
         || super::automatic_media::pending_at(tr, ns, serial)
             .await?
             .is_some()
@@ -890,11 +912,25 @@ impl ManagedCatalog {
         epoch: u64,
         operation: Uuid,
     ) -> Result<Option<NativeDeviceTask>> {
+        self.start_device_task_in(serial, route, owner, epoch, operation, MediaActor::Library)
+            .await
+    }
+
+    async fn start_device_task_in(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: u64,
+        epoch: u64,
+        operation: Uuid,
+        actor: MediaActor,
+    ) -> Result<Option<NativeDeviceTask>> {
+        let actor = &actor;
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
+                        actor.require(&tr, serial, route, owner).await?;
                         let (request, mut receipt) = management::task_for_identity(
                             &tr,
                             serial,
@@ -903,7 +939,11 @@ impl ManagedCatalog {
                             operation,
                         )
                         .await?;
-                        let task = NativeDeviceTask { request, route };
+                        let task = NativeDeviceTask {
+                            request,
+                            route,
+                            actor: actor.clone(),
+                        };
                         if !management::device_kind(task.kind())
                             || matches!(task.kind(), "media-assign" | "library-rescan")
                         {
@@ -1157,13 +1197,7 @@ impl ManagedCatalog {
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        routing::require_runtime_active_owner(
-                            &tr,
-                            task.serial(),
-                            task.route,
-                            owner,
-                        )
-                        .await?;
+                        drive::require_task_authority(&tr, task, owner).await?;
                         let saved =
                             management::read_task(&tr, task.serial(), &task.request).await?;
                         if matches!(
@@ -1284,14 +1318,36 @@ impl ManagedCatalog {
                         // Every fallible proof precedes mutation: domain errors returned by
                         // retry_result are committed by db.run, so partial unlink is unsafe.
                         if failure.is_none() && !cancelled {
-                            inventory::record_at(
-                                &tr,
-                                task.serial(),
-                                task.request.namespace(),
-                                owner,
-                                &result["observation"],
-                            )
-                            .await?;
+                            match task.actor {
+                                MediaActor::Library => {
+                                    inventory::record_at(
+                                        &tr,
+                                        task.serial(),
+                                        task.request.namespace(),
+                                        owner,
+                                        &result["observation"],
+                                    )
+                                    .await?;
+                                }
+                                MediaActor::Changer(claim) => {
+                                    library_observations::commit_changer_inventory_at(
+                                        &tr,
+                                        task.request.namespace(),
+                                        task.serial(),
+                                        claim,
+                                        &result["observation"],
+                                    )
+                                    .await?;
+                                }
+                                MediaActor::Drive { .. } => return Err(CatalogError::OwnerFenced),
+                            }
+                        }
+                        if matches!(task.actor, MediaActor::Changer(_)) {
+                            if failure.is_none() && !cancelled {
+                                drive::publish_device_result_at(&tr, task, &state).await?;
+                            } else if cancelled && task.kind() == "media-unassign" {
+                                drive::settle_unassign_drive(&tr, task, &state).await?;
+                            }
                         }
                         if let Some((a, attributes)) = online {
                             tr.set(
@@ -1340,6 +1396,9 @@ impl ManagedCatalog {
                             tr.clear(&key);
                         }
                         tr.clear(&task.journal());
+                        if !matches!(task.actor, MediaActor::Library) {
+                            drive::clear_task_steps_at(&tr, task);
+                        }
                         if let Some(barcode) = task.barcode() {
                             notifications::tape_changed_at(
                                 &tr,
@@ -1371,6 +1430,7 @@ pub(super) async fn request_cancel(
     let task = NativeDeviceTask {
         request: request.clone(),
         route,
+        actor: MediaActor::Library,
     };
     let raw = tr
         .get(&task.journal(), false)
@@ -1457,7 +1517,14 @@ pub(super) async fn task_progress(tr: &Transaction, task: &Value) -> Result<Valu
     if route.route.namespace != request.namespace() {
         return Err(CatalogError::Corrupt("设备任务进度命名空间与路由不符"));
     }
-    validate_state(&value, &NativeDeviceTask { request, route })?;
+    validate_state(
+        &value,
+        &NativeDeviceTask {
+            request,
+            route,
+            actor: MediaActor::Library,
+        },
+    )?;
     Ok(value)
 }
 
@@ -1694,6 +1761,7 @@ mod tests {
                 "barcode":"DEVICE0L8","volume":null,"revision":null,"destination":"homeslot"}),
             ),
             route,
+            actor: MediaActor::Library,
         };
         let mut p = plan(Some("DEVICE0L8"), None, true);
         p["source"] = json!(1);
@@ -1718,6 +1786,7 @@ mod tests {
                 "barcode":"DEVICE0L8","volume":volume.to_string(),"revision":1,"destination":"homeslot"}),
             ),
             route,
+            actor: MediaActor::Library,
         };
         p["destination"] = p["home"].clone();
         p["volume"] = json!(volume.to_string());

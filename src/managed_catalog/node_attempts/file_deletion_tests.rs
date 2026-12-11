@@ -1,5 +1,5 @@
 use super::*;
-use crate::daemon::fdb_media::{
+use crate::daemon::media_write::{
     ActiveMediaUpload, commit_active_media_batch, publish_active_media_batch,
 };
 

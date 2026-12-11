@@ -4,12 +4,16 @@ use super::*;
 use serde::{Deserialize, Serialize};
 
 #[path = "reclaim_format_home.rs"]
-mod home;
+pub(super) mod home;
 #[path = "reclaim_format_publication.rs"]
 mod publication;
 pub use home::ReclaimFormatHomeEvidence;
 pub use publication::ReclaimFormatResult;
 pub(super) use publication::result_at;
+
+const NORMAL_ATTEMPTS: u32 = 3;
+const APPEND_ONLY_RECOVERY: u32 = NORMAL_ATTEMPTS + 1;
+const ORIGINAL_APPEND_ONLY: &str = "original-append-only";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +38,28 @@ struct ResetObservation {
     sha256: [u8; 32],
 }
 
+impl ResetObservation {
+    fn valid_for(&self, issued: bool, attempt: u32) -> bool {
+        let append_only = self.kind == ORIGINAL_APPEND_ONLY;
+        (matches!(self.kind.as_str(), "original" | "partial") || append_only)
+            && self.attempt > 0
+            && (!append_only || self.attempt == NORMAL_ATTEMPTS)
+            && (issued && self.attempt.checked_add(1) == Some(attempt)
+                || !issued && self.attempt == attempt)
+    }
+}
+
+fn next_reset_attempt(attempt: u32, observation: Option<&ResetObservation>) -> Option<u32> {
+    attempt.checked_add(1).filter(|&next| {
+        next <= NORMAL_ATTEMPTS
+            || next == APPEND_ONLY_RECOVERY
+                && observation.is_some_and(|observation| {
+                    observation.kind == ORIGINAL_APPEND_ONLY
+                        && observation.valid_for(false, attempt)
+                })
+    })
+}
+
 impl Goal {
     fn encode(&self) -> Result<Vec<u8>> {
         let source = node_mutation::id(&self.source)?;
@@ -54,12 +80,17 @@ impl Goal {
                     .last_observation
                     .as_ref()
                     .is_none_or(|o| o.attempt != self.attempt)
-            || self.last_observation.as_ref().is_some_and(|o| {
-                !matches!(o.kind.as_str(), "original" | "partial")
-                    || o.attempt == 0
-                    || (self.issued && o.attempt.checked_add(1) != Some(self.attempt))
-                    || (!self.issued && o.attempt != self.attempt)
-            })
+            || self.attempt > APPEND_ONLY_RECOVERY
+            || self.attempt == APPEND_ONLY_RECOVERY
+                && (!self.issued
+                    || self
+                        .last_observation
+                        .as_ref()
+                        .is_none_or(|observation| observation.kind != ORIGINAL_APPEND_ONLY))
+            || self
+                .last_observation
+                .as_ref()
+                .is_some_and(|observation| !observation.valid_for(self.issued, self.attempt))
             || source == output
             || self.parent.len() != 64
             || !self
@@ -150,6 +181,14 @@ impl ReclaimFormatPlan {
     pub fn issued(&self) -> bool {
         self.goal.issued
     }
+
+    pub(crate) fn append_only_recovery(&self) -> bool {
+        self.attempt() == APPEND_ONLY_RECOVERY
+    }
+
+    pub(crate) fn observe_append_only_mode(&self) -> bool {
+        self.attempt() >= NORMAL_ATTEMPTS
+    }
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct ReclaimFormatAdmission {
@@ -170,22 +209,33 @@ impl ReclaimFormatAdmission {
 pub struct ReclaimFormatRetryEvidence {
     plan: ReclaimFormatPlan,
     observation: ResetObservation,
+    original_append_only: bool,
 }
 impl ReclaimFormatRetryEvidence {
+    pub(crate) fn original_append_only_source(&self) -> bool {
+        self.original_append_only
+    }
+
     pub(crate) fn from_observation(
         plan: &ReclaimFormatPlan,
         owner: u64,
         medium: &crate::ltfs::mam::MediumIdentity,
         original: bool,
+        original_append_only: bool,
         sha256: [u8; 32],
     ) -> Result<Self> {
-        if !plan.issued() || plan.owner() != owner || medium != plan.cartridge() {
+        if !plan.issued()
+            || plan.owner() != owner
+            || medium != plan.cartridge()
+            || (original_append_only && !original)
+        {
             return Err(CatalogError::Invalid(
                 "初始化结果实读不属于原介质、尝试或 owner",
             ));
         }
         Ok(Self {
             plan: plan.clone(),
+            original_append_only,
             observation: ResetObservation {
                 attempt: plan.attempt(),
                 kind: if original { "original" } else { "partial" }.into(),
@@ -224,7 +274,7 @@ impl ReclaimFormatCommitEvidence {
     pub(crate) fn from_verified_reset(
         plan: &ReclaimFormatPlan,
         owner: u64,
-        actual: crate::daemon::fdb_reclaim_format::VerifiedEmptyReset,
+        actual: crate::daemon::reclaim_format::VerifiedEmptyReset,
     ) -> Result<Self> {
         Self::from_empty_head(plan, owner, actual.head())
     }
@@ -395,6 +445,14 @@ async fn gates_after_parent_at(
         {
             return Err(CatalogError::MediaUnavailable);
         }
+        if drive_write_owner::is_drive_epoch(owner) {
+            let (_, index) =
+                active_volume::observed_at(tr, reservation.serial(), layout.destination.volume)
+                    .await?;
+            if destination.verified_generation != Some(index.generation) {
+                return Err(CatalogError::Incomplete);
+            }
+        }
     } else if reservation.spec().logical_library().is_some() {
         return Err(CatalogError::Invalid("逻辑带库回收缺少原驱动器布局"));
     }
@@ -550,14 +608,13 @@ impl ManagedCatalog {
                             }
                             let needs_observation = saved.goal.issued;
                             if !needs_observation {
-                                saved.goal.attempt = saved
-                                    .goal
-                                    .attempt
-                                    .checked_add(1)
-                                    .filter(|n| *n <= 3)
-                                    .ok_or(CatalogError::Invalid(
-                                        "原初始化已达重试上限，保留原介质目标等待修复",
-                                    ))?;
+                                saved.goal.attempt = next_reset_attempt(
+                                    saved.goal.attempt,
+                                    saved.goal.last_observation.as_ref(),
+                                )
+                                .ok_or(CatalogError::Invalid(
+                                    "原初始化已达重试上限，保留原介质目标等待修复",
+                                ))?;
                                 saved.goal.issued = true;
                                 let raw = saved.goal.encode()?;
                                 let claim = saved.goal.claim(reservation)?;
@@ -598,13 +655,29 @@ impl ManagedCatalog {
                             let mut saved = at(&tr, reservation, owner)
                                 .await?
                                 .ok_or(CatalogError::Incomplete)?;
+                            // An exact original plan on a verified append-only
+                            // drive can recover once after the normal budget.
+                            let retry_append_only = original.attempt() == NORMAL_ATTEMPTS
+                                && proof.original_append_only_source()
+                                && original
+                                    .goal
+                                    .last_observation
+                                    .as_ref()
+                                    .is_some_and(|observation| observation.kind == "original");
+                            let mut observation = proof.observation.clone();
+                            if retry_append_only {
+                                observation.kind = ORIGINAL_APPEND_ONLY.into();
+                            }
                             let mut expected = original.clone();
                             expected.goal.issued = false;
-                            expected.goal.last_observation = Some(proof.observation.clone());
+                            expected.goal.last_observation = Some(observation.clone());
                             if saved == expected {
                                 return Ok(saved);
                             }
-                            if saved != *original || !saved.issued() || saved.attempt() >= 3 {
+                            if saved != *original
+                                || !saved.issued()
+                                || (saved.attempt() >= NORMAL_ATTEMPTS && !retry_append_only)
+                            {
                                 return Err(CatalogError::Invalid(
                                     "原初始化快照已改变或已达有界恢复次数，保留原目标",
                                 ));
@@ -615,7 +688,7 @@ impl ManagedCatalog {
                                 return Err(CatalogError::Corrupt("初始化重试的双门槛改变"));
                             }
                             saved.goal.issued = false;
-                            saved.goal.last_observation = Some(proof.observation.clone());
+                            saved.goal.last_observation = Some(observation);
                             let raw = saved.goal.encode()?;
                             tr.set(&key(reservation), &raw);
                             Ok(saved)
@@ -664,5 +737,32 @@ impl ManagedCatalog {
         // and gates at one fresh read version.
         self.verify_reclaim_format(reservation, owner, original)
             .await
+    }
+}
+
+#[cfg(test)]
+mod reset_attempt_tests {
+    use super::*;
+
+    #[test]
+    fn fourth_attempt_requires_only_the_original_append_only_checkpoint() {
+        let mut observation = ResetObservation {
+            attempt: 3,
+            kind: "original".into(),
+            sha256: [1; 32],
+        };
+        assert_eq!(next_reset_attempt(2, None), Some(3));
+        assert_eq!(next_reset_attempt(3, None), None);
+        assert_eq!(next_reset_attempt(3, Some(&observation)), None);
+        observation.kind = "partial".into();
+        assert_eq!(next_reset_attempt(3, Some(&observation)), None);
+        observation.kind = ORIGINAL_APPEND_ONLY.into();
+        assert_eq!(next_reset_attempt(3, Some(&observation)), Some(4));
+        assert!(observation.valid_for(true, 4));
+        assert!(!observation.valid_for(false, 4));
+        assert_eq!(next_reset_attempt(4, Some(&observation)), None);
+        observation.attempt = 2;
+        assert!(!observation.valid_for(true, 3));
+        assert_eq!(next_reset_attempt(3, Some(&observation)), None);
     }
 }

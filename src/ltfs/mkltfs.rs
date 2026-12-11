@@ -68,7 +68,7 @@ impl Default for MkltfsOptions {
 
 /// 主入口。**破坏性操作**——会抹掉整盘磁带的内容。
 pub fn mkltfs(device: &dyn TapeTransport, opts: &MkltfsOptions) -> Result<Uuid> {
-    mkltfs_at(device, opts, None)
+    mkltfs_at(device, opts, None, false)
 }
 
 /// Deterministic same-goal empty-volume reset. The caller must persist its
@@ -78,6 +78,7 @@ pub(crate) fn reset_ltfs_at(
     device: &dyn TapeTransport,
     opts: &MkltfsOptions,
     time: &str,
+    require_append_only: bool,
 ) -> Result<Uuid> {
     crate::ltfs::index::MetadataChange {
         modify_time: Some(time.into()),
@@ -89,13 +90,14 @@ pub(crate) fn reset_ltfs_at(
             reason: "回收初始化须固定原 UUID 并保留原两分区布局".into(),
         });
     }
-    mkltfs_at(device, opts, Some(time))
+    mkltfs_at(device, opts, Some(time), require_append_only)
 }
 
 fn mkltfs_at(
     device: &dyn TapeTransport,
     opts: &MkltfsOptions,
     fixed_time: Option<&str>,
+    require_append_only: bool,
 ) -> Result<Uuid> {
     if opts.volume_id.is_empty() || opts.volume_id.len() > 6 {
         return Err(TapeError::Ltfs(format!(
@@ -128,6 +130,17 @@ fn mkltfs_at(
 
     // 1. FORMAT 要求 BOP 0；REWIND 只回当前分区起点，不能用于这里。
     drive.test_unit_ready()?;
+    let reset_append_only = fixed_time.is_some() && drive.append_only_mode()?;
+    if require_append_only && !reset_append_only {
+        return Err(TapeError::Refused {
+            reason: "追加写恢复要求在初始化前继续确认原驱动器的追加写模式".into(),
+        });
+    }
+    if reset_append_only && device.execution_guard().is_none() {
+        return Err(TapeError::Refused {
+            reason: "append-only 回收初始化需要逐驱动器执行许可和 PR 核验".into(),
+        });
+    }
     drive.locate(0, 0, true)?;
 
     if opts.quick {
@@ -156,6 +169,7 @@ fn mkltfs_at(
         volume_uuid,
         PART_INDEX,
         &format_time,
+        reset_append_only,
     )?;
 
     // P0 的 index XML
@@ -186,6 +200,7 @@ fn mkltfs_at(
         volume_uuid,
         PART_DATA,
         &format_time,
+        reset_append_only,
     )?;
     let mut p1_index = p0_index.clone();
     p1_index.self_location = IndexLocation {
@@ -307,8 +322,12 @@ fn write_partition_prologue(
     volume_uuid: Uuid,
     location: char,
     format_time: &str,
+    reset_append_only: bool,
 ) -> Result<()> {
     drive.locate(partition, VOL1_BLOCK, true)?;
+    if reset_append_only {
+        drive.allow_overwrite_current(partition, VOL1_BLOCK)?;
+    }
     let vol1 = Vol1Label::encode(&opts.volume_id, &opts.owner);
     drive.write_block(&vol1)?;
     drive.write_filemark(1)?;
@@ -513,7 +532,7 @@ mod quick_reset_tests {
         mkltfs(&device, &opts).unwrap();
         let public = device.command_log();
         let from_reset = public.len();
-        reset_ltfs_at(&device, &opts, "2026-11-09T01:02:03.123456789Z").unwrap();
+        reset_ltfs_at(&device, &opts, "2026-11-09T01:02:03.123456789Z", false).unwrap();
         let reset = device.command_log();
         let count = |log: &[u8], cmd| log.iter().filter(|&&op| op == cmd).count();
         assert_eq!(count(&public[from..], opcode::LOCATE_16), 6);
@@ -584,13 +603,13 @@ mod quick_reset_tests {
                 remaining: 1,
             });
             assert!(
-                reset_ltfs_at(&device, &opts, time).is_err(),
+                reset_ltfs_at(&device, &opts, time, false).is_err(),
                 "opcode={opcode:#x} after={after}"
             );
             device.clear_faults();
             lib.power_cut();
             require_two_partition_layout(&device).unwrap();
-            reset_ltfs_at(&device, &opts, time).unwrap();
+            reset_ltfs_at(&device, &opts, time, false).unwrap();
             let first = capture(&device);
             assert_eq!(first.head().volume_uuid, opts.volume_uuid.unwrap());
             let volume = LtfsVolume::mount(&device).unwrap();
@@ -598,7 +617,7 @@ mod quick_reset_tests {
             assert_eq!(volume.index().root.meta.modify_time, time);
             drop(volume);
             assert_eq!(read_label_pair(&device).unwrap().format_time, time);
-            reset_ltfs_at(&device, &opts, time).unwrap();
+            reset_ltfs_at(&device, &opts, time, false).unwrap();
             assert_eq!(
                 capture(&device),
                 first,
@@ -612,5 +631,127 @@ mod quick_reset_tests {
                 "不发送 FORMAT 或修改原分区布局"
             );
         }
+    }
+}
+
+#[cfg(all(test, feature = "fdb"))]
+mod guarded_reset_tests {
+    use super::*;
+    use crate::scsi::{cdb::opcode, device::ScsiResult, sim::SimLibrary};
+    use std::cell::{Cell, RefCell};
+
+    struct AppendOnly<'a> {
+        device: &'a dyn TapeTransport,
+        authorized: Cell<Option<(u8, u64)>>,
+        grants: RefCell<Vec<(u8, u64)>>,
+        guarded: bool,
+    }
+
+    impl TapeTransport for AppendOnly<'_> {
+        fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
+            if cdb[0] == opcode::ALLOW_OVERWRITE {
+                let position = TapeDrive::new(self.device).read_position()?;
+                let point = (cdb[3], u64::from_be_bytes(cdb[4..12].try_into().unwrap()));
+                assert_eq!(cdb[2], 1);
+                assert_eq!(
+                    (u32::from(point.0), point.1),
+                    (position.partition, position.block_number)
+                );
+                self.authorized.set(Some(point));
+                self.grants.borrow_mut().push(point);
+                return self
+                    .device
+                    .execute_no_data(&crate::scsi::cdb::test_unit_ready(), timeout);
+            }
+            if cdb[0] == opcode::LOCATE_16 {
+                self.authorized.set(None);
+            }
+            self.device.execute_no_data(cdb, timeout)
+        }
+
+        fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+            if cdb[0] == 0x5a && cdb[2] == 0x10 && cdb[3] == 1 {
+                data[..40].fill(0);
+                data[1] = 38;
+                data[8] = 0xd0;
+                data[9] = 1;
+                data[11] = 28;
+                data[13] = 0x12;
+                let mut result = self
+                    .device
+                    .execute_no_data(&crate::scsi::cdb::test_unit_ready(), timeout)?;
+                result.transferred = 40;
+                return Ok(result);
+            }
+            self.device.execute_read(cdb, data, timeout)
+        }
+
+        fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
+            if cdb[0] == opcode::WRITE_6 {
+                let position = TapeDrive::new(self.device).read_position()?;
+                if position.block_number == 0
+                    && self.authorized.take() != Some((position.partition as u8, 0))
+                {
+                    return Err(TapeError::ScsiCommand {
+                        sense: None,
+                        status: 2,
+                        sense_key: 7,
+                        asc: 0x5a,
+                        ascq: 2,
+                    });
+                }
+            }
+            self.device.execute_write(cdb, data, timeout)
+        }
+
+        fn identity(&self) -> &str {
+            self.device.identity()
+        }
+
+        fn execution_guard(&self) -> Option<(u64, usize)> {
+            self.guarded.then_some((1, 1))
+        }
+    }
+
+    #[test]
+    fn guarded_reclaim_reset_authorizes_the_start_of_each_append_only_partition() {
+        let library = SimLibrary::new(1, 1, 0);
+        let cartridge = crate::scsi::sim::SimCartridge::blank("APTESTL8", 64 << 20);
+        library.insert_cartridge(cartridge, 0).unwrap();
+        library.load_into_drive("APTESTL8", 0).unwrap();
+        let device = library.drive(0);
+        mkltfs(&device, &MkltfsOptions::default()).unwrap();
+        let mut checked = AppendOnly {
+            device: &device,
+            authorized: Cell::new(None),
+            grants: RefCell::new(Vec::new()),
+            guarded: false,
+        };
+        let volume = Uuid::new_v4();
+        let options = MkltfsOptions {
+            quick: true,
+            volume_uuid: Some(volume),
+            ..Default::default()
+        };
+        let time = "2026-12-11T01:30:29.000000000Z";
+        let original = crate::ltfs::volume::read_label_pair(&device).unwrap();
+        assert!(matches!(
+            reset_ltfs_at(&device, &options, time, true),
+            Err(TapeError::Refused { .. })
+        ));
+        let unchanged = crate::ltfs::volume::read_label_pair(&device).unwrap();
+        assert_eq!(unchanged.volume_uuid, original.volume_uuid);
+        let refused = reset_ltfs_at(&checked, &options, time, true).unwrap_err();
+        assert!(matches!(refused, TapeError::Refused { .. }), "{refused}");
+        assert!(checked.grants.borrow().is_empty());
+        checked.guarded = true;
+        assert_eq!(
+            reset_ltfs_at(&checked, &options, time, true).unwrap(),
+            volume
+        );
+        assert_eq!(*checked.grants.borrow(), [(0, 0), (1, 0)]);
+        let label = crate::ltfs::volume::read_label_pair(&checked).unwrap();
+        assert_eq!(label.volume_uuid, volume);
+        assert_eq!(label.format_time, time);
     }
 }

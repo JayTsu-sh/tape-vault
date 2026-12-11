@@ -229,6 +229,8 @@ impl ManagedCatalog {
         let binding = facts.binding()?;
         let created = management::now().max(closed.closed_at_millis());
         let reference = closed.intent().record.original_reference()?;
+        let writer = owner;
+        let owner = node_attempts::metadata_epoch(route, owner);
         self.db
             .run(|tr, _| {
                 let facts = facts.clone();
@@ -237,6 +239,7 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
+                            authority::authorize(&tr, route, writer, closed.intent()).await?;
                             let task =
                                 writing::require_held_original_at(&tr, route, owner, manifest)
                                     .await?;

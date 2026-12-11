@@ -25,7 +25,7 @@ use base64::Engine;
 
 use nix::libc;
 
-use crate::client::{Client, ClientError, DirItem, PathStat};
+use crate::client::{ClientError, DirItem, PathStat};
 
 /// FUSE 回给内核的错误码（libc errno）。
 pub type Errno = i32;
@@ -53,7 +53,7 @@ pub const XATTRS: &[&str] = &[
     "user.tape.sha256",
 ];
 
-/// 对 ltfsd 的访问。`ClientBackend` 是实际实现；测试用内存实现。
+/// 文件系统后端，支持受管目录和本地 LTFS。
 mod fdb;
 pub use fdb::FdbBackend;
 mod replicated;
@@ -216,96 +216,26 @@ pub fn errno_of(e: &ClientError) -> Errno {
     }
 }
 
-/// 经客户端库访问集群。每个操作用模板的一个副本发请求，结束后把副本（连同它找到的 Leader）
-/// 放回模板：并发的操作互不阻塞。
-pub struct ClientBackend {
-    template: Mutex<Client>,
-}
-
-impl ClientBackend {
-    pub fn new(client: Client) -> Self {
-        Self {
-            template: Mutex::new(client),
-        }
+/// Linux用户属性到LTFS属性名；内部元数据和虚拟属性不允许绕过服务修改。
+fn writable_xattr_key(name: &str) -> Res<&str> {
+    let key = name.strip_prefix("user.").ok_or(libc::EPERM)?;
+    if key.is_empty()
+        || key.starts_with("user.")
+        || name.len() > 255
+        || name
+            .chars()
+            .any(|c| c.is_control() || c == '\u{fffe}' || c == '\u{ffff}')
+    {
+        return Err(libc::EINVAL);
     }
-
-    fn with<T>(&self, f: impl FnOnce(&mut Client) -> Result<T, ClientError>) -> Res<T> {
-        let mut c = self
-            .template
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let r = f(&mut c);
-        *self.template.lock().unwrap_or_else(|e| e.into_inner()) = c;
-        r.map_err(|e| errno_of(&e))
+    let reserved = key.trim_start_matches("user.");
+    if ["tapers.", "tape.", "ltfs."]
+        .iter()
+        .any(|p| reserved.starts_with(p))
+    {
+        return Err(libc::EPERM);
     }
-}
-
-impl Backend for ClientBackend {
-    fn sync(&self) -> Res<()> {
-        self.with(Client::sync)
-    }
-
-    fn stat(&self, path: &str) -> Res<Option<PathStat>> {
-        self.with(|c| c.stat_path(path))
-    }
-
-    fn list_dir(&self, dir: &str) -> Res<Option<DirectoryListing>> {
-        self.with(|c| match c.list_dir(dir, true) {
-            Ok(v) => Ok(Some(DirectoryListing {
-                version: None,
-                entries: v,
-            })),
-            Err(ClientError::NotFound) => Ok(None),
-            Err(e) => Err(e),
-        })
-    }
-
-    fn fetch(&self, path: &str, out: &mut File) -> Res<u64> {
-        self.with(|c| c.get_to(path, out))
-    }
-
-    fn upload(
-        &self,
-        path: &str,
-        local: &Path,
-        state: &mut UploadState,
-        wait: bool,
-    ) -> Res<UploadOutcome> {
-        let create_only = state.target().native_create_only()?;
-        self.with(|c| {
-            c.put_file(path, local, create_only, wait)
-                .map(|o| UploadOutcome::Native {
-                    committed: o.committed,
-                })
-        })
-    }
-
-    fn delete(&self, path: &str) -> Res<()> {
-        self.with(|c| c.delete(path))
-    }
-    fn rename(&self, from: &str, to: &str, no_replace: bool) -> Res<()> {
-        self.with(|c| c.rename(from, to, no_replace))
-    }
-    fn change_metadata(&self, path: &str, change: &crate::ltfs::index::MetadataChange) -> Res<()> {
-        self.with(|c| c.change_metadata(path, change))
-    }
-
-    fn change_xattr(&self, path: &str, name: &str, value: Option<&[u8]>, flags: u32) -> Res<()> {
-        self.with(|c| match value {
-            Some(v) => c.setxattr(path, name, v, flags),
-            None => c.removexattr(path, name),
-        })
-    }
-    fn symlink(&self, target: &str, path: &str) -> Res<()> {
-        self.with(|c| c.symlink(target, path))
-    }
-    fn mkdir(&self, path: &str) -> Res<()> {
-        self.with(|c| c.mkdir(path))
-    }
-    fn rmdir(&self, path: &str) -> Res<()> {
-        self.with(|c| c.rmdir(path))
-    }
+    Ok(key)
 }
 
 /// 文件或目录的属性。
@@ -2039,10 +1969,7 @@ impl<B: Backend> TapeFs<B> {
             self.check_namespace()?;
             return self.sync_root();
         }
-        crate::daemon::files::writable_xattr_key(name).map_err(|e| match e {
-            crate::daemon::files::ServiceError::ProtectedAttribute(_) => libc::EPERM,
-            _ => libc::EINVAL,
-        })?;
+        let key = writable_xattr_key(name)?;
         if flags > 2 || (value.is_none() && flags != 0) {
             return Err(libc::EINVAL);
         }
@@ -2052,7 +1979,6 @@ impl<B: Backend> TapeFs<B> {
         if ino == ROOT_INO {
             return Err(libc::EOPNOTSUPP);
         }
-        let key = crate::daemon::files::writable_xattr_key(name).map_err(|_| libc::EINVAL)?;
         let change = match value {
             Some(value) => {
                 use base64::Engine;

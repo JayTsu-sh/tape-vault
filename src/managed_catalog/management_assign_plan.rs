@@ -32,6 +32,8 @@ pub struct AssignExecution {
     pub plan: AssignPlan,
     pub phase: AssignPhase,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) command: Option<Uuid>,
 }
 impl AssignPlan {
     pub fn value(&self) -> Value {
@@ -100,6 +102,13 @@ impl AssignExecution {
             .map_err(|_| CatalogError::Corrupt("分配检查点字段或类型无效"))?;
         if execution.value() != value
             || execution.version != 1
+            || execution.command.is_some_and(|id| {
+                id.is_nil()
+                    || !matches!(
+                        execution.phase,
+                        AssignPhase::Moving | AssignPhase::Threading | AssignPhase::Formatting
+                    )
+            })
             || execution
                 .error
                 .as_ref()

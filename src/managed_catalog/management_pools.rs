@@ -183,7 +183,108 @@ async fn prepare(
     })
 }
 
+async fn apply_task_at(
+    tr: &Transaction,
+    serial: &str,
+    owner: u64,
+    request: &ManagementRequest,
+    mut task: Value,
+) -> Result<Value> {
+    let ns = request.namespace();
+    let change = &request.value()["change"];
+    if !matches!(change["kind"].as_str(), Some("pool" | "pool-delete")) {
+        return Err(CatalogError::Invalid(
+            "此入口仅执行池元数据管理，其他任务须由专用执行器处理",
+        ));
+    }
+    if task["status"] != "queued" {
+        return Ok(task);
+    }
+    let prepared = match prepare(tr, ns, serial, change).await {
+        Ok(change) => {
+            task["status"] = json!("succeeded");
+            task["result"] = change.result.clone();
+            Some(change)
+        }
+        Err(CatalogError::Invalid(reason)) => {
+            task["status"] = json!("failed");
+            task["result"] = json!({"error":reason});
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    task["owner_epoch"] = json!(owner);
+    task["completed_at_millis"] =
+        json!(now().max(task["created_at_millis"].as_u64().expect("validated time")));
+    // write_task wraps notification failures in an aborting domain error.
+    // Every pool validation is complete; only infallible mutations follow.
+    write_task(tr, request, &task).await?;
+    if let Some(prepared) = prepared {
+        for mutation in prepared.mutations {
+            match mutation {
+                Mutation::Put(key, value) => tr.set(&key, &value),
+                Mutation::Delete(key) => tr.clear(&key),
+            }
+        }
+    }
+    tr.clear(&identity_key(
+        ns,
+        serial,
+        b'q',
+        request.epoch(),
+        request.operation(),
+    ));
+    Ok(task)
+}
+
 impl ManagedCatalog {
+    /// Complete the metadata-only intent in the admission transaction. Drive
+    /// owners and the changer have no pool-metadata execution step to perform.
+    pub(crate) async fn admit_drive_pool_management(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        request: &ManagementRequest,
+    ) -> Result<Value> {
+        let change = &request.value()["change"];
+        if !matches!(change["kind"].as_str(), Some("pool" | "pool-delete"))
+            || request.value()["library"] != serial
+            || request.namespace() != route.route.namespace
+        {
+            return Err(CatalogError::Invalid("池管理请求与带库或命名空间不符"));
+        }
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        if let Some(saved) =
+                            read_task_at(&tr, ns, serial, request.epoch(), request.operation())
+                                .await?
+                        {
+                            if saved["fingerprint"] != request.fingerprint() {
+                                return Err(CatalogError::Invalid("管理请求身份已由不同参数使用"));
+                            }
+                            return Ok(saved);
+                        }
+                        handoff::drive::require_admitting(&tr, ns, serial).await?;
+                        if request.epoch() != window(&tr, ns).await?.accepting {
+                            return Err(CatalogError::Invalid("管理请求代次已关闭"));
+                        }
+                        require_scope(&tr, ns, serial, change).await?;
+                        let task = enqueue_at(&tr, serial, request).await?;
+                        // The activation epoch is the metadata receipt's audit epoch.
+                        // An error aborts the queued record and its notification.
+                        apply_task_at(&tr, serial, route.initial_owner_epoch, request, task)
+                            .await
+                            .map_err(notifications::atomic_error)
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
     /// Execute only queued pool policy/delete intents. Other kinds remain queued
     /// for their dedicated actor; no hardware action is implied by this method.
     pub async fn apply_pool_management(
@@ -200,49 +301,11 @@ impl ManagedCatalog {
                     async {
                         let ns = routing::require_runtime_active_owner(&tr, serial, route, owner)
                             .await?;
-                        let mut task = read_task_at(&tr, ns, serial, epoch, operation)
+                        let task = read_task_at(&tr, ns, serial, epoch, operation)
                             .await?
                             .ok_or(CatalogError::Invalid("管理请求不存在"))?;
                         let request = ManagementRequest::parse(task["request"].clone())?;
-                        let change = &request.value()["change"];
-                        if !matches!(change["kind"].as_str(), Some("pool" | "pool-delete")) {
-                            return Err(CatalogError::Invalid(
-                                "此入口仅执行池元数据管理，其他任务须由专用执行器处理",
-                            ));
-                        }
-                        if task["status"] != "queued" {
-                            return Ok(task);
-                        }
-                        let prepared = match prepare(&tr, ns, serial, change).await {
-                            Ok(change) => {
-                                task["status"] = json!("succeeded");
-                                task["result"] = change.result.clone();
-                                Some(change)
-                            }
-                            Err(CatalogError::Invalid(reason)) => {
-                                task["status"] = json!("failed");
-                                task["result"] = json!({"error":reason});
-                                None
-                            }
-                            Err(error) => return Err(error),
-                        };
-                        task["owner_epoch"] = json!(owner);
-                        task["completed_at_millis"] = json!(
-                            now().max(task["created_at_millis"].as_u64().expect("validated time"))
-                        );
-                        // write_task wraps notification failures in an aborting domain error.
-                        // Every pool validation is complete; only infallible mutations follow.
-                        write_task(&tr, &request, &task).await?;
-                        if let Some(prepared) = prepared {
-                            for mutation in prepared.mutations {
-                                match mutation {
-                                    Mutation::Put(key, value) => tr.set(&key, &value),
-                                    Mutation::Delete(key) => tr.clear(&key),
-                                }
-                            }
-                        }
-                        tr.clear(&identity_key(ns, serial, b'q', epoch, operation));
-                        Ok(task)
+                        apply_task_at(&tr, serial, owner, &request, task).await
                     }
                     .await,
                 )

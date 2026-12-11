@@ -36,6 +36,16 @@ pub enum MovePhase {
     Moving,
     Confirmed,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DriveUnload {
+    pub(super) claim: DriveReadClaim,
+    pub(super) command: Uuid,
+    pub(super) volume: Option<Uuid>,
+    pub(super) writer_epoch: Option<u64>,
+    pub(super) settled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MoveExecution {
@@ -43,6 +53,10 @@ pub struct MoveExecution {
     pub plan: MovePlan,
     pub phase: MovePhase,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) command: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) unload: Option<DriveUnload>,
 }
 fn contains(start: u16, count: u16, address: u16) -> bool {
     (u32::from(start)..u32::from(start) + u32::from(count)).contains(&u32::from(address))
@@ -147,11 +161,31 @@ impl MoveExecution {
             .plan
             .matches(request)
             .map_err(|_| CatalogError::Corrupt("搬带检查点计划与原请求不符"))?;
+        if let Some(step) = execution.unload {
+            let original_volume = request.value()["change"]["volume"]
+                .as_str()
+                .and_then(|value| Uuid::parse_str(value).ok());
+            if step.claim.validate().is_err()
+                || step.command.is_nil()
+                || step.volume != original_volume
+                || step.writer_epoch.is_some_and(|epoch| {
+                    step.volume.is_none() || !drive_write_owner::is_drive_epoch(epoch)
+                })
+                || execution.plan.source.kind != MoveLocationKind::Drive
+                || !matches!(execution.phase, MovePhase::Unloading | MovePhase::Moving)
+                || execution.phase == MovePhase::Moving && !step.settled
+            {
+                return Err(CatalogError::Corrupt("搬带卸载检查点与原驱动器或卷不符"));
+            }
+        }
         if execution.version != 1
             || execution
                 .error
                 .as_ref()
                 .is_some_and(|s| s.is_empty() || s.len() > 2048)
+            || execution
+                .command
+                .is_some_and(|id| id.is_nil() || execution.phase != MovePhase::Moving)
             || (execution.phase == MovePhase::Unloading
                 && execution.plan.source.kind != MoveLocationKind::Drive)
             || (execution.phase == MovePhase::Moving

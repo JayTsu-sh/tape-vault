@@ -312,8 +312,7 @@ impl ManagedCatalog {
         intent: &NodeRenameVolumeIntent,
     ) -> Result<Option<NodeRenameIntentClosure>> {
         let tr = self.db.create_trx()?;
-        let ns = routing::require_runtime_active_owner(&tr, &intent.record.library, route, owner)
-            .await?;
+        let ns = node_tasks::metadata_namespace(&tr, &intent.record.library, route, owner).await?;
         if ns != record_id(&intent.record.namespace)? {
             return Err(invalid_attempt());
         }
@@ -339,6 +338,8 @@ impl ManagedCatalog {
         let now = management::now().max(intent.record.created);
         let global = &attempt.global;
         let manifest = &global.manifest;
+        let writer = owner;
+        let owner = node_attempts::metadata_epoch(route, owner);
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
@@ -346,13 +347,7 @@ impl ManagedCatalog {
                         tr.set_option(foundationdb::options::TransactionOption::SizeLimit(
                             256_000,
                         ))?;
-                        let ns = routing::require_runtime_active_owner(
-                            &tr,
-                            &intent.record.library,
-                            route,
-                            owner,
-                        )
-                        .await?;
+                        let ns = authority::authorize(&tr, route, writer, intent).await?;
                         if ns != record_id(&intent.record.namespace)? {
                             return Err(invalid_attempt());
                         }

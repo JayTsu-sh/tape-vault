@@ -17,9 +17,11 @@ async fn snapshot(tr: &Transaction, serial: &str, route: ActiveLibraryRoute) -> 
     if owner < route.initial_owner_epoch || owner == 0 || owner > 0xFFFF_FFFF_FFFF {
         return Err(CatalogError::Corrupt("活动 owner epoch 范围"));
     }
-    let (inventory, monitor) = library_observations::observations_at(tr, ns, serial).await?;
+    let drive_ha = routing::drive_mode_at(tr, serial).await?;
+    let (inventory, monitor, current) =
+        library_observations::management_observations_at(tr, ns, serial, owner, drive_ha).await?;
     Ok(
-        json!({"version":1,"library_serial":serial,"namespace":ns.to_string(),"owner_epoch":owner,"inventory":inventory,"monitor":monitor}),
+        json!({"version":1,"library_serial":serial,"namespace":ns.to_string(),"owner_epoch":owner,"drive_level_ha":drive_ha,"inventory":inventory,"monitor":monitor,"inventory_owner_current":current}),
     )
 }
 fn volumes(view: &Value) -> Result<BTreeMap<String, Value>> {
@@ -85,7 +87,7 @@ async fn tape(
     };
     let observation=(!view["inventory"].is_null()).then(||json!({
         "node":view["inventory"]["owner"],"round":view["inventory"]["round"],"observed_at":view["inventory"]["observed_at"],
-        "owner_current":view["inventory"]["round"]==view["owner_epoch"],
+        "owner_current":view["inventory_owner_current"],
     }));
     let details =
         match inventory::inventory_entry(tr, serial, route.route.namespace, barcode).await? {

@@ -11,7 +11,7 @@ pub(super) mod exclusion;
 #[path = "library_handoff.rs"]
 pub(in crate::managed_catalog) mod handoff;
 #[path = "management_rescan.rs"]
-mod rescan;
+pub(super) mod rescan;
 
 #[path = "management_move.rs"]
 pub(in crate::managed_catalog) mod moves;
@@ -562,6 +562,29 @@ pub(super) async fn enqueue_at(
     Ok(value)
 }
 
+async fn cancel_queued_at(
+    tr: &Transaction,
+    serial: &str,
+    owner: u64,
+    request: &ManagementRequest,
+    mut value: Value,
+) -> Result<Value> {
+    value["status"] = json!("cancelled");
+    value["owner_epoch"] = json!(owner);
+    value["result"] = json!({"cancelled":true});
+    value["completed_at_millis"] =
+        json!(now().max(value["created_at_millis"].as_u64().expect("validated time")));
+    write_task(tr, request, &value).await?;
+    tr.clear(&identity_key(
+        request.namespace(),
+        serial,
+        b'q',
+        request.epoch(),
+        request.operation(),
+    ));
+    Ok(value)
+}
+
 impl ManagedCatalog {
     pub async fn active_management_window(
         &self,
@@ -668,7 +691,7 @@ impl ManagedCatalog {
                     async {
                         routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
                         let ns = route.route.namespace;
-                        let mut value = read_task_at(&tr, ns, serial, epoch, operation)
+                        let value = read_task_at(&tr, ns, serial, epoch, operation)
                             .await?
                             .ok_or(CatalogError::Invalid("管理请求不存在"))?;
                         if matches!(value["status"].as_str(), Some("queued" | "running"))
@@ -708,15 +731,7 @@ impl ManagedCatalog {
                             return Ok(value);
                         }
                         let request = ManagementRequest::parse(value["request"].clone())?;
-                        value["status"] = json!("cancelled");
-                        value["owner_epoch"] = json!(owner);
-                        value["result"] = json!({"cancelled":true});
-                        value["completed_at_millis"] = json!(
-                            now().max(value["created_at_millis"].as_u64().expect("validated time"))
-                        );
-                        write_task(&tr, &request, &value).await?;
-                        tr.clear(&identity_key(ns, serial, b'q', epoch, operation));
-                        Ok(value)
+                        cancel_queued_at(&tr, serial, owner, &request, value).await
                     }
                     .await,
                 )

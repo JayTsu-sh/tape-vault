@@ -1753,13 +1753,7 @@ impl ManagedCatalog {
         intents: &[ActiveFileIntent],
     ) -> Result<Vec<bool>> {
         let tr = self.db.create_trx()?;
-        routing::require_runtime_active_owner(
-            &tr,
-            scope.parent.serial(),
-            scope.parent.route,
-            scope.execution_epoch,
-        )
-        .await?;
+        drive_pair::require_execution_at(&tr, &scope.parent, scope.execution_epoch).await?;
         scope.require_at(&tr, intents).await?;
         let mut observed = Vec::with_capacity(intents.len());
         for original in intents {

@@ -1,8 +1,4 @@
-use super::super::{
-    files::{FileService, ServiceError, TapeIdent, TapeLimits},
-    http::HttpContext,
-    node::NodeStatus,
-};
+use super::super::{files::FileService, http::HttpContext, node::NodeStatus};
 use super::*;
 use std::sync::Mutex;
 
@@ -224,22 +220,6 @@ fn control_only_source_replacement_missing_symlink_and_wal_fail_closed() {
 fn control_only_direct_business_calls_and_upgrade_are_denied() {
     let f = Fixture::new();
     let files = f.files();
-    let index = crate::ltfs::index::LtfsIndex::empty(uuid::Uuid::new_v4(), "test".into(), 'b');
-    files.open(
-        36011,
-        TapeIdent {
-            pool_uuid: "p".into(),
-            barcode: "B".into(),
-        },
-        TapeLimits {
-            file_limit: 100,
-            usable_capacity: 1024,
-        },
-        &index,
-        1024,
-        true,
-    );
-    files.close_no_tape(36011, Some("p".into()), "test");
     let permission = Arc::new(super::super::permission::Permission::default());
     permission.renew(
         36011,
@@ -248,39 +228,7 @@ fn control_only_direct_business_calls_and_upgrade_are_denied() {
     );
     files.set_permission(permission);
     assert!(files.serving_deadline(36011).is_none());
-    let lane = files.add_lane("p");
-    lane.open(
-        36011,
-        TapeIdent {
-            pool_uuid: "p".into(),
-            barcode: "B".into(),
-        },
-        TapeLimits {
-            file_limit: 100,
-            usable_capacity: 1024,
-        },
-        &index,
-        1024,
-        true,
-    );
-    assert!(lane.is_control_only());
-    assert!(lane.serving_round().is_none());
-    assert!(lane.list().is_err());
-
-    files.set_catalog_quiesced(false);
-    assert!(files.serving_round().is_none());
     assert!(files.read_spool().is_err());
-    assert!(files.catalog_export_frozen_snapshot(2745).is_err());
-    assert!(matches!(
-        files.begin("/x", 1),
-        Err(ServiceError::NotServing(_))
-    ));
-    assert!(files.stat("/x").is_err());
-    assert!(files.lookup("/x").is_err());
-    assert!(files.stat_full("/x").is_err());
-    assert!(files.list().is_err());
-    assert!(files.list_dir("/", true).is_err());
-    assert!(files.delete("/x").is_err());
 }
 #[test]
 fn control_only_executor_never_reports_fenced_serving_or_business_success() {
@@ -294,18 +242,26 @@ fn control_only_executor_never_reports_fenced_serving_or_business_success() {
         reason: "loss".into(),
     })
     .unwrap();
-    let (reply, result) = std::sync::mpsc::channel();
-    tx.send(ExecRequest::Read {
-        path: "/x".into(),
-        reply,
-    })
-    .unwrap();
-    assert!(
-        result
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap()
-            .is_err()
-    );
+    #[cfg(feature = "fdb")]
+    {
+        let (reply, result) = std::sync::mpsc::channel();
+        tx.send(ExecRequest::ReadLoadedDrive {
+            round: 36011,
+            volume: uuid::Uuid::new_v4(),
+            target: super::super::executor::LoadedRead::File {
+                path: "/x".into(),
+                pool: uuid::Uuid::new_v4(),
+            },
+            reply,
+        })
+        .unwrap();
+        assert!(
+            result
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .is_err()
+        );
+    }
     let (done, stopped) = std::sync::mpsc::channel();
     tx.send(ExecRequest::Shutdown { done: Some(done) }).unwrap();
     stopped.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -570,7 +526,6 @@ fn control_only_three_nodes_commit_abandoned_on_original_chain_without_business_
                 directory_file: None,
                 exec,
                 status,
-                files,
             });
         }
         let cfg = NodeConfig {
@@ -747,7 +702,6 @@ fn control_only_three_nodes_commit_abandoned_on_original_chain_without_business_
                 directory_file: None,
                 exec,
                 status,
-                files,
             });
         }
         let cfg = NodeConfig {

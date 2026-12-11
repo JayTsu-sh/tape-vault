@@ -193,17 +193,6 @@ impl LtfsIndex {
         Ok((&mut d.meta, &mut d.xattrs))
     }
 
-    pub(crate) fn set_catalog_version(&mut self, path: &str, version: &str) -> Result<()> {
-        let (_, attrs) = self.node_metadata(path)?;
-        attrs.retain(|x| x.key != super::volume::XATTR_VERSION);
-        attrs.push(Xattr {
-            key: super::volume::XATTR_VERSION.into(),
-            value: version.into(),
-            base64: false,
-        });
-        Ok(())
-    }
-
     pub fn set_node_xattr(
         &mut self,
         path: &str,

@@ -424,6 +424,7 @@ pub(super) async fn require_inputs_at(
     ancestors: &[NodeMutationAncestor],
     before: Option<&NodeAttributes>,
 ) -> Result<NodeMutationBaseline> {
+    let owner = metadata_epoch(route, owner);
     let mut baseline = node_request::revalidate_at(tr, route, owner, request).await?;
     if baseline
         .parent
@@ -464,7 +465,7 @@ impl ManagedCatalog {
             return Err(CatalogError::Invalid("节点发布请求身份无效"));
         }
         let tr = self.db.create_trx()?;
-        let namespace = routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
+        let namespace = node_tasks::metadata_namespace(&tr, serial, route, owner).await?;
         node_tasks::retained(&tr, namespace, epoch).await?;
         node_tasks::task_at(&tr, serial, namespace, epoch, operation).await?;
         at(&tr, namespace, serial, epoch, operation).await

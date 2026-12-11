@@ -16,12 +16,9 @@ pub struct Directory {
     applied: u64,
 }
 
-fn namespace_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, bool)> {
-    let metadata: serde_json::Value =
-        serde_json::from_str(&r.get::<_, String>(1)?).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e))
-        })?;
-    Ok((r.get(0)?, super::files::is_directory(&metadata)))
+struct NodeSummary {
+    length: u64,
+    is_dir: bool,
 }
 
 fn db_err(e: rusqlite::Error) -> TapeError {
@@ -690,79 +687,6 @@ impl Directory {
         Ok(self.lookup(pool_uuid, path)?.filter(|f| !f.deleted))
     }
 
-    /// S3 游标扫描使用主键范围；每行仅投影列举字段，不读取完整扩展属性。
-    pub(crate) fn object_page(
-        &self,
-        pool: &str,
-        prefix: &str,
-        after: &str,
-        limit: usize,
-    ) -> Result<Vec<(String, FileRow)>> {
-        let mut upper = prefix.to_owned();
-        while let Some(ch) = upper.pop() {
-            if ch != char::MAX {
-                let next = if ch == '\u{d7ff}' {
-                    '\u{e000}'
-                } else {
-                    char::from_u32(ch as u32 + 1).unwrap()
-                };
-                upper.push(next);
-                break;
-            }
-        }
-        let mut stmt = self
-            .db
-            .prepare(
-                "SELECT path,barcode,generation,length,sha256,ver_round,ver_seq,
-             json_object(
-               'kind',CASE WHEN json_extract(metadata,'$.kind')='directory' THEN 'directory' ELSE 'file' END,
-               'symlink',CASE WHEN json_type(metadata,'$.symlink')='text' THEN '' ELSE NULL END,
-               'modify_time',CASE WHEN json_type(metadata,'$.modify_time')='text' AND length(json_extract(metadata,'$.modify_time'))<=64 THEN json_extract(metadata,'$.modify_time') ELSE NULL END,
-               'xattrs',json_array(json_object('key',?6,'value',(
-                 SELECT CASE WHEN json_type(attr.value,'$.value')='text' AND length(json_extract(attr.value,'$.value'))<=32 THEN json_extract(attr.value,'$.value') ELSE NULL END
-                 FROM json_each(files.metadata,'$.xattrs') attr
-                 WHERE json_extract(attr.value,'$.key')=?6 LIMIT 1))))
-             FROM files WHERE pool_uuid=?1 AND path>=?2 AND path<?3 AND path>?4
-             AND deleted=0 ORDER BY path LIMIT ?5",
-            )
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map(
-                params![
-                    pool,
-                    prefix,
-                    upper,
-                    after,
-                    limit as i64,
-                    crate::ltfs::index::XATTR_MD5
-                ],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        FileRow {
-                            barcode: r.get(1)?,
-                            generation: r.get::<_, i64>(2)? as u64,
-                            length: r.get::<_, i64>(3)? as u64,
-                            sha256: r.get(4)?,
-                            deleted: false,
-                            version: (r.get::<_, i64>(5)? as u64, r.get::<_, i64>(6)? as u64),
-                            metadata: serde_json::from_str(&r.get::<_, String>(7)?).map_err(
-                                |e| {
-                                    rusqlite::Error::FromSqlConversionFailure(
-                                        7,
-                                        rusqlite::types::Type::Text,
-                                        Box::new(e),
-                                    )
-                                },
-                            )?,
-                        },
-                    ))
-                },
-            )
-            .map_err(db_err)?;
-        rows.collect::<std::result::Result<_, _>>().map_err(db_err)
-    }
-
     /// 路径在目录里的那一行，墓碑也返回。回收用它判断带上的一份是不是已被别处的新版本
     /// （文件或墓碑）取代。
     pub fn lookup(&self, pool_uuid: &str, path: &str) -> Result<Option<FileRow>> {
@@ -786,61 +710,16 @@ impl Directory {
             .map_err(db_err)
     }
 
-    /// 文件准入需要的同名、祖先和后代记录；范围查询利用 (pool_uuid, path) 索引。
-    /// 用二进制范围而不是 LIKE，避免路径里的 % / _ 被当作通配符。
-    pub(crate) fn namespace_nodes(
-        &self,
-        pool_uuid: &str,
-        path: &str,
-    ) -> Result<std::collections::BTreeMap<String, bool>> {
-        let mut stmt = self.db.prepare(
-            "SELECT path, metadata FROM files WHERE pool_uuid = ?1 AND path >= ?2 AND path < ?3 AND deleted = 0",
-        ).map_err(db_err)?;
-        let rows = stmt
-            .query_map(
-                params![pool_uuid, format!("{}/", path), format!("{}0", path)],
-                namespace_row,
-            )
-            .map_err(db_err)?;
-        let mut out = rows
-            .collect::<std::result::Result<std::collections::BTreeMap<_, _>, _>>()
-            .map_err(db_err)?;
-        let mut stmt = self
-            .db
-            .prepare(
-                "SELECT path, metadata FROM files WHERE pool_uuid = ?1 AND path = ?2 AND deleted = 0",
-            )
-            .map_err(db_err)?;
-        let mut ancestor = path;
-        while !ancestor.is_empty() {
-            if let Some(p) = stmt
-                .query_row(params![pool_uuid, ancestor], namespace_row)
-                .optional()
-                .map_err(db_err)?
-            {
-                out.insert(p.0, p.1);
-            }
-            ancestor = ancestor
-                .rsplit_once('/')
-                .map(|(parent, _)| parent)
-                .unwrap_or("");
-        }
-        Ok(out)
-    }
-
-    pub(crate) fn list_nodes(
-        &self,
-        pool_uuid: &str,
-    ) -> Result<Vec<(String, super::files::NodeSummary)>> {
+    fn list_nodes(&self, pool_uuid: &str) -> Result<Vec<(String, NodeSummary)>> {
         self.list_nodes_scoped(pool_uuid, None)
     }
 
     /// `dir` 是规范化的目录路径；同时查询自身以区分空目录、文件和不存在的路径。
-    pub(crate) fn list_nodes_scoped(
+    fn list_nodes_scoped(
         &self,
         pool_uuid: &str,
         dir: Option<&str>,
-    ) -> Result<Vec<(String, super::files::NodeSummary)>> {
+    ) -> Result<Vec<(String, NodeSummary)>> {
         let mut values = vec![pool_uuid.to_owned()];
         let sql = if let Some(dir) = dir {
             // BINARY 排序下 '/' 的后继是 '0'；不用 LIKE，避免 %、_ 被解释为通配符。
@@ -866,7 +745,10 @@ impl Directory {
                     })?;
                 Ok((
                     r.get(0)?,
-                    super::files::NodeSummary::new(r.get::<_, i64>(2)? as u64, &metadata),
+                    NodeSummary {
+                        length: r.get::<_, i64>(2)? as u64,
+                        is_dir: metadata["kind"] == "directory",
+                    },
                 ))
             })
             .map_err(db_err)?;

@@ -411,13 +411,7 @@ impl ManagedCatalog {
                 Box::pin(async move {
                     requests::retry_result(
                         async {
-                            routing::require_runtime_active_owner(
-                                &tr,
-                                parent.serial(),
-                                parent.route,
-                                owner,
-                            )
-                            .await?;
+                            drive_pair::require_execution_at(&tr, parent, owner).await?;
                             let mut group = load_at(&tr, parent, owner)
                                 .await?
                                 .ok_or(CatalogError::Incomplete)?;
@@ -453,13 +447,7 @@ pub(super) async fn require_scope_at(
     tr: &Transaction,
     scope: &OriginalAttemptObservation,
 ) -> Result<()> {
-    routing::require_runtime_active_owner(
-        tr,
-        scope.parent.serial(),
-        scope.parent.route,
-        scope.owner,
-    )
-    .await?;
+    drive_pair::require_execution_at(tr, &scope.parent, scope.owner).await?;
     let group = load_at(tr, &scope.parent, scope.owner)
         .await?
         .ok_or(CatalogError::Incomplete)?;

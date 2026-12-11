@@ -91,7 +91,7 @@ impl ManagedCatalog {
             return Ok(None);
         }
         let tr = self.db.create_trx()?;
-        routing::require_runtime_active_owner(&tr, parent.serial(), parent.route, owner).await?;
+        drive_pair::require_execution_at(&tr, parent, owner).await?;
         parent_at(&tr, parent, owner).await?;
         if layout::at(&tr, parent).await?.as_ref() != Some(expected_layout) {
             return Err(CatalogError::Invalid("回收预检位置提示的原固定布局改变"));
