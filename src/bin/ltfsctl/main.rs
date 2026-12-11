@@ -19,7 +19,7 @@ struct Args {
     /// 节点的客户端接口地址，重复给出
     #[arg(short = 'e', long = "endpoint", required = true)]
     endpoints: Vec<String>,
-    /// 目标带库的真实 changer 序列号；省略时访问默认库
+    /// 带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
     #[arg(short = 'l', long, global = true)]
     library: Option<String>,
     /// 目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择

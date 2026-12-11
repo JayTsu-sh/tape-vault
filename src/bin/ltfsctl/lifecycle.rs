@@ -82,7 +82,7 @@ pub struct Deposit {
 pub struct Intake {
     /// 入库条码；恢复时可从原请求文件读取
     barcode: Option<String>,
-    /// 共享 I/E 所在的物理带库序列号
+    /// 已划分逻辑库时指定物理库序列号，-l 指定目标逻辑库 UUID
     #[arg(long)]
     physical_library: Option<String>,
     /// 本次放入代次，正常放入时取自待认领回执的 door_id
