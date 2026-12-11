@@ -1,3 +1,18 @@
+# 接续更新（2026-12-11，共享 I/E MOVE 同槽换带结清）
+
+- 工作树 `/home/along/atl/tape-rs` 当前开发分支为 `feat/shared-ie-move-reconciliation`，包含原有两笔提交 `03b09af` 和 `4ffdb94`。本地 `main` 与 `origin/main` 均指向 `6f8832d`。现有 `feat/shared-ie-media-move` 工作树保留。
+- 到位回执未落库时，物理库管理员按原交接和 MOVE 命令申请核对。可信网关转发控制器证据，提交时再次比较库存版本、原预约和当前机械手执行权。在同一 FDB 事务结清原 MOVE 和取带，登记同槽新放入介质并释放原机械占用。新带沿用显式认领。证据不足时保留原占用。
+- 仅使用私有 FoundationDB、SimLibrary 和回环服务。验证入口及证据见 [TDD 计划](../shared-ie-move/PLAN.md)，认证对接见 [网关契约](../../docs/reference/shared-ie-gateway.md)。当前身份对 `origin` 只有读权限，已发布至 `fork` 并创建面向上游 `main` 的 [PR #81](https://github.com/JayTsu-sh/tape-vault/pull/81)。
+- 软件验证完成。全仓串行 1181 项通过、189 项默认忽略，隔离联测 36 项通过，格式、全目标全特性编译和 Clippy 通过。现场部署与真实带库验收待后续授权和设备证据。
+
+# 接续更新（2026-12-11，驱动器归槽与证据结清）
+
+- 当前工作树 `/home/along/atl/tape-rs` 的 `main`，基线 `4ffdb94 Implement authenticated shared I/E media workflows`。本轮使用隔离 FoundationDB 与 SimLibrary，部署和真实带库验收由用户后续提供环境。
+- 可信 MOVE 批次按原装载代次、驱动器、介质身份和可信 home 固定驱动器归槽。原凭证在同码换装后失效。后台分别核验 UNLOAD 和 MOVE，跨事务保留原操作 ID。到位后，只有设备确认是原实物时才原子提交库存、原回执及资源释放。机械布局和介质证明使用独立观测键，沿用原库存记录编码。
+- 受控取空后按原核对 ID、门周期、实物身份和最新空槽代次结清。相邻槽开门后的待取恢复使用原交接及一致的逐槽在位代次。旧直出由可信网关转发独立设备证据，核对原命令、原地址和当前完整库存后结清；操作过程中零补发机械命令。新接口见 [可信认证网关契约](../../docs/reference/shared-ie-gateway.md)。
+- 工作区串行套件 1181 通过、189 默认忽略。七项隔离 FDB 和 SimLibrary 回归通过。整库 HA 在与编译并行时遇到格式化阶段超时，单独运行通过。格式、差异检查、全目标全特性编译及 Clippy 通过，Clippy 保留告警。仅停止本轮私有 FDB。未部署或访问真实设备。
+- 验证记录和剩余现场条件见 [TDD 计划](../shared-ie-move/PLAN.md)。本轮日志目录为 `/tmp/tape-shared-ie-finish-46hwHzi7/`。
+
 # 接续更新（2026-12-11，共享 I/E MOVE 软件流程）
 
 - 当前工作树 `/home/along/atl/tape-rs` 的 `main`，上一提交为 `03b09af Implement shared I/E layout and MOVE safeguards`。按用户约定仅使用隔离 FoundationDB 和 SimLibrary。真实站锁能力、门事件链、设备换主和现场上线仍待实验环境。

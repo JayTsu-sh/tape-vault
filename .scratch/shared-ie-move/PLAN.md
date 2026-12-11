@@ -19,21 +19,54 @@
 
 ## 当前进度
 
-- 步骤 1 已接通可信网关布局申请和 `ltfsd --apply-shared-ie-layout-offline`。隔离验证覆盖拒绝配置越权、改参和改库重放、满槽、原交还、原地址布局、盘点期间撤权、原独占声明迁移、原回执重放。布局发布原子更新活动路由格式，旧二进制拒绝使用共享状态。还须补齐布局回退时的显式独占恢复映射、共享授权关联的逻辑库撤销限制，以及历史引用和待处理申请的完整管理。
-- 步骤 2 已接入机械手周期盘点，库存和存储槽在位代次在同一 FDB 事务发布。软件用例覆盖同码返回后旧代次失效、邻槽代次保持、普通盘点不能延用原凭证，以及整库冻结后停止提供可用源证明。客户端准备响应、原凭证落盘、鉴权受理和派发仍待接通。
-- 步骤 3 至 7 继续复用前一轮留存的 FDB 预约与 SimLibrary 互锁基础。步骤 8 等待现场设备和独立授权。软件测试和实机验收各自记录。
-
-红灯、绿灯和最终验证日志位于 `/tmp/tape-shared-ie-tdd-x8UrFgoh/`。
+- 步骤 1 至 5 已接通并在隔离环境验证共享布局、存储槽凭证、出库等槽、受控取放、旧带收回和首次入库。配置迁移保留原布局代次，并支持显式独占恢复。
+- 步骤 6 已接通跨库持久批次，并补齐驱动器装载代次、原 home 和独立驱动器卸载检查点。原凭证在同码重装后失效。
+- 步骤 7 已接通整库清单、原占用隔离、受控取空后的身份结清、相邻槽恢复以及旧直出人工证据结清。出库到位回执前原带被取走时，控制器证据可结清原交接。若同槽已放入新带，同一事务登记独立放入代次。隔离回归覆盖原操作重放、源代次变化、授权撤回、接管和原回执。
+- 步骤 8 等待现场设备及独立授权。真实传输需要验证站锁、锁域、门事件连续性、装载凭证和换主。故障矩阵的现场边界仍待验证。
 
 ## 续做记录
 
 - 可信 Unix 入口已接入批次准备、提交、查询及逐项或整批取消。Rust SDK 和 CLI 使用同一持久准备回执。源在位凭证绑定原操作者、物理库、逻辑库和原介质。出库执行、等槽、到位、解锁及后继任务共用原机械 gate。
 - 共享布局支持显式恢复独占槽。逻辑库删除和存储槽迁移检查共享授权与历史 home。SimLibrary 已接入原任务互锁、按完整锁域授权的一次性门周期、取带、放带、核对取空、原带收回和已核对历史的入库。
 - 已增加整库交还清单申请与取得时隔离。使用清单需要完成原动作和门锁清理。现场仍需验证真实设备的物理互锁、事件连续性与设备执行权切换。
-- 剩余软件验收重点是驱动器装载代次进入新批次、旧版直出未知结果的人工证据结清、核对取空后的最终身份结清，以及完整交还、故障和权限矩阵。共享机型与固件的现场启用始终等待设备证据。
+- 驱动器归槽已接入原批次和受管 UNLOAD/MOVE。准备、受理和发令使用原装载代次与可信 home，换装后的同码介质须签发新凭证。原回执和到位库存同事务保存。
+- 新增受控取空结清和旧版直出证据结清。取空用原实物身份和空槽代次释放原交接。相邻槽仍有原在位代次时，可恢复原等待取带记录。旧直出额外由部署授权服务核对独立设备证据，零补发机械命令。
+- 共享机型与固件的现场启用等待设备证据。真实环境部署与现场验收放在后续阶段。
 
 ## 软件验证
 
 - 存储槽准备和批次提交用例分别先验证了入口缺失时的 404。扩展联测复现入库后立即出库时的凭证发布竞态，修复后在同一事务提交到位库存、存储在位凭证及入库阶段。
 - 最终端到端用例覆盖原请求重放、撤权、取消、同码回位后旧凭证失效、槽满等候、受控取放、旧带和新带入库、原交接收回、同码重插隔离、核对取空，以及携占用清单完成交还和重新取得。运行于独立 FoundationDB 实例和 SimLibrary。
 - 全仓串行测试 1181 项通过、189 项默认忽略。格式、全目标全特性编译、Clippy 和差异检查通过。日志在 `/tmp/tape-shared-ie-complete-uh3YYwz7/`。
+
+
+### 本轮隔离验证
+
+- `reconciliation-red.log` 记录人工结清入口缺失时的 404。`drive-gateway-final.log` 记录归槽已发令而源装载检查阻止回执结清的测试失败。修复后，只有 MOVE 发令前要求原装载代次，到位使用原介质身份。
+- 工作区串行套件 1181 项通过，189 项默认忽略。七项隔离 FDB 和 SimLibrary 回归通过，覆盖认证网关与实际归槽、旧直出三种证据结论、原预约与相邻槽恢复、存储在位代次、逐设备交还、整库 HA 和机械检查点。网关联测最终结果为 `gateway-final-retry.log`，其余结果为 `pickup-*.log`。
+- 日志目录为 `/tmp/tape-shared-ie-finish-46hwHzi7/`。整库 HA 在高负载并行运行时两次遇到已有的格式化阶段超时，单独运行通过。
+- 全目标全特性 `cargo check`、`cargo clippy`、格式及差异检查通过。Clippy 保留仓库已有告警，扩展原执行入口也触发参数数量告警。
+
+
+### 同槽换带与软件故障验证
+
+`unix_gateway_requires_peer_identity_and_current_authorization` 从公开网关提交原请求，使用隔离 FDB 和 SimLibrary。它验证发令后无到位回执的场景中，旧带取走、新带放入、库存更新和原发令证据之间的绑定。红灯在原接口返回 `400 invalid_ie_reconciliation`。绿灯验证证据缺失、库存变更及 FDB 停顿均保留原占用，恢复后并发重放同一回执，旧批次成功且新带有唯一待认领代次，MOVE 计数为 1。
+
+| 软件故障边界 | 验证入口 |
+| --- | --- |
+| 预约提交前后、重复受理、取消、事务冲突 | 可信网关端到端、`physical_slot_keeps_original_reservation_across_conflict_and_lost_continuity`、`library_task_exclusion_is_durable_scoped_and_never_repairs_missing_ownership` |
+| 发令前撤权、原在位或装载失效、旧驱动器直出、换主 | 可信网关端到端、`published_storage_placement_changes_after_same_barcode_leaves_and_returns`、`legacy_drive_export_closes_only_without_a_command_intent` |
+| LOAD、UNLOAD 与机械意图、断链后恢复 | `s3_get_recalls_two_cold_volumes`、`s3_cold_get_recovers_original_move_after_changer_takeover`、`drive_ha_cutover_and_releases_every_device_with_the_original_receipt`、`native_group_reclaim_homes_parked_cartridge_after_lost_unload` |
+| MOVE 成功但回包丢失、拒绝、结果无法确认 | `drive_ha_cutover_and_releases_every_device_with_the_original_receipt`、`media_move_journal_keeps_original_plan_and_gate_until_confirmed`、`physical_slot_keeps_original_reservation_across_conflict_and_lost_continuity` |
+| 设备复位、PR 丢失及迟到回执 | 工作区内 SimLibrary、设备许可和 Raft 协调测试；隔离带库交还与各驱动器回归 |
+| 成功回执提交前后、FDB 不可用及重放 | 可信网关端到端暂停隔离 fdbserver、`s3_put_stops_device_mutations_when_fdb_is_unavailable`、`s3_put_recovers_original_batch_after_lost_s4_reply` |
+| 人工取带观测、同槽换带、相邻槽恢复和数据范围 | 可信网关端到端、`physical_slot_keeps_original_reservation_across_conflict_and_lost_continuity` |
+| 交还、配置迁移或重新取得 | 可信网关端到端、`offline_release_verifies_the_original_device_scope`、`logical_activation_requires_original_release_and_stable_inventory`、`drive_ha_cutover_and_releases_every_device_with_the_original_receipt` |
+
+本轮软件验证使用本机隔离的 FoundationDB 7.3.69 和 SimLibrary。日志目录为 `/tmp/tape-shared-ie-pr-wt9p91gn/`，中断后的验证在 `resumed/`。`replacement-red.log` 保留 400 红灯，`resumed/unix_gateway_requires_peer_identity_and_current_authorization.log` 保留最新暂停注入和并发重试绿灯。
+
+- `cargo test --workspace -- --test-threads=1` 通过 1181 项，189 项默认忽略，失败 0 项。
+- 格式、差异检查、全目标全特性编译及 Clippy 通过。与前轮 Clippy 日志相比消除了 4 处参数数量告警和 1 处可合并条件告警，未增加告警。
+- 隔离联测 36 项通过。主矩阵 23 项覆盖共享 I/E、原搬运检查点、逐驱 HA 和相关 S3 流程。扩展 13 项覆盖回收、原生 CLI、FUSE、复制写入、节点计划和介质初始化。逐项记录见 `resumed/final-isolated-results.tsv`，S3 断链最终结果见 `resumed/lease-s3-outage.log`。
+- 在上游 `6f8832d` 上复现双卷重命名及逐驱回收的夹具超时。修正客户端重试窗口参数顺序，延长模拟回收和受负载影响的测试等待。模拟执行器只授予一次许可，许可期限覆盖整条回收用例的等待预算。隔离节点计划恢复夹具补齐冻结屏障的带库序列号。
+- 三项逐驱回收在各自的 FDB 实例上通过，覆盖原初始化计划、组内容保全和丢失 UNLOAD 回执后的安全归槽。原生 CLI 双卷重命名和本机 FUSE 写入、覆盖、改名、删除也通过。最终串行和静态检查见 `resumed/lease-workspace.log`、`resumed/lease-check.log` 与 `resumed/lease-clippy.log`。
