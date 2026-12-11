@@ -199,6 +199,7 @@ struct LibState {
     ie_placements: Vec<Option<u64>>,
     managed_ie: bool,
     ie_door_cycle: Option<super::transport::IeDoorCycle>,
+    revoked_doors: BTreeMap<uuid::Uuid, [u8; 24]>,
     ie_station_open: bool,
     ie_station_locked: bool,
     ie_lock_operation: Option<uuid::Uuid>,
@@ -455,6 +456,7 @@ impl SimLibrary {
                 ie_placements: vec![Some(0); ie_slots],
                 managed_ie: false,
                 ie_door_cycle: None,
+                revoked_doors: BTreeMap::new(),
                 ie_station_open: false,
                 ie_station_locked: false,
                 ie_lock_operation: None,
@@ -1077,6 +1079,44 @@ impl ScsiTransport for SimTransport {
             .cloned())
     }
 
+    fn ie_door_revision(&self) -> Option<[u8; 24]> {
+        if !matches!(self.target, Target::Changer) {
+            return None;
+        }
+        lock(&self.lib).station_token()
+    }
+
+    fn revoke_unused_ie_door(
+        &self,
+        operation: uuid::Uuid,
+        revision: [u8; 24],
+        holder: crate::scsi::reservation::ReservationKey,
+    ) -> Result<bool> {
+        let mut state = lock(&self.lib);
+        if !matches!(self.target, Target::Changer)
+            || operation.is_nil()
+            || !state.station_holder_matches(self.initiator, holder)
+        {
+            return Err(TapeError::NotReady("模拟开门撤销的执行权无效".into()));
+        }
+        if let Some(saved) = state.revoked_doors.get(&operation) {
+            return Ok(*saved == revision);
+        }
+        if state.ie_station_open
+            || state.ie_station_locked
+            || state.revoked_doors.len() >= 4096
+            || state.station_token() != Some(revision)
+            || state
+                .ie_door_cycle
+                .as_ref()
+                .is_some_and(|cycle| cycle.operation == operation)
+        {
+            return Ok(false);
+        }
+        state.revoked_doors.insert(operation, revision);
+        Ok(true)
+    }
+
     fn open_ie_door(
         &self,
         scope: &[u16],
@@ -1086,6 +1126,7 @@ impl ScsiTransport for SimTransport {
         let mut state = lock(&self.lib);
         if !matches!(self.target, Target::Changer)
             || operation.is_nil()
+            || state.revoked_doors.contains_key(&operation)
             || !state.station_holder_matches(self.initiator, holder)
             || scope.is_empty()
             || scope

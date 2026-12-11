@@ -361,7 +361,7 @@ pub(in crate::managed_catalog) async fn require_readable_at(
     ns: Uuid,
     serial: &str,
 ) -> Result<()> {
-    require_readable_in(tr, ns, serial, false).await
+    require_readable_in(tr, ns, serial, false, false).await
 }
 
 pub(in crate::managed_catalog) async fn require_drive_readable_at(
@@ -369,7 +369,31 @@ pub(in crate::managed_catalog) async fn require_drive_readable_at(
     ns: Uuid,
     serial: &str,
 ) -> Result<()> {
-    require_readable_in(tr, ns, serial, routing::drive_mode_at(tr, serial).await?).await
+    require_readable_in(
+        tr,
+        ns,
+        serial,
+        routing::drive_mode_at(tr, serial).await?,
+        false,
+    )
+    .await
+}
+
+// A successor must fence the old changer before it can settle a shared gate.
+// This exception does not grant admission to any new media work.
+pub(in crate::managed_catalog) async fn require_changer_recovery_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<()> {
+    require_readable_in(
+        tr,
+        ns,
+        serial,
+        routing::drive_mode_at(tr, serial).await?,
+        true,
+    )
+    .await
 }
 
 async fn require_readable_in(
@@ -377,6 +401,7 @@ async fn require_readable_in(
     ns: Uuid,
     serial: &str,
     drive_scope: bool,
+    recovering: bool,
 ) -> Result<()> {
     // Same read version and conflict ranges. Inspect errors in admission order.
     let (media, layout, explicit, automatic) = tokio::join!(
@@ -388,6 +413,15 @@ async fn require_readable_in(
     media?;
     layout?;
     if explicit?.is_some_and(|task| {
+        if drive_scope
+            && recovering
+            && matches!(
+                task["request"]["change"]["kind"].as_str(),
+                Some("shared-ie-export" | "shared-ie-intake" | "shared-ie-door")
+            )
+        {
+            return false;
+        }
         !drive_scope
             || !matches!(
                 task["request"]["change"]["kind"].as_str(),

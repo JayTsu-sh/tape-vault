@@ -138,6 +138,22 @@ pub trait ScsiTransport {
         Ok(None)
     }
 
+    /// Stable across ownership transfer, invalidated by any door movement or loss of evidence.
+    fn ie_door_revision(&self) -> Option<[u8; 24]> {
+        None
+    }
+
+    /// Atomically fence late submissions and prove that this door operation
+    /// never started. Absence of a cycle alone cannot establish this.
+    fn revoke_unused_ie_door(
+        &self,
+        _operation: uuid::Uuid,
+        _revision: [u8; 24],
+        _holder: crate::scsi::reservation::ReservationKey,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     fn open_ie_door(
         &self,
         _scope: &[u16],

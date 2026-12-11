@@ -273,6 +273,25 @@ impl ScsiTransport for GuardedTransport {
         self.inner.ie_door_cycle(operation)
     }
 
+    fn ie_door_revision(&self) -> Option<[u8; 24]> {
+        self.check(&[]).ok()?;
+        self.inner.ie_door_revision()
+    }
+
+    fn revoke_unused_ie_door(
+        &self,
+        operation: uuid::Uuid,
+        revision: [u8; 24],
+        holder: crate::scsi::reservation::ReservationKey,
+    ) -> Result<bool> {
+        self.check(&[])?;
+        let revoked = self
+            .inner
+            .revoke_unused_ie_door(operation, revision, holder)?;
+        self.check(&[])?;
+        Ok(revoked)
+    }
+
     fn open_ie_door(
         &self,
         scope: &[u16],

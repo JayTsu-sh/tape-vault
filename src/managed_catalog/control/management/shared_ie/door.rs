@@ -62,6 +62,8 @@ pub(crate) struct DoorTask {
     pub(crate) barcode: Option<String>,
     pub(crate) target_generation: Option<[u8; 24]>,
     pub(crate) phase: DoorPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) issue_revision: Option<[u8; 24]>,
     result: Option<String>,
 }
 
@@ -363,6 +365,7 @@ async fn plan(
         barcode,
         target_generation,
         phase: DoorPhase::Pending,
+        issue_revision: None,
         result: None,
     })
 }
@@ -476,6 +479,7 @@ impl ManagedCatalog {
         claim: DeviceClaim,
         task: &DoorTask,
         approved: bool,
+        revision: Option<[u8; 24]>,
     ) -> Result<bool> {
         let serial = &task.scope.library_serial;
         self.db
@@ -496,6 +500,7 @@ impl ManagedCatalog {
                                 return Err(CatalogError::OwnerFenced);
                             }
                             next.phase = DoorPhase::Issued;
+                            next.issue_revision = revision;
                             library_observations::invalidate_element_placements(&tr, ns, serial);
                             write(&tr, &native_device::library_gate(ns, serial), &next)?;
                         } else {
@@ -505,6 +510,40 @@ impl ManagedCatalog {
                         }
                         write(&tr, &task_key(serial, task.request.request_id), &next)?;
                         Ok(approved)
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn settle_unused_ie_door(
+        &self,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        task: &DoorTask,
+    ) -> Result<()> {
+        let serial = &task.scope.library_serial;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
+                        require_management_domain(&tr, task.domain).await?;
+                        if task.phase != DoorPhase::Issued
+                            || task.issue_revision.is_none()
+                            || pending_at(&tr, ns, serial).await?.as_ref() != Some(task)
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        let mut next = task.clone();
+                        next.phase = DoorPhase::Refused;
+                        next.result = Some("door_not_opened".into());
+                        write(&tr, &task_key(serial, task.request.request_id), &next)?;
+                        tr.clear(&native_device::library_gate(ns, serial));
+                        Ok(())
                     }
                     .await
                     .map_err(notifications::atomic_error),

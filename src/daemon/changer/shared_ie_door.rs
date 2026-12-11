@@ -22,6 +22,7 @@ impl Worker {
         reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
         match task.phase {
             DoorPhase::Pending => {
+                let revision = device.ie_door_revision();
                 let mut approved = false;
                 if task.started_by(claim)
                     && device.ie_door_scope().as_ref() == Some(&task.scope.ie_slots)
@@ -59,7 +60,13 @@ impl Worker {
                 reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
                 if control
                     .catalog
-                    .issue_ie_door(control.route, claim, &task, approved)
+                    .issue_ie_door(
+                        control.route,
+                        claim,
+                        &task,
+                        approved && device.ie_door_revision() == revision,
+                        revision,
+                    )
                     .await
                     .map_err(catalog)?
                 {
@@ -71,12 +78,26 @@ impl Worker {
                 }
             }
             DoorPhase::Issued => {
-                let Some(cycle) = device
-                    .ie_door_cycle(task.request.request_id)?
-                    .filter(|cycle| !cycle.open)
-                else {
+                let Some(cycle) = device.ie_door_cycle(task.request.request_id)? else {
+                    if let Some(revision) = task.issue_revision
+                        && device.revoke_unused_ie_door(
+                            task.request.request_id,
+                            revision,
+                            claim.reservation(),
+                        )?
+                    {
+                        reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
+                        control
+                            .catalog
+                            .settle_unused_ie_door(control.route, claim, &task)
+                            .await
+                            .map_err(catalog)?;
+                    }
                     return Ok(true);
                 };
+                if cycle.open {
+                    return Ok(true);
+                }
                 if device.ie_door_scope().as_ref() != Some(&task.scope.ie_slots) {
                     return Ok(true);
                 }

@@ -779,6 +779,29 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
     assert_eq!(read["items"][1]["state"], "cancelled");
     assert_eq!(send("POST", "/admin/move-batches", body).await.1, read);
 
+    // Crash after the door intent commits but before controller submission.
+    let lost_id = Uuid::new_v4();
+    let path = format!("/libraries/{serial}/admin/ie-deposits?management_domain={domain}");
+    let (status, lost) = send("POST", &path, json!({"request_id":lost_id})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{lost}");
+    let door_task = catalog
+        .ie_door_work(route, &serial, changer_claim)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        catalog
+            .issue_ie_door(
+                route,
+                changer_claim,
+                &door_task,
+                true,
+                changer.ie_door_revision()
+            )
+            .await
+            .unwrap()
+    );
+
     use crate::daemon::{
         executor::{ExecEvent, ExecRequest},
         net::NodeInput,
@@ -831,6 +854,29 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
     let event = next_event();
     assert!(matches!(event, ExecEvent::Serving { .. }), "{event:?}");
     grant(Phase::Serving);
+    let lost_url = format!(
+        "{}?management_domain={domain}",
+        lost["status_url"].as_str().unwrap()
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, outcome) = send("GET", &lost_url, Value::Null).await;
+        if outcome["state"] == "refused" {
+            assert_eq!(outcome["result"], "door_not_opened");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{outcome}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        sim.changer_as(3)
+            .open_ie_door(
+                &[101],
+                lost_id,
+                DeviceClaim { node: 3, round }.reservation()
+            )
+            .is_err()
+    );
     let deadline = Instant::now() + Duration::from_secs(8);
     while catalog
         .current_storage_placement(&serial, route, "T001L8")

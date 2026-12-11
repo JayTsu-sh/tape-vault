@@ -757,8 +757,10 @@ impl ManagedCatalog {
                     async {
                         let ns = inflight_namespace(&tr, serial, route).await?;
                         if !control::reclaim::drive_pair::has_layout_at(&tr, ns, serial).await? {
-                            control::management::moves::require_drive_readable_at(&tr, ns, serial)
-                                .await?;
+                            control::management::moves::require_changer_recovery_at(
+                                &tr, ns, serial,
+                            )
+                            .await?;
                         }
                         control::management::handoff::drive::require_unsealed(&tr, ns, serial)
                             .await?;
@@ -813,8 +815,10 @@ impl ManagedCatalog {
                     async {
                         let ns = inflight_namespace(&tr, serial, route).await?;
                         if !control::reclaim::drive_pair::has_layout_at(&tr, ns, serial).await? {
-                            control::management::moves::require_drive_readable_at(&tr, ns, serial)
-                                .await?;
+                            control::management::moves::require_changer_recovery_at(
+                                &tr, ns, serial,
+                            )
+                            .await?;
                         }
                         let saved = changer_at(&tr, ns, serial)
                             .await?
