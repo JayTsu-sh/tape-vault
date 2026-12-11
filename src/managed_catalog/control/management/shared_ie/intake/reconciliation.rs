@@ -26,7 +26,7 @@ pub(crate) struct InboundEvidence {
     library_serial: String,
     namespace: Uuid,
     layout: Uuid,
-    logical_library: Uuid,
+    logical_library: Option<Uuid>,
     original_owner: DeviceClaim,
     changer: DeviceClaim,
     observed_at: String,

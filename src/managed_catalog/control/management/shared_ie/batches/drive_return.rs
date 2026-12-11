@@ -10,8 +10,8 @@ use crate::scsi::transport::DriveMountGeneration;
 #[serde(deny_unknown_fields)]
 pub(super) struct DriveReturn {
     namespace: Uuid,
-    logical_library: Uuid,
-    logical_revision: u64,
+    logical_library: Option<Uuid>,
+    logical_revision: Option<u64>,
     mount: DriveMountProof,
     pub(super) plan: MovePlan,
     assignment: Option<Value>,
@@ -127,17 +127,17 @@ pub(super) async fn resolve(
     else {
         return Ok(None);
     };
-    let Some((logical, revision)) =
-        logical_libraries::drive_library_at(tr, ns, serial, &mount.drive).await?
-    else {
+    let owner = logical_libraries::drive_library_at(tr, ns, serial, &mount.drive).await?;
+    let (logical, revision) = owner.unzip();
+    if owner.is_none() && logical_libraries::logical_business_enabled_at(tr, serial).await? {
         return Ok(None);
     };
-    if logical_filter.is_some_and(|expected| expected != logical) {
+    if logical_filter.is_some_and(|expected| Some(expected) != logical) {
         return Ok(None);
     }
     let scope = Some(MoveBatchScope {
         library_serial: serial.to_owned(),
-        logical_library: Some(logical),
+        logical_library: logical,
     });
     if assignment
         .as_ref()
@@ -177,8 +177,7 @@ pub(super) async fn resolve(
             .as_ref()
             .is_some_and(|plan| plan.home_address != Some(home) || plan.map != mount.map)
         || native.is_some_and(|address| address != home)
-        || logical_libraries::storage_library_at(tr, ns, serial, home).await?
-            != Some((logical, revision))
+        || logical_libraries::storage_library_at(tr, ns, serial, home).await? != owner
     {
         return Ok(Some(ResolvedSource::rejection(scope, "home_unverified")));
     }
@@ -252,7 +251,7 @@ pub(super) async fn still_bound(
         serial,
         &path.plan.barcode,
         request,
-        Some(path.logical_library),
+        path.logical_library,
     )
     .await?;
     Ok(found

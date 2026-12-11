@@ -42,6 +42,8 @@
 }
 ```
 
+未启用逻辑库时，每个共享槽使用空的 `logical_libraries` 数组，历史清单的 `logical_library` 为 `null`，授权范围仅限原物理库。启用逻辑库后，每槽必须列出至少一个已登记的逻辑库 UUID。发布时在同一事务核对划分状态。
+
 成功返回 HTTP 202 和原 `operation`、`release`、`namespace` 及 `awaiting_offline_inventory` 状态。原操作者以同一参数重试取得同一受理回执。修改原参数、改投其他物理库或预期布局代次已改变时返回 409。受理保持当前生效布局，离线确认空槽和原交还后才能发布新布局。
 
 已完成原整库交还并停止各 LTFS 服务和外部设备访问后，使用 `ltfsd --apply-shared-ie-layout-offline SERIAL`，同时传入 `--handoff-namespace`、`--shared-ie-layout-operation`、`--shared-ie-layout-authorization` 和 `--confirm-layout-commands-drained`。该模式沿用离线交还的进程锁、同伴离线检查、FDB 配置及多库设备配置。授权配置文件沿用本页的网关 JSON 格式。授权服务仍需可用，离线命令会在盘点前和提交前询问原操作者的当前权限。
@@ -50,7 +52,7 @@
 
 ## 恢复独占 I/E 槽
 
-从共享布局移除地址时，在原离线申请中加入 `exclusive_restore`，键为被移除的物理地址，值为恢复独占分配的逻辑库 UUID。映射须覆盖本次移除的全部槽。全部移除时传入空的 `slots`，新的布局代次仍作为后续配置的比较依据。共享授权、恢复独占索引和逻辑库修订号在同一事务提交。活动共享预约仍会阻止整库交还和布局切换。
+未划分逻辑库的物理库移除地址时不传 `exclusive_restore`。已划分逻辑库的物理库从共享布局移除地址时，在原离线申请中加入 `exclusive_restore`，键为被移除的物理地址，值为恢复独占分配的逻辑库 UUID。映射须覆盖本次移除的全部槽。全部移除时传入空的 `slots`，新的布局代次仍作为后续配置的比较依据。共享授权、恢复独占索引和逻辑库修订号在同一事务提交。活动共享预约仍会阻止整库交还和布局切换。
 
 ## 认证批量 MOVE
 
@@ -72,7 +74,11 @@ CLI 的 `--management-domain UUID` 选择认证批次接口，`-e` 使用部署�
 - `POST /libraries/{serial}/admin/tapes/{barcode}/intake` 接收 `request_id`、`logical_library` 和 `deposit_generation`。正常放入使用已确认 `pending_claim` 的 `door_id`，同槽换带使用核对回执中的新放入代次。缺少代次返回 400，代次失效返回 409，均不认领。已知旧带只回原逻辑库的可信 home。首次入库要求离线布局申请已提供 `history_manifest`，每项包含 `barcode`、`logical_library` 和 `home`。清单须覆盖库外已知归属，空数组表示经审核没有这类历史。服务同时登记盘点确认的库内介质。首次入库选用无既有 home 的空槽，保留未分池状态。
 - `POST /libraries/{serial}/admin/tapes/{barcode}/return` 按 `request_id`、`logical_library` 和 `handoff_generation` 收回仍在共享槽的原交接。入库与收回均可通过 `GET /libraries/{serial}/admin/ie-intakes/{operation}` 查询。
 
-CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape intake`，指定 `--management-domain`、认证网关和原 `--request FILE`。首次提交入库使用 `-l UUID --physical-library SERIAL --deposit-generation UUID`。SDK 的 `request_intake` 最后一个参数为该放入代次。原文件缺少代次时须先查原操作，确认未受理并重新核实实物后才能创建新请求。已有共享槽交接可用 `tape move -L homeslot` 走批次，或附 `--handoff-generation` 固定单盘原交接。
+未划分逻辑库的物理库在 intake 和 return 请求中用 `physical_library` 指定路径中的原序列号，省略 `logical_library`。已划分时只传 `logical_library`。获授权的 SDK 调用者在前一种情况下向 `request_intake` 或 `return_shared_move_home` 传 `None`，CLI 入库使用 `-l SERIAL --deposit-generation UUID`。
+
+CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape intake`，指定 `--management-domain`、认证网关和原 `--request FILE`。已划分逻辑库时首次提交入库使用 `-l UUID --physical-library SERIAL --deposit-generation UUID`。SDK 的 `request_intake` 最后一个参数为该放入代次。原文件缺少代次时须先查原操作，确认未受理并重新核实实物后才能创建新请求。已有共享槽交接可用 `tape move -L homeslot` 走批次，或附 `--handoff-generation` 固定单盘原交接。
+
+首次入库缺少可分配的存储槽时，返回 `waiting_resource` 和空目标，按放入槽独占认领，每个物理库最多 256 个入库等待项，期限为 900 秒。执行者恢复时先检查期限，过期项标记为 `expired` 并释放认领，保留原放入记录。原认领不占机械手。用 `POST /libraries/{serial}/admin/ie-intakes/{operation}/cancel?management_domain={uuid}` 取消仍在等待的认领。原操作者须同时具有 `intake` 和 `cancel_intake`，两者均按原物理库和目标逻辑库授权。CLI 使用 `tape intake --request FILE --cancel`，SDK 使用 `cancel_ie_intake`。取消与选定目标在同一认领记录上互斥。已选择目标时返回 409，不释放在途资源。
 
 首次入库还需要授权服务处理 `attest_new_ie_medium`。受理前和锁站后各查一次，唯一的 scope 包含 `library_serial`、`logical_library`、`request_id`、`barcode`、`deposit_generation` 和 `media_identity`。仅当独立的发放和交接记录能证明该实物的标签来源、发放范围内标签未复用、无其他历史归属或换标争议时才允许。FDB 记录实物 UUID 与物理库、条码的双向绑定。遇到冲突时停止，不自动改绑。授权服务必须先支持此动作。
 

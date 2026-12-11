@@ -268,6 +268,10 @@ fn router(ctx: Arc<Context>) -> Router {
             get(intake_status),
         )
         .route(
+            "/libraries/{serial}/admin/ie-intakes/{operation}/cancel",
+            post(intake_status),
+        )
+        .route(
             "/libraries/{serial}/admin/shared-ie/handoff-manifests",
             post(prepare_handoff_manifest),
         )
@@ -981,7 +985,7 @@ async fn request_ie_inbound(
         &ctx.config,
         principal,
         intake.action(),
-        std::slice::from_ref(&intake.scope),
+        std::slice::from_ref(intake.scope()),
     )
     .await
     {
@@ -1033,11 +1037,27 @@ async fn intake_status(
         &ctx.config,
         principal,
         intake.action(),
-        std::slice::from_ref(&intake.scope),
+        std::slice::from_ref(intake.scope()),
     )
     .await
     {
         return error(status, code);
+    }
+    if request.method() == axum::http::Method::POST {
+        if let Err((status, code)) = authorize_scopes(
+            &ctx.config,
+            principal,
+            "cancel_intake",
+            std::slice::from_ref(intake.scope()),
+        )
+        .await
+        {
+            return error(status, code);
+        }
+        return match ctx.catalog.cancel_intake_claim(route, &intake).await {
+            Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
+            Err(failure) => door_error(failure),
+        };
     }
     super::json_reply(StatusCode::OK, intake.receipt())
 }

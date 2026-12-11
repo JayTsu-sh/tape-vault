@@ -202,7 +202,8 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
                     && scope["plan"]["barcode"] == "T004L8"
                     && scope["logical_library"] == json!(logical)
                     && scope["media_identity"].is_string()
-                    && scope["request"]["evidence_id"] == json!(operator);
+                    && ((scope["request"]["outcome"]=="inbound_arrived" && scope["request"]["evidence_id"] == json!(operator))
+                    || (scope["request"]["outcome"]=="inbound_not_executed" && scope["request"]["evidence_id"]==json!(logical)));
                 return crate::daemon::http::json_reply(StatusCode::OK,json!({"version":1,"check_id":request["check_id"],"allow":allow}));
             }
             if request["action"] == "attest_new_ie_medium" {
@@ -238,7 +239,7 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
                 return crate::daemon::http::json_reply(StatusCode::OK,
                     json!({"version":1,"check_id":request["check_id"],"allow":allow}));
             }
-            assert!(matches!(request["action"].as_str(), Some("inspect_shared_ie" | "configure_shared_ie" | "move" | "query_move" | "cancel_move" | "pickup" | "deposit" | "intake" | "handoff_shared_ie" | "inspect_remove" | "reconcile_shared_ie")));
+            assert!(matches!(request["action"].as_str(), Some("inspect_shared_ie" | "configure_shared_ie" | "move" | "query_move" | "cancel_move" | "pickup" | "deposit" | "intake" | "cancel_intake" | "handoff_shared_ie" | "inspect_remove" | "reconcile_shared_ie")));
             assert!(request["scopes"] == json!([{"library_serial":expected_serial}])
                 || request["scopes"] == json!([{"library_serial":expected_other}])
                 || request["scopes"] == json!([{"library_serial":expected_serial,"logical_library":logical}])
@@ -1986,6 +1987,135 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
             .filter(|&&op| op == crate::scsi::cdb::opcode::MOVE_MEDIUM)
             .count(),
         1
+    );
+
+    // Lost lock after an inbound MOVE. A matching barcode alone must not settle it.
+    let inbound_path =
+        format!("/libraries/{serial}/admin/tapes/T004L8/intake?management_domain={domain}");
+    sim.insert_cartridge(SimCartridge::blank("BLOCKER", 1 << 20), 3)
+        .unwrap();
+    publish_replacement().await;
+    let waiting = json!({"request_id":Uuid::new_v4(),"logical_library":logical,"deposit_generation":receipt["deposit_generation"]});
+    let (status, queued) = send("POST", &inbound_path, waiting.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    assert_eq!(queued["execution"]["phase"], "waiting_resource");
+    assert!(queued["target"].is_null());
+    let mut competing = waiting.clone();
+    competing["request_id"] = json!(Uuid::new_v4());
+    assert_eq!(
+        send("POST", &inbound_path, competing.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    let cancel = format!(
+        "{}/cancel?management_domain={domain}",
+        queued["status_url"].as_str().unwrap()
+    );
+    let (status, cancelled) = send("POST", &cancel, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["execution"]["phase"], "cancelled");
+    assert_eq!(
+        send("POST", &inbound_path, competing.clone()).await.0,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(send("POST", &cancel, Value::Null).await.1, cancelled);
+    assert!(
+        catalog
+            .ie_intake_work(route, &serial, claim)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    robot
+        .move_medium_once(map.storage_start + 3, map.dt_start)
+        .unwrap();
+    publish_replacement().await;
+    let inbound_id = Uuid::parse_str(competing["request_id"].as_str().unwrap()).unwrap();
+    let inbound = json!({"request_id":inbound_id,"logical_library":logical,"deposit_generation":receipt["deposit_generation"]});
+    let (status, started) = send("POST", &inbound_path, inbound.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let task = catalog
+        .ie_intake_work(route, &serial, claim)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.request.request_id, inbound_id);
+    let home = task.plan.destination.address;
+    let token = device
+        .acquire_ie_lock(address, inbound_id, claim.reservation())
+        .unwrap();
+    let before = SharedIeObservation::capture(&device, address, home).unwrap();
+    let command = Uuid::new_v4();
+    assert!(
+        catalog
+            .begin_ie_intake_move(route, claim, &task, &before, command)
+            .await
+            .unwrap()
+    );
+    device
+        .release_ie_lock(address, inbound_id, token, claim.reservation())
+        .unwrap();
+    publish_replacement().await;
+    let unissued = json!({"request_id":Uuid::new_v4(),"operation":inbound_id,"original_generation":receipt["deposit_generation"],"command":command,"evidence_id":logical,"outcome":"inbound_not_executed"});
+    let (status, not_executed) = send("POST", &reconciliation_path, unissued.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{not_executed}");
+    assert_eq!(not_executed["execution"]["phase"], "refused");
+    let inbound_id = Uuid::new_v4();
+    let inbound = json!({"request_id":inbound_id,"logical_library":logical,"deposit_generation":receipt["deposit_generation"]});
+    let (status, started) = send("POST", &inbound_path, inbound.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let task = catalog
+        .ie_intake_work(route, &serial, claim)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.request.request_id, inbound_id);
+    let home = task.plan.destination.address;
+    let token = device
+        .acquire_ie_lock(address, inbound_id, claim.reservation())
+        .unwrap();
+    let before = SharedIeObservation::capture(&device, address, home).unwrap();
+    let command = Uuid::new_v4();
+    assert!(
+        catalog
+            .begin_ie_intake_move(route, claim, &task, &before, command)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        send("POST", &reconciliation_path, unissued).await.1,
+        not_executed
+    );
+    robot.move_medium_once(address, home).unwrap();
+    device
+        .release_ie_lock(address, inbound_id, token, claim.reservation())
+        .unwrap();
+    let mut input = json!({"request_id":Uuid::new_v4(),"operation":inbound_id,"original_generation":receipt["deposit_generation"],"command":command,"evidence_id":Uuid::new_v4(),"outcome":"inbound_arrived"});
+    let original = sim.cartridge("T004L8").unwrap();
+    assert!(sim.with_cartridge_mut("T004L8", |t| *t = SimCartridge::blank("T004L8", 1 << 20)));
+    publish_replacement().await;
+    assert_eq!(
+        send("POST", &reconciliation_path, input.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    assert!(sim.with_cartridge_mut("T004L8", |t| *t = original));
+    publish_replacement().await;
+    assert_eq!(
+        send("POST", &reconciliation_path, input.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    input["evidence_id"] = json!(operator);
+    let (status, settled) = send("POST", &reconciliation_path, input.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{settled}");
+    assert_eq!(settled["execution"]["phase"], "succeeded");
+    assert_eq!(send("POST", &reconciliation_path, input).await.1, settled);
+    assert_eq!(send("POST", &inbound_path, inbound).await.1, settled);
+    assert_eq!(
+        device
+            .command_log()
+            .iter()
+            .filter(|&&op| op == crate::scsi::cdb::opcode::MOVE_MEDIUM)
+            .count(),
+        3
     );
 
     let last_auth_count = requests.load(Ordering::SeqCst);

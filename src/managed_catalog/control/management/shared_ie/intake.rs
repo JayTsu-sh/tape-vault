@@ -6,7 +6,9 @@ use crate::scsi::transport::IeLockState;
 #[serde(deny_unknown_fields)]
 pub(crate) struct IntakeRequest {
     pub(crate) request_id: Uuid,
-    pub(crate) logical_library: Uuid,
+    pub(crate) logical_library: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) physical_library: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) handoff_generation: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,7 +83,7 @@ impl IntakeTask {
         let id = self.request.request_id;
         json!({"operation":id,"deposit_generation":self.deposit,
             "source":self.plan.source.address,"target":self.plan.destination.address,
-            "barcode":self.plan.barcode,"logical_library":self.request.logical_library,
+            "barcode":self.plan.barcode,"physical_library":serial,"logical_library":self.request.logical_library,
             "execution":self.phase,"status_url":format!("/libraries/{serial}/admin/ie-intakes/{id}")})
     }
 }
@@ -148,6 +150,9 @@ pub(in crate::managed_catalog::control) async fn intake_gate_at(
             "barcode":task.plan.barcode,"pool":task.assignment.map(|value| value["pool"].clone())}}})))
 }
 
+mod waiting;
+use waiting::{Admission, ClaimPhase, Waiting};
+
 pub(super) async fn plan(
     tr: &Transaction,
     ns: Uuid,
@@ -157,7 +162,23 @@ pub(super) async fn plan(
     barcode: &str,
     request: &IntakeRequest,
 ) -> Result<IntakeTask> {
+    match candidate(tr, ns, serial, domain, principal, barcode, request).await? {
+        Admission::Task(task) => Ok(*task),
+        Admission::Claim(_) => Err(CatalogError::PoolBusy),
+    }
+}
+
+async fn candidate(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    domain: Uuid,
+    principal: Uuid,
+    barcode: &str,
+    request: &IntakeRequest,
+) -> Result<Admission> {
     handoff::drive::require_admitting(tr, ns, serial).await?;
+    logical_libraries::require_business_scope_at(tr, ns, serial, request.logical_library).await?;
     let inventory = library_observations::current_ie_inventory_at(tr, ns, serial)
         .await?
         .ok_or(CatalogError::Incomplete)?;
@@ -172,7 +193,7 @@ pub(super) async fn plan(
     if !layout
         .slots
         .get(&source)
-        .is_some_and(|slot| slot.libraries.contains(&request.logical_library))
+        .is_some_and(|slot| slot.permits(request.logical_library))
     {
         return Err(CatalogError::Invalid("I/E 槽与目标逻辑库授权不符"));
     }
@@ -212,6 +233,11 @@ pub(super) async fn plan(
             deposit.media_identity,
         )
     };
+    if library_observations::current_ie_generation_at(tr, ns, serial, source, Some(barcode)).await?
+        != Some(placement)
+    {
+        return Err(CatalogError::Invalid("原 I/E 在位代次已变化或不可验证"));
+    }
     let identity = identity
         .filter(|id| !id.is_nil())
         .ok_or(CatalogError::Incomplete)?;
@@ -225,6 +251,10 @@ pub(super) async fn plan(
     if first_intake && request.handoff_generation.is_some() {
         return Err(CatalogError::Corrupt("共享收回缺少原 home 证明"));
     }
+    let scope = MoveBatchScope {
+        library_serial: serial.to_owned(),
+        logical_library: request.logical_library,
+    };
     let (home, map) =
         match known {
             Some(known) => known,
@@ -235,7 +265,7 @@ pub(super) async fn plan(
                 let map = history::coverage_geometry(tr, ns, serial).await?.ok_or(
                     CatalogError::Invalid("介质历史覆盖未验证，需要先核对原归属"),
                 )?;
-                let address = select_unclaimed_home(
+                let Some(address) = select_unclaimed_home(
                     tr,
                     ns,
                     serial,
@@ -243,7 +273,24 @@ pub(super) async fn plan(
                     &map,
                     &inventory.occupied_storage,
                 )
-                .await?;
+                .await?
+                else {
+                    return Ok(Admission::Claim(Box::new(Waiting {
+                        request: request.clone(),
+                        principal,
+                        domain,
+                        namespace: ns,
+                        scope,
+                        layout: layout.generation,
+                        source,
+                        generation,
+                        placement,
+                        identity,
+                        barcode: barcode.to_owned(),
+                        deadline: 0,
+                        phase: ClaimPhase::WaitingResource,
+                    })));
+                };
                 (address, map)
             }
         };
@@ -252,7 +299,8 @@ pub(super) async fn plan(
     }
     if logical_libraries::storage_library_at(tr, ns, serial, home)
         .await?
-        .is_none_or(|(logical, _)| logical != request.logical_library)
+        .map(|(logical, _)| logical)
+        != request.logical_library
     {
         return Err(CatalogError::Invalid("原 home 已不属于目标逻辑带库"));
     }
@@ -265,7 +313,7 @@ pub(super) async fn plan(
             ns,
             serial,
             assigned.pool_id,
-            Some(request.logical_library),
+            request.logical_library,
         )
         .await?;
     }
@@ -287,13 +335,10 @@ pub(super) async fn plan(
         home_address: Some(home),
     };
     move_plan.validate()?;
-    Ok(IntakeTask {
+    Ok(Admission::Task(Box::new(IntakeTask {
         version: 4,
         request: request.clone(),
-        scope: MoveBatchScope {
-            library_serial: serial.to_owned(),
-            logical_library: Some(request.logical_library),
-        },
+        scope,
         principal,
         plan: move_plan,
         placement,
@@ -308,17 +353,17 @@ pub(super) async fn plan(
         media_identity: Some(identity),
         cancel_requested: false,
         batch: None,
-    })
+    })))
 }
 
 async fn select_unclaimed_home(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
-    logical: Uuid,
+    logical: Option<Uuid>,
     map: &ElementAddressMap,
     occupied: &BTreeSet<u16>,
-) -> Result<u16> {
+) -> Result<Option<u16>> {
     let mut candidates = Vec::new();
     for offset in 0..map.storage_count {
         let address = map
@@ -328,7 +373,8 @@ async fn select_unclaimed_home(
         if !occupied.contains(&address)
             && logical_libraries::storage_library_at(tr, ns, serial, address)
                 .await?
-                .is_some_and(|(owner, _)| owner == logical)
+                .map(|(owner, _)| owner)
+                == logical
             && !history::uses_storage_at(tr, serial, &[address]).await?
         {
             candidates.push(address);
@@ -340,10 +386,9 @@ async fn select_unclaimed_home(
         .chain(moves::home_claims_in(tr, ns, serial, &candidates).await?)
         .map(|(address, _)| address)
         .collect();
-    candidates
+    Ok(candidates
         .into_iter()
-        .find(|address| !claims.contains(address))
-        .ok_or(CatalogError::PoolBusy)
+        .find(|address| !claims.contains(address)))
 }
 
 impl ManagedCatalog {
@@ -355,10 +400,14 @@ impl ManagedCatalog {
         principal: Uuid,
         barcode: &str,
         request: &IntakeRequest,
-    ) -> Result<IntakeTask> {
+    ) -> Result<Admission> {
         validate_barcode(barcode)?;
         if request.request_id.is_nil()
-            || request.logical_library.is_nil()
+            || request.logical_library.is_some_and(|id| id.is_nil())
+            || match request.logical_library {
+                Some(_) => request.physical_library.is_some(),
+                None => request.physical_library.as_deref() != Some(serial),
+            }
             || request
                 .handoff_generation
                 .is_some_and(|id| id.is_nil() || id == request.request_id)
@@ -376,16 +425,30 @@ impl ManagedCatalog {
             {
                 return Err(CatalogError::IdempotencyMismatch);
             }
-            return Ok(task);
+            return Ok(Admission::Task(Box::new(task)));
         }
-        plan(&tr, ns, serial, domain, principal, barcode, request).await
+        if let Some(saved) = waiting::current(&tr, ns, serial, request.request_id).await? {
+            if saved.principal != principal
+                || saved.domain != domain
+                || saved.request != *request
+                || saved.barcode != barcode
+            {
+                return Err(CatalogError::IdempotencyMismatch);
+            }
+            return Ok(Admission::Claim(Box::new(saved)));
+        }
+        candidate(&tr, ns, serial, domain, principal, barcode, request).await
     }
 
     pub(crate) async fn request_ie_intake(
         &self,
         route: ActiveLibraryRoute,
-        task: &IntakeTask,
+        admission: &Admission,
     ) -> Result<Value> {
+        let task = match admission {
+            Admission::Claim(wait) => return self.request_claim(route, wait).await,
+            Admission::Task(task) => task.as_ref(),
+        };
         let serial = &task.scope.library_serial;
         self.db
             .run(|tr, _| async move {
@@ -405,6 +468,13 @@ impl ManagedCatalog {
                             }
                             return Ok(saved.receipt());
                         }
+                        if waiting::current(&tr, ns, serial, task.request.request_id)
+                            .await?
+                            .is_some()
+                        {
+                            return Err(CatalogError::IdempotencyMismatch);
+                        }
+                        waiting::require_free(&tr, serial, task.plan.source.address).await?;
                         if plan(
                             &tr,
                             ns,
@@ -455,13 +525,19 @@ impl ManagedCatalog {
         domain: Uuid,
         principal: Uuid,
         operation: Uuid,
-    ) -> Result<Option<IntakeTask>> {
+    ) -> Result<Option<Admission>> {
         let tr = self.db.create_trx()?;
         require_management_domain(&tr, domain).await?;
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
-        Ok(task_at(&tr, ns, serial, operation)
+        if let Some(task) = task_at(&tr, ns, serial, operation).await? {
+            return Ok((task.principal == principal && task.domain == domain)
+                .then(|| Admission::Task(Box::new(task))));
+        }
+        Ok(waiting::current(&tr, ns, serial, operation)
             .await?
-            .filter(|task| task.principal == principal))
+            .filter(|wait| wait.principal == principal && wait.domain == domain)
+            .map(Box::new)
+            .map(Admission::Claim))
     }
 
     pub(crate) async fn ie_intake_work(
@@ -473,7 +549,13 @@ impl ManagedCatalog {
         let tr = self.db.create_trx()?;
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
         let Some(task) = pending_at(&tr, ns, serial).await? else {
+            let waiting = read_page(&tr, &physical_key(serial, 0x04, &[]), None, 1, false).await?;
             drop(tr);
+            if !waiting.items.is_empty()
+                && let Some(task) = self.arm_claim(route, serial, claim).await?
+            {
+                return Ok(Some(task));
+            }
             return self.try_arm_queued_return(route, serial, claim).await;
         };
         require_management_domain(&tr, task.domain).await?;
@@ -703,7 +785,8 @@ async fn commit_arrival(tr: &Transaction, ns: Uuid, serial: &str, task: &IntakeT
     let known = history::verified_home(tr, ns, serial, &task.plan.barcode, logical).await?;
     if logical_libraries::storage_library_at(tr, ns, serial, home)
         .await?
-        .is_none_or(|(id, _)| id != logical)
+        .map(|(id, _)| id)
+        != logical
         || ManagedCatalog::verified_assignment(tr, serial, &task.plan.barcode)
             .await?
             .as_ref()

@@ -94,6 +94,11 @@ async fn layout_for_application(
     let removed = current
         .iter()
         .flat_map(|layout| layout.slots.keys().copied())
+        .filter(|address| {
+            current
+                .as_ref()
+                .is_some_and(|layout| !layout.slots[address].libraries.is_empty())
+        })
         .filter(|address| !intent.slots.iter().any(|slot| slot.address == *address))
         .collect::<BTreeSet<_>>();
     if !removed
@@ -116,7 +121,9 @@ impl SharedIeLayoutIntent {
             || self.release == self.operation
             || self.exclusive_restore.len() > 256
             || self.exclusive_restore.values().any(Uuid::is_nil)
-            || self.slots.is_empty() && self.exclusive_restore.is_empty()
+            || self.slots.is_empty()
+                && self.exclusive_restore.is_empty()
+                && self.expected_generation.is_none()
             || self
                 .expected_generation
                 .is_some_and(|id| id.is_nil() || id == self.operation)
@@ -276,7 +283,11 @@ impl ManagedCatalog {
                 {
                     return Err(CatalogError::OwnerFenced);
                 }
-                layout_for_application(&tr, serial, intent).await?;
+                if let Some(previous)=layout_for_application(&tr, serial, intent).await? {
+                    for address in previous.slots.keys() {
+                        if door::quarantine_case_at(&tr,serial,*address).await?.is_some() {return Err(CatalogError::PoolBusy);}
+                    }
+                }
                 handoff::require_drained_at(&tr, ns, serial).await?;
                 if !blocking_exports_at(&tr, serial).await?.is_empty()
                     || !blocking_deposits_at(&tr, serial).await?.is_empty()
@@ -285,6 +296,10 @@ impl ManagedCatalog {
                 }
                 logical_libraries::require_shared_ie_original_layout(&tr, ns, serial, proof.geometry()).await?;
                 let layout = intent.layout();
+                let partitioned=logical_libraries::logical_business_enabled_at(&tr,serial).await?;
+                if layout.slots.values().any(|slot|slot.libraries.is_empty()==partitioned) || !partitioned && !intent.exclusive_restore.is_empty() {
+                    return Err(CatalogError::Invalid("共享槽的逻辑库授权与物理库划分状态不符"));
+                }
                 let libraries: BTreeSet<_> = layout.slots.values().flat_map(|slot| slot.libraries.iter().copied()).collect();
                 for library in libraries {
                     logical_libraries::require_library_at(&tr, ns, serial, library).await?;

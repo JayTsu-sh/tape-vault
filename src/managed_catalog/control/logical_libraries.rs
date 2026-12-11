@@ -46,7 +46,7 @@ fn by_name(mut key: Vec<u8>, name: &str) -> Vec<u8> {
     key
 }
 
-async fn logical_business_enabled_at(tr: &Transaction, serial: &str) -> Result<bool> {
+pub(super) async fn logical_business_enabled_at(tr: &Transaction, serial: &str) -> Result<bool> {
     let route = tr
         .get(&routing::active_key(serial), false)
         .await?

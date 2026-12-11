@@ -70,11 +70,15 @@ impl FdbClient {
         domain: Uuid,
         serial: &str,
         barcode: &str,
-        logical: Uuid,
+        logical: impl Into<Option<Uuid>>,
         request: Uuid,
         generation: Uuid,
     ) -> Result<Value> {
-        if !valid_management_barcode(barcode) || logical.is_nil() || generation.is_nil() {
+        let logical = logical.into();
+        if !valid_management_barcode(barcode)
+            || logical.is_some_and(|id| id.is_nil())
+            || generation.is_nil()
+        {
             return Err(invalid("共享入库条码、逻辑库或放入代次无效"));
         }
         let barcode = crate::client::encode_query(barcode);
@@ -83,7 +87,10 @@ impl FdbClient {
             serial,
             &format!("tapes/{barcode}/intake"),
             request,
-            Some(json!({"request_id":request,"logical_library":logical,"deposit_generation":generation})),
+            Some(match logical {
+                Some(id)=>json!({"request_id":request,"logical_library":id,"deposit_generation":generation}),
+                None=>json!({"request_id":request,"physical_library":serial,"deposit_generation":generation}),
+            }),
             "operation",
         )?;
         if receipt["deposit_generation"] != json!(generation) {
@@ -97,16 +104,35 @@ impl FdbClient {
         domain: Uuid,
         serial: &str,
         barcode: &str,
-        logical: Uuid,
+        logical: impl Into<Option<Uuid>>,
         request: Uuid,
         generation: Uuid,
     ) -> Result<Value> {
-        if !valid_management_barcode(barcode) || logical.is_nil() || generation.is_nil() {
+        let logical = logical.into();
+        if !valid_management_barcode(barcode)
+            || logical.is_some_and(|id| id.is_nil())
+            || generation.is_nil()
+        {
             return Err(invalid("共享收回的条码、逻辑库或原交接代次无效"));
         }
         let barcode = crate::client::encode_query(barcode);
         self.shared_ie_request(domain,serial,&format!("tapes/{barcode}/return"),request,
-            Some(json!({"request_id":request,"logical_library":logical,"handoff_generation":generation})),"operation")
+            Some(match logical {
+                Some(id)=>json!({"request_id":request,"logical_library":id,"handoff_generation":generation}),
+                None=>json!({"request_id":request,"physical_library":serial,"handoff_generation":generation}),
+            }),"operation")
+    }
+
+    /// Cancel a claim that is still waiting for storage, using the original operation ID.
+    pub fn cancel_ie_intake(&self, domain: Uuid, serial: &str, operation: Uuid) -> Result<Value> {
+        self.shared_ie_request(
+            domain,
+            serial,
+            &format!("ie-intakes/{operation}/cancel"),
+            operation,
+            Some(json!({})),
+            "operation",
+        )
     }
 
     pub fn get_ie_intake(&self, domain: Uuid, serial: &str, operation: Uuid) -> Result<Value> {
@@ -166,7 +192,11 @@ impl FdbClient {
                 }
                 _ => error,
             })?;
-        let expected = if body.is_some() { 202 } else { 200 };
+        let expected = if body.is_some() && !path.ends_with("/cancel") {
+            202
+        } else {
+            200
+        };
         if reply.status != expected {
             return if reply.status == 404 {
                 Err(ClientError::NotFound)

@@ -25,7 +25,7 @@ pub(crate) struct ExportPickupReconciliation {
 pub(crate) struct ExportPickupEvidence {
     library_serial: String,
     namespace: Uuid,
-    logical_library: Uuid,
+    logical_library: Option<Uuid>,
     layout: Uuid,
     request: ExportPickupReconciliation,
     original_owner: DeviceClaim,

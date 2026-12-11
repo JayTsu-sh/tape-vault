@@ -88,6 +88,9 @@ pub struct Intake {
     /// 本次放入代次，正常放入时取自待认领回执的 door_id
     #[arg(long)]
     deposit_generation: Option<Uuid>,
+    /// 使用原请求文件取消尚在等槽的认领
+    #[arg(long)]
+    cancel: bool,
     /// 保存或读取原入库请求
     #[arg(long)]
     request: PathBuf,
@@ -777,7 +780,7 @@ struct IntakeCheckpoint {
     deposit_generation: Uuid,
     domain: Uuid,
     serial: String,
-    logical: Uuid,
+    logical: Option<Uuid>,
     request: Uuid,
     barcode: String,
 }
@@ -788,7 +791,6 @@ pub fn intake(
     logical: Option<&str>,
     command: Intake,
 ) -> Result<()> {
-    let logical = logical.map(str::parse::<Uuid>).transpose()?;
     let path = &command.request;
     let original = if path.is_file() {
         let saved: IntakeCheckpoint = read_shared_ie_checkpoint(path)?;
@@ -796,7 +798,11 @@ pub fn intake(
             || command
                 .deposit_generation
                 .is_some_and(|id| id != saved.deposit_generation)
-            || logical.is_some_and(|logical| logical != saved.logical)
+            || logical.is_some_and(|target| {
+                saved
+                    .logical
+                    .map_or_else(|| target != saved.serial, |id| id.to_string() != target)
+            })
             || command
                 .barcode
                 .as_ref()
@@ -810,22 +816,32 @@ pub fn intake(
         }
         saved
     } else {
+        if command.cancel {
+            return Err("取消入库须提供原请求文件".into());
+        }
+        let target = logical.ok_or("入库须用 -l 指定逻辑带库 UUID 或未划分物理库序列号")?;
+        let (serial, logical) = match command.physical_library {
+            Some(serial) => (serial, Some(target.parse::<Uuid>()?)),
+            None => (target.to_owned(), None),
+        };
         let original = IntakeCheckpoint {
             deposit_generation: command
                 .deposit_generation
                 .filter(|id| !id.is_nil())
                 .ok_or("入库须指定 --deposit-generation")?,
             domain,
-            logical: logical.ok_or("入库须用 -l 指定逻辑带库 UUID")?,
-            serial: command
-                .physical_library
-                .ok_or("入库须指定 --physical-library")?,
+            logical,
+            serial,
             request: Uuid::new_v4(),
             barcode: command.barcode.ok_or("入库须指定条码")?,
         };
         write_shared_ie_checkpoint(path, &original)?;
         original
     };
+    if command.cancel {
+        crate::print_json(client.cancel_ie_intake(domain, &original.serial, original.request)?);
+        return Ok(());
+    }
     crate::print_json(client.request_intake(
         domain,
         &original.serial,
@@ -905,7 +921,7 @@ fn return_shared_move(
             || command
                 .targets
                 .logical_library
-                .is_some_and(|logical| saved.logical != logical)
+                .is_some_and(|logical| saved.logical != Some(logical))
         {
             return Err("请沿用共享收回的原请求参数".into());
         }
@@ -915,10 +931,7 @@ fn return_shared_move(
             domain,
             generation,
             serial: serial.ok_or("收回须用 -l 指定物理带库")?.to_owned(),
-            logical: command
-                .targets
-                .logical_library
-                .ok_or("收回须指定 --logical-library")?,
+            logical: command.targets.logical_library,
             request: Uuid::new_v4(),
             barcode: barcode.ok_or("收回须指定条码")?,
         };
@@ -980,7 +993,7 @@ fn return_shared_move(
 struct ReturnCheckpoint {
     domain: Uuid,
     serial: String,
-    logical: Uuid,
+    logical: Option<Uuid>,
     request: Uuid,
     generation: Uuid,
     barcode: String,

@@ -24,7 +24,7 @@ pub(crate) struct MoveBatchScope {
 struct ExportSource {
     namespace: Uuid,
     layout: Uuid,
-    logical_revision: u64,
+    logical_revision: Option<u64>,
     placement: StoragePlacementProof,
     assignment: Option<Value>,
 }
@@ -169,9 +169,9 @@ async fn resolve_storage(
     let Some(placement) = current_storage_placement_at(tr, ns, serial, barcode).await? else {
         return Ok(None);
     };
-    let Some((logical, logical_revision)) =
-        logical_libraries::storage_library_at(tr, ns, serial, placement.address).await?
-    else {
+    let owner = logical_libraries::storage_library_at(tr, ns, serial, placement.address).await?;
+    let (logical, logical_revision) = owner.unzip();
+    if owner.is_none() && logical_libraries::logical_business_enabled_at(tr, serial).await? {
         if logical_filter.is_some() {
             return Ok(None);
         }
@@ -183,12 +183,12 @@ async fn resolve_storage(
             "source_scope_unknown",
         )));
     };
-    if logical_filter.is_some_and(|filter| filter != logical) {
+    if logical_filter.is_some_and(|filter| Some(filter) != logical) {
         return Ok(None);
     }
     let scope = Some(MoveBatchScope {
         library_serial: serial.to_owned(),
-        logical_library: Some(logical),
+        logical_library: logical,
     });
     let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
     if requested
@@ -207,14 +207,9 @@ async fn resolve_storage(
         if assignment.online {
             return Ok(Some(ResolvedSource::rejection(scope, "tape_online")));
         }
-        if let Err(error) = logical_libraries::require_pool_scope_at(
-            tr,
-            ns,
-            serial,
-            assignment.pool_id,
-            Some(logical),
-        )
-        .await
+        if let Err(error) =
+            logical_libraries::require_pool_scope_at(tr, ns, serial, assignment.pool_id, logical)
+                .await
         {
             return match error.domain() {
                 CatalogError::Invalid(_) | CatalogError::LogicalInventoryBlocked(_) => Ok(Some(
@@ -224,12 +219,10 @@ async fn resolve_storage(
             };
         }
     }
-    let Some(layout) = layout_at(tr, serial).await?.filter(|layout| {
-        layout
-            .slots
-            .values()
-            .any(|slot| slot.libraries.contains(&logical))
-    }) else {
+    let Some(layout) = layout_at(tr, serial)
+        .await?
+        .filter(|layout| layout.slots.values().any(|slot| slot.permits(logical)))
+    else {
         return Ok(Some(ResolvedSource::rejection(
             scope,
             "no_authorized_shared_slot",
@@ -271,12 +264,12 @@ async fn resolve_return(
         .filter(|record| record.binding.namespace == ns && record.binding.plan.barcode == barcode)
         .ok_or(CatalogError::Corrupt("原共享出库条码索引与归槽路径不符"))?;
     let logical = record.binding.logical_library;
-    if logical_filter.is_some_and(|filter| filter != logical) {
+    if logical_filter.is_some_and(|filter| Some(filter) != logical) {
         return Ok(None);
     }
     let scope = MoveBatchScope {
         library_serial: serial.to_owned(),
-        logical_library: Some(logical),
+        logical_library: logical,
     };
     if !matches!(record.phase, SharedExportPhase::AwaitingPickup { .. }) {
         return Ok(Some(ResolvedSource::rejection(
@@ -287,6 +280,7 @@ async fn resolve_return(
     let original = intake::IntakeRequest {
         request_id: request.request_id,
         logical_library: logical,
+        physical_library: logical.is_none().then(|| serial.to_owned()),
         handoff_generation: Some(operation),
         deposit_generation: None,
     };

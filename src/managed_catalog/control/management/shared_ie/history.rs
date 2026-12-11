@@ -6,7 +6,7 @@ use super::*;
 #[serde(deny_unknown_fields)]
 struct MediaHistory {
     namespace: Uuid,
-    logical_library: Uuid,
+    logical_library: Option<Uuid>,
     barcode: String,
     home: u16,
     map: ElementAddressMap,
@@ -17,7 +17,7 @@ struct MediaHistory {
 #[serde(deny_unknown_fields)]
 pub(super) struct HistoryEntry {
     barcode: String,
-    logical_library: Uuid,
+    logical_library: Option<Uuid>,
     home: u16,
 }
 
@@ -141,7 +141,7 @@ async fn save(tr: &Transaction, serial: &str, saved: MediaHistory) -> Result<()>
         && (assignment.namespace != saved.namespace
             || logical_libraries::pool_library_at(tr, saved.namespace, serial, assignment.pool_id)
                 .await?
-                != Some(saved.logical_library))
+                != saved.logical_library)
     {
         return Err(CatalogError::Invalid(
             "历史介质的已登记池归属与原逻辑库不符",
@@ -165,7 +165,9 @@ async fn save(tr: &Transaction, serial: &str, saved: MediaHistory) -> Result<()>
     }
     write(tr, &barcode_key(serial, &saved.barcode), &saved)?;
     write(tr, &home_key(serial, saved.home), &saved.barcode)?;
-    tr.set(&library_key(serial, saved.logical_library), b"1");
+    if let Some(id) = saved.logical_library {
+        tr.set(&library_key(serial, id), b"1");
+    }
     Ok(())
 }
 
@@ -177,7 +179,7 @@ pub(super) fn normalize_manifest(entries: &mut [HistoryEntry]) -> Result<()> {
     let mut homes = BTreeSet::new();
     for entry in entries.iter() {
         validate_barcode(&entry.barcode)?;
-        if entry.logical_library.is_nil() || !homes.insert(entry.home) {
+        if entry.logical_library.is_some_and(|id| id.is_nil()) || !homes.insert(entry.home) {
             return Err(CatalogError::Invalid("历史清单的归属或 home 无效"));
         }
     }
@@ -198,6 +200,7 @@ pub(super) async fn publish_coverage(
     proof: &crate::daemon::executor::OfflineSharedIeInventory,
     entries: &[HistoryEntry],
 ) -> Result<()> {
+    let partitioned = logical_libraries::logical_business_enabled_at(tr, serial).await?;
     let map = proof.map();
     let mut expected = BTreeSet::new();
     for (kind, start, count) in [
@@ -238,7 +241,9 @@ pub(super) async fn publish_coverage(
     for entry in entries {
         if logical_libraries::storage_library_at(tr, ns, serial, entry.home)
             .await?
-            .is_none_or(|(logical, _)| logical != entry.logical_library)
+            .map(|(logical, _)| logical)
+            != entry.logical_library
+            || entry.logical_library.is_some() != partitioned
         {
             return Err(CatalogError::Invalid("历史清单的 home 不属于原逻辑带库"));
         }
@@ -261,11 +266,12 @@ pub(super) async fn publish_coverage(
             .volume_tag
             .as_ref()
             .ok_or(CatalogError::Incomplete)?;
-        let (logical, _) = logical_libraries::storage_library_at(tr, ns, serial, element.address)
+        let logical = logical_libraries::storage_library_at(tr, ns, serial, element.address)
             .await?
-            .ok_or(CatalogError::Invalid(
-                "现有介质源槽缺少逻辑归属，无法发布历史覆盖",
-            ))?;
+            .map(|(id, _)| id);
+        if logical.is_some() != partitioned {
+            return Err(CatalogError::Invalid("库内介质与布局归属冲突"));
+        }
         save(
             tr,
             serial,
@@ -306,7 +312,7 @@ pub(super) async fn record_first_intake(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
-    logical: Uuid,
+    logical: Option<Uuid>,
     operation: Uuid,
     plan: &MovePlan,
 ) -> Result<()> {
@@ -354,7 +360,7 @@ pub(super) async fn verified_home(
     namespace: Uuid,
     serial: &str,
     barcode: &str,
-    logical: Uuid,
+    logical: Option<Uuid>,
 ) -> Result<Option<(u16, ElementAddressMap)>> {
     let Some(saved) = read::<MediaHistory>(tr, &barcode_key(serial, barcode)).await? else {
         return Ok(None);

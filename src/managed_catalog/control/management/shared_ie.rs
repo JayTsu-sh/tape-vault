@@ -58,7 +58,7 @@ pub(crate) struct SharedExport {
     pub(in crate::managed_catalog) namespace: Uuid,
     pub(in crate::managed_catalog) operation: Uuid,
     pub(crate) principal: Uuid,
-    pub(in crate::managed_catalog) logical_library: Uuid,
+    pub(in crate::managed_catalog) logical_library: Option<Uuid>,
     pub(in crate::managed_catalog) layout: Uuid,
     pub(crate) plan: MovePlan,
 }
@@ -239,6 +239,15 @@ impl<'a> SharedIeObservation<'a> {
     }
 }
 
+impl SharedIeSlot {
+    fn permits(&self, logical: Option<Uuid>) -> bool {
+        logical.map_or_else(
+            || self.libraries.is_empty(),
+            |id| self.libraries.contains(&id),
+        )
+    }
+}
+
 impl SharedIeLayout {
     fn valid(&self) -> bool {
         !self.generation.is_nil()
@@ -250,7 +259,6 @@ impl SharedIeLayout {
                         .station
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-                    && !slot.libraries.is_empty()
                     && slot.libraries.iter().all(|library| !library.is_nil())
             })
     }
@@ -259,15 +267,10 @@ impl SharedIeLayout {
 impl SharedExport {
     fn validate(&self) -> Result<()> {
         self.plan.validate()?;
-        if [
-            self.namespace,
-            self.operation,
-            self.principal,
-            self.logical_library,
-            self.layout,
-        ]
-        .iter()
-        .any(Uuid::is_nil)
+        if [self.namespace, self.operation, self.principal, self.layout]
+            .iter()
+            .any(Uuid::is_nil)
+            || self.logical_library.is_some_and(|id| id.is_nil())
             || self.plan.source.kind != MoveLocationKind::Storage
             || self.plan.destination.kind != MoveLocationKind::ImportExport
             || self.plan.home_address != Some(self.plan.source.address)
@@ -390,7 +393,7 @@ pub(in crate::managed_catalog) async fn observed_export_library_at(
         && record.binding.plan.barcode == barcode
         && matches!(record.phase, SharedExportPhase::AwaitingPickup { .. })
     {
-        Ok(Some(record.binding.logical_library))
+        Ok(record.binding.logical_library)
     } else {
         Ok(None)
     }
@@ -414,7 +417,7 @@ pub(in crate::managed_catalog) async fn logical_ie_status_at(
         let mut value = json!({"address":address,"station":slot.station,"state":"unverified"});
         if let Some(record) = export_at_address(tr, serial, address).await? {
             value["state"] = json!("reserved");
-            if record.binding.namespace == ns && record.binding.logical_library == logical {
+            if record.binding.namespace == ns && record.binding.logical_library == Some(logical) {
                 value["operation"] = json!(record.binding.operation);
                 value["barcode"] = json!(record.binding.plan.barcode);
                 value["state"] = json!(match record.phase {
@@ -641,7 +644,7 @@ async fn require_layout_slot(tr: &Transaction, serial: &str, binding: &SharedExp
         || !layout
             .slots
             .get(&binding.plan.destination.address)
-            .is_some_and(|slot| slot.libraries.contains(&binding.logical_library))
+            .is_some_and(|slot| slot.permits(binding.logical_library))
     {
         return Err(CatalogError::Invalid("共享 I/E 布局已改变或目标槽未授权"));
     }

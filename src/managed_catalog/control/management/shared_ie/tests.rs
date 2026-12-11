@@ -76,7 +76,7 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
         namespace: Uuid::new_v4(),
         operation: Uuid::new_v4(),
         principal: Uuid::new_v4(),
-        logical_library,
+        logical_library: Some(logical_library),
         layout: layout.generation,
         plan: MovePlan {
             version: 1,
@@ -365,4 +365,141 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER，仅使用 SimLibrary"]
+async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let serial = format!("DIRECT-{}", Uuid::new_v4());
+    let domain = Uuid::new_v4();
+    let principal = Uuid::new_v4();
+    let challenge = Uuid::new_v4();
+    let barriers:Vec<_>=(1..=3).map(|node|json!({"version":1,"library_serial":serial,
+            "challenge":challenge,"node_id":node,"term":7,"leader":2,"role":if node==2 {"Leader"} else {"Follower"},
+            "members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,
+            "applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,
+            "catalog_empty":true,"devices":[serial,"SIMDRV0000"]})).collect();
+    let proof =
+        crate::managed_catalog::verify_native_barriers(&serial, challenge, &barriers).unwrap();
+    let ns = Uuid::new_v4();
+    let route = catalog
+        .initialize_native_drive_library(ns, &proof)
+        .await
+        .unwrap();
+    catalog
+        .bind_shared_ie_management_domain(domain)
+        .await
+        .unwrap();
+    let claim = DeviceClaim {
+        node: 1,
+        round: 100,
+    };
+    catalog
+        .begin_recall_changer(
+            &serial,
+            route,
+            claim,
+            &crate::scsi::reservation::PrStatus {
+                generation: 0,
+                keys: vec![],
+                holder: None,
+            },
+        )
+        .await
+        .unwrap();
+    catalog
+        .confirm_recall_changer(&serial, route, claim)
+        .await
+        .unwrap();
+    let library = SimLibrary::new(1, 1, 1);
+    let device = library.changer_as(1);
+    let mut changer = MediumChanger::new(&device);
+    let map = changer.load_address_map().unwrap().clone();
+    let layout = SharedIeLayout {
+        generation: Uuid::new_v4(),
+        slots: BTreeMap::from([(
+            IE_START,
+            SharedIeSlot {
+                station: "front".into(),
+                libraries: BTreeSet::new(),
+            },
+        )]),
+    };
+    let tr = catalog.db.create_trx().unwrap();
+    install_layout_at(&tr, &serial, &layout).await.unwrap();
+    let mut history_plan = MovePlan {
+        version: 1,
+        barcode: "DIRECTL8".into(),
+        captured_at: crate::ltfs::label::ltfs_time_now(),
+        map: map.clone(),
+        source: MoveLocation {
+            address: IE_START,
+            kind: MoveLocationKind::ImportExport,
+            drive_serial: None,
+        },
+        destination: MoveLocation {
+            address: STORAGE_START,
+            kind: MoveLocationKind::Storage,
+            drive_serial: None,
+        },
+        home_address: Some(STORAGE_START),
+    };
+    history::record_first_intake(&tr, ns, &serial, None, Uuid::new_v4(), &history_plan)
+        .await
+        .unwrap();
+    library.set_ie_station_open(true).unwrap();
+    library
+        .insert_into_ie(SimCartridge::blank("DIRECTL8", 1 << 20), 0)
+        .unwrap();
+    library.set_ie_station_open(false).unwrap();
+    let generation = Uuid::new_v4();
+    let placement = device.ie_slot_generation(IE_START).unwrap();
+    write(
+        &tr,
+        &door::deposit_key(&serial, IE_START),
+        &door::Deposit {
+            generation,
+            layout: layout.generation,
+            barcode: "DIRECTL8".into(),
+            placement,
+            quarantined: false,
+            media_identity: device.element_media_identity(IE_START),
+        },
+    )
+    .unwrap();
+    tr.commit().await.unwrap();
+    history_plan.captured_at = crate::ltfs::label::ltfs_time_now();
+    let sample = json!({"num_of_slots":1,"num_of_ieslots":1,"scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001","library_serial":serial,
+            "owner":claim.node,"round":claim.round,"observed_at":history_plan.captured_at,
+            "slot_layout":{"storage_start":STORAGE_START,"ie_start":IE_START},"move_map":map,
+            "volumes":[{"barcode":"DIRECTL8","address":IE_START,"element_type":3,"medium_type":1,"source_address":null,"home_slot":null}],"drives":[{"serial":"SIMDRV0000","address":map.dt_start,"barcode":null}]});
+    catalog
+        .record_changer_inventory_sample(
+            &serial,
+            route,
+            claim,
+            &sample,
+            Some(&BTreeMap::from([(IE_START, placement)])),
+        )
+        .await
+        .unwrap();
+    let mut request:IntakeRequest=serde_json::from_value(json!({"request_id":Uuid::new_v4(),"physical_library":"WRONG","deposit_generation":generation})).unwrap();
+    assert!(
+        catalog
+            .ie_intake_preview(&serial, route, domain, principal, "DIRECTL8", &request)
+            .await
+            .is_err()
+    );
+    request.physical_library = Some(serial.clone());
+    let intake = catalog
+        .ie_intake_preview(&serial, route, domain, principal, "DIRECTL8", &request)
+        .await
+        .unwrap();
+    assert_eq!(intake.scope().logical_library, None);
+    let receipt = catalog.request_ie_intake(route, &intake).await.unwrap();
+    assert_eq!(receipt["target"], STORAGE_START);
+    assert_eq!(receipt["physical_library"], serial);
 }

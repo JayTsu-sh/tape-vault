@@ -154,7 +154,7 @@ async fn dispatch_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<
         .ok_or(CatalogError::Incomplete)?;
     if gate.binding.namespace != ns
         || gate.scope.library_serial != serial
-        || gate.scope.logical_library != Some(gate.binding.logical_library)
+        || gate.scope.logical_library != gate.binding.logical_library
         || gate.name() != gate.index.item
         || gate.binding.principal != gate.index.principal
     {
@@ -287,11 +287,7 @@ impl ManagedCatalog {
                 source_generation: source.placement.generation,
                 targets: targets
                     .iter()
-                    .filter(|(_, slot)| {
-                        scope
-                            .logical_library
-                            .is_some_and(|id| slot.libraries.contains(&id))
-                    })
+                    .filter(|(_, slot)| slot.permits(scope.logical_library))
                     .map(|(address, _)| *address)
                     .collect(),
             });
@@ -353,9 +349,7 @@ impl ManagedCatalog {
                         {
                             return Err(CatalogError::Invalid("共享出库原 home 与源槽或布局不符"));
                         }
-                        let logical = scope
-                            .logical_library
-                            .ok_or(CatalogError::Corrupt("共享出库缺少逻辑库"))?;
+                        let logical = scope.logical_library;
                         let binding = SharedExport {
                             namespace: ns,
                             operation: queued.operation(),
