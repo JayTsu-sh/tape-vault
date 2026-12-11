@@ -209,13 +209,19 @@ fn range_key(binding: &CopyLayoutBinding, page: u32) -> Result<Vec<u8>> {
 
 async fn require_current(tr: &Transaction, binding: &CopyLayoutBinding) -> Result<bool> {
     require_namespace(tr, binding.namespace).await?;
-    let Some(head) = tr
-        .get(&head_key(binding.namespace, binding.file), false)
-        .await?
-    else {
-        return Ok(false);
+    let head = if let Some((_, receipt, _)) =
+        lookup::published_file_receipt_at(tr, binding.namespace, binding.file).await?
+    {
+        lookup::candidate_head(&receipt)?
+    } else {
+        let Some(raw) = tr
+            .get(&head_key(binding.namespace, binding.file), false)
+            .await?
+        else {
+            return Ok(false);
+        };
+        decode_head(&raw)?
     };
-    let head = decode_head(&head)?;
     Ok(head.version == binding.version
         && head.copy_id == binding.copy
         && head.size == binding.length
@@ -316,8 +322,10 @@ impl ManagedCatalog {
         {
             return Err(CatalogError::MediaUnavailable);
         }
-        require_complete(&tr, namespace, binding.manifest).await?;
-        require_copy_not_quarantined_at(&tr, &binding).await
+        require_copy_not_quarantined_at(&tr, &binding).await?;
+        drop(tr);
+        self.verify_body_layout_object(namespace, binding.manifest)
+            .await
     }
 
     /// Snapshot for a pending whole GET. The drive must compare the returned

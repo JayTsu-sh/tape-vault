@@ -428,16 +428,18 @@ impl ActiveMediaReader<'_> {
                 Ok(())
             }
         };
+        let check_local = || {
+            lease.check()?;
+            body_reader.check_device_permission()
+        };
         let bracketed_read = Cell::new(false);
         let checked = Guard::new(&tracked, || {
             reject_error()?;
-            lease.check()?;
-            body_reader.check_device_permission()?;
+            check_local()?;
             if !bracketed_read.get() {
                 let start = measure.then(Instant::now);
-                reservation.verify(body_reader.device, body_reader.key)?;
-                lease.check()?;
-                body_reader.check_device_permission()?;
+                reservation.verify(body_reader.device, body_reader.key, check_local)?;
+                check_local()?;
                 if let Some(start) = start {
                     pr_time.set(pr_time.get() + start.elapsed());
                 }

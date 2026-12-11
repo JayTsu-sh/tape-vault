@@ -354,15 +354,24 @@ pub(crate) struct ReadHolderCheck {
 
 #[cfg(feature = "fdb")]
 impl ReadHolderCheck {
-    pub(crate) fn verify(&self, dev: &dyn ScsiTransport, key: ReservationKey) -> Result<()> {
+    pub(crate) fn verify(
+        &self,
+        dev: &dyn ScsiTransport,
+        key: ReservationKey,
+        authorize: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        let observe = |action| {
+            authorize()?;
+            pr_in_once(dev, action)
+        };
         if !self.legacy.get() {
-            match pr_in_once(dev, SA_IN_READ_FULL_STATUS) {
+            match observe(SA_IN_READ_FULL_STATUS) {
                 Ok(raw) => return verify_reported_holder(dev, key, parse_full_status(&raw)?),
                 Err(error) if full_status_unsupported(&error) => self.legacy.set(true),
                 Err(error) => return Err(error),
             }
         }
-        verify_holder_without_ua_retry(dev, key)
+        verify_reported_holder(dev, key, read_status_with(observe)?)
     }
 }
 
@@ -619,16 +628,42 @@ mod bracketed_read_tests {
         fence(&drive, key).unwrap();
         let check = ReadHolderCheck::default();
         let start = drive.command_log().len();
-        check.verify(&drive, key).unwrap();
+        check.verify(&drive, key, || Ok(())).unwrap();
         assert_eq!(drive.command_log().len(), start + 3);
-        check.verify(&drive, key).unwrap();
+        check.verify(&drive, key, || Ok(())).unwrap();
         assert_eq!(
             drive.command_log()[start..],
             [cdb::opcode::PERSISTENT_RESERVE_IN; 5]
         );
         assert!(ownership_lost(
-            &check.verify(&drive, ReservationKey::new(1, 8)).unwrap_err()
+            &check
+                .verify(&drive, ReservationKey::new(1, 8), || Ok(()))
+                .unwrap_err()
         ));
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn legacy_read_holder_check_stops_if_authority_expires_between_commands() {
+        let drive = SimLibrary::new(1, 1, 1).drive(0);
+        let key = ReservationKey::new(1, 7);
+        fence(&drive, key).unwrap();
+        let check = ReadHolderCheck::default();
+        check.verify(&drive, key, || Ok(())).unwrap();
+
+        let before = drive.command_log().len();
+        let authorized = std::cell::Cell::new(true);
+        let result = check.verify(&drive, key, || {
+            if authorized.replace(false) {
+                Ok(())
+            } else {
+                Err(TapeError::NotReady(
+                    "测试读许可在第一条 PR IN 后到期".into(),
+                ))
+            }
+        });
+        assert!(matches!(result, Err(TapeError::NotReady(_))));
+        assert_eq!(drive.command_log().len(), before + 1);
     }
 
     #[cfg(feature = "fdb")]
@@ -638,7 +673,7 @@ mod bracketed_read_tests {
         let key = ReservationKey::new(1, 7);
         fence(&drive, key).unwrap();
         let check = ReadHolderCheck::default();
-        check.verify(&drive, key).unwrap();
+        check.verify(&drive, key, || Ok(())).unwrap();
 
         let before = drive.command_log().len();
         drive.inject(Fault {
@@ -652,7 +687,7 @@ mod bracketed_read_tests {
             remaining: 1,
         });
         assert!(matches!(
-            check.verify(&drive, key),
+            check.verify(&drive, key, || Ok(())),
             Err(TapeError::ScsiCommand {
                 sense_key: 6,
                 asc: 0x29,

@@ -285,7 +285,14 @@ async fn read_drive_replica(
                 continue;
             }
         };
-        if let Some((drive, owner)) = loaded_target(s, &selection.serial, volume).await? {
+        let target = match loaded_target(s, &selection.serial, volume).await {
+            Ok(target) => target,
+            Err(error) => {
+                log::debug!("副本 {} 无法确认已装驱动器：{error:?}", selection.pool);
+                continue;
+            }
+        };
+        if let Some((drive, owner)) = target {
             if let Ok(response) = dispatch_drive_replica(
                 s,
                 request,

@@ -1291,11 +1291,12 @@ impl ActiveMediaReader<'_> {
             let Some(lease) = &lease else {
                 return futures_executor::block_on(self.check_readable_for(authority));
             };
-            lease.check()?;
-            self.check_device_permission()?;
-            reservation.verify(self.device, self.key)?;
-            lease.check()?;
-            self.check_device_permission()
+            let check_local = || {
+                lease.check()?;
+                self.check_device_permission()
+            };
+            reservation.verify(self.device, self.key, check_local)?;
+            check_local()
         });
         let device = if catalog_only { &checked } else { self.device };
         read_extent_plan_to_writer(
