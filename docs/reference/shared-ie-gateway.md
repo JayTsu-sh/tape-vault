@@ -56,7 +56,7 @@
 
 网关转发以下路径至专用 Unix 入口。调用方的连接认证沿用部署环境。网关校验操作者后注入本页约定的身份头。
 
-- `POST /admin/move-batches/prepare` 接收 `management_domain`、`request_id`、`barcodes`、`location`、可选 `library` 和可选 `pool`。支持从存储槽准备 `ieslot` 出库，以及为仍在共享槽的原交接准备 `homeslot` 收回。每批最多 32 项。响应包含稳定的 `batch_id`、按原顺序返回的 `item_id` 和 `source_proofs`。客户端在提交前保存这些字段与原请求。凭证有效期为 300 秒。
+- `POST /admin/move-batches/prepare` 接收 `management_domain`、`request_id`、`barcodes`、`location`、可选 `library` 和可选 `pool`。支持从存储槽准备 `ieslot` 出库，也支持 `homeslot` 从驱动器归槽或从共享槽收回原交接。驱动器归槽凭证绑定原装载代次、驱动器和可信 home。介质离开后重新装载，即使条码相同，旧凭证也会以 `original_drive_mount_ended` 结清。每批最多 32 项。响应包含稳定的 `batch_id`、按原顺序返回的 `item_id` 和 `source_proofs`。客户端在提交前保存这些字段与原请求。凭证有效期为 300 秒。
 - `POST /admin/move-batches` 携带原请求及 `source_proofs` 受理。HTTP 202 返回持久批次及各盘独立状态。等槽期限为 900 秒，每个物理库最多保留 100 个等待项。相同请求重放查询原批次，改参或改凭证返回 409。
 - `GET /admin/move-batches/{batch_id}?management_domain={uuid}` 查询原批次。在路径追加 `/items/{item_id}` 查询单项。以 POST 调用相同路径的 `/cancel` 子路径取消仍在等待的项。取消和提交机械意图竞争同一 FDB 记录。
 - 受理及发令用 `move`，查询用 `query_move`，取消同时要求 `query_move` 和 `cancel_move`。授权服务根据已经解析的物理库及逻辑库核权。批次状态显示等待、执行、结果未知和解锁。出库成功保留原共享槽占用。
@@ -73,6 +73,33 @@ CLI 的 `--management-domain UUID` 选择认证批次接口，`-e` 使用部署�
 - `POST /libraries/{serial}/admin/tapes/{barcode}/return` 按 `request_id`、`logical_library` 和 `handoff_generation` 收回仍在共享槽的原交接。入库与收回均可通过 `GET /libraries/{serial}/admin/ie-intakes/{operation}` 查询。
 
 CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape intake`，指定 `--management-domain`、认证网关和原 `--request FILE`。首次入库使用 `-l UUID --physical-library SERIAL`。已有共享槽交接可用 `tape move -L homeslot` 走批次，或附 `--handoff-generation` 固定单盘原交接。
+
+## 人工结清
+
+### 受控取空后的原交接
+
+调用 `POST /libraries/{serial}/admin/ie-reconciliations?management_domain={uuid}`。正文包含 `request_id`、`case_id`、`address`、`original_generation` 和 `removal_id`。其中 `removal_id` 是受控取空返回的 `door_id`。授权动作是 `reconcile_shared_ie`，范围是整个物理库。
+
+仅当原门日志证明取出的是原交接或放入的实物，且当前机械手盘点确认同一空槽代次时，服务才结清并释放原预约。响应中的 `status` 为 `picked_up` 或 `deposit_removed`。同一操作者携带相同原参数重放可取得原回执。设备证据缺失、同码换带、重放改参或空槽代次改变时保留原占用。
+
+相邻槽开门导致原交接隔离时，使用 `POST /libraries/{serial}/admin/ie-reconciliations/{case_id}/restore-pickup?management_domain={uuid}`，正文包含 `request_id` 和 `original_generation`。只有当前设备的逐槽代次仍能证明介质在原槽连续在位时才恢复 `awaiting_pickup`。整库交还造成的隔离及已开始受控取空的案件继续保留原隔离。
+
+### 到位回执前的原交接取放
+
+沿用 `POST /libraries/{serial}/admin/ie-reconciliations?management_domain={uuid}`。此请求包含 `request_id`、`address`、`original_generation`、原 MOVE 的 `command`、独立控制器的 `evidence_id` 和 `outcome`。`outcome` 为 `picked_up` 或 `picked_up_and_deposited`，分别对应目标槽当前为空或已有可区分的新实物。
+
+服务先核对物理库的 `reconcile_shared_ie` 权限，再使用 `attest_shared_ie_export_pickup` 核验独立控制器记录。后一动作的单个 scope 包含物理库、逻辑库、namespace、共享布局代次、原执行者、原计划、原实物身份、原请求和当前库存证据。授权服务须证明原 MOVE 已终止、原实物到达原目标后被取走、实际锁域已关闭并且原锁已安全清理。若有新带，还须核对独立放入事件、新实物身份及当前在位代次。授权服务无法证明事件连续性时返回拒绝。
+
+提交时再次核对原预约、命令、当前执行者及库存版本。在同一 FDB 事务保存原批次成功和原带取走回执、释放原机械 gate，并在同槽登记新带及新放入代次。新带沿用显式认领与入库。若新实物沿用了旧条码，回执另含 `case_id`，认领保持隔离直至身份复核。同一操作者重放原请求可查回原结清回执。
+
+### 旧版驱动器直出
+
+调用 `POST /libraries/{serial}/admin/legacy-drive-exports/{operation}/reconciliation?management_domain={uuid}`。正文包含 `request_id`、原任务的 `epoch`、独立设备证据的 `evidence_id` 和 `outcome`。现有两种结果。
+
+- `unloaded_not_exported` 要求原卸载已结清、原实物仍在原驱动器且目标 I/E 为空。若已提交原 MOVE 意图，独立设备证据必须确认命令已终止且没有搬运。原任务保留卸载检查点，回执明确记录已退带、未出库。
+- `exported` 要求存在原 MOVE 意图，设备证据确认原实物到达原独占目标，原驱动器为空。服务在原任务保存已出库回执。
+
+服务先查询物理库的 `reconcile_shared_ie` 权限，然后调用 `attest_legacy_drive_export`。后一动作的单个 scope 包含 `library_serial`、`namespace`、`logical_library`、`epoch`、`operation`、`fingerprint`、`evidence_id`、`outcome`、`plan`、`changer`、`drive`、`inventory_observed_at`、`unload_command` 和 `move_command`。授权服务只有在核对独立设备证据、确认旧发令者已被隔离、命令已终止且原实物连续时才返回允许。设备证据与任一字段无法对应时返回拒绝。核验库存或 owner 在授权后改变时需按原请求重新核验。服务在同一 FDB 事务保存证据、原操作回执和资源释放记录。整个过程不重新发出 UNLOAD 或 MOVE。
 
 ## 整库交还清单
 

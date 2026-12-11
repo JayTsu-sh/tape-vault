@@ -37,18 +37,59 @@ impl Worker {
         reservation::verify_holder(&active.device, claim.reservation())?;
         let tape = TapeDrive::new(&active.device);
 
+        let mount = || {
+            work.drive_return
+                .as_ref()
+                .and_then(|binding| active.device.drive_mount_generation(binding.address()))
+        };
+        let verify_original = || {
+            work.drive_return
+                .as_ref()
+                .is_none_or(|binding| mount() == Some(binding.generation()))
+        };
+        let verify_after = || match &work.drive_return {
+            Some(binding) => mount()
+                .filter(|token| token.after_unload(binding.generation()))
+                .map(Some)
+                .ok_or("卸载后无法证明原装载连续性"),
+            None => Ok(None),
+        };
         if work.phase == MovePhase::Unloading && !owns_prepared_intent {
             if observed_media_unthreaded(&tape)? {
                 control
                     .catalog
-                    .record_drive_unload(serial, route, &self.drive, claim, operation, Ok(()))
+                    .record_drive_unload(
+                        serial,
+                        route,
+                        &self.drive,
+                        claim,
+                        operation,
+                        verify_after(),
+                    )
                     .await
                     .map_err(catalog)?;
             }
             return Ok(true);
         }
 
-        let already_unthreaded = no_medium(&active.device)?;
+        if let Some(binding) = &work.drive_return {
+            let Some(config) = &self.shared_ie else {
+                return Ok(true);
+            };
+            if config.management_domain() != binding.domain
+                || !config
+                    .authorize_move(binding.principal, &binding.scope)
+                    .await?
+                || !verify_original()
+            {
+                return Ok(true);
+            }
+        }
+        let already_unthreaded = if work.drive_return.is_some() {
+            observed_media_unthreaded(&tape)?
+        } else {
+            no_medium(&active.device)?
+        };
         let mut index = None;
         if work.phase == MovePhase::Prepared
             && let Some(volume) = work.volume
@@ -74,10 +115,10 @@ impl Worker {
             .start_drive_unload(
                 serial,
                 route,
-                &self.drive,
-                claim,
+                (&self.drive, claim),
                 (operation, command),
                 index,
+                mount(),
             )
             .await
             .map_err(catalog)?
@@ -86,6 +127,29 @@ impl Worker {
             return Ok(true);
         }
 
+        if let Some(binding) = &work.drive_return {
+            let config = self.shared_ie.as_ref().expect("authorized above");
+            if !config
+                .authorize_move(binding.principal, &binding.scope)
+                .await?
+                || !verify_original()
+            {
+                active.move_command = None;
+                control
+                    .catalog
+                    .record_drive_unload(
+                        serial,
+                        route,
+                        &self.drive,
+                        claim,
+                        operation,
+                        Err("原驱动器装载或 MOVE 授权已经失效"),
+                    )
+                    .await
+                    .map_err(catalog)?;
+                return Ok(true);
+            }
+        }
         active.owner = None;
         active.session = None;
         active.read_session = None;
@@ -111,7 +175,7 @@ impl Worker {
         }
         control
             .catalog
-            .record_drive_unload(serial, route, &self.drive, claim, operation, Ok(()))
+            .record_drive_unload(serial, route, &self.drive, claim, operation, verify_after())
             .await
             .map_err(catalog)?;
         Ok(true)

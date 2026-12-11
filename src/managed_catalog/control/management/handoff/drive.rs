@@ -255,7 +255,7 @@ impl ManagedCatalog {
                             devices: activation.devices,
                             detail: Some("正在排空原设备操作".into()),
                         };
-                        crate::managed_catalog::control::library_observations::invalidate_storage_placements(&tr, ns, serial);
+                        crate::managed_catalog::control::library_observations::invalidate_element_placements(&tr, ns, serial);
                         save(&tr, &original);
                         Ok(original)
                     }

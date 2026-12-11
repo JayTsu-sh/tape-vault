@@ -162,6 +162,8 @@ pub(super) struct Deposit {
     pub(super) placement: [u8; 24],
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) quarantined: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) media_identity: Option<Uuid>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -171,6 +173,17 @@ struct Quarantine {
     layout: Uuid,
     address: u16,
     removal: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    removal_proof: Option<RemovalProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pickup_command: Option<Uuid>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RemovalProof {
+    media_identity: Uuid,
+    empty_generation: [u8; 24],
 }
 
 fn quarantine_key(serial: &str, address: u16) -> Vec<u8> {
@@ -209,13 +222,36 @@ pub(super) async fn isolate(
             layout,
             address,
             removal: None,
+            removal_proof: None,
+            pickup_command: None,
         },
     )?;
     write(tr, &case_key(serial, case), &address)?;
     Ok(case)
 }
 
-fn deposit_key(serial: &str, address: u16) -> Vec<u8> {
+pub(super) async fn isolate_door_export(
+    tr: &Transaction,
+    serial: &str,
+    address: u16,
+    case: Uuid,
+    neighbor: bool,
+    mut export: ExportRecord,
+) -> Result<()> {
+    if neighbor && let SharedExportPhase::AwaitingPickup { command } = export.phase {
+        let key = quarantine_key(serial, address);
+        let mut quarantine = read::<Quarantine>(tr, &key)
+            .await?
+            .filter(|quarantine| quarantine.case == case)
+            .ok_or(CatalogError::Incomplete)?;
+        quarantine.pickup_command = Some(command);
+        write(tr, &key, &quarantine)?;
+    }
+    export.phase = SharedExportPhase::NeedsReconciliation { door: case };
+    save_export(tr, serial, &export)
+}
+
+pub(super) fn deposit_key(serial: &str, address: u16) -> Vec<u8> {
     physical_key(serial, b'P', &address.to_be_bytes())
 }
 
@@ -460,7 +496,7 @@ impl ManagedCatalog {
                                 return Err(CatalogError::OwnerFenced);
                             }
                             next.phase = DoorPhase::Issued;
-                            library_observations::invalidate_storage_placements(&tr, ns, serial);
+                            library_observations::invalidate_element_placements(&tr, ns, serial);
                             write(&tr, &native_device::library_gate(ns, serial), &next)?;
                         } else {
                             next.phase = DoorPhase::Refused;
@@ -489,7 +525,7 @@ impl ManagedCatalog {
         storage: Option<&BTreeMap<u16, [u8; 24]>>,
     ) -> Result<()> {
         let serial = &task.scope.library_serial;
-        library_observations::validate_storage_placements(serial, claim, inventory, storage)?;
+        library_observations::validate_element_placements(serial, claim, inventory, storage)?;
         if cycle.operation != task.request.request_id || cycle.open {
             return Err(CatalogError::Incomplete);
         }
@@ -541,6 +577,13 @@ impl ManagedCatalog {
                                             })
                                             .ok_or(CatalogError::OwnerFenced)?;
                                         record.removal = Some(task.request.request_id);
+                                        record.removal_proof =
+                                            change.media_identity.zip(placement).map(
+                                                |(media_identity, empty_generation)| RemovalProof {
+                                                    media_identity,
+                                                    empty_generation,
+                                                },
+                                            );
                                         write(&tr, &key, &record)?;
                                         next.phase = DoorPhase::NeedsReconciliation;
                                         "removed_pending_verification"
@@ -589,6 +632,7 @@ impl ManagedCatalog {
                                             barcode: change.barcode.clone(),
                                             placement,
                                             quarantined: false,
+                                            media_identity: change.media_identity,
                                         },
                                     )?;
                                     "pending_claim"
@@ -618,13 +662,18 @@ impl ManagedCatalog {
                                             )
                                             .await?;
                                         }
-                                        if let Some(mut record) =
+                                        if let Some(export) =
                                             export_at_address(&tr, serial, address).await?
                                         {
-                                            record.phase = SharedExportPhase::NeedsReconciliation {
-                                                door: case,
-                                            };
-                                            save_export(&tr, serial, &record)?;
+                                            isolate_door_export(
+                                                &tr,
+                                                serial,
+                                                address,
+                                                case,
+                                                address != task.target,
+                                                export,
+                                            )
+                                            .await?;
                                         }
                                     }
                                     "door_inventory_changed"
@@ -636,7 +685,7 @@ impl ManagedCatalog {
                             &tr, ns, serial, claim, inventory,
                         )
                         .await?;
-                        library_observations::write_storage_placements_at(
+                        library_observations::write_element_placements_at(
                             &tr, ns, serial, inventory, storage,
                         );
                         write(&tr, &task_key(serial, task.request.request_id), &next)?;
@@ -682,4 +731,317 @@ pub(super) async fn consume_deposit(
     }
     tr.clear(&deposit_key(serial, address));
     Ok(())
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemovalReconciliation {
+    pub(crate) request_id: Uuid,
+    pub(crate) case_id: Uuid,
+    pub(crate) address: u16,
+    pub(crate) original_generation: Uuid,
+    pub(crate) removal_id: Uuid,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RemovalReceipt {
+    domain: Uuid,
+    namespace: Uuid,
+    principal: Uuid,
+    request: RemovalReconciliation,
+    status: String,
+}
+
+impl RemovalReceipt {
+    fn response(&self) -> Value {
+        json!({"reconciliation_id":self.request.request_id,"case_id":self.request.case_id,
+            "original_generation":self.request.original_generation,"removal_id":self.request.removal_id,
+            "address":self.request.address,"status":self.status})
+    }
+}
+
+impl ManagedCatalog {
+    /// Settle an operator removal only when the immutable identity in the
+    /// controller's door log agrees with the original reservation.
+    pub(crate) async fn reconcile_ie_removal(
+        &self,
+        domain: Uuid,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        principal: Uuid,
+        request: &RemovalReconciliation,
+    ) -> Result<Value> {
+        if principal.is_nil()
+            || [
+                request.request_id,
+                request.case_id,
+                request.original_generation,
+                request.removal_id,
+            ]
+            .iter()
+            .any(Uuid::is_nil)
+        {
+            return Err(CatalogError::Invalid("人工结清请求身份无效"));
+        }
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        require_management_domain(&tr, domain).await?;
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        let receipt_key = physical_key(serial, b'J', request.request_id.as_bytes());
+                        if let Some(saved) = read::<RemovalReceipt>(&tr, &receipt_key).await? {
+                            if saved.domain != domain
+                                || saved.namespace != ns
+                                || saved.principal != principal
+                                || saved.request != *request
+                            {
+                                return Err(CatalogError::IdempotencyMismatch);
+                            }
+                            return Ok(saved.response());
+                        }
+                        handoff::drive::require_admitting(&tr, ns, serial).await?;
+                        native_device::require_library_available(&tr, ns, serial).await?;
+                        let address = request.address;
+                        let key = quarantine_key(serial, address);
+                        let quarantine = read::<Quarantine>(&tr, &key)
+                            .await?
+                            .filter(|record| {
+                                record.case == request.case_id
+                                    && record.address == address
+                                    && record.removal == Some(request.removal_id)
+                            })
+                            .ok_or(CatalogError::Invalid("原隔离、槽位或取空周期已改变"))?;
+                        let removal = original(&tr, domain, ns, serial, request.removal_id)
+                            .await?
+                            .filter(|task| {
+                                task.request.case == Some(request.case_id)
+                                    && task.target == address
+                                    && task.layout == quarantine.layout
+                                    && task.phase == DoorPhase::NeedsReconciliation
+                                    && task.result.as_deref()
+                                        == Some("removed_pending_verification")
+                            })
+                            .ok_or(CatalogError::Invalid("原门周期缺少受控取空回执"))?;
+                        if layout_at(&tr, serial)
+                            .await?
+                            .map(|layout| layout.generation)
+                            != Some(removal.layout)
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        let proof = quarantine
+                            .removal_proof
+                            .ok_or(CatalogError::Invalid("原门周期没有设备实物身份凭证"))?;
+                        if library_observations::current_ie_generation_at(
+                            &tr, ns, serial, address, None,
+                        )
+                        .await?
+                            != Some(proof.empty_generation)
+                        {
+                            return Err(CatalogError::Invalid(
+                                "原取空后的在位代次未由当前机械手确认",
+                            ));
+                        }
+                        let status = if let Some(mut export) =
+                            export_at_address(&tr, serial, address).await?
+                        {
+                            if export.binding.namespace != ns
+                                || export.binding.operation != request.original_generation
+                                || export.binding.layout != quarantine.layout
+                                || export.phase
+                                    != (SharedExportPhase::NeedsReconciliation {
+                                        door: request.case_id,
+                                    })
+                                || export.media_identity != Some(proof.media_identity)
+                            {
+                                return Err(CatalogError::Invalid("取空的实物与原出库交接不符"));
+                            }
+                            require_reservation(&tr, serial, &export.binding).await?;
+                            for key in reservation_keys(serial, &export.binding) {
+                                tr.clear(&key);
+                            }
+                            export.phase = SharedExportPhase::PickedUp {
+                                door: request.removal_id,
+                            };
+                            save_export(&tr, serial, &export)?;
+                            "picked_up"
+                        } else {
+                            let deposit = deposit_at(&tr, serial, address)
+                                .await?
+                                .filter(|deposit| {
+                                    deposit.quarantined
+                                        && deposit.generation == request.original_generation
+                                        && deposit.layout == quarantine.layout
+                                        && deposit.media_identity == Some(proof.media_identity)
+                                })
+                                .ok_or(CatalogError::Invalid("取空的实物与原放入代次不符"))?;
+                            consume_deposit(
+                                &tr,
+                                serial,
+                                address,
+                                deposit.generation,
+                                &deposit.barcode,
+                            )
+                            .await?;
+                            "deposit_removed"
+                        };
+                        tr.clear(&key);
+                        tr.clear(&case_key(serial, request.case_id));
+                        let saved = RemovalReceipt {
+                            domain,
+                            namespace: ns,
+                            principal,
+                            request: request.clone(),
+                            status: status.into(),
+                        };
+                        write(&tr, &receipt_key, &saved)?;
+                        Ok(saved.response())
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestorePickupReconciliation {
+    pub(crate) request_id: Uuid,
+    pub(crate) original_generation: Uuid,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RestorePickupReceipt {
+    request: RestorePickupReconciliation,
+    case: Uuid,
+    principal: Uuid,
+    namespace: Uuid,
+    domain: Uuid,
+    address: u16,
+    claim: DeviceClaim,
+    observed_at: String,
+}
+
+impl RestorePickupReceipt {
+    fn response(&self) -> Value {
+        json!({"reconciliation_id":self.request.request_id,"case_id":self.case,
+            "original_generation":self.request.original_generation,"address":self.address,
+            "status":"awaiting_pickup"})
+    }
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn restore_ie_pickup(
+        &self,
+        domain: Uuid,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        principal: Uuid,
+        case: Uuid,
+        request: &RestorePickupReconciliation,
+    ) -> Result<Value> {
+        if [
+            case,
+            principal,
+            request.request_id,
+            request.original_generation,
+        ]
+        .iter()
+        .any(Uuid::is_nil)
+        {
+            return Err(CatalogError::Invalid("待取恢复请求身份无效"));
+        }
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        require_management_domain(&tr, domain).await?;
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        let receipt_key = physical_key(serial, b'U', request.request_id.as_bytes());
+                        if let Some(saved) = read::<RestorePickupReceipt>(&tr, &receipt_key).await?
+                        {
+                            if saved.domain != domain
+                                || saved.namespace != ns
+                                || saved.principal != principal
+                                || saved.case != case
+                                || saved.request != *request
+                            {
+                                return Err(CatalogError::IdempotencyMismatch);
+                            }
+                            return Ok(saved.response());
+                        }
+                        handoff::drive::require_admitting(&tr, ns, serial).await?;
+                        native_device::require_library_available(&tr, ns, serial).await?;
+                        let address = read::<u16>(&tr, &case_key(serial, case))
+                            .await?
+                            .ok_or(CatalogError::Invalid("原共享槽核对不存在"))?;
+                        let key = quarantine_key(serial, address);
+                        let quarantine = read::<Quarantine>(&tr, &key)
+                            .await?
+                            .filter(|quarantine| {
+                                quarantine.case == case
+                                    && quarantine.address == address
+                                    && quarantine.removal.is_none()
+                            })
+                            .ok_or(CatalogError::Invalid("原隔离槽已开始受控取空"))?;
+                        let command = quarantine
+                            .pickup_command
+                            .ok_or(CatalogError::Invalid("原核对缺少相邻槽开门前的待取凭证"))?;
+                        let mut export = export_at_address(&tr, serial, address)
+                            .await?
+                            .filter(|export| {
+                                export.binding.operation == request.original_generation
+                                    && export.binding.namespace == ns
+                                    && export.binding.layout == quarantine.layout
+                                    && export.phase
+                                        == (SharedExportPhase::NeedsReconciliation { door: case })
+                            })
+                            .ok_or(CatalogError::Invalid("原共享出库交接已改变"))?;
+                        require_reservation(&tr, serial, &export.binding).await?;
+                        require_layout_slot(&tr, serial, &export.binding).await?;
+                        let placement = library_observations::current_ie_generation_at(
+                            &tr,
+                            ns,
+                            serial,
+                            address,
+                            Some(&export.binding.plan.barcode),
+                        )
+                        .await?;
+                        if placement.is_none() || placement != export.target_placement {
+                            return Err(CatalogError::Invalid(
+                                "当前盘点不能证明相邻槽的原介质始终在位",
+                            ));
+                        }
+                        let inventory =
+                            library_observations::current_ie_inventory_at(&tr, ns, serial)
+                                .await?
+                                .ok_or(CatalogError::Incomplete)?;
+                        export.phase = SharedExportPhase::AwaitingPickup { command };
+                        save_export(&tr, serial, &export)?;
+                        tr.clear(&key);
+                        tr.clear(&case_key(serial, case));
+                        let receipt = RestorePickupReceipt {
+                            request: request.clone(),
+                            case,
+                            principal,
+                            namespace: ns,
+                            domain,
+                            address,
+                            claim: inventory.claim,
+                            observed_at: inventory.observed_at,
+                        };
+                        write(&tr, &receipt_key, &receipt)?;
+                        Ok(receipt.response())
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
 }

@@ -44,6 +44,8 @@ pub(super) struct DriveUnload {
     pub(super) volume: Option<Uuid>,
     pub(super) writer_epoch: Option<u64>,
     pub(super) settled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) generation: Option<crate::scsi::transport::DriveMountGeneration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +167,18 @@ impl MovePlan {
     }
 }
 impl MoveExecution {
+    pub(crate) fn unloaded_generation(
+        &self,
+    ) -> Option<crate::scsi::transport::DriveMountGeneration> {
+        self.unload
+            .filter(|step| step.settled)
+            .and_then(|step| step.generation)
+    }
+
+    pub(crate) fn unload_settled(&self) -> bool {
+        self.unload.is_some_and(|step| step.settled)
+    }
+
     pub fn parse(value: Value, request: &ManagementRequest) -> Result<Self> {
         let execution: Self = serde_json::from_value(value.clone())
             .map_err(|_| CatalogError::Corrupt("搬带检查点字段或类型无效"))?;
@@ -187,6 +201,7 @@ impl MoveExecution {
                 })
                 || execution.plan.source.kind != MoveLocationKind::Drive
                 || !matches!(execution.phase, MovePhase::Unloading | MovePhase::Moving)
+                || step.generation.is_some() && !step.settled
                 || execution.phase == MovePhase::Moving && !step.settled
             {
                 return Err(CatalogError::Corrupt("搬带卸载检查点与原驱动器或卷不符"));

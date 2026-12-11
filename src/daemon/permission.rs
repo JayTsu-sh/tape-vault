@@ -242,6 +242,19 @@ impl ScsiTransport for GuardedTransport {
         self.check(&[])
     }
 
+    fn drive_mount_generation(
+        &self,
+        address: u16,
+    ) -> Option<crate::scsi::transport::DriveMountGeneration> {
+        self.check(&[]).ok()?;
+        self.inner.drive_mount_generation(address)
+    }
+
+    fn element_media_identity(&self, address: u16) -> Option<uuid::Uuid> {
+        self.check(&[]).ok()?;
+        self.inner.element_media_identity(address)
+    }
+
     fn ie_slot_generation(&self, address: u16) -> Option<[u8; 24]> {
         self.check(&[]).ok()?;
         self.inner.ie_slot_generation(address)

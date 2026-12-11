@@ -8,8 +8,40 @@ use crate::scsi::{
 use axum::routing::post;
 use serde_json::Value;
 use std::os::unix::fs::MetadataExt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::io::AsyncReadExt;
+
+struct ResumeMatrixFdb(nix::unistd::Pid);
+
+impl Drop for ResumeMatrixFdb {
+    fn drop(&mut self) {
+        let _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGCONT);
+    }
+}
+
+fn isolated_fdb_pid(cluster: &str) -> Option<nix::unistd::Pid> {
+    let pid: i32 = std::env::var("TAPE_RS_ISOLATED_FDB_PID")
+        .ok()?
+        .parse()
+        .unwrap();
+    assert!(pid > 1 && std::path::Path::new(cluster).is_absolute());
+    let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+    let mut args = args.split(|byte| *byte == 0);
+    assert!(args.next().unwrap().ends_with(b"/fdbserver"));
+    assert!(
+        args.collect::<Vec<_>>()
+            .windows(2)
+            .any(|arg| arg == [b"--cluster_file".as_slice(), cluster.as_bytes()])
+    );
+    assert!(
+        std::fs::read_to_string(cluster)
+            .unwrap()
+            .split_once('@')
+            .is_some_and(|(_, address)| address.starts_with("127.0.0.1:"))
+    );
+    Some(nix::unistd::Pid::from_raw(pid))
+}
 
 struct OfflineDevices<'a> {
     serial: &'a str,
@@ -141,18 +173,54 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
     let decision = Arc::new(AtomicUsize::new(0));
     let counter = requests.clone();
     let behavior = decision.clone();
+    let verified_pickup = Arc::new(Mutex::new(None::<Value>));
+    let controller_attestation = verified_pickup.clone();
+    let refresh_for_attestation = Arc::new(Mutex::new(None));
+    let refresh_on_authorize = refresh_for_attestation.clone();
+    let fdb_pid = isolated_fdb_pid(&cluster);
+    let pause_for_reconciliation = Arc::new(AtomicBool::new(false));
+    let pause_on_authorize = pause_for_reconciliation.clone();
+    let attestation_catalog = catalog.clone();
     let allow = Router::new().route("/v1/authorize", post(move |request: Request| {
         let expected_serial = expected_serial.clone();
         let expected_other = expected_other.clone();
         let counter = counter.clone();
         let behavior = behavior.clone();
+        let controller_attestation = controller_attestation.clone();
+        let refresh_on_authorize = refresh_on_authorize.clone();
+        let attestation_catalog = attestation_catalog.clone();
+        let pause_on_authorize = pause_on_authorize.clone();
         async move {
             let bytes = axum::body::to_bytes(request.into_body(), 4096).await.unwrap();
             let request: Value = serde_json::from_slice(&bytes).unwrap();
             counter.fetch_add(1, Ordering::SeqCst);
             assert_eq!(request["principal"], json!(operator));
             assert_eq!(request["management_domain"], json!(domain));
-            assert!(matches!(request["action"].as_str(), Some("inspect_shared_ie" | "configure_shared_ie" | "move" | "query_move" | "cancel_move" | "pickup" | "deposit" | "intake" | "handoff_shared_ie" | "inspect_remove")));
+            if request["action"] == "attest_shared_ie_export_pickup" {
+                let scope = &request["scopes"][0];
+                let allow = controller_attestation.lock().unwrap().as_ref().is_some_and(|facts| {
+                    scope["library_serial"] == expected_serial
+                        && scope["logical_library"] == json!(logical)
+                        && scope["request"]["evidence_id"] == facts["evidence_id"]
+                        && scope["request"]["command"] == facts["command"]
+                        && scope["request"]["original_generation"] == facts["original_generation"]
+                        && scope["original_media_identity"] == facts["original"]
+                        && scope["inventory"]["medium"]["identity"] == facts["replacement"]
+                        && scope["inventory"]["medium"]["barcode"] == "T004L8"
+                });
+                let refresh = refresh_on_authorize.lock().unwrap().take();
+                if let Some((claim, observation, placements)) = refresh {
+                    attestation_catalog.record_changer_inventory_sample(
+                        &expected_serial, route, claim, &observation, Some(&placements),
+                    ).await.unwrap();
+                }
+                if let Some(pid) = fdb_pid.filter(|_| pause_on_authorize.swap(false, Ordering::SeqCst)) {
+                    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGSTOP).unwrap();
+                }
+                return crate::daemon::http::json_reply(StatusCode::OK,
+                    json!({"version":1,"check_id":request["check_id"],"allow":allow}));
+            }
+            assert!(matches!(request["action"].as_str(), Some("inspect_shared_ie" | "configure_shared_ie" | "move" | "query_move" | "cancel_move" | "pickup" | "deposit" | "intake" | "handoff_shared_ie" | "inspect_remove" | "reconcile_shared_ie")));
             assert!(request["scopes"] == json!([{"library_serial":expected_serial}])
                 || request["scopes"] == json!([{"library_serial":expected_other}])
                 || request["scopes"] == json!([{"library_serial":expected_serial,"logical_library":logical}])
@@ -647,7 +715,7 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
                 route,
                 changer_claim,
                 &sample.observation,
-                sample.storage_placements.as_ref().map(|proof| &proof.slots),
+                sample.element_placements.as_ref().map(|proof| &proof.slots),
             )
             .await
             .unwrap();
@@ -1081,6 +1149,18 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
     }
     let (_, state) = query_gateway(&listener, &serial, domain, &[operator]).await;
     let case = state["slots"][0]["case_id"].as_str().unwrap();
+    let restore = format!(
+        "/libraries/{serial}/admin/ie-reconciliations/{case}/restore-pickup?management_domain={domain}"
+    );
+    let (status, _) = send(
+        "POST",
+        &restore,
+        json!({
+            "request_id":Uuid::new_v4(), "original_generation":export,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
     let inspect_path = format!(
         "/libraries/{serial}/admin/ie-reconciliations/{case}/removals?management_domain={domain}"
     );
@@ -1235,6 +1315,453 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
         "needs_reconciliation"
     );
     assert_eq!(after_handoff["slots"][0]["case_id"], case);
+
+    let sample = executor::management::capture_changer(
+        &changer,
+        &serial,
+        &drives,
+        reacquired_changer.node,
+        reacquired_changer.round,
+    )
+    .unwrap();
+    catalog
+        .record_changer_inventory_sample(
+            &serial,
+            route,
+            reacquired_changer,
+            &sample.observation,
+            sample.element_placements.as_ref().map(|proof| &proof.slots),
+        )
+        .await
+        .unwrap();
+    let reconciliation_path =
+        format!("/libraries/{serial}/admin/ie-reconciliations?management_domain={domain}");
+    let mut reconcile = json!({"request_id":Uuid::new_v4(),"case_id":case,
+        "address":101,"original_generation":operation,"removal_id":removal["door_id"]});
+    let (status, receipt) = send("POST", &reconciliation_path, reconcile.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["status"], "picked_up");
+    assert_eq!(receipt["original_generation"], operation);
+    decision.store(1, Ordering::SeqCst);
+    assert_eq!(
+        send("POST", &reconciliation_path, reconcile.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    decision.store(0, Ordering::SeqCst);
+    assert_eq!(
+        send("POST", &reconciliation_path, reconcile.clone()).await,
+        (StatusCode::OK, receipt)
+    );
+    let (_, observed) = query_gateway(&listener, &serial, domain, &[operator]).await;
+    assert!(observed["slots"][0]["reservation"].is_null());
+    assert!(observed["slots"][0]["case_id"].is_null());
+    reconcile["removal_id"] = json!(Uuid::new_v4());
+    assert_eq!(
+        send("POST", &reconciliation_path, reconcile).await.0,
+        StatusCode::CONFLICT
+    );
+
+    let mut robot = crate::changer::commands::MediumChanger::new(&changer);
+    let map = robot.load_address_map().unwrap().clone();
+    robot
+        .move_medium_once(map.storage_start, map.dt_start)
+        .unwrap();
+    let publish_drive_inventory = || async {
+        let sample = executor::management::capture_changer(
+            &changer,
+            &serial,
+            &drives,
+            reacquired_changer.node,
+            reacquired_changer.round,
+        )
+        .unwrap();
+        catalog
+            .record_changer_inventory_sample(
+                &serial,
+                route,
+                reacquired_changer,
+                &sample.observation,
+                sample.element_placements.as_ref().map(|proof| &proof.slots),
+            )
+            .await
+            .unwrap();
+    };
+    publish_drive_inventory().await;
+    let mut drive_return = json!({"management_domain":domain,"request_id":Uuid::new_v4(),
+        "barcodes":["T001L8"],"library":logical,"location":"homeslot"});
+    let (status, prepared) =
+        send("POST", "/admin/move-batches/prepare", drive_return.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    assert_eq!(prepared["items"][0]["state"], "prepared", "{prepared}");
+    assert_eq!(prepared["items"][0]["source"], map.dt_start);
+    assert_eq!(prepared["items"][0]["target"], map.storage_start);
+    robot
+        .move_medium_once(map.dt_start, map.storage_start)
+        .unwrap();
+    robot
+        .move_medium_once(map.storage_start, map.dt_start)
+        .unwrap();
+    publish_drive_inventory().await;
+    drive_return["source_proofs"] = prepared["source_proofs"].clone();
+    let (status, rejected) = send("POST", "/admin/move-batches", drive_return).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{rejected}");
+    assert_eq!(rejected["items"][0]["reason"], "original_drive_mount_ended");
+
+    robot
+        .move_medium_once(map.dt_start, map.storage_start)
+        .unwrap();
+    let (events, returned_events) = mpsc::channel();
+    let medium = sim.clone();
+    let (drive_actor, _) = crate::daemon::drive::spawn_drive_actor_with_shared_ie(
+        control.clone(),
+        drives[0].clone(),
+        4,
+        crate::daemon::file_service::FileService::new(root.join("return-drive")).unwrap(),
+        events.clone(),
+        crate::daemon::drive::DriveActorOptions {
+            writable: false,
+            shared_ie: Some(config.clone()),
+        },
+        move || Ok(Box::new(medium.drive_as(0, 4))),
+    )
+    .unwrap();
+    let medium = sim.clone();
+    let return_changer = crate::daemon::changer::spawn_changer_actor_with_shared_ie(
+        control.clone(),
+        drives.clone(),
+        4,
+        events,
+        true,
+        Some(config.clone()),
+        move || Ok(Box::new(medium.changer_as(4))),
+    )
+    .unwrap();
+    let next_event = || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let event = returned_events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if let NodeInput::Library { event, .. } = event
+                && let NodeInput::Exec(event) = *event
+                && !matches!(event, ExecEvent::Capability { .. })
+            {
+                break event;
+            }
+        }
+    };
+    let start_actor = |actor: &crate::daemon::multilib::LibraryRuntime, round| {
+        let permission = Arc::new(Permission::default());
+        let grant = |phase| {
+            assert!(permission.renew(round, phase, Instant::now() + Duration::from_secs(60)))
+        };
+        actor
+            .exec
+            .send(ExecRequest::AttachPermission {
+                permission: permission.clone(),
+            })
+            .unwrap();
+        grant(Phase::Fencing);
+        actor.exec.send(ExecRequest::Takeover { round }).unwrap();
+        let event = next_event();
+        assert!(matches!(event, ExecEvent::Fenced { .. }), "{event:?}");
+        grant(Phase::Execution);
+        actor.exec.send(ExecRequest::Recover { round }).unwrap();
+        let event = next_event();
+        assert!(matches!(event, ExecEvent::Serving { .. }), "{event:?}");
+        grant(Phase::Serving);
+        permission
+    };
+    let drive_permission = start_actor(&drive_actor, reacquired_drive.round + 5);
+    let changer_permission = start_actor(&return_changer, reacquired_changer.round + 5);
+    sim.load_into_drive("T001L8", 0).unwrap();
+    let input = json!({"management_domain":domain,"barcodes":["T001L8"],"library":serial,"location":"homeslot"});
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let (mut input, verified) = loop {
+        let mut input = input.clone();
+        input["request_id"] = json!(Uuid::new_v4());
+        let (status, prepared) = send("POST", "/admin/move-batches/prepare", input.clone()).await;
+        if status == StatusCode::OK {
+            if prepared["items"][0]["state"] == "prepared" {
+                break (input, prepared);
+            }
+        } else {
+            assert_eq!(
+                (status, &prepared["error"]),
+                (StatusCode::CONFLICT, &json!("move_source_changed")),
+                "{prepared}"
+            );
+        }
+        assert!(Instant::now() < deadline, "{prepared}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    input["source_proofs"] = verified["source_proofs"].clone();
+    let (status, accepted) = send("POST", "/admin/move-batches", input.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let status_url = format!(
+        "{}?management_domain={domain}",
+        accepted["status_url"].as_str().unwrap()
+    );
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let terminal = loop {
+        let (status, receipt) = send("GET", &status_url, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        if receipt["status"] == "succeeded" {
+            break receipt;
+        }
+        assert_eq!(receipt["status"], "in_progress", "{receipt}");
+        if Instant::now() >= deadline {
+            let claim = DeviceClaim {
+                node: 4,
+                round: reacquired_changer.round + 5,
+            };
+            let job = catalog
+                .next_changer_move(&serial, route, claim)
+                .await
+                .unwrap();
+            let execution = job
+                .and_then(|job| job.execution)
+                .map(|execution| execution.value());
+            panic!("归槽未结清：{receipt} {execution:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    };
+    assert_eq!(
+        terminal["items"][0]["item_id"],
+        verified["items"][0]["item_id"]
+    );
+    assert_eq!(terminal["items"][0]["source"], map.dt_start);
+    assert_eq!(terminal["items"][0]["target"], map.storage_start);
+    assert_eq!(
+        send("POST", "/admin/move-batches", input).await,
+        (StatusCode::ACCEPTED, terminal)
+    );
+    drop(drive_actor);
+    drop(return_changer);
+    drop(drive_permission);
+    drop(changer_permission);
+
+    // Pause the worker while the original MOVE is journaled and executed.
+    // The controller then records physical access before the arrival receipt.
+    use crate::managed_catalog::{
+        ExportWork, MoveLocation, MoveLocationKind, MovePlan, SharedIeObservation,
+    };
+    use crate::scsi::transport::{IeLockState, ScsiTransport};
+    let claim = DeviceClaim {
+        node: 4,
+        round: reacquired_changer.round + 5,
+    };
+    let device = sim.changer_as(4);
+    reservation::verify_holder(&device, claim.reservation()).unwrap();
+    let publish_replacement = || async {
+        let sample = executor::management::capture_changer(
+            &device,
+            &serial,
+            &drives,
+            claim.node,
+            claim.round,
+        )
+        .unwrap();
+        catalog
+            .record_changer_inventory_sample(
+                &serial,
+                route,
+                claim,
+                &sample.observation,
+                sample.element_placements.as_ref().map(|proof| &proof.slots),
+            )
+            .await
+            .unwrap();
+    };
+    publish_replacement().await;
+    let mut request = json!({"management_domain":domain, "request_id":Uuid::new_v4(),
+        "barcodes":["T001L8"], "library":serial, "location":"ieslot"});
+    let (status, prepared) = send("POST", "/admin/move-batches/prepare", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    request["source_proofs"] = prepared["source_proofs"].clone();
+    let (status, accepted) = send("POST", "/admin/move-batches", request.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let ExportWork::Waiting(jobs) = catalog
+        .shared_export_work(&serial, route, claim, domain)
+        .await
+        .unwrap()
+    else {
+        panic!("expected queued export")
+    };
+    let command = Uuid::new_v4();
+    let address = map.ie_start;
+    let source = map.storage_start;
+    let plan = MovePlan {
+        version: 1,
+        barcode: "T001L8".into(),
+        captured_at: crate::ltfs::label::ltfs_time_now(),
+        map: map.clone(),
+        source: MoveLocation {
+            address: source,
+            kind: MoveLocationKind::Storage,
+            drive_serial: None,
+        },
+        destination: MoveLocation {
+            address,
+            kind: MoveLocationKind::ImportExport,
+            drive_serial: None,
+        },
+        home_address: Some(source),
+    };
+    let gate = catalog
+        .arm_shared_export(route, claim, &jobs[0], Some(&plan))
+        .await
+        .unwrap()
+        .unwrap();
+    let original = gate.name();
+    let lock = device
+        .acquire_ie_lock(address, original, claim.reservation())
+        .unwrap();
+    let before = SharedIeObservation::capture(&device, address, source).unwrap();
+    assert!(
+        catalog
+            .begin_shared_export_command(route, claim, &gate, command, &before)
+            .await
+            .unwrap()
+    );
+    let evidence = Uuid::new_v4();
+    let reconcile = json!({"request_id":Uuid::new_v4(), "address":address,
+        "original_generation":original, "command":command, "evidence_id":evidence,
+        "outcome":"picked_up_and_deposited"});
+    assert_eq!(
+        send("POST", &reconciliation_path, reconcile.clone())
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let mut robot = crate::changer::commands::MediumChanger::new(&device);
+    robot.load_address_map().unwrap();
+    robot.move_medium_once(source, address).unwrap();
+    publish_replacement().await;
+    assert_eq!(
+        send("POST", &reconciliation_path, reconcile.clone())
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    device
+        .release_ie_lock(address, original, lock, claim.reservation())
+        .unwrap();
+    assert_eq!(
+        device.ie_lock_state(address, original).unwrap(),
+        IeLockState::Released(lock)
+    );
+    device
+        .open_ie_door(&[address], evidence, claim.reservation())
+        .unwrap();
+    assert_eq!(sim.remove_from_ie(0).unwrap().barcode, "T001L8");
+    sim.insert_into_ie(SimCartridge::blank("T004L8", 1 << 20), 0)
+        .unwrap();
+    sim.set_ie_station_open(false).unwrap();
+    publish_replacement().await;
+    assert_eq!(
+        send("POST", &reconciliation_path, reconcile.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (_, locked) = query_gateway(&listener, &serial, domain, &[operator]).await;
+    assert_eq!(
+        locked["slots"][0]["reservation"]["state"],
+        "outcome_unconfirmed"
+    );
+    assert_eq!(
+        locked["slots"][0]["reservation"]["operation"],
+        json!(original)
+    );
+    let door = device.ie_door_cycle(evidence).unwrap().unwrap();
+    let [removed, inserted] = door.changes.as_slice() else {
+        panic!("expected two controller events");
+    };
+    assert!(door.evidence_complete && !door.open && !removed.inserted && inserted.inserted);
+    assert_eq!((removed.address, inserted.address), (address, address));
+    *verified_pickup.lock().unwrap() = Some(json!({"evidence_id":evidence, "command":command,
+        "original_generation":original, "original":removed.media_identity.unwrap(),
+        "replacement":inserted.media_identity.unwrap()}));
+    let newer =
+        executor::management::capture_changer(&device, &serial, &drives, claim.node, claim.round)
+            .unwrap();
+    *refresh_for_attestation.lock().unwrap() = Some((
+        claim,
+        newer.observation,
+        newer.element_placements.unwrap().slots,
+    ));
+    assert_eq!(
+        send("POST", &reconciliation_path, reconcile.clone())
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let (_, still_pending) = query_gateway(&listener, &serial, domain, &[operator]).await;
+    assert_eq!(
+        still_pending["slots"][0]["reservation"]["operation"],
+        json!(original)
+    );
+    if let Some(pid) = fdb_pid {
+        let resume = ResumeMatrixFdb(pid);
+        pause_for_reconciliation.store(true, Ordering::SeqCst);
+        let unavailable = tokio::time::timeout(
+            Duration::from_secs(20),
+            send("POST", &reconciliation_path, reconcile.clone()),
+        )
+        .await;
+        drop(resume);
+        assert_eq!(unavailable.unwrap().0, StatusCode::SERVICE_UNAVAILABLE);
+        let (_, pending) = query_gateway(&listener, &serial, domain, &[operator]).await;
+        assert_eq!(
+            pending["slots"][0]["reservation"]["operation"],
+            json!(original)
+        );
+        assert_eq!(
+            pending["slots"][0]["reservation"]["state"],
+            "outcome_unconfirmed"
+        );
+    }
+    let (first, duplicate) = tokio::join!(
+        send("POST", &reconciliation_path, reconcile.clone()),
+        send("POST", &reconciliation_path, reconcile.clone()),
+    );
+    let (status, receipt) = first;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(duplicate, (StatusCode::OK, receipt.clone()));
+    assert_eq!(receipt["status"], "picked_up_and_deposited");
+    assert_eq!(receipt["original_generation"], json!(original));
+    assert_eq!(receipt["barcode"], "T004L8");
+    assert_eq!(
+        send("POST", &reconciliation_path, reconcile.clone()).await,
+        (StatusCode::OK, receipt.clone())
+    );
+    let mut changed = reconcile.clone();
+    changed["command"] = json!(Uuid::new_v4());
+    assert_eq!(
+        send("POST", &reconciliation_path, changed).await.0,
+        StatusCode::CONFLICT
+    );
+    let (_, view) = query_gateway(&listener, &serial, domain, &[operator]).await;
+    assert_eq!(view["slots"][0]["reservation"]["state"], "pending_claim");
+    assert_eq!(
+        view["slots"][0]["reservation"]["generation"],
+        receipt["deposit_generation"]
+    );
+    assert_eq!(view["slots"][0]["reservation"]["barcode"], "T004L8");
+    let (_, finished) = send("POST", "/admin/move-batches", request).await;
+    assert_eq!(finished["items"][0]["state"], "succeeded");
+    assert_eq!(finished["items"][0]["handoff"], "picked_up");
+    assert_eq!(
+        device
+            .command_log()
+            .iter()
+            .filter(|&&op| op == crate::scsi::cdb::opcode::MOVE_MEDIUM)
+            .count(),
+        1
+    );
 
     let last_auth_count = requests.load(Ordering::SeqCst);
 

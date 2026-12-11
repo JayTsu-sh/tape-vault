@@ -70,6 +70,34 @@ pub fn spawn_drive_actor(
     writable: bool,
     open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
 ) -> Result<(LibraryRuntime, DriveHandle)> {
+    spawn_drive_actor_with_shared_ie(
+        control,
+        drive,
+        node,
+        files,
+        events,
+        DriveActorOptions {
+            writable,
+            shared_ie: None,
+        },
+        open,
+    )
+}
+
+pub struct DriveActorOptions {
+    pub writable: bool,
+    pub shared_ie: Option<super::http::shared_ie_gateway::SharedIeGatewayConfig>,
+}
+
+pub fn spawn_drive_actor_with_shared_ie(
+    control: DeviceCatalog,
+    drive: String,
+    node: u8,
+    files: Arc<FileService>,
+    events: mpsc::Sender<NodeInput>,
+    options: DriveActorOptions,
+    open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
+) -> Result<(LibraryRuntime, DriveHandle)> {
     let scope = scope(&control.serial, &drive)?;
     let scoped = scoped_sender(scope.clone(), events);
     let (exec, requests) = mpsc::channel();
@@ -103,7 +131,8 @@ pub fn spawn_drive_actor(
                 node,
                 files,
                 events: scoped,
-                writable,
+                writable: options.writable,
+                shared_ie: options.shared_ie,
             }
             .run(Arc::new(open), requests)
         })?;
@@ -117,6 +146,7 @@ struct Worker {
     files: Arc<FileService>,
     events: mpsc::Sender<NodeInput>,
     writable: bool,
+    shared_ie: Option<super::http::shared_ie_gateway::SharedIeGatewayConfig>,
 }
 
 struct ActiveDrive {
@@ -411,15 +441,26 @@ impl Worker {
         {
             return Ok(None);
         }
+        let recovered_move = control
+            .catalog
+            .drive_return_recovery_address(&control.serial, control.route, &self.drive)
+            .await
+            .map_err(catalog)?
+            .and_then(|address| {
+                active
+                    .device
+                    .drive_mount_generation(address)
+                    .map(|token| (address, token))
+            });
         if control
             .catalog
             .recover_drive_move(
                 &control.serial,
                 control.route,
-                &self.drive,
-                active.claim,
+                (&self.drive, active.claim),
                 empty,
                 mask.as_ref().copied().unwrap_or_default(),
+                recovered_move,
             )
             .await
             .map_err(catalog)?

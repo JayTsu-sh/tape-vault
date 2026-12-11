@@ -85,6 +85,7 @@ impl SimPartition {
 /// 一盘模拟磁带。
 #[derive(Debug, Clone)]
 pub struct SimCartridge {
+    media_identity: uuid::Uuid,
     pub barcode: String,
     /// SMC READ ELEMENT STATUS 介质类型；1=data，2=cleaning。
     pub medium_type: u8,
@@ -102,6 +103,7 @@ impl SimCartridge {
     /// 未格式化的空白磁带：单分区，仅含制造商写入的只读 MAM 身份。
     pub fn blank(barcode: &str, capacity: u64) -> Self {
         Self {
+            media_identity: uuid::Uuid::new_v4(),
             barcode: barcode.to_string(),
             medium_type: 1,
             partitions: vec![SimPartition::empty(capacity)],
@@ -124,6 +126,8 @@ struct DriveState {
     serial: String,
     cartridge: Option<String>,
     loaded: bool,
+    occupancy_generation: Option<u32>,
+    threading_generation: Option<u32>,
     source_address: Option<u16>,
     partition: u8,
     pos: usize,
@@ -283,6 +287,9 @@ impl LibState {
         for revision in &mut self.storage_revisions {
             *revision = revision.and_then(|v| v.checked_add(1));
         }
+        for i in 0..self.drives.len() {
+            self.mark_drive_occupancy_changed(i);
+        }
     }
 
     fn replace_ie(&mut self, slot: usize, value: Option<String>, operator: bool) {
@@ -294,12 +301,18 @@ impl LibState {
                     address: IE_START + slot as u16,
                     barcode: barcode.clone(),
                     inserted: value.is_some(),
+                    media_identity: self.cartridges.get(barcode).map(|tape| tape.media_identity),
                 });
             }
         }
         self.ie_placements[slot] = self.ie_placements[slot].and_then(|value| value.checked_add(1));
         self.ie_operator_inserted[slot] = operator && value.is_some();
         self.ie[slot] = value;
+    }
+
+    fn mark_drive_occupancy_changed(&mut self, slot: usize) {
+        let drive = &mut self.drives[slot];
+        drive.occupancy_generation = drive.occupancy_generation.and_then(|v| v.checked_add(1));
     }
 
     fn replace_storage(&mut self, slot: usize, value: Option<String>) {
@@ -408,6 +421,8 @@ impl SimLibrary {
                 serial: format!("SIMDRV{:04}", i),
                 cartridge: None,
                 loaded: false,
+                occupancy_generation: Some(0),
+                threading_generation: Some(0),
                 source_address: None,
                 partition: 0,
                 pos: 0,
@@ -514,6 +529,7 @@ impl SimLibrary {
             st.replace_ie(slot, None, false);
             st.invalidate_ie_station_continuity();
         }
+        st.mark_drive_occupancy_changed(drive);
         let d = &mut st.drives[drive];
         d.cartridge = Some(barcode.to_string());
         d.loaded = true;
@@ -590,8 +606,14 @@ impl SimLibrary {
             .and_then(Option::as_ref)
             .ok_or_else(refused)?
             .clone();
-        let cartridge = state.cartridges.remove(&barcode).ok_or_else(refused)?;
+        if !state.cartridges.contains_key(&barcode) {
+            return Err(refused());
+        }
         state.replace_ie(slot, None, true);
+        let cartridge = state
+            .cartridges
+            .remove(&barcode)
+            .expect("verified cartridge");
         state.invalidate_change_evidence();
         Ok(cartridge)
     }
@@ -662,6 +684,7 @@ impl SimLibrary {
                 p.objects.truncate(p.flushed);
             }
         }
+        st.mark_drive_occupancy_changed(idx);
         let d = &mut st.drives[idx];
         d.partition = 0;
         d.pos = 0;
@@ -981,6 +1004,40 @@ impl ScsiTransport for SimTransport {
             }
         }
         Err(TapeError::NotReady("模拟 I/E 站原互锁无法确认".into()))
+    }
+
+    fn drive_mount_generation(
+        &self,
+        address: u16,
+    ) -> Option<super::transport::DriveMountGeneration> {
+        let state = lock(&self.lib);
+        let Some(ElemRef::Drive(slot)) = state.resolve(address) else {
+            return None;
+        };
+        if matches!(self.target, Target::Drive(other) if other != slot) {
+            return None;
+        }
+        let drive = &state.drives[slot];
+        drive.cartridge.as_ref()?;
+        let mut token = [0; 24];
+        token[..16].copy_from_slice(&state.change_scope);
+        token[16..20].copy_from_slice(&drive.occupancy_generation?.to_be_bytes());
+        token[20..].copy_from_slice(&drive.threading_generation?.to_be_bytes());
+        Some(super::transport::DriveMountGeneration(token))
+    }
+
+    fn element_media_identity(&self, address: u16) -> Option<uuid::Uuid> {
+        if !matches!(self.target, Target::Changer) {
+            return None;
+        }
+        let state = lock(&self.lib);
+        let barcode = match state.resolve(address)? {
+            ElemRef::Storage(slot) => state.storage[slot].as_ref(),
+            ElemRef::Ie(slot) => state.ie[slot].as_ref(),
+            ElemRef::Drive(slot) => state.drives[slot].cartridge.as_ref(),
+            ElemRef::Transport => None,
+        }?;
+        Some(state.cartridges.get(barcode)?.media_identity)
     }
 
     fn ie_slot_generation(&self, address: u16) -> Option<[u8; 24]> {
@@ -1324,6 +1381,7 @@ fn changer_command(st: &mut LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
                 return check(SENSE_KEY_ILLEGAL_REQUEST, 0x3B, 0x0D);
             }
             if let ElemRef::Drive(i) = s {
+                st.mark_drive_occupancy_changed(i);
                 st.drive_flush(i);
                 st.drives[i].loaded = false;
                 st.drives[i].pos = 0;
@@ -1339,6 +1397,7 @@ fn changer_command(st: &mut LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
                 }
             }
             if let ElemRef::Drive(i) = d {
+                st.mark_drive_occupancy_changed(i);
                 st.drives[i].loaded = !st.quirks.changer_leaves_drive_unthreaded;
                 st.drives[i].source_address = Some(src);
                 st.drives[i].pos = 0;
@@ -1725,6 +1784,7 @@ fn drive_command(
                 st.drive_flush(idx);
             }
             let d = &mut st.drives[idx];
+            d.threading_generation = d.threading_generation.and_then(|v| v.checked_add(1));
             d.loaded = load;
             d.partition = 0;
             d.pos = 0;

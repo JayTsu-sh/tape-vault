@@ -15,10 +15,10 @@ pub(in crate::daemon) struct Snapshot {
     pub(in crate::daemon) map: ElementAddressMap,
     pub(in crate::daemon) rows: Vec<ElementStatus>,
     pub(in crate::daemon) observation: Value,
-    pub(in crate::daemon) storage_placements: Option<StoragePlacementSample>,
+    pub(in crate::daemon) element_placements: Option<ElementPlacementSample>,
 }
 
-pub(in crate::daemon) struct StoragePlacementSample {
+pub(in crate::daemon) struct ElementPlacementSample {
     pub(in crate::daemon) inventory_revision: [u8; 24],
     pub(in crate::daemon) slots: BTreeMap<u16, [u8; 24]>,
 }
@@ -237,7 +237,7 @@ mod tests {
         let mut changer = MediumChanger::new(&device);
         let map = changer.load_address_map().unwrap().clone();
         let mut snapshot = Snapshot {
-            storage_placements: None,
+            element_placements: None,
             map,
             rows: changer.read_all_status().unwrap(),
             observation: json!({"observed_at":crate::ltfs::label::ltfs_time_now()}),

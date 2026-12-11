@@ -70,40 +70,77 @@ pub(in crate::daemon) fn capture_changer(
     let rows = robot.read_all_status()?;
     let descriptor = crate::scsi::inquiry::standard_inquiry(changer)?;
     let drives: Vec<_> = drives.iter().map(String::as_str).collect();
-    let observation =
+    let mut observation =
         observation_for_drives(serial, &drives, node, round, &map, &rows, &descriptor)?;
     if observation["slot_layout"].is_null() {
         return Err(error("机械手库存缺少完整的槽位或驱动器证据"));
     }
-    let storage_placements = inventory_revision.and_then(|inventory_revision| {
-        let slots = rows
+    observation["move_map"] = json!(map);
+    let element_placements = inventory_revision.and_then(|inventory_revision| {
+        let media = rows
             .iter()
             .filter(|row| {
-                row.element_type == ElementType::Storage
-                    && row.is_data_medium()
-                    && row.accessible == Some(true)
-                    && !row.exception
-                    && !row.disabled
+                matches!(
+                    row.element_type,
+                    ElementType::DataTransfer | ElementType::ImportExport
+                ) && row.is_data_medium()
                     && row.volume_tag.is_some()
             })
             .filter_map(|row| {
                 changer
-                    .storage_placement(row.address)
-                    .map(|proof| (row.address, proof))
+                    .element_media_identity(row.address)
+                    .map(|identity| (row.address, identity))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let slots = rows
+            .iter()
+            .filter(|row| {
+                !row.exception
+                    && !row.disabled
+                    && (row.accessible == Some(true)
+                        || row.element_type == ElementType::DataTransfer)
+            })
+            .filter_map(|row| {
+                let generation = match row.element_type {
+                    ElementType::Storage if row.is_data_medium() && row.volume_tag.is_some() => {
+                        changer.storage_placement(row.address)
+                    }
+                    ElementType::ImportExport => changer.ie_slot_generation(row.address),
+                    ElementType::DataTransfer
+                        if row.is_data_medium() && row.volume_tag.is_some() =>
+                    {
+                        changer
+                            .drive_mount_generation(row.address)
+                            .map(|mount| mount.0)
+                    }
+                    _ => None,
+                };
+                generation.map(|proof| (row.address, proof))
             })
             .collect();
-        (changer.changer_inventory_revision() == Some(inventory_revision)).then_some(
-            changer_snapshot::StoragePlacementSample {
+        (changer.changer_inventory_revision() == Some(inventory_revision)).then(|| {
+            if let Some(volumes) = observation["volumes"].as_array_mut() {
+                for volume in volumes {
+                    if let Some(identity) = volume["address"]
+                        .as_u64()
+                        .and_then(|address| u16::try_from(address).ok())
+                        .and_then(|address| media.get(&address))
+                    {
+                        volume["media_identity"] = json!(identity);
+                    }
+                }
+            }
+            changer_snapshot::ElementPlacementSample {
                 inventory_revision,
                 slots,
-            },
-        )
+            }
+        })
     });
     Ok(changer_snapshot::Snapshot {
         map,
         rows,
         observation,
-        storage_placements,
+        element_placements,
     })
 }
 
@@ -217,7 +254,7 @@ async fn published_storage_placement_changes_after_same_barcode_leaves_and_retur
             route,
             claim,
             &first.observation,
-            first.storage_placements.as_ref().map(|proof| &proof.slots),
+            first.element_placements.as_ref().map(|proof| &proof.slots),
         )
         .await
         .unwrap();
@@ -240,7 +277,7 @@ async fn published_storage_placement_changes_after_same_barcode_leaves_and_retur
             claim,
             &returned.observation,
             returned
-                .storage_placements
+                .element_placements
                 .as_ref()
                 .map(|proof| &proof.slots),
         )
@@ -263,7 +300,7 @@ async fn published_storage_placement_changes_after_same_barcode_leaves_and_retur
             route,
             claim,
             &fresh.observation,
-            fresh.storage_placements.as_ref().map(|proof| &proof.slots),
+            fresh.element_placements.as_ref().map(|proof| &proof.slots),
         )
         .await
         .unwrap();

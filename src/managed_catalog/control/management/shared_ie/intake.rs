@@ -487,7 +487,7 @@ impl ManagedCatalog {
                             command,
                             lock: observation.continuity,
                         };
-                        library_observations::invalidate_storage_placements(&tr, ns, serial);
+                        library_observations::invalidate_element_placements(&tr, ns, serial);
                         save(&tr, &next)?;
                         batches::project_inbound_phase(&tr, &next).await?;
                         Ok(true)
@@ -616,10 +616,10 @@ impl ManagedCatalog {
                                     &tr, ns, serial, claim, inventory,
                                 )
                                 .await?;
-                                library_observations::validate_storage_placements(
+                                library_observations::validate_element_placements(
                                     serial, claim, inventory, storage,
                                 )?;
-                                library_observations::write_storage_placements_at(
+                                library_observations::write_element_placements_at(
                                     &tr, ns, serial, inventory, storage,
                                 );
                                 IntakePhase::Unlocking {

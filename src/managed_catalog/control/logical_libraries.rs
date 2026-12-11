@@ -185,6 +185,34 @@ pub(in crate::managed_catalog) async fn require_library_at(
     Ok(())
 }
 
+pub(super) async fn drive_library_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    drive: &str,
+) -> Result<Option<(Uuid, u64)>> {
+    let Some(raw) = tr
+        .get(&drive_key(&at(ns, serial, b'r'), drive), false)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let library = uuid_from(&raw)?;
+    let raw = tr
+        .get(&by_id(at(ns, serial, b'l'), library), false)
+        .await?
+        .ok_or(CatalogError::Corrupt("驱动器索引缺少逻辑带库"))?;
+    if !decode(library, &raw)?
+        .resources
+        .drives
+        .iter()
+        .any(|owned| owned == drive)
+    {
+        return Err(CatalogError::Corrupt("驱动器索引与逻辑带库不符"));
+    }
+    Ok(Some((library, revision_at(tr, ns, serial, library).await?)))
+}
+
 pub(super) async fn storage_library_at(
     tr: &Transaction,
     ns: Uuid,
@@ -546,7 +574,7 @@ pub(in crate::managed_catalog) fn note_mechanical_observation_stale(
     ns: Uuid,
     serial: &str,
 ) {
-    library_observations::invalidate_storage_placements(tr, ns, serial);
+    library_observations::invalidate_element_placements(tr, ns, serial);
     tr.set(
         &at(ns, serial, b't'),
         crate::ltfs::label::ltfs_time_now().as_bytes(),

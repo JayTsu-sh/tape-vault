@@ -3,9 +3,11 @@ use super::{plan::DriveUnload, *};
 use crate::managed_catalog::drive_ownership::{
     DriveReadOwner, Phase, Record, current, owner_key, store,
 };
+use crate::scsi::transport::DriveMountGeneration;
 
 pub(crate) struct DriveUnloadWork {
     pub(crate) request: ManagementRequest,
+    pub(crate) drive_return: Option<shared_ie::DriveReturnBinding>,
     pub(crate) volume: Option<Uuid>,
     pub(crate) writer_epoch: Option<u64>,
     pub(crate) phase: MovePhase,
@@ -105,6 +107,19 @@ pub(super) async fn require_prepare_at(
         .await?
         .filter(|record| record.phase == loaded_phase(volume))
         .ok_or(CatalogError::PoolBusy)?;
+    if let Some(binding) = shared_ie::drive_return_binding_at(tr, serial, request).await? {
+        let mount =
+            library_observations::current_drive_mount_at(tr, ns, serial, &plan.barcode, volume)
+                .await?;
+        if binding.queue_expired() {
+            return Err(CatalogError::Invalid("驱动器归槽等待期限已到"));
+        }
+        if binding.plan() != plan || !mount.is_some_and(|(mount, _)| binding.matches_mount(&mount))
+        {
+            return Err(CatalogError::Invalid("原驱动器装载已结束"));
+        }
+        binding.require_drive(record.claim)?;
+    }
     if let Some(volume) = volume
         && writer_epoch(tr, ns, drive, record.claim, Some(volume))
             .await?
@@ -203,8 +218,10 @@ impl ManagedCatalog {
             }
             _ => return Err(CatalogError::OwnerFenced),
         };
+        let drive_return = shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
         Ok(Some(DriveUnloadWork {
             request,
+            drive_return,
             volume,
             writer_epoch,
             phase: execution.phase,
@@ -216,11 +233,12 @@ impl ManagedCatalog {
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
-        drive: &str,
-        claim: DeviceClaim,
+        owner: (&str, DeviceClaim),
         identity: (Uuid, Uuid),
         index: Option<ActiveIndexIdentity>,
+        generation: Option<DriveMountGeneration>,
     ) -> Result<bool> {
+        let (drive, claim) = owner;
         let (operation, command) = identity;
         self.db
             .run(|tr, _| async move {
@@ -236,6 +254,17 @@ impl ManagedCatalog {
                         };
                         if execution.plan.is_direct_drive_export() {
                             return Ok(false);
+                        }
+                        if let Some(binding) =
+                            shared_ie::drive_return_binding_at(&tr, serial, &request).await?
+                        {
+                            binding.require_drive(claim)?;
+                            if generation != Some(binding.generation())
+                                || (execution.phase == MovePhase::Prepared
+                                    && binding.queue_expired())
+                            {
+                                return Ok(false);
+                            }
                         }
                         require_command_assignment_at(&tr, ns, serial, &request).await?;
                         require_move_scope(&tr, ns, serial, &request, &execution.plan).await?;
@@ -279,6 +308,7 @@ impl ManagedCatalog {
                             volume,
                             writer_epoch,
                             settled: false,
+                            generation: None,
                         });
                         execution.error = None;
                         store(
@@ -307,7 +337,7 @@ impl ManagedCatalog {
         drive: &str,
         claim: DeviceClaim,
         operation: Uuid,
-        observation: std::result::Result<(), &str>,
+        observation: std::result::Result<Option<DriveMountGeneration>, &str>,
     ) -> Result<()> {
         if observation
             .as_ref()
@@ -347,6 +377,15 @@ impl ManagedCatalog {
                             }
                             execution.error = Some(detail.into());
                         } else {
+                            let generation = observation.expect("successful unload observation");
+                            if let Some(binding) =
+                                shared_ie::drive_return_binding_at(&tr, serial, &request).await?
+                                && generation
+                                    .is_none_or(|token| !token.after_unload(binding.generation()))
+                            {
+                                return Err(CatalogError::Invalid("卸载结果缺少原装载连续性"));
+                            }
+                            step.generation = generation;
                             step.settled = true;
                             execution.error = None;
                         }
@@ -359,15 +398,57 @@ impl ManagedCatalog {
             .await?
     }
 
-    pub(crate) async fn recover_drive_move(
+    pub(crate) async fn drive_return_recovery_address(
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
         drive: &str,
-        claim: DeviceClaim,
+    ) -> Result<Option<u16>> {
+        let tr = self.db.create_trx()?;
+        let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        let Some((request, _, _)) = drive_job(&tr, ns, serial, drive).await? else {
+            return Ok(None);
+        };
+        Ok(shared_ie::drive_return_binding_at(&tr, serial, &request)
+            .await?
+            .map(|binding| binding.address()))
+    }
+
+    pub(crate) async fn bound_drive_can_unload(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        request: &ManagementRequest,
+        plan: &MovePlan,
+    ) -> Result<bool> {
+        let tr = self.db.create_trx()?;
+        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+        let binding = shared_ie::drive_return_binding_at(&tr, serial, request)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let drive = plan
+            .source
+            .drive_serial
+            .as_deref()
+            .ok_or(CatalogError::Incomplete)?;
+        Ok(current(&tr, &owner_key(ns, serial, drive))
+            .await?
+            .is_some_and(|record| {
+                record.phase == loaded_phase(volume_for(request))
+                    && binding.require_drive(record.claim).is_ok()
+            }))
+    }
+
+    pub(crate) async fn recover_drive_move(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: (&str, DeviceClaim),
         no_medium: bool,
         densities: (u16, u16),
+        recovered: Option<(u16, DriveMountGeneration)>,
     ) -> Result<bool> {
+        let (drive, claim) = owner;
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
@@ -383,8 +464,12 @@ impl ManagedCatalog {
                         else {
                             return Ok(false);
                         };
+                        let binding =
+                            shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
                         let volume = volume_for(&request);
-                        if execution.phase == MovePhase::Prepared && volume.is_some() {
+                        if execution.phase == MovePhase::Prepared
+                            && (volume.is_some() || binding.is_some())
+                        {
                             return Ok(false);
                         }
                         namespace(&tr, serial, route).await?;
@@ -403,7 +488,19 @@ impl ManagedCatalog {
                         }
                         if let Some(step) = &mut execution.unload {
                             step.claim = claim;
-                            step.settled |= no_medium;
+                            if let Some(binding) = binding {
+                                if let Some((address, token)) = recovered
+                                    && no_medium
+                                    && address == binding.address()
+                                    && token.after_unload(binding.generation())
+                                    && step.generation.is_none_or(|settled| settled == token)
+                                {
+                                    step.generation = Some(token);
+                                    step.settled = true;
+                                }
+                            } else {
+                                step.settled |= no_medium;
+                            }
                             save(&tr, &request, &mut task, &execution).await?;
                         }
                         store(

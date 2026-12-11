@@ -7,6 +7,7 @@ use crate::managed_catalog::control::library_observations::{
 
 pub(crate) use crate::client::fdb::MoveBatchRequest as PrepareMoveBatch;
 pub(super) mod dispatch;
+pub(super) mod drive_return;
 
 const PROOF_LIFETIME_SECONDS: i64 = 300;
 
@@ -35,6 +36,8 @@ struct ResolvedSource {
     source: Option<ExportSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inbound: Option<intake::IntakeTask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drive: Option<drive_return::DriveReturn>,
     reason: Option<String>,
 }
 
@@ -44,6 +47,7 @@ impl ResolvedSource {
             scope,
             source: None,
             inbound: None,
+            drive: None,
             reason: Some(reason.into()),
         }
     }
@@ -73,6 +77,8 @@ impl PreparedBatch {
             && expected.iter().zip(fresh).all(|(old, new)| {
                 if let (Some(old_task), Some(new_task)) = (&old.inbound, &new.inbound) {
                     old.scope == new.scope && old_task.same_bound_path(new_task)
+                } else if let (Some(old_path), Some(new_path)) = (&old.drive, &new.drive) {
+                    old.scope == new.scope && old_path.same_path(new_path)
                 } else {
                     old == new
                 }
@@ -106,6 +112,11 @@ impl PreparedBatch {
                     result["source"] = json!(task.plan.source.address);
                     result["target"] = json!(task.plan.destination.address);
                     result["handoff_generation"] = json!(task.request.handoff_generation);
+                } else if let Some(path) = &item.resolution.drive {
+                    result["state"] = json!("prepared");
+                    result["scope"] = json!(item.resolution.scope);
+                    result["source"] = json!(path.plan.source.address);
+                    result["target"] = json!(path.plan.destination.address);
                 } else {
                     result["state"] = json!("rejected");
                     result["reason"] = json!(item.resolution.reason);
@@ -227,6 +238,7 @@ async fn resolve_storage(
     Ok(Some(ResolvedSource {
         scope,
         inbound: None,
+        drive: None,
         source: Some(ExportSource {
             namespace: ns,
             layout: layout.generation,
@@ -316,6 +328,7 @@ async fn resolve_return(
         scope: Some(scope),
         source: None,
         inbound: Some(task),
+        drive: None,
         reason: None,
     }))
 }
@@ -358,7 +371,15 @@ async fn resolve(
         let mut unknown = false;
         for (serial, ns) in &candidates {
             let found = if request.location == "homeslot" {
-                resolve_return(tr, *ns, serial, barcode, principal, request, logical_filter).await?
+                match resolve_return(tr, *ns, serial, barcode, principal, request, logical_filter)
+                    .await?
+                {
+                    Some(original) => Some(original),
+                    None => {
+                        drive_return::resolve(tr, *ns, serial, barcode, request, logical_filter)
+                            .await?
+                    }
+                }
             } else {
                 resolve_storage(tr, *ns, serial, barcode, request, logical_filter).await?
             };
@@ -589,6 +610,35 @@ impl AcceptedBatch {
                 item["source"] = json!(task.plan.source.address);
                 item["handoff_generation"] = json!(task.request.handoff_generation);
             }
+            if let Some(path) = &original.resolution.drive {
+                let scope = original
+                    .resolution
+                    .scope
+                    .as_ref()
+                    .ok_or(CatalogError::Corrupt("驱动器归槽缺少原授权范围"))?;
+                item["scope"] = json!(scope);
+                item["source"] = json!(path.plan.source.address);
+                item["queue_deadline"] = json!(self.queue_deadline);
+                if result.state == BatchItemState::Dispatching
+                    && let Some(task) =
+                        drive_return::receipt(tr, &scope.library_serial, path, original.item_id)
+                            .await?
+                {
+                    item["state"] = json!(match task["status"].as_str() {
+                        Some("succeeded") => BatchItemState::Succeeded,
+                        Some("failed") => {
+                            item["reason"] = json!("drive_return_refused");
+                            BatchItemState::Rejected
+                        }
+                        Some("cancelled") => BatchItemState::Cancelled,
+                        Some("running")
+                            if task["execution"]["error"].is_string()
+                                || task["execution"]["phase"] == "moving" =>
+                            BatchItemState::OutcomeUnconfirmed,
+                        _ => BatchItemState::Dispatching,
+                    });
+                }
+            }
             if let Some(target) = result.target {
                 item["target"] = json!(target);
             }
@@ -617,33 +667,18 @@ impl AcceptedBatch {
                 .pop()
                 .ok_or(CatalogError::Invalid("MOVE 批次项不存在"));
         }
-        let status = if self.items.iter().any(|item| {
+        let status = if items.iter().any(|item| {
             matches!(
-                item.state,
-                BatchItemState::WaitingResource
-                    | BatchItemState::Dispatching
-                    | BatchItemState::OutcomeUnconfirmed
-                    | BatchItemState::Unlocking
+                item["state"].as_str(),
+                Some("waiting_resource" | "dispatching" | "outcome_unconfirmed" | "unlocking")
             )
         }) {
             "in_progress"
-        } else if self
-            .items
-            .iter()
-            .all(|item| item.state == BatchItemState::Succeeded)
-        {
+        } else if items.iter().all(|item| item["state"] == "succeeded") {
             "succeeded"
-        } else if self
-            .items
-            .iter()
-            .all(|item| item.state == BatchItemState::Cancelled)
-        {
+        } else if items.iter().all(|item| item["state"] == "cancelled") {
             "cancelled"
-        } else if self
-            .items
-            .iter()
-            .all(|item| item.state == BatchItemState::Rejected)
-        {
+        } else if items.iter().all(|item| item["state"] == "rejected") {
             "failed"
         } else {
             "mixed"
@@ -743,6 +778,40 @@ async fn accept_item(
             reason: None,
             queue_order: Some(order),
             target: Some(task.plan.destination.address),
+        });
+    }
+    if let Some(path) = &original.resolution.drive {
+        if prepared.expires_at <= now {
+            return Ok(BatchItemResult::reject("source_proof_expired"));
+        }
+        let scope = original
+            .resolution
+            .scope
+            .as_ref()
+            .ok_or(CatalogError::Corrupt("驱动器归槽缺少原授权范围"))?;
+        let serial = &scope.library_serial;
+        let route = routes
+            .get(serial)
+            .copied()
+            .ok_or(CatalogError::Incomplete)?;
+        let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
+        if !drive_return::still_bound(tr, ns, serial, &prepared.request, path).await? {
+            return Ok(BatchItemResult::reject("original_drive_mount_ended"));
+        }
+        let queued = QueuedItem {
+            domain: prepared.request.management_domain,
+            principal: prepared.principal,
+            batch: prepared.batch_id,
+            item: original.item_id,
+        };
+        let Some(order) = queue_item(tr, serial, &queued).await? else {
+            return Ok(BatchItemResult::reject("waiting_queue_full"));
+        };
+        return Ok(BatchItemResult {
+            state: BatchItemState::WaitingResource,
+            reason: None,
+            queue_order: Some(order),
+            target: Some(path.plan.destination.address),
         });
     }
     let Some(source) = &original.resolution.source else {
@@ -932,9 +1001,25 @@ impl ManagedCatalog {
                             for (original, result) in
                                 saved.prepared.items.iter().zip(&mut saved.items)
                             {
-                                if item.is_some_and(|id| id != original.item_id)
-                                    || result.state != BatchItemState::WaitingResource
-                                {
+                                if item.is_some_and(|id| id != original.item_id) {
+                                    continue;
+                                }
+                                if result.state == BatchItemState::Dispatching {
+                                    if let (Some(path), Some(scope)) =
+                                        (&original.resolution.drive, &original.resolution.scope)
+                                        && drive_return::cancel(
+                                            &tr,
+                                            &scope.library_serial,
+                                            path,
+                                            original.item_id,
+                                        )
+                                        .await?
+                                    {
+                                        result.state = BatchItemState::Cancelled;
+                                    }
+                                    continue;
+                                }
+                                if result.state != BatchItemState::WaitingResource {
                                     continue;
                                 }
                                 let scope = original

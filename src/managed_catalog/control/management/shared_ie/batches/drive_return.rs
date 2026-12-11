@@ -1,0 +1,436 @@
+//! Pin a drive return to its original mount and run it through the managed MOVE task.
+use super::*;
+use crate::managed_catalog::control::library_observations::{
+    DriveMountProof, current_drive_mount_at, current_ie_inventory_at,
+};
+use crate::managed_catalog::drive_ownership::recall::pending;
+use crate::scsi::transport::DriveMountGeneration;
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DriveReturn {
+    namespace: Uuid,
+    logical_library: Uuid,
+    logical_revision: u64,
+    mount: DriveMountProof,
+    pub(super) plan: MovePlan,
+    assignment: Option<Value>,
+}
+
+impl DriveReturn {
+    pub(super) fn same_path(&self, other: &Self) -> bool {
+        let mut other = other.clone();
+        other.plan.captured_at.clone_from(&self.plan.captured_at);
+        *self == other
+    }
+
+    fn request(&self, serial: &str, epoch: u64, operation: Uuid) -> Result<ManagementRequest> {
+        let assignment = self.assignment.as_ref().unwrap_or(&Value::Null);
+        ManagementRequest::parse(json!({
+            "version":1,"library":serial,"namespace":self.namespace,"epoch":epoch,
+            "operation":operation,"change":{"kind":"media-move","barcode":self.plan.barcode,
+                "destination":"homeslot","logical_library":self.logical_library,
+                "pool":assignment["pool"],"volume":assignment["volume"],"revision":assignment["revision"]}
+        }))
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DriveReturnBinding {
+    pub(crate) domain: Uuid,
+    pub(crate) principal: Uuid,
+    pub(crate) scope: MoveBatchScope,
+    epoch: u64,
+    queue_deadline: i64,
+    path: DriveReturn,
+}
+
+impl DriveReturnBinding {
+    pub(crate) fn address(&self) -> u16 {
+        self.path.mount.address
+    }
+
+    pub(crate) fn generation(&self) -> DriveMountGeneration {
+        self.path.mount.generation
+    }
+
+    pub(crate) fn queue_expired(&self) -> bool {
+        chrono::Utc::now().timestamp() >= self.queue_deadline
+    }
+
+    pub(crate) fn media_identity(&self) -> Uuid {
+        self.path.mount.media_identity
+    }
+
+    pub(crate) fn plan(&self) -> &MovePlan {
+        &self.path.plan
+    }
+
+    pub(in crate::managed_catalog::control) fn matches_mount(
+        &self,
+        mount: &DriveMountProof,
+    ) -> bool {
+        &self.path.mount == mount
+    }
+
+    pub(in crate::managed_catalog::control) fn require_drive(
+        &self,
+        claim: DeviceClaim,
+    ) -> Result<()> {
+        if self.path.mount.drive_claim != claim {
+            return Err(CatalogError::OwnerFenced);
+        }
+        Ok(())
+    }
+}
+
+fn binding_key(serial: &str, operation: Uuid) -> Vec<u8> {
+    physical_key(serial, b'V', operation.as_bytes())
+}
+
+pub(in crate::managed_catalog::control) async fn binding_at(
+    tr: &Transaction,
+    serial: &str,
+    request: &ManagementRequest,
+) -> Result<Option<DriveReturnBinding>> {
+    let Some(binding) =
+        read::<DriveReturnBinding>(tr, &binding_key(serial, request.operation())).await?
+    else {
+        return Ok(None);
+    };
+    if binding.epoch != request.epoch()
+        || binding.scope.library_serial != serial
+        || binding
+            .path
+            .request(serial, binding.epoch, request.operation())?
+            .fingerprint()
+            != request.fingerprint()
+    {
+        return Err(CatalogError::Corrupt("驱动器归槽检查点与原请求不符"));
+    }
+    Ok(Some(binding))
+}
+
+pub(super) async fn resolve(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+    request: &PrepareMoveBatch,
+    logical_filter: Option<Uuid>,
+) -> Result<Option<ResolvedSource>> {
+    let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
+    let volume = assignment.as_ref().and_then(|a| a.volume_id);
+    let Some((mount, observed_at)) =
+        current_drive_mount_at(tr, ns, serial, barcode, volume).await?
+    else {
+        return Ok(None);
+    };
+    let Some((logical, revision)) =
+        logical_libraries::drive_library_at(tr, ns, serial, &mount.drive).await?
+    else {
+        return Ok(None);
+    };
+    if logical_filter.is_some_and(|expected| expected != logical) {
+        return Ok(None);
+    }
+    let scope = Some(MoveBatchScope {
+        library_serial: serial.to_owned(),
+        logical_library: Some(logical),
+    });
+    if assignment
+        .as_ref()
+        .is_some_and(|a| a.namespace != ns || a.volume_id.is_none())
+        || request
+            .pool
+            .is_some_and(|pool| assignment.as_ref().is_none_or(|a| a.pool_id != pool))
+    {
+        return Ok(Some(ResolvedSource::rejection(
+            scope,
+            "pool_scope_mismatch",
+        )));
+    }
+    let shared = history::verified_home(tr, ns, serial, barcode, logical).await;
+    let shared = match shared {
+        Ok(home) => home,
+        Err(error) if matches!(error.domain(), CatalogError::Invalid(_)) => {
+            return Ok(Some(ResolvedSource::rejection(scope, "home_unverified")));
+        }
+        Err(error) => return Err(error),
+    };
+    let original = moves::home_at(tr, ns, serial, barcode).await?;
+    let native =
+        ManagedCatalog::native_device_home_at(tr, ns, serial, barcode, assignment.as_ref()).await?;
+    let home = shared
+        .as_ref()
+        .map(|(address, _)| *address)
+        .or_else(|| original.as_ref().and_then(|plan| plan.home_address))
+        .or(native);
+    let Some(home) = home else {
+        return Ok(Some(ResolvedSource::rejection(scope, "home_unverified")));
+    };
+    if shared
+        .as_ref()
+        .is_some_and(|(address, map)| *address != home || *map != mount.map)
+        || original
+            .as_ref()
+            .is_some_and(|plan| plan.home_address != Some(home) || plan.map != mount.map)
+        || native.is_some_and(|address| address != home)
+        || logical_libraries::storage_library_at(tr, ns, serial, home).await?
+            != Some((logical, revision))
+    {
+        return Ok(Some(ResolvedSource::rejection(scope, "home_unverified")));
+    }
+    let plan = MovePlan {
+        version: 1,
+        barcode: barcode.to_owned(),
+        captured_at: observed_at,
+        map: mount.map.clone(),
+        source: MoveLocation {
+            address: mount.address,
+            kind: MoveLocationKind::Drive,
+            drive_serial: Some(mount.drive.clone()),
+        },
+        destination: MoveLocation {
+            address: home,
+            kind: MoveLocationKind::Storage,
+            drive_serial: None,
+        },
+        home_address: Some(home),
+    };
+    plan.validate()?;
+    let path = DriveReturn {
+        namespace: ns,
+        logical_library: logical,
+        logical_revision: revision,
+        mount,
+        plan,
+        assignment: assignment.as_ref().map(TapeAssignment::to_json),
+    };
+    let child = path.request(serial, 1, request.request_id)?;
+    match logical_libraries::require_mechanical_locations(
+        tr,
+        ns,
+        serial,
+        &child,
+        &[&path.plan.source, &path.plan.destination],
+        Some(home),
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(error)
+            if matches!(
+                error.domain(),
+                CatalogError::Invalid(_) | CatalogError::PoolBusy | CatalogError::Incomplete
+            ) =>
+        {
+            return Ok(Some(ResolvedSource::rejection(scope, "home_unavailable")));
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(Some(ResolvedSource {
+        scope,
+        source: None,
+        inbound: None,
+        drive: Some(path),
+        reason: None,
+    }))
+}
+
+pub(super) async fn still_bound(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    request: &PrepareMoveBatch,
+    path: &DriveReturn,
+) -> Result<bool> {
+    let found = resolve(
+        tr,
+        ns,
+        serial,
+        &path.plan.barcode,
+        request,
+        Some(path.logical_library),
+    )
+    .await?;
+    Ok(found
+        .and_then(|item| item.drive)
+        .is_some_and(|fresh| path.same_path(&fresh)))
+}
+
+pub(super) async fn receipt(
+    tr: &Transaction,
+    serial: &str,
+    path: &DriveReturn,
+    operation: Uuid,
+) -> Result<Option<Value>> {
+    let Some(binding) = read::<DriveReturnBinding>(tr, &binding_key(serial, operation)).await?
+    else {
+        return Ok(None);
+    };
+    if !binding.path.same_path(path) || binding.scope.library_serial != serial {
+        return Err(CatalogError::Corrupt("驱动器归槽回执与原路径不符"));
+    }
+    read_task_at(tr, path.namespace, serial, binding.epoch, operation)
+        .await?
+        .map(Some)
+        .ok_or(CatalogError::Corrupt("驱动器归槽缺少原 MOVE 任务"))
+}
+
+pub(super) async fn cancel(
+    tr: &Transaction,
+    serial: &str,
+    path: &DriveReturn,
+    operation: Uuid,
+) -> Result<bool> {
+    let Some(task) = receipt(tr, serial, path, operation).await? else {
+        return Ok(false);
+    };
+    if task["status"] != "queued" {
+        return Ok(false);
+    }
+    let request = ManagementRequest::parse(task["request"].clone())?;
+    cancel_queued_at(tr, serial, path.mount.changer_claim.round, &request, task).await?;
+    Ok(true)
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn try_queue_drive_return(
+        &self,
+        route: ActiveLibraryRoute,
+        serial: &str,
+        claim: DeviceClaim,
+    ) -> Result<bool> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        let prefix = physical_key(serial, b'q', &[]);
+                        if !requests::prefix_has_rows(&tr, &prefix).await? {
+                            return Ok(false);
+                        }
+                        match handoff::drive::require_admitting(&tr, ns, serial).await {
+                            Err(error) if matches!(error.domain(), CatalogError::OwnerFenced) => {
+                                return Ok(false);
+                            }
+                            other => other?,
+                        }
+                        rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
+                        let page = read_page(&tr, &prefix, None, MAX_WAITING_ITEMS, false).await?;
+                        for (queue, raw) in page.items {
+                            let idx: QueuedItem = serde_json::from_slice(&raw)
+                                .map_err(|_| CatalogError::Corrupt("归槽队列索引无效"))?;
+                            let key = accepted_key(idx.domain, idx.principal, idx.batch);
+                            let mut saved = read::<AcceptedBatch>(&tr, &key)
+                                .await?
+                                .ok_or(CatalogError::Incomplete)?;
+                            let pos = saved
+                                .prepared
+                                .items
+                                .iter()
+                                .position(|item| item.item_id == idx.item)
+                                .ok_or(CatalogError::Corrupt("归槽队列缺少原项目"))?;
+                            let original = &saved.prepared.items[pos].resolution;
+                            let Some(path) = &original.drive else {
+                                continue;
+                            };
+                            let scope = original
+                                .scope
+                                .as_ref()
+                                .filter(|scope| scope.library_serial == serial)
+                                .ok_or(CatalogError::Corrupt("归槽队列缺少原授权范围"))?;
+                            if saved.items[pos].state != BatchItemState::WaitingResource
+                                || saved.items[pos]
+                                    .queue_order
+                                    .is_none_or(|order| queue_key(serial, order) != queue)
+                                || idx.domain != saved.prepared.request.management_domain
+                                || idx.principal != saved.prepared.principal
+                            {
+                                return Err(CatalogError::Corrupt("归槽队列与原范围不符"));
+                            }
+                            let reason = if chrono::Utc::now().timestamp() >= saved.queue_deadline {
+                                Some("queue_deadline_exceeded")
+                            } else if !still_bound(&tr, ns, serial, &saved.prepared.request, path)
+                                .await?
+                            {
+                                Some("original_drive_mount_ended")
+                            } else {
+                                None
+                            };
+                            if let Some(reason) = reason {
+                                saved.items[pos] = BatchItemResult::reject(reason);
+                                write(&tr, &key, &saved)?;
+                                tr.clear(&queue);
+                                continue;
+                            }
+                            if current_ie_inventory_at(&tr, ns, serial).await?.is_none_or(
+                                |inventory| {
+                                    inventory
+                                        .occupied_storage
+                                        .contains(&path.plan.destination.address)
+                                },
+                            ) {
+                                continue;
+                            }
+                            require_management_domain(&tr, idx.domain).await?;
+                            if pending(&tr, ns, serial).await?.is_some()
+                                || exclusion::current_at(&tr, ns, serial).await?.is_some()
+                            {
+                                return Ok(false);
+                            }
+                            match native_device::require_library_available(&tr, ns, serial).await {
+                                Err(error) if matches!(error.domain(), CatalogError::PoolBusy) => {
+                                    return Ok(false);
+                                }
+                                other => other?,
+                            }
+                            let epoch = window(&tr, ns).await?.accepting;
+                            let child = path.request(serial, epoch, idx.item)?;
+                            let binding = DriveReturnBinding {
+                                domain: idx.domain,
+                                principal: idx.principal,
+                                scope: scope.clone(),
+                                path: path.clone(),
+                                epoch,
+                                queue_deadline: saved.queue_deadline,
+                            };
+                            let binding_key = binding_key(serial, idx.item);
+                            if tr.get(&binding_key, false).await?.is_some()
+                                || read_task_at(&tr, ns, serial, epoch, idx.item)
+                                    .await?
+                                    .is_some()
+                            {
+                                return Err(CatalogError::Corrupt("驱动器归槽操作标识重复"));
+                            }
+                            match enqueue_at(&tr, serial, &child).await {
+                                Err(error)
+                                    if matches!(
+                                        error.domain(),
+                                        CatalogError::ManagementQueueFull
+                                    ) =>
+                                {
+                                    return Ok(false);
+                                }
+                                other => {
+                                    other?;
+                                }
+                            }
+                            write(&tr, &binding_key, &binding)?;
+                            saved.items[pos].state = BatchItemState::Dispatching;
+                            saved.items[pos].queue_order = None;
+                            write(&tr, &key, &saved)?;
+                            tr.clear(&queue);
+                            return Ok(true);
+                        }
+                        Ok(false)
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+}

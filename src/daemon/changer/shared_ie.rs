@@ -211,7 +211,7 @@ impl Worker {
                         &arrived,
                         &snapshot.observation,
                         snapshot
-                            .storage_placements
+                            .element_placements
                             .as_ref()
                             .map(|proof| &proof.slots),
                     )

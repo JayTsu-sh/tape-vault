@@ -332,7 +332,18 @@ async fn legacy_drive_export_closes_only_without_a_command_intent() {
         kind: MoveLocationKind::Drive,
         drive_serial: Some("SIMDRV0000".into()),
     };
-    for phase in [MovePhase::Prepared, MovePhase::Moving] {
+    use super::legacy_reconciliation::LegacyMoveOutcome;
+    use crate::managed_catalog::drive_ownership::{Phase, Record, owner_key, store};
+    let domain = Uuid::from_u128(0xcf3129de_60df_439e_a6ff_17cbe603e741);
+    c.bind_shared_ie_management_domain(domain).await.unwrap();
+    let principal = Uuid::new_v4();
+    let drive_claim = DeviceClaim { node: 3, round: 99 };
+    for (phase, exported) in [
+        (MovePhase::Prepared, false),
+        (MovePhase::Unloading, false),
+        (MovePhase::Moving, false),
+        (MovePhase::Moving, true),
+    ] {
         let original_request = request(ns, &serial, "ieslot");
         let mut task = c
             .admit_changer_move(&serial, route, &original_request)
@@ -349,7 +360,14 @@ async fn legacy_drive_export_closes_only_without_a_command_intent() {
             phase,
             error: None,
             command: (phase == MovePhase::Moving).then(Uuid::new_v4),
-            unload: None,
+            unload: (phase != MovePhase::Prepared).then(|| super::plan::DriveUnload {
+                claim: drive_claim,
+                command: Uuid::new_v4(),
+                volume: None,
+                writer_epoch: None,
+                settled: true,
+                generation: None,
+            }),
         };
         save(&tr, &original_request, &mut task, &execution)
             .await
@@ -364,6 +382,18 @@ async fn legacy_drive_export_closes_only_without_a_command_intent() {
             tr.set(&home_key(ns, &serial, &original_plan.barcode), &encode(&json!({"version":1,
                 "epoch":original_request.epoch(),"operation":original_request.operation(),"address":1001})));
         }
+        store(
+            &tr,
+            &owner_key(ns, &serial, "SIMDRV0000"),
+            Record {
+                claim: drive_claim,
+                phase: Phase::Idle,
+                densities: 1,
+                write_densities: 1,
+                write_after_unix_ms: None,
+            },
+        )
+        .unwrap();
         tr.commit().await.unwrap();
 
         let rejected = c
@@ -395,10 +425,87 @@ async fn legacy_drive_export_closes_only_without_a_command_intent() {
                     route,
                     claim,
                     &original_request,
-                    execution.command.unwrap()
+                    execution.command.unwrap_or_else(Uuid::new_v4),
                 )
                 .await
                 .is_err()
+            );
+            let operation = original_request.operation();
+            let input = LegacyMoveReconciliation {
+                request_id: Uuid::new_v4(),
+                epoch: 1,
+                evidence_id: Uuid::new_v4(),
+                outcome: if exported {
+                    LegacyMoveOutcome::Exported
+                } else {
+                    LegacyMoveOutcome::UnloadedNotExported
+                },
+            };
+            let publish = |at: String, on_target: bool| {
+                let value = json!({"num_of_slots":3,"num_of_ieslots":1,"scsi_vendor_id":"SIM",
+                    "scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001","library_serial":serial,
+                    "owner":claim.node,"round":claim.round,"observed_at":at,
+                    "slot_layout":{"storage_start":1001,"ie_start":101},"move_map":original_plan.map,
+                    "volumes":[{"barcode":"TEST01L8","address":if on_target {101} else {1},
+                        "element_type":if on_target {3} else {4},"medium_type":1,
+                        "source_address":1001,"home_slot":null}],
+                    "drives":[{"serial":"SIMDRV0000","address":1,"barcode":if on_target {None} else {Some("TEST01L8")}}]});
+                let c = &c;
+                let serial = &serial;
+                async move {
+                    c.record_changer_inventory_sample(serial, route, claim, &value, None)
+                        .await
+                        .unwrap();
+                }
+            };
+            publish(crate::ltfs::label::ltfs_time_now(), !exported).await;
+            assert!(
+                c.inspect_legacy_move_reconciliation(
+                    domain, principal, &serial, route, operation, &input
+                )
+                .await
+                .is_err()
+            );
+            publish(crate::ltfs::label::ltfs_time_now(), exported).await;
+            let stale = c
+                .inspect_legacy_move_reconciliation(
+                    domain, principal, &serial, route, operation, &input,
+                )
+                .await
+                .unwrap();
+            publish(crate::ltfs::label::ltfs_time_now(), exported).await;
+            assert!(
+                c.settle_attested_legacy_move(domain, principal, &serial, route, &input, &stale)
+                    .await
+                    .is_err()
+            );
+            let evidence = c
+                .inspect_legacy_move_reconciliation(
+                    domain, principal, &serial, route, operation, &input,
+                )
+                .await
+                .unwrap();
+            let receipt = c
+                .settle_attested_legacy_move(domain, principal, &serial, route, &input, &evidence)
+                .await
+                .unwrap();
+            assert_eq!(receipt["operation"], json!(operation));
+            assert_eq!(receipt["outcome"], json!(input.outcome));
+            assert_eq!(
+                c.settle_attested_legacy_move(domain, principal, &serial, route, &input, &evidence)
+                    .await
+                    .unwrap(),
+                receipt
+            );
+            let tr = c.db.create_trx().unwrap();
+            assert!(pending_at(&tr, ns, &serial).await.unwrap().is_none());
+            let terminal = read_task_at(&tr, ns, &serial, input.epoch, operation)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                terminal["status"],
+                if exported { "succeeded" } else { "failed" }
             );
         }
     }

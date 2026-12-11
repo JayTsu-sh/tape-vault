@@ -28,6 +28,7 @@ pub struct IeDoorChange {
     pub address: u16,
     pub barcode: String,
     pub inserted: bool,
+    pub media_identity: Option<uuid::Uuid>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -36,6 +37,19 @@ pub struct IeDoorCycle {
     pub open: bool,
     pub changes: Vec<IeDoorChange>,
     pub evidence_complete: bool,
+}
+
+/// Device attestation of the physical occupant and its current threading
+/// generation. The occupancy portion also changes on resets or lost evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct DriveMountGeneration(pub(crate) [u8; 24]);
+
+impl DriveMountGeneration {
+    pub(crate) fn after_unload(self, original: Self) -> bool {
+        let generation = |token: Self| u32::from_be_bytes(token.0[20..].try_into().unwrap());
+        self.0[..20] == original.0[..20]
+            && (self == original || generation(original).checked_add(1) == Some(generation(self)))
+    }
 }
 
 pub trait ScsiTransport {
@@ -97,6 +111,18 @@ pub trait ScsiTransport {
         _holder: crate::scsi::reservation::ReservationKey,
     ) -> Result<()> {
         Err(TapeError::NotReady("设备未验证 I/E 站互锁能力".into()))
+    }
+
+    /// Active drive load evidence. The changer and the matching drive may
+    /// report the same generation for this absolute drive element address.
+    fn drive_mount_generation(&self, _address: u16) -> Option<DriveMountGeneration> {
+        None
+    }
+
+    /// An immutable cartridge identity independently observed by the controller.
+    /// A volume tag or an element-occupancy generation cannot supply this identity.
+    fn element_media_identity(&self, _address: u16) -> Option<uuid::Uuid> {
+        None
     }
 
     fn ie_slot_generation(&self, _address: u16) -> Option<[u8; 24]> {

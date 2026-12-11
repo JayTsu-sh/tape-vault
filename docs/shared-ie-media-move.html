@@ -1,0 +1,934 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>磁带 MOVE 操作设计 · 共享 I/E 槽（润色版）</title>
+<style>
+  * { box-sizing: border-box; }
+  html { scroll-padding: 1rem; }
+  body { margin: 0; font: 16px/1.78 system-ui, 'Microsoft YaHei', sans-serif; color: #20383b; background: #f6f8f7; }
+  header { background: #143c40; color: white; padding: 2.8rem max(5vw, 1rem); }
+  h1 { font-size: clamp(1.8rem, 4vw, 3rem); margin: .2rem 0; }
+  header p { max-width: 64em; margin: .4rem 0; }
+  main { max-width: 1380px; margin: auto; display: grid; grid-template-columns: 14em minmax(0, 1fr); gap: 2rem; padding: 2rem; }
+  nav { position: sticky; top: 1em; align-self: start; }
+  nav a { display: block; padding: .35rem 0; color: #126260; text-decoration: none; }
+  nav a:hover { text-decoration: underline; }
+  h2 { color: #124949; line-height: 1.35; margin: 0 0 1em; }
+  section { background: white; padding: clamp(1rem, 2.7vw, 2.4rem); margin-bottom: 1.3rem; border: 1px solid #d5e2df; border-radius: 8px; }
+  a { color: #09605c; }
+  li { margin: .6rem 0; }
+  ul, ol { padding-left: 1.6em; }
+  .scroll { overflow: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: .94em; }
+  td, th { text-align: left; vertical-align: top; border-bottom: 1px solid #cededb; padding: .65em; }
+  th { background: #e4efeb; }
+  td:first-child { font-weight: 600; min-width: 8em; }
+  tr:nth-child(even) { background: #f7faf9; }
+  code { overflow-wrap: anywhere; color: #204e5e; background: #edf4f4; padding: .08em .28em; border-radius: 3px; font-size: .92em; }
+  .note { background: #eef6f5; border-left: 4px solid #146c6a; padding: .8rem 1rem; border-radius: 4px; margin: 1rem 0; }
+  @media(max-width: 800px) {
+    main { display: block; padding: 1rem; }
+    nav { position: static; margin-bottom: 1.2rem; }
+    nav a { display: inline-block; margin-right: 1rem; }
+    table { min-width: 38rem; }
+  }
+  @media print {
+    body { background: white; font-size: 10pt; }
+    header { background: white; color: black; padding: 0; }
+    nav { display: none; }
+    main { display: block; padding: 0; }
+    section { border: 0; padding: 1rem 0; }
+    .scroll { overflow: visible; }
+    table { min-width: 0; }
+    tr { break-inside: avoid; }
+    h2 { break-after: avoid; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>磁带 MOVE 操作设计（共享 I/E 槽）</h1>
+  <p>多个软件逻辑库共用物理进出槽（I/E 槽）。每个槽位同一时间只负责一盘磁带的交接；凡是在数据库（FDB）中留有历史记录的磁带，重新入库时只能回到原来的逻辑库。</p>
+  <p>文档定位：目标架构设计 · 共享槽预约与显式入库功能待实现 · 代码参考版本 <code>d563def</code></p>
+</header>
+
+<main>
+  <nav aria-label="文档目录">
+    <strong>目录</strong>
+    <a href="#s0">核心术语速查</a>
+    <a href="#s1">MOVE 有哪些场景</a>
+    <a href="#s2">① 存储槽 → 驱动器：业务装带</a>
+    <a href="#s3">② 存储槽 → I/E：从库内出库</a>
+    <a href="#s4">③ I/E → 存储槽：先区分三种来带</a>
+    <a href="#s5">④ 驱动器 → 存储槽：卸载并归位</a>
+    <a href="#s6">驱动器 → I/E：拒绝直接出库</a>
+    <a href="#pool-cases">Pool 场景：出库后留在 I/E，谁能收回</a>
+    <a href="#s8">命令行如何使用和重试</a>
+    <a href="#s9">资源与权限</a>
+    <a href="#s10">任务与槽位生命周期</a>
+    <a href="#s11">入库前核对 FDB 历史归属</a>
+    <a href="#s12">故障及恢复矩阵</a>
+    <a href="#s13">CLI、SDK 与 HTTP 契约</a>
+    <a href="#s14">实现边界</a>
+    <a href="#s15">验收标准</a>
+  </nav>
+
+  <article>
+    <section id="s0">
+      <h2>核心术语速查</h2>
+      <p>为方便不同背景的读者理解，下文涉及的硬件、协议与系统概念统一约定如下：</p>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">术语 / 缩写</th>
+              <th scope="col">通俗解释</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>物理带库 / 软件逻辑库 / 存储池（Pool）</td>
+              <td><strong>物理带库</strong>是一台实体磁带库硬件；系统在软件层面将其划分为多个相互隔离的<strong>软件逻辑库</strong>（各自独占一部分存储槽和驱动器）；逻辑库内再按业务划分<strong>存储池（Pool）</strong>来管理磁带和数据。</td>
+            </tr>
+            <tr>
+              <td>共享 I/E 槽（进出槽）</td>
+              <td>Import/Export 槽（也称投递口/邮槽），用于人工放入或取出磁带。本设计中，多个软件逻辑库共用同一组物理 I/E 槽，按单次任务动态预约使用。</td>
+            </tr>
+            <tr>
+              <td>Home 槽（原存储槽 / 可信 Home）</td>
+              <td>磁带在库内原本存放的存储槽位置。<strong>可信 Home</strong> 指经系统数据库和最新库存核实、确认归属无误的原存储槽。</td>
+            </tr>
+            <tr>
+              <td>FDB</td>
+              <td>FoundationDB，系统的核心元数据与状态数据库，用来持久化记录磁带归属、历史记录、任务状态和共享槽预约信息。</td>
+            </tr>
+            <tr>
+              <td>Owner / HA 接管</td>
+              <td><strong>Owner</strong> 指持有本步骤所需设备执行权的节点。<strong>HA（高可用）接管</strong>时，接管节点先取得相应设备执行权，再按原任务检查点核对未完成的动作。</td>
+            </tr>
+            <tr>
+              <td>PR（持久预留锁）与机械 Gate</td>
+              <td><strong>PR</strong>（Persistent Reservation）作用于相应的 SCSI 设备。退带时核验目标驱动器的执行许可与 PR；机械搬运时核验换带器的执行许可与 PR。<strong>机械 Gate</strong> 是软件层的机械手互斥锁，确保同一时间只有一个任务在驱动机械手搬运。</td>
+            </tr>
+            <tr>
+              <td>穿带 / 退带（UNLOAD）</td>
+              <td>磁带送入驱动器后，磁带会被拉出缠绕到磁头上以便读写，称为<strong>穿带</strong>。穿带状态下机械手无法直接抓取磁带，必须先执行<strong>退带（UNLOAD）</strong>将磁带收回带盒并弹出就绪。</td>
+            </tr>
+            <tr>
+              <td>Access=1 / Access=0</td>
+              <td>带库盘点信息中的可访问标志位。<code>Access=1</code> 表示机械手当前可以抓取该位置的磁带；<code>Access=0</code> 表示暂不可抓取（例如驱动器仍在穿带，或 I/E 门处于打开状态）。</td>
+            </tr>
+            <tr>
+              <td>CDB / Sense</td>
+              <td><strong>CDB</strong>（Command Descriptor Block）是发给带库或驱动器的底层 SCSI 指令数据包；<strong>Sense</strong> 是硬件返回的详细状态码或错误诊断信息。</td>
+            </tr>
+            <tr>
+              <td>Namespace / 请求 epoch / 布局代次</td>
+              <td><strong>Namespace</strong> 标识管理命名空间。请求的 <code>epoch</code> 取自管理窗口的 <code>window.accepting</code>，随原请求保存。<strong>布局代次</strong>标识计划所依据的带库资源配置版本；发令前另行核对该版本与实际地址图。</td>
+            </tr>
+            <tr>
+              <td>幂等确认 / 落带</td>
+              <td><strong>幂等确认</strong>指重复提交同一请求时，系统直接返回原任务结果，不会重复执行搬运；<strong>落带</strong>指文件数据已经实际写入磁带介质中。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="s1">
+      <h2>MOVE 有哪些场景</h2>
+      <p>磁带在带库内主要有三种位置：<strong>存储槽</strong>、<strong>驱动器</strong>和<strong>共享 I/E 槽</strong>。它们之间的流转路径如下表所示：</p>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">起点 \ 终点</th>
+              <th scope="col">到存储槽</th>
+              <th scope="col">到驱动器</th>
+              <th scope="col">到共享 I/E 槽</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>存储槽</td>
+              <td>已在原位时直接确认成功；普通 MOVE 不支持库内调换存储槽</td>
+              <td>① 业务装带</td>
+              <td>② 从库内出库</td>
+            </tr>
+            <tr>
+              <td>共享 I/E 槽</td>
+              <td>③ 收回未取走的带、旧带重新入库、新带首次入库</td>
+              <td>不支持直达：须先入库到存储槽，再走①</td>
+              <td>重复提交原交接时直接幂等确认；不支持在 I/E 槽之间调换</td>
+            </tr>
+            <tr>
+              <td>驱动器</td>
+              <td>④ 卸载（退带）后归回原存储槽</td>
+              <td>不支持直达：须先走④归位，再走①装入新驱动器</td>
+              <td>禁止直出：须先完成④归位，再单独提交②出库</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="note">
+        <strong>全文示例约定：</strong>下文均以同一台物理带库为例。软件逻辑库 <strong>A</strong> 独占存储槽 <code>1001</code> 和驱动器 <code>D1</code>；软件逻辑库 <strong>B</strong> 独占存储槽 <code>1020</code>；A 与 B 共享 I/E 槽 <code>101</code>。示例磁带条码为 <code>AA0013L8</code>。这些编号仅用于帮助理解库存变化；实际执行命令时，请将 <code>SERIAL</code>（带库序列号）、<code>A_UUID</code>、<code>POOL_UUID</code>、<code>TASK_ID</code> 替换为真实值。文中异常提示均为设计语义说明。
+      </div>
+      <p><strong>如何阅读下文中的 SCSI 硬件步骤：</strong></p>
+      <ul>
+        <li><strong>库存复核：</strong>换带器先通过 <code>MODE SENSE(10)</code>（操作码 0x5A，页 0x1D）获取带库内所有槽位、驱动器和机械手的编号映射表（元素地址图），再通过 <code>READ ELEMENT STATUS</code>（0xB8）盘点起点、终点是否有带、条码是否匹配以及机械手是否可抓取（可访问性）。下文简称这一步为“库存复核”。</li>
+        <li><strong>机械搬运：</strong>换带器执行 <code>MOVE MEDIUM</code>（0xA5），传入机械手、起点和终点的硬件绝对地址（示例中的 <code>D1</code> 会先转换为对应的驱动器元素地址）。</li>
+        <li><strong>驱动器操作：</strong>驱动器执行 <code>LOAD/UNLOAD</code>（0x1B，装带/退带）和 <code>TEST UNIT READY</code>（0x00，检测是否准备就绪）。</li>
+        <li><strong>职责边界：</strong>存储池和逻辑库的权限校验全部由 FDB 完成；底层的 SCSI 指令只负责操作已选定的具体设备和槽位。</li>
+      </ul>
+    </section>
+
+    <section id="s2">
+      <h2>① 存储槽 → 驱动器：业务装带</h2>
+      <p><strong>触发入口：</strong>用户读取已写入磁带（落带）的文件时触发，例如执行 <code>ltfsctl -e NODE:7411 -l SERIAL -p POOL_UUID fdb --logical-library A_UUID get /archive/report.pdf ./report.pdf</code>。调度器会根据文件的可用副本定位目标磁带，并在对应逻辑库内优先挑选兼容的空闲驱动器，必要时按召回规则让出已载带的驱动器。运维 CLI 不提供直接将磁带搬入驱动器的命令（即无 <code>move -L drive</code>）。如果数据命中缓存或磁带已在驱动器中，则无需执行 MOVE。</p>
+      <p><strong>正常流程：</strong>确认存储槽 <code>1001</code> 存放着 <code>AA0013L8</code> 且驱动器 <code>D1</code> 为空后，锁定条码、起点和驱动器身份，执行搬运。只有库存复核确认 <code>1001</code> 已空且 <code>D1</code> 已装入该磁带，系统才确认搬运完成；待驱动器准备就绪并核验磁带卷身份无误后，才开放数据读取。</p>
+      <p><strong>SCSI 执行与确认：</strong>换带器执行 <code>MOVE MEDIUM(1001 → D1)</code>，库存复核确认 <code>1001</code> 为空、<code>D1</code> 含原条码。驱动器通过 <code>TEST UNIT READY</code> 检查就绪状态，自动装带流程按需下发 <code>LOAD</code> 并等待就绪。注意：<strong>机械搬运到位、驱动器就绪、卷身份核验通过</strong>是三个相互独立、可分别观测的状态。</p>
+      <p><strong>召回时让出已载带的驱动器。</strong> 召回先选择本逻辑库内兼容的空驱动器。没有空驱动器时，沿用现有调度器的让出条件：优先检查已载读卷，写卷仅在轮换条件与写入结清条件均满足时参与。无法安全让出则继续等待。选中已载卷时，在同一召回计划中固定旧卷、装载记录、可信 home、驱动器和请求卷的原源。先按④完成旧卷归槽，再按①装入请求卷。两个阶段分别提交意图和到位证据；两次 MOVE 之间换主时，核验旧卷已在原 home、驱动器为空、预约仍属原任务、请求卷仍在原源，才继续第二步。若已产生新装载、原源变化或旧卷结果未知，保留检查点并停止发令。</p>
+      <p><strong>LOAD 的独立检查点。</strong> 仅在需要显式 LOAD 时，驱动执行者先持久记录原任务、驱动器序列号、执行代次、介质身份及 LOAD 意图，确认驱动器许可后发令。回执丢失时保留驱动器占用；接管者隔离旧执行者，核对原命令、驱动状态及实际介质。TEST UNIT READY 返回未就绪时仍可能正在穿带，显示“装带结果待核对”，不得据此重发 LOAD。证实原带就绪并核验卷身份后才开放访问；仅在证实原命令未执行或已终止且确需装带时，才可按原任务重新规划该阶段。</p>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">异常发生点</th>
+              <th scope="col">系统表现与磁带位置</th>
+              <th scope="col">处理方式</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>挑选驱动器时，A 的兼容驱动器全忙，但 B 有空闲驱动器</td>
+              <td>业务只能等待 A 的驱动器，磁带留在 <code>1001</code>（不能借用 B 的驱动器）；如果 A 根本没有配置兼容驱动器，则报配置不满足</td>
+              <td>全忙时排队等待资源；无兼容设备时核查 A 的驱动器分配与兼容性</td>
+            </tr>
+            <tr>
+              <td>发令前发现 <code>1001</code> 已空、条码不符，或 <code>D1</code> 已被其他磁带占用</td>
+              <td>报告库存发生变化；本次尚未搬动磁带，旧库存记录已不可信</td>
+              <td>重新盘点完整库存，核对条码与设备身份，保留原锁定计划</td>
+            </tr>
+            <tr>
+              <td><code>MOVE</code> 指令返回结果丢失（回包丢失）</td>
+              <td>任务显示“搬运结果待核对”，磁带可能已经进入 <code>D1</code></td>
+              <td>由持有相应设备执行权的节点核验 <code>1001</code> 和 <code>D1</code> 的实际状态；若已到位则直接确认完成</td>
+            </tr>
+            <tr>
+              <td>磁带已到位 <code>D1</code>，但驱动器一直未就绪，或卷身份校验不符</td>
+              <td>未就绪时继续等待；卷身份不符时立即中止数据访问。两种情况均记录最后可信位置为 <code>D1</code></td>
+              <td>分别排查驱动器状态或核对磁带卷 UUID，不要重复触发装带</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="s3">
+      <h2>② 存储槽 → I/E：从库内出库</h2>
+      <p><strong>出库绑定本次在位。</strong> 客户端在发送首次执行请求前持久保存服务端解析的原介质与在位凭证；服务端受理时复核凭证。单盘和批次均在受理时固定介质身份、原存储槽及本次在位代次；同盘离开后再回到同槽须产生新代次。断电、维护开仓、设备执行权失守或事件记录中断后，当前 owner 先冻结受影响的存储槽。无法证明连续在位时，持久作废旧代次；恢复盘点只能建立新代次。旧凭证及未发令的排队项按原路径已结束处理；已有发令意图的项保留原计划和占用，先核对原结果。排队只延后分配目标 I/E。发令前发现原代次已结束，原项终止并报告原路径已结束。回执不明先查原操作。若首次提交从未受理，仅在客户端持久保存的权威绑定仍可验证时恢复；缺少原绑定时提示重新确认，不自动按当前条码选带。</p>
+      <p><strong>出库命令（目标设计）：</strong>已配置默认服务地址时，只需执行 <code>ltfsctl tape move AA0013L8 -L ieslot</code>（未配置时加上节点地址 <code>ltfsctl -e NODE:7411 tape move AA0013L8 -L ieslot</code>）。首次提交只需指定条码和目的地：<code>-L ieslot</code> 表示物理出库，<code>-L homeslot</code> 表示归回原存储槽。目标固定为物理库共享清单中已授权的可出库 I/E 槽，具体槽位由系统自动挑选；出库完成后，磁带保留原有的存储池、卷和文件目录记录。</p>
+      <p><strong>按条码自动定位：</strong>服务端在 FDB 中检索操作者有权操作的磁带范围，核对物理库、所属逻辑库（如已启用）、当前存储池或未分池状态、归属版本号以及可信库存；只有匹配结果唯一且具备权限时才进入规划。如果多个可操作物理库中出现相同条码，系统会报错提示歧义，此时可用小写 <code>-l</code> 限定物理库或逻辑库；如果同一物理库内出现重复条码，则直接停止并要求核对实物。遇到找不到可操作磁带、历史与库存冲突，或依赖不可用导致无法确认唯一性时，均不得预约槽位或发令；错误信息仅展示操作者有权查看的范围。</p>
+      <p><strong>固定原请求与幂等：</strong>客户端首次提交前会自动在本地持久保存操作 UUID、条码、目的地 <code>ieslot</code> 及可选的带库范围，并打印请求文件路径。服务端将操作 UUID 与解析出的磁带持久绑定，同一 UUID 重试直接返回原结果（即使该条码后续出现在另一台物理库，也不会重新选带）。分配目标时将其与受理时的源绑定及布局代次一起持久保存；发令前会再次核验原磁带、当前归属、离线状态和权限。任务回执会展示任务 ID、物理库、逻辑库、存储池（或未分池）、条码、实际起点及已选目标（等槽期间目标显示“待分配”）。</p>
+      <p><strong>正常流程：</strong>确认 <code>1001</code> 有目标磁带且共享槽 <code>101</code> 空闲并支持出库。A 的任务先在 FDB 中预约 <code>101</code>，记录交接代次和空槽保护基线后执行搬运。在交接连续性得到证明且库存复核确认 <code>1001</code> 为空且 <code>101</code> 出现原条码后，任务标记为成功并立即释放机械手互斥锁；此时 <code>101</code> 状态转为“等待人工取走”。只有等操作员取走磁带、关好 I/E 门，且系统重新盘点确认 <code>101</code> 为空后，逻辑库 B 才能预约使用 <code>101</code>。</p>
+      <p><strong>SCSI 执行与确认：</strong>换带器执行 <code>MOVE MEDIUM(1001 → 101)</code>，库存复核确认 <code>1001</code> 为空且 <code>101</code> 含原条码，且核空至到位期间的连续性已证实，方可对外宣布搬运成功。人工取带属于后续独立事件；关门后必须通过完整的库存盘点确认 <code>101</code> 为空，才能释放槽位预约。</p>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">异常发生点</th>
+              <th scope="col">系统表现与磁带位置</th>
+              <th scope="col">处理方式</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>池内磁带仍在线，或 FDB 归属记录与实际库存矛盾</td>
+              <td>本请求未发 MOVE。库存与归属冲突时分别显示当前观测和最后可信位置，位置未核实时标记待核对</td>
+              <td>核对磁带归属；若磁带仍在线，需先执行独立的离线操作</td>
+            </tr>
+            <tr>
+              <td>A 和 B 同时争抢最后一个空槽，或所有共享槽都在等待人工取走</td>
+              <td>未抢到槽位的任务进入“等待 I/E 资源”排队状态；磁带留在各自原位，不占用机械手</td>
+              <td>等待出现可信空槽，或手动取消排队任务；若等待队列已满，新请求会收到队满提示</td>
+            </tr>
+            <tr>
+              <td>无授权的出库槽、槽位出库方向未证实，或 I/E 门处于打开状态</td>
+              <td>前两种报配置或硬件能力问题；门开则提示“暂不可访问”</td>
+              <td>核对共享槽授权及硬件进出方向能力；关门后基于最新库存复查原计划</td>
+            </tr>
+            <tr>
+              <td>预约 <code>101</code> 后，人工意外向 <code>101</code> 放入了另一盘磁带</td>
+              <td>原任务暂停并报错“目标槽被占”；因尚未发令，<code>AA0013L8</code> 仍留在 <code>1001</code></td>
+              <td>核对 <code>101</code> 内的实际磁带；严禁向已有磁带的槽位发令，也不可擅自更换目标槽</td>
+            </tr>
+            <tr>
+              <td>人工取带时机异常</td>
+              <td><strong>到位确认后长期未取：</strong>任务保持成功，<code>101</code> 持续保留占用。<br><strong>到位确认前就被提前取走：</strong>起点和终点同时为空，系统无法判断结果</td>
+              <td>前者按正常流程取走即可；后者保留原槽位预约，需凭可核验的人工交接证据进行对账</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="s4">
+      <h2>③ I/E → 存储槽：先区分三种来带</h2>
+      <p>当磁带位于共享 I/E 槽需要进入库内存储槽时，系统严格区分三种场景，操作命令与选槽逻辑如下：</p>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">现场情况</th>
+              <th scope="col">操作员命令</th>
+              <th scope="col">系统如何选定目标存储槽</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>场景 1：收回未取走的带</strong><br>A 出库到 <code>101</code> 后尚未被取走，原出库交接仍有效</td>
+              <td><code>ltfsctl tape move AA0013L8 -L homeslot</code></td>
+              <td>核对 A 的原出库交接记录与 FDB 归属，只允许搬回原来的可信存储槽 <code>1001</code></td>
+            </tr>
+            <tr>
+              <td><strong>场景 2：旧带重新入库</strong><br>已取走的旧带被人工重新放入 <code>101</code></td>
+              <td>拟新增显式入库命令：<br><code>ltfsctl tape intake AA0013L8 -l A_UUID</code></td>
+              <td>查询 FDB 历史记录，确认原属逻辑库为 A，且原存储槽 <code>1001</code> 空闲可用</td>
+            </tr>
+            <tr>
+              <td><strong>场景 3：新带首次入库</strong><br>从未登记过的外部新带首次放入 <code>101</code></td>
+              <td>拟新增显式入库命令：<br><code>ltfsctl tape intake NEW001L8 -l A_UUID</code></td>
+              <td>核实介质身份且完整历史无记录后，在 A 中挑选一个空闲存储槽；到位后登记归属 A（初始为未分池状态）</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p><strong>正常流程：</strong>交接员先通过 deposit 取得放入许可，按返回槽位放带并关门，系统盘点完整库存，根据条码定位唯一的源 I/E 槽。凡是人工重新放入的磁带，操作员必须显式提交条码和目标库。发令前，系统在 FDB 事务中核对历史归属，并同时锁定源 I/E 槽和目标存储槽；搬运完成并确认 <code>101</code> 为空、目标槽含原带后，在同一个 FDB 事务中保存可信存储位置、结清本次入库或收回任务，并释放 <code>101</code> 的预约。<strong>注意：物理入库仅负责搬运登记，不会自动格式化磁带或导入文件索引。</strong></p>
+      <p><strong>SCSI 执行与确认：</strong>FDB 校验原交接或历史归属并锁定目标后，换带器执行 <code>MOVE MEDIUM(101 → 已预约存储槽)</code>。库存复核必须同时看到 <code>101</code> 为空且目标槽含原条码。如果发现该磁带历史归属于其他逻辑库，系统会在发出任何 SCSI 搬运指令前直接拒绝。</p>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">异常发生点</th>
+              <th scope="col">系统表现与磁带位置</th>
+              <th scope="col">处理方式</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>A 的旧带重新插入后，误申请入库到 B</td>
+              <td>返回错误 <code>intake_library_mismatch</code>；磁带留在 <code>101</code>，B 的存储槽 <code>1020</code> 不被预约，机械指令发送次数为 0</td>
+              <td>由具备权限的操作员向 A 重新提交入库请求；解除存储池绑定或清理旧任务记录，均无法抹除磁带的历史逻辑库归属</td>
+            </tr>
+            <tr>
+              <td>FDB 不可用、历史命名空间覆盖不全，或同条码存在冲突历史</td>
+              <td>报告依赖不可用或历史待核对；磁带留在 <code>101</code>，不建立新的归属关系</td>
+              <td>恢复 FDB 或补齐历史数据后，按原申请重新核对；若原逻辑库已被撤销，则转人工介入处理</td>
+            </tr>
+            <tr>
+              <td>门未关、条码无法读取、出现两盘相同条码，或请求条码与实物不符</td>
+              <td>无法确定唯一来源，中止搬运；系统仅展示最后一次可信盘点的位置</td>
+              <td>现场核对实物并重新盘点。缺少条码或目标库的 <code>intake</code> 请求会直接被拒</td>
+            </tr>
+            <tr>
+              <td>旧带的 <code>1001</code> 已被占或原位记录缺失；新带入库时 A 已满</td>
+              <td><strong>旧带：</strong>报原位冲突或未知，即使 A 有其他空槽也不会擅自改放。<br><strong>新带：</strong>可等待 A 腾出空槽</td>
+              <td>核对旧槽位或清理 A 的空间。无论新旧带，均严禁借用 B 的空存储槽</td>
+            </tr>
+            <tr>
+              <td>A 和 B 同时认领同一盘无历史的新带</td>
+              <td>FDB 事务保证只有一个请求能成功预约并执行，另一个请求无法发出 <code>MOVE</code></td>
+              <td>查询胜出的原任务；首次入库确认后，该磁带即建立历史归属，后续请求按已有归属规则处理</td>
+            </tr>
+            <tr>
+              <td><code>MOVE</code> 搬运已实际完成，但 FDB 写回状态失败</td>
+              <td>磁带可能已进入 <code>1001</code>，但系统目录仍停留在上一次检查点状态</td>
+              <td>恢复后核对原代次与两端证据；连续性失证时按原操作分别处理首次入库、旧带重入或原交接收回；磁带卷身份未核实前不开放数据访问</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="s5">
+      <h2>④ 驱动器 → 存储槽：卸载并归位</h2>
+      <p><strong>触发入口：</strong>业务读写结束释放驱动器时可触发自动归位；如需手动显式归位，执行 <code>ltfsctl tape move AA0013L8 -L homeslot</code>。</p>
+      <p><strong>正常流程：</strong>确认 <code>D1</code> 装有 <code>AA0013L8</code> 且可信原槽位为 <code>1001</code>。先结束驱动器占用并确认 <code>1001</code> 为空；如果磁带仍处于穿带状态，系统先记录“正在退带（UNLOAD）”阶段并执行退带。确认机械手可以从 <code>D1</code> 抓取磁带后，再下发 <code>MOVE</code> 搬运。只有确认 <code>D1</code> 为空且 <code>1001</code> 含原条码，才报告归位成功。</p>
+      <p><strong>SCSI 执行与确认：</strong>驱动器仍穿带时，先向 <code>D1</code> 发送 <code>UNLOAD</code>（0x1B，LOAD 位设为 0）。随后重新读取带库库存，确认 <code>D1</code> 含原带且 <code>Access=1</code>（机械手可抓取）、原存储槽空闲可用，再向换带器发送 <code>MOVE MEDIUM(D1 → 1001)</code>。若 <code>D1</code> 已处于可抓取状态，则跳过退带步骤。最终以 <code>D1</code> 为空且 <code>1001</code> 含原条码作为归槽完成标准。</p>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">异常发生点</th>
+              <th scope="col">系统表现与磁带位置</th>
+              <th scope="col">处理方式</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>D1</code> 仍在读写数据，或驱动器序列号核验不匹配</td>
+              <td>报告业务占用或设备身份异常；不会强制退带</td>
+              <td>等待原业务读写结束，或排查硬件设备映射关系</td>
+            </tr>
+            <tr>
+              <td><code>1001</code> 已被占、原槽位未知，或原槽位归属其他逻辑库</td>
+              <td>准备阶段直接拒绝，磁带留在 <code>D1</code></td>
+              <td>核对原槽位与库存；严禁为了腾出驱动器而随便找一个空槽塞进去</td>
+            </tr>
+            <tr>
+              <td><code>UNLOAD</code> 超时，且 <code>Access</code> 仍为 0（不可抓取）</td>
+              <td>显示“卸载结果未知”；磁带可能仍在穿带或退带进行中</td>
+              <td>保留驱动器和原任务占用，等待硬件上报可抓取证据；注意：发生主备切换（换主）并不能证明退带已经结束</td>
+            </tr>
+            <tr>
+              <td><code>UNLOAD</code> 已成功，但 <code>MOVE</code> 明确未执行</td>
+              <td>显示“已退带、尚未归槽”；磁带仍在 <code>D1</code> 内但已弹出可抓取</td>
+              <td>在任务状态中记下已完成的退带动作，核对原目标槽后继续处理剩余的搬运步骤</td>
+            </tr>
+            <tr>
+              <td><code>MOVE</code> 回包丢失</td>
+              <td>显示“归槽待核对”；若盘点确认已在 <code>1001</code> 且 <code>D1</code> 为空，则直接结清</td>
+              <td>查询原任务并核验两端状态；注意：如果盘点发现磁带仍在 <code>D1</code>，尚不足以断定搬运命令已彻底终止（可能正在执行中）</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="s6">
+      <h2>驱动器 → I/E：拒绝直接出库</h2>
+      <p><strong>准入规则：</strong>收到出库请求时，只要执行器从可信库存确认磁带仍在驱动器中，就直接拒绝并提示“磁带位于驱动器，请先归槽后出库”。这条规则同时适用于未分池磁带、已离线的池内磁带，以及<strong>已经退带但仍停留在驱动器内</strong>的磁带。</p>
+      <div class="note">
+        <strong>版本说明：</strong>当前参考分支 <code>d563def</code> 仍保留了从驱动器直接出库的实现，本节规定的是新的目标架构行为。
+      </div>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">现场场景</th>
+              <th scope="col">任务表现</th>
+              <th scope="col">设备与资源状态</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>磁带在 <code>D1</code>，提交出库（<code>ieslot</code>），无论 <code>101</code> 空闲还是已满</td>
+              <td>直接拒绝出库，不会进入等待 I/E 的排队队列</td>
+              <td>不预约任何共享 I/E 槽；<code>UNLOAD</code> 与 <code>MOVE MEDIUM</code> 指令发送次数均为 0</td>
+            </tr>
+            <tr>
+              <td>确实需要将 <code>D1</code> 内的磁带运出</td>
+              <td>先单独提交“④ 归位（<code>homeslot</code>）”；待确认 <code>D1</code> 为空且原存储槽出现原条码后，再用新请求提交“② 出库（<code>ieslot</code>）”</td>
+              <td>两个任务分别独立记录各自的起止位置；第二步仍按正常流程核对存储池、离线状态和空闲 I/E 槽</td>
+            </tr>
+            <tr>
+              <td>归槽失败或超时，导致现场位置不明</td>
+              <td>保留原归槽任务，继续查询并核对硬件结果</td>
+              <td>不启动出库任务，也不允许通过重提 <code>ieslot</code> 绕过归槽确认</td>
+            </tr>
+            <tr>
+              <td>归槽成功，但随后 I/E 槽没有空位</td>
+              <td>归槽任务保持成功，出库任务按“② 从库内出库”的规则排队等槽</td>
+              <td>磁带安全停放在原存储槽，驱动器已提前释放给其他业务使用</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p><strong>升级过渡处理：</strong>在新规则切换前，旧版本已经发出或可能已发出的驱动器直出指令，仍须沿用原任务核对磁带的实际位置——已经到位则如实结清，结果未知则保留检查点及槽位占用，严禁补发新的直出指令。若旧任务停在 UNLOAD 与 MOVE 之间，先隔离旧发令者。证明原带已退带且仍在原驱动器、MOVE 意图未提交且没有在途副作用后，在同一事务写入原回执“已退带、未出库”并仅释放本任务占用。证明不足则保留检查点与占用。后续归槽由操作员另行提交 homeslot。</p>
+    </section>
+
+    <section id="pool-cases">
+      <h2>Pool 场景：出库后留在 I/E，谁能收回</h2>
+      <p><strong>跨库批次的池断言。</strong> --pool 对整次操作只解析一个普通池。名称在允许范围内有多义时，受理前要求普通池 UUID；逐项核对实际池身份。提供多副本池标识时拒绝，不展开对底层池或各副本的 MOVE。省略池仍按每盘原归属核验。</p>
+      <p>假设磁带 <code>AA0013L8</code> 属于逻辑库 A 下的普通存储池 <code>Pool A</code>，原存储槽为 <code>1001</code>，共享 I/E 槽为 <code>101</code>。下面分别讨论 <code>Pool B</code> 也在逻辑库 A 内、以及 <code>Pool B</code> 属于逻辑库 B 的两种情况。</p>
+      <p><strong>核心原则：</strong>物理存储槽按逻辑库划分，磁带的存储池归属由 FDB 记录。命令中的 <code>--pool</code> 参数仅用于<strong>核对</strong>磁带当前的存储池身份，<strong>单次 MOVE 操作只更新物理位置，绝不改变原有的存储池归属、卷身份和在线/离线状态。</strong></p>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">现场状态与操作</th>
+              <th scope="col">CLI 或任务表现</th>
+              <th scope="col">操作后的可观测结果</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>① <code>Pool A</code> 的磁带仍在线，申请出库</td>
+              <td>仅按条码申请出库，系统自动查出归属 <code>Pool A</code> 且仍在线，拒绝出库。需先按业务流程离线，再申请出库</td>
+              <td>未发送 <code>MOVE</code>。磁带仍在 <code>1001</code>，归属 <code>Pool A</code></td>
+            </tr>
+            <tr>
+              <td>② 已离线，从 <code>Pool A</code> 出库到 <code>101</code>，暂不取走</td>
+              <td>按条码申请出库，系统自动查出归属 <code>Pool A</code> 且已离线；到位确认后任务成功，槽位显示“等待取走”</td>
+              <td><code>1001</code> 为空，<code>101</code> 存放 <code>AA0013L8</code>；仍属 <code>Pool A</code> 且离线，槽位保留给 A 的原交接</td>
+            </tr>
+            <tr>
+              <td>③ 未取走，按 <code>Pool A</code> 请求收回</td>
+              <td>按条码申请 <code>homeslot</code>，系统自动解析出归属 <code>Pool A</code>。核对原交接与空闲可信原位后，从 <code>101</code> 搬回 <code>1001</code></td>
+              <td><code>101</code> 为空，<code>1001</code> 有原带；<code>Pool A</code> 归属不变。若 <code>1001</code> 已被占，则停在 <code>101</code> 等待核对</td>
+            </tr>
+            <tr>
+              <td>④ 未取走，指定<strong>同一逻辑库</strong>下的 <code>Pool B</code> 请求收回</td>
+              <td>虽能查到 <code>Pool B</code>，但与磁带当前所属池不符。目标契约返回“显式指定的池与当前归属不匹配”</td>
+              <td>未发送机械指令。磁带仍在 <code>101</code> 归属 <code>Pool A</code>；原出库成功回执与待取交接继续有效</td>
+            </tr>
+            <tr>
+              <td>⑤ 未取走，指定<strong>另一个逻辑库</strong>及其 <code>Pool B</code> 请求收回</td>
+              <td>因池成员关系或逻辑库范围校验不通过而被拒。其他逻辑库无权仅凭共享槽号接管 A 的交接</td>
+              <td>未发送机械指令，B 的存储槽未被预约。磁带仍在 <code>101</code>，归属 A 库的 <code>Pool A</code></td>
+            </tr>
+            <tr>
+              <td>⑥ 未分池的已登记磁带申请归槽</td>
+              <td>省略 <code>--pool</code> 时按归属和原交接正常核对；若显式指定 <code>Pool B</code> 则直接拒绝</td>
+              <td>前者确认到位后仍保持未分池状态；后者留在 <code>101</code>，机械指令发送次数为 0</td>
+            </tr>
+            <tr>
+              <td>⑦ 确实已被人工取走，随后重新放回 <code>101</code></td>
+              <td>必须走拟新增的 <code>intake</code> 命令，显式指定条码和逻辑库。因 FDB 有 A 库历史，只允许回 A 的可信原槽；申请入 B 被拒</td>
+              <td>若仍属 <code>Pool A</code>，回库后保持 <code>Pool A</code>；若此前已通过独立流程解绑存储池，仍受 A 库历史约束，回库后为 A 库未分池状态</td>
+            </tr>
+            <tr>
+              <td>⑧ 请求已保存，但排队等待期间磁带的池、卷或归属版本发生变化</td>
+              <td>发令前系统重新核对原请求的 pool、volume 和版本号，发现不一致立即停止；重试原请求时不允许篡改这些值</td>
+              <td>尚未发令时磁带留在原位；若指令可能已发出，须先核对原起点与原终点，不能仅因归属变化就断定磁带没动</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p><strong>命令对照示例：</strong>先执行第 1 条完成场景②；确认磁带已到 <code>101</code> 且无人取走后，第 2、3、4 条分别演示从该状态出发的不同操作（<code>POOL_A</code>、<code>POOL_B</code> 为池 UUID，<code>A_UUID</code>、<code>B_UUID</code> 为逻辑库 UUID）：</p>
+      <ol>
+        <li>出库到共享槽：<code>ltfsctl tape move AA0013L8 -L ieslot</code></li>
+        <li>原池收回：<code>ltfsctl tape move AA0013L8 -L homeslot</code></li>
+        <li>同库误选 Pool B：<code>ltfsctl -e NODE:7411 --pool POOL_B tape move AA0013L8 -l A_UUID -L homeslot --request wrong-pool.json</code></li>
+        <li>跨库申请 Pool B：<code>ltfsctl -e NODE:7411 --pool POOL_B tape move AA0013L8 -l B_UUID -L homeslot --request wrong-library.json</code></li>
+      </ol>
+      <p><strong>如何验收：</strong>针对场景④和⑤，先记录原出库任务 ID、<code>101</code> 的交接记录、磁带池 UUID 以及硬件机械指令计数。提交错误申请后，核查 <code>UNLOAD</code> 和 <code>MOVE MEDIUM</code> 的指令计数增量必须均为 0（<code>READ ELEMENT STATUS</code> 等只读盘点单独计数），同时确认 <code>101</code> 仍有原条码、原交接有效、<code>Pool B</code> 未增加成员。接着按场景③仅凭条码和 <code>homeslot</code> 收回磁带，核对 <code>101</code> 空、<code>1001</code> 有原带且仍属 <code>Pool A</code>。如果业务确实需要将磁带或数据移交至 <code>Pool B</code>，应通过独立的数据与目录交接流程实现，本设计不提供通过 MOVE 换池的入口。</p>
+    </section>
+
+    <section id="s8">
+      <h2>命令行如何使用和重试</h2>
+      <p><strong>请求的管理域。</strong> CLI 请求文件、SDK 和 HTTP 写请求绑定首次取得的稳定 FDB 管理域身份。节点地址可以改变；入口先核对预期管理域，再查回原请求或受理新请求。异域重放在建立任务和预约前拒绝。旧文件只有在可从原信封或权威记录验证所属域时才恢复。</p>
+      <p>通用 <code>move</code> 命令通过 <code>-L</code> 指定目的地：<strong>出库和归槽</strong>的首次请求都只需提供条码和目的地，服务端自动解析当前所属的存储池与逻辑库，并校验操作者权限。以下短命令均假设已配置默认服务连接地址。</p>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">常用参数</th>
+              <th scope="col">填写内容</th>
+              <th scope="col">用途说明</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>-e, --endpoint</code></td>
+              <td><code>ltfsd</code> 服务节点地址，例如 <code>NODE:7411</code></td>
+              <td>当前 CLI 必填，可重复指定多个节点（<code>NODE</code> 替换为实际主机）</td>
+            </tr>
+            <tr>
+              <td><code>-l, --library</code></td>
+              <td>物理库序列号或逻辑库 UUID</td>
+              <td>MOVE 可省略，且最多传一次：传物理库序列号时在库内逐盘核对归属；传逻辑库 UUID 时只允许操作该逻辑库的磁带。<code>intake</code> 必须指定目标。已划分逻辑库时指定目标逻辑库 UUID；未划分时指定物理库序列号</td>
+            </tr>
+            <tr>
+              <td><code>-p, --pool</code></td>
+              <td>当前普通存储池的名称或 UUID</td>
+              <td>出库和归槽均可省略；若显式填写，必须与当前池匹配（未分池磁带不能指定池）。MOVE 不会改变池归属</td>
+            </tr>
+            <tr>
+              <td><code>BARCODE</code></td>
+              <td>磁带条码，例如 <code>AA0013L8</code></td>
+              <td>指定目标磁带，系统会从库存自动定位起点，无需手工输入源槽位号</td>
+            </tr>
+            <tr>
+              <td><code>-L, --location</code></td>
+              <td><code>homeslot</code> 或 <code>ieslot</code></td>
+              <td><code>homeslot</code> 表示归回原可信存储槽；<code>ieslot</code> 表示出库到合格的 I/E 槽（注意区分大小写，小写 <code>-l</code> 限定带库范围，接受物理库序列号或逻辑库 UUID）</td>
+            </tr>
+            <tr>
+              <td><code>--request</code></td>
+              <td>本地请求文件路径</td>
+              <td>首次执行可省略，CLI 会自动生成并打印路径（无法确定状态目录时须手工指定）。每个新动作使用独立文件；重试同一动作必须复用原文件</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p><strong>如何限定一次 MOVE 的范围（目标契约）：</strong>小写 <code>-l</code> 限定在哪个库查找和操作磁带，大写 <code>-L</code> 指定这批磁带共同的目的地类型。列表中每盘磁带各自独立核对权限、归属、实际库存和执行结果。</p>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">调用示例</th>
+              <th scope="col">解析与执行规则</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>ltfsctl tape move T001 T002 -L ieslot</code></td>
+              <td>省略带库范围。在操作者有权访问的所有库内逐盘定位；若某盘在多个物理库中重码，仅该盘报错歧义</td>
+            </tr>
+            <tr>
+              <td><code>ltfsctl tape move T001 T002 -L ieslot -l SERIAL</code></td>
+              <td>两盘都在指定物理库内查找（允许分属不同逻辑库）；若某盘不在该物理库内，仅该盘报错</td>
+            </tr>
+            <tr>
+              <td><code>ltfsctl tape move T001 T002 -L homeslot -l UUID</code></td>
+              <td>从 FDB 查出该逻辑库所属的物理库，只为属于该逻辑库的磁带规划归槽；越界项直接失败，不扩大搜索范围</td>
+            </tr>
+            <tr>
+              <td><code>ltfsctl tape move T001 -L ieslot -l SERIAL -l UUID</code></td>
+              <td>参数重复，整条请求在受理或预约前直接拒绝（重复传长参数或混用长短参数同样拒绝）</td>
+            </tr>
+            <tr>
+              <td><code>ltfsctl tape intake NEW001L8 -l UUID</code></td>
+              <td>用 <code>UUID</code> 明确指定目标逻辑库；已划分时仅传物理库序列号无效；未划分时使用 -l SERIAL</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p>服务端按 FDB 登记的物理库序列号与逻辑库 UUID 精确匹配 <code>-l</code> 参数值，无需额外类型前缀。若标识未登记或无权限则拒绝；若同一值同时匹配到物理库和逻辑库，则报错歧义。即使已限定到某个逻辑库，仍须核对物理库存中的条码唯一性。回执会记录实际的物理库与逻辑库，重试沿用原绑定。</p>
+      <p><em>兼容说明：</em>原有的 <code>--logical-library UUID</code> 保留作为兼容写法。旧脚本若同时传入物理库和 <code>--logical-library</code>，服务端会校验二者的父子隶属关系，冲突则拒绝；新脚本统一使用单个 <code>-l</code>。</p>
+      <p><strong>归槽解析与绑定机制：</strong>执行归槽时，系统按条码解析出唯一有权操作的磁带，从完整库存核对当前起点，并结合原交接记录或可信设备记录确认原存储槽；若遇到归属冲突、原槽不明或原槽被占，则直接停止。首次请求会在服务端持久绑定操作 ID、磁带身份、归属版本号、目的地和经验证的原槽位；后续重试只恢复原请求，绝不换带、换库或重选槽位。单盘 CLI、SDK、保留的单盘 HTTP 路由和批次子项采用相同受理条件。确认受理前固定搬运路径、原源元素和可信 home；从驱动器归槽时同时固定驱动器序列号及本次装载记录。相同磁带重新装入同一驱动器后，旧装载记录已经结束，尚未发令的旧请求返回“原路径已结束”，不得卸载新一轮装载。已发令或结果未知时继续核对原阶段。从 I/E 收回还绑定原出库任务、源槽和交接代次。普通运维命令不接受手工传入硬件槽位号。同样执行 <code>homeslot</code> 时，磁带在 I/E 槽和在驱动器中会触发不同的内部流程，实际路径会在任务回执中清晰展示。</p>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">使用场景</th>
+              <th scope="col">命令格式或规则</th>
+              <th scope="col">返回结果与后续动作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>首次提交 move 出库（目标设计）</td>
+              <td><code>ltfsctl tape move BARCODE -L ieslot</code></td>
+              <td>服务端自动解析磁带归属、校验操作者出库权限并挑选 I/E 槽；客户端自动保存本地请求文件</td>
+            </tr>
+            <tr>
+              <td>首次提交 move 归槽</td>
+              <td><code>ltfsctl tape move BARCODE -L homeslot</code></td>
+              <td>同时适用于驱动器归槽和共享 I/E 原交接收回；客户端自动保存本地请求文件</td>
+            </tr>
+            <tr>
+              <td>首次提交 intake（拟新增）</td>
+              <td><code>ltfsctl tape intake BARCODE -l UUID</code></td>
+              <td>条码和目标库必填；服务端自动查历史并选槽，不接受指定池或强制跨库参数</td>
+            </tr>
+            <tr>
+              <td>查询任务状态</td>
+              <td><code>ltfsctl -e NODE:7411 task show TASK_ID</code></td>
+              <td>提交 <code>move</code> 后会返回 <code>requests</code> 数组，取出对应的 <code>task_id</code> 查询任务进度和磁带实际位置</td>
+            </tr>
+            <tr>
+              <td>网络超时未收到回执（幂等重试）</td>
+              <td>出库与归槽均用：<code>ltfsctl tape move --request FILE</code>（<code>FILE</code> 为首次执行时打印的路径）<br>intake 拟采用：<code>ltfsctl -e NODE:7411 tape intake --request intake.json</code></td>
+              <td>直接使用原请求文件重提，复用同一个操作 ID。重试时省略条码和 <code>-L</code>，严禁顺手更改目的地</td>
+            </tr>
+            <tr>
+              <td>取消任务</td>
+              <td><code>ltfsctl -e NODE:7411 task cancel TASK_ID</code></td>
+              <td>排队阶段可直接取消；请求返回后再查原任务确认结果。一旦已下发机械指令，系统会保留原计划直至硬件结果核实完毕</td>
+            </tr>
+            <tr>
+              <td>判断是否可以人工取带</td>
+              <td>查询出库任务及对应共享槽的交接状态（共享槽状态展示为拟新增功能）</td>
+              <td>回执需同时展示逻辑库、条码、起止位置、已完成阶段、最后可信库存及是否处于“等待取走”；若仅显示 <code>queued</code>（排队中）或 <code>running</code>（执行中），此时不可取带</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p><strong>状态回显示例（拟定文案）：</strong>同一条出库请求在不同阶段对应的清晰提示：</p>
+      <ul>
+        <li>排队中：“等待 I/E 空槽；源位置 1001；尚未下发机械指令”</li>
+        <li>出库完成：“搬运成功；1001 已空；101 存放 AA0013L8；等待人工取走”</li>
+        <li>结果未明：“MOVE 指令已发；结果待核对；原计划 1001 → 101；请查询原任务”（注意：此时只展示有实测证据的位置，绝不把计划目的地当成当前位置）</li>
+      </ul>
+    </section>
+
+    <section id="s9">
+      <h2>资源与权限</h2>
+      <p><strong>调用者与现场交接权限。</strong> 管理入口从受信认证上下文取得操作者身份，转发到 owner 时保持可验证的原身份。库存、通知、任务及批次明细按可见范围过滤；认领、发令、取消和人工结清分别校验相应权限，后台推进新阶段前复核。撤权后由当前设备负责人完成必要的安全清理。按物理站可触及的所有槽授权现场交接员开门，并审计开门与取放；单库操作权限不能单独授权打开共用站。</p>
+      <p><strong>互锁能力的现场启用条件。</strong> 按设备型号、固件、连接视野、站及搬运方向登记现场证据。核实实际锁定范围、可读取的锁态、门事件连续性、换主及解锁结果；以实测范围互斥。出库须覆盖最终核空至到位证明，入库及收回须覆盖最终核实源带至两端到位证据持久保存。不能证明连续保护的方向不启用。当前状态为待现场实测。</p>
+      <ul>
+        <li><strong>资源划分模型：</strong>物理带库统一调度机械手。每个共享 I/E 槽在物理库内只维护一份资源记录，可授权给多个软件逻辑库按需申请。一台物理库可以创建多个逻辑库，各自独占分配给它的部分驱动器和存储槽，其余未分配的驱动器和存储槽可暂留在物理库中待分配；存储池、文件目录和卷身份沿用现有模型。</li>
+        <li><strong>硬件前提与厂商差异：</strong>软件层共享 I/E 槽的前提是，同一个受管换带器的硬件地址图必须能同时看到相关的驱动器、存储槽以及实际可进出的 I/E 槽。设备固件分区决定了主机实际可见的元素地址——我们可以在“能看到这些资源的同一个固件分区”之上做软件逻辑库共享，但不能用软件授权跨越固件分区边界。只有经盘点核实、且进出方向能力（支持进库/出库）已证实的物理槽才可加入共享池；方向信息缺失、矛盾或未经验证的槽位不得当作可用依据。带库固件的虚拟 I/E 或延迟投递特性须另行制定设备契约。</li>
+        <li><strong>三权分立（控制权、槽位预约、介质归属）：</strong>
+          <ul>
+            <li><em>设备执行权：</em>执行器须持有当前步骤对应设备的许可与 PR 才能发出机械指令；机械手动作另受软件 Gate 串行调度。</li>
+            <li><em>槽位预约：</em>记录同一物理 I/E 地址当前只被唯一一个任务或一盘在槽磁带占用。</li>
+            <li><em>介质归属：</em>磁带属于哪个逻辑库、存储池和卷，完全以原任务和已确认的目录为准，绝不根据共享槽地址反向猜测。</li>
+          </ul>
+        </li>
+        <li><strong>配置与视图隔离：</strong>物理库管理员负责配置共享槽及有权使用的逻辑库名单。槽位加入物理库共享清单后，需从原逻辑库的独占 I/E 清单中移出；目标配置只在物理库层面登记 I/E 元素，逻辑库仅拥有使用权限（旧版独占地址在迁移前须先结清原有任务）。业务侧查询某逻辑库时，仅返回本库有权使用的槽位可用性和本库磁带详情；待认领的外来磁带条码及其他逻辑库的磁带信息，仅对物理库管理员入口可见。</li>
+        <li><strong>盘点边界与禁止绕过：</strong>库存扫描只负责如实记录硬件现状，哪怕发现空槽、满槽、外来磁带或磁带挪位，也不会自动修改归属或触发搬运。正常托管期间，严禁通过直连设备命令行、带库前面板或其他管理软件绕过 FDB 直接操控机械手；人工按交接流程放带/取带后，统一由 FDB 记录与硬件盘点结果对账。</li>
+      </ul>
+      <p>参考资料：IBM 对 TS4300 固件分区与 TS4500 虚拟 I/O 地址采用不同契约，实际共享配置以目标设备的实测观测为准。<a href="https://www.redbooks.ibm.com/redbooks/pdfs/sg245946.pdf#page=293">IBM TS4300 指南</a> · <a href="https://www.ibm.com/docs/en/ts4500-tape-library/1.12.3?topic=addresses-importexport-element-io-slot">IBM TS4500 虚拟 I/O 文档</a></p>
+    </section>
+
+    <section id="s10">
+      <h2>任务与槽位生命周期</h2>
+      <p><strong>配置变更与库外 home。</strong> 重分配槽位、撤销逻辑库及变更地址图的事务，须检查持久 home 和历史归属引用，包括介质已取至库外且无活动任务的情况。遇冲突先拒绝；显式迁移须核对原槽身份和新布局，在结清活动操作后原子更新归槽绑定及历史。地址号码相同不能证明是原槽。</p>
+      <p><strong>交还时盘点所有交接状态。</strong> 冻结受理后，release 清单覆盖待认领、已认领但等槽、已预约、命令结果未知、待人工核对和待取走。记录槽、介质、适用的原任务及放入或交接代次。可能在途的命令和站锁须先结清；其余不能当场结清的记录随清单持久隔离。acquire 逐项对账；外部控制期间无法证明原次放入连续时，旧认领禁止发令，重新核实实物后才能认领。交还还须使连续性无法证明的存储槽在位代次失效；重新取得后即使原槽同码，也须建立新代次。驱动器装载记录同样依赖连续性：交还、失权、维护或观测中断后，按受影响驱动器核实原装载是否持续。仅有同一驱动器序列号、条码和卷 UUID 不能排除重新装载；无法证明时冻结旧记录，复核后为当前装载建立新代次。旧归槽凭证和已排队的未发令项按原路径已结束结清；已提交 LOAD、UNLOAD 或 MOVE 意图的项保留原检查点和占用，先隔离并核对结果。准备凭证及已受理等槽项继续绑定旧代次，禁止自动刷新。已提交发令意图的项先隔离并核对原结果。</p>
+      <div class="note">
+        <strong>FDB 事务边界：</strong>每盘磁带的单个执行阶段对应一个短事务。规划事务读取生效配置、布局版本号（代次）、磁带归属及执行权，并原子写入原计划、阶段和所需预约。普通 MOVE 只读取资源配置，仅管理员调整布局时才写配置并递增代次；与活动预约冲突的配置变更必须等待或拒绝。发令前会再次确认计划仍然有效，若事务提交结果不明则先查询原操作。<strong>所有 SCSI 硬件指令都在 FDB 可重试事务之外执行</strong>（避免事务自动重试导致重复发令）；待硬件结果经盘点核实后，再用短事务原子发布新位置、槽位占用和任务结果。整批多盘磁带各自独立结清，部分失败不会回滚其他已经完成的物理搬运。
+      </div>
+      <ol>
+        <li><strong>持久化受理：</strong>收到请求后，先在 FDB 持久化记录物理库、命名空间（Namespace）、逻辑库、操作 UUID、条码、归属版本号和目标语义，确保重试时返回同一个任务。随后由有权读取库存的执行器进行完整盘点，校验地址图、设备序列号、条码唯一性、进出方向、门状态、设备控制权及业务范围。</li>
+        <li><strong>排队等待与选槽：</strong>若共享槽暂无合格空位，已获授权的请求可在有容量上限的队列中进入 <code>waiting_resource</code>（等待资源）状态，此时不占用机械手互斥锁（机械 gate）、驱动器或任何共享槽。系统会明确区分“队列已满”“逻辑库无授权槽”“槽位暂满”“门开/暂不可访问”和“方向能力未知”等不同原因。资源释放时按受理顺序服务满足条件的请求，条件未齐的等待任务不得阻塞其他已就绪的请求。等待超时仅终止尚未发令的任务。</li>
+        <li><strong>事务预约：</strong>FDB 以“物理库身份 + 绝对元素地址”作为唯一键锁定共享槽，同时保存当前命名空间、布局版本号（代次）、起止位置、当前阶段、逻辑库、原操作 ID、条码及已知卷身份。即使命名空间发生变化，也必须核查该物理地址上是否仍有旧占用。选槽与搬运计划在同一事务中提交：入库时同时预约目标存储槽；出库在选槽前会先核对起点必须为存储槽，若磁带仍在驱动器中则直接拒绝该请求。遇到并发选槽冲突时，仅允许尚未锁定计划的请求重新选槽。</li>
+        <li><strong>单次发令：</strong>每下发一条会改变硬件状态的 SCSI 指令前，先在 FDB 落盘记录当前阶段，获取机械手互斥锁，并二次确认当前 Owner 身份、槽位预约、配置版本、设备许可和 PR 锁。若最终盘点或设备校验发现状态已变，则重新采样。退带（<code>UNLOAD</code>）与搬运（<code>MOVE</code>）严格分步执行与核对。计划一旦锁定，后续暂停、故障恢复或高可用主备切换（HA 接管）均沿用原定地址，不中途变道。</li>
+        <li><strong>物理出库完成与取带释放：</strong>证明从发令前核空到首次到位的交接连续性，确认原条码已到达目标 I/E 槽且起点为空后，在同一事务中保存搬运成功回执、将槽位状态置为 <code>awaiting_pickup</code>（等待取走），并释放机械手互斥锁（让其他槽位和任务可以继续工作）。槽位继续保留原逻辑库、原任务和条码记录。待操作员取带并关闭 I/E 门后，当前 Owner 通过完整可信盘点证实该槽已空且硬件布局未变，再通过事务释放槽位预约。取带事件独立于原 MOVE 回执，且磁带的存储池与卷归属不会因取带而清除。注意：门开、不可访问或盘点数据缺失都不能作为“已取走”的证据。</li>
+        <li><strong>放入、收回与异常介质处理：</strong>入库或收回后，只有完整库存确认原条码位于指定存储槽且源 I/E 槽为空，才在同一个 FDB 事务中保存可信位置、结清原任务并释放源槽预约。
+          <ul>
+            <li><em>外来新带：</em>人工放入的外部磁带先登记为“待认领”。操作员显式提交目标库和条码后，系统按完整库存定位唯一源槽并在目标库选定空存储槽；搬运到位后登记为目标库下的“未分池”磁带，后续再单独执行分配存储池或导入索引。</li>
+            <li><em>取带前收回：</em>原逻辑库可凭原出库记录，在磁带被取走前将其收回至原可信存储槽。</li>
+            <li><em>旧带再次放入：</em>已知归属的磁带被取走后再次放入，也必须由原归属库发起显式入库并回到原可信存储槽；若无原位证据，则转人工核对。仅凭条码相同不能轻信磁带内容，开放数据读取前仍须核验卷身份。</li>
+            <li><em>异常隔离：</em>搬运核对时若发现槽内仍有其他带、条码变化、重复条码、起止丢失或中途被人工掉包，该槽立即转入人工核对状态。</li>
+          </ul>
+        </li>
+        <li><strong>取消与故障接管：</strong>排队中的任务可直接取消。已预约但确知尚未发令的任务，仅当原预约记录与最新库存完全匹配时，才允许原子取消。只要硬件执行结果尚未确认，就必须保留原任务、槽位占用及相关的机械锁，直到完成全面核对才能结清或释放。<strong>严禁使用超时自动过期（TTL）、强制清锁或管理员猜测来强行释放槽位。</strong>处于“等待人工取走”的槽位占用，在跨主备切换、服务重启和维护窗口期间均持久保留。</li>
+      </ol>
+    <p><strong>四条路径的并发边界。</strong> 业务装卸、运维 MOVE 和 intake 共用资源冲突检查。形成搬运计划时在同一 FDB 事务中认领介质和本阶段的源、目标，驱动器端同时校验装载记录与读写占用。已有在途动作时暂停竞争项；先完成的动作若已结束原在位或装载代次，竞争项以原路径已结束结清。写带和归槽争用同一驱动时，归槽须等写入及卷提交结清，再取得排他执行权。上线、分池、解池及修改卷身份的入口与发令意图事务检查同一介质记录。归属或在线状态先改变时，按原修订拒绝已失效的计划；意图先提交时，冲突变更等待该阶段结清，结果未知期间继续保留占用。</p>
+      <p><strong>取消或等槽超时。</strong> 取消和等待预算到期均按原任务、放入代次及预期阶段提交，与发令意图写入同一认领记录并产生事务冲突。尚未进入发令且未留下站锁副作用时，同一事务保存取消或超时回执、释放本任务的预约并解除认领。原带仍在且连续性已核实，恢复同次放入的待认领状态，B 可用新请求申请。证据不足则转待核对。若已锁站或命令可能在途，先按原任务完成设备核对与清理；旧请求重试只读取原回执，延迟清理不得更改后继认领。</p>
+      <p><strong>绑定本次放入。</strong> 盘点发现人工放入后，服务端按物理库、站、源槽和布局记录一条待认领记录，为本次放入分配不可复用的代次。首次受理 intake 时，用短事务把原操作、目标库、介质身份和该记录绑定。同代次的 A、B 请求只能有一个取得认领权；竞争失败的请求返回认领冲突。等待目标库空槽期间不占机械手。发令前用逐槽事件或等效保护核对从本次放入、受理、排队到最终取带互锁之间的连续性。若已取走、同码重插或开门后无法排除替换，尚未发令的旧请求以“原认领失效”结束，重试仍返回原结果。重新核实当前实物后以新代次、新请求认领；命令可能已发时先结清原任务。</p>
+      <p><strong>从 I/E 取带的互锁。</strong> 显式 intake 与原交接收回均在最后一次核实源带前取得设备互锁或经验证的等效保护。保护须经过机械手取带，持续到源槽为空、目标存储槽含原带的同次可信盘点证据已关联原任务并持久保存。此后才允许放入下一盘，按新的待认领记录处理。原交接收回还须验证自出库到位以来该槽内介质的连续性。平台无法提供全程保护时拒绝发令；发令后失去保护则保留原任务和预约，先核对已有证据。</p>
+      <p><strong>原存储槽的保留。</strong> FDB 按物理库和存储元素持久记录 home 与介质的绑定。带在驱动器、共享槽或已取至库外期间，绑定继续有效。选新带目标时在预约事务中同时检查物理空闲、活动预约和 home 绑定。只有独立且获授权的迁移、退役或释放流程，在结清活动任务并更新历史后才能解除绑定；因此长期外存的磁带仍占用一个归槽名额。</p>
+      <p><strong>操作员何时可取带。</strong> 可取带须同时满足原出库已确认到位、原交接仍有效、现场交接员对实际可触及范围有权开门，以及锁域已允许开门且无收回等冲突操作。开始受控取带与开始收回须对同一交接和锁域互斥；取带先取得权利时，收回等待关门与盘点，原带已取走则结束原路径。收回先取得保护时，现场入口显示暂不可取。通知附交接代次，开门前复核当前状态；已过期的成功通知不能授权开门。</p>
+      <p><strong>受控取带入口。</strong> 拟定 CLI 为 ltfsctl tape pickup EXPORT_TASK_ID，SDK 为 request_pickup，HTTP 为 POST /libraries/{serial}/admin/ie-pickups。请求绑定原出库任务、交接代次和幂等请求 ID；CLI 从原回执取代次。服务端核验现场交接权限，在同一 FDB 事务中认领交接和实际锁域，返回 pickup_id 及查询地址。同 ID 重试查询原申请。搬运结束时的解锁只表示设备锁态；开门许可绑定本次 pickup_id、交接代次及锁域，只能用于本次取带。授权开门前复核持有者、代次和门态；由前面板开门的设备须证明其开门流程受同一许可约束，方可启用受控取带。客户端退出后当前 owner 接续：证实未开门且许可已撤销、无在途解锁时可撤销认领；已开门则待关门后盘点。原槽已空时原子记录取走并释放；能证明原带一直在槽内时恢复原交接；锁态、介质或连续性待核实时保留占用。</p>
+      <p><strong>空站首次放带。</strong> 拟定 CLI 为 ltfsctl -l SERIAL tape deposit，SDK 为 request_deposit，HTTP 为 POST /libraries/{serial}/admin/ie-deposits。交接员申请一次放入，服务端选择其有权开门的锁域及一个已核实为空、可入向且未预约的 I/E 槽。返回指定槽、现场操作 ID 和查询地址。例：返回槽 101 后，交接员按许可放带并关门。owner 盘点整个可触及范围；若 101 出现可唯一识别的介质，在同一事务结清开门操作并生成本次放入的待认领记录。101 仍空且其他槽无变化则记录未放入；错槽、条码不可读或无法解释的变化保留实物观测并隔离受影响槽。此步不登记逻辑库或池，不发 MOVE。随后由操作员用 tape intake BARCODE -l UUID 指定目标逻辑库。</p>
+      <p><strong>待核对介质的受控取空。</strong> 盘点或恢复进入待核对时，先持久记录核对 ID、槽、关联的原交接或放入代次、预期阶段及最后可信观测。拟定 CLI 为 ltfsctl -l SERIAL tape inspect-remove CASE_ID，SDK 为 request_inspection_removal，HTTP 为 POST /libraries/{serial}/admin/ie-reconciliations/{case_id}/removals。管理员按该记录申请一次取空，同时校验现场交接权限、实际锁域和当前库存；须先排除在途机械动作。此入口允许原交接连续性存疑，普通 pickup 仍只处理有效的出库交接。关门后记录取出实物、证据、实际库存及操作 ID，由原核对流程按原代次结清。仅见空槽而实物身份未核实时，原占用继续隔离；回库须另行显式 intake。</p>
+      <p><strong>一次开门如何结清。</strong> 放入、按原交接取走和核对取空共用一次开门许可。CLI 在提交前保存管理域、目的、原目标与幂等请求 ID；服务端原子认领实际锁域和本次涉及的槽，持久绑定请求、操作者、目的、布局及执行代次。新增放入预约不能覆盖已有交接；核对取空附属于原隔离记录。同锁域同时只允许一个门周期，开门前重新鉴权并验证持有者。目的改变须重新申请。前面板须验证原许可或提供经验证的等效互锁，无法约束时停用相应现场入口。断连或换主后按原 ID 核对许可是否已使用、门态、开关门事件和域内库存；仅在证明许可已失效、无在途开门且门已关后结清门周期。邻槽发生无法解释的变化时保留其占用并转待核对。重试只查回或接续原操作，不再授权第二次开门。</p>
+      <p><strong>主动锁站与恢复。</strong> 采用主动锁站的设备，按实测锁定范围建立锁域。FDB 以物理库身份和锁域 ID 唯一记录持有任务及代次；共用同一设备锁的多个站映射到同一记录，整库锁覆盖全部站。开门授权须覆盖此次解锁可触及的全部槽。受管锁定和解锁每次意图只发送一次 CDB，使用无底层自动重试的入口。复位、许可丢失或回执不明时保存原始状态及 sense，停止该轮发令；重新核实设备权、旧命令终止、锁态和原任务后，才可决定是否提交新的清理意图。锁定和解锁分别在发令前持久记录站、原任务、设备执行代次和阶段，确认真实锁态后写回结果。锁结果未知时暂停整个锁域的相关操作。布局或固件改变锁域映射时先冻结受影响的域，结清旧持有者和在途命令，再按实测范围启用新映射。取消、接管和迟到回执均按原锁域、任务和代次核对，旧回执不能释放后继持有者的锁。只有到位证据已持久保存或原任务已证实停止且可以安全清理时，才能开始解锁；确认解锁前，状态显示站门仍受控。接管先隔离旧执行者并证实旧锁定及解锁命令均已终止，再读取实际锁态，核对持有记录后接续。站移交前旧解锁仍可能到达或设备无法验证该前提时，隔离整个锁域。单槽预约、搬运成功和取消回执均不能单独释放站锁。</p>
+      <p><strong>交接连续性。</strong> 出库任务预约目标时，在 FDB 为该物理库和槽分配不可复用的交接代次，绑定原操作、站、槽及布局代次。发 MOVE 前，在最后一次核实目标为空之前锁住目标站或开始采集可验证的逐槽事件链，并将基线关联到该预约。首次到位证据须覆盖从核空到确认源空、目标有原带的整个区间。设备能力不足时拒绝新发令。命令可能已发且事件中断或开门后无法排除换带时，原任务显示结果未知并保留占用，即使此时同槽同码。到位证据与等待取带状态一起持久提交；随后收回仍须验证该次交接至收回的连续性。</p>
+<p><strong>人工结清的证据版本。</strong> 结清事务同时读取并校验当前设备执行代次、布局代次、原任务阶段、预约及相关源和目标的最新库存版本、站门或逐槽事件序号。盘点发布、门事件入账与结清对同一记录产生事务冲突。版本变化或事件链不完整时保留原占用，由当前执行者重新核实；只对已覆盖到证据边界的设备事实作结论。若旧带已取走且当前有新带，在证据足以区分两次交接时，同一事务结清旧交接并登记新一次放入为待认领，槽不经过可分配的空闲状态。未能区分实物时维持待核对。</p>
+      <p><strong>人工核对回执。</strong> 物理库交接管理员通过 POST /libraries/{serial}/admin/ie-reconciliations 提交原操作、槽、发令前分配的交接代次、预期阶段、证据、结论和幂等请求 ID。当前设备负责人核对设备权、布局、库存、门事件及取放记录。若到位回执落库前已取带，须证明原 MOVE 已终止、该盘确已到达原目标并被取走，并核实槽当前为空或已有可区分的新一次放入。FDB 按原任务、阶段及预约代次条件提交，在同一事务写入 MOVE 成功和取带回执，并释放仍由原操作持有的槽及机械占用。仅有两端为空的观测时维持未知。已确认到位后，取空可结清原交接，确认重插则结清旧交接并登记待认领。同一请求重试查回原回执，过期代次拒绝。</p>
+      <p><strong>已登记磁带的入向结清。</strong> 人工核对先读取原操作类型，校验执行代次、最新证据、源和目标、预约及归属修订。旧带重新 intake 到位时，原子更新位置、结清本次放入的认领和预约；从 I/E 收回到位时，按出库任务、槽及交接代次结清原等待取带记录，并保存本次收回回执。两条路径都保留已有池关系、在线或离线状态、卷身份、可信 home 和归属历史。重复证明返回原回执。若证实未执行且无在途副作用，则在当前实物及连续性核实后分别恢复待认领或原交接等待取带；证据不足或归属冲突时保留占用并待核对，不补发 MOVE。</p>
+      <p><strong>首次入库结果未知后的结清。</strong> 首次 intake 在发令前持久保存原操作、待认领代次、源槽、已预约目标、预约代次和命令阶段。若带已搬动而证据未落库，接管者先隔离旧执行者。管理员可通过同一 ie-reconciliations 接口提交这些标识及可复核证据。确认原命令已终止、该带从原源到达原目标，且库存、介质身份、历史和预约均匹配时，在同一 FDB 条件事务内登记首次库归属、可信 home、未分池状态、位置及成功回执，结清原认领并释放原操作持有的资源。确认命令未执行且已无在途副作用时，记录未执行并释放原预约；原带仍在源且身份连续时恢复待认领，否则重新核对实物。仅见原源为空或发现目标同码均不足以结清，保持结果未知并保留占用。重复证明返回原回执，过期代次不得影响新认领；对账不补发 MOVE。</p>
+      <p><strong>相邻槽开门。</strong> 同站取 102 导致 101 的交接转为待核对时，若可信逐槽记录证明 101 在开门期间始终未被触及，管理员可按原代次恢复其等待取带状态，并保存证据和审计回执。仅有整站开门记录或关门后的同码盘点时，保留占用，由管理员用该槽核对 ID 申请 inspect-remove，安排有现场权限的人员受控取空 101，核验取出介质及原交接后结清；需要回库时再显式 intake。无法核实身份时继续隔离。</p>
+      <p><strong>整库交还与重新取得。</strong> release 的冻结事务同时阻止新搬运、新开门许可及现有许可的首次消费；许可消费与冻结须在同一锁域记录上串行。逐域检查三类现场操作，撤销未用许可并取得前面板或控制器已拒绝旧许可的证明；已消费或可能在途的开门须核对原动作，已开门的须等关门、盘点并持久结清门周期。不能证明撤销、门态或在途结果时，保持交还待核对并保留执行权。移交清单仅承接介质记录，不能带走仍可用的许可。acquire 使用新执行代次，旧许可不得恢复。冻结新工作后，release 必须在释放设备许可前逐锁域检查锁定、解锁及可能在途的命令，允许原任务完成必要的解锁清理。确认实际解锁并持久结清原站锁后才发布交还成功；无法验证时报告交还待核对，保留设备许可和原检查点。待取带清单不能替代站锁结清。等待取带的交接须先正常结清，或由授权人员持久记录移交清单（槽、条码、原任务和交接代次）后才交还设备。acquire 取得相应设备许可并完成全库盘点前，清单内槽位禁止分配。对账时逐槽结清或进入人工核对；外部控制期间的同槽同码观测不足以恢复原收回权。</p>
+<p><strong>驱动器与换带器分别接管。</strong> 归槽计划固定原操作、源驱动器序列号、机械手身份、目标槽及两端执行代次。驱动器执行节点在 UNLOAD 前持久记录原阶段与命令身份；换主后先隔离旧执行者，以原带位置与可取状态核实效果，将卸载证明关联到原任务。换带器执行节点取得自己的许可、PR 和机械 Gate 后，在推进 MOVE 阶段的短事务中核验原任务、有效卸载证明（或原带已可取的证明）与预约，再复查源、目标和当前设备权。任何一端失权均停止该端新发令；接管者先核对原阶段，不因更换代次重复卸载或搬运。</p>
+</section>
+
+    <section id="s11">
+      <h2>入库前核对 FDB 历史归属</h2>
+      <p><strong>介质类型。</strong> 在预约前以可信设备介质类型或与本盘身份绑定的权威记录确认是数据带。清洗带拒绝普通 MOVE 和 intake；类型未知或证据冲突则显示介质类型待核对。两者均无新预约、无机械命令。条码命名和 FDB 查无历史均不足以证明介质类型。</p>
+      <p><strong>换标与首次归属并发。</strong> 在 FDB 以稳定介质身份和带发放范围的别名键登记活动入库预约。换标、补录历史及首次归属发布须同时检查涉及的介质和新旧别名，包含原先尚无映射的键。映射先提交时按新修订重新判断。入库预约先取得时，冲突证据可立即持久登记，登记与发令及成功结清修改同一预约记录。若尚未提交命令意图，阻止发令并复核；若命令可能已发，暂停首次归属发布，核对实际位置，分别记录机械结果和归属争议。经授权复核后原子结清预约及映射，不因物理到位直接登记有争议的归属。</p>
+      <p><strong>首次入库的身份依据。</strong> 判定“无历史”须覆盖实物当前及历史标识。受控条码须有可核对的来源，例如与该盘关联的领用或交接记录，并在其发放范围内唯一且不复用。换标须先在 FDB 将新旧码关联到同一介质，保留原归属和修订。受理和发令前同时校验映射、归属及修订；已关联 A 的旧带申请 B 时拒绝。条码来源不明、跨库同码身份无法区分或换标映射有缺口时，仅凭新码查无记录不能认作新带，显示“介质身份待核对”，不预约目标、不发 MOVE。身份核实且完整历史为空时，操作员可显式选择任一有权的目标库，包括 B。例如 <code>ltfsctl tape intake NEW001L8 -l B_UUID</code>。</p>
+      <p><strong>未划分逻辑库的入库。</strong> 未划分时使用 <code>ltfsctl tape intake T001 -l SERIAL</code>，核对该物理库的管理权，历史明确标为物理库直接归属。已划分时必须指定逻辑库 UUID。两种模式均须显式指定目标；旧记录缺少归属证明时保留待核对。若后来启用逻辑库，直接归属的旧带须先通过独立迁移明确归属，不能借 intake 重分配。</p>
+      <p><strong>核心规则：入库请求里填的库只是“申请目标”；最终能不能进，由 FDB 中记录的磁带历史归属说了算。</strong></p>
+      <p>执行器先从完整库存读取唯一的规范条码，再到 FDB 中检索该磁带的当前记录与历史归属（覆盖当前 FDB 管理域内所有已登记的带库历史，包括旧的命名空间）。历史归属记录绑定物理库身份及直接归属标记或逻辑库 UUID，并保存已知的 LTFS 卷 UUID 或介质身份证据。普通任务回执、存储池成员关系和槽位占用各有生命周期，但<strong>历史归属必须长期持久保存</strong>——即使磁带被取出、解除存储池、清理旧任务或变更命名空间，依然可查。</p>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">FDB 历史查询结论</th>
+              <th scope="col">系统入库行为</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>存在唯一历史归属，且与申请的目标库一致</td>
+              <td>允许规划回库，核对原可信存储槽、当前库存及目标空位。已知卷在开放数据读取前仍需校验卷 UUID</td>
+            </tr>
+            <tr>
+              <td>存在唯一历史归属，但与申请的目标库不同</td>
+              <td>直接返回 <code>intake_library_mismatch</code> 拒绝，允许为核对实物刷新只读库存；拒绝时目标预约数和有状态设备命令数均为零，只读盘点单独计数。共享槽保持现状，磁带与原归属不变（A 的带取走重插后仍只能回 A）</td>
+            </tr>
+            <tr>
+              <td>身份及换标关系已核实，完整历史中无该介质记录</td>
+              <td>按新带处理，在申请的目标库中挑选空存储槽。通过事务预约防止并发请求把同一盘新带分给两个不同逻辑库；搬运确认后发布“未分池”位置及首次库归属</td>
+            </tr>
+            <tr>
+              <td>FDB 不可用、历史覆盖无法证实、存在多条冲突记录、条码不明，或原逻辑库已失效</td>
+              <td>返回“历史待核对”或“目标不可用”诊断信息并停止发令。异常或冲突的记录会持续阻止该条码被误当成新带入库</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p><strong>二次校验与上线准备：</strong>历史归属在规划阶段查询，并在事务预约及实际发令前再次校验同一身份与归属版本号；发生主备接管时继续沿用原申请与预留。若排队等待期间历史记录发生变化，则重新判定准入；若计划已锁定或结果未知，则继续核对原任务。已知的原逻辑库归属绝不能被入库请求、人工插带、存储池变更或常规重新盘点（rescan）覆盖。<strong>上线共享入库功能前，必须先将存量磁带的归属及可验证回库记录迁移至持久历史库，未核对的存量数据不得默认视为“无历史新带”。</strong></p>
+    </section>
+
+    <section id="s12">
+      <h2>故障及恢复矩阵</h2>
+      <p><strong>共享模式回退。</strong> 维护窗口停止派发，核实槽库存、站锁、认领、待取带和在途动作。仍有满槽、未结清或无法由旧版安全解释的状态时停止回退。由管理员确认每个 I/E 的旧版独占归属，原子恢复无重叠的映射及兼容配置代次，验证后方可允许旧执行节点工作。保留原任务、历史和去重记录；旧请求按原身份查询或拒绝，不能改作新操作。</p>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">故障或边界场景</th>
+              <th scope="col">持久化事实与恢复机制</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>多个任务同时争抢最后一个空槽</td>
+              <td>FDB 原子事务保证只有一个赢家。其余任务保留原身份继续排队等槽，绝不会拿到机械手控制权或发出 SCSI 指令</td>
+            </tr>
+            <tr>
+              <td>提交执行意图或槽位预约后，FDB 连接断开</td>
+              <td>发令前重新校验 Owner、当前阶段与预约记录，无法确认时禁止发令。若提交回执丢失，则读取原操作记录，依据上一次持久检查点决定继续执行还是进入观测</td>
+            </tr>
+            <tr>
+              <td><code>MOVE</code> 或 <code>UNLOAD</code> 返回明确的硬件拒绝</td>
+              <td>完整保存原始硬件响应与对应阶段，复用已验证的拒绝错误分类。仅在确认库存无矛盾且无未结清副作用时，才将任务标为失败并释放本阶段可释放的占用；已完成的 <code>UNLOAD</code> 须保留在回执中</td>
+            </tr>
+            <tr>
+              <td>指令超时、回执缺失、错误码（Sense）延迟返回、进程崩溃或控制权丢失</td>
+              <td>保留原计划和槽位预约。接管节点先隔离原执行者并核验对应设备的执行权，再依据原地址图和完整库存逐一核对：若原带已在目标且起点为空，涉及 I/E 时还须满足对应方向的连续性证据，才可确认 <code>MOVE</code> 成功；原源仍有原带时，须证明旧命令已终止或未执行，并以完整库存排除部分搬运（含机械手仍持带），才可失败结清。设备复位或 PR 锁丢失时，立即中止旧轮次发令</td>
+            </tr>
+            <tr>
+              <td>出库搬运可能已完成，但结果尚未写库就被人工提前取走</td>
+              <td>此时起点和终点均为空，系统无法区分“未观测到的搬运”“被提前取走”还是其他异常。必须保留“结果未知”状态及槽位预约，由物理库管理员提供可复核证据完成对账</td>
+            </tr>
+            <tr>
+              <td>门开、人工换带、绕过系统操作、条码不可读或条码重复</td>
+              <td>受影响的共享槽禁止新申请。原带失踪或槽内出现其他磁带时，保留原占用与诊断信息并隔离异常介质。严禁通过清理索引或强行改写逻辑库归属来掩盖冲突</td>
+            </tr>
+            <tr>
+              <td>硬件布局不兼容、设备地址改号、槽位方向或授权清单变更</td>
+              <td>暂停受影响的槽位或原任务。先按旧布局记录核对存量任务，待基于新盘点观测核准后，才开放新分配。任何管理配置变更都不得撤销已生效的槽位预约</td>
+            </tr>
+            <tr>
+              <td>机械搬运已结束，但人工长时间未取走磁带</td>
+              <td>MOVE 成功回执保持不变。仅保留该槽位供本库磁带待取，不再占用机械手互斥锁；状态明确展示“已到 I/E、等待取走”以及已等待时长</td>
+            </tr>
+            <tr>
+              <td>现场上线配置、版本升级或整库回退</td>
+              <td><strong>首次启用：</strong>只迁移已证实为空、无活动任务或旧交接引用、且布局已验证的槽位。<br><strong>升级窗口：</strong>先收敛所有旧任务，统一执行端与管理端版本，从同一 FDB 一次性发布共享配置与新布局版本号。<br><strong>版本回退：</strong>回退前逐槽结清或保留旧版能识别的全部占用；只要仍有磁带滞留槽中或存在结果未知的任务，立即停止回退</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="s13">
+      <h2>CLI、SDK 与 HTTP 契约</h2>
+      <p><strong>首次执行前的源变化。</strong> 归槽沿用 move 的 prepare 接口和 source_proofs，逐盘绑定可信 home 以及原装载记录、原 I/E 交接或原位代次。intake 的单盘 HTTP 路径增加 /prepare 子路径，SDK 使用 prepare_intake 准备、submit_intake 执行。准备凭证绑定目标库、本次放入代次和源槽，各入口执行时均以 source_proofs 按条码携带，CLI 自动完成这两步。两种入口均遵守下文的去重和凭证校验顺序。凭证只固定请求，不占槽、不授权机械操作。CLI 在首次发送 prepare 前，以独占方式持久保存含管理域、请求 ID、调用范围、条码及目标的草稿并显示路径；草稿落盘失败即停止。取得准备响应后，验证原身份与参数，原子更新同一文件并同步文件与父目录，随后才可发送执行请求。草稿只恢复原 prepare，完整文件按原凭证恢复执行；准备响应丢失时，同一请求 ID 只能恢复首次准备的结果，无法核实则重新确认并换新 ID。保留的单盘 HTTP 路由按 version 分派：新执行使用 version=2，在信封顶层携带 management_domain 和 source_proofs，以 operation 对应准备时的 request_id。切换后 version=1 按原格式校验并查原操作；已受理的返回原回执或核对原在途阶段，未受理的要求重新确认，以新 ID 准备。旧请求文件同样处理。验收分别重放已受理和从未受理的 v1 文件，检查原回执或重新确认提示，新增机械命令均为零。</p>
+      <p><strong>批次项、设备任务与去重记录。</strong> 批量 prepare 在首次绑定参数时一并持久分配 batch_id 及每个输入项的稳定 item_id，按输入顺序返回；客户端将映射与凭证一同落盘后才执行。执行事务沿用这些 ID，准备阶段不创建可执行任务。仅持有准备结果时不能取消尚未受理的项；执行回包丢失后，凭原 ID 独立鉴权查询或取消已受理项。返回 202 时每项携带同一 item_id，CLI、SDK 和 HTTP 均可按 batch_id 与 item_id 查询或取消有权限的项。HTTP 使用 GET /admin/move-batches/{batch_id}/items/{item_id} 查询，使用 POST 到该路径的 /cancel 子路径请求取消；待调度项也可取消。CLI 使用 ltfsctl task show BATCH_ID --item ITEM_ID 或 task cancel BATCH_ID --item ITEM_ID，SDK 分别使用 get_move_item(batch_id, item_id) 和 cancel_move_item(batch_id, item_id)。单项权限校验独立于整批查询权限。设备任务创建后才附 task_id。无匹配、歧义和越权项保留可见范围内的拒绝回执。清理详细任务前须保留原结果或可验证的去重记录，含管理域、调用者、请求 ID 和规范参数摘要；仍有活动交接引用的证明继续保留。重放返回原结果或明确报告已过期，过期 ID 不得复用。</p>
+      <p><strong>等待和状态展示。</strong> CLI 与 SDK 等待超时、HTTP 断连或客户端退出，只结束本次等待。客户端保留请求 ID 和查询入口，原任务继续按持久状态执行。三个入口分别展示搬运结果、是否允许取带、槽能否分配和清理进度。排队已满时明确反馈受理情况；回执未知时先查原请求。客户端等待到期时 CLI 返回非零并显示等待超时及查询入口，SDK 返回 wait_timeout 和原请求标识，HTTP 断连后可按原标识查询。服务端排队期限独立按项持久保存，到期与发令竞争；尚未发令的项结清预约后报告 queue_deadline_exceeded，已有在途意图则按原结果核对。依赖不可用时，原任务以有界退避和抖动重新查询；当轮预算用尽后保留检查点和占用，显示等待依赖或待核对。恢复以原 ID 接续，查询重试不会触发机械命令。查询和重放原 ID 返回同一项；重新排队须重新确认并使用新 ID。</p>
+      <p><strong>多盘 MOVE（目标契约）：</strong>一次请求可提交一个条码列表、一个共同目的地、至多一个带库范围和一个幂等请求 ID。持久回执包含批次 ID，以及每盘磁带的条码、批次项 ID、可选设备任务 ID、所选资源、当前状态和失败原因；查询原批次可同时看到已成功、排队等槽、被拒绝和结果待核对的各项状态。单台机械手按序逐盘搬运，不同磁带不能同时占用同一个 I/E 槽。重交完全相同的请求直接返回原批次；若同一请求 ID 携带了不同参数则直接拒绝。</p>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">调用入口</th>
+              <th scope="col">输入与输出（拟定契约）</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>CLI</td>
+              <td>示例：<code>ltfsctl tape move T001 T002 -L ieslot --async</code>。默认等待终态，全部成功返回 0，部分或全部失败返回非零。<code>--async</code> 在批次持久受理后返回批次 ID，此时返回 0 表示已受理。</td>
+            </tr>
+            <tr>
+              <td>SDK</td>
+              <td>提交相同的条码列表、目的地、范围和请求 ID，获得批次回执；支持按批次 ID 查询逐盘进度或等待终态</td>
+            </tr>
+            <tr>
+              <td>HTTP</td>
+              <td>批量请求体承载相同字段；受理成功返回 <code>202 Accepted</code>、批次 ID 及查询地址，通过该地址可获取与 SDK 一致的逐盘回执。原有按库与条码寻址的单盘路由继续保留</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p><strong>IBM EE 1.4.0 对照说明：</strong>多条码输入、<code>-L homeslot|ieslot</code>、<code>--async</code> 以及同步/异步退出码均参考 IBM EE 设计。区别在于：EE 要求已分池磁带显式传 <code>-p</code>、多库时传 <code>-l</code>；本项目允许按条码自动解析归属，并将 <code>-l</code> 扩展为兼容物理库与逻辑库的统一范围参数。此外，EE 中列出的池迁移出库特殊条件不作为本项目的默认例外。<a href="https://www.ibm.com/docs/en/storage-archive-ee/1.4.0?topic=tape-eeadm-move">IBM EE 1.4.0 MOVE 命令参考</a></p>
+      <ul>
+        <li><strong>多入口一致性：</strong>CLI、SDK 与 HTTP 共用完全相同的带库范围匹配规则和逐盘结果模型。已有按物理库寻址的 HTTP 路由会以 URL 路径中的序列号约束请求，若同时传了显式逻辑库，该逻辑库必须隶属于该物理库。</li>
+        <li><strong>出库与归槽（沿用并简化接口）：</strong>通用 <code>move</code> 的 <code>homeslot</code> 和 <code>ieslot</code> 分支均按条码自动解析归属，并将原操作绑定到已核对的物理库和磁带；现有 HTTP 管理路由 <code>/move</code> 和 <code>/export</code> 继续支持显式范围调用。CLI、HTTP 和通用任务入口统一执行“禁止从驱动器直接出库”的规则。系统在已授权的候选槽中按地址顺序自动挑选，调用方无需传入 I/E 地址；既有任务号与回执仍可查询；首次执行和旧请求文件恢复遵循源凭证规则。</li>
+        <li><strong>显式物理入库（拟新增接口）：</strong>
+          <ul>
+            <li>CLI：<code>ltfsctl -e NODE:7411 tape intake BARCODE -l UUID --request FILE</code></li>
+            <li>HTTP：<code>POST /libraries/{serial}/admin/tapes/{barcode}/intake</code></li>
+            <li>复用现有管理请求封装格式（管理信封），拟定 <code>change.kind=media-intake</code>：内层 <code>change</code> 锁定条码与目标库，外层锁定物理库、命名空间、管理请求代次（<code>epoch</code>）和操作 ID（operation）。执行器在搬运计划中单独记录布局代次，发令前核对当前配置与地址图。调用方指定条码和目标库，无需输入槽号或代次。服务端在受理时绑定本次待认领记录、源槽和放入代次，选槽后保存预约代次；重试沿用原绑定。受理后返回原任务回执，复用同一任务模型，<strong>不附带分配存储池、格式化、导入索引或自动上线等副作用</strong>。</li>
+          </ul>
+        </li>
+        <li><strong>可观测性与错误分类：</strong>管理端可查询共享槽可用性、预约记录、原条码、待取磁带及核对诊断信息。状态字段严格分离<strong>任务已完成（<code>succeeded</code>）</strong>与<strong>槽位待取走（<code>awaiting_pickup</code>）</strong>。失败回执保留失败阶段、地址、已产生的副作用及可恢复性，并清晰区分三类问题：无授权槽（配置问题）、槽位暂满（资源等待）、设备结果未知（需走原任务恢复）。</li>
+        <li><strong>全局统一规则：</strong>盘点、逻辑库库存一致性检查、原槽位（home）校验以及所有指令下发入口，必须共用同一份共享槽预约规则。当已知条码合法进入共享 I/E 槽时，以预约记录解释其归属，不误报为跨库错位。自动读写、索引导入、空间回收和驱动器自动归位流程，绝不把共享槽中的磁带视为可装载成员；恢复与对账旁路也不得擅自重发机械指令。底层 SCSI 原语、超时和设备隔离沿用现有实现。</li>
+      </ul>
+    <p><strong>出库准备与执行。</strong> CLI 在一次 move 内完成两步；SDK 的 prepare_move_batch 与 HTTP POST /admin/move-batches/prepare 接收原请求 ID、范围、目的地及条码列表。准备持久绑定首次解析结果，按条码返回服务端可验证的凭证，绑定管理域、调用者、请求 ID、规范参数、原介质、源槽、在位代次及有效期。无法解析的项返回绑定该拒绝结果的凭证。客户端在首次执行前持久保存完整请求及逐项凭证，再提交下例中的 source_proofs；单盘 /move 的 ieslot 分支与 /export 同样携带该条码的凭证。服务端先鉴权并查询原幂等记录：相同请求及凭证返回原回执或已过期记录，参数或凭证改变返回 409。仅首次执行校验凭证有效期及在位代次，缺失、过期或失配的项拒绝且无预约；其余有效项可继续。</p>
+      <p><strong>批量提交契约。</strong> CLI、SDK 的 <code>submit_move_batch(request)</code> 和 HTTP 的 <code>POST /admin/move-batches</code> 使用同一请求。例：<code>{&quot;management_domain&quot;:&quot;DOMAIN_ID&quot;,&quot;request_id&quot;:&quot;550e8400-e29b-41d4-a716-446655440000&quot;,&quot;barcodes&quot;:[&quot;T001&quot;,&quot;T002&quot;],&quot;location&quot;:&quot;ieslot&quot;,&quot;source_proofs&quot;:{&quot;T001&quot;:&quot;PROOF_1&quot;,&quot;T002&quot;:&quot;PROOF_2&quot;}}</code>。可选 library、pool 分别对应范围和池校验。受理返回 202，正文含 batch_id、status_url 和按输入顺序排列的 items，每项含 item_id、barcode、状态及已知结果；已创建设备任务时附 task_id。相同调用者跨入口以原 request_id 和相同规范参数重试可查回原批次，参数冲突返回 409。</p>
+      <p><strong>批次受理与断点恢复。</strong> 先校验条码列表；空列表、同一请求内规范化后重复的条码均整批拒绝。首次受理在一个有界短事务内保存调用者身份、幂等键、不可变参数清单、准备阶段已分配的批次 ID 和逐项清单身份，同时为每项固定实际物理库、归属范围、条码、已知卷身份、池及归属修订，或写入该项的准入拒绝结果。对每个可受理的 homeslot 子项，在返回 202 前固定原搬运路径、源元素身份和可信 home。驱动器归槽还绑定驱动器序列号及本次装载记录，I/E 收回还绑定原出库任务和交接代次。尚未发令的项若已脱离原源或装载记录失效，记录原因“原路径已结束”；已在可信 home 的原位确认须有当前库存证据。原项不得根据当前位置切换路径或预约后续交接。创建子任务、发令前和故障恢复时均核对该绑定。若原交接已结束且本项尚未发令，记录该项被拒及原因“原交接已结束”，不接手同盘同槽的新交接。若本项可能已发令，按原代次核对原结果。无法读取权威绑定时暂停受理。每个可受理的 ieslot 项在返回 202 前还绑定源槽及本次在位代次。目标 I/E 地址可在等槽结束时选定。超出服务公布的单批上限则在受理前拒绝。只有此事务确认提交后才能返回 202。后台按清单幂等创建子任务；仅对可调度且未取消的项用原绑定及原 ID 补建，已有记录直接接续。相同幂等键重试先读原清单，同参数返回原批次，参数冲突则拒绝。批次状态从清单全部项目汇总，尚未创建的项目按清单显示待调度、已拒绝或已取消。</p>
+<p><strong>取消与发令竞态。</strong> 整批取消须在事务中验证当前对全部涉及范围的取消权限；权限不足则整批拒绝，零状态变更。有权限的单项取消只写该 item_id 的持久标记，整批取消写批次标记。创建子任务和提交每个新设备命令意图的事务均以冲突读检查两级标记；同批其他项独立推进。取消后仅允许下述安全清理。取消先提交则阻止新搬运阶段。若原任务已锁站，允许其执行必要的解锁清理：先核实原持有任务、站、执行代次、真实锁态和在途命令，再持久记录并执行解锁。解锁未确认时标记清理中，保持站占用；确认后才完成清理并允许后继任务使用。过期清理不能解锁其他任务持有的站。命令意图先提交则按可能已执行处理，核对该阶段，报告实际副作用，并阻止后续尚未开始的搬运阶段。</p>
+      <p><strong>批次查询与取消（拟定接口）。</strong> CLI 提交后取得带 batch- 前缀的批次 ID；ltfsctl task show BATCH_ID 与 task show TASK_ID 分别查询批次和单项。HTTP 使用 GET /admin/move-batches/{batch_id}，SDK 使用 get_move_batch(batch_id)，三者返回同一批逐盘状态。例如 CLI 提交两盘并加 --async 后，可直接用返回的批次 ID 通过 HTTP 查询。task cancel BATCH_ID、POST /admin/move-batches/{batch_id}/cancel 及 SDK 的 cancel_move_batch(batch_id) 对尚可安全取消的子项分别生效，已发令或结果未知的子项保留原计划，已完成的回执保持有效。查询、重放和取消均重新核对当前权限；跨库批次若无完整可见权限则拒绝整批查询，仍可按有权的 batch_id、item_id 查询单项，已创建设备任务的也可按 task_id 查询。</p>
+<p><strong>故障验收用例。</strong> 在最终盘点到取带之间尝试开门换带，分别覆盖收回和 intake；验证互锁阻止换带，能力不足时发令数为零。用清洗带和未知类型申请入库，核对无预约。测试新带遇到库外旧带的空 home 时跳过该槽；未划分物理库的旧带只回原库。批次 202 后只创建第一项即崩溃，令另一库出现同码带，恢复仍沿用原绑定。分别在子项创建前、命令意图提交前后取消并重启，检查设备命令计数、原回执及预约；撤销一个库的取消权限后整批取消无副作用。</p>
+      <p><strong>汇总与验收。</strong> 全部子项成功时批次成功；仍有待调度、等待或执行中项时显示进行中，存在未知结果时明确标出待核对的子项。全部子项结清后区分全部取消、全部失败及混合结果；同步 CLI 仅在全部成功时返回 0。验收覆盖同一门周期取出再放回同码、交还期间外部换带、驱动器或换带器分别换主、只创建首项时崩溃并跨入口重试，以及部分取消后成功项和未知项均保留。</p>
+</section>
+
+    <section id="s14">
+      <h2>实现边界</h2>
+      <ul>
+        <li><strong>静态归属 vs 动态占用：</strong>逻辑库资源校验模块负责管理驱动器、存储槽的静态归属以及共享 I/E 槽的使用资格；当前库存说明槽内实物，FDB 历史说明介质归属，预约说明谁可以推进本次动作。只有三者相符才能发令。</li>
+        <li><strong>全链路复用同一校验：</strong><code>management_move</code> 的准备阶段、分阶段发令与终态提交事务复用同一套预约校验逻辑，执行器严格按原计划核对硬件结果。库存发布仅为有权操控的当前 Owner 提供对账依据，并通过“带库布局版本号（代次）+ 单调递增的盘点版本号”自动拦截过期数据。槽位释放、任务完成回执与库存对外可见性，必须在各自的结清事务中保持原子一致。</li>
+        <li><strong>单一事实来源与测试边界：</strong>逻辑库库存对账、自动装卸与介质维护共用同一套槽位归属规则，严禁各个入口私自维护独立的预约状态。SCSI 传输层仍是硬件边界，软件自动化验收通过隔离的 FDB 环境和带库模拟器（SimLibrary）注入各类故障完成验证。</li>
+      </ul>
+    </section>
+
+    <section id="s15">
+      <h2>验收标准</h2>
+      <div class="scroll"><table><thead><tr><th scope="col">交接场景</th><th scope="col">操作与通过条件</th></tr></thead><tbody>
+        <tr><td>出库首次到位前同码替换</td><td>在 MOVE 与首次到位观测之间尝试换入同码带。互锁阻止换带，或事件链报告中断。后者保持结果未知，不能发布等待取带或允许 homeslot。</td></tr>
+        <tr><td>早取后重启</td><td>到位回执提交前中止执行器并取走原带。仅见两端为空时保留占用；补齐原带到位及取走证据后重复提交核对，只生成一组搬运和取带回执，原占用释放一次，无新增 MOVE。</td></tr>
+        <tr><td>同站相邻槽开门</td><td>取走 102 的带并保留 101 原带。分别验证逐槽证据可恢复原代次，以及仅有整站记录时须受控取空再申请 intake。</td></tr>
+        <tr><td>排队期间同槽同码替换</td><td>A 满时受理 101 中 T001 的入库，在获得空槽前取走原带并放入同码带。恢复并重试，旧请求显示原认领失效，发令数为零。新实物身份和历史核实后，操作员可另行指定 B。</td></tr>
+        <tr><td>首次入 B 与换标旧带</td><td>用有来源记录、完整历史为空的新带申请 B，确认到位后仅在 B 建立未分池记录。再用已关联 A 的换标带申请 B，验证归属不匹配；对来源不明的新码验证身份待核对。两种拒绝均无目标预约、零 MOVE。</td></tr>
+        <tr><td>首次入库后丢失回执</td><td>在首次 MOVE 后、到位证据落库前重启并模拟互锁失证。分别提交充分的到位证明、独立的未执行证明（另起未执行场景）和不足的证据，核对成功登记、恢复待认领及保留未知三种结果。重放成功证明不增加归属记录或 MOVE 次数，过期证明不能释放新预约。</td></tr>
+        <tr><td>取消认领后改入 B</td><td>令 A 满并分别触发取消、等槽超时。确认未发令后 B 以新请求认领原带，重放 A 的取消或清理不影响 B，旧回执可查。</td></tr>
+        <tr><td>锁站期间换主</td><td>在站已锁但 MOVE 未发、解锁已发但回执未保存两处中断。确认旧命令终止和锁态前，下一任务不得使用该站。清理后核对同站所有槽及旧任务回执。</td></tr>
+        <tr><td>人工核对期间库存更新</td><td>旧执行者提交空槽证明前换主并发现新带。旧事务拒绝；新执行者区分两盘后只结清旧交接，新盘保持待认领，全程不能预约为空出库槽。</td></tr>
+        <tr><td>发令期间补录换标</td><td>分别在预约前、预约后意图前、意图后回执前三处补录 A 的旧码关系。前两种情况下 B 不发 MOVE；第三种核对实际搬运并暂停首次归属发布，重试不重复搬带。</td></tr>
+        <tr><td>已分池旧带重入后失证</td><td>用 Pool A 的旧带重新 intake，MOVE 后丢失到位回执。凭有效到位证据结清原认领两次，只有一份成功回执，Pool A、home、离线状态及历史均保留，无新增 MOVE。</td></tr>
+        <tr><td>原交接收回后失证</td><td>将 Pool A 的带从 101 收回后中断写回。按原交接代次重复提交到位证明，只结清该次等待取带记录，不生成取走回执，池归属保留，无新增 MOVE。</td></tr>
+        <tr><td>批次归槽时源路径已变</td><td>受理 D1 归槽项后暂停子任务，另行归槽并出库至 101。恢复原批次，旧项显示原路径已结束，无新增 MOVE，新交接仍等待取带。</td></tr>
+        <tr><td>锁站后取消批次</td><td>锁站成功、MOVE 意图尚未提交时取消并重启。核对零 MOVE、原任务安全解锁、站可重新使用；重放旧清理不得解锁后继任务。</td></tr>
+        <tr><td>LOAD 发出后断链</td><td>在 LOAD 送达后丢弃回执并换主。未就绪期间保持原驱动占用，禁止重复 LOAD 和数据访问；原带就绪且卷身份核验通过后才继续读取。</td></tr>
+        <tr><td>旧单盘请求遇到同盘重新装载</td><td>通过单盘 HTTP 受理 D1 归槽后暂停。另行归槽，再把同一盘装回 D1。重试原请求，返回原路径已结束，UNLOAD 与 MOVE 增量均为零。</td></tr>
+        <tr><td>到位后持锁期间申请整库交还</td><td>在出库到位事务提交后、解锁意图提交前执行 release。确认设备仍锁时不得交还；解锁并验证后才释放设备许可。注入解锁回执丢失，验证能查询同一交还任务。</td></tr>
+        <tr><td>召回换带两阶段间接管</td><td>仅有 D1 且载有可让出旧卷。旧卷归槽后重启，检查恢复只执行请求卷装带，旧卷不重复卸载；若 D1 出现新装载则停止。</td></tr>
+        <tr><td>同一盘同时召回与出库</td><td>用两个请求竞争同一存储槽内的带，再令写带与归槽竞争同一驱动。核对只有取得原介质与两端的任务可发令，未结清的写入不会被卸载。再分别让上线或解池先于和晚于出库意图提交，核对旧计划被拒或冲突变更等待原结果。</td></tr>
+        <tr><td>首次请求未送达</td><td>分别在归槽和 intake 执行请求送达前重新装载同盘、重插同码带，重试原文件均零 MOVE；准备回包丢失或文件写入失败时也不得改绑当前实物。</td></tr>
+        <tr><td>人工取带与收回竞争</td><td>出库成功后同时申请开门取带和 homeslot，分别验证两种先后次序。回放旧通知不能开门，也不能解除新交接；无法确认门态时保留原占用。</td></tr>
+        <tr><td>非计划中断后同盘回到同槽</td><td>出库准备后模拟断电并在维护期间将同盘取出再放回。恢复时旧凭证和未发令的等槽项均不能触发 MOVE；另在已有意图处中断，检查原占用持续到结果核实。</td></tr>
+        <tr><td>受控取带中断</td><td>让取带申请与 homeslot 竞争同一交接，检查只有一方取得执行权。分别在开门前退出、开门后断连、关门未取带和关门已取带处重启；核对原取带 ID、锁域、库存和交接回执，旧许可不能再次开门。</td></tr>
+        <tr><td>解锁收到复位提示</td><td>在解锁的首次 CDB 返回复位 UNIT ATTENTION 时暂停执行器，断言该阶段发送次数为一；重新核对设备权、锁态及在途结果前，没有后续解锁或开门许可。</td></tr>
+        <tr><td>准备提交后客户端退出</td><td>让 prepare 已持久提交但丢失应答，再终止 CLI。从已显示的草稿路径恢复，同一请求 ID 取得原准备结果，执行前已有完整文件；模拟草稿写入失败，prepare 次数为零。</td></tr>
+        <tr><td>批次回包丢失后部分撤权</td><td>准备并保存跨 A、B 两库的批次，执行成功受理但丢弃 202，随后撤销 B 权限。用本地保存的 ID 查询并取消 A 的排队项；B 的状态和介质明细不可见，B 项没有被取消。</td></tr>
+        <tr><td>旧直出任务停在退带后</td><td>在旧版 UNLOAD 完成、MOVE 意图尚未提交处停机升级。核对原回执为已退带、未出库，升级过程零新增机械命令；缺少任一证明时原占用仍在。</td></tr>
+        <tr><td>跨库拒绝需要刷新库存</td><td>将有 A 历史的带放入 101，令缓存失效后申请入 B。允许只读盘点，断言返回 intake_library_mismatch、无 B 目标预约、零有状态设备命令，原归属仍为 A。</td></tr>
+        <tr><td>全空站首次放入</td><td>没有出库任务时申请 deposit，确认现场回执给出 101。关门后只有一条待认领记录，重放申请不再开门；随后显式 intake 才检查历史并搬入。分别验证未放入和错槽均不会建立逻辑库归属。</td></tr>
+        <tr><td>交接待核对时取空</td><td>令同站开门破坏 101 的连续性，普通 pickup 被拒；用核对 ID 申请取空，模拟开门后断连并重试。核验只消费一次许可，关门后凭实物证据结清，证据不足时原槽仍隔离。</td></tr>
+        <tr><td>开门许可与整库交还竞争</td><td>分别在许可已发但未用、开门指令在途、门开未关三个时点执行 release。验证新开门被阻止，撤销可被设备确认或原门周期关门盘点后才交还；旧许可在 acquire 后仍不可消费。</td></tr>
+        <tr><td>外部控制期间同盘重装</td><td>准备从 D1 归槽后 release，由外部卸出再将同一盘装回同一 D1；acquire 后重试原请求，新增 UNLOAD 和 MOVE 均为零。另在已提交 UNLOAD 意图处模拟失权，验证原任务保留占用并核对原结果。</td></tr>
+        <tr><td>首次执行与重放</td><td>分别让凭证在首次提交前、202 回包丢失后过期。前者拒绝该项，后者跨入口取回原项；两次重试均无新增 MOVE。批次中有效的另一项仍可执行。</td></tr>
+        <tr><td>出库存储槽连续性</td><td>分别在准备后、受理等槽时和发令意图提交后交还。外部将同盘取出再放回原槽，重新取得后前两者不能发令，最后一种须核对原结果。</td></tr>
+        <tr><td>两站共用硬件锁</td><td>让两个站映射到同一锁域，A 持锁时 B 等待。模拟取消、换主及旧解锁回执延迟，验证无交叉解锁；仅有 A 站权限不能开放两站。</td></tr>
+        <tr><td>单项取消与发令竞争</td><td>同批两盘只取消第一项，分别让取消先于子任务创建、先于发令意图、晚于发令意图提交。重启后核对第一项的设备命令数和副作用，第二项正常完成。</td></tr>
+        <tr><td>两种等待到期</td><td>客户端先超时后原项成功；另令服务端排队先到期。通过三个入口查询同一 ID，分别得到成功与排队到期，重试原 ID 均无新增 MOVE。</td></tr>
+        <tr><td>出库绑定本次在位</td><td>同盘出库再入原槽后重试旧的等槽请求，新增 MOVE 为零；模拟首次提交从未受理且原绑定缺失，验证客户端要求重新确认。</td></tr>
+        <tr><td>请求的管理域</td><td>X 域丢回执后改连 X 的另一节点应查回原请求；改连有同码带的 Y，Y 无新任务、无预约、零 MOVE。</td></tr>
+        <tr><td>调用者与现场交接权限</td><td>以 A、B 操作员和站交接员分别查询、认领、取消、提交证明及申请开门；检查经其他节点转发结果相同，撤权后无越权发令或明细泄露。</td></tr>
+        <tr><td>配置变更与库外 home</td><td>带取至库外后尝试将其空 home 分给 B 或重用旧地址，变更须被拒绝，或先完成可追溯迁移并证明仍能归回授权目标。</td></tr>
+        <tr><td>交还时盘点所有交接状态</td><td>intake 等 A 的空槽时交还带库，外部在 101 重插同码带。重新接管后原认领不能执行，原代次及处理结果可查。</td></tr>
+        <tr><td>批次项、设备任务与去重记录</td><td>202 后立即查询并取消未调度项；对拒绝项检查回执脱敏。清理详细回执后跨入口重放旧出库请求，结果可查或明确过期，新增 MOVE 为零。</td></tr>
+        <tr><td>共享模式回退</td><td>在槽已空但独占映射尚未恢复时启动旧节点，验证不能派发；完成回退后逐库核对独占槽、旧请求文件、在途及终态回执。</td></tr>
+        <tr><td>等待和状态展示</td><td>等槽、MOVE 未知、到位但站门未解锁、已解锁等待取带分别跨三个入口查询。客户端断连重连后应看到同一任务，不能出现隐式取消。</td></tr>
+        <tr><td>跨库批次的池断言</td><td>两库各有名为 archive 的池，显式同名参数应要求 UUID；给出唯一 UUID 后只允许匹配项执行。提交多副本池名称不能触发底层副本搬运。</td></tr>
+        <tr><td>互锁能力的现场启用条件</td><td>在授权现场以同站相邻槽及设备实际支持的站配置验证人工开门、并发、换主和解锁；记录保护范围、失证时的禁发行为，并将实测结果与模拟结果分别报告。</td></tr>
+        <tr><td>同槽连续入两盘</td><td>第一盘离开 I/E 后暂停最终盘点，尝试放入第二盘。保护持续至两端证据落库；随后第二盘独立待认领，第一盘只执行一次 MOVE。</td></tr>
+        <tr><td>连续两次出库</td><td>批次绑定第一次交接后暂停子任务，另行收回原带并再次出库到同槽。重启并重试原批次，旧项显示原交接已结束、无新 MOVE，第二次交接仍等待取走。</td></tr>
+      </tbody></table></div>
+      <ul>
+        <li><strong>批量与事务验收：</strong>分别通过 CLI、SDK、HTTP 提交相同语义的三盘出库，构造“一盘到位、一盘等槽、一盘因位于驱动器被拒”的混合场景；核对逐盘回执、批次汇总、幂等重试及单槽预约唯一性。注入 FDB 提交结果未知故障，验证恢复流程会核对原任务，且机械指令不会因 FDB 事务重试而被重复触发。</li>
+        <li><strong>带库范围验收：</strong>覆盖省略范围、物理库内跨逻辑库多盘、单逻辑库内外混合条码、重复传入 <code>-l</code>、同值同时匹配物理库与逻辑库，以及旧参数的父子隶属关系冲突。验证参数错误时整批零预约，而单盘越界不阻断同批次其他合法磁带。</li>
+        <li><strong>按条码归槽验收：</strong>覆盖已分池和未分池磁带从驱动器归槽以及共享 I/E 原交接收回；验证不填存储池与逻辑库也能正确核验权限并找到原槽。显式范围不符、同库重码或原交接不匹配时核对零机械指令；回执丢失后重试返回同一任务。人工重新插入的旧带仍须走显式 <code>intake</code>。</li>
+        <li><strong>按条码出库验收：</strong>覆盖唯一已离线池成员、未分池磁带、多物理库重码限定前后、单库内重码、越权操作、FDB 不可用、磁带仍在线或仍在驱动器，以及回执丢失后同条码出现在另一物理库等场景。验证被拒时零机械指令、无槽位预约；重试只返回或恢复原操作，归属和文件目录保持不变。</li>
+        <li><strong>软件功能矩阵：</strong>覆盖四条常规主路径、驱动器直接出库被拒（无 I/E 预约、零机械指令）、外部新带显式入库、原库收回、同槽幂等重试及所有非法拒绝组合。通过公开 CLI / HTTP 或自动数据读写入口，断言原任务状态、实际库存、硬件发令次数及介质归属全部符合预期。</li>
+        <li><strong>资源竞争与边界测试：</strong>覆盖“A 出库重插后 B 申请入库零机械指令”“A 原库回归”“未分池历史带”“清理旧任务后仍可判定历史”“FDB 历史覆盖不全或冲突时拒绝”，以及多库争抢最后一槽、单槽占用期间其他库正常使用其余空槽、取带前后、门开/关、授权变更、未知条码和多盘排队等场景。准确区分物理库整机故障、单槽不可用与业务归属错误。</li>
+        <li><strong>故障注入矩阵：</strong>在预约提交前后、<code>LOAD</code> 和 <code>UNLOAD</code> 前后、<code>MOVE</code> 发令前后、成功回执提交前后、人工取带盘点前后，分别注入 FDB 故障、指令超时、断链、设备复位、PR 锁丢失和高可用主备切换（HA 接管）。重点验证“MOVE 被明确拒绝”“真实 MOVE 已发生但回包丢失”“结果完全无法判断”三种情形下的 SCSI 指令（CDB）次数、槽位占用状态、原任务回执及跨库不可见性。</li>
+        <li><strong>实带硬件验收：</strong>在真实带库上独立验证受管换带器视野、槽位方向标志、开关门后的库存状态及真实人工取带流程。在同一受管视野内配置两个软件逻辑库共享至少一个 I/E 槽，依次完成无竞争和有竞争测试，并核对原有存储池、卷、文件目录及未受影响设备的可用性。模拟测试结果与实带测试结果需分开独立报告。</li>
+      </ul>
+    </section>
+  </article>
+</main>
+</body>
+</html>

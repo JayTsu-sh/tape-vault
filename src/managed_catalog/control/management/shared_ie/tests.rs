@@ -96,7 +96,10 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
             home_address: Some(storage),
         },
     };
-    let first = binding(STORAGE_START, IE_START, "TEST01L8", a);
+    let first = SharedExport {
+        namespace: active_ns,
+        ..binding(STORAGE_START, IE_START, "TEST01L8", a)
+    };
     let rival = binding(STORAGE_START + 1, IE_START, "TEST02L8", b);
     let same_source = binding(STORAGE_START, IE_START + 1, "TEST01L8", b);
     let own = catalog.db.create_trx().unwrap();
@@ -273,5 +276,93 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
             .filter(|&op| op == crate::scsi::cdb::opcode::MOVE_MEDIUM)
             .count(),
         2
+    );
+    drop(_successor_interlock);
+    let claim = DeviceClaim {
+        node: 1,
+        round: 100,
+    };
+    catalog
+        .begin_recall_changer(
+            &serial,
+            route,
+            claim,
+            &crate::scsi::reservation::PrStatus {
+                generation: 0,
+                keys: Vec::new(),
+                holder: None,
+            },
+        )
+        .await
+        .unwrap();
+    catalog
+        .confirm_recall_changer(&serial, route, claim)
+        .await
+        .unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    let case = door::isolate(&tr, &serial, IE_START, layout.generation)
+        .await
+        .unwrap();
+    let first_record = read_export(&tr, &serial, first.operation)
+        .await
+        .unwrap()
+        .unwrap();
+    door::isolate_door_export(&tr, &serial, IE_START, case, true, first_record)
+        .await
+        .unwrap();
+    tr.commit().await.unwrap();
+    let restored = RestorePickupReconciliation {
+        request_id: Uuid::new_v4(),
+        original_generation: first.operation,
+    };
+    let sample = || {
+        let rows = changer.read_all_status().unwrap();
+        let volumes: Vec<_> = rows.iter().filter(|row| row.full).map(|row| json!({
+            "barcode":row.volume_tag,"address":row.address,"element_type":row.element_type as u8,
+            "medium_type":row.medium_type,"source_address":row.source_address,"home_slot":null,
+        })).collect();
+        json!({"num_of_slots":2,"num_of_ieslots":2,"scsi_vendor_id":"SIM",
+            "scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001","library_serial":serial,
+            "owner":claim.node,"round":claim.round,"observed_at":crate::ltfs::label::ltfs_time_now(),
+            "slot_layout":{"storage_start":STORAGE_START,"ie_start":IE_START},"move_map":map,
+            "volumes":volumes,"drives":[{"serial":"SIMDRV0000","address":map.dt_start,"barcode":null}]})
+    };
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &sample(), None)
+        .await
+        .unwrap();
+    assert!(
+        catalog
+            .restore_ie_pickup(domain, &serial, route, first.principal, case, &restored)
+            .await
+            .is_err()
+    );
+    let placements = BTreeMap::from([(IE_START, device.ie_slot_generation(IE_START).unwrap())]);
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &sample(), Some(&placements))
+        .await
+        .unwrap();
+    let receipt = catalog
+        .restore_ie_pickup(domain, &serial, route, first.principal, case, &restored)
+        .await
+        .unwrap();
+    assert_eq!(receipt["status"], "awaiting_pickup");
+    assert_eq!(
+        catalog
+            .restore_ie_pickup(domain, &serial, route, first.principal, case, &restored)
+            .await
+            .unwrap(),
+        receipt
+    );
+    let tr = catalog.db.create_trx().unwrap();
+    assert_eq!(
+        export_phase_at(&tr, &serial, &first).await.unwrap(),
+        SharedExportPhase::AwaitingPickup { command }
+    );
+    assert!(
+        door::quarantine_case_at(&tr, &serial, IE_START)
+            .await
+            .unwrap()
+            .is_none()
     );
 }

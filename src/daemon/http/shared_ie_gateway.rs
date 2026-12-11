@@ -2,7 +2,8 @@
 
 use crate::managed_catalog::{
     ActiveLibraryRoute, CatalogError, DoorRequest, DoorScope, IntakeRequest, ManagedCatalog,
-    MoveBatchScope, PrepareMoveBatch, SharedIeHandoffRequest, SharedIeLayoutIntent,
+    MoveBatchScope, PrepareMoveBatch, RemovalReconciliation, SharedIeHandoffRequest,
+    SharedIeLayoutIntent,
 };
 use axum::body::Bytes;
 use axum::extract::{Path, Request, State};
@@ -263,6 +264,18 @@ fn router(ctx: Arc<Context>) -> Router {
             "/libraries/{serial}/admin/tapes/{barcode}/return",
             post(request_return),
         )
+        .route(
+            "/libraries/{serial}/admin/ie-reconciliations",
+            post(reconcile_removal),
+        )
+        .route(
+            "/libraries/{serial}/admin/ie-reconciliations/{case}/restore-pickup",
+            post(restore_pickup),
+        )
+        .route(
+            "/libraries/{serial}/admin/legacy-drive-exports/{operation}/reconciliation",
+            post(reconcile_legacy_export),
+        )
         .with_state(ctx)
 }
 
@@ -505,6 +518,211 @@ async fn request_deposit(
     request: Request,
 ) -> Response {
     request_door(&ctx, &serial, request, false, None).await
+}
+
+async fn restore_pickup(
+    State(ctx): State<Arc<Context>>,
+    Path((serial, case)): Path<(String, Uuid)>,
+    request: Request,
+) -> Response {
+    use crate::managed_catalog::RestorePickupReconciliation;
+    let principal = match request_principal(&ctx, &serial, &request) {
+        Ok(principal) => principal,
+        Err((status, code)) => return error(status, code),
+    };
+    let Ok(_permit) = ctx.requests.try_acquire() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
+    };
+    let Some(&route) = ctx.routes.get(&serial) else {
+        return error(StatusCode::NOT_FOUND, "library_not_found");
+    };
+    if let Err((status, code)) =
+        authorize_action(&ctx.config, principal, &serial, "reconcile_shared_ie").await
+    {
+        return error(status, code);
+    }
+    let Ok(Ok(bytes)) = tokio::time::timeout(
+        AUTH_TIMEOUT,
+        axum::body::to_bytes(request.into_body(), 4096),
+    )
+    .await
+    else {
+        return error(StatusCode::BAD_REQUEST, "invalid_ie_reconciliation");
+    };
+    let Ok(input) = serde_json::from_slice::<RestorePickupReconciliation>(&bytes) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_ie_reconciliation");
+    };
+    match ctx
+        .catalog
+        .restore_ie_pickup(
+            ctx.config.management_domain,
+            &serial,
+            route,
+            principal,
+            case,
+            &input,
+        )
+        .await
+    {
+        Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
+        Err(failure) => door_error(failure),
+    }
+}
+
+async fn reconcile_legacy_export(
+    State(ctx): State<Arc<Context>>,
+    Path((serial, operation)): Path<(String, Uuid)>,
+    request: Request,
+) -> Response {
+    use crate::managed_catalog::LegacyMoveReconciliation;
+    let principal = match request_principal(&ctx, &serial, &request) {
+        Ok(principal) => principal,
+        Err((status, code)) => return error(status, code),
+    };
+    let Ok(_permit) = ctx.requests.try_acquire() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
+    };
+    let Some(&route) = ctx.routes.get(&serial) else {
+        return error(StatusCode::NOT_FOUND, "library_not_found");
+    };
+    if let Err((status, code)) =
+        authorize_action(&ctx.config, principal, &serial, "reconcile_shared_ie").await
+    {
+        return error(status, code);
+    }
+    let Ok(Ok(bytes)) = tokio::time::timeout(
+        AUTH_TIMEOUT,
+        axum::body::to_bytes(request.into_body(), 4096),
+    )
+    .await
+    else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid_legacy_move_reconciliation",
+        );
+    };
+    let Ok(input) = serde_json::from_slice::<LegacyMoveReconciliation>(&bytes) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid_legacy_move_reconciliation",
+        );
+    };
+    let domain = ctx.config.management_domain;
+    let evidence = match ctx
+        .catalog
+        .inspect_legacy_move_reconciliation(domain, principal, &serial, route, operation, &input)
+        .await
+    {
+        Ok(evidence) => evidence,
+        Err(failure) => return door_error(failure),
+    };
+    if let Err((status, code)) = authorize_scopes(
+        &ctx.config,
+        principal,
+        "attest_legacy_drive_export",
+        &[&evidence],
+    )
+    .await
+    {
+        return error(status, code);
+    }
+    match ctx
+        .catalog
+        .settle_attested_legacy_move(domain, principal, &serial, route, &input, &evidence)
+        .await
+    {
+        Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
+        Err(failure) => door_error(failure),
+    }
+}
+
+async fn reconcile_removal(
+    State(ctx): State<Arc<Context>>,
+    Path(serial): Path<String>,
+    request: Request,
+) -> Response {
+    let principal = match request_principal(&ctx, &serial, &request) {
+        Ok(principal) => principal,
+        Err((status, code)) => return error(status, code),
+    };
+    let Ok(_permit) = ctx.requests.try_acquire() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
+    };
+    let Some(&route) = ctx.routes.get(&serial) else {
+        return error(StatusCode::NOT_FOUND, "library_not_found");
+    };
+    let Ok(Ok(bytes)) = tokio::time::timeout(
+        AUTH_TIMEOUT,
+        axum::body::to_bytes(request.into_body(), 4096),
+    )
+    .await
+    else {
+        return error(StatusCode::BAD_REQUEST, "invalid_ie_reconciliation");
+    };
+    use crate::managed_catalog::{ExportPickupPreview, ExportPickupReconciliation};
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Reconciliation {
+        Removal(RemovalReconciliation),
+        UnconfirmedExport(ExportPickupReconciliation),
+    }
+    let Ok(input) = serde_json::from_slice::<Reconciliation>(&bytes) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_ie_reconciliation");
+    };
+    if let Err((status, code)) =
+        authorize_action(&ctx.config, principal, &serial, "reconcile_shared_ie").await
+    {
+        return error(status, code);
+    }
+    let domain = ctx.config.management_domain;
+    let input = match input {
+        Reconciliation::Removal(input) => input,
+        Reconciliation::UnconfirmedExport(input) => {
+            let evidence = match ctx
+                .catalog
+                .preview_export_pickup_reconciliation(domain, principal, &serial, route, &input)
+                .await
+            {
+                Ok(ExportPickupPreview::Settled(receipt)) => {
+                    return super::json_reply(StatusCode::OK, receipt);
+                }
+                Ok(ExportPickupPreview::Pending(evidence)) => evidence,
+                Err(failure) => return door_error(failure),
+            };
+            if let Err((status, code)) = authorize_scopes(
+                &ctx.config,
+                principal,
+                "attest_shared_ie_export_pickup",
+                &[&*evidence],
+            )
+            .await
+            {
+                return error(status, code);
+            }
+            return match ctx
+                .catalog
+                .settle_export_pickup_reconciliation(domain, principal, route, &evidence)
+                .await
+            {
+                Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
+                Err(failure) => door_error(failure),
+            };
+        }
+    };
+    match ctx
+        .catalog
+        .reconcile_ie_removal(
+            ctx.config.management_domain,
+            &serial,
+            route,
+            principal,
+            &input,
+        )
+        .await
+    {
+        Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
+        Err(failure) => door_error(failure),
+    }
 }
 
 async fn request_inspect_remove(

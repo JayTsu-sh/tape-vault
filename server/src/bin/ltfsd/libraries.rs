@@ -209,7 +209,7 @@ pub(super) fn run_libraries(
                     changer_target_port: None,
                     drive_serials: vec![drive.clone()],
                 });
-                let (runtime, reader) = drive::spawn_drive_actor(
+                let (runtime, reader) = drive::spawn_drive_actor_with_shared_ie(
                     owner.clone(),
                     drive.clone(),
                     args.id,
@@ -219,7 +219,10 @@ pub(super) fn run_libraries(
                         None,
                     )?,
                     tx.clone(),
-                    mode.writable,
+                    drive::DriveActorOptions {
+                        writable: mode.writable,
+                        shared_ie: shared_ie.clone(),
+                    },
                     move || open_device(&provider),
                 )?;
                 runtimes.push(runtime);

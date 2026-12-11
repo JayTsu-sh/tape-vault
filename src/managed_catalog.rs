@@ -66,10 +66,12 @@ mod volume_write_binding;
 pub(crate) use control::management::handoff::drive::{
     DeviceAcquireEvidence, DeviceAcquireWork, DeviceReleaseWork,
 };
+pub(crate) use control::management::moves::LegacyMoveReconciliation;
 pub(crate) use control::management::shared_ie::{
-    CleanupReason, DispatchPhase, DoorPhase, DoorRequest, DoorScope, ExportDispatch, ExportWork,
-    IntakePhase, IntakeProof, IntakeRequest, MoveBatchScope, PrepareMoveBatch,
-    SharedIeHandoffRequest, SharedIeLayoutIntent, SharedIeObservation,
+    CleanupReason, DispatchPhase, DoorPhase, DoorRequest, DoorScope, ExportDispatch,
+    ExportPickupPreview, ExportPickupReconciliation, ExportWork, IntakePhase, IntakeProof,
+    IntakeRequest, MoveBatchScope, PrepareMoveBatch, RemovalReconciliation,
+    RestorePickupReconciliation, SharedIeHandoffRequest, SharedIeLayoutIntent, SharedIeObservation,
 };
 pub(crate) use drive_ownership::recall::{
     DriveRecall, RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan, RecallRequest,

@@ -282,7 +282,7 @@ impl Worker {
             || active
                 .pending_inventory
                 .as_ref()
-                .and_then(|sample| sample.storage_placements.as_ref())
+                .and_then(|sample| sample.element_placements.as_ref())
                 .is_some_and(|placements| {
                     active.device.changer_inventory_revision()
                         != Some(placements.inventory_revision)
@@ -303,7 +303,7 @@ impl Worker {
                 control.route,
                 claim,
                 &sample.observation,
-                sample.storage_placements.as_ref().map(|proof| &proof.slots),
+                sample.element_placements.as_ref().map(|proof| &proof.slots),
             ),
         )
         .await

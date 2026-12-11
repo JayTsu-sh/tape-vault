@@ -2,6 +2,9 @@
 use super::*;
 use crate::scsi::transport::IeLockState;
 
+mod reconciliation;
+pub(crate) use reconciliation::{ExportPickupPreview, ExportPickupReconciliation};
+
 #[derive(Clone)]
 pub(crate) struct QueuedExport {
     index: QueuedItem,
@@ -240,7 +243,8 @@ impl ManagedCatalog {
             let index: QueuedItem = serde_json::from_slice(&raw)
                 .map_err(|_| CatalogError::Corrupt("共享出库队列编码无效"))?;
             let (_, batch, pos) = indexed(&tr, &index).await?;
-            if batch.prepared.items[pos].resolution.inbound.is_some() {
+            let resolution = &batch.prepared.items[pos].resolution;
+            if resolution.inbound.is_some() || resolution.drive.is_some() {
                 continue;
             }
             let (scope, source, barcode) = fields(&batch, pos)?;
@@ -433,7 +437,7 @@ impl ManagedCatalog {
                         let mut next = gate.clone();
                         next.phase = DispatchPhase::Moving { command };
                         saved.items[pos].state = BatchItemState::OutcomeUnconfirmed;
-                        library_observations::invalidate_storage_placements(&tr, ns, serial);
+                        library_observations::invalidate_element_placements(&tr, ns, serial);
                         write(&tr, &key, &saved)?;
                         write(&tr, &native_device::library_gate(ns, serial), &next)?;
                         Ok(true)
@@ -478,7 +482,7 @@ impl ManagedCatalog {
         placements: Option<&BTreeMap<u16, [u8; 24]>>,
     ) -> Result<()> {
         let serial = &gate.scope.library_serial;
-        library_observations::validate_storage_placements(serial, claim, inventory, placements)?;
+        library_observations::validate_element_placements(serial, claim, inventory, placements)?;
         let DispatchPhase::Moving { command } = gate.phase else {
             return Err(CatalogError::OwnerFenced);
         };
@@ -501,7 +505,7 @@ impl ManagedCatalog {
                             &tr, ns, serial, claim, inventory,
                         )
                         .await?;
-                        library_observations::write_storage_placements_at(
+                        library_observations::write_element_placements_at(
                             &tr, ns, serial, inventory, placements,
                         );
                         saved.items[pos].state = BatchItemState::Unlocking;

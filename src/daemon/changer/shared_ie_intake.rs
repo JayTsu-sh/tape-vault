@@ -127,7 +127,7 @@ impl Worker {
                                 observed: &observed,
                                 inventory: &inventory.observation,
                                 storage: inventory
-                                    .storage_placements
+                                    .element_placements
                                     .as_ref()
                                     .map(|proof| &proof.slots),
                             },

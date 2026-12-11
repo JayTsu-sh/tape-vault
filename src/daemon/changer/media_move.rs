@@ -1,5 +1,6 @@
 //! Explicit slot moves use the changer's claim and the original mechanical gate.
 use super::*;
+use crate::daemon::executor::management::changer_snapshot::ElementPlacementSample;
 use crate::managed_catalog::{MoveLocationKind, MovePhase};
 use serde_json::Value;
 use uuid::Uuid;
@@ -10,7 +11,14 @@ pub(super) struct MoveProgress {
     // Matches the intent of this process. Clear before entering the device call.
     // A successor can confirm placement but cannot inherit permission to send.
     command: Option<(Uuid, Uuid)>,
-    completion: Option<(ManagementRequest, Value)>,
+    completion: Option<MoveCompletion>,
+}
+
+struct MoveCompletion {
+    request: ManagementRequest,
+    observation: Value,
+    placements: Option<ElementPlacementSample>,
+    arrival: Option<Uuid>,
 }
 
 impl Worker {
@@ -20,10 +28,27 @@ impl Worker {
         let route = control.route;
         let catalog = &control.catalog;
         let claim = active.claim;
-        if let Some((request, observation)) = active.moves.completion.as_ref() {
+        if let Some(completion) = active.moves.completion.as_ref() {
+            let request = &completion.request;
+            if completion.placements.as_ref().is_some_and(|sample| {
+                active.device.changer_inventory_revision() != Some(sample.inventory_revision)
+            }) {
+                active.moves.completion = None;
+                return Ok(true);
+            }
             reservation::verify_holder(&active.device, claim.reservation())?;
             let completed = catalog
-                .complete_changer_move(serial, route, claim, request, observation)
+                .complete_changer_move(
+                    serial,
+                    route,
+                    claim,
+                    request,
+                    &completion.observation,
+                    (
+                        completion.placements.as_ref().map(|sample| &sample.slots),
+                        completion.arrival,
+                    ),
+                )
                 .await;
             if let Err(error) = completed {
                 // A policy change can invalidate an in-place Prepared move
@@ -48,6 +73,12 @@ impl Worker {
             return Ok(false);
         }
         active.moves.due = Some(Instant::now() + Duration::from_secs(1));
+        if self.shared_ie.is_some() {
+            catalog
+                .try_queue_drive_return(route, serial, claim)
+                .await
+                .map_err(super::catalog)?;
+        }
         let Some(job) = catalog
             .next_changer_move(serial, route, claim)
             .await
@@ -60,6 +91,8 @@ impl Worker {
         let snapshot = self.capture_inventory(active, permit)?;
         let plan = if let Some(execution) = &job.execution {
             execution.plan.clone()
+        } else if let Some(binding) = &job.drive_return {
+            binding.plan().clone()
         } else {
             match snapshot.plan(
                 request,
@@ -75,6 +108,53 @@ impl Worker {
                 }
             }
         };
+        if let Some(binding) = &job.drive_return
+            && job.execution.is_none()
+        {
+            if binding.queue_expired() {
+                self.note_move_failure(
+                    active,
+                    request,
+                    false,
+                    unavailable("驱动器归槽等待期限已到"),
+                )
+                .await?;
+                return Ok(true);
+            }
+            if !self
+                .authorize_drive_return(binding.domain, binding.principal, &binding.scope)
+                .await?
+                || active.device.drive_mount_generation(binding.address())
+                    != Some(binding.generation())
+            {
+                self.note_move_failure(
+                    active,
+                    request,
+                    false,
+                    unavailable("原驱动器装载或 MOVE 授权已经失效"),
+                )
+                .await?;
+                return Ok(true);
+            }
+            match snapshot.reconcile(&plan) {
+                Ok(false) => {}
+                Ok(true) => {
+                    self.note_move_failure(
+                        active,
+                        request,
+                        false,
+                        unavailable("原驱动器介质已离开"),
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+                Err(error) => {
+                    self.note_move_failure(active, request, false, error)
+                        .await?;
+                    return Ok(true);
+                }
+            }
+        }
         match catalog
             .prepare_changer_move(serial, route, claim, request, &plan)
             .await
@@ -104,6 +184,32 @@ impl Worker {
             active.moves.command = None;
             return Ok(true);
         }
+        if let Some(binding) = &job.drive_return
+            && let Some(execution) = &job.execution
+            && execution.phase == MovePhase::Prepared
+            && (binding.queue_expired()
+                || !self
+                    .authorize_drive_return(binding.domain, binding.principal, &binding.scope)
+                    .await?
+                || active.device.drive_mount_generation(binding.address())
+                    != Some(binding.generation())
+                || !catalog
+                    .bound_drive_can_unload(serial, route, request, &plan)
+                    .await
+                    .map_err(super::catalog)?)
+            && catalog
+                .reject_bound_drive_before_unload(
+                    serial,
+                    route,
+                    claim,
+                    request,
+                    "原驱动器装载或 MOVE 授权已经失效",
+                )
+                .await
+                .map_err(super::catalog)?
+        {
+            return Ok(true);
+        }
         if plan.is_direct_drive_export() {
             let error = match snapshot.reconcile(&plan) {
                 Ok(true) => unavailable("旧版直出已观察到目标条码，缺少原交接的连续性证明"),
@@ -124,7 +230,33 @@ impl Worker {
         }
         match snapshot.reconcile(&plan) {
             Ok(true) => {
-                active.moves.completion = Some((job.request, snapshot.observation));
+                let arrival = job.drive_return.as_ref().and_then(|_| {
+                    active
+                        .device
+                        .element_media_identity(plan.destination.address)
+                });
+                if let Some(binding) = &job.drive_return
+                    && (job
+                        .execution
+                        .as_ref()
+                        .is_none_or(|execution| execution.phase != MovePhase::Moving)
+                        || arrival != Some(binding.media_identity()))
+                {
+                    self.note_move_failure(
+                        active,
+                        request,
+                        true,
+                        unavailable("归槽目标缺少原装载介质的到位证明"),
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+                active.moves.completion = Some(MoveCompletion {
+                    request: job.request,
+                    observation: snapshot.observation,
+                    placements: snapshot.element_placements,
+                    arrival,
+                });
                 return Ok(true);
             }
             Ok(false) => {}
@@ -147,6 +279,34 @@ impl Worker {
             )
             .await?;
             return Ok(true);
+        }
+        let unloaded_generation = job
+            .execution
+            .as_ref()
+            .and_then(|execution| execution.unloaded_generation());
+        if let Some(binding) = &job.drive_return {
+            if job
+                .execution
+                .as_ref()
+                .is_none_or(|execution| !execution.unload_settled())
+            {
+                return Ok(true);
+            }
+            if unloaded_generation.is_none()
+                || active.device.drive_mount_generation(binding.address()) != unloaded_generation
+                || !self
+                    .authorize_drive_return(binding.domain, binding.principal, &binding.scope)
+                    .await?
+            {
+                self.note_move_failure(
+                    active,
+                    request,
+                    true,
+                    unavailable("原卸载介质或 MOVE 授权无法确认"),
+                )
+                .await?;
+                return Ok(true);
+            }
         }
         if !snapshot
             .at(plan.source.address)?
@@ -184,8 +344,30 @@ impl Worker {
         let fresh = self.capture_inventory(active, permit)?;
         match fresh.reconcile(&plan) {
             Ok(true) => {
+                let arrival = job.drive_return.as_ref().and_then(|_| {
+                    active
+                        .device
+                        .element_media_identity(plan.destination.address)
+                });
                 active.moves.command = None;
-                active.moves.completion = Some((job.request, fresh.observation));
+                if let Some(binding) = &job.drive_return
+                    && arrival != Some(binding.media_identity())
+                {
+                    self.note_move_failure(
+                        active,
+                        request,
+                        true,
+                        unavailable("归槽目标缺少原装载介质的到位证明"),
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+                active.moves.completion = Some(MoveCompletion {
+                    request: job.request,
+                    observation: fresh.observation,
+                    placements: fresh.element_placements,
+                    arrival,
+                });
                 return Ok(true);
             }
             Ok(false) => {}
@@ -199,13 +381,33 @@ impl Worker {
             return Ok(true);
         }
         Snapshot::enabled(fresh.at(plan.source.address)?, true)?;
+        if let Some(binding) = &job.drive_return
+            && !self
+                .authorize_drive_return(binding.domain, binding.principal, &binding.scope)
+                .await?
+        {
+            active.moves.command = None;
+            self.note_move_failure(active, request, true, unavailable("原 MOVE 授权已经失效"))
+                .await?;
+            return Ok(true);
+        }
+        let verify_source = |cdb: &[u8]| {
+            if cdb.first() == Some(&crate::scsi::cdb::opcode::MOVE_MEDIUM)
+                && let Some(binding) = &job.drive_return
+                && active.device.drive_mount_generation(binding.address()) != unloaded_generation
+            {
+                return Err(unavailable("原卸载介质已经离开驱动器"));
+            }
+            Ok(())
+        };
         let checked = super::super::executor::operation_guard::Guard::new(&active.device, || {
             reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
             futures_executor::block_on(
                 catalog.require_changer_move_command(serial, route, claim, request, command),
             )
             .map_err(super::catalog)
-        });
+        })
+        .with_preflight(&verify_source);
         let mut robot = MediumChanger::new(&checked);
         if robot.load_address_map()? != &plan.map {
             self.note_move_failure(
@@ -226,6 +428,21 @@ impl Worker {
             self.note_move_failure(active, request, true, error).await?;
         }
         Ok(true)
+    }
+
+    async fn authorize_drive_return(
+        &self,
+        domain: Uuid,
+        principal: Uuid,
+        scope: &crate::managed_catalog::MoveBatchScope,
+    ) -> Result<bool> {
+        let Some(config) = &self.shared_ie else {
+            return Ok(false);
+        };
+        if config.management_domain() != domain {
+            return Ok(false);
+        }
+        config.authorize_move(principal, scope).await
     }
 
     async fn note_move_failure(

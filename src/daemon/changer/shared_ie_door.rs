@@ -101,7 +101,7 @@ impl Worker {
                         &cycle,
                         &sample.observation,
                         placement,
-                        sample.storage_placements.as_ref().map(|proof| &proof.slots),
+                        sample.element_placements.as_ref().map(|proof| &proof.slots),
                     )
                     .await
                     .map_err(catalog)?;

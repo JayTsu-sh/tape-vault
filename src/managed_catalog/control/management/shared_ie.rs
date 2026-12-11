@@ -11,9 +11,16 @@ use std::collections::{BTreeMap, BTreeSet};
 mod batches;
 mod door;
 pub(in crate::managed_catalog::control) use batches::dispatch::shared_export_gate_at;
-pub(crate) use batches::dispatch::{CleanupReason, DispatchPhase, ExportDispatch, ExportWork};
+pub(crate) use batches::dispatch::{
+    CleanupReason, DispatchPhase, ExportDispatch, ExportPickupPreview, ExportPickupReconciliation,
+    ExportWork,
+};
+pub(crate) use batches::drive_return::DriveReturnBinding;
+pub(in crate::managed_catalog::control) use batches::drive_return::binding_at as drive_return_binding_at;
 pub(crate) use batches::{MoveBatchScope, PrepareMoveBatch};
-pub(crate) use door::{DoorPhase, DoorRequest, DoorScope};
+pub(crate) use door::{
+    DoorPhase, DoorRequest, DoorScope, RemovalReconciliation, RestorePickupReconciliation,
+};
 pub(in crate::managed_catalog::control) use door::{blocking_deposits_at, door_gate_at};
 pub(in crate::managed_catalog) mod history;
 mod shared_handoff;
@@ -75,6 +82,8 @@ struct ExportRecord {
     phase: SharedExportPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target_placement: Option<[u8; 24]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    media_identity: Option<Uuid>,
 }
 
 pub(crate) struct SharedIeObservation<'a> {
@@ -86,6 +95,8 @@ pub(crate) struct SharedIeObservation<'a> {
     source_address: u16,
     source_placement: Option<[u8; 24]>,
     target_placement: Option<[u8; 24]>,
+    source_identity: Option<Uuid>,
+    target_identity: Option<Uuid>,
     elements: Vec<ElementStatus>,
 }
 
@@ -102,6 +113,8 @@ impl<'a> SharedIeObservation<'a> {
         let inventory_revision = device.changer_inventory_revision().ok_or_else(unproven)?;
         let source_placement = device.storage_placement(source_address);
         let target_placement = device.ie_slot_generation(address);
+        let source_identity = device.element_media_identity(source_address);
+        let target_identity = device.element_media_identity(address);
         let mut changer = MediumChanger::new(device);
         let map = changer.load_address_map()?.clone();
         let elements = changer.read_all_status()?;
@@ -114,6 +127,8 @@ impl<'a> SharedIeObservation<'a> {
             source_address,
             source_placement,
             target_placement,
+            source_identity,
+            target_identity,
             elements,
         };
         if !observation.is_current() {
@@ -127,6 +142,8 @@ impl<'a> SharedIeObservation<'a> {
             && self.device.ie_station_continuity(self.address) == Some(self.continuity)
             && self.device.storage_placement(self.source_address) == self.source_placement
             && self.device.ie_slot_generation(self.address) == self.target_placement
+            && self.device.element_media_identity(self.source_address) == self.source_identity
+            && self.device.element_media_identity(self.address) == self.target_identity
             && self.device.changer_inventory_revision() == Some(self.inventory_revision)
     }
 
@@ -259,7 +276,7 @@ impl SharedExport {
     }
 }
 
-fn physical_key(serial: &str, kind: u8, suffix: &[u8]) -> Vec<u8> {
+pub(super) fn physical_key(serial: &str, kind: u8, suffix: &[u8]) -> Vec<u8> {
     let mut key = [PREFIX, b"shared-ie/1/"].concat();
     append_component(&mut key, serial.as_bytes());
     key.push(kind);
@@ -267,7 +284,10 @@ fn physical_key(serial: &str, kind: u8, suffix: &[u8]) -> Vec<u8> {
     key
 }
 
-async fn read<T: DeserializeOwned + Serialize>(tr: &Transaction, key: &[u8]) -> Result<Option<T>> {
+pub(super) async fn read<T: DeserializeOwned + Serialize>(
+    tr: &Transaction,
+    key: &[u8],
+) -> Result<Option<T>> {
     let Some(raw) = tr.get(key, false).await? else {
         return Ok(None);
     };
@@ -282,7 +302,7 @@ async fn read<T: DeserializeOwned + Serialize>(tr: &Transaction, key: &[u8]) -> 
     Ok(Some(value))
 }
 
-fn write<T: Serialize>(tr: &Transaction, key: &[u8], value: &T) -> Result<()> {
+pub(super) fn write<T: Serialize>(tr: &Transaction, key: &[u8], value: &T) -> Result<()> {
     let bytes =
         serde_json::to_vec(value).map_err(|_| CatalogError::Corrupt("共享 I/E 记录无法编码"))?;
     if bytes.len() > MAX_RECORD_BYTES {
@@ -602,6 +622,7 @@ pub(in crate::managed_catalog) async fn reserve_export_at(
             source_placement,
             phase: SharedExportPhase::Reserved,
             target_placement: None,
+            media_identity: observed.source_identity,
         },
     )?;
     for key in &keys {
@@ -669,12 +690,16 @@ pub(in crate::managed_catalog) async fn confirm_export_at(
     if command != completed_command
         || observed.continuity != record.station_continuity
         || observed.source_placement.is_some()
+        || record
+            .media_identity
+            .is_some_and(|identity| observed.target_identity != Some(identity))
         || !observed.confirms(binding, true)
     {
         return Err(CatalogError::Incomplete);
     }
     record.phase = SharedExportPhase::AwaitingPickup { command };
     record.target_placement = observed.target_placement;
+    record.media_identity = observed.target_identity;
     save_export(tr, serial, &record)
 }
 
@@ -721,7 +746,7 @@ fn management_domain_key() -> Vec<u8> {
     [PREFIX, b"shared-ie/domain/1"].concat()
 }
 
-async fn require_management_domain(tr: &Transaction, domain: Uuid) -> Result<()> {
+pub(super) async fn require_management_domain(tr: &Transaction, domain: Uuid) -> Result<()> {
     if tr.get(&management_domain_key(), false).await?.as_deref()
         != Some(domain.as_bytes().as_slice())
     {
