@@ -146,10 +146,10 @@ struct Args {
     /// 带库 JSON 配置（default_library、libraries）；空库初始化使用同一配置
     #[arg(long, conflicts_with = "changer_serial")]
     libraries_config: Option<PathBuf>,
-    /// 全集群停机后逐节点执行，仅新增带库或驱动；写入显式扩容记录并退出
+    /// 全集群停机后逐节点执行，将新带库写入本地 Raft 配置记录后退出
     #[arg(long, alias = "add-libraries-offline", requires_all = ["libraries_config", "fdb_cluster_file"])]
     expand_libraries_offline: bool,
-    /// 全集群停机后逐节点执行，格式 OLD=NEW；仅更换同一库的一台驱动
+    /// 记录原离线换驱参数，格式 OLD=NEW；活动设备变更需要 FDB 身份迁移
     #[arg(
         long,
         value_name = "OLD=NEW",
@@ -157,7 +157,7 @@ struct Args {
         conflicts_with_all = ["expand_libraries_offline", "remove_drive_offline"]
     )]
     replace_drive_offline: Option<String>,
-    /// 全集群停机后逐节点执行；从指定库移除一台非末台驱动（真实 VPD 序列号）
+    /// 记录原离线退役参数，使用真实 VPD 序列号；活动设备变更需要 FDB 身份迁移
     #[arg(
         long,
         value_name = "SERIAL",
@@ -479,8 +479,16 @@ fn main() {
                 drive_serials: library.drive_serials.clone(),
             });
             if let Some(operation) = args.verify_acquire_operation {
+                let mut configured = library.drive_serials.clone();
+                configured.push(serial.clone());
+                configured.sort_unstable();
                 runtime.block_on(executor::verify_library_acquire_offline(
-                    &catalog, serial, namespace, operation, &provider,
+                    &catalog,
+                    serial,
+                    namespace,
+                    operation,
+                    &configured,
+                    &provider,
                 ))?;
                 println!("带库 {serial} 原加载 {operation} 已回到等待逐设备核验");
             } else {
@@ -523,7 +531,15 @@ fn main() {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            runtime.block_on(require_offline_configuration_scope(&catalog, &config))?;
+            let manifest = args.data_dir.join("libraries.json");
+            let original = serde_json::from_slice(&std::fs::read(&manifest)?).map_err(|error| {
+                tape_rs::error::TapeError::Ltfs(format!("原带库配置无效：{error}"))
+            })?;
+            let original = tape_rs::daemon::multilib::LibrariesConfig::parse(&original)?
+                .load_additions(&args.data_dir)?;
+            runtime.block_on(require_offline_configuration_scope(
+                &catalog, &original, &config,
+            ))?;
             if let Some(spec) = &args.replace_drive_offline {
                 let (old, new) = spec.split_once('=').ok_or_else(|| {
                     tape_rs::error::TapeError::Ltfs("驱动更换格式应为 OLD=NEW".into())
@@ -686,10 +702,23 @@ fn main() {
 /// Local Raft configuration records cannot alter an activated FDB device set.
 async fn require_offline_configuration_scope(
     catalog: &tape_rs::managed_catalog::ManagedCatalog,
+    original: &tape_rs::daemon::multilib::LibrariesConfig,
     config: &tape_rs::daemon::multilib::LibrariesConfig,
 ) -> tape_rs::error::Result<()> {
     use tape_rs::error::TapeError;
 
+    for library in &original.libraries {
+        let serial = &library.changer_serial;
+        let desired = config
+            .libraries
+            .iter()
+            .find(|entry| &entry.changer_serial == serial);
+        if !desired.is_some_and(|entry| entry.drive_serials == library.drive_serials) {
+            return Err(TapeError::NotReady(format!(
+                "带库 {serial} 的设备变更需要 FDB 设备身份迁移，离线 Raft 命令无法执行"
+            )));
+        }
+    }
     for library in &config.libraries {
         let serial = &library.changer_serial;
         let route = catalog

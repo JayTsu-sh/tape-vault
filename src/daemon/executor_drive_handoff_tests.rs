@@ -1,6 +1,6 @@
 use super::*;
 use crate::client::fdb::management::ManagementIntent;
-use crate::daemon::{drive_read, drive_recall, net::NodeInput};
+use crate::daemon::{drive_read, drive_recall};
 use crate::managed_catalog::{
     ChangerRescanSample, DriveReadClaim, LibraryHandoffPhase, ManagementRequest,
 };
@@ -75,6 +75,7 @@ async fn offline_release_verifies_the_original_device_scope() {
         .begin_drive_ha_reload(&serial, route, reload, operation)
         .await
         .unwrap();
+    let configured = completed.devices;
     let control = DeviceCatalog {
         catalog: catalog.clone(),
         serial: serial.clone(),
@@ -105,19 +106,27 @@ async fn offline_release_verifies_the_original_device_scope() {
     assert_eq!(status.holder, None);
     assert_eq!(calls.load(Ordering::Acquire), 1);
     assert!(
-        verify_library_acquire_offline(&catalog, &serial, ns, reload, &devices)
+        verify_library_acquire_offline(&catalog, &serial, ns, reload, &configured, &devices)
             .await
             .is_err()
     );
     reservation::clear_reload_registration(&drive, original.reservation()).unwrap();
     assert!(
-        verify_library_acquire_offline(&catalog, &serial, ns, Uuid::new_v4(), &devices)
-            .await
-            .is_err()
-    );
-    let reopened = verify_library_acquire_offline(&catalog, &serial, ns, reload, &devices)
+        verify_library_acquire_offline(
+            &catalog,
+            &serial,
+            ns,
+            Uuid::new_v4(),
+            &configured,
+            &devices
+        )
         .await
-        .unwrap();
+        .is_err()
+    );
+    let reopened =
+        verify_library_acquire_offline(&catalog, &serial, ns, reload, &configured, &devices)
+            .await
+            .unwrap();
     assert_eq!(reopened.phase, LibraryHandoffPhase::Loading);
     assert_eq!(reopened.release, Some(operation));
     assert_eq!(reopened.operation, reload);
@@ -131,6 +140,58 @@ async fn offline_release_verifies_the_original_device_scope() {
         Some(reload)
     );
     reservation::verify_holder(&other, successor.reservation()).unwrap();
+
+    // A registered predecessor alone cannot prove the latest issued actor
+    // has finished its PR OUT. Preserve that actor's claim after another loss.
+    let stalled = DriveReadClaim { node: 3, round: 12 };
+    assert!(
+        catalog
+            .issue_drive_reload(
+                &serial,
+                route,
+                "SIMDRV0000",
+                reload,
+                stalled,
+                Some(successor)
+            )
+            .await
+            .unwrap()
+    );
+    let next = DriveReadClaim { node: 1, round: 13 };
+    assert!(
+        crate::daemon::drive_handoff::fence_reload(&control, "SIMDRV0000", &drive, next)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        reservation::read_handoff_status(&drive).unwrap().keys,
+        [successor.reservation().0]
+    );
+    let refused = catalog
+        .library_handoff(&serial, route, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        refused
+            .detail
+            .unwrap()
+            .contains(&format!("{:016x}", stalled.reservation().0))
+    );
+
+    struct NeverOpen;
+    impl DeviceProvider for NeverOpen {
+        fn open_all(&self) -> Result<Vec<ManagedDevice>> {
+            panic!("设备范围不符时不得尝试打开设备")
+        }
+    }
+    let mut wrong_scope = configured.clone();
+    wrong_scope.push("EXTRA".into());
+    assert!(
+        verify_library_acquire_offline(&catalog, &serial, ns, reload, &wrong_scope, &NeverOpen)
+            .await
+            .is_err()
+    );
 }
 
 impl DeviceProvider for Devices {

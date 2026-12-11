@@ -36,6 +36,7 @@ use crate::managed_catalog::{ReclaimDriveBinding, ReclaimLayout, ReclaimReservat
 use std::sync::Mutex;
 use uuid::Uuid;
 
+#[derive(Clone)]
 struct ReclaimDeviceLease {
     permission: Arc<Permission>,
     claim: crate::managed_catalog::DriveReadClaim,
@@ -53,30 +54,38 @@ struct ReclaimPair {
 /// including when only the other drive will be changed by the command.
 struct PairTransport {
     drives: Arc<[Mutex<BorrowedReclaimDrive>; 2]>,
+    leases: [ReclaimDeviceLease; 2],
     slot: usize,
     identity: String,
 }
 
 impl PairTransport {
-    fn check(&self) -> Result<()> {
-        for drive in self.drives.iter() {
-            let drive = drive.lock().unwrap_or_else(|error| error.into_inner());
-            let round = drive.claim.round;
-            if !(drive
+    fn check_permits(&self) -> Result<()> {
+        for lease in &self.leases {
+            let round = lease.claim.round;
+            if !(lease
                 .permission
                 .allows(round, crate::daemon::permission::Phase::Serving)
-                || drive
+                || lease
                     .permission
                     .allows(round, crate::daemon::permission::Phase::Execution))
             {
                 return Err(TapeError::OwnershipLost {
-                    device: drive.identity().into(),
-                    detail: "双驱回收执行许可已变化".into(),
+                    device: self.identity().into(),
+                    detail: format!("双驱回收的轮次 {round} 执行许可已变化"),
                 });
             }
-            reservation::verify_holder_without_ua_retry(&*drive, drive.claim.reservation())?;
         }
         Ok(())
+    }
+
+    fn check(&self) -> Result<()> {
+        self.check_permits()?;
+        for drive in self.drives.iter() {
+            let drive = drive.lock().unwrap_or_else(|error| error.into_inner());
+            reservation::verify_holder_without_ua_retry(&*drive, drive.claim.reservation())?;
+        }
+        self.check_permits()
     }
 
     fn selected(&self) -> std::sync::MutexGuard<'_, BorrowedReclaimDrive> {
@@ -90,7 +99,11 @@ impl PairTransport {
         command: impl FnOnce(&BorrowedReclaimDrive) -> Result<crate::scsi::device::ScsiResult>,
     ) -> Result<crate::scsi::device::ScsiResult> {
         self.check()?;
-        let result = command(&self.selected());
+        let result = {
+            let drive = self.selected();
+            self.check_permits()?;
+            command(&drive)
+        };
         let authority = self.check();
         result.and_then(|value| authority.map(|()| value))
     }
@@ -141,21 +154,30 @@ fn pair_device(
     drives: &Arc<[Mutex<BorrowedReclaimDrive>; 2]>,
     slot: usize,
 ) -> (ManagedDevice, ReclaimDeviceLease) {
-    let loan = drives[slot]
+    let leases = std::array::from_fn(|index| {
+        let loan = drives[index]
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        ReclaimDeviceLease {
+            permission: loan.permission.clone(),
+            claim: loan.claim,
+        }
+    });
+    let identity = drives[slot]
         .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let lease = ReclaimDeviceLease {
-        permission: loan.permission.clone(),
-        claim: loan.claim,
-    };
+        .unwrap_or_else(|error| error.into_inner())
+        .identity()
+        .into();
+    let lease = leases[slot].clone();
     let device = ManagedDevice {
         serial: serial.into(),
         name: serial.into(),
         kind: DeviceKind::Drive,
         dev: Box::new(PairTransport {
             drives: drives.clone(),
+            leases,
             slot,
-            identity: loan.identity().into(),
+            identity,
         }),
     };
     (device, lease)
@@ -729,11 +751,12 @@ mod paired_authority_tests {
     use crate::daemon::permission::Phase;
     use crate::managed_catalog::DriveReadClaim;
     use crate::scsi::{cdb::opcode, device::ScsiResult, sim::SimLibrary};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct FormatProbe<D> {
         drive: D,
         format_commands: Arc<AtomicUsize>,
+        cancel_peer_on_pr: Option<(Arc<AtomicBool>, Arc<Permission>, u64)>,
     }
 
     impl<D: TapeTransport> TapeTransport for FormatProbe<D> {
@@ -742,6 +765,12 @@ mod paired_authority_tests {
         }
 
         fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+            if cdb[0] == opcode::PERSISTENT_RESERVE_IN
+                && let Some((armed, peer, round)) = &self.cancel_peer_on_pr
+                && armed.swap(false, Ordering::AcqRel)
+            {
+                peer.close(*round);
+            }
             self.drive.execute_read(cdb, data, timeout)
         }
 
@@ -778,6 +807,7 @@ mod paired_authority_tests {
                     Box::new(FormatProbe {
                         drive: source,
                         format_commands: format_commands.clone(),
+                        cancel_peer_on_pr: None,
                     }),
                     source_permit,
                     source_claim,
@@ -803,5 +833,46 @@ mod paired_authority_tests {
             assert!(reservation::ownership_lost(&error), "{error}");
             assert_eq!(format_commands.load(Ordering::Relaxed), 1);
         }
+    }
+
+    #[test]
+    fn a_permit_lost_during_peer_reservation_read_blocks_destination_cdb() {
+        let sim = SimLibrary::new(2, 2, 0);
+        let source = sim.drive_as(0, 1);
+        let destination = sim.drive_as(1, 1);
+        let source_claim = DriveReadClaim { node: 1, round: 11 };
+        let target_claim = DriveReadClaim { node: 1, round: 12 };
+        reservation::reserve_for_reload(&source, source_claim.reservation()).unwrap();
+        reservation::reserve_for_reload(&destination, target_claim.reservation()).unwrap();
+        let source_permit = Arc::new(Permission::default());
+        let target_permit = Arc::new(Permission::default());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        assert!(source_permit.renew(source_claim.round, Phase::Serving, deadline));
+        assert!(target_permit.renew(target_claim.round, Phase::Serving, deadline));
+        let armed = Arc::new(AtomicBool::new(true));
+        let format_commands = Arc::new(AtomicUsize::new(0));
+        let drives = Arc::new([
+            Mutex::new(BorrowedReclaimDrive::simulated(
+                Box::new(source),
+                source_permit.clone(),
+                source_claim,
+            )),
+            Mutex::new(BorrowedReclaimDrive::simulated(
+                Box::new(FormatProbe {
+                    drive: destination,
+                    format_commands: format_commands.clone(),
+                    cancel_peer_on_pr: Some((armed.clone(), source_permit, source_claim.round)),
+                }),
+                target_permit,
+                target_claim,
+            )),
+        ]);
+        let (device, _) = pair_device("SIMDRV0001", &drives, 1);
+        let error = TapeDrive::new(device.dev.as_ref())
+            .write_filemark(1)
+            .unwrap_err();
+        assert!(reservation::ownership_lost(&error), "{error}");
+        assert!(!armed.load(Ordering::Acquire));
+        assert_eq!(format_commands.load(Ordering::Relaxed), 0);
     }
 }

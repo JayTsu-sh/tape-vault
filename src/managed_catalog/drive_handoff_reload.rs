@@ -22,11 +22,7 @@ struct Reload {
 
 pub(crate) enum DeviceReload {
     Waiting(Uuid),
-    Issued {
-        operation: Uuid,
-        claim: DriveReadClaim,
-        predecessor: Option<DriveReadClaim>,
-    },
+    Issued(Uuid, DriveReadClaim),
 }
 
 fn key(ns: Uuid, serial: &str) -> Vec<u8> {
@@ -241,16 +237,9 @@ impl ManagedCatalog {
             Some(Step::Waiting) if row.phase == LibraryHandoffPhase::Loading => {
                 Ok(Some(DeviceReload::Waiting(row.operation)))
             }
-            Some(Step::Issued { claim, prior, .. }) => Ok(Some(DeviceReload::Issued {
-                operation: row.operation,
-                claim: *claim,
-                predecessor: *prior,
-            })),
-            Some(Step::Verified(claim)) => Ok(Some(DeviceReload::Issued {
-                operation: row.operation,
-                claim: *claim,
-                predecessor: None,
-            })),
+            Some(Step::Issued { claim, .. } | Step::Verified(claim)) => {
+                Ok(Some(DeviceReload::Issued(row.operation, *claim)))
+            }
             _ => Err(CatalogError::OwnerFenced),
         }
     }
@@ -262,17 +251,13 @@ impl ManagedCatalog {
         device: &str,
         operation: Uuid,
         claim: DriveReadClaim,
-        takeover: Option<(DriveReadClaim, DriveReadClaim)>,
+        prior: Option<DriveReadClaim>,
     ) -> Result<bool> {
         claim.validate()?;
-        if let Some((previous, holder)) = takeover {
-            if previous.round >= claim.round
-                || previous.node == claim.node
-                || holder.node == claim.node
-                || holder.round > previous.round
-            {
-                return Err(CatalogError::OwnerFenced);
-            }
+        if prior
+            .is_some_and(|previous| previous.node == claim.node || previous.round >= claim.round)
+        {
+            return Err(CatalogError::OwnerFenced);
         }
         let ticket = Uuid::new_v4();
         self.db
@@ -285,7 +270,7 @@ impl ManagedCatalog {
                             .filter(|row| {
                                 row.operation == operation
                                     && (row.phase == LibraryHandoffPhase::Loading
-                                        || (takeover.is_some()
+                                        || (prior.is_some()
                                             && row.phase == LibraryHandoffPhase::Blocked))
                             })
                             .ok_or(CatalogError::OwnerFenced)?;
@@ -298,19 +283,17 @@ impl ManagedCatalog {
                         let proposed = Step::Issued {
                             claim,
                             ticket,
-                            prior: takeover.map(|(_, holder)| holder),
+                            prior,
                         };
                         if *state == proposed {
                             return Ok(true);
                         }
-                        let available = match (*state, takeover) {
+                        let available = match (*state, prior) {
                             (Step::Waiting, None) => true,
-                            (Step::Issued { claim, prior, .. }, Some((original, holder))) => {
-                                claim == original && (holder == claim || prior == Some(holder))
-                            }
-                            (Step::Verified(claim), Some((original, holder))) => {
-                                claim == original && holder == claim
-                            }
+                            (
+                                Step::Issued { claim, .. } | Step::Verified(claim),
+                                Some(original),
+                            ) => claim == original,
                             _ => false,
                         };
                         if !available {

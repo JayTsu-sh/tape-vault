@@ -88,28 +88,16 @@ pub(super) async fn fence_reload(
             }
             (operation, true, None)
         }
-        DeviceReload::Issued {
-            operation,
-            claim: original,
-            ..
-        } if original == claim => (operation, false, None),
-        DeviceReload::Issued {
-            operation,
-            claim: original,
-            predecessor,
-        } => {
+        DeviceReload::Issued(operation, original) if original == claim => (operation, false, None),
+        DeviceReload::Issued(operation, original) => {
             let observed = reservation::read_handoff_status(device)?;
-            let known_holder = [Some(original), predecessor]
-                .into_iter()
-                .flatten()
-                .find(|holder| own_key(&observed, holder.reservation()));
-            let takeover = known_holder.filter(|holder| {
-                original.round < claim.round
-                    && original.node != claim.node
-                    && holder.node != claim.node
-            });
-            if let Some(holder) = takeover {
-                (operation, true, Some((original, holder)))
+            // Only the most recent issued key can fence its issuer. An older
+            // holder does not prove a newer, already-dispatched PR OUT settled.
+            if original.node != claim.node
+                && original.round < claim.round
+                && own_key(&observed, original.reservation())
+            {
+                (operation, true, Some(original))
             } else {
                 let reason = "原设备加载未结清，须核对原 PR 或执行离线加载恢复";
                 catalog
@@ -155,7 +143,7 @@ pub(super) async fn fence_reload(
     let checked = super::executor::fdb_operation_guard::Guard::new(device, require);
     let attempt = match (fresh, prior) {
         (true, None) => reservation::reserve_for_reload(&checked, key),
-        (true, Some((_, holder))) => {
+        (true, Some(holder)) => {
             reservation::fence_expected(&checked, key, Some(holder.reservation())).and_then(
                 |outcome| match outcome {
                     reservation::FenceOutcome::Fenced { .. } => Ok(()),

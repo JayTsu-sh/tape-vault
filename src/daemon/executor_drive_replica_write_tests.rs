@@ -11,6 +11,9 @@ use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
 use std::sync::Condvar;
 
+#[path = "executor_drive_fuse_crash_tests.rs"]
+mod fuse_crash;
+
 const PAYLOAD: &[u8] = b"each member has the whole object";
 const REPLACEMENT: &[u8] = b"replacement is complete on each member";
 const SINGLE_DRIVE: &[u8] = b"same body on the sole available drive";
@@ -264,14 +267,21 @@ fn assert_fuse_remount_recovers_archive(
 }
 
 fn run_replica_writes(single: bool, native: bool) {
+    run_native_sim(single, native, None);
+}
+
+fn run_native_sim(single: bool, native: bool, ordinary_fuse: Option<fuse_crash::Mode>) {
     let _ = env_logger::builder().is_test(true).try_init();
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    if ordinary_fuse.is_some() {
+        fuse_crash::assert_local_cluster(&cluster);
+    }
     let _network = unsafe { foundationdb::boot() };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(3)
         .enable_all()
         .build()
         .unwrap();
-    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
     let ns = Uuid::new_v4();
     let serial = format!("REPD-{ns}");
@@ -385,7 +395,7 @@ fn run_replica_writes(single: bool, native: bool) {
         [(serial.clone(), changer.status.clone())].into(),
     )
     .unwrap();
-    let (address, setup_server) = start_http(admin);
+    let (address, setup_server) = start_http(admin.clone());
     let setup_client = FdbClient::new([address.to_string()]).unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     while !rt
@@ -395,6 +405,21 @@ fn run_replica_writes(single: bool, native: bool) {
     {
         assert!(Instant::now() < deadline, "机械手未发布原生库存");
         std::thread::sleep(Duration::from_millis(50));
+    }
+    if let Some(mode) = ordinary_fuse {
+        for (index, (runtime, received)) in setup.iter().enumerate() {
+            start_drive(runtime, received, 2, route, base_round + index as u64);
+        }
+        fuse_crash::run(
+            mode, &root, &serial, ns, tapes[0], address, admin, start_http,
+        );
+        setup_server.abort();
+        for (runtime, _) in setup {
+            stop(runtime);
+        }
+        stop(changer);
+        std::fs::remove_dir_all(root).unwrap();
+        return;
     }
     let pool = Uuid::new_v4();
     let members = [Uuid::new_v4(), Uuid::new_v4()];

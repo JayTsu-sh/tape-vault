@@ -105,6 +105,7 @@ pub async fn verify_library_acquire_offline(
     serial: &str,
     namespace: uuid::Uuid,
     operation: uuid::Uuid,
+    configured: &[String],
     provider: &dyn DeviceProvider,
 ) -> Result<LibraryHandoff> {
     let catalog_error = |error: CatalogError| TapeError::Catalog(error.to_string());
@@ -122,6 +123,15 @@ pub async fn verify_library_acquire_offline(
             row.operation == operation && matches!(row.phase, Phase::Loading | Phase::Blocked)
         })
         .ok_or_else(|| TapeError::NotReady("须指定当前待恢复的原加载操作 ID".into()))?;
+    let active = catalog
+        .drive_ha_devices(serial, route)
+        .await
+        .map_err(catalog_error)?;
+    if current.devices != configured || active.as_deref() != Some(configured) {
+        return Err(TapeError::NotReady(
+            "离线加载配置与原操作及 FDB 的设备范围不符".into(),
+        ));
+    }
     let devices = provider.open_all()?;
     let observed = scope(&devices, serial)?;
     if observed != current.devices {

@@ -73,11 +73,11 @@ Options:
       --libraries-config <LIBRARIES_CONFIG>
           带库 JSON 配置（default_library、libraries）；空库初始化使用同一配置
       --expand-libraries-offline
-          全集群停机后逐节点执行，仅新增带库或驱动；写入显式扩容记录并退出
+          全集群停机后逐节点执行，将新带库写入本地 Raft 配置记录后退出
       --replace-drive-offline <OLD=NEW>
-          全集群停机后逐节点执行，格式 OLD=NEW；仅更换同一库的一台驱动
+          记录原离线换驱参数，格式 OLD=NEW；活动设备变更需要 FDB 身份迁移
       --remove-drive-offline <SERIAL>
-          全集群停机后逐节点执行；从指定库移除一台非末台驱动（真实 VPD 序列号）
+          记录原离线退役参数，使用真实 VPD 序列号；活动设备变更需要 FDB 身份迁移
       --changer-serial <CHANGER_SERIAL>
           仅元数据模式可用，查询单个真实带库的 FDB 路由
       --batch-mib <BATCH_MIB>
