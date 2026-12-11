@@ -1620,6 +1620,87 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
         },
         home_address: Some(source),
     };
+    // Cancel after the interlock is acquired, before the MOVE intent commits.
+    let gate = catalog
+        .arm_shared_export(route, claim, &jobs[0], Some(&plan))
+        .await
+        .unwrap()
+        .unwrap();
+    let lock = device
+        .acquire_ie_lock(address, gate.name(), claim.reservation())
+        .unwrap();
+    let before = SharedIeObservation::capture(&device, address, source).unwrap();
+    let cancel = format!(
+        "{}/cancel?management_domain={domain}",
+        accepted["status_url"].as_str().unwrap()
+    );
+    let (status, pending) = send("POST", &cancel, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        pending["items"][0]["reason"], "cancel_requested",
+        "{pending}"
+    );
+    assert!(
+        !catalog
+            .begin_shared_export_command(route, claim, &gate, command, &before)
+            .await
+            .unwrap()
+    );
+    let ExportWork::Pending(cleanup) = catalog
+        .shared_export_work(&serial, route, claim, domain)
+        .await
+        .unwrap()
+    else {
+        panic!("missing cleanup")
+    };
+    catalog
+        .begin_shared_export_cleanup(
+            route,
+            claim,
+            &cleanup,
+            device.ie_lock_state(address, gate.name()).unwrap(),
+            crate::managed_catalog::CleanupReason::OriginalOwnerChanged,
+        )
+        .await
+        .unwrap();
+    let ExportWork::Pending(cleanup) = catalog
+        .shared_export_work(&serial, route, claim, domain)
+        .await
+        .unwrap()
+    else {
+        panic!("missing unlock")
+    };
+    device
+        .release_ie_lock(address, gate.name(), lock, claim.reservation())
+        .unwrap();
+    catalog
+        .finish_shared_export(
+            route,
+            claim,
+            &cleanup,
+            device.ie_lock_state(address, gate.name()).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        send("POST", &cancel, Value::Null).await.1["status"],
+        "cancelled"
+    );
+    publish_replacement().await;
+    let mut request = json!({"management_domain":domain, "request_id":Uuid::new_v4(),
+        "barcodes":["T001L8"], "library":serial, "location":"ieslot"});
+    let (status, prepared) = send("POST", "/admin/move-batches/prepare", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    request["source_proofs"] = prepared["source_proofs"].clone();
+    let (status, accepted) = send("POST", "/admin/move-batches", request.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let ExportWork::Waiting(jobs) = catalog
+        .shared_export_work(&serial, route, claim, domain)
+        .await
+        .unwrap()
+    else {
+        panic!("expected queued export")
+    };
     let gate = catalog
         .arm_shared_export(route, claim, &jobs[0], Some(&plan))
         .await

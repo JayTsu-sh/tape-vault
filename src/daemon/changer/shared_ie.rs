@@ -120,7 +120,7 @@ impl Worker {
         let _activity = permit.begin_device_activity(claim.round)?;
         reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
         match gate.phase {
-            DispatchPhase::Locking if gate.started_by(claim) => {
+            DispatchPhase::Locking if !gate.cancel_requested && gate.started_by(claim) => {
                 let config = self.shared_ie.as_ref().expect("shared I/E authorizer");
                 if !config
                     .authorize_move(gate.binding.principal, &gate.scope)

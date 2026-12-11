@@ -35,7 +35,8 @@ impl Worker {
         let lock = device.ie_lock_state(source, operation)?;
         match task.phase {
             IntakePhase::Locking => {
-                if !task.started_by(claim)
+                if task.cancel_requested
+                    || !task.started_by(claim)
                     || !config
                         .authorize_media(task.action(), task.principal, &task.scope)
                         .await?

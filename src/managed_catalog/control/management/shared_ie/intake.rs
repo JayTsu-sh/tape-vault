@@ -40,6 +40,8 @@ pub(crate) struct IntakeTask {
     deposit: Uuid,
     pub(super) assignment: Option<Value>,
     first_intake: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) cancel_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) batch: Option<Uuid>,
 }
@@ -278,6 +280,7 @@ pub(super) async fn plan(
         deposit: generation,
         assignment: assignment.as_ref().map(TapeAssignment::to_json),
         first_intake,
+        cancel_requested: false,
         batch: None,
     })
 }
@@ -461,6 +464,7 @@ impl ManagedCatalog {
                         rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
                         handoff::drive::require_admitting(&tr, ns, serial).await?;
                         if task.phase != IntakePhase::Locking
+                            || task.cancel_requested
                             || !task.started_by(claim)
                             || pending_at(&tr, ns, serial).await?.as_ref() != Some(task)
                         {
@@ -662,6 +666,24 @@ pub(crate) enum IntakeProof<'a> {
         storage: Option<&'a BTreeMap<u16, [u8; 24]>>,
     },
     Released(IeLockState),
+}
+
+pub(super) async fn cancel_locking(
+    tr: &Transaction,
+    original: &IntakeTask,
+    item: Uuid,
+    batch: Uuid,
+) -> Result<()> {
+    let mut task = pending_at(tr, original.namespace, &original.scope.library_serial)
+        .await?
+        .filter(|t| {
+            t.request.request_id == item
+                && t.batch == Some(batch)
+                && t.phase == IntakePhase::Locking
+        })
+        .ok_or(CatalogError::OwnerFenced)?;
+    task.cancel_requested = true;
+    save(tr, &task)
 }
 
 pub(super) fn save(tr: &Transaction, task: &IntakeTask) -> Result<()> {

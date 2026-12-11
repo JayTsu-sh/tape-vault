@@ -71,6 +71,8 @@ pub(crate) struct ExportDispatch {
     pub(crate) phase: DispatchPhase,
     pub(crate) scope: MoveBatchScope,
     pool: Option<Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) cancel_requested: bool,
 }
 
 impl ExportDispatch {
@@ -83,6 +85,21 @@ impl ExportDispatch {
     pub(crate) fn domain(&self) -> Uuid {
         self.index.domain
     }
+}
+
+pub(super) async fn cancel_locking(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    item: Uuid,
+    batch: Uuid,
+) -> Result<()> {
+    let mut gate = dispatch_at(tr, ns, serial)
+        .await?
+        .filter(|g| g.name() == item && g.index.batch == batch && g.phase == DispatchPhase::Locking)
+        .ok_or(CatalogError::OwnerFenced)?;
+    gate.cancel_requested = true;
+    write(tr, &native_device::library_gate(ns, serial), &gate)
 }
 
 pub(crate) enum ExportWork {
@@ -382,6 +399,7 @@ impl ManagedCatalog {
                             phase: DispatchPhase::Locking,
                             scope: scope.clone(),
                             pool,
+                            cancel_requested: false,
                         };
                         tr.clear(&queued_key);
                         saved.items[pos].state = BatchItemState::Dispatching;
@@ -416,6 +434,7 @@ impl ManagedCatalog {
                         handoff::drive::require_admitting(&tr, ns, serial).await?;
                         rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
                         if gate.phase != DispatchPhase::Locking
+                            || gate.cancel_requested
                             || !gate.started_by(claim)
                             || dispatch_at(&tr, ns, serial).await?.as_ref() != Some(gate)
                         {
@@ -576,6 +595,11 @@ impl ManagedCatalog {
                 BatchItemState::Succeeded,
                 None,
                 IeLockState::Released(token),
+            ),
+            DispatchPhase::Cleaning { token, .. } if gate.cancel_requested => (
+                BatchItemState::Cancelled,
+                None,
+                token.map_or(IeLockState::Available, IeLockState::Released),
             ),
             DispatchPhase::Cleaning { token, reason } => (
                 BatchItemState::Rejected,

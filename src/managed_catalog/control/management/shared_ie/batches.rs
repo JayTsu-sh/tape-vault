@@ -1006,7 +1006,27 @@ impl ManagedCatalog {
                                     continue;
                                 }
                                 if result.state == BatchItemState::Dispatching {
-                                    if let (Some(path), Some(scope)) =
+                                    if let Some(source) = &original.resolution.source {
+                                        let serial = &original
+                                            .resolution
+                                            .scope
+                                            .as_ref()
+                                            .ok_or(CatalogError::Incomplete)?
+                                            .library_serial;
+                                        dispatch::cancel_locking(
+                                            &tr,
+                                            source.namespace,
+                                            serial,
+                                            original.item_id,
+                                            batch,
+                                        )
+                                        .await?;
+                                        result.reason = Some("cancel_requested".into());
+                                    } else if let Some(task) = &original.resolution.inbound {
+                                        intake::cancel_locking(&tr, task, original.item_id, batch)
+                                            .await?;
+                                        result.reason = Some("cancel_requested".into());
+                                    } else if let (Some(path), Some(scope)) =
                                         (&original.resolution.drive, &original.resolution.scope)
                                         && drive_return::cancel(
                                             &tr,
@@ -1111,6 +1131,10 @@ pub(super) async fn project_inbound_phase(
         intake::IntakePhase::Moving { .. } => BatchItemState::OutcomeUnconfirmed,
         intake::IntakePhase::Unlocking { .. } => BatchItemState::Unlocking,
         intake::IntakePhase::Succeeded => BatchItemState::Succeeded,
+        intake::IntakePhase::Refused if task.cancel_requested => {
+            result.reason = None;
+            BatchItemState::Cancelled
+        }
         intake::IntakePhase::Refused => {
             result.reason = Some("original_handoff_ended_or_refused".into());
             BatchItemState::Rejected
