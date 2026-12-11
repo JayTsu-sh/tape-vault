@@ -182,7 +182,12 @@ fn control_only_real_startup_has_no_provider_or_business_files_and_restarts() {
         .unwrap();
         let peers = peers.clone();
         let startup = std::thread::spawn(move || {
-            run_libraries(args, peers, None, Some(ControlOnlyMode { audits }), None)
+            run_libraries(
+                args,
+                peers,
+                None,
+                LibraryMode::ControlOnly(ControlOnlyMode { audits }),
+            )
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(4);
         while !root.join("status.json").exists() {

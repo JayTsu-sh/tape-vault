@@ -1,6 +1,6 @@
 //! Immutable, owner-fenced payload storage for node plans. Stored bytes are
 //! inert: a sealed object is neither a mutation admission nor an S4 proof.
-use super::control::{node_attempts, node_tasks};
+use super::control::{fs_node_tasks, node_attempts};
 use super::*;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -173,7 +173,7 @@ async fn live(
     if route.route.namespace != object.namespace {
         return Err(CatalogError::Invalid("节点计划对象与当前命名空间不符"));
     }
-    node_tasks::metadata_namespace(tr, &object.library, route, owner).await?;
+    fs_node_tasks::metadata_namespace(tr, &object.library, route, owner).await?;
     Ok(())
 }
 async fn progress_at(tr: &Transaction, object: &NodePlanObject) -> Result<Progress> {

@@ -32,7 +32,7 @@ mod acceptance {
         device::{ScsiDevice, ScsiResult},
         inquiry::read_unit_serial,
         reservation::{ReservationKey, verify_holder},
-        transport::TapeTransport,
+        transport::ScsiTransport,
     };
     use tape_rs::tape::commands::TapeDrive;
     use uuid::Uuid;
@@ -128,7 +128,7 @@ mod acceptance {
         }
     }
 
-    impl TapeTransport for ReadOnlyScan {
+    impl ScsiTransport for ReadOnlyScan {
         fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> TapeResult<ScsiResult> {
             self.check(cdb)?;
             let result = self.device.execute_no_data(cdb, timeout)?;

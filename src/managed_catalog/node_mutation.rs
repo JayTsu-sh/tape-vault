@@ -748,7 +748,7 @@ impl NodeMutationPlan {
             &encoded_request,
             encoded_request.len(),
         )?;
-        if inputs.task.state != super::NodeMutationTaskState::Prepared
+        if inputs.task.state != super::FilesystemNodeTaskState::Prepared
             || inputs.task.fingerprint != request.fingerprint()
             || inputs.task.object != object
             || inputs.task.library_serial != b.library_serial

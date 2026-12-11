@@ -1,7 +1,7 @@
 //! Actual destination bytes, sealed only after the group's final physical
 //! capture. Temporary pending digests never escape as settlement evidence.
 use super::*;
-use crate::daemon::executor::{ObserveReclaimGroupIo, fdb_operation_guard::Guard};
+use crate::daemon::executor::{ObserveReclaimGroupIo, operation_guard::Guard};
 use crate::ltfs::index::FileNode;
 use crate::ltfs::recovery::CapturedIndexSource;
 use crate::ltfs::volume::{VolumeSession, read_extent_plan_sequential_to_writer};
@@ -239,7 +239,7 @@ impl ActiveMediaReader<'_> {
 /// Bounded digest sink over the existing validated physical extent reader.
 /// The returned digests come only from READ bytes, never from index attributes.
 fn read_member_bytes(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     label: &LtfsLabel,
     path: &str,
     donor: &FileNode,
@@ -445,10 +445,10 @@ mod tests {
     fn authority_loss_after_first_read_latches_without_reading_remaining_blocks() {
         use std::sync::atomic::{AtomicBool, Ordering};
         struct LoseAfterRead<'a> {
-            inner: &'a dyn TapeTransport,
+            inner: &'a dyn ScsiTransport,
             alive: &'a AtomicBool,
         }
-        impl TapeTransport for LoseAfterRead<'_> {
+        impl ScsiTransport for LoseAfterRead<'_> {
             fn identity(&self) -> &str {
                 self.inner.identity()
             }

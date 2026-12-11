@@ -235,7 +235,7 @@ TapeAlert 可能因 LOG SENSE 读取而被消费。执行器一次完整读取�
 
 ### 监控不依赖 EE
 
-监控仅使用 tape-rs 自身的 TapeTransport → ScsiDevice → Linux SG_IO，以及本项目的 SCSI CDB、库存和响应解析实现。不得调用 IBM EE/LE 的 eeadm、leadm、HTTP/REST、私有接口或常驻进程；也不读取 EE 缓存来作为本项目的监控状态来源。EE 只作为文档和行为调研参考，运行时不需要安装或启动 EE/LE。CLI/HTTP 管理查询从本项目 FDB 监控记录取数。
+监控仅使用 tape-rs 自身的 ScsiTransport → ScsiDevice → Linux SG_IO，以及本项目的 SCSI CDB、库存和响应解析实现。不得调用 IBM EE/LE 的 eeadm、leadm、HTTP/REST、私有接口或常驻进程；也不读取 EE 缓存来作为本项目的监控状态来源。EE 只作为文档和行为调研参考，运行时不需要安装或启动 EE/LE。CLI/HTTP 管理查询从本项目 FDB 监控记录取数。
 
 
 真实设备状态构造、识别时效与当前未验证的故障条件，见 [实带状态矩阵报告](../.scratch/ltfs-ha/reports/tape-monitor-states-physical-20261104.md)。策略状态的可见延迟、真实装载/索引核验耗时、后台采样周期应分别判断，不混为一个30秒时限。

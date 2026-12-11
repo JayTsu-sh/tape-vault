@@ -1,0 +1,144 @@
+use super::*;
+use crate::daemon::executor::{
+    monitor::{Tracked, capture_sample},
+    operation_guard::Guard,
+};
+use crate::managed_catalog::{ActiveIndexIdentity, TapeMonitorSample};
+
+const INTERVAL: Duration = Duration::from_secs(30);
+const RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+pub(super) struct TapePoll {
+    due: Instant,
+    pending: Option<(DriveReadOwner, String, TapeMonitorSample)>,
+}
+
+impl TapePoll {
+    pub(super) fn new() -> Self {
+        Self {
+            due: Instant::now(),
+            pending: None,
+        }
+    }
+}
+
+impl Worker {
+    pub(super) async fn poll_tape(
+        &self,
+        active: &mut ActiveDrive,
+        permit: &Permission,
+    ) -> Result<()> {
+        let poll = &mut active.tape_poll;
+        if let Some((owner, _, _)) = &poll.pending
+            && active.owner.as_ref() != Some(owner)
+        {
+            poll.pending = None;
+        }
+        let Some(owner) = active.owner.as_ref() else {
+            return Ok(());
+        };
+        if Instant::now() < poll.due {
+            return Ok(());
+        }
+        poll.due = Instant::now() + INTERVAL;
+        let control = &self.control;
+        let _activity = permit.begin_device_activity(owner.claim.round)?;
+        let authorize = || {
+            futures_executor::block_on(control.catalog.require_drive_read_owner(
+                &control.serial,
+                control.route,
+                owner,
+            ))
+            .map_err(catalog)?;
+            reservation::verify_holder(&active.device, owner.claim.reservation())
+        };
+        let checked = Guard::new_bracketed_read(&active.device, authorize);
+        if poll.pending.is_none() {
+            let barcode = self.monitored_barcode(owner).await?;
+            let sample = capture_sample(&checked, &self.drive)
+                .map_err(|error| unavailable(error.to_string()))?;
+            checked.verify_proof()?;
+            poll.pending = Some((owner.clone(), barcode, sample));
+        } else {
+            checked.verify_proof()?;
+        }
+        let (owner, barcode, sample) = poll.pending.as_ref().expect("captured TapeAlert");
+        if let Err(error) = control
+            .catalog
+            .record_loaded_tape_monitor(
+                &control.serial,
+                control.route,
+                owner,
+                barcode,
+                Some(sample),
+                None,
+                None,
+            )
+            .await
+        {
+            poll.due = Instant::now() + RETRY_INTERVAL;
+            return Err(catalog(error));
+        }
+        poll.pending = None;
+        Ok(())
+    }
+
+    async fn monitored_barcode(&self, owner: &DriveReadOwner) -> Result<String> {
+        let control = &self.control;
+        control
+            .catalog
+            .volume_placement(owner.volume)
+            .await
+            .map_err(catalog)?
+            .filter(|p| {
+                p.library_serial == control.serial && p.namespace == control.route.route.namespace
+            })
+            .map(|p| p.barcode)
+            .ok_or_else(|| unavailable("监控卷没有对应的 FDB 位置"))
+    }
+
+    pub(super) async fn note_tape_io(
+        &self,
+        owner: &DriveReadOwner,
+        permit: &Permission,
+        tracked: &Tracked<'_>,
+        index: Option<ActiveIndexIdentity>,
+    ) {
+        let error = if index.is_none() {
+            tracked.error()
+        } else {
+            None
+        };
+        if (index.is_none() && error.is_none())
+            || !permit.allows(owner.claim.round, Phase::Serving)
+            || reservation::verify_holder(tracked, owner.claim.reservation()).is_err()
+        {
+            return;
+        }
+        let control = &self.control;
+        let outcome = async {
+            let barcode = self.monitored_barcode(owner).await?;
+            control
+                .catalog
+                .record_loaded_tape_monitor(
+                    &control.serial,
+                    control.route,
+                    owner,
+                    &barcode,
+                    None,
+                    error.as_ref(),
+                    index,
+                )
+                .await
+                .map_err(catalog)
+        }
+        .await;
+        if let Err(error) = outcome {
+            log::warn!(
+                "驱动器 {} 卷 {} I/O 监控未持久化：{error}",
+                self.drive,
+                owner.volume
+            );
+        }
+    }
+}

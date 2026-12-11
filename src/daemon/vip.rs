@@ -13,10 +13,10 @@ use log::{info, warn};
 use nix::libc;
 
 use super::executor::{DeviceProvider, ManagedDevice};
-use super::files::FileService;
-use super::http::ready_owner;
+use super::file_service::FileService;
 use super::net::NodeInput;
-use super::node::{NodeStatus, SharedStatus};
+use super::node::{RaftNodeStatus, SharedStatus};
+use super::runtime::ready_owner;
 use super::state::Command;
 
 const LIFETIME: u32 = 2;
@@ -191,7 +191,7 @@ impl VipSession {
     fn step(
         &mut self,
         now: Instant,
-        status: &NodeStatus,
+        status: &RaftNodeStatus,
         owner: Option<(u64, Instant)>,
         address: Ipv4Addr,
         net: &mut impl AddressManager,
@@ -821,8 +821,8 @@ mod tests {
         current: u64,
         round: u64,
         record: super::super::state::VipRecord,
-    ) -> NodeStatus {
-        NodeStatus {
+    ) -> RaftNodeStatus {
+        RaftNodeStatus {
             id: node,
             executor: Some(super::super::state::Executor {
                 node: current,
@@ -1223,7 +1223,7 @@ mod tests {
     #[test]
     #[ignore = "仅在显式隔离网络内运行；验证真实 VIP、HTTP、ARP、SIGSTOP/SIGCONT/SIGKILL"]
     fn kernel_process_expiry() {
-        use super::super::node::NodeStatus;
+        use super::super::node::RaftNodeStatus;
         use super::super::permission::{Permission, Phase};
         use super::super::state::Executor;
         use std::io::{BufRead, BufReader, Read, Write};
@@ -1235,7 +1235,7 @@ mod tests {
             let files = FileService::new(dir.into()).unwrap();
             let permission = Arc::new(Permission::default());
             files.set_permission(permission.clone());
-            let status = Arc::new(Mutex::new(NodeStatus {
+            let status = Arc::new(Mutex::new(RaftNodeStatus {
                 id: 1,
                 leader: 3,
                 role: "Follower".into(),
@@ -1265,9 +1265,9 @@ mod tests {
                     }
                 }
             });
-            super::super::http::serve_test_readiness(
+            super::super::http::test_readiness::serve(
                 "0.0.0.0:27401",
-                Arc::new(super::super::http::HttpContext {
+                Arc::new(super::super::runtime::RuntimeContext {
                     files: files.clone(),
                     status: status.clone(),
                     exec: Mutex::new(exec),

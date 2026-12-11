@@ -485,7 +485,7 @@ impl ManagedCatalog {
         let tr = self.db.create_trx()?;
         let namespace = routing::require_active_namespace(&tr, &receipt.library_serial).await?;
         if namespace != receipt.namespace
-            || !drive_write_owner::require_volume_owner(
+            || !volume_write_binding::require_volume_owner(
                 &tr,
                 namespace,
                 &receipt.library_serial,
@@ -742,7 +742,7 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
-                            if !drive_write_owner::require_volume_owner(
+                            if !volume_write_binding::require_volume_owner(
                                 &tr,
                                 intent.namespace,
                                 &intent.library_serial,
@@ -900,7 +900,8 @@ impl ManagedCatalog {
                                     return Ok(PublishOutcome::BatchClaimed);
                                 }
                             }
-                            let debit = drive_write_owner::plan_space_debit(&tr, &intent).await?;
+                            let debit =
+                                volume_write_binding::plan_space_debit(&tr, &intent).await?;
                             let archive_permit = if sealed_reclaim.is_none() {
                                 control::replicated_pools::archive::take_permit(&tr, &intent)
                                     .await?
@@ -989,7 +990,7 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
-                            if !drive_write_owner::require_volume_owner(
+                            if !volume_write_binding::require_volume_owner(
                                 &tr,
                                 receipt.namespace,
                                 &receipt.library_serial,
@@ -1106,7 +1107,7 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
-                            if !drive_write_owner::require_volume_owner(
+                            if !volume_write_binding::require_volume_owner(
                                 &tr,
                                 intent.namespace,
                                 &intent.library_serial,
@@ -1143,7 +1144,7 @@ impl ManagedCatalog {
                                     )
                                 } else {
                                     if recovery
-                                        && drive_write_owner::is_drive_epoch(intent.owner_epoch)
+                                        && volume_write_binding::is_drive_epoch(intent.owner_epoch)
                                         && control::replicated_pools::archive::recovered_member_at(
                                             &tr,
                                             &intent.request(),
@@ -1249,7 +1250,7 @@ impl ManagedCatalog {
                                 }
                             }
                             let retry_archive = recovery
-                                && drive_write_owner::is_drive_epoch(intent.owner_epoch)
+                                && volume_write_binding::is_drive_epoch(intent.owner_epoch)
                                 && control::replicated_pools::archive::restore_permit(
                                     &tr,
                                     &intent.request(),

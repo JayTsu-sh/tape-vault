@@ -336,7 +336,7 @@ impl ManagedCatalog {
                 requests::retry_result(
                     async {
                         let ns = fence.namespace(&tr, serial, route).await?;
-                        control::node_tasks::require_pool_writable_in(
+                        control::fs_node_tasks::require_pool_writable_in(
                             &tr,
                             ns,
                             spec.pool_id,
@@ -450,9 +450,10 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
-                            let ns =
-                                drive_write_owner::require_for_request(&tr, route, round, request)
-                                    .await?;
+                            let ns = volume_write_binding::require_for_request(
+                                &tr, route, round, request,
+                            )
+                            .await?;
                             if ns != request.namespace || round != intent.owner_epoch {
                                 return Err(CatalogError::OwnerFenced);
                             }

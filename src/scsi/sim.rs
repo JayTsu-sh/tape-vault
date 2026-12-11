@@ -2,7 +2,7 @@
 //!
 //! 一个 `SimLibrary` 模拟一台逻辑带库：机械手、若干驱动器、存储槽、I/E 槽和
 //! 一组磁带盒。`SimLibrary::changer()` 与 `SimLibrary::drive(i)` 各返回一个
-//! 实现 [`TapeTransport`] 的 `SimTransport`，它们解析与 `scsi::cdb` 相同的
+//! 实现 [`ScsiTransport`] 的 `SimTransport`，它们解析与 `scsi::cdb` 相同的
 //! CDB 字节布局，因此 `MediumChanger`、`TapeDrive`、`Mam`、`LtfsVolume`
 //! 不需要任何改动即可跑在模拟器上。
 //!
@@ -26,7 +26,7 @@ use crate::error::{Result, TapeError};
 use crate::scsi::cdb::opcode;
 use crate::scsi::device::{ScsiResult, finish_command};
 use crate::scsi::sense::SenseInfo;
-use crate::scsi::transport::TapeTransport;
+use crate::scsi::transport::ScsiTransport;
 
 /// 与真实 TS4300 观察到的地址空间一致。
 pub const TRANSPORT_START: u16 = 0x0000;
@@ -659,7 +659,7 @@ impl SimTransport {
     }
 }
 
-impl TapeTransport for SimTransport {
+impl ScsiTransport for SimTransport {
     fn medium_change_token(&self) -> Option<[u8; 32]> {
         let st = lock(&self.lib);
         let Target::Drive(drive) = self.target else {

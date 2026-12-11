@@ -1,7 +1,7 @@
 //! One complete, unchanged source capture owned by this execution instance.
 //! The retained SQLite database is not an I/O or source-format permit.
 use super::*;
-use crate::daemon::executor::fdb_operation_guard::Guard;
+use crate::daemon::executor::operation_guard::Guard;
 use crate::ltfs::mam::{Mam, vcr_is_valid, vcr_matches};
 use crate::ltfs::recovery::CapturedIndexSource;
 
@@ -55,7 +55,7 @@ enum VcrRead {
     Unsupported,
 }
 
-fn read_vcr(device: &impl TapeTransport) -> Result<VcrRead> {
+fn read_vcr(device: &impl ScsiTransport) -> Result<VcrRead> {
     // Unsupported attributes disable reuse. A transport/authority failure is
     // still rejected by the enclosing Guard's final verify_proof.
     match Mam::with_partition(device, 0).read_vcr() {
@@ -64,7 +64,7 @@ fn read_vcr(device: &impl TapeTransport) -> Result<VcrRead> {
             None => VcrRead::Unavailable,
         }),
         Err(error @ TapeError::ScsiCommand { sense_key: 5, .. })
-            if crate::daemon::executor::fdb_operation_guard::confirmed_device_failure(&error) =>
+            if crate::daemon::executor::operation_guard::confirmed_device_failure(&error) =>
         {
             Ok(VcrRead::Unsupported)
         }
@@ -283,7 +283,7 @@ mod tests {
         key: u8,
         complete: bool,
     }
-    impl TapeTransport for FailedVcr {
+    impl ScsiTransport for FailedVcr {
         fn execute_no_data(&self, _: &[u8], _: u32) -> Result<crate::scsi::device::ScsiResult> {
             unreachable!()
         }

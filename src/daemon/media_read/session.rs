@@ -35,7 +35,7 @@ pub(crate) struct MountedReadLabel {
 }
 
 impl MountedReadLabel {
-    pub(crate) fn witnessed(label: LtfsLabel, device: &dyn TapeTransport) -> Option<Self> {
+    pub(crate) fn witnessed(label: LtfsLabel, device: &dyn ScsiTransport) -> Option<Self> {
         Some(Self {
             label,
             device: device.identity().into(),
@@ -44,7 +44,7 @@ impl MountedReadLabel {
         })
     }
 
-    fn matches(&self, device: &dyn TapeTransport, volume: Uuid) -> bool {
+    fn matches(&self, device: &dyn ScsiTransport, volume: Uuid) -> bool {
         self.label.volume_uuid == volume
             && self.device == device.identity()
             && Some(self.epoch) == device.session_epoch()
@@ -450,7 +450,7 @@ impl ActiveMediaReader<'_> {
             return Err(TapeError::Catalog("顺序读缺少已发布 FDB 正文布局".into()));
         };
         let tracked =
-            crate::daemon::executor::fdb_monitor::Tracked::new(self.device, "sequential_read");
+            crate::daemon::executor::monitor::Tracked::new(self.device, "sequential_read");
         let body_reader = ActiveMediaReader {
             reclaim: None,
             catalog: self.catalog,
@@ -462,7 +462,7 @@ impl ActiveMediaReader<'_> {
             storage: self.storage,
         };
         let reservation = crate::scsi::reservation::ReadHolderCheck::default();
-        let checked = crate::daemon::executor::fdb_operation_guard::Guard::new(&tracked, || {
+        let checked = crate::daemon::executor::operation_guard::Guard::new(&tracked, || {
             let reject_error = || {
                 if let Some(error) = tracked.error() {
                     Err(TapeError::NotReady(format!(

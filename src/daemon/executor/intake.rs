@@ -1,7 +1,7 @@
 //! Explicit, read-only media intake on the sole fenced device actor.
 use super::*;
 use crate::catalog::volume_extents::{ExpectedIndex, VolumeExtentCache};
-use crate::managed_catalog::{CatalogError, ImportSpool, NativeMediaImport, NativeMediaSource};
+use crate::managed_catalog::{CatalogError, ImportSpool, TapeImport, TapeImportSource};
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
@@ -28,7 +28,7 @@ fn lost(error: impl std::fmt::Display) -> ReadError {
 fn physical(error: TapeError) -> ReadError {
     if ownership_lost(&error)
         || (matches!(&error, TapeError::ScsiCommand { .. })
-            && !fdb_operation_guard::confirmed_device_failure(&error))
+            && !operation_guard::confirmed_device_failure(&error))
         || matches!(
             &error,
             TapeError::Io(_)
@@ -56,10 +56,10 @@ fn projection_error(error: CatalogError) -> ReadError {
 /// Capture and cross-check a newly formatted empty baseline using the caller's
 /// original-task guarded transport. No synthetic XML or source hash is used.
 pub(in crate::daemon) fn capture_empty_baseline(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     parent: &std::path::Path,
     storage: crate::local_read_storage::ReadStorageBudget,
-) -> Result<NativeMediaSource> {
+) -> Result<TapeImportSource> {
     let workspace =
         Workspace::new(parent).map_err(|e| TapeError::Catalog(format!("空卷基线暂存: {e:?}")))?;
     let label = crate::ltfs::volume::read_label_only(device)?;
@@ -96,7 +96,7 @@ pub(in crate::daemon) fn capture_empty_baseline(
     let cache = VolumeExtentCache::open_captured(&cache_path, &identity)?;
     spool.verify_all()?;
     spool.verify_extent_cache(&cache)?;
-    let proof = NativeMediaSource {
+    let proof = TapeImportSource {
         identity,
         files: cache.file_count()?,
         paths: spool.candidate_stats().entries,
@@ -110,7 +110,7 @@ pub(in crate::daemon) fn capture_empty_baseline(
 }
 
 fn verified_content(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     label: &crate::ltfs::label::LtfsLabel,
     cache: &VolumeExtentCache,
     entry: &crate::managed_catalog::StagedImportEntry,
@@ -187,8 +187,8 @@ impl std::io::Write for ReplicaDigest {
 pub(in crate::daemon) async fn prepare_selected_medium(
     round: u64,
     control: &DeviceCatalog,
-    intake: &NativeMediaImport,
-    device: &dyn TapeTransport,
+    intake: &TapeImport,
+    device: &dyn ScsiTransport,
     can_format: impl AsyncFn() -> std::result::Result<bool, ReadError>,
 ) -> std::result::Result<Option<uuid::Uuid>, ReadError> {
     use crate::ltfs::volume::{FormatProbe, probe_format};
@@ -236,7 +236,7 @@ pub(in crate::daemon) async fn prepare_selected_medium(
             if TapeDrive::new(device).write_protected().map_err(physical)? {
                 return Err(ReadError::Failed("空白磁带处于写保护状态".into()));
             }
-            if !fdb_assign::all_partitions_blank(device).map_err(physical)? {
+            if !assign::all_partitions_blank(device).map_err(physical)? {
                 return Err(ReadError::Failed("磁带仍有非空分区，拒绝初始化".into()));
             }
             if !control
@@ -252,7 +252,7 @@ pub(in crate::daemon) async fn prepare_selected_medium(
                 volume_uuid: Some(volume),
                 ..Default::default()
             };
-            let format = fdb_operation_guard::Guard::new(device, || {
+            let format = operation_guard::Guard::new(device, || {
                 let allowed = futures_executor::block_on(can_format())
                     .map_err(|error| TapeError::Catalog(format!("{error:?}")))?;
                 if !allowed {
@@ -272,13 +272,13 @@ pub(in crate::daemon) async fn prepare_selected_medium(
 
 pub(in crate::daemon) async fn project_loaded_source(
     control: &DeviceCatalog,
-    intake: &NativeMediaImport,
+    intake: &TapeImport,
     round: u64,
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     spool_dir: &std::path::Path,
     formatted: Option<uuid::Uuid>,
     live: impl AsyncFn() -> std::result::Result<serde_json::Value, ReadError>,
-) -> std::result::Result<NativeMediaSource, ReadError> {
+) -> std::result::Result<TapeImportSource, ReadError> {
     let source_error = |error: TapeError| {
         if formatted.is_some() && !ownership_lost(&error) {
             ReadError::Busy(format!("原初始化未完成来源验证: {error}"))
@@ -349,7 +349,7 @@ pub(in crate::daemon) async fn project_loaded_source(
     spool.verify_extent_cache(&cache).map_err(physical)?;
     let pool = control
         .catalog
-        .native_media_pool(intake, round)
+        .tape_import_pool(intake, round)
         .await
         .map_err(lost)?;
     let root = spool
@@ -366,7 +366,7 @@ pub(in crate::daemon) async fn project_loaded_source(
             ));
         }
     }
-    let proof = NativeMediaSource {
+    let proof = TapeImportSource {
         identity,
         files: cache.file_count().map_err(physical)?,
         paths: spool.candidate_stats().entries,
@@ -374,7 +374,7 @@ pub(in crate::daemon) async fn project_loaded_source(
     live().await?;
     control
         .catalog
-        .bind_native_media_source(intake, round, &proof)
+        .bind_tape_import_source(intake, round, &proof)
         .await
         .map_err(projection_error)?;
     let state = live().await?;
@@ -391,7 +391,7 @@ pub(in crate::daemon) async fn project_loaded_source(
                     .map_err(|e| ReadError::Failed(e.to_string()))?;
                 control
                     .catalog
-                    .project_native_media_entry(intake, round, &entry, false)
+                    .project_tape_import_entry(intake, round, &entry, false)
                     .await
                     .map_err(projection_error)?;
             }
@@ -402,7 +402,7 @@ pub(in crate::daemon) async fn project_loaded_source(
         }
         control
             .catalog
-            .begin_native_media_projection(intake, round)
+            .begin_tape_import_projection(intake, round)
             .await
             .map_err(projection_error)?;
     }
@@ -433,7 +433,7 @@ pub(in crate::daemon) async fn project_loaded_source(
             }
             control
                 .catalog
-                .project_native_media_entry(intake, round, &entry, true)
+                .project_tape_import_entry(intake, round, &entry, true)
                 .await
                 .map_err(projection_error)?;
         }
@@ -456,7 +456,7 @@ pub(in crate::daemon) async fn project_loaded_source(
     live().await?;
     control
         .catalog
-        .finish_native_media(intake, round, &proof)
+        .finish_tape_import(intake, round, &proof)
         .await
         .map_err(projection_error)?;
     info!(

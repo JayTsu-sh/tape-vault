@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use tape_rs::client::{
     Client,
-    fdb::{FdbClient, PreparedManagement},
+    fdb::{FdbClient, PreparedManagementRequest},
 };
 use uuid::Uuid;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -198,7 +198,7 @@ fn run(
         let path = targets
             .request
             .ok_or("须指定条码；恢复时使用 --request 原文件")?;
-        let original = PreparedManagement::load(&path)?;
+        let original = PreparedManagementRequest::load(&path)?;
         let v = original.value();
         if v["change"]["kind"] != action.kind()
             || library.is_some_and(|s| v["library"] != s)
@@ -474,7 +474,7 @@ pub fn rescan(
     command: Rescan,
 ) -> Result<()> {
     if let Some(path) = command.request.as_ref().filter(|path| path.is_file()) {
-        let original = PreparedManagement::load(path)?;
+        let original = PreparedManagementRequest::load(path)?;
         if original.value()["change"]["kind"] != "library-rescan"
             || library.is_some_and(|s| original.value()["library"] != s)
         {

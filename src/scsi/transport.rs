@@ -1,4 +1,4 @@
-//! `TapeTransport`：SCSI 命令传输 seam。
+//! `ScsiTransport`：SCSI 命令传输 seam。
 //!
 //! 上层（`TapeDrive`、`MediumChanger`、`Mam`、`LtfsVolume`）只依赖这个 trait，
 //! 不关心命令最终走 `SG_IO` ioctl（[`ScsiDevice`]）还是内存模拟器
@@ -12,7 +12,7 @@ use log::warn;
 use crate::error::{Result, TapeError};
 use crate::scsi::device::{ScsiDevice, ScsiResult};
 
-pub trait TapeTransport {
+pub trait ScsiTransport {
     /// 无数据传输的命令。
     fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult>;
 
@@ -59,7 +59,7 @@ pub(crate) fn changes_session(cdb: &[u8]) -> bool {
     )
 }
 
-impl TapeTransport for ScsiDevice {
+impl ScsiTransport for ScsiDevice {
     fn session_epoch(&self) -> Option<u64> {
         Some(self.session_epoch_value())
     }

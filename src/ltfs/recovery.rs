@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use std::io::{BufRead, Read};
 
 use crate::error::{Result, TapeError};
-use crate::scsi::transport::TapeTransport;
+use crate::scsi::transport::ScsiTransport;
 use crate::tape::commands::{SCSI_6_TRANSFER_MAX, TapeDrive};
 
 use super::index::{IndexLocation, LtfsIndex};
@@ -1642,7 +1642,7 @@ fn replay_incremental_chain_with_evidence(
 /// 按 §10.3 读取介质 VCR 与两分区 VCI，返回各分区的末索引定位提示。
 /// 任何读取失败或不新鲜都只产生提示缺失，不产生错误。
 fn vci_hints(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     label: &LtfsLabel,
     notes: &mut Vec<String>,
 ) -> [Option<VolumeCoherencyInfo>; 2] {
@@ -1688,7 +1688,7 @@ fn vci_hints(
 
 /// 执行 R2—R5 的只读核验，返回报告。调用方按 `restricted_reason()` 决定是否发布视图。
 pub fn recover(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     label: &LtfsLabel,
     budget: &RecoveryBudget,
 ) -> Result<RecoveryReport> {
@@ -1696,7 +1696,7 @@ pub fn recover(
 }
 
 pub(crate) fn recover_for_mount(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     label: &LtfsLabel,
     budget: &RecoveryBudget,
     preserve_capacity_error: bool,
@@ -1816,7 +1816,7 @@ fn fresh_current_index(
 }
 
 fn recover_inner(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     label: &LtfsLabel,
     budget: &RecoveryBudget,
     verify_history: bool,

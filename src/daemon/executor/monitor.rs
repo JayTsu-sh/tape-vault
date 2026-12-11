@@ -8,12 +8,12 @@ use std::sync::Mutex;
 /// Captures the actual failing opcode, rather than guessing from an outer
 /// upload/read label (mount and commit also issue MAM and positioning CDBs).
 pub(in crate::daemon) struct Tracked<'a> {
-    device: &'a dyn TapeTransport,
+    device: &'a dyn ScsiTransport,
     operation: &'a str,
     error: Mutex<Option<TapeMonitorError>>,
 }
 impl<'a> Tracked<'a> {
-    pub fn new(device: &'a dyn TapeTransport, operation: &'a str) -> Self {
+    pub fn new(device: &'a dyn ScsiTransport, operation: &'a str) -> Self {
         Self {
             device,
             operation,
@@ -69,7 +69,7 @@ impl<'a> Tracked<'a> {
         self.error.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
-impl TapeTransport for Tracked<'_> {
+impl ScsiTransport for Tracked<'_> {
     fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<crate::scsi::device::ScsiResult> {
         let result = self.device.execute_no_data(cdb, timeout);
         self.returned(cdb, &result);
@@ -138,7 +138,7 @@ pub(super) async fn index_state(
 }
 
 pub(in crate::daemon) fn capacity(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     partition: u8,
 ) -> Result<TapeCapacity> {
     let mam = Mam::with_partition(device, partition);
@@ -175,7 +175,7 @@ fn collect<T>(
 }
 
 pub(in crate::daemon) fn capture_sample(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     drive: &str,
 ) -> std::result::Result<TapeMonitorSample, ReadError> {
     let tape = TapeDrive::new(device);

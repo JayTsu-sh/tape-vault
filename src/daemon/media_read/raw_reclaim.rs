@@ -2,7 +2,7 @@
 //! objects. No logical lookup, payload cache, publication or erase authority.
 use super::*;
 use crate::catalog::volume_extents::CachedFile;
-use crate::daemon::executor::fdb_operation_guard::Guard;
+use crate::daemon::executor::operation_guard::Guard;
 use crate::managed_catalog::ReclaimRawSourceRead;
 
 pub(super) struct StreamHash<'a, W> {

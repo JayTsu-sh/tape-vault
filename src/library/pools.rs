@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::{Library, refuse};
 use crate::error::Result;
-use crate::scsi::transport::TapeTransport;
+use crate::scsi::transport::ScsiTransport;
 
 const MEDIA_RESTRICTIONS: &[&str] = &[
     "none", "L5", "L6", "L7", "L8", "L9", "M8", "JB", "JC", "JD", "JE", "JY", "JZ", "JV", "JK",
@@ -176,7 +176,7 @@ fn check_media(restriction: &str, barcode: &str) -> Result<()> {
     Ok(())
 }
 
-impl<C: TapeTransport, D: TapeTransport> Library<C, D> {
+impl<C: ScsiTransport, D: ScsiTransport> Library<C, D> {
     /// 创建显式空池，仅修改本地资源库。
     pub fn pool_create(&mut self, name: &str) -> Result<()> {
         validate_name(name)?;

@@ -87,7 +87,7 @@ fn a_closed_permission_blocks_even_a_previously_open_device() {
     use std::time::{Duration, Instant};
     use tape_rs::daemon::permission::{GuardedTransport, Permission, Phase};
     use tape_rs::scsi::sim::SimLibrary;
-    use tape_rs::scsi::transport::TapeTransport;
+    use tape_rs::scsi::transport::ScsiTransport;
     let lib = SimLibrary::new(1, 2, 0);
     let permission = Arc::new(Permission::default());
     permission.renew(4, Phase::Execution, Instant::now() + Duration::from_secs(1));
@@ -102,7 +102,7 @@ fn a_closed_permission_blocks_even_a_previously_open_device() {
 
 #[test]
 fn restarting_a_node_never_reuses_its_execution_instance() {
-    use tape_rs::daemon::store::RaftStore;
+    use tape_rs::daemon::raft_store::RaftStore;
     let dir = std::env::temp_dir().join(format!("ha-instance-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("raft.db");

@@ -1,5 +1,5 @@
 //! Shared simulator-only fixture; no device paths or hardware access.
-use super::super::{node::NodeStatus, state::Executor};
+use super::super::{node::RaftNodeStatus, state::Executor};
 use super::*;
 use crate::daemon::node::SharedStatus;
 use crate::scsi::{cdb::opcode, device::ScsiResult, sim::SimTransport};
@@ -15,7 +15,7 @@ pub(super) struct Counter {
     permission: Arc<Permission>,
     round: u64,
 }
-impl TapeTransport for Counter {
+impl ScsiTransport for Counter {
     fn identity(&self) -> &str {
         self.inner.identity()
     }
@@ -54,7 +54,7 @@ impl DeviceProvider for Provider {
                 revoke: self.revoke.clone(),
                 permission: self.permission.clone(),
                 round: self.round,
-            }) as Box<dyn TapeTransport + Send>
+            }) as Box<dyn ScsiTransport + Send>
         };
         Ok(vec![
             ManagedDevice {
@@ -74,7 +74,7 @@ impl DeviceProvider for Provider {
 }
 
 pub(super) fn make_status(node: u8, round: u64, frozen: u64) -> SharedStatus {
-    Arc::new(Mutex::new(NodeStatus {
+    Arc::new(Mutex::new(RaftNodeStatus {
         id: u64::from(node),
         catalog_frozen_index: Some(frozen),
         executor: Some(Executor {

@@ -85,7 +85,6 @@ const PREPARED_BATCH_LEN: usize = 113;
 const TARGET_LOCATOR_LEN: usize = 81;
 
 #[cfg(test)]
-#[path = "reclaim_active_batch_protocol_tests.rs"]
 mod reclaim_protocol_tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1378,8 +1377,14 @@ async fn require_layout_stage_core_at(
 ) -> Result<()> {
     let namespace = routing::require_active_namespace(tr, serial).await?;
     if namespace != receipt.namespace
-        || !drive_write_owner::require_volume_owner(tr, namespace, serial, owner, receipt.volume_id)
-            .await?
+        || !volume_write_binding::require_volume_owner(
+            tr,
+            namespace,
+            serial,
+            owner,
+            receipt.volume_id,
+        )
+        .await?
     {
         return Err(CatalogError::OwnerFenced);
     }
@@ -1462,7 +1467,9 @@ async fn abort_header(
     if placement.namespace != namespace || placement.library_serial != serial {
         return Err(CatalogError::Invalid("活动批次与带库放置不一致"));
     }
-    if !drive_write_owner::require_volume_owner(tr, namespace, serial, owner_epoch, volume).await? {
+    if !volume_write_binding::require_volume_owner(tr, namespace, serial, owner_epoch, volume)
+        .await?
+    {
         return Ok(Err(ActiveBatchOutcome::StaleOwner));
     }
     let Some(value) = tr.get(&batch_key(volume, generation), false).await? else {
@@ -1561,7 +1568,7 @@ impl ManagedCatalog {
                                     .await?;
                                 let namespace =
                                     routing::require_active_namespace(&tr, &serial).await?;
-                                if !drive_write_owner::require_volume_owner(
+                                if !volume_write_binding::require_volume_owner(
                                     &tr,
                                     namespace,
                                     &serial,
@@ -1710,7 +1717,7 @@ impl ManagedCatalog {
                                     .await?;
                                 let namespace =
                                     routing::require_active_namespace(&tr, &serial).await?;
-                                if !drive_write_owner::require_volume_owner(
+                                if !volume_write_binding::require_volume_owner(
                                     &tr,
                                     namespace,
                                     &serial,
@@ -1859,7 +1866,7 @@ impl ManagedCatalog {
                                     .await?;
                                 let namespace =
                                     routing::require_active_namespace(&tr, &serial).await?;
-                                if !drive_write_owner::require_volume_owner(
+                                if !volume_write_binding::require_volume_owner(
                                     &tr,
                                     namespace,
                                     &serial,
@@ -2052,7 +2059,7 @@ impl ManagedCatalog {
                                     .await?;
                                 let namespace =
                                     routing::require_active_namespace(&tr, &serial).await?;
-                                if !drive_write_owner::require_volume_owner(
+                                if !volume_write_binding::require_volume_owner(
                                     &tr,
                                     namespace,
                                     &serial,
@@ -2384,7 +2391,7 @@ impl ManagedCatalog {
                                 if namespace != receipt.namespace {
                                     return Ok(ActiveMaterializationOutcome::BatchConflict);
                                 }
-                                if !drive_write_owner::require_volume_owner(
+                                if !volume_write_binding::require_volume_owner(
                                     &tr,
                                     namespace,
                                     &serial,
@@ -2727,7 +2734,7 @@ impl ManagedCatalog {
                                     .await?;
                                 let namespace =
                                     routing::require_active_namespace(&tr, &serial).await?;
-                                if !drive_write_owner::require_volume_owner(
+                                if !volume_write_binding::require_volume_owner(
                                     &tr,
                                     namespace,
                                     &serial,
@@ -2946,7 +2953,7 @@ impl ManagedCatalog {
                                     .await?;
                                 let namespace =
                                     routing::require_active_namespace(&tr, &serial).await?;
-                                if !drive_write_owner::require_volume_owner(
+                                if !volume_write_binding::require_volume_owner(
                                     &tr,
                                     namespace,
                                     &serial,
@@ -3171,7 +3178,7 @@ impl ManagedCatalog {
                                     .await?;
                                 let namespace =
                                     routing::require_active_namespace(&tr, &serial).await?;
-                                if !drive_write_owner::require_volume_owner(
+                                if !volume_write_binding::require_volume_owner(
                                     &tr,
                                     namespace,
                                     &serial,
@@ -3280,7 +3287,7 @@ impl ManagedCatalog {
             return Err(CatalogError::Invalid("活动文件恢复身份无效"));
         }
         let tr = self.db.create_trx()?;
-        if !drive_write_owner::require_volume_owner(
+        if !volume_write_binding::require_volume_owner(
             &tr,
             receipt.namespace,
             serial,
@@ -3462,7 +3469,7 @@ impl ManagedCatalog {
                                         None,
                                     )
                                     .await?;
-                                if !drive_write_owner::require_volume_owner(
+                                if !volume_write_binding::require_volume_owner(
                                     &tr,
                                     receipt.namespace,
                                     &serial,
@@ -3677,7 +3684,7 @@ impl ManagedCatalog {
                                     .await?;
                                 let namespace =
                                     routing::require_active_namespace(&tr, &serial).await?;
-                                if !drive_write_owner::require_volume_owner(
+                                if !volume_write_binding::require_volume_owner(
                                     &tr,
                                     namespace,
                                     &serial,
@@ -3809,7 +3816,7 @@ impl ManagedCatalog {
         }
         let tr = self.db.create_trx()?;
         let namespace = routing::require_active_namespace(&tr, serial).await?;
-        if !drive_write_owner::require_volume_owner(&tr, namespace, serial, owner_epoch, volume)
+        if !volume_write_binding::require_volume_owner(&tr, namespace, serial, owner_epoch, volume)
             .await?
         {
             return Err(CatalogError::Invalid("活动批次恢复 owner 已过期"));
@@ -4000,7 +4007,7 @@ impl ManagedCatalog {
         }
         let tr = self.db.create_trx()?;
         let namespace = routing::require_active_namespace(&tr, serial).await?;
-        if !drive_write_owner::require_volume_owner(&tr, namespace, serial, owner_epoch, volume)
+        if !volume_write_binding::require_volume_owner(&tr, namespace, serial, owner_epoch, volume)
             .await?
         {
             return Err(CatalogError::Invalid("封存批次页 owner 已过期"));
@@ -4206,7 +4213,7 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
-                            if !drive_write_owner::require_volume_owner(
+                            if !volume_write_binding::require_volume_owner(
                                 &tr,
                                 header.namespace,
                                 &serial,
@@ -4319,7 +4326,7 @@ impl ManagedCatalog {
                     async move {
                         requests::retry_result(
                             async {
-                                if !drive_write_owner::require_volume_owner(
+                                if !volume_write_binding::require_volume_owner(
                                     &tr,
                                     header.namespace,
                                     &serial,
@@ -4498,7 +4505,7 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
-                            if !drive_write_owner::require_volume_owner(
+                            if !volume_write_binding::require_volume_owner(
                                 &tr,
                                 header.namespace,
                                 &serial,
@@ -4955,7 +4962,6 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "active_batch_group_route_test_hook.rs"]
 mod group_route_test_hook;
 #[cfg(test)]
 pub(crate) use group_route_test_hook::{GroupStageRouteConflict, GroupStageRouteFault};

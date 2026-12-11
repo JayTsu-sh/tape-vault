@@ -1,5 +1,5 @@
 //! CLI adapter for the SDK's original two-path rename journal.
-use super::{FdbChangeArgs, print_json};
+use super::{ManagementRequestArgs, print_json};
 use clap::Subcommand;
 use std::path::PathBuf;
 use tape_rs::client::{
@@ -26,7 +26,7 @@ pub(super) enum Command {
         #[arg(long)]
         no_replace: bool,
         #[command(flatten)]
-        save: FdbChangeArgs,
+        save: ManagementRequestArgs,
     },
     /// 提交或恢复保存的原重命名，等待持久终态
     Run { request: PathBuf },

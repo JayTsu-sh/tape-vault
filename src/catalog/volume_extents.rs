@@ -836,7 +836,7 @@ impl VolumeExtentCache {
     #[cfg(feature = "fdb")]
     pub fn read_file_to_writer<W: std::io::Write>(
         &self,
-        device: &dyn crate::scsi::transport::TapeTransport,
+        device: &dyn crate::scsi::transport::ScsiTransport,
         label: &LtfsLabel,
         path: &str,
         output: &mut W,

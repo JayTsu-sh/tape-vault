@@ -30,7 +30,7 @@ pub(in crate::daemon) fn collect_for(
     first: QueuedWrite,
     rx: &Receiver<ExecRequest>,
     deferred: &mut Option<ExecRequest>,
-    policy: super::super::files::BatchPolicy,
+    policy: super::super::file_service::BatchPolicy,
     drive: (u64, u64),
 ) -> Vec<QueuedWrite> {
     assert!(deferred.is_none());
@@ -95,7 +95,7 @@ pub(in crate::daemon) fn collect_for(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::files::BatchPolicy;
+    use crate::daemon::file_service::BatchPolicy;
     use crate::managed_catalog::ContentDigest;
     use std::sync::mpsc::channel;
     use uuid::Uuid;

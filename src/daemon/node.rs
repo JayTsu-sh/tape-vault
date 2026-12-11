@@ -11,8 +11,8 @@ use serde_json::json;
 
 use super::directory::PoolRow;
 use super::net::Network;
+use super::raft_store::{RaftStorageView, RaftStore, SnapshotPolicy};
 use super::state::{Command, ControlState, Executor};
-use super::store::{ControlStorage, RaftStore, SnapshotPolicy};
 use crate::error::Result;
 
 #[cfg(test)]
@@ -55,7 +55,7 @@ pub struct CoordinationConfig {
 
 /// 对外可见的节点状态快照。
 #[derive(Debug, Clone, Default)]
-pub struct NodeStatus {
+pub struct RaftNodeStatus {
     pub management: Arc<serde_json::Value>,
     pub vips: std::collections::BTreeMap<std::net::Ipv4Addr, super::state::VipRecord>,
     pub id: u64,
@@ -108,9 +108,9 @@ pub struct TapeRow {
     pub bytes_written: u64,
 }
 
-pub type SharedStatus = Arc<Mutex<NodeStatus>>;
+pub type SharedStatus = Arc<Mutex<RaftNodeStatus>>;
 
-pub(super) fn propose(node: &mut RawNode<ControlStorage>, cmd: &Command) -> bool {
+pub(super) fn propose(node: &mut RawNode<RaftStorageView>, cmd: &Command) -> bool {
     match node.propose(vec![], cmd.encode()) {
         Ok(()) => true,
         Err(e) => {
@@ -121,7 +121,7 @@ pub(super) fn propose(node: &mut RawNode<ControlStorage>, cmd: &Command) -> bool
 }
 
 pub(super) fn on_ready(
-    node: &mut RawNode<ControlStorage>,
+    node: &mut RawNode<RaftStorageView>,
     store: &mut RaftStore,
     net: &dyn Network,
 ) -> Result<(Option<Snapshot>, Vec<Entry>, Vec<raft::ReadState>)> {
@@ -153,7 +153,7 @@ pub(super) fn on_ready(
 
 pub(super) fn publish_status(
     cfg: &NodeConfig,
-    node: &RawNode<ControlStorage>,
+    node: &RawNode<RaftStorageView>,
     ctl: &ControlState,
     local: &str,
     last_reclaim: &Option<ReclaimRecord>,
@@ -164,7 +164,7 @@ pub(super) fn publish_status(
         let previous = shared.lock().unwrap_or_else(|e| e.into_inner());
         (previous.shutting_down, previous.catalog_pending)
     };
-    let st = NodeStatus {
+    let st = RaftNodeStatus {
         management: {
             let previous = shared
                 .lock()
@@ -288,7 +288,7 @@ mod ready_apply_tests {
         }
     }
 
-    fn follower(root: &std::path::Path) -> (RaftStore, RawNode<ControlStorage>) {
+    fn follower(root: &std::path::Path) -> (RaftStore, RawNode<RaftStorageView>) {
         std::fs::create_dir(root).unwrap();
         let mut store = RaftStore::open(&root.join("raft.db"), &[1, 2, 3]).unwrap();
         store.append(&[entry(1, 7), entry(2, 7)]).unwrap();

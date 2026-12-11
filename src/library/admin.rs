@@ -1,5 +1,6 @@
 //! 单进程逻辑库的管理状态；不实现 HSM、服务主备或跨节点配置。
 use super::*;
+use tape_rs_domain::drive_roles::DriveRoles;
 
 pub(super) fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -57,7 +58,7 @@ fn role_from_db(db: &Connection, id: &str) -> Result<String> {
     Ok("mrg".into())
 }
 
-impl<C: TapeTransport, D: TapeTransport> Library<C, D> {
+impl<C: ScsiTransport, D: ScsiTransport> Library<C, D> {
     /// 查询本地调度策略；不取得 reservation、不装带。pool 必须存在。
     pub fn drive_eligible(&self, idx: usize, pool: &str, role: char) -> Result<bool> {
         let (map, inv) = self.inventory()?;
@@ -73,7 +74,7 @@ impl<C: TapeTransport, D: TapeTransport> Library<C, D> {
         map: &ElementAddressMap,
         inv: &[ElementStatus],
     ) -> Result<bool> {
-        if !"mrg".contains(role) {
+        if !DriveRoles::ALL_CODES.contains(role) {
             return Err(refuse("操作角色必须为 m、r 或 g"));
         }
         let drive = self
@@ -147,11 +148,9 @@ impl<C: TapeTransport, D: TapeTransport> Library<C, D> {
 
     /// 仅修改后续调度资格，不移动介质或写入磁带。
     pub fn drive_set_role(&mut self, serial: &str, role: &str) -> Result<()> {
-        let mut roles = BTreeSet::new();
-        if role.is_empty() || !role.chars().all(|r| "mrg".contains(r) && roles.insert(r)) {
-            return Err(refuse("驱动器角色必须为非空且无重复的 m/r/g 组合"));
-        }
-        let canonical: String = "mrg".chars().filter(|r| roles.contains(r)).collect();
+        let canonical = DriveRoles::parse(role)
+            .ok_or_else(|| refuse("驱动器角色必须为非空且无重复的 m/r/g 组合"))?
+            .canonical_codes();
         let (idx, actual, full) = self.configured_drive(serial)?;
         self.ensure_drive_policy_change(idx, full)?;
         self.db.execute(

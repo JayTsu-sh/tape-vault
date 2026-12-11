@@ -4,7 +4,7 @@ mod support;
 
 use support::Fixture;
 use tape_rs::changer::commands::MediumChanger;
-use tape_rs::scsi::transport::TapeTransport;
+use tape_rs::scsi::transport::ScsiTransport;
 
 /// 外部设备边界：可报告 MOVE 成功但不改变库存，验证调用方必须回读条码。
 struct MoveProbe {
@@ -13,7 +13,7 @@ struct MoveProbe {
     false_success: bool,
 }
 
-impl TapeTransport for MoveProbe {
+impl ScsiTransport for MoveProbe {
     fn execute_no_data(
         &self,
         c: &[u8],
@@ -492,7 +492,7 @@ struct CancelAfterPayload {
     second_read: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-impl TapeTransport for CancelAfterPayload {
+impl ScsiTransport for CancelAfterPayload {
     fn execute_no_data(
         &self,
         c: &[u8],

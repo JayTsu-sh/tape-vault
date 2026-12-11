@@ -15,7 +15,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tape_rs::catalog::volume_extents::{ExpectedIndex, VolumeExtentCache};
 use tape_rs::daemon::executor::{DeviceCatalog, ExecEvent, ExecRequest, ReadError};
-use tape_rs::daemon::files::FileService;
+use tape_rs::daemon::file_service::FileService;
 use tape_rs::daemon::media_read::ActiveMediaReader;
 use tape_rs::daemon::media_write::{
     ActiveMediaUpload, commit_active_media_batch, establish_active_media_owner,
@@ -24,10 +24,10 @@ use tape_rs::daemon::media_write::{
 };
 use tape_rs::daemon::multilib::{self, GATEWAY, LibrariesConfig, LibraryRuntime};
 use tape_rs::daemon::net::{Network, NodeInput};
-use tape_rs::daemon::node::{CoordinationConfig, NodeConfig, NodeStatus};
+use tape_rs::daemon::node::{CoordinationConfig, NodeConfig, RaftNodeStatus};
 use tape_rs::daemon::permission::{GuardedTransport, Permission, Phase};
+use tape_rs::daemon::raft_store::{RaftStore, SnapshotPolicy};
 use tape_rs::daemon::state::ControlState;
-use tape_rs::daemon::store::{RaftStore, SnapshotPolicy};
 use tape_rs::ltfs::mkltfs::{MkltfsOptions, mkltfs};
 use tape_rs::ltfs::recovery::{RecoveryBudget, TailKind};
 use tape_rs::ltfs::volume::{LtfsVolume, TailPolicy};
@@ -42,18 +42,22 @@ use tape_rs::managed_catalog::{
 };
 use tape_rs::scsi::reservation::{ReservationKey, fence};
 use tape_rs::scsi::sim::{LogicalObject, SimCartridge, SimLibrary};
-use tape_rs::scsi::transport::TapeTransport;
+use tape_rs::scsi::transport::ScsiTransport;
 use tape_rs::tape::commands::TapeDrive;
 use uuid::Uuid;
 
+#[path = "support/http_server.rs"]
+mod http_server;
+use http_server::TestHttpServer;
+
 struct RevokeOnContent {
-    inner: Box<dyn TapeTransport + Send>,
+    inner: Box<dyn ScsiTransport + Send>,
     permission: Arc<Permission>,
     content: Vec<u8>,
     round: u64,
 }
 
-impl TapeTransport for RevokeOnContent {
+impl ScsiTransport for RevokeOnContent {
     fn execute_no_data(
         &self,
         cdb: &[u8],
@@ -86,126 +90,6 @@ impl TapeTransport for RevokeOnContent {
     }
     fn identity(&self) -> &str {
         self.inner.identity()
-    }
-}
-
-struct ReadHttpServer {
-    address: String,
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl ReadHttpServer {
-    fn start(router: axum::Router) -> Self {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        Self::start_on(listener, router)
-    }
-
-    fn start_on(listener: std::net::TcpListener, router: axum::Router) -> Self {
-        let address = listener.local_addr().unwrap().to_string();
-        listener.set_nonblocking(true).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let finished = stop.clone();
-        let thread = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(async move {
-                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                while !finished.load(Ordering::SeqCst) {
-                    if let Ok(Ok((stream, _))) =
-                        tokio::time::timeout(Duration::from_millis(100), listener.accept()).await
-                    {
-                        let router = router.clone();
-                        tokio::spawn(async move {
-                            hyper::server::conn::http1::Builder::new()
-                                .serve_connection(
-                                    hyper_util::rt::TokioIo::new(stream),
-                                    hyper_util::service::TowerToHyperService::new(router),
-                                )
-                                .await
-                                .unwrap_or_else(|error| {
-                                    // SSE clients may disconnect, and a range reader
-                                    // can reject the final chunk after headers were sent.
-                                    assert!(
-                                        error.is_incomplete_message()
-                                            || error.is_closed()
-                                            || (error.is_user()
-                                                && error.to_string()
-                                                    == "error from user's Body stream"),
-                                        "{error}"
-                                    );
-                                });
-                        });
-                    }
-                }
-            });
-        });
-        Self {
-            address,
-            stop,
-            thread: Some(thread),
-        }
-    }
-
-    fn request(&self, method: &str, path: &str, extra: Option<&str>) -> (u16, String, Vec<u8>) {
-        self.request_body(method, path, extra, &[])
-    }
-    fn request_body(
-        &self,
-        method: &str,
-        path: &str,
-        extra: Option<&str>,
-        body: &[u8],
-    ) -> (u16, String, Vec<u8>) {
-        let (code, headers, bytes) = self.request_body_raw_headers(method, path, extra, body);
-        (code, headers.to_ascii_lowercase(), bytes)
-    }
-
-    fn request_body_raw_headers(
-        &self,
-        method: &str,
-        path: &str,
-        extra: Option<&str>,
-        body: &[u8],
-    ) -> (u16, String, Vec<u8>) {
-        self.request_body_with_timeout(method, path, extra, body, Duration::from_secs(15))
-    }
-
-    fn request_body_with_timeout(
-        &self,
-        method: &str,
-        path: &str,
-        extra: Option<&str>,
-        body: &[u8],
-        timeout: Duration,
-    ) -> (u16, String, Vec<u8>) {
-        let mut stream = std::net::TcpStream::connect(&self.address).unwrap();
-        stream.set_read_timeout(Some(timeout)).unwrap();
-        write!(
-            stream,
-            "{method} {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n{}\r\n",
-            extra.unwrap_or("")
-        )
-        .unwrap();
-        stream.write_all(body).unwrap();
-        let mut bytes = Vec::new();
-        stream.read_to_end(&mut bytes).unwrap();
-        let split = bytes
-            .windows(4)
-            .position(|bytes| bytes == b"\r\n\r\n")
-            .unwrap();
-        let headers = String::from_utf8(bytes[..split].to_vec()).unwrap();
-        let code = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
-        (code, headers, bytes[split + 4..].to_vec())
-    }
-}
-
-impl Drop for ReadHttpServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        self.thread.take().unwrap().join().unwrap();
     }
 }
 
@@ -2205,5 +2089,5 @@ async fn simulated_media_commit() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[path = "support/fdb_owner_scheduling.rs"]
-mod owner_scheduling;
+#[path = "support/managed_media/mod.rs"]
+mod managed_media;

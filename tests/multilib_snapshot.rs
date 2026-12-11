@@ -9,12 +9,12 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use tape_rs::daemon::{
-    files::FileService,
+    file_service::FileService,
     multilib::{self, GATEWAY, GatewayProvider, LibrariesConfig, LibraryRuntime},
     net::{AdminReply, Network, NodeInput},
-    node::{CoordinationConfig, NodeConfig, NodeStatus, SharedStatus},
+    node::{CoordinationConfig, NodeConfig, RaftNodeStatus, SharedStatus},
+    raft_store::{RaftStore, SnapshotPolicy},
     state::Command,
-    store::{RaftStore, SnapshotPolicy},
 };
 const LIB: &str = "55L3A78011W9LL01";
 struct Net {
@@ -66,7 +66,7 @@ fn control_only_snapshot_catchup_restores_owner_permission_without_sqlite_bundle
         std::fs::create_dir_all(&dir).unwrap();
         let mut runtimes = Vec::new();
         for name in [LIB, GATEWAY] {
-            let status = Arc::new(Mutex::new(NodeStatus::default()));
+            let status = Arc::new(Mutex::new(RaftNodeStatus::default()));
             statuses.insert((id, name.into()), status.clone());
             let (exec, requests) = mpsc::channel();
             let (events, event_rx) = mpsc::channel();

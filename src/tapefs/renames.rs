@@ -51,12 +51,6 @@ pub(super) struct PendingRename {
     directory: bool,
 }
 
-fn within(path: &str, root: &str) -> bool {
-    path == root
-        || path
-            .strip_prefix(root)
-            .is_some_and(|tail| tail.starts_with('/'))
-}
 fn next_version(value: FileVersion) -> Res<FileVersion> {
     match value {
         FileVersion::Fdb {
@@ -92,7 +86,7 @@ impl<B: Backend> TapeFs<B> {
         handles.dedup_by(|a, b| Arc::ptr_eq(a, b));
         handles
     }
-    pub(super) fn fdb_rename_locked(
+    pub(super) fn rename_managed_path_locked(
         &self,
         parent: u64,
         name: &str,
@@ -140,12 +134,7 @@ impl<B: Backend> TapeFs<B> {
                 return Err(libc::ENOTEMPTY);
             }
         }
-        let source_named: BTreeSet<_> = lock(&self.inodes)
-            .by_path
-            .iter()
-            .filter(|(path, _)| within(path, &from))
-            .map(|(_, ino)| *ino)
-            .collect();
+        let source_named: BTreeSet<_> = lock(&self.inodes).named_in(&from).collect();
         let source_cache = self.cached(source.ino);
         let target_cache = target.as_ref().and_then(|target| self.cached(target.ino));
         let handles = self.rename_handles(&from, &to);
@@ -385,27 +374,8 @@ impl<B: Backend> TapeFs<B> {
         }
         drop(registered);
         drop(writers);
-        let mut inodes = lock(&self.inodes);
-        let moved: Vec<_> = inodes
-            .by_path
-            .iter()
-            .filter(|(path, ino)| within(path, &state.from) && original.source_named.contains(*ino))
-            .map(|(path, ino)| (format!("{}{}", state.to, &path[state.from.len()..]), *ino))
-            .collect();
-        let targets: Vec<_> = inodes
-            .by_path
-            .iter()
-            .filter(|(path, _)| within(path, &state.to))
-            .map(|(_, ino)| *ino)
-            .collect();
-        inodes
-            .by_path
-            .retain(|path, _| !within(path, &state.from) && !within(path, &state.to));
-        for (path, ino) in moved {
-            inodes.by_ino.get_mut(&ino).ok_or(libc::ESTALE)?.path = path.clone();
-            inodes.by_path.insert(path, ino);
-        }
-        drop(inodes);
+        let targets =
+            lock(&self.inodes).rename(&state.from, &state.to, Some(&original.source_named))?;
         for ino in targets {
             lock(&self.pending).remove(&ino);
         }

@@ -10,7 +10,7 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-impl<C: TapeTransport, D: TapeTransport> Library<C, D> {
+impl<C: ScsiTransport, D: ScsiTransport> Library<C, D> {
     fn maintenance_path(&self, barcode: &str) -> Result<String> {
         component(barcode)?;
         let pool: Option<String> = self

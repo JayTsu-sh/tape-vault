@@ -7,7 +7,7 @@ impl ReclaimMetadataWriter<'_> {
         &self,
         reservation: &ReclaimReservation,
         task: &ReclaimMetadataWrite,
-        checked: &dyn TapeTransport,
+        checked: &dyn ScsiTransport,
         label: &crate::ltfs::label::LtfsLabel,
     ) -> Result<CapturedIndexSource> {
         // FoundationDB completes these futures on its existing network thread,

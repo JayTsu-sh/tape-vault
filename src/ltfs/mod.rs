@@ -14,6 +14,7 @@ pub mod incremental;
 pub mod index;
 #[cfg(feature = "fdb")]
 mod index_equivalence;
+pub mod index_projection;
 #[cfg(feature = "fdb")]
 mod index_replay;
 #[cfg(feature = "fdb")]

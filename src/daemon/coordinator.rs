@@ -8,8 +8,8 @@ use raft::{RawNode, ReadState, StateRole};
 use super::executor::{ExecEvent, ExecRequest};
 use super::node::{CoordinationConfig, propose};
 use super::permission::{Permission, Phase};
+use super::raft_store::RaftStorageView;
 use super::state::{Command, ControlState};
-use super::store::ControlStorage;
 use crate::error::{Result, TapeError};
 
 struct Check {
@@ -34,7 +34,7 @@ struct CatalogReport {
     bytes_used: u64,
     bytes_written: u64,
     full: bool,
-    files: std::iter::Peekable<std::vec::IntoIter<super::state::FileRec>>,
+    files: std::iter::Peekable<std::vec::IntoIter<crate::ltfs::index_projection::VolumePathRecord>>,
     part: u32,
     finished: bool,
 }
@@ -103,7 +103,6 @@ pub(super) struct Coordinator {
     placement: Option<Preference>,
 }
 
-#[path = "placement.rs"]
 pub(crate) mod placement;
 
 struct Preference {
@@ -204,7 +203,7 @@ impl Coordinator {
         }
     }
 
-    fn propose(&self, node: &mut RawNode<ControlStorage>, cmd: &Command) -> bool {
+    fn propose(&self, node: &mut RawNode<RaftStorageView>, cmd: &Command) -> bool {
         match &self.scope {
             Some(scope) => node
                 .propose(vec![], super::multilib::encode_command(scope, cmd))
@@ -269,7 +268,7 @@ impl Coordinator {
     pub(super) fn event(
         &mut self,
         event: ExecEvent,
-        node: &mut RawNode<ControlStorage>,
+        node: &mut RawNode<RaftStorageView>,
         ctl: &ControlState,
         local: &mut String,
     ) {
@@ -476,7 +475,7 @@ impl Coordinator {
 
     pub(super) fn tick(
         &mut self,
-        node: &mut RawNode<ControlStorage>,
+        node: &mut RawNode<RaftStorageView>,
         ctl: &ControlState,
         directory_ready: bool,
         exec: &Sender<ExecRequest>,
@@ -714,7 +713,7 @@ impl Coordinator {
     pub(super) fn confirm(
         &mut self,
         reads: Vec<ReadState>,
-        node: &RawNode<ControlStorage>,
+        node: &RawNode<RaftStorageView>,
         ctl: &ControlState,
         applied: u64,
         directory_ready: bool,
@@ -750,15 +749,15 @@ impl Coordinator {
 
 #[cfg(test)]
 mod placement_tests {
+    use super::super::raft_store::RaftStore;
     use super::super::state::Candidate;
-    use super::super::store::RaftStore;
     use super::*;
     use std::sync::mpsc;
 
     struct Case {
         root: std::path::PathBuf,
         coordinator: Coordinator,
-        node: RawNode<ControlStorage>,
+        node: RawNode<RaftStorageView>,
         control: ControlState,
         exec: Sender<ExecRequest>,
         requests: mpsc::Receiver<ExecRequest>,
@@ -1067,11 +1066,9 @@ mod placement_tests {
 
 #[cfg(test)]
 mod catalog_latency_tests {
-    use super::super::{
-        state::{Candidate, FileRec},
-        store::RaftStore,
-    };
+    use super::super::{raft_store::RaftStore, state::Candidate};
     use super::*;
+    use crate::ltfs::index_projection::VolumePathRecord;
     #[test]
     fn quiesced_directory_retires_stale_owner_without_assigning_a_replacement() {
         for (healthy, frozen) in [(false, false), (true, false), (true, true)] {
@@ -1222,7 +1219,7 @@ mod catalog_latency_tests {
         .unwrap();
         c.round = Some(1);
         let records: Vec<_> = (0..2000)
-            .map(|i| FileRec {
+            .map(|i| VolumePathRecord {
                 path: format!("/entry/{i}"),
                 length: 1,
                 sha256: String::new(),
@@ -1398,7 +1395,7 @@ mod catalog_latency_tests {
                 barcode: "TEST01L8".into(),
                 generation: 2,
                 part: 0,
-                files: vec![FileRec {
+                files: vec![VolumePathRecord {
                     path: "/entry".into(),
                     length: 1,
                     sha256: String::new(),
@@ -1486,7 +1483,7 @@ mod catalog_latency_tests {
         .unwrap();
         c.round = Some(1);
         let files: Vec<_> = (0..12000)
-            .map(|i| FileRec {
+            .map(|i| VolumePathRecord {
                 path: format!("/bulk/{i}"),
                 length: 1,
                 sha256: String::new(),

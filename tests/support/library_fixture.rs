@@ -5,7 +5,7 @@ use tape_rs::scsi::reservation::ReservationKey;
 use tape_rs::scsi::sim::{SimCartridge, SimLibrary, SimTransport};
 #[derive(Clone)]
 pub struct SharedTransport(pub std::sync::Arc<SimTransport>);
-impl tape_rs::scsi::transport::TapeTransport for SharedTransport {
+impl tape_rs::scsi::transport::ScsiTransport for SharedTransport {
     fn execute_no_data(
         &self,
         c: &[u8],
@@ -40,7 +40,7 @@ pub struct ReservedChanger {
     changer: SharedTransport,
     pr: SharedTransport,
 }
-impl tape_rs::scsi::transport::TapeTransport for ReservedChanger {
+impl tape_rs::scsi::transport::ScsiTransport for ReservedChanger {
     fn execute_no_data(
         &self,
         c: &[u8],

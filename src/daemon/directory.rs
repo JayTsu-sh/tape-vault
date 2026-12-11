@@ -1199,7 +1199,7 @@ mod tests {
 
     #[test]
     fn catalog_merge_waits_for_writer_before_reading_staging() {
-        use super::super::state::FileRec;
+        use crate::ltfs::index_projection::VolumePathRecord;
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -1222,7 +1222,7 @@ mod tests {
                 barcode: "T".into(),
                 generation: 1,
                 part: 0,
-                files: vec![FileRec {
+                files: vec![VolumePathRecord {
                     path: "/file".into(),
                     length: 7,
                     sha256: String::new(),
@@ -1281,7 +1281,7 @@ mod tests {
 
     #[test]
     fn a_batch_becomes_visible_atomically_and_incomplete_batches_are_dropped() {
-        use super::super::state::FileRec;
+        use crate::ltfs::index_projection::VolumePathRecord;
         let dir = std::env::temp_dir().join(format!("ltfsd-directory-cat-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("directory.db");
@@ -1295,7 +1295,7 @@ mod tests {
             d.apply(idx, &c, &out).unwrap();
             out
         };
-        let rec = |p: &str, n: u64| FileRec {
+        let rec = |p: &str, n: u64| VolumePathRecord {
             metadata: serde_json::Value::Null,
             path: p.into(),
             length: n,
@@ -1411,7 +1411,7 @@ mod tests {
     /// 而回收在那之后格式化源带，就是实打实的数据丢失。
     #[test]
     fn the_newest_version_wins_whatever_order_the_tapes_are_reconciled_in() {
-        use super::super::state::FileRec;
+        use crate::ltfs::index_projection::VolumePathRecord;
         let dir = std::env::temp_dir().join(format!("ltfsd-directory-ver-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("directory.db");
@@ -1451,7 +1451,7 @@ mod tests {
                          len: u64,
                          ver: (u64, u64),
                          full: bool| {
-            let f = FileRec {
+            let f = VolumePathRecord {
                 metadata: serde_json::Value::Null,
                 path: "/a".into(),
                 length: len,
@@ -1510,7 +1510,7 @@ mod tests {
 
         // 反方向也要对：写 T2 的那一届没来得及把目录记进日志，目录还停在 T1；
         // 之后装载 T2 对账，新版本要能纠正过来（PN06 走的就是这条路）
-        let rec = |len: u64, ver: (u64, u64)| FileRec {
+        let rec = |len: u64, ver: (u64, u64)| VolumePathRecord {
             metadata: serde_json::Value::Null,
             path: "/b".into(),
             length: len,
@@ -1551,7 +1551,7 @@ mod tests {
                 generation: 6,
                 part: 0,
                 files: vec![
-                    FileRec {
+                    VolumePathRecord {
                         metadata: serde_json::Value::Null,
                         path: "/a".into(),
                         length: 20,
@@ -1588,7 +1588,7 @@ mod tests {
     /// 删除之后装载带着旧副本的带做对账，路径不能复活；重新上传得到更大的版本，路径复活。
     #[test]
     fn a_tombstone_outranks_older_copies_and_a_newer_upload_outranks_it() {
-        use super::super::state::FileRec;
+        use crate::ltfs::index_projection::VolumePathRecord;
         let dir = std::env::temp_dir().join(format!("ltfsd-directory-del-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("directory.db");
@@ -1620,7 +1620,7 @@ mod tests {
                 },
             );
         }
-        let rec = |len: u64, ver: (u64, u64), deleted: bool| FileRec {
+        let rec = |len: u64, ver: (u64, u64), deleted: bool| VolumePathRecord {
             metadata: serde_json::Value::Null,
             path: "/a".into(),
             length: len,
@@ -1632,7 +1632,7 @@ mod tests {
                          d: &mut Directory,
                          b: &str,
                          g: u64,
-                         files: Vec<FileRec>,
+                         files: Vec<VolumePathRecord>,
                          full: bool| {
             let n = files.len() as u64;
             run(

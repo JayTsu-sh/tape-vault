@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::error::{Result, TapeError};
 use crate::scsi::cdb;
-use crate::scsi::transport::{TapeTransport, retry_unit_attention};
+use crate::scsi::transport::{ScsiTransport, retry_unit_attention};
 
 /// MAM attribute format code（SPC-5 Table 395）。
 #[repr(u8)]
@@ -231,19 +231,19 @@ impl VolumeCoherencyInfo {
 /// MAM 访问封装。固定操作 partition 0（LTFS 中 VCI 写在两个 partition 都行，我们
 /// 只用 P0 保持一致）。
 pub struct Mam<'a> {
-    device: &'a dyn TapeTransport,
+    device: &'a dyn ScsiTransport,
     partition: u8,
 }
 
 impl<'a> Mam<'a> {
-    pub fn new(device: &'a dyn TapeTransport) -> Self {
+    pub fn new(device: &'a dyn ScsiTransport) -> Self {
         Self {
             device,
             partition: 0,
         }
     }
 
-    pub fn with_partition(device: &'a dyn TapeTransport, partition: u8) -> Self {
+    pub fn with_partition(device: &'a dyn ScsiTransport, partition: u8) -> Self {
         Self { device, partition }
     }
 
@@ -463,7 +463,7 @@ impl<'a> Mam<'a> {
 ///
 /// 单 partition 磁带（裸带或只用 P0）读 P1 会失败，这里把单个 partition 的错误
 /// 降级为 "该 partition 不可用"，只要至少有一个读到就返回 Ok；全部失败才报错。
-pub fn read_volume_capacity(device: &dyn TapeTransport) -> Result<VolumeCapacity> {
+pub fn read_volume_capacity(device: &dyn ScsiTransport) -> Result<VolumeCapacity> {
     let mut cap = VolumeCapacity::default();
     let mut any_ok = false;
     let mut last_err: Option<TapeError> = None;

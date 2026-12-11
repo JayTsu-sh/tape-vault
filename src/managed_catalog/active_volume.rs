@@ -652,9 +652,14 @@ impl ManagedCatalog {
             return Err(CatalogError::Incomplete);
         }
         let tr = self.db.create_trx()?;
-        let namespace =
-            drive_write_owner::require_for_route(&tr, serial, route, owner, observed.volume_uuid)
-                .await?;
+        let namespace = volume_write_binding::require_for_route(
+            &tr,
+            serial,
+            route,
+            owner,
+            observed.volume_uuid,
+        )
+        .await?;
         let placement = control::verified_placement(&tr, observed.volume_uuid)
             .await?
             .ok_or(CatalogError::Incomplete)?;
@@ -710,7 +715,7 @@ impl ManagedCatalog {
         volume: Uuid,
     ) -> Result<u64> {
         let tr = self.db.create_trx()?;
-        let ns = drive_write_owner::require_for_route(&tr, serial, route, owner, volume).await?;
+        let ns = volume_write_binding::require_for_route(&tr, serial, route, owner, volume).await?;
         let placement = control::verified_placement(&tr, volume)
             .await?
             .ok_or(CatalogError::Incomplete)?;
@@ -730,7 +735,7 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         owner_epoch: u64,
     ) -> Result<Option<ActiveLoadedVolumeHead>> {
-        let fence = if drive_write_owner::is_drive_epoch(owner_epoch) {
+        let fence = if volume_write_binding::is_drive_epoch(owner_epoch) {
             ReadCatalogFence::Writing(owner_epoch, barcode)
         } else {
             ReadCatalogFence::Library(owner_epoch)
@@ -969,7 +974,7 @@ impl ManagedCatalog {
                             if placement.library_serial != serial {
                                 return Err(CatalogError::Invalid("活动卷与带库序列号不一致"));
                             }
-                            if !drive_write_owner::require_volume_owner(
+                            if !volume_write_binding::require_volume_owner(
                                 &tr,
                                 placement.namespace,
                                 serial,
@@ -1101,7 +1106,7 @@ impl ManagedCatalog {
                             if placement.library_serial != serial {
                                 return Err(CatalogError::Invalid("活动卷收尾带库不一致"));
                             }
-                            if !drive_write_owner::require_volume_owner(
+                            if !volume_write_binding::require_volume_owner(
                                 &tr,
                                 placement.namespace,
                                 serial,
@@ -1184,7 +1189,7 @@ impl ManagedCatalog {
                             if placement.library_serial != serial {
                                 return Err(CatalogError::Invalid("活动卷收尾带库不一致"));
                             }
-                            if !drive_write_owner::require_volume_owner(
+                            if !volume_write_binding::require_volume_owner(
                                 &tr,
                                 placement.namespace,
                                 serial,

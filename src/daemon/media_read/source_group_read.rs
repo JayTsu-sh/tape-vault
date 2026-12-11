@@ -1,7 +1,7 @@
 //! One bounded source read before original group admission. The temporary
 //! files remain private until both physical observations have been checked.
 use super::*;
-use crate::daemon::executor::fdb_operation_guard::Guard;
+use crate::daemon::executor::operation_guard::Guard;
 use crate::ltfs::volume::read_extent_plan_sequential_to_writer;
 use crate::managed_catalog::{ReclaimCopyGroup, ReclaimLayout};
 use raw_reclaim::StreamHash;
@@ -345,7 +345,7 @@ impl ActiveMediaReader<'_> {
 }
 
 fn read_member(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     label: &LtfsLabel,
     physical: &VerifiedPhysicalPlan,
     expected_sha: [u8; 32],

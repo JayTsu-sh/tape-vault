@@ -6,10 +6,10 @@ use crate::error::{Result, TapeError};
 use crate::ltfs::recovery::TailKind;
 use crate::ltfs::volume::LtfsVolume;
 use crate::managed_catalog::{
-    ActiveIndexIdentity, ActiveLibraryRoute, CatalogError, ManagedCatalog, NodeMutation,
-    NodeMutationAttempt, NodeMutationBaseline, NodeMutationDeletion, NodeMutationPlan,
-    NodeMutationPublication, NodeMutationRequest, NodeMutationTask, NodeMutationTaskState,
-    ResolvedPath, VolumePlacement,
+    ActiveIndexIdentity, ActiveLibraryRoute, CatalogError, FilesystemNodeTask,
+    FilesystemNodeTaskState, ManagedCatalog, NodeMutation, NodeMutationAttempt,
+    NodeMutationBaseline, NodeMutationDeletion, NodeMutationPlan, NodeMutationPublication,
+    NodeMutationRequest, ResolvedPath, VolumePlacement,
 };
 use crate::scsi::reservation::ReservationKey;
 use uuid::Uuid;
@@ -87,7 +87,7 @@ pub(super) fn source_shape_allows(
     index.highest_file_uid.checked_add(needed).is_some()
 }
 
-fn catalog_error(task: &NodeMutationTask, stage: &str, error: CatalogError) -> TapeError {
+fn catalog_error(task: &FilesystemNodeTask, stage: &str, error: CatalogError) -> TapeError {
     let detail = format!(
         "FDB 节点任务 {}/{} {stage}: {error}",
         task.request_epoch, task.operation
@@ -102,7 +102,7 @@ fn catalog_error(task: &NodeMutationTask, stage: &str, error: CatalogError) -> T
     }
 }
 
-fn same_request(expected: &NodeMutationTask, current: &NodeMutationTask) -> bool {
+fn same_request(expected: &FilesystemNodeTask, current: &FilesystemNodeTask) -> bool {
     expected.library_serial == current.library_serial
         && expected.namespace == current.namespace
         && expected.pool == current.pool
@@ -117,7 +117,7 @@ fn same_request(expected: &NodeMutationTask, current: &NodeMutationTask) -> bool
 // Only pre-admission failures can be classified as an unwritten refusal.
 // Writing/recovery/publication continue to preserve their original errors.
 fn prewrite_error(
-    task: &NodeMutationTask,
+    task: &FilesystemNodeTask,
     stage: &str,
     barcode: &str,
     error: CatalogError,
@@ -142,7 +142,7 @@ fn prewrite_error(
 
 async fn media_scope(
     catalog: &ManagedCatalog,
-    task: &NodeMutationTask,
+    task: &FilesystemNodeTask,
     route: ActiveLibraryRoute,
     owner: u64,
     source: ActiveIndexIdentity,
@@ -182,7 +182,7 @@ struct NodeExecution<'a> {
 impl NodeExecution<'_> {
     async fn publish(
         &self,
-        task: &NodeMutationTask,
+        task: &FilesystemNodeTask,
         attempt: &NodeMutationAttempt,
         plan: &NodeMutationPlan,
         request: &NodeMutationRequest,
@@ -229,7 +229,7 @@ pub async fn execute_node_mutation<'a>(
     volume: LtfsVolume<'a>,
     route: ActiveLibraryRoute,
     key: ReservationKey,
-    selected: &NodeMutationTask,
+    selected: &FilesystemNodeTask,
     budget: usize,
 ) -> Result<NodeMediaCommit<'a>> {
     execute_for_owner(catalog, volume, route, key, key.round(), selected, budget).await
@@ -241,7 +241,7 @@ pub(super) async fn execute_for_owner<'a>(
     route: ActiveLibraryRoute,
     key: ReservationKey,
     owner: u64,
-    selected: &NodeMutationTask,
+    selected: &FilesystemNodeTask,
     budget: usize,
 ) -> Result<NodeMediaCommit<'a>> {
     let serial = selected.library_serial.as_str();
@@ -270,7 +270,7 @@ pub(super) async fn execute_for_owner<'a>(
         if !same_request(selected, &task) {
             return Err(TapeError::Catalog("节点执行身份与原始任务不符".into()));
         }
-        if task.state == NodeMutationTaskState::Completed {
+        if task.state == FilesystemNodeTaskState::Completed {
             let (published, deleted) = tokio::try_join!(
                 catalog.node_mutation_publication(
                     serial,
@@ -295,7 +295,7 @@ pub(super) async fn execute_for_owner<'a>(
             };
             return Ok(NodeMediaCommit { volume, result });
         }
-        if task.state == NodeMutationTaskState::Rejected {
+        if task.state == FilesystemNodeTaskState::Rejected {
             return Err(TapeError::Refused {
                 reason: format!(
                     "节点任务已拒绝: {}",
@@ -305,7 +305,7 @@ pub(super) async fn execute_for_owner<'a>(
                 ),
             });
         }
-        if task.state == NodeMutationTaskState::Cancelled {
+        if task.state == FilesystemNodeTaskState::Cancelled {
             return Err(TapeError::Refused {
                 reason: "节点任务已取消".into(),
             });
@@ -334,7 +334,7 @@ pub(super) async fn execute_for_owner<'a>(
         let cached_source = volume.committed_index_construct().into();
         let placement = media_scope(catalog, &task, route, owner, cached_source).await?;
         let mut task = task;
-        if task.state == NodeMutationTaskState::Queued {
+        if task.state == FilesystemNodeTaskState::Queued {
             volume.verified_committed_index_construct()?;
             task = catalog
                 .prepare_node_mutation_task(
@@ -349,7 +349,7 @@ pub(super) async fn execute_for_owner<'a>(
                 .map_err(|e| prewrite_error(&task, "准备任务", &placement.barcode, e))?;
         }
         match task.state {
-            NodeMutationTaskState::Prepared => {
+            FilesystemNodeTaskState::Prepared => {
                 let source = volume.verified_committed_index_construct()?.into();
                 let inputs = catalog
                     .capture_prepared_node_inputs(
@@ -400,7 +400,7 @@ pub(super) async fn execute_for_owner<'a>(
                 );
                 return Ok(NodeMediaCommit { volume, result });
             }
-            NodeMutationTaskState::Writing => {
+            FilesystemNodeTaskState::Writing => {
                 let source: ActiveIndexIdentity =
                     volume.verified_recovery_index_construct()?.into();
                 let attempt = catalog

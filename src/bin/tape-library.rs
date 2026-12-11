@@ -428,8 +428,8 @@ fn main() {
 }
 
 fn volume_path<
-    C: tape_rs::scsi::transport::TapeTransport,
-    D: tape_rs::scsi::transport::TapeTransport,
+    C: tape_rs::scsi::transport::ScsiTransport,
+    D: tape_rs::scsi::transport::ScsiTransport,
 >(
     library: &tape_rs::library::Library<C, D>,
     barcode: &str,

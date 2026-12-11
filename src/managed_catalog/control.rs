@@ -1,66 +1,47 @@
-//! Pool and placement metadata. Active writes require the exact route and owner.
+//! 受管带库的控制事务。修改必须核对活动路由和对应执行身份。
 
 use super::*;
 
-#[path = "management.rs"]
 pub(super) mod management;
 pub use management::assigns::{AssignExecution, AssignPhase, AssignPlan};
 pub use management::moves::{MoveExecution, MoveLocation, MoveLocationKind, MovePhase, MovePlan};
 
-#[path = "management_request.rs"]
+mod management_policy;
 mod management_request;
 pub use management_request::ManagementRequest;
 
-#[path = "library_observations.rs"]
 mod library_observations;
 pub(crate) use library_observations::ChangerRescanSample;
-#[path = "logical_libraries.rs"]
 pub(super) mod logical_libraries;
 pub(crate) use logical_libraries::{
     Change as LogicalLibraryChange, Creation as LogicalLibraryCreation,
 };
 
-#[path = "management_queries.rs"]
 mod management_queries;
 
-#[path = "notifications.rs"]
 pub(super) mod notifications;
 pub use notifications::{NotifyConnectionAction, NotifyFilter};
-#[path = "inventory.rs"]
 mod inventory;
-#[path = "tape_capacity.rs"]
 pub(super) mod tape_capacity;
-#[path = "tape_monitor.rs"]
 pub(super) mod tape_monitor;
-#[path = "tape_policy.rs"]
 pub(super) mod tape_policy;
-#[path = "tape_stats.rs"]
 mod tape_stats;
 pub use native_device::NativeDeviceTask;
 
-#[path = "active_pools.rs"]
 mod active_pools;
-#[path = "replicated_pools.rs"]
 pub(super) mod replicated_pools;
 pub(crate) use replicated_pools::archive::{ReplicaObjectMetadata, ReplicaUpload};
 pub(crate) use replicated_pools::files::ReplicaFile;
 pub use replicated_pools::files::ReplicaRead;
-#[path = "scoped_pools.rs"]
 mod scoped_pools;
-#[path = "selected_pool.rs"]
 mod selected_pool;
 pub use active_pools::ActivePoolCreation;
-#[path = "pool_roots.rs"]
 mod pool_roots;
 pub(super) use pool_roots::{initial_pool_root, reject_generic_pool_root_at};
-#[path = "automatic_media.rs"]
 pub(super) mod automatic_media;
-#[path = "native_device.rs"]
 pub(super) mod native_device;
-#[path = "write_guard.rs"]
 mod write_guard;
 pub use automatic_media::{AutomaticMediaAction, AutomaticMediaCommand, AutomaticMediaPlan};
-#[path = "reclaim.rs"]
 pub(super) mod reclaim;
 pub(super) use reclaim::require_metadata_publication_at as require_reclaim_metadata_publication_at;
 pub use reclaim::{
@@ -85,18 +66,14 @@ pub(super) use reclaim::{
     require_metadata_resolution_at as require_reclaim_metadata_resolution_at,
     require_metadata_resolution_commit_at as require_reclaim_metadata_resolution_commit_at,
 };
-#[path = "node_baseline.rs"]
 mod node_baseline;
 pub use node_baseline::{NodeMutationBaseline, NodeMutationParent, NodeMutationSpec};
-#[path = "node_inputs.rs"]
 mod node_inputs;
 pub use node_inputs::{NodeMutationAncestor, PreparedNodeMutationInputs};
-#[path = "node_request.rs"]
 mod node_request;
 pub use node_request::{NodeMutationRequest, NodeMutationRequestContext};
-#[path = "node_rename.rs"]
-mod node_rename;
-pub use node_rename::{
+mod path_rename;
+pub use path_rename::{
     NodeRenameAbsenceEvidence, NodeRenameAbsenceKind, NodeRenameAttempt, NodeRenameAttemptPhase,
     NodeRenameBaseline, NodeRenameDataReferences, NodeRenameGlobalPlan, NodeRenameIntentClosure,
     NodeRenameLiveFile, NodeRenameManifest, NodeRenameManifestCapture, NodeRenameManifestReader,
@@ -109,30 +86,26 @@ pub use node_rename::{
     NodeRenameVolumeGuardStats, NodeRenameVolumeIntent, NodeRenameVolumePlan,
     NodeRenameVolumeProjection, NodeRenameVolumeProjectionStats, PreparedNodeRenameInputs,
 };
-pub(super) use node_rename::{require_rename_discard_at, require_rename_observation_at};
-#[path = "node_tasks.rs"]
-pub(super) mod node_tasks;
-pub(super) use node_tasks::pending_library_prefix as pending_node_task_prefix;
-pub use node_tasks::{
-    NodeMutationTask, NodeMutationTaskKind, NodeMutationTaskOutcome, NodeMutationTaskState,
-    NodeMutationTaskStatus,
+pub(super) use path_rename::{require_rename_discard_at, require_rename_observation_at};
+pub(super) mod fs_node_tasks;
+pub(super) use fs_node_tasks::pending_library_prefix as pending_node_task_prefix;
+pub use fs_node_tasks::{
+    FilesystemNodeTask, FilesystemNodeTaskKind, FilesystemNodeTaskOutcome, FilesystemNodeTaskState,
+    FilesystemNodeTaskStatus,
 };
-pub(super) use node_tasks::{
+pub(super) use fs_node_tasks::{
     node_hold_prefix, require_pool_mutation_barriers_at, require_pool_writable_at,
 };
-#[path = "node_attempts.rs"]
 pub(super) mod node_attempts;
-#[path = "node_claims.rs"]
 mod node_claims;
 pub use node_attempts::{
     NodeMutationAttempt, NodeMutationAttemptClosure, NodeMutationDeletion, NodeMutationObservation,
     NodeMutationPublication,
 };
-#[path = "native_media.rs"]
-pub(super) mod native_media;
-pub use native_media::{
-    NativeMediaEvictionPlan, NativeMediaImport, NativeMediaLoadPhase, NativeMediaLoadPlan,
-    NativeMediaLoadProgress, NativeMediaSource,
+pub(super) mod tape_import;
+pub use tape_import::{
+    TapeImport, TapeImportEvictionPlan, TapeImportLoadPhase, TapeImportLoadPlan,
+    TapeImportLoadProgress, TapeImportSource,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1754,7 +1727,7 @@ impl ManagedCatalog {
                                 return Ok(ControlOutcome::BarcodeConflict);
                             }
                             if tr
-                                .get(&native_media::volume_claim_key(p.volume_id), false)
+                                .get(&tape_import::volume_claim_key(p.volume_id), false)
                                 .await?
                                 .is_some()
                             {

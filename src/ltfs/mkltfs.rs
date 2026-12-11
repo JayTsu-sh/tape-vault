@@ -17,7 +17,7 @@ use log::info;
 use uuid::Uuid;
 
 use crate::error::{Result, TapeError};
-use crate::scsi::transport::TapeTransport;
+use crate::scsi::transport::ScsiTransport;
 use crate::tape::commands::TapeDrive;
 
 use super::index::{IndexLocation, LtfsIndex};
@@ -67,7 +67,7 @@ impl Default for MkltfsOptions {
 }
 
 /// 主入口。**破坏性操作**——会抹掉整盘磁带的内容。
-pub fn mkltfs(device: &dyn TapeTransport, opts: &MkltfsOptions) -> Result<Uuid> {
+pub fn mkltfs(device: &dyn ScsiTransport, opts: &MkltfsOptions) -> Result<Uuid> {
     mkltfs_at(device, opts, None, false)
 }
 
@@ -75,7 +75,7 @@ pub fn mkltfs(device: &dyn TapeTransport, opts: &MkltfsOptions) -> Result<Uuid> 
 /// exact UUID/time and verify the existing two-partition medium beforehand.
 #[cfg(feature = "fdb")]
 pub(crate) fn reset_ltfs_at(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     opts: &MkltfsOptions,
     time: &str,
     require_append_only: bool,
@@ -94,7 +94,7 @@ pub(crate) fn reset_ltfs_at(
 }
 
 fn mkltfs_at(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     opts: &MkltfsOptions,
     fixed_time: Option<&str>,
     require_append_only: bool,
@@ -360,7 +360,7 @@ fn write_partition_prologue(
 ///
 /// IBM GA32-0928-08 §6.6.13：保留不可更改字段，IDP 的 P0/P1 大小必须非零。
 /// 与参考 LTFS tape_format 一致，P0=1 GB 向上取整到最小分区，P1=剩余空间。
-fn apply_two_partition_mode(device: &dyn TapeTransport) -> Result<()> {
+fn apply_two_partition_mode(device: &dyn ScsiTransport) -> Result<()> {
     let mut current = [0u8; 64];
     let cdb = crate::scsi::cdb::mode_sense_10(0x11, current.len() as u16);
     let result = crate::scsi::transport::retry_unit_attention("MODE SENSE 分区参数", || {
@@ -418,7 +418,7 @@ fn partition_page(current: &[u8]) -> Result<&[u8]> {
 /// IBM GA32-0928-05 table339: byte3 is the number of additional
 /// partitions actually defined, distinct from maximum support in byte2.
 #[cfg(feature = "fdb")]
-pub(crate) fn require_two_partition_layout(device: &dyn TapeTransport) -> Result<()> {
+pub(crate) fn require_two_partition_layout(device: &dyn ScsiTransport) -> Result<()> {
     let mut data = [0u8; 64];
     let cdb = crate::scsi::cdb::mode_sense_10(0x11, data.len() as u16);
     let result =
@@ -502,7 +502,7 @@ mod quick_reset_tests {
     use crate::ltfs::recovery::{RecoveryBudget, capture_index_source};
     use crate::ltfs::volume::{LtfsVolume, read_label_pair};
     use crate::scsi::sim::{Fault, FaultAction, SimCartridge, SimLibrary};
-    fn capture(device: &dyn TapeTransport) -> crate::ltfs::recovery::IndexSourceIdentity {
+    fn capture(device: &dyn ScsiTransport) -> crate::ltfs::recovery::IndexSourceIdentity {
         capture_index_source(
             &TapeDrive::new(device),
             &read_label_pair(device).unwrap(),
@@ -641,13 +641,13 @@ mod guarded_reset_tests {
     use std::cell::{Cell, RefCell};
 
     struct AppendOnly<'a> {
-        device: &'a dyn TapeTransport,
+        device: &'a dyn ScsiTransport,
         authorized: Cell<Option<(u8, u64)>>,
         grants: RefCell<Vec<(u8, u64)>>,
         guarded: bool,
     }
 
-    impl TapeTransport for AppendOnly<'_> {
+    impl ScsiTransport for AppendOnly<'_> {
         fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
             if cdb[0] == opcode::ALLOW_OVERWRITE {
                 let position = TapeDrive::new(self.device).read_position()?;

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use crate::error::Result;
 use crate::scsi::cdb;
-use crate::scsi::transport::TapeTransport;
+use crate::scsi::transport::ScsiTransport;
 
 /// 规范化 FC 目标端口 WWPN；它与设备序列号一起标识换带器的预留域。
 pub fn normalize_fc_target_port(value: &str) -> Result<String> {
@@ -59,7 +59,7 @@ pub struct InquiryStandard {
 }
 
 /// 跑标准 INQUIRY (96 字节)，解析 peripheral type + vendor/product/revision。
-pub fn standard_inquiry(dev: &dyn TapeTransport) -> Result<InquiryStandard> {
+pub fn standard_inquiry(dev: &dyn ScsiTransport) -> Result<InquiryStandard> {
     let cdb_bytes = cdb::inquiry(96);
     let mut buf = [0u8; 96];
     let result = dev.execute_read(&cdb_bytes, &mut buf, 10_000)?;
@@ -139,7 +139,7 @@ fn parse_cached_unit_serial(bytes: &[u8]) -> Option<String> {
 }
 
 /// 读 VPD page 0x80 (Unit Serial Number)，返回 trim 后的非空字符串；失败或为空返回 None。
-pub fn read_unit_serial(dev: &dyn TapeTransport) -> Option<String> {
+pub fn read_unit_serial(dev: &dyn ScsiTransport) -> Option<String> {
     let cdb_bytes = cdb::inquiry_vpd(0x80, 252);
     let mut buf = [0u8; 252];
     let result = dev.execute_read(&cdb_bytes, &mut buf, 10_000).ok()?;
@@ -179,7 +179,7 @@ mod fc_port_tests {
             additional: u8,
             invalid_text: bool,
         }
-        impl TapeTransport for Reply {
+        impl ScsiTransport for Reply {
             fn identity(&self) -> &str {
                 "inquiry-fixture"
             }

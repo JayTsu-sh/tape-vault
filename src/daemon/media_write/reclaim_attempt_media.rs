@@ -10,7 +10,7 @@ use crate::ltfs::recovery::{
 use crate::ltfs::volume::{CommittedIndexConstruct, read_label_pair};
 use crate::managed_catalog::OriginalAttemptObservation;
 use crate::scsi::reservation::ReservationKey;
-use crate::scsi::transport::TapeTransport;
+use crate::scsi::transport::ScsiTransport;
 use crate::tape::commands::TapeDrive;
 use uuid::Uuid;
 
@@ -138,7 +138,7 @@ pub(in crate::daemon) async fn probe_original_attempt(
 // The production final gate is private: tests can drive the device epoch and
 // final verification outcome without creating an opaque scope or IO permit.
 fn finalize_probe_epoch(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     verify: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let completed_epoch = device
@@ -154,7 +154,7 @@ fn finalize_probe_epoch(
 // Private read algorithm, exercised on simulated media without minting a scope
 // or bypassing the opaque production capability. It exposes no writable state.
 fn capture_facts(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     volume: Uuid,
     expected_base: &IndexSourceIdentity,
     base_eod: u64,
@@ -359,7 +359,7 @@ mod tests {
     use std::path::PathBuf;
 
     struct EpochDevice(std::cell::Cell<Option<u64>>);
-    impl TapeTransport for EpochDevice {
+    impl ScsiTransport for EpochDevice {
         fn session_epoch(&self) -> Option<u64> {
             self.0.get()
         }

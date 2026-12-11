@@ -1079,7 +1079,7 @@ mod tests {
     use crate::scsi::device::finish_command;
     use crate::scsi::sense::SenseInfo;
     use crate::scsi::sim::SimLibrary;
-    use crate::scsi::transport::TapeTransport;
+    use crate::scsi::transport::ScsiTransport;
     use nix::sys::stat::makedev;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;

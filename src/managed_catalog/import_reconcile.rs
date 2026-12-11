@@ -834,9 +834,11 @@ mod tests {
         }
         let mut winners = std::collections::BTreeMap::new();
         for (index, barcode) in [(&first, "FIRSTL8"), (&second, "SECONDL8")] {
-            for record in crate::daemon::files::catalog_of(index).0 {
+            for record in crate::ltfs::index_projection::project_volume_index(index).0 {
                 if winners.get(&record.path).is_none_or(
-                    |(_, old): &(&str, crate::daemon::state::FileRec)| old.version < record.version,
+                    |(_, old): &(&str, crate::ltfs::index_projection::VolumePathRecord)| {
+                        old.version < record.version
+                    },
                 ) {
                     winners.insert(record.path.clone(), (barcode, record));
                 }
@@ -976,7 +978,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let (records, _) = crate::daemon::files::catalog_of(&index);
+        let (records, _) = crate::ltfs::index_projection::project_volume_index(&index);
         assert_eq!(records.len(), 2);
         for record in &records {
             db.execute(

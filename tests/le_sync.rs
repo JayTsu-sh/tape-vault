@@ -7,7 +7,7 @@ use tape_rs::ltfs::mkltfs::{MkltfsOptions, mkltfs};
 use tape_rs::ltfs::volume::LtfsVolume;
 use tape_rs::scsi::device::ScsiResult;
 use tape_rs::scsi::sim::{SimCartridge, SimLibrary, SimTransport};
-use tape_rs::scsi::transport::TapeTransport;
+use tape_rs::scsi::transport::ScsiTransport;
 
 struct Trace {
     inner: SimTransport,
@@ -19,7 +19,7 @@ struct Trace {
     reject_eod: Cell<bool>,
     no_data_timeouts: RefCell<Vec<(u8, u32)>>,
 }
-impl TapeTransport for Trace {
+impl ScsiTransport for Trace {
     fn execute_no_data(&self, c: &[u8], t: u32) -> Result<ScsiResult> {
         self.commands.borrow_mut().push(c.to_vec());
         self.no_data_timeouts.borrow_mut().push((c[0], t));

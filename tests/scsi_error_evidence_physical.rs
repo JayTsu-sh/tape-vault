@@ -7,11 +7,11 @@ use tape_rs::scsi::{
     device::{ScsiDevice, ScsiResult},
     inquiry::read_unit_serial,
     reservation,
-    transport::TapeTransport,
+    transport::ScsiTransport,
 };
 
 struct ReadOnlyProbe(ScsiDevice);
-impl TapeTransport for ReadOnlyProbe {
+impl ScsiTransport for ReadOnlyProbe {
     fn identity(&self) -> &str {
         self.0.path()
     }

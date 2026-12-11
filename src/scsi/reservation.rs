@@ -10,7 +10,7 @@ use log::{info, warn};
 
 use crate::error::{Result, TapeError};
 use crate::scsi::cdb;
-use crate::scsi::transport::TapeTransport;
+use crate::scsi::transport::ScsiTransport;
 
 mod successor_capture;
 pub use successor_capture::{CaptureOutcome, CaptureRequest, capture_b_pr_evidence};
@@ -36,7 +36,7 @@ const PR_TIMEOUT_MS: u32 = 30_000;
 /// `verify_holder` 读到的现状不对就会报失去资格，所以越过它们不会掩盖问题。
 fn through_unit_attention<T>(
     what: &str,
-    dev: &dyn TapeTransport,
+    dev: &dyn ScsiTransport,
     mut f: impl FnMut() -> Result<T>,
 ) -> Result<T> {
     let mut seen = 0;
@@ -93,13 +93,13 @@ pub struct PrStatus {
     pub holder: Option<(u64, u8)>,
 }
 
-fn pr_in(dev: &dyn TapeTransport, service_action: u8) -> Result<Vec<u8>> {
+fn pr_in(dev: &dyn ScsiTransport, service_action: u8) -> Result<Vec<u8>> {
     through_unit_attention("PERSISTENT RESERVE IN", dev, || {
         pr_in_once(dev, service_action)
     })
 }
 
-fn pr_in_once(dev: &dyn TapeTransport, service_action: u8) -> Result<Vec<u8>> {
+fn pr_in_once(dev: &dyn ScsiTransport, service_action: u8) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; 1024];
     let c = cdb::persistent_reserve_in(service_action, buf.len() as u16);
     let r = dev.execute_read(&c, &mut buf, PR_TIMEOUT_MS)?;
@@ -107,7 +107,7 @@ fn pr_in_once(dev: &dyn TapeTransport, service_action: u8) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn pr_out(dev: &dyn TapeTransport, sa: u8, pr_type: u8, key: u64, sa_key: u64) -> Result<()> {
+fn pr_out(dev: &dyn ScsiTransport, sa: u8, pr_type: u8, key: u64, sa_key: u64) -> Result<()> {
     let mut param = [0u8; 24];
     param[0..8].copy_from_slice(&key.to_be_bytes());
     param[8..16].copy_from_slice(&sa_key.to_be_bytes());
@@ -119,7 +119,7 @@ fn pr_out(dev: &dyn TapeTransport, sa: u8, pr_type: u8, key: u64, sa_key: u64) -
 }
 
 /// 读注册表与预留持有者。只读，任何发起方都可以执行。
-pub fn read_status(dev: &dyn TapeTransport) -> Result<PrStatus> {
+pub fn read_status(dev: &dyn ScsiTransport) -> Result<PrStatus> {
     read_status_with(|action| pr_in(dev, action))
 }
 
@@ -199,7 +199,7 @@ fn newer_round_holder(st: &PrStatus, key: ReservationKey) -> Option<ReservationK
 
 /// 接管时对单个设备执行：读现状 → 注册本轮键 → 抢占或预留 → 回读确认。
 /// 命令本身失败（传输错误、超时）以 `Err` 返回，调用方按"无法确认"处理。
-pub fn fence(dev: &dyn TapeTransport, key: ReservationKey) -> Result<FenceOutcome> {
+pub fn fence(dev: &dyn ScsiTransport, key: ReservationKey) -> Result<FenceOutcome> {
     fence_inner(dev, key, FenceTarget::Any)
 }
 
@@ -207,7 +207,7 @@ pub fn fence(dev: &dyn TapeTransport, key: ReservationKey) -> Result<FenceOutcom
 /// original holder. A disappearing or transferred registration is insufficient.
 #[cfg(feature = "fdb")]
 pub(crate) fn fence_expected(
-    dev: &dyn TapeTransport,
+    dev: &dyn ScsiTransport,
     key: ReservationKey,
     prior: Option<ReservationKey>,
 ) -> Result<FenceOutcome> {
@@ -240,7 +240,7 @@ impl FenceTarget {
 }
 
 fn fence_inner(
-    dev: &dyn TapeTransport,
+    dev: &dyn ScsiTransport,
     key: ReservationKey,
     target: FenceTarget,
 ) -> Result<FenceOutcome> {
@@ -340,7 +340,7 @@ fn fence_inner(
 }
 
 /// 持有者自检：设备报告的持有者是不是 `key`。用于每次卷提交的屏障之前。
-pub fn verify_holder(dev: &dyn TapeTransport, key: ReservationKey) -> Result<()> {
+pub fn verify_holder(dev: &dyn ScsiTransport, key: ReservationKey) -> Result<()> {
     verify_reported_holder(dev, key, read_status(dev)?)
 }
 
@@ -354,7 +354,7 @@ pub(crate) struct ReadHolderCheck {
 
 #[cfg(feature = "fdb")]
 impl ReadHolderCheck {
-    pub(crate) fn verify(&self, dev: &dyn TapeTransport, key: ReservationKey) -> Result<()> {
+    pub(crate) fn verify(&self, dev: &dyn ScsiTransport, key: ReservationKey) -> Result<()> {
         if !self.legacy.get() {
             match pr_in_once(dev, SA_IN_READ_FULL_STATUS) {
                 Ok(raw) => return verify_reported_holder(dev, key, parse_full_status(&raw)?),
@@ -429,7 +429,7 @@ fn parse_full_status(raw: &[u8]) -> Result<PrStatus> {
 /// even if the current PR holder would still match after a retry.
 #[cfg(any(feature = "fdb", test))]
 pub(crate) fn verify_holder_without_ua_retry(
-    dev: &dyn TapeTransport,
+    dev: &dyn ScsiTransport,
     key: ReservationKey,
 ) -> Result<()> {
     verify_reported_holder(
@@ -440,7 +440,7 @@ pub(crate) fn verify_holder_without_ua_retry(
 }
 
 fn verify_reported_holder(
-    dev: &dyn TapeTransport,
+    dev: &dyn ScsiTransport,
     key: ReservationKey,
     st: PrStatus,
 ) -> Result<()> {
@@ -457,7 +457,7 @@ fn verify_reported_holder(
 }
 
 /// 计划移交：释放预留并注销本轮键。不使用 CLEAR，以免清掉别人的注册。
-pub fn release_and_unregister(dev: &dyn TapeTransport, key: ReservationKey) -> Result<()> {
+pub fn release_and_unregister(dev: &dyn ScsiTransport, key: ReservationKey) -> Result<()> {
     pr_out(dev, SA_OUT_RELEASE, PR_TYPE_EXCLUSIVE_ACCESS, key.0, 0)?;
     // 同一发起方可能已注册后继轮次。让设备按原键注销，保留后继注册。
     pr_out(dev, SA_OUT_REGISTER, 0, key.0, 0)
@@ -465,7 +465,7 @@ pub fn release_and_unregister(dev: &dyn TapeTransport, key: ReservationKey) -> R
 
 /// 交还和加载须拒绝截断的注册表。普通 HA 接管继续使用原读回策略。
 #[cfg(any(feature = "fdb", test))]
-pub(crate) fn read_handoff_status(dev: &dyn TapeTransport) -> Result<PrStatus> {
+pub(crate) fn read_handoff_status(dev: &dyn ScsiTransport) -> Result<PrStatus> {
     let keys = pr_in(dev, SA_IN_READ_KEYS)?;
     let reservation = pr_in(dev, SA_IN_READ_RESERVATION)?;
     for (raw, descriptor) in [
@@ -514,7 +514,7 @@ pub(crate) fn read_handoff_status(dev: &dyn TapeTransport) -> Result<PrStatus> {
 
 /// 外部应用交回后，使用设备约束的 REGISTER 和 RESERVE 获取预留。
 #[cfg(any(feature = "fdb", test))]
-pub(crate) fn reserve_for_reload(dev: &dyn TapeTransport, key: ReservationKey) -> Result<()> {
+pub(crate) fn reserve_for_reload(dev: &dyn ScsiTransport, key: ReservationKey) -> Result<()> {
     let before = read_handoff_status(dev)?;
     if before.holder.is_some() || !before.keys.is_empty() {
         return Err(TapeError::NotReady(format!(
@@ -536,7 +536,7 @@ pub(crate) fn reserve_for_reload(dev: &dyn TapeTransport, key: ReservationKey) -
 
 #[cfg(feature = "fdb")]
 pub(crate) fn clear_reload_registration(
-    dev: &dyn TapeTransport,
+    dev: &dyn ScsiTransport,
     key: ReservationKey,
 ) -> Result<()> {
     let before = read_handoff_status(dev)?;
@@ -668,12 +668,12 @@ mod bracketed_read_tests {
         use crate::scsi::device::ScsiResult;
 
         struct ForeignReservation<'a> {
-            local: &'a dyn TapeTransport,
-            foreign: &'a dyn TapeTransport,
+            local: &'a dyn ScsiTransport,
+            foreign: &'a dyn ScsiTransport,
             key: ReservationKey,
         }
 
-        impl TapeTransport for ForeignReservation<'_> {
+        impl ScsiTransport for ForeignReservation<'_> {
             fn identity(&self) -> &str {
                 self.local.identity()
             }

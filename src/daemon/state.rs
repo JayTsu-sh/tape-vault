@@ -1,6 +1,7 @@
 //! 经 Raft 复制的控制状态。这里只有"谁是当前执行者、轮次多少、是否已确认隔离"。
 //! 所有节点按相同顺序应用相同条目，得到相同结论；应用过程不做任何设备 I/O。
 
+use crate::ltfs::index_projection::VolumePathRecord;
 use serde_json::{Value, json};
 use std::net::Ipv4Addr;
 
@@ -153,7 +154,7 @@ pub enum Command {
         barcode: String,
         generation: u64,
         part: u32,
-        files: Vec<FileRec>,
+        files: Vec<VolumePathRecord>,
     },
     /// 一次卷提交的摘要。应用它时，若 `parts` 片齐全，该批目录记录原子地并入目录。
     /// `full` 为真表示这批是该带的完整列表（接管时对账用），并入前先清掉该带的旧记录。
@@ -170,28 +171,11 @@ pub enum Command {
     },
 }
 
-/// 目录里的一条文件记录。它只是"该带第 G 代索引里有这个文件"的缓存，磁带才是权威。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileRec {
-    pub path: String,
-    pub length: u64,
-    /// 十六进制小写；没有哈希属性的文件为空串
-    pub sha256: String,
-    /// 这一份内容的版本 (轮次, 序号)，取自带上的 `tapers.version`。见 `ltfs::volume::XATTR_VERSION`。
-    /// 目录按它取大者：同一路径的多份物理副本（重写、回收搬迁）里只有最新的一份算数。
-    pub version: (u64, u64),
-    /// 墓碑：该路径在这个版本被删除（带上是 `.tapers/deleted/<哈希>`，见 `ltfs::volume::TOMBSTONE_DIR`）。
-    /// 与文件按同一套版本比较，版本更高者胜。
-    pub deleted: bool,
-    /// 原始索引修改时间与 xattr；旧日志未缓存时为 null。
-    pub metadata: Value,
-}
-
 /// 目录条目单片的大小上限（字节，按 JSON 编码后估算）。
 pub const CATALOG_PART_BYTES: usize = 1 << 20;
 
 /// 把一批文件记录切成若干片，每片编码后不超过约 1 MiB。
-pub fn split_catalog(files: &[FileRec]) -> Vec<Vec<FileRec>> {
+pub fn split_catalog(files: &[VolumePathRecord]) -> Vec<Vec<VolumePathRecord>> {
     let mut out = vec![Vec::new()];
     let mut size = 0usize;
     for f in files {
@@ -535,7 +519,7 @@ impl Command {
                     .as_array()?
                     .iter()
                     .map(|f| {
-                        Some(FileRec {
+                        Some(VolumePathRecord {
                             path: f.get(0)?.as_str()?.to_string(),
                             length: f.get(1)?.as_u64()?,
                             sha256: f.get(2)?.as_str()?.to_string(),
@@ -1924,8 +1908,8 @@ mod tests {
 
     #[test]
     fn catalog_commands_roundtrip_and_split() {
-        let files: Vec<FileRec> = (0..10_000)
-            .map(|i| FileRec { metadata: json!({"modify_time": "2026-09-24T01:02:03.123456789Z", "xattrs": [{"key": "note", "value": "数据", "base64": false}]}), path: format!("/dir/sub/object-{:08}.bin", i), length: i, sha256: "ab".repeat(32), version: (7, i), deleted: i % 5 == 0 })
+        let files: Vec<VolumePathRecord> = (0..10_000)
+            .map(|i| VolumePathRecord { metadata: json!({"modify_time": "2026-09-24T01:02:03.123456789Z", "xattrs": [{"key": "note", "value": "数据", "base64": false}]}), path: format!("/dir/sub/object-{:08}.bin", i), length: i, sha256: "ab".repeat(32), version: (7, i), deleted: i % 5 == 0 })
             .collect();
         let parts = split_catalog(&files);
         assert!(parts.len() >= 2, "一万条记录超过 1 MiB，应当分片");
@@ -1941,7 +1925,7 @@ mod tests {
             assert!(enc.len() < 2 * CATALOG_PART_BYTES, "{}", enc.len());
             assert_eq!(Command::decode(&enc), Some(c));
         }
-        assert_eq!(split_catalog(&[]), vec![Vec::<FileRec>::new()]);
+        assert_eq!(split_catalog(&[]), vec![Vec::<VolumePathRecord>::new()]);
         // 加墓碑之前写进日志的条目只有五项：解出来是文件
         let old = r#"{"op":"catalog_part","barcode":"T1","generation":3,"part":0,"files":[["/a",5,"",2,9]]}"#;
         match Command::decode(old.as_bytes()) {
@@ -2330,5 +2314,4 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "state_activity_tests.rs"]
 mod activity_tests;

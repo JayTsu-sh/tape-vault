@@ -1,7 +1,4 @@
-//! 设备执行线程。只有它接触磁带设备；Raft 循环通过消息驱动它，它把结论发回去。
-//!
-//! 纪律：抢占预留只发生在收到 `Takeover` 时；持有期间一旦发现失去资格就停下并上报，
-//! 绝不自行重新预留。是否再次接管由 Raft 层在重新当选、取得新轮次之后决定。
+//! 执行器共享的设备发现、控制消息与介质操作。
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
@@ -9,20 +6,19 @@ use std::time::{Duration, Instant};
 
 use log::info;
 
-#[path = "executor_management.rs"]
 pub(super) mod management;
 
-use super::files::FileService;
+use super::file_service::FileService;
 use super::permission::Permission;
-use super::state::FileRec;
 use crate::changer::commands::MediumChanger;
 use crate::changer::element::ElementType;
 use crate::error::{Result, TapeError};
+use crate::ltfs::index_projection::VolumePathRecord;
 use crate::ltfs::volume::LtfsVolume;
 use crate::scsi::device::ScsiDevice;
 use crate::scsi::inquiry::{enumerate_sg_nodes, read_unit_serial};
 use crate::scsi::reservation::{self, ReservationKey, ownership_lost};
-use crate::scsi::transport::TapeTransport;
+use crate::scsi::transport::ScsiTransport;
 use crate::tape::commands::TapeDrive;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +32,7 @@ pub struct ManagedDevice {
     /// VPD 0x80 序列号。换带器用它把驱动器元素和设备对应起来
     pub serial: String,
     pub kind: DeviceKind,
-    pub dev: Box<dyn TapeTransport + Send>,
+    pub dev: Box<dyn ScsiTransport + Send>,
 }
 
 /// 打开受管逻辑库的全部设备。每次接管重新打开一遍。
@@ -179,7 +175,7 @@ impl OfflineSgProvider {
     }
 
     /// Select only a single verified local path for a scoped runtime.
-    pub fn open_scoped(&self) -> Result<Box<dyn TapeTransport + Send>> {
+    pub fn open_scoped(&self) -> Result<Box<dyn ScsiTransport + Send>> {
         let paths = self.selected_paths()?;
         if paths.len() != 1 {
             return Err(TapeError::NotReady("设备缺少唯一 FC/SCSI 路径".into()));
@@ -214,7 +210,7 @@ pub enum ExecRequest {
         parent: Box<crate::managed_catalog::ReclaimReservation>,
         epoch: u64,
         round: u64,
-        reply: Sender<std::result::Result<super::drive_read::BorrowedReclaimDrive, ReadError>>,
+        reply: Sender<std::result::Result<super::drive::BorrowedReclaimDrive, ReadError>>,
     },
     #[cfg(feature = "fdb")]
     WriteLoadedDrive {
@@ -333,7 +329,7 @@ pub enum ExecEvent {
         bytes_used: u64,
         /// 带上实际写掉的字节（容量读数）；读不到时为 0
         bytes_written: u64,
-        files: Vec<FileRec>,
+        files: Vec<VolumePathRecord>,
         full: bool,
     },
     /// 持有期间失去资格（预留被抢占、设备复位、自检失败）。执行线程已停手。
@@ -361,46 +357,35 @@ pub enum ExecEvent {
 }
 
 #[cfg(feature = "fdb")]
-#[path = "executor/operation_guard.rs"]
-pub(super) mod fdb_operation_guard;
+pub(super) mod operation_guard;
 
 #[cfg(feature = "fdb")]
-#[path = "executor/intake.rs"]
-pub(in crate::daemon) mod fdb_intake;
+pub(in crate::daemon) mod intake;
 #[cfg(feature = "fdb")]
-#[path = "executor/monitor.rs"]
-pub(super) mod fdb_monitor;
+pub(super) mod monitor;
 #[cfg(feature = "fdb")]
-#[path = "executor/reclaim.rs"]
-mod fdb_reclaim;
+mod reclaim;
 #[cfg(feature = "fdb")]
-pub(in crate::daemon) use fdb_reclaim::{
+pub(in crate::daemon) use reclaim::{
     FreshReclaimGroupIo, ObserveReclaimGroupIo, OriginalAttemptProbeIo, drive_pair_copy_step,
 };
 #[cfg(all(test, feature = "fdb"))]
-#[path = "executor/reclaim_spool_test_hook.rs"]
-mod fdb_reclaim_spool_test_hook;
+mod reclaim_spool_test_hook;
 #[cfg(feature = "fdb")]
-#[path = "executor/writing.rs"]
-pub(super) mod fdb_writing;
+pub(super) mod writing;
 
 #[cfg(feature = "fdb")]
-#[path = "executor/write_queue.rs"]
-pub(super) mod fdb_write_queue;
+pub(super) mod write_queue;
 
 #[cfg(feature = "fdb")]
-#[path = "executor/assign.rs"]
-pub(in crate::daemon) mod fdb_assign;
+pub(in crate::daemon) mod assign;
 #[cfg(feature = "fdb")]
-#[path = "executor/initialize.rs"]
-pub(in crate::daemon) mod fdb_initialize;
+pub(in crate::daemon) mod initialize;
 
 #[cfg(all(test, feature = "fdb"))]
-#[path = "executor/observations_fixture.rs"]
-mod fdb_observations_fixture;
+mod observations_fixture;
 
 #[cfg(feature = "fdb")]
-#[path = "executor_library_handoff.rs"]
 mod library_handoff;
 #[cfg(feature = "fdb")]
 pub(crate) use library_handoff::OfflineLogicalLibraryInventory;
@@ -424,7 +409,7 @@ pub struct DeviceCatalog {
 
 // 仅用于转移 Box 所有权，不会执行设备命令。
 struct ClosedTransport;
-impl TapeTransport for ClosedTransport {
+impl ScsiTransport for ClosedTransport {
     fn identity(&self) -> &str {
         "已关闭"
     }

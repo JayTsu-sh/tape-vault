@@ -98,7 +98,7 @@ pub async fn recover_active_media_tail<'a>(
         .map_err(|error| catalog_error("恢复前查询活动路由", error))?
         .ok_or_else(|| TapeError::NotReady("活动带库不存在".into()))?;
     if !catalog
-        .verify_reloaded_volume(
+        .verify_acquired_drive_volume(
             serial,
             route,
             owner_epoch,
@@ -357,7 +357,7 @@ pub fn reconcile_active_media_on_takeover<'a: 'b, 'b>(
             .map_err(|error| catalog_error("接任查询活动路由", error))?
             .ok_or_else(|| TapeError::NotReady("活动带库不存在".into()))?;
         if !catalog
-            .verify_reloaded_volume(
+            .verify_acquired_drive_volume(
                 serial,
                 route,
                 owner_epoch,

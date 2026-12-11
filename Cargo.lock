@@ -1641,10 +1641,19 @@ dependencies = [
  "sha2",
  "slog",
  "slog-stdlog",
+ "tape-rs-domain",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
  "unicode-width",
+ "uuid",
+]
+
+[[package]]
+name = "tape-rs-domain"
+version = "0.1.0"
+dependencies = [
+ "serde",
  "uuid",
 ]
 

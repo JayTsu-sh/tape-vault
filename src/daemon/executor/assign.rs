@@ -3,7 +3,7 @@ use super::management::changer_snapshot::Snapshot;
 use crate::changer::element::ElementType;
 use crate::error::{Result, TapeError};
 use crate::managed_catalog::{AssignPlan, ManagementRequest};
-use crate::scsi::transport::TapeTransport;
+use crate::scsi::transport::ScsiTransport;
 use crate::tape::commands::TapeDrive;
 
 fn refused(detail: impl Into<String>) -> TapeError {
@@ -11,7 +11,7 @@ fn refused(detail: impl Into<String>) -> TapeError {
         reason: detail.into(),
     }
 }
-pub(super) fn all_partitions_blank(device: &dyn TapeTransport) -> Result<bool> {
+pub(super) fn all_partitions_blank(device: &dyn ScsiTransport) -> Result<bool> {
     let drive = TapeDrive::new(device);
     let mut buffer = vec![0; crate::ltfs::volume::DEFAULT_BLOCK_SIZE as usize];
     for partition in 0..drive.defined_partitions()? {
@@ -27,7 +27,7 @@ pub(super) fn all_partitions_blank(device: &dyn TapeTransport) -> Result<bool> {
     Ok(true)
 }
 pub(in crate::daemon) fn nonforce_empty(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     budget: &crate::ltfs::recovery::RecoveryBudget,
 ) -> Result<bool> {
     match crate::ltfs::volume::probe_format(device)? {
