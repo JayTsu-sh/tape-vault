@@ -413,7 +413,6 @@ impl Worker {
             .await
             .map_err(|_| unavailable("共享 I/E 入库回执超时"))??
         {
-            active.inventory_due = Instant::now();
             return Ok(());
         }
         if self.shared_ie.is_some()

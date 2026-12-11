@@ -615,48 +615,7 @@ impl ManagedCatalog {
                                 {
                                     return Err(CatalogError::Incomplete);
                                 }
-                                if task.first_intake {
-                                    history::record_first_intake(
-                                        &tr,
-                                        ns,
-                                        serial,
-                                        task.request.logical_library,
-                                        task.request.request_id,
-                                        &task.plan,
-                                    )
-                                    .await?;
-                                }
-                                if let Some(export) = task.request.handoff_generation {
-                                    let mut record = read_export(&tr, serial, export)
-                                        .await?
-                                        .ok_or(CatalogError::Incomplete)?;
-                                    if !matches!(
-                                        record.phase,
-                                        SharedExportPhase::AwaitingPickup { .. }
-                                    ) || record.binding.plan.barcode != task.plan.barcode
-                                        || record.binding.plan.destination.address
-                                            != task.plan.source.address
-                                    {
-                                        return Err(CatalogError::OwnerFenced);
-                                    }
-                                    require_reservation(&tr, serial, &record.binding).await?;
-                                    for key in reservation_keys(serial, &record.binding) {
-                                        tr.clear(&key);
-                                    }
-                                    record.phase = SharedExportPhase::Returned {
-                                        operation: task.request.request_id,
-                                    };
-                                    save_export(&tr, serial, &record)?;
-                                } else {
-                                    door::consume_deposit(
-                                        &tr,
-                                        serial,
-                                        task.plan.source.address,
-                                        task.deposit,
-                                        &task.plan.barcode,
-                                    )
-                                    .await?;
-                                }
+                                commit_arrival(&tr, ns, serial, task).await?;
                                 library_observations::commit_changer_inventory_at(
                                     &tr, ns, serial, claim, inventory,
                                 )
@@ -733,4 +692,67 @@ pub(super) fn save(tr: &Transaction, task: &IntakeTask) -> Result<()> {
         write(tr, &gate, task)?;
     }
     write(tr, &task_key(serial, task.request.request_id), task)
+}
+
+mod reconciliation;
+pub(crate) use reconciliation::{InboundPreview, InboundReconciliation};
+
+async fn commit_arrival(tr: &Transaction, ns: Uuid, serial: &str, task: &IntakeTask) -> Result<()> {
+    let home = task.plan.destination.address;
+    let logical = task.request.logical_library;
+    let known = history::verified_home(tr, ns, serial, &task.plan.barcode, logical).await?;
+    if logical_libraries::storage_library_at(tr, ns, serial, home)
+        .await?
+        .is_none_or(|(id, _)| id != logical)
+        || ManagedCatalog::verified_assignment(tr, serial, &task.plan.barcode)
+            .await?
+            .as_ref()
+            .map(TapeAssignment::to_json)
+            != task.assignment
+        || known.is_none() != task.first_intake
+        || known.is_some_and(|(address, map)| address != home || map != task.plan.map)
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
+    if task.first_intake {
+        history::record_first_intake(
+            tr,
+            ns,
+            serial,
+            task.request.logical_library,
+            task.request.request_id,
+            &task.plan,
+        )
+        .await?;
+    }
+    if let Some(export) = task.request.handoff_generation {
+        let mut record = read_export(tr, serial, export)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        if !matches!(record.phase, SharedExportPhase::AwaitingPickup { .. })
+            || record.binding.plan.barcode != task.plan.barcode
+            || record.binding.plan.destination.address != task.plan.source.address
+        {
+            return Err(CatalogError::OwnerFenced);
+        }
+        require_reservation(tr, serial, &record.binding).await?;
+        for key in reservation_keys(serial, &record.binding) {
+            tr.clear(&key);
+        }
+        record.phase = SharedExportPhase::Returned {
+            operation: task.request.request_id,
+        };
+        save_export(tr, serial, &record)?;
+    } else {
+        door::consume_deposit(
+            tr,
+            serial,
+            task.plan.source.address,
+            task.deposit,
+            &task.plan.barcode,
+        )
+        .await?;
+    }
+
+    Ok(())
 }

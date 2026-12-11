@@ -82,7 +82,7 @@ pub(in crate::daemon) fn capture_changer(
             .filter(|row| {
                 matches!(
                     row.element_type,
-                    ElementType::DataTransfer | ElementType::ImportExport
+                    ElementType::Storage | ElementType::DataTransfer | ElementType::ImportExport
                 ) && row.is_data_medium()
                     && row.volume_tag.is_some()
             })

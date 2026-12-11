@@ -196,6 +196,15 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
             counter.fetch_add(1, Ordering::SeqCst);
             assert_eq!(request["principal"], json!(operator));
             assert_eq!(request["management_domain"], json!(domain));
+            if request["action"] == "attest_ie_inbound" {
+                let scope = &request["scopes"][0];
+                let allow = scope["library_serial"] == expected_serial
+                    && scope["plan"]["barcode"] == "T004L8"
+                    && scope["logical_library"] == json!(logical)
+                    && scope["media_identity"].is_string()
+                    && scope["request"]["evidence_id"] == json!(operator);
+                return crate::daemon::http::json_reply(StatusCode::OK,json!({"version":1,"check_id":request["check_id"],"allow":allow}));
+            }
             if request["action"] == "attest_new_ie_medium" {
                 let scope = &request["scopes"][0];
                 assert_eq!(scope["library_serial"], expected_serial);
@@ -1015,6 +1024,67 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let deposit_path = format!("/libraries/{serial}/admin/ie-deposits?management_domain={domain}");
+    // A complete but unexpected insert/remove pair leaves an unowned empty case.
+    let transient = Uuid::new_v4();
+    let (status, receipt) = send("POST", &deposit_path, json!({"request_id":transient})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+    let station = &sim.changer_as(3);
+    let wait_for_open = |id| async move {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if station
+                .ie_door_cycle(id)
+                .unwrap()
+                .is_some_and(|cycle| cycle.open)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    wait_for_open(transient).await;
+    sim.insert_into_ie(SimCartridge::blank("UNOWNED", 1 << 20), 0)
+        .unwrap();
+    sim.remove_from_ie(0).unwrap();
+    sim.set_ie_station_open(false).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let orphan = loop {
+        let (_, view) = query_gateway(&listener, &serial, domain, &[operator]).await;
+        if let Some(id) = view["slots"][0]["case_id"].as_str() {
+            break id.to_owned();
+        }
+        assert!(Instant::now() < deadline, "{view}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let inspect = format!(
+        "/libraries/{serial}/admin/ie-reconciliations/{orphan}/removals?management_domain={domain}"
+    );
+    let inspection = Uuid::new_v4();
+    let (status, receipt) = send("POST", &inspect, json!({"request_id":inspection})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+    wait_for_open(inspection).await;
+    sim.set_ie_station_open(false).unwrap();
+    let receipt_url = format!(
+        "{}?management_domain={domain}",
+        receipt["status_url"].as_str().unwrap()
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, state) = send("GET", &receipt_url, Value::Null).await;
+        if state["result"] == "removed_pending_verification" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{state}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let verify = format!("/libraries/{serial}/admin/ie-reconciliations?management_domain={domain}");
+    let request = json!({"request_id":Uuid::new_v4(),"case_id":orphan,"original_generation":orphan,"removal_id":inspection,"address":101});
+    let (status, receipt) = send("POST", &verify, request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["status"], "unclaimed_slot_empty");
+    assert_eq!(send("POST", &verify, request).await.1, receipt);
+
     let (status, deposit) = send("POST", &deposit_path, json!({"request_id":Uuid::new_v4()})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{deposit}");
     let deadline = Instant::now() + Duration::from_secs(5);

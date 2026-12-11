@@ -179,6 +179,8 @@ struct Quarantine {
     removal_proof: Option<RemovalProof>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pickup_command: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inspected_empty: Option<[u8; 24]>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -226,6 +228,7 @@ pub(super) async fn isolate(
             removal: None,
             removal_proof: None,
             pickup_command: None,
+            inspected_empty: None,
         },
     )?;
     write(tr, &case_key(serial, case), &address)?;
@@ -312,9 +315,15 @@ async fn plan(
         let barcode = inventory
             .slots
             .get(&address)
-            .and_then(|value| value.clone())
+            .cloned()
             .ok_or(CatalogError::Incomplete)?;
-        (known.address, Some(barcode), None)
+        if barcode.is_none()
+            && (export_at_address(tr, serial, address).await?.is_some()
+                || deposit_at(tr, serial, address).await?.is_some())
+        {
+            return Err(CatalogError::Invalid("已有交接或放入的空槽缺少原取走证明"));
+        }
+        (known.address, barcode, None)
     } else if let Some(export) = request.export {
         let record = read_export(tr, serial, export)
             .await?
@@ -597,7 +606,25 @@ impl ManagedCatalog {
                                     && current.and_then(|row| row["barcode"].as_str())
                                         == task.barcode.as_deref() =>
                                 {
-                                    "unchanged"
+                                    if let Some(case) =
+                                        task.request.case.filter(|_| current.is_none())
+                                    {
+                                        let key = quarantine_key(serial, task.target);
+                                        let mut record = read::<Quarantine>(&tr, &key)
+                                            .await?
+                                            .filter(|record| {
+                                                record.case == case && record.removal.is_none()
+                                            })
+                                            .ok_or(CatalogError::OwnerFenced)?;
+                                        record.inspected_empty =
+                                            Some(placement.ok_or(CatalogError::Incomplete)?);
+                                        record.removal = Some(task.request.request_id);
+                                        write(&tr, &key, &record)?;
+                                        next.phase = DoorPhase::NeedsReconciliation;
+                                        "removed_pending_verification"
+                                    } else {
+                                        "unchanged"
+                                    }
                                 }
                                 [change]
                                     if cycle.evidence_complete
@@ -870,14 +897,17 @@ impl ManagedCatalog {
                         {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        let proof = quarantine
-                            .removal_proof
-                            .ok_or(CatalogError::Invalid("原门周期没有设备实物身份凭证"))?;
+                        let proof = quarantine.removal_proof;
+                        let empty_generation = proof
+                            .as_ref()
+                            .map(|p| p.empty_generation)
+                            .or(quarantine.inspected_empty)
+                            .ok_or(CatalogError::Invalid("原门周期没有空槽代次证明"))?;
                         if library_observations::current_ie_generation_at(
                             &tr, ns, serial, address, None,
                         )
                         .await?
-                            != Some(proof.empty_generation)
+                            != Some(empty_generation)
                         {
                             return Err(CatalogError::Invalid(
                                 "原取空后的在位代次未由当前机械手确认",
@@ -886,6 +916,7 @@ impl ManagedCatalog {
                         let status = if let Some(mut export) =
                             export_at_address(&tr, serial, address).await?
                         {
+                            let proof = proof.ok_or(CatalogError::Incomplete)?;
                             if export.binding.namespace != ns
                                 || export.binding.operation != request.original_generation
                                 || export.binding.layout != quarantine.layout
@@ -906,9 +937,9 @@ impl ManagedCatalog {
                             };
                             save_export(&tr, serial, &export)?;
                             "picked_up"
-                        } else {
-                            let deposit = deposit_at(&tr, serial, address)
-                                .await?
+                        } else if let Some(deposit) = deposit_at(&tr, serial, address).await? {
+                            let proof = proof.ok_or(CatalogError::Incomplete)?;
+                            let deposit = Some(deposit)
                                 .filter(|deposit| {
                                     deposit.quarantined
                                         && deposit.generation == request.original_generation
@@ -925,6 +956,12 @@ impl ManagedCatalog {
                             )
                             .await?;
                             "deposit_removed"
+                        } else if request.original_generation == request.case_id
+                            && quarantine.pickup_command.is_none()
+                        {
+                            "unclaimed_slot_empty"
+                        } else {
+                            return Err(CatalogError::Invalid("无原交接的隔离槽须提供原核对 ID"));
                         };
                         tr.clear(&key);
                         tr.clear(&case_key(serial, request.case_id));

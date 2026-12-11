@@ -30,7 +30,9 @@ pub(in crate::managed_catalog::control) use shared_handoff::{
 };
 mod intake;
 pub(in crate::managed_catalog::control) use intake::intake_gate_at;
-pub(crate) use intake::{IntakePhase, IntakeProof, IntakeRequest};
+pub(crate) use intake::{
+    InboundPreview, InboundReconciliation, IntakePhase, IntakeProof, IntakeRequest,
+};
 mod layout;
 pub(crate) use layout::SharedIeLayoutIntent;
 

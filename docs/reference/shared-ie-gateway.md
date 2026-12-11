@@ -58,7 +58,7 @@
 
 - `POST /admin/move-batches/prepare` 接收 `management_domain`、`request_id`、`barcodes`、`location`、可选 `library` 和可选 `pool`。支持从存储槽准备 `ieslot` 出库，也支持 `homeslot` 从驱动器归槽或从共享槽收回原交接。驱动器归槽凭证绑定原装载代次、驱动器和可信 home。介质离开后重新装载，即使条码相同，旧凭证也会以 `original_drive_mount_ended` 结清。每批最多 32 项。响应包含稳定的 `batch_id`、按原顺序返回的 `item_id` 和 `source_proofs`。客户端在提交前保存这些字段与原请求。凭证有效期为 300 秒。
 - `POST /admin/move-batches` 携带原请求及 `source_proofs` 受理。HTTP 202 返回持久批次及各盘独立状态。等槽期限为 900 秒，每个物理库最多保留 100 个等待项。相同请求重放查询原批次，改参或改凭证返回 409。
-- `GET /admin/move-batches/{batch_id}?management_domain={uuid}` 查询原批次。在路径追加 `/items/{item_id}` 查询单项。以 POST 调用相同路径的 `/cancel` 子路径取消仍在等待的项。取消和提交机械意图竞争同一 FDB 记录。
+- `GET /admin/move-batches/{batch_id}?management_domain={uuid}` 查询原批次。在路径追加 `/items/{item_id}` 查询单项。以 POST 调用相同路径的 `/cancel` 子路径取消仍在等待的项。取消和提交机械意图竞争同一 FDB 记录。锁站阶段接受取消后，状态仍为 `dispatching`，原因是 `cancel_requested`。原执行者不能再提交 MOVE。必要时先进入 `unlocking`，确认原锁已释放后才返回 `cancelled`。
 - 受理及发令用 `move`，查询用 `query_move`，取消同时要求 `query_move` 和 `cancel_move`。授权服务根据已经解析的物理库及逻辑库核权。批次状态显示等待、执行、结果未知和解锁。出库成功保留原共享槽占用。
 
 CLI 的 `--management-domain UUID` 选择认证批次接口，`-e` 使用部署的认证网关。用 `tape move BARCODE -l LIBRARY -L ieslot --request FILE` 准备并保存原回执，加入 `--async` 可在持久受理后返回。带原请求文件的重试沿用原批次。查询和取消分别使用 `task show BATCH_ID` 和 `task cancel BATCH_ID`，可附 `--item ITEM_ID`。Rust SDK 使用 `FdbClient` 的同名批次方法和 `PreparedMoveBatch` 保存原准备回执。
@@ -74,13 +74,26 @@ CLI 的 `--management-domain UUID` 选择认证批次接口，`-e` 使用部署�
 
 CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape intake`，指定 `--management-domain`、认证网关和原 `--request FILE`。首次提交入库使用 `-l UUID --physical-library SERIAL --deposit-generation UUID`。SDK 的 `request_intake` 最后一个参数为该放入代次。原文件缺少代次时须先查原操作，确认未受理并重新核实实物后才能创建新请求。已有共享槽交接可用 `tape move -L homeslot` 走批次，或附 `--handoff-generation` 固定单盘原交接。
 
+首次入库还需要授权服务处理 `attest_new_ie_medium`。受理前和锁站后各查一次，唯一的 scope 包含 `library_serial`、`logical_library`、`request_id`、`barcode`、`deposit_generation` 和 `media_identity`。仅当独立的发放和交接记录能证明该实物的标签来源、发放范围内标签未复用、无其他历史归属或换标争议时才允许。FDB 记录实物 UUID 与物理库、条码的双向绑定。遇到冲突时停止，不自动改绑。授权服务必须先支持此动作。
+
+门周期处于 `issued` 但查不到事件时，服务不会补发开门。支持撤销的控制器须在原门代次未变时原子阻止迟到开门，并证明原操作未执行。核实后返回 `refused` 和 `door_not_opened`。缺少证明时保留原操作与占用。
+
 ## 人工结清
+
+### 入库或共享收回的 MOVE 回执丢失
+
+调用 `POST /libraries/{serial}/admin/ie-reconciliations?management_domain={uuid}`。正文包含新核对 `request_id`、原入向任务 `operation`、原放入或交接代次 `original_generation`、原 MOVE 的 `command`、独立证明 `evidence_id` 和 `outcome`。支持 `inbound_arrived` 与 `inbound_not_executed`。
+
+管理员须有 `reconcile_shared_ie` 权限。服务另以 `attest_ie_inbound` 查询独立控制器证据。单个 scope 包含 `request`、`library_serial`、`namespace`、`layout`、`logical_library`、`original_owner`、`changer`、`observed_at`、`media_identity`、`placement`、`plan` 和 `lock`。只有确认原发令者已隔离、原命令终止、原站锁已安全释放且无迟到副作用，才允许结清。到位要求原实物在原目标且源空。未执行要求独立未执行证明、原槽实物连续在位且目标空。服务提交前再次比较完整证据，按原任务保存成功或拒绝回执，不补发 MOVE。证据不可用时保持原任务待核对。
+
 
 ### 受控取空后的原交接
 
 调用 `POST /libraries/{serial}/admin/ie-reconciliations?management_domain={uuid}`。正文包含 `request_id`、`case_id`、`address`、`original_generation` 和 `removal_id`。其中 `removal_id` 是受控取空返回的 `door_id`。授权动作是 `reconcile_shared_ie`，范围是整个物理库。
 
 仅当原门日志证明取出的是原交接或放入的实物，且当前机械手盘点确认同一空槽代次时，服务才结清并释放原预约。响应中的 `status` 为 `picked_up` 或 `deposit_removed`。同一操作者携带相同原参数重放可取得原回执。设备证据缺失、同码换带、重放改参或空槽代次改变时保留原占用。
+
+无交接、无放入记录的隔离槽也可申请受控取空。空槽须完成一次无变化的受控门周期，再用 `case_id` 作为 `original_generation` 提交核对。当前空槽代次匹配时返回 `unclaimed_slot_empty`。该入口不能解除已有交接或放入预约。
 
 相邻槽开门导致原交接隔离时，使用 `POST /libraries/{serial}/admin/ie-reconciliations/{case_id}/restore-pickup?management_domain={uuid}`，正文包含 `request_id` 和 `original_generation`。只有当前设备的逐槽代次仍能证明介质在原槽连续在位时才恢复 `awaiting_pickup`。整库交还造成的隔离及已开始受控取空的案件继续保留原隔离。
 

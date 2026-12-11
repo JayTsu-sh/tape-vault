@@ -40,7 +40,8 @@ impl Worker {
                         && target.element_type == ElementType::ImportExport
                         && current == task.barcode.as_deref()
                         && if task.request.case.is_some() {
-                            target.full && target.export_enabled == Some(true)
+                            target.full == task.barcode.is_some()
+                                && target.export_enabled == Some(true)
                         } else if let Some(generation) = task.target_generation {
                             target.export_enabled == Some(true)
                                 && target.is_data_medium()

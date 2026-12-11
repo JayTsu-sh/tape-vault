@@ -183,3 +183,35 @@ impl FdbClient {
         Ok(receipt)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::fdb::tests::{response, server};
+
+    #[test]
+    fn intake_retries_pin_the_deposit_and_verify_the_receipt() {
+        let domain = Uuid::new_v4();
+        let request = Uuid::new_v4();
+        let logical = Uuid::new_v4();
+        let generation = Uuid::new_v4();
+        for returned in [Uuid::new_v4(), generation] {
+            let receipt = json!({"operation":request,"deposit_generation":returned});
+            let (endpoint, listener) = server(response(202, &receipt.to_string()), Duration::ZERO);
+            let result = FdbClient::new([endpoint])
+                .unwrap()
+                .request_intake(domain, "SERIAL", "T001L8", logical, request, generation);
+            let wire = String::from_utf8(listener.join().unwrap()).unwrap();
+            let (_, body) = wire.split_once("\r\n\r\n").unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(body).unwrap(),
+                json!({"logical_library":logical,"request_id":request,"deposit_generation":generation})
+            );
+            if returned == generation {
+                assert_eq!(result.unwrap(), receipt);
+            } else {
+                assert!(matches!(result, Err(ClientError::Verification(_))));
+            }
+        }
+    }
+}

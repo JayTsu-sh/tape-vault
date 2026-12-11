@@ -128,6 +128,8 @@ struct ElementSample {
     drive_media: BTreeMap<u16, Uuid>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ie_media: BTreeMap<u16, Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    storage_media: BTreeMap<u16, Uuid>,
 }
 
 async fn element_sample_at(
@@ -659,6 +661,7 @@ pub(super) fn write_element_placements_at(
             map: serde_json::from_value(map.clone()).expect("validated map"),
             drive_media: media(4),
             ie_media: media(3),
+            storage_media: media(2),
         };
         tr.set(
             &element_sample_key(ns, serial),
@@ -977,6 +980,50 @@ pub(super) async fn export_pickup_inventory_at(
         placement,
         medium,
     })
+}
+
+pub(super) async fn inbound_inventory_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    plan: &crate::managed_catalog::MovePlan,
+    identity: Uuid,
+    arrived: bool,
+) -> Result<(DeviceClaim, String, [u8; 24])> {
+    let (claim, inventory) = current_changer_inventory_at(tr, ns, serial)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let observed = inventory.observation;
+    let sample = element_sample_at(tr, ns, serial, &observed.observed_at)
+        .await?
+        .filter(|s| s.map == plan.map)
+        .ok_or(CatalogError::Incomplete)?;
+    let source = plan.source.address;
+    let home = plan.destination.address;
+    let (address, empty, kind, media) = if arrived {
+        (home, source, 2, sample.storage_media)
+    } else {
+        (source, home, 3, sample.ie_media)
+    };
+    if media.get(&address) != Some(&identity)
+        || observed.volumes.iter().any(|row| {
+            row.address == empty
+                || row.element_type == 1
+                || (row.barcode == plan.barcode && row.address != address)
+        })
+        || !observed.volumes.iter().any(|row| {
+            row.address == address
+                && row.barcode == plan.barcode
+                && row.element_type == kind
+                && matches!(row.medium_type, Some(1 | 4))
+        })
+    {
+        return Err(CatalogError::Invalid("入向核对的实物、原位置或目标不符"));
+    }
+    let placement = placement_generation_at(tr, ns, serial, address, &observed.observed_at)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    Ok((claim, observed.observed_at, placement))
 }
 
 pub(super) struct IeInventory {

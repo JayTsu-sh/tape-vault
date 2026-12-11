@@ -674,12 +674,15 @@ async fn reconcile_removal(
     else {
         return error(StatusCode::BAD_REQUEST, "invalid_ie_reconciliation");
     };
-    use crate::managed_catalog::{ExportPickupPreview, ExportPickupReconciliation};
+    use crate::managed_catalog::{
+        ExportPickupPreview, ExportPickupReconciliation, InboundPreview, InboundReconciliation,
+    };
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Reconciliation {
         Removal(RemovalReconciliation),
         UnconfirmedExport(ExportPickupReconciliation),
+        Inbound(InboundReconciliation),
     }
     let Ok(input) = serde_json::from_slice::<Reconciliation>(&bytes) else {
         return error(StatusCode::BAD_REQUEST, "invalid_ie_reconciliation");
@@ -692,6 +695,32 @@ async fn reconcile_removal(
     let domain = ctx.config.management_domain;
     let input = match input {
         Reconciliation::Removal(input) => input,
+        Reconciliation::Inbound(input) => {
+            let evidence = match ctx
+                .catalog
+                .preview_inbound_reconciliation(domain, principal, &serial, route, &input)
+                .await
+            {
+                Ok(InboundPreview::Settled(receipt)) => {
+                    return super::json_reply(StatusCode::OK, receipt);
+                }
+                Ok(InboundPreview::Pending(evidence)) => evidence,
+                Err(failure) => return door_error(failure),
+            };
+            if let Err((status, code)) =
+                authorize_scopes(&ctx.config, principal, "attest_ie_inbound", &[&*evidence]).await
+            {
+                return error(status, code);
+            }
+            return match ctx
+                .catalog
+                .settle_inbound_reconciliation(domain, principal, route, &evidence)
+                .await
+            {
+                Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
+                Err(failure) => door_error(failure),
+            };
+        }
         Reconciliation::UnconfirmedExport(input) => {
             let evidence = match ctx
                 .catalog

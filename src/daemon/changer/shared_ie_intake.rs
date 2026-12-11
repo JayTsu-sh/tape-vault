@@ -8,7 +8,7 @@ use uuid::Uuid;
 impl Worker {
     pub(super) async fn poll_ie_intake(
         &self,
-        active: &Active,
+        active: &mut Active,
         permit: &Permission,
     ) -> Result<bool> {
         let Some(config) = self.shared_ie.as_ref() else {
@@ -158,6 +158,10 @@ impl Worker {
                         .await
                         .map_err(catalog)?;
                 }
+            }
+            IntakePhase::Moving { .. } => {
+                // No reliable lock continuity. Only refresh evidence for reconciliation.
+                self.refresh_inventory(active, permit).await?;
             }
             _ => {}
         }
