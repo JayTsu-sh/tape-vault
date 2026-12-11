@@ -88,21 +88,43 @@ pub(super) async fn fence_reload(
             }
             (operation, true, None)
         }
-        DeviceReload::Issued(operation, original) if original == claim => (operation, false, None),
-        DeviceReload::Issued(operation, original)
-            if original.node != claim.node
-                && original.round < claim.round
-                && own_key(
-                    &reservation::read_handoff_status(device)?,
-                    original.reservation(),
-                ) =>
-        {
-            (operation, true, Some(original))
-        }
-        DeviceReload::Issued(_, _) => {
-            return Err(TapeError::NotReady(
-                "设备加载保留原结果未知发令，等待核验".into(),
-            ));
+        DeviceReload::Issued {
+            operation,
+            claim: original,
+            ..
+        } if original == claim => (operation, false, None),
+        DeviceReload::Issued {
+            operation,
+            claim: original,
+            predecessor,
+        } => {
+            let observed = reservation::read_handoff_status(device)?;
+            let known_holder = [Some(original), predecessor]
+                .into_iter()
+                .flatten()
+                .find(|holder| own_key(&observed, holder.reservation()));
+            let takeover = known_holder.filter(|holder| {
+                original.round < claim.round
+                    && original.node != claim.node
+                    && holder.node != claim.node
+            });
+            if let Some(holder) = takeover {
+                (operation, true, Some((original, holder)))
+            } else {
+                let reason = "原设备加载未结清，须核对原 PR 或执行离线加载恢复";
+                catalog
+                    .block_drive_reload(
+                        &control.serial,
+                        control.route,
+                        serial,
+                        operation,
+                        Some(original),
+                        reason,
+                    )
+                    .await
+                    .map_err(self::catalog)?;
+                return Err(TapeError::NotReady(reason.into()));
+            }
         }
     };
     if fresh
@@ -133,8 +155,8 @@ pub(super) async fn fence_reload(
     let checked = super::executor::fdb_operation_guard::Guard::new(device, require);
     let attempt = match (fresh, prior) {
         (true, None) => reservation::reserve_for_reload(&checked, key),
-        (true, Some(original)) => {
-            reservation::fence_expected(&checked, key, Some(original.reservation())).and_then(
+        (true, Some((_, holder))) => {
+            reservation::fence_expected(&checked, key, Some(holder.reservation())).and_then(
                 |outcome| match outcome {
                     reservation::FenceOutcome::Fenced { .. } => Ok(()),
                     _ => Err(TapeError::NotReady("设备原加载预留未完成接续".into())),

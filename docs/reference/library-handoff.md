@@ -34,8 +34,8 @@ ltfsctl -e "$ENDPOINT" -l "$LIBRARY" library handoff-status \
 | `releasing` | 交还尚未取得成功回执。空预留观察不能证明其他节点的命令已经结束；结果未知时不得将设备交给外部应用。 |
 | `released` | 设备已交还，集群继续保留目录，停止普通设备接管。 |
 | `loading` | 正在重新取得设备并核对库存。 |
-| `blocked` | 加载暂停，原因见 `detail`。`attempt_key` 为空时，排除原因后可以使用同一加载操作 UUID 重试。保留 `attempt_key` 表示原设备命令尚未结清，须现场核实。 |
-| `online` | 已发布新库存，新的执行轮次已恢复服务。 |
+| `blocked` | 加载暂停，`detail` 记录设备和原因。设备已发令时，诊断同时列出原 PR 键。`attempt_key` 记录已核验的机械手轮次，不能用它判断其他设备是否已发令。 |
+| `online` | 原加载操作的逐设备 PR 和新库存已经核验并发布。设备当前可用性仍取决于各自的多数派许可和 PR。 |
 | `failed` | 交还健康检查失败，原因见 `detail`。 |
 
 请求超时后用原 UUID 查询。FDB 的库、池、文件、副本、物理位置引用及历史任务保留。库存重扫可以更新槽位观测。重新加载后执行正常卷访问时须核对实际 LTFS 身份，外部修改过的受管卷需要显式校验或导入。
@@ -50,6 +50,16 @@ ltfsd --id "$NODE" --listen "$RAFT_LISTEN" \
   --data-dir "$DATA_DIR" --libraries-config "$LIBRARIES" --fdb-cluster-file "$FDB" \
   --verify-library-release-offline "$LIBRARY" \
   --handoff-namespace "$NAMESPACE" --verify-release-operation "$RELEASE"
+```
+
+加载遇到部分注册或无法核验原 PR 时，保留原加载 UUID。所有成员及外部访问停止、原设备命令排空，并使用各原注册发起方确认设备注册和预留均已清理后，可以离线重开原加载。核验只读设备。任何预留、注册、设备范围变化或操作 UUID 不符都会拒绝提交。
+
+```sh
+ltfsd --id "$NODE" --listen "$RAFT_LISTEN" \
+  --peer "$PEER1" --peer "$PEER2" --peer "$PEER3" \
+  --data-dir "$DATA_DIR" --libraries-config "$LIBRARIES" --fdb-cluster-file "$FDB" \
+  --verify-library-acquire-offline "$LIBRARY" --handoff-namespace "$NAMESPACE" \
+  --verify-acquire-operation "$RELOAD" --confirm-acquire-commands-drained
 ```
 
 ## 逐驱动器设备管理

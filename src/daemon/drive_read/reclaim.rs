@@ -10,6 +10,22 @@ pub struct BorrowedReclaimDrive {
     release: Arc<AtomicBool>,
 }
 
+#[cfg(test)]
+impl BorrowedReclaimDrive {
+    pub(in crate::daemon) fn simulated(
+        device: Box<dyn TapeTransport + Send>,
+        permission: Arc<Permission>,
+        claim: DriveReadClaim,
+    ) -> Self {
+        Self {
+            device: GuardedTransport::new(device, permission.clone(), claim.round),
+            permission,
+            claim,
+            release: Arc::new(AtomicBool::new(true)),
+        }
+    }
+}
+
 impl TapeTransport for BorrowedReclaimDrive {
     fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<crate::scsi::device::ScsiResult> {
         self.device.execute_no_data(cdb, timeout)

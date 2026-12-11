@@ -197,6 +197,72 @@ fn native_replica_resumes_from_committed_member_on_single_drive() {
     run_replica_writes(true, true);
 }
 
+fn assert_fuse_remount_recovers_archive(
+    root: &std::path::Path,
+    pool: Uuid,
+    fault_address: std::net::SocketAddr,
+    address: std::net::SocketAddr,
+    writes: &Writes,
+) {
+    use crate::tapefs::{ROOT_INO, ReplicatedBackend, TapeFs};
+
+    const NAME: &str = "fuse-lost-reply";
+    const PATH: &str = "/fuse-lost-reply";
+    let journal = root.join("fuse-journal");
+    let mount = |address: std::net::SocketAddr, cache| {
+        let client = FdbClient::new([address.to_string()])
+            .unwrap()
+            .with_timeouts(Duration::ZERO, Duration::from_secs(30));
+        let backend = ReplicatedBackend::new(client, pool, Some(&journal)).unwrap();
+        TapeFs::new(backend, root.join(cache)).unwrap()
+    };
+    let before = writes.serial.lock().unwrap().len();
+    let fs = mount(fault_address, "fuse-cache-before");
+    let (_, handle) = fs.create(ROOT_INO, NAME, true).unwrap();
+    assert_eq!(
+        fs.write(handle, 0, SINGLE_DRIVE).unwrap() as usize,
+        SINGLE_DRIVE.len()
+    );
+    assert!(fs.flush(handle).is_err(), "FUSE 收到了应被拦截的提交回执");
+    drop(fs);
+
+    let entries = std::fs::read_dir(&journal)
+        .unwrap()
+        .collect::<std::io::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    let saved = entries[0].path();
+    let operation = Uuid::parse_str(entries[0].file_name().to_str().unwrap()).unwrap();
+    let request = std::fs::read(saved.join("request.json")).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&request).unwrap();
+    assert_eq!(record["pool"], json!(pool));
+    assert_eq!(record["input"]["operation"], json!(operation));
+    assert_eq!(record["input"]["path"], PATH);
+    assert_eq!(std::fs::read(saved.join("payload")).unwrap(), SINGLE_DRIVE);
+    assert!(!saved.join("committed").exists());
+
+    let observer = FdbClient::new([address.to_string()]).unwrap();
+    let receipt = observer.replicated_archive_status(pool, operation).unwrap();
+    assert_eq!(receipt["status"], "committed");
+    assert_eq!(receipt["path"], PATH);
+    assert_eq!(receipt["file_version"], 1);
+    assert_eq!(writes.serial.lock().unwrap().len(), before + 2);
+
+    let fs = mount(address, "fuse-cache-after");
+    assert_eq!(std::fs::read(saved.join("request.json")).unwrap(), request);
+    assert!(saved.join("committed").is_file());
+    assert!(!saved.join("payload").exists());
+    assert_eq!(
+        observer.replicated_archive_status(pool, operation).unwrap(),
+        receipt
+    );
+    let file = fs.lookup(ROOT_INO, NAME).unwrap();
+    let handle = fs.open(file.ino, nix::libc::O_RDONLY).unwrap();
+    assert_eq!(fs.read(handle, 0, 4096).unwrap(), SINGLE_DRIVE);
+    fs.release(handle);
+    assert_eq!(writes.serial.lock().unwrap().len(), before + 2);
+}
+
 fn run_replica_writes(single: bool, native: bool) {
     let _ = env_logger::builder().is_test(true).try_init();
     let _network = unsafe { foundationdb::boot() };
@@ -660,6 +726,25 @@ fn run_replica_writes(single: bool, native: bool) {
         } else {
             (router(handles.clone(), true, Default::default()), None)
         };
+        let fault_app = native.then(|| {
+            app.clone().layer(axum::middleware::from_fn(
+                |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                    use axum::response::IntoResponse;
+
+                    let archive = req.uri().path().contains("/archives/");
+                    let read_status = req.method() == "GET";
+                    let upload = req.method() == "PUT";
+                    let response = next.run(req).await;
+                    // The final member has committed. Withhold both its
+                    // successful reply and the client's status fallback.
+                    if archive && (read_status || upload && response.status() == 200) {
+                        axum::http::StatusCode::GATEWAY_TIMEOUT.into_response()
+                    } else {
+                        response
+                    }
+                },
+            ))
+        });
         let (address, server) = start_http(app);
         let imported = rt
             .block_on(catalog.replica_file(pool, "/imported", &routes))
@@ -814,6 +899,9 @@ fn run_replica_writes(single: bool, native: bool) {
             let reread = rt.block_on(s3_request(address, "GET", &path, None, b""));
             assert_eq!(reread.0, 200);
             assert_eq!(reread.2, SINGLE_DRIVE);
+            let (fault_address, fault_server) = start_http(fault_app.unwrap());
+            assert_fuse_remount_recovers_archive(&root, pool, fault_address, address, &writes);
+            fault_server.abort();
             let policy = crate::managed_catalog::ManagementRequest::parse(json!({
                 "version":1,"library":serial,"namespace":ns,"operation":Uuid::new_v4(),
                 "epoch":window.accepting,"change":{
@@ -853,7 +941,14 @@ fn run_replica_writes(single: bool, native: bool) {
             ));
             assert_eq!(result.0, 200, "{}", String::from_utf8_lossy(&result.2));
         }
-        assert_eq!(writes.serial.lock().unwrap().as_slice(), &[0, 0]);
+        assert_eq!(
+            writes.serial.lock().unwrap().as_slice(),
+            if native {
+                &[0, 0, 0, 0][..]
+            } else {
+                &[0, 0][..]
+            }
+        );
         let receipt = client.replicated_archive_status(pool, serial_op).unwrap();
         assert_eq!(receipt["status"], "committed");
         for (index, member) in receipt["members"].as_array().unwrap().iter().enumerate() {

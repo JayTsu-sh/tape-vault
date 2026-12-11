@@ -152,7 +152,15 @@ impl Worker {
             }
         }
         Snapshot::enabled(fresh.at(plan.source.address)?, true)?;
-        let mut robot = MediumChanger::new(&active.device);
+        let checked =
+            super::super::executor::fdb_operation_guard::Guard::new(&active.device, || {
+                reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+                futures_executor::block_on(
+                    catalog.require_changer_move_command(serial, route, claim, request, command),
+                )
+                .map_err(super::catalog)
+            });
+        let mut robot = MediumChanger::new(&checked);
         if robot.load_address_map()? != &plan.map {
             self.note_move_failure(
                 active,
@@ -163,7 +171,6 @@ impl Worker {
             .await?;
             return Ok(true);
         }
-        reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
         active.moves.command = None;
         log::info!("机械手执行搬带任务 {operation}，条码 {}", plan.barcode);
         if let Err(error) = robot.move_medium_once(plan.source.address, plan.destination.address) {

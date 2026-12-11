@@ -1,6 +1,5 @@
 //! Reload keeps the original release and every device's separately issued claim.
 use super::*;
-use crate::scsi::reservation::ReservationKey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Step {
@@ -23,7 +22,11 @@ struct Reload {
 
 pub(crate) enum DeviceReload {
     Waiting(Uuid),
-    Issued(Uuid, DriveReadClaim),
+    Issued {
+        operation: Uuid,
+        claim: DriveReadClaim,
+        predecessor: Option<DriveReadClaim>,
+    },
 }
 
 fn key(ns: Uuid, serial: &str) -> Vec<u8> {
@@ -117,9 +120,15 @@ impl ManagedCatalog {
                             if existing.phase == LibraryHandoffPhase::Blocked
                                 && read_at(&tr, ns, serial, None).await?.as_ref() == Some(&existing)
                             {
-                                current(&tr, &existing).await?;
+                                let reload = current(&tr, &existing).await?;
                                 existing.phase = LibraryHandoffPhase::Loading;
-                                existing.detail = None;
+                                if !reload
+                                    .devices
+                                    .values()
+                                    .any(|step| matches!(step, Step::Issued { .. }))
+                                {
+                                    existing.detail = None;
+                                }
                                 save(&tr, &existing);
                             }
                             return Ok(existing);
@@ -162,6 +171,55 @@ impl ManagedCatalog {
             .await?
     }
 
+    pub(crate) async fn reset_offline_drive_reload(
+        &self,
+        route: ActiveLibraryRoute,
+        expected: &LibraryHandoff,
+        empty_devices: &[String],
+    ) -> Result<LibraryHandoff> {
+        let serial = &expected.library_serial;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        let mut row = read_at(&tr, ns, serial, None)
+                            .await?
+                            .filter(|row| {
+                                row.operation == expected.operation
+                                    && row.release == expected.release
+                                    && matches!(
+                                        row.phase,
+                                        LibraryHandoffPhase::Loading | LibraryHandoffPhase::Blocked
+                                    )
+                            })
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        if row.devices != empty_devices
+                            || activation_at(&tr, ns, serial).await?.devices != empty_devices
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        require_drained_at(&tr, ns, serial).await?;
+                        let mut reload = current(&tr, &row).await?;
+                        for step in reload.devices.values_mut() {
+                            *step = Step::Waiting;
+                        }
+                        row.phase = LibraryHandoffPhase::Loading;
+                        row.owner_epoch =
+                            crate::scsi::reservation::ReservationKey(row.release_key).round();
+                        row.attempt_key = None;
+                        row.detail = None;
+                        write(&tr, &key(ns, serial), &reload)?;
+                        save(&tr, &row);
+                        Ok(row)
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
     pub(crate) async fn drive_reload_work(
         &self,
         serial: &str,
@@ -183,9 +241,16 @@ impl ManagedCatalog {
             Some(Step::Waiting) if row.phase == LibraryHandoffPhase::Loading => {
                 Ok(Some(DeviceReload::Waiting(row.operation)))
             }
-            Some(Step::Issued { claim, .. } | Step::Verified(claim)) => {
-                Ok(Some(DeviceReload::Issued(row.operation, *claim)))
-            }
+            Some(Step::Issued { claim, prior, .. }) => Ok(Some(DeviceReload::Issued {
+                operation: row.operation,
+                claim: *claim,
+                predecessor: *prior,
+            })),
+            Some(Step::Verified(claim)) => Ok(Some(DeviceReload::Issued {
+                operation: row.operation,
+                claim: *claim,
+                predecessor: None,
+            })),
             _ => Err(CatalogError::OwnerFenced),
         }
     }
@@ -197,13 +262,17 @@ impl ManagedCatalog {
         device: &str,
         operation: Uuid,
         claim: DriveReadClaim,
-        prior: Option<DriveReadClaim>,
+        takeover: Option<(DriveReadClaim, DriveReadClaim)>,
     ) -> Result<bool> {
         claim.validate()?;
-        if prior
-            .is_some_and(|previous| previous.node == claim.node || previous.round >= claim.round)
-        {
-            return Err(CatalogError::OwnerFenced);
+        if let Some((previous, holder)) = takeover {
+            if previous.round >= claim.round
+                || previous.node == claim.node
+                || holder.node == claim.node
+                || holder.round > previous.round
+            {
+                return Err(CatalogError::OwnerFenced);
+            }
         }
         let ticket = Uuid::new_v4();
         self.db
@@ -215,7 +284,9 @@ impl ManagedCatalog {
                             .await?
                             .filter(|row| {
                                 row.operation == operation
-                                    && row.phase == LibraryHandoffPhase::Loading
+                                    && (row.phase == LibraryHandoffPhase::Loading
+                                        || (takeover.is_some()
+                                            && row.phase == LibraryHandoffPhase::Blocked))
                             })
                             .ok_or(CatalogError::OwnerFenced)?;
                         require_new_round(&tr, ns, serial, device, claim).await?;
@@ -227,14 +298,19 @@ impl ManagedCatalog {
                         let proposed = Step::Issued {
                             claim,
                             ticket,
-                            prior,
+                            prior: takeover.map(|(_, holder)| holder),
                         };
                         if *state == proposed {
                             return Ok(true);
                         }
-                        let available = match (*state, prior) {
+                        let available = match (*state, takeover) {
                             (Step::Waiting, None) => true,
-                            (Step::Issued { claim, .. }, Some(original)) => claim == original,
+                            (Step::Issued { claim, prior, .. }, Some((original, holder))) => {
+                                claim == original && (holder == claim || prior == Some(holder))
+                            }
+                            (Step::Verified(claim), Some((original, holder))) => {
+                                claim == original && holder == claim
+                            }
                             _ => false,
                         };
                         if !available {
@@ -278,16 +354,24 @@ impl ManagedCatalog {
                         let saved = current(&tr, &row).await?;
                         let matches = match (saved.devices.get(device), issued) {
                             (Some(Step::Waiting), None) => true,
-                            (Some(Step::Issued { claim, .. }), Some(expected)) => {
-                                *claim == expected
-                            }
+                            (
+                                Some(Step::Issued { claim, .. } | Step::Verified(claim)),
+                                Some(expected),
+                            ) => *claim == expected,
                             _ => false,
                         };
                         if !matches {
                             return Err(CatalogError::OwnerFenced);
                         }
                         row.phase = LibraryHandoffPhase::Blocked;
-                        let detail = format!("设备 {device}：{reason}");
+                        let detail = if let Some(claim) = issued {
+                            format!(
+                                "设备 {device} 原请求 PR {:016x} 未结清：{reason}",
+                                claim.reservation().0
+                            )
+                        } else {
+                            format!("设备 {device}：{reason}")
+                        };
                         row.detail = Some(detail.chars().take(380).collect());
                         save(&tr, &row);
                         Ok(())
@@ -427,12 +511,28 @@ impl ManagedCatalog {
                                 .values()
                                 .all(|step| matches!(step, Step::Verified(_)))
                             {
-                                let changer = row
-                                    .attempt_key
-                                    .map(ReservationKey)
-                                    .ok_or(CatalogError::Incomplete)?;
-                                if changer.round() != row.owner_epoch {
-                                    return Err(CatalogError::OwnerFenced);
+                                for (device, step) in &reload.devices {
+                                    let Step::Verified(expected) = step else {
+                                        return Err(CatalogError::Incomplete);
+                                    };
+                                    let stored = if device == serial {
+                                        if row.attempt_key != Some(expected.reservation().0)
+                                            || row.owner_epoch != expected.round
+                                        {
+                                            return Err(CatalogError::OwnerFenced);
+                                        }
+                                        recall::ready_changer_at(&tr, ns, serial).await?
+                                    } else {
+                                        drive_read_owner::current(
+                                            &tr,
+                                            &drive_read_owner::owner_key(ns, serial, device),
+                                        )
+                                        .await?
+                                        .map(|record| record.claim)
+                                    };
+                                    if stored != Some(*expected) {
+                                        return Err(CatalogError::OwnerFenced);
+                                    }
                                 }
                                 logical_libraries::require_acquire_reconciliation(&tr, &row)
                                     .await?;

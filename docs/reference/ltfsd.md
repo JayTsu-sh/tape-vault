@@ -30,8 +30,14 @@ Options:
           FDB 集群连接文件；服务启动与目录初始化均需要
       --verify-library-release-offline <SERIAL>
           全体执行器停机且原命令排空后，核验现有逐驱动器交还操作
+      --verify-library-acquire-offline <SERIAL>
+          停止所有设备访问并排空命令后，核验逐驱动器原加载的空 PR 状态
+      --verify-acquire-operation <UUID>
+          已发起且结果未知的原加载操作 UUID
+      --confirm-acquire-commands-drained
+          确认全部执行器和外部应用已停机，设备上的原命令已经排空
       --handoff-namespace <HANDOFF_NAMESPACE>
-          原交还所属的 FDB namespace
+          原交还或加载所属的 FDB namespace
       --verify-release-operation <UUID>
           已发起且待核验的原交还操作 UUID
       --activate-logical-library-offline <SERIAL>

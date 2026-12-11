@@ -17,7 +17,7 @@ struct Devices {
 async fn offline_release_verifies_the_original_device_scope() {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
-    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
     let ns = Uuid::new_v4();
     let serial = format!("SPLIT-OFFLINE-{ns}");
     let challenge = Uuid::new_v4();
@@ -70,14 +70,67 @@ async fn offline_release_verifies_the_original_device_scope() {
             .unwrap(),
         completed,
     );
-    assert_eq!(
-        catalog
-            .begin_drive_ha_reload(&serial, route, Uuid::new_v4(), operation)
+    let reload = Uuid::new_v4();
+    catalog
+        .begin_drive_ha_reload(&serial, route, reload, operation)
+        .await
+        .unwrap();
+    let control = DeviceCatalog {
+        catalog: catalog.clone(),
+        serial: serial.clone(),
+        route,
+        storage: Default::default(),
+    };
+    let original = DriveReadClaim { node: 1, round: 10 };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let uncertain = LostReserveReply {
+        inner: library.drive_as(0, 1),
+        calls: calls.clone(),
+        apply: false,
+    };
+    assert!(
+        crate::daemon::drive_handoff::fence_reload(&control, "SIMDRV0000", &uncertain, original)
             .await
-            .unwrap()
-            .phase,
-        LibraryHandoffPhase::Loading
+            .is_err()
     );
+    let blocked = catalog
+        .library_handoff(&serial, route, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(blocked.phase, LibraryHandoffPhase::Blocked);
+    assert!(blocked.detail.unwrap().contains("SIMDRV0000"));
+    let status = reservation::read_handoff_status(&drive).unwrap();
+    assert_eq!(status.keys, [original.reservation().0]);
+    assert_eq!(status.holder, None);
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    assert!(
+        verify_library_acquire_offline(&catalog, &serial, ns, reload, &devices)
+            .await
+            .is_err()
+    );
+    reservation::clear_reload_registration(&drive, original.reservation()).unwrap();
+    assert!(
+        verify_library_acquire_offline(&catalog, &serial, ns, Uuid::new_v4(), &devices)
+            .await
+            .is_err()
+    );
+    let reopened = verify_library_acquire_offline(&catalog, &serial, ns, reload, &devices)
+        .await
+        .unwrap();
+    assert_eq!(reopened.phase, LibraryHandoffPhase::Loading);
+    assert_eq!(reopened.release, Some(operation));
+    assert_eq!(reopened.operation, reload);
+    assert_eq!(reopened.detail, None);
+    let successor = DriveReadClaim { node: 2, round: 11 };
+    let other = library.drive_as(0, 2);
+    assert_eq!(
+        crate::daemon::drive_handoff::fence_reload(&control, "SIMDRV0000", &other, successor)
+            .await
+            .unwrap(),
+        Some(reload)
+    );
+    reservation::verify_holder(&other, successor.reservation()).unwrap();
 }
 
 impl DeviceProvider for Devices {
@@ -198,6 +251,7 @@ impl TapeTransport for LostReleaseReply {
 struct LostReserveReply {
     inner: SimTransport,
     calls: Arc<AtomicUsize>,
+    apply: bool,
 }
 
 impl TapeTransport for LostReserveReply {
@@ -211,14 +265,16 @@ impl TapeTransport for LostReserveReply {
         self.inner.execute_read(cdb, buf, timeout)
     }
     fn execute_write(&self, cdb: &[u8], buf: &[u8], timeout: u32) -> Result<ScsiResult> {
-        let result = self.inner.execute_write(cdb, buf, timeout)?;
         if cdb[0] == crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT
             && cdb[1] & 0x1f == 1
             && self.calls.fetch_add(1, Ordering::AcqRel) == 0
         {
+            if self.apply {
+                self.inner.execute_write(cdb, buf, timeout)?;
+            }
             return Err(TapeError::ScsiHost(3));
         }
-        Ok(result)
+        self.inner.execute_write(cdb, buf, timeout)
     }
 }
 
@@ -940,8 +996,8 @@ fn drive_ha_cutover_and_releases_every_device_with_the_original_receipt() {
         "loading"
     );
 
-    // The next owner observes the exact original key installed before
-    // the previous drive worker exited without publishing recovery.
+    // The next owner replaces a verified device before the other devices
+    // finish acquiring the library.
     let (events, previous_events) = mpsc::channel();
     let prior_medium = sim.clone();
     let (prior, _) = drive_read::spawn_drive_actor(
@@ -954,42 +1010,17 @@ fn drive_ha_cutover_and_releases_every_device_with_the_original_receipt() {
         move || Ok(Box::new(prior_medium.drive_as(1, 24))),
     )
     .unwrap();
-    let prior_permit = Arc::new(Permission::default());
     let prior_round = 1650;
-    assert!(prior_permit.renew(
-        prior_round,
-        Phase::Fencing,
-        Instant::now() + Duration::from_secs(30)
-    ));
-    prior
-        .exec
-        .send(ExecRequest::AttachPermission {
-            permission: prior_permit.clone(),
-        })
-        .unwrap();
-    prior
-        .exec
-        .send(ExecRequest::Takeover { round: prior_round })
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let event = previous_events
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap();
-        if let NodeInput::Library { event, .. } = event
-            && let NodeInput::Exec(event) = *event
-            && !matches!(event, ExecEvent::Capability { .. })
-        {
-            assert!(
-                matches!(event, ExecEvent::Fenced { round } if round == prior_round),
-                "{event:?}"
-            );
-            break;
-        }
-    }
+    start_drive(&prior, &previous_events, 24, route, prior_round);
     let prior_key = ReservationKey::new(24, prior_round);
     reservation::verify_holder(&sim.drive_as(1, 24), prior_key).unwrap();
-    prior_permit.close(prior_round);
+    assert_eq!(
+        client
+            .library_handoff_status(&serial, ns, reload)
+            .unwrap()
+            .unwrap()["phase"],
+        "loading"
+    );
     let (done, ack) = mpsc::channel();
     prior
         .exec
@@ -1017,6 +1048,7 @@ fn drive_ha_cutover_and_releases_every_device_with_the_original_receipt() {
                     Ok(Box::new(LostReserveReply {
                         inner,
                         calls: calls.clone(),
+                        apply: true,
                     }))
                 } else {
                     Ok(Box::new(inner))

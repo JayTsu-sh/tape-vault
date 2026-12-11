@@ -533,6 +533,36 @@ impl ManagedCatalog {
         .map(|(_, started)| started)
     }
 
+    pub(crate) async fn require_changer_move_command(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DriveReadClaim,
+        request: &ManagementRequest,
+        command: Uuid,
+    ) -> Result<()> {
+        require_request(serial, route, request)?;
+        let tr = self.db.create_trx()?;
+        let ns = MoveAuthority::Changer(claim)
+            .require(&tr, serial, route)
+            .await?;
+        let task = original(&tr, serial, request).await?;
+        require_gate(&tr, ns, serial, request).await?;
+        if task["status"] != "running" || task["owner_epoch"] != claim.round {
+            return Err(CatalogError::OwnerFenced);
+        }
+        let execution = MoveExecution::parse(task["execution"].clone(), request)?;
+        if execution.phase != MovePhase::Moving || execution.command != Some(command) {
+            return Err(CatalogError::OwnerFenced);
+        }
+        assignment_at(&tr, ns, serial, request).await?;
+        require_move_scope(&tr, ns, serial, request, &execution.plan).await?;
+        if execution.plan.source.kind == MoveLocationKind::Drive {
+            drive::require_unloaded_at(&tr, ns, serial, &execution).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn note_changer_move_failure(
         &self,
         serial: &str,

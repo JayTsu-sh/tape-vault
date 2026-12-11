@@ -98,6 +98,50 @@ pub async fn verify_library_release_offline(
         .map_err(catalog_error)
 }
 
+/// The caller must keep all executors and external applications stopped and
+/// all previously submitted commands drained through the catalog commit.
+pub async fn verify_library_acquire_offline(
+    catalog: &crate::managed_catalog::ManagedCatalog,
+    serial: &str,
+    namespace: uuid::Uuid,
+    operation: uuid::Uuid,
+    provider: &dyn DeviceProvider,
+) -> Result<LibraryHandoff> {
+    let catalog_error = |error: CatalogError| TapeError::Catalog(error.to_string());
+    let route = catalog
+        .active_library_route(serial)
+        .await
+        .map_err(catalog_error)?
+        .filter(|route| route.route.namespace == namespace)
+        .ok_or_else(|| TapeError::NotReady("离线加载核验的带库 namespace 不符".into()))?;
+    let current = catalog
+        .library_handoff(serial, route, None)
+        .await
+        .map_err(catalog_error)?
+        .filter(|row| {
+            row.operation == operation && matches!(row.phase, Phase::Loading | Phase::Blocked)
+        })
+        .ok_or_else(|| TapeError::NotReady("须指定当前待恢复的原加载操作 ID".into()))?;
+    let devices = provider.open_all()?;
+    let observed = scope(&devices, serial)?;
+    if observed != current.devices {
+        return Err(TapeError::NotReady("离线加载核验的设备范围变化".into()));
+    }
+    for device in &devices {
+        let status = reservation::read_handoff_status(device.dev.as_ref())?;
+        if status.holder.is_some() || !status.keys.is_empty() {
+            return Err(TapeError::NotReady(format!(
+                "设备 {} 仍有预留或注册，不能重新开始原加载",
+                device.serial
+            )));
+        }
+    }
+    catalog
+        .reset_offline_drive_reload(route, &current, &observed)
+        .await
+        .map_err(catalog_error)
+}
+
 pub(crate) struct OfflineLogicalLibraryInventory {
     pub(crate) release: LibraryHandoff,
     pub(crate) observation: serde_json::Value,

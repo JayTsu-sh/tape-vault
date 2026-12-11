@@ -41,11 +41,21 @@ struct Args {
     #[arg(long, value_name = "PATH")]
     fdb_cluster_file: Option<PathBuf>,
     /// 全体执行器停机且原命令排空后，核验现有逐驱动器交还操作
-    #[arg(long, value_name = "SERIAL", requires_all = ["fdb_cluster_file", "libraries_config", "handoff_namespace", "verify_release_operation"],
+    #[arg(long, group = "verify_library_handoff_offline", value_name = "SERIAL", requires_all = ["fdb_cluster_file", "libraries_config", "handoff_namespace", "verify_release_operation"],
         conflicts_with_all = ["fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
     verify_library_release_offline: Option<String>,
-    /// 原交还所属的 FDB namespace
-    #[arg(long, requires = "verify_library_release_offline")]
+    /// 停止所有设备访问并排空命令后，核验逐驱动器原加载的空 PR 状态
+    #[arg(long, group = "verify_library_handoff_offline", value_name = "SERIAL", requires_all = ["fdb_cluster_file", "libraries_config", "handoff_namespace", "verify_acquire_operation", "confirm_acquire_commands_drained"],
+        conflicts_with_all = ["verify_library_release_offline", "activate_logical_library_offline", "fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
+    verify_library_acquire_offline: Option<String>,
+    /// 已发起且结果未知的原加载操作 UUID
+    #[arg(long, requires = "verify_library_acquire_offline", value_name = "UUID")]
+    verify_acquire_operation: Option<uuid::Uuid>,
+    /// 确认全部执行器和外部应用已停机，设备上的原命令已经排空
+    #[arg(long, requires = "verify_library_acquire_offline")]
+    confirm_acquire_commands_drained: bool,
+    /// 原交还或加载所属的 FDB namespace
+    #[arg(long, requires = "verify_library_handoff_offline")]
     handoff_namespace: Option<uuid::Uuid>,
     /// 已发起且待核验的原交还操作 UUID
     #[arg(long, requires = "verify_library_release_offline", value_name = "UUID")]
@@ -137,13 +147,13 @@ struct Args {
     #[arg(long, conflicts_with = "changer_serial")]
     libraries_config: Option<PathBuf>,
     /// 全集群停机后逐节点执行，仅新增带库或驱动；写入显式扩容记录并退出
-    #[arg(long, alias = "add-libraries-offline", requires = "libraries_config")]
+    #[arg(long, alias = "add-libraries-offline", requires_all = ["libraries_config", "fdb_cluster_file"])]
     expand_libraries_offline: bool,
     /// 全集群停机后逐节点执行，格式 OLD=NEW；仅更换同一库的一台驱动
     #[arg(
         long,
         value_name = "OLD=NEW",
-        requires = "libraries_config",
+        requires_all = ["libraries_config", "fdb_cluster_file"],
         conflicts_with_all = ["expand_libraries_offline", "remove_drive_offline"]
     )]
     replace_drive_offline: Option<String>,
@@ -151,7 +161,7 @@ struct Args {
     #[arg(
         long,
         value_name = "SERIAL",
-        requires = "libraries_config",
+        requires_all = ["libraries_config", "fdb_cluster_file"],
         conflicts_with = "expand_libraries_offline"
     )]
     remove_drive_offline: Option<String>,
@@ -390,6 +400,7 @@ fn main() {
     if let Some(serial) = args
         .verify_library_release_offline
         .as_ref()
+        .or(args.verify_library_acquire_offline.as_ref())
         .or(args.activate_logical_library_offline.as_ref())
     {
         let result = (|| -> tape_rs::error::Result<()> {
@@ -462,16 +473,23 @@ fn main() {
                 return Ok(());
             }
             let namespace = args.handoff_namespace.unwrap();
-            let operation = args.verify_release_operation.unwrap();
             let provider = executor::OfflineSgProvider(SgProvider {
                 changer_serial: Some(library.changer_serial.clone()),
                 changer_target_port: library.changer_target_port.clone(),
                 drive_serials: library.drive_serials.clone(),
             });
-            runtime.block_on(executor::verify_library_release_offline(
-                &catalog, serial, namespace, operation, &provider,
-            ))?;
-            println!("带库 {serial} 原交还 {operation} 回执已确认");
+            if let Some(operation) = args.verify_acquire_operation {
+                runtime.block_on(executor::verify_library_acquire_offline(
+                    &catalog, serial, namespace, operation, &provider,
+                ))?;
+                println!("带库 {serial} 原加载 {operation} 已回到等待逐设备核验");
+            } else {
+                let operation = args.verify_release_operation.unwrap();
+                runtime.block_on(executor::verify_library_release_offline(
+                    &catalog, serial, namespace, operation, &provider,
+                ))?;
+                println!("带库 {serial} 原交还 {operation} 回执已确认");
+            }
             Ok(())
         })();
         match result {
@@ -488,25 +506,24 @@ fn main() {
         || args.remove_drive_offline.is_some()
     {
         let result = (|| -> tape_rs::error::Result<u64> {
-            use std::net::{TcpStream, ToSocketAddrs};
-            for (&id, address) in &peers {
-                if id == me {
-                    continue;
-                }
-                for socket in address.to_socket_addrs()? {
-                    if TcpStream::connect_timeout(&socket, Duration::from_millis(500)).is_ok() {
-                        return Err(tape_rs::error::TapeError::Ltfs(format!(
-                            "节点 {id} 的 Raft 端口仍可连接；先停掉全部成员"
-                        )));
-                    }
-                }
-            }
+            require_handoff_peers_offline(&peers)?;
             let value =
                 serde_json::from_slice(&std::fs::read(args.libraries_config.as_ref().unwrap())?)
                     .map_err(|e| {
                         tape_rs::error::TapeError::Ltfs(format!("多库配置 JSON 无效：{e}"))
                     })?;
             let config = tape_rs::daemon::multilib::LibrariesConfig::parse(&value)?;
+            let cluster_file = args.fdb_cluster_file.as_ref().expect("clap offline FDB");
+            let cluster = cluster_file.to_str().ok_or_else(|| {
+                tape_rs::error::TapeError::NotReady("FDB 集群文件路径需要有效 UTF-8".into())
+            })?;
+            let _network = unsafe { foundationdb::boot() };
+            let catalog = tape_rs::managed_catalog::ManagedCatalog::open(Some(cluster))
+                .map_err(|error| tape_rs::error::TapeError::Catalog(error.to_string()))?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(require_offline_configuration_scope(&catalog, &config))?;
             if let Some(spec) = &args.replace_drive_offline {
                 let (old, new) = spec.split_once('=').ok_or_else(|| {
                     tape_rs::error::TapeError::Ltfs("驱动更换格式应为 OLD=NEW".into())
@@ -666,12 +683,44 @@ fn main() {
     }
 }
 
+/// Local Raft configuration records cannot alter an activated FDB device set.
+async fn require_offline_configuration_scope(
+    catalog: &tape_rs::managed_catalog::ManagedCatalog,
+    config: &tape_rs::daemon::multilib::LibrariesConfig,
+) -> tape_rs::error::Result<()> {
+    use tape_rs::error::TapeError;
+
+    for library in &config.libraries {
+        let serial = &library.changer_serial;
+        let route = catalog
+            .active_library_route(serial)
+            .await
+            .map_err(|error| TapeError::Catalog(error.to_string()))?;
+        if let Some(route) = route {
+            let devices = catalog
+                .drive_ha_devices(serial, route)
+                .await
+                .map_err(|error| TapeError::Catalog(error.to_string()))?;
+            let mut desired = library.drive_serials.clone();
+            desired.push(serial.clone());
+            desired.sort();
+            if devices.as_ref() != Some(&desired) {
+                return Err(TapeError::NotReady(format!(
+                    "带库 {serial} 已有 FDB 活动路由，离线 Raft 配置命令不能修改其活动设备集合"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn catalog_bootstrap(args: &Args) -> bool {
     !(args.fdb_metadata_readonly
         || args.fdb_owner_readonly
         || args.fdb_owner_writable
         || args.fdb_control_only
         || args.verify_library_release_offline.is_some()
+        || args.verify_library_acquire_offline.is_some()
         || args.activate_logical_library_offline.is_some()
         || args.expand_libraries_offline
         || args.replace_drive_offline.is_some()
@@ -1263,6 +1312,35 @@ mod fdb_owner_cli_tests {
         let args = Args::try_parse_from(&argv).unwrap();
         assert!(require_startup_mode(&args).is_ok());
         assert!(!catalog_bootstrap(&args));
+    }
+
+    #[test]
+    fn offline_acquire_requires_the_original_operation_and_drain_confirmation() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut argv = vec![
+            "ltfsd",
+            "--id",
+            "1",
+            "--listen",
+            "127.0.0.1:7400",
+            "--data-dir",
+            "/tmp/node",
+            "--libraries-config",
+            "/tmp/libraries.json",
+            "--fdb-cluster-file",
+            "/tmp/fdb.cluster",
+            "--verify-library-acquire-offline",
+            "B",
+            "--handoff-namespace",
+            &id,
+            "--verify-acquire-operation",
+            &id,
+        ];
+        assert!(Args::try_parse_from(&argv).is_err());
+        argv.push("--confirm-acquire-commands-drained");
+        let args = Args::try_parse_from(&argv).unwrap();
+        assert!(!catalog_bootstrap(&args));
+        assert!(require_startup_mode(&args).is_ok());
     }
 
     #[test]

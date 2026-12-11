@@ -105,13 +105,13 @@ impl Worker {
             {
                 return Ok(true);
             }
-            if !catalog
+            let Some(command) = catalog
                 .issue_native_media_eviction(&import, claim.round)
                 .await
                 .map_err(super::catalog)?
-            {
+            else {
                 return Ok(true);
-            }
+            };
             let fresh = self.capture_inventory(active, permit)?;
             if eviction_at_home(&fresh, victim)? {
                 catalog
@@ -123,11 +123,24 @@ impl Worker {
             if fresh.map != snapshot.map || !eviction_at_drive(&fresh, victim)? {
                 return Err(unavailable("导入退带发令前原卷位置或 map 已改变"));
             }
-            let mut robot = MediumChanger::new(&active.device);
+            let checked =
+                super::super::executor::fdb_operation_guard::Guard::new(&active.device, || {
+                    reservation::verify_holder_without_ua_retry(
+                        &active.device,
+                        claim.reservation(),
+                    )?;
+                    futures_executor::block_on(catalog.require_native_media_changer_command(
+                        &import,
+                        claim.round,
+                        NativeMediaLoadPhase::EvictionIssued,
+                        command,
+                    ))
+                    .map_err(super::catalog)
+                });
+            let mut robot = MediumChanger::new(&checked);
             if robot.load_address_map()? != &fresh.map {
                 return Err(unavailable("导入退带前地址 map 已改变"));
             }
-            reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
             robot.move_medium_once(victim.source, victim.home)?;
             active.pending_inventory = None;
             active.inventory_due = Instant::now();
@@ -150,13 +163,13 @@ impl Worker {
         if !import_at_source(&snapshot, import.barcode(), &progress.plan)? {
             return Ok(true);
         }
-        if !catalog
+        let Some(command) = catalog
             .issue_native_media_move(&import, claim.round)
             .await
             .map_err(super::catalog)?
-        {
+        else {
             return Ok(true);
-        }
+        };
         let fresh = self.capture_inventory(active, permit)?;
         if import_at_drive(&fresh, import.barcode(), &progress.plan)? {
             return catalog
@@ -169,11 +182,21 @@ impl Worker {
         {
             return Err(unavailable("导入发令前原位置或 map 已变化，保留原计划"));
         }
-        let mut robot = MediumChanger::new(&active.device);
+        let checked =
+            super::super::executor::fdb_operation_guard::Guard::new(&active.device, || {
+                reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+                futures_executor::block_on(catalog.require_native_media_changer_command(
+                    &import,
+                    claim.round,
+                    NativeMediaLoadPhase::MoveIssued,
+                    command,
+                ))
+                .map_err(super::catalog)
+            });
+        let mut robot = MediumChanger::new(&checked);
         if robot.load_address_map()? != &fresh.map {
             return Err(unavailable("导入前地址 map 已改变"));
         }
-        reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
         robot.move_medium_once(progress.plan.source, progress.plan.destination)?;
         active.pending_inventory = None;
         active.inventory_due = Instant::now();
