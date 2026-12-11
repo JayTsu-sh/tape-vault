@@ -703,7 +703,15 @@ impl Worker {
                             .map_err(catalog)?
                     {
                         reservation::verify_holder(&active.device, active.claim.reservation())?;
+                        let started = Instant::now();
                         drive.set_threaded_once(true)?;
+                        log::info!(
+                            "冷召回 LOAD 完成 operation={} drive={} barcode={} load_us={}",
+                            recall.id,
+                            self.drive,
+                            recall.barcode,
+                            started.elapsed().as_micros(),
+                        );
                     }
                     // A subsequent pass proves readiness and identity. If LOAD returned
                     // an error, the original threading intent is kept.
@@ -1124,16 +1132,9 @@ impl Worker {
                                 &expected,
                                 permit,
                                 &tracked,
-                                matches!(result, Ok(Some(_))),
+                                matches!(result, Ok(true)),
                             )
                             .await;
-                            if matches!(result, Ok(Some(_)))
-                                && !permit.allows(round, Phase::Serving)
-                            {
-                                return Err(TapeError::NotReady(
-                                    "发送正文最后一块前已失去执行许可".into(),
-                                ));
-                            }
                             result
                         });
                         drive.read_session = saved;
@@ -1160,7 +1161,11 @@ impl Worker {
                             reason: reason.clone(),
                         });
                     }
-                    output.complete(result);
+                    match result {
+                        Ok(true) => {}
+                        Ok(false) => output.complete(Ok(None)),
+                        Err(error) => output.complete(Err(error)),
+                    }
                 }
                 ExecRequest::ReadLoadedDrive {
                     round,

@@ -39,7 +39,7 @@ impl ReadDeadline {
     }
 }
 
-pub(super) struct ReadLease {
+pub(in crate::daemon::media_read) struct ReadLease {
     deadline: Arc<ReadDeadline>,
     stop: Option<mpsc::Sender<()>>,
     worker: Option<JoinHandle<()>>,
@@ -88,7 +88,7 @@ impl ReadLease {
         })
     }
 
-    pub(super) fn check(&self) -> Result<()> {
+    pub(in crate::daemon::media_read) fn check(&self) -> Result<()> {
         self.deadline.check(Instant::now())
     }
 }

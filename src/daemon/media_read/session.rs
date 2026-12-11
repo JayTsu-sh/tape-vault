@@ -7,13 +7,14 @@ use super::range::{
 use super::*;
 use crate::daemon::executor::operation_guard::Guard;
 use crate::ltfs::mam::{Mam, vcr_is_valid, vcr_matches};
-use crate::managed_catalog::{RANGE_CHUNK_BYTES, RangeChecksumBuilder};
+use crate::managed_catalog::{CopyLayoutBinding, RANGE_CHUNK_BYTES, RangeChecksumBuilder};
 use crate::tape::commands::{BATCH_RECORD_BYTES, BATCH_RECORDS};
 use std::cell::Cell;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock};
 
 mod lease;
+pub(super) use lease::ReadLease;
 mod whole;
 
 const _: () = assert!(RANGE_CHUNK_BYTES as usize == BATCH_RECORD_BYTES * BATCH_RECORDS);
@@ -69,10 +70,37 @@ impl MountedReadLabel {
 
 enum SessionBody {
     File(File),
-    Range(bytes::Bytes),
+    Streamed,
 }
 
 impl ActiveMediaReader<'_> {
+    pub(super) fn start_loaded_read_lease(
+        &self,
+        owner: &DriveReadOwner,
+        binding: &CopyLayoutBinding,
+        output: Option<&RangeOutput>,
+    ) -> Result<ReadLease> {
+        let catalog = self.catalog.clone();
+        let serial = self.serial.to_owned();
+        let route = self.route;
+        let owner = owner.clone();
+        let binding = binding.clone();
+        let cancel_stream = output.map(RangeOutput::cancellation);
+        ReadLease::start(
+            move || {
+                futures_executor::block_on(
+                    catalog.require_current_read_copy(&serial, route, &owner, &binding),
+                )
+                .map_err(|error| TapeError::Catalog(error.to_string()))
+            },
+            move || {
+                if let Some(cancel) = cancel_stream {
+                    cancel.send_replace(true);
+                }
+            },
+        )
+    }
+
     /// Reuse the label while the device and the FDB volume head stay unchanged.
     pub(crate) async fn read_loaded_with_session(
         &self,
@@ -104,7 +132,7 @@ impl ActiveMediaReader<'_> {
         session: (&mut Option<ReadSession>, Option<MountedReadLabel>),
         stream: (StreamReadRequest, &RangeOutput),
         prepared: Option<PreparedWholeRead>,
-    ) -> Result<Option<bytes::Bytes>> {
+    ) -> Result<bool> {
         use crate::daemon::executor::LoadedRead;
         let (target, pool) = match target {
             LoadedRead::File { path, pool } => {
@@ -118,8 +146,8 @@ impl ActiveMediaReader<'_> {
             .read_session(target, pool, spool_dir, session, Some(stream), prepared)
             .await?
         {
-            Some(SessionBody::Range(bytes)) => Ok(Some(bytes)),
-            None => Ok(None),
+            Some(SessionBody::Streamed) => Ok(true),
+            None => Ok(false),
             _ => unreachable!("stream read returned a file"),
         }
     }
@@ -133,6 +161,9 @@ impl ActiveMediaReader<'_> {
         stream: Option<(StreamReadRequest, &RangeOutput)>,
         prepared: Option<PreparedWholeRead>,
     ) -> Result<Option<SessionBody>> {
+        if let Some((_, output)) = stream {
+            output.check_live()?;
+        }
         let Some(source) = target.resolve(self).await? else {
             return Ok(None);
         };
@@ -259,6 +290,9 @@ impl ActiveMediaReader<'_> {
                 && (range.is_none() || s.medium_change == medium_change)
                 && s.head == head
         });
+        if let Some((_, output)) = range {
+            output.check_live()?;
+        }
         if previous.is_some() {
             self.device
                 .execute_no_data(&crate::scsi::cdb::test_unit_ready(), 10_000)?;
@@ -331,6 +365,9 @@ impl ActiveMediaReader<'_> {
         let mut session = match reusable {
             Some(session) => session,
             None => {
+                if let Some((_, output)) = range {
+                    output.check_live()?;
+                }
                 let label = match mounted_label {
                     Some(mounted) if mounted.matches(self.device, head.volume_id) => mounted.label,
                     _ => read_label_only(self.device)?,
@@ -354,7 +391,7 @@ impl ActiveMediaReader<'_> {
             }
         };
         let plan = self
-            .prepare_catalog_body_plan(&source, &session.label, spool_dir, || {
+            .prepare_catalog_body_plan(authority, &source, &session.label, spool_dir, || {
                 reclaim_cache_space(spool_dir, self.storage)
             })
             .await?;
@@ -377,29 +414,9 @@ impl ActiveMediaReader<'_> {
         let (ReadAuthority::LoadedDrive(owner), Some(binding)) = (authority, binding) else {
             return Err(TapeError::NotReady("顺序读缺少原副本和驱动器执行权".into()));
         };
-        let catalog = self.catalog.clone();
-        let serial = self.serial.to_owned();
-        let route = self.route;
-        let lease_owner = owner.clone();
-        let lease_binding = binding.clone();
-        let cancel_stream = range.map(|(_, output)| output.cancellation());
         let started = Instant::now();
-        let lease = lease::ReadLease::start(
-            move || {
-                futures_executor::block_on(catalog.require_current_read_copy(
-                    &serial,
-                    route,
-                    &lease_owner,
-                    &lease_binding,
-                ))
-                .map_err(|error| TapeError::Catalog(error.to_string()))
-            },
-            move || {
-                if let Some(cancel) = cancel_stream {
-                    cancel.send_replace(true);
-                }
-            },
-        )?;
+        let lease =
+            self.start_loaded_read_lease(owner, binding, range.map(|(_, output)| output))?;
         let admission_time = started.elapsed();
         let reject_error = || {
             if let Some(error) = tracked.error() {
@@ -411,17 +428,19 @@ impl ActiveMediaReader<'_> {
                 Ok(())
             }
         };
-        let check_local = || {
+        let bracketed_read = Cell::new(false);
+        let checked = Guard::new(&tracked, || {
             reject_error()?;
             lease.check()?;
-            body_reader.check_device_permission()
-        };
-        let checked = Guard::new(&tracked, || {
-            check_local()?;
-            let start = measure.then(Instant::now);
-            reservation.verify(body_reader.device, body_reader.key)?;
-            if let Some(start) = start {
-                pr_time.set(pr_time.get() + start.elapsed());
+            body_reader.check_device_permission()?;
+            if !bracketed_read.get() {
+                let start = measure.then(Instant::now);
+                reservation.verify(body_reader.device, body_reader.key)?;
+                lease.check()?;
+                body_reader.check_device_permission()?;
+                if let Some(start) = start {
+                    pr_time.set(pr_time.get() + start.elapsed());
+                }
             }
             reject_error()
         });
@@ -434,7 +453,7 @@ impl ActiveMediaReader<'_> {
             ));
         }
         let mut collector = None;
-        let body = match (range, expected, file) {
+        let (body, last_frame) = match (range, expected, file) {
             (Some((_, output)), None, None) if empty => {
                 output.check_live()?;
                 if plan.length() != 0 || whole_digest != Some(Sha256::digest([]).into()) {
@@ -442,7 +461,7 @@ impl ActiveMediaReader<'_> {
                         .reject_read_integrity(authority, &source, "空对象正文摘要不符")
                         .await);
                 }
-                SessionBody::Range(bytes::Bytes::new())
+                (SessionBody::Streamed, Some(bytes::Bytes::new()))
             }
             (Some((request, output)), Some(checksums), None) => {
                 output.check_live()?;
@@ -509,8 +528,6 @@ impl ActiveMediaReader<'_> {
                                     return writer
                                         .read_batches(|buffer| drive.read_fixed_batch(buffer));
                                 }
-                                let body_guard = Guard::new_bracketed_read(&tracked, check_local);
-                                let body_drive = TapeDrive::new(&body_guard);
                                 checked.verify_proof()?;
                                 let mut verified_at = Instant::now();
                                 let mut batches = 0;
@@ -523,9 +540,13 @@ impl ActiveMediaReader<'_> {
                                         batches = 0;
                                     }
                                     batches += 1;
-                                    body_drive.read_fixed_batch(buffer)
+                                    // Use the same guard as MODE SELECT and the tail. A failed
+                                    // READ must also block the block-mode restoration CDB.
+                                    bracketed_read.set(true);
+                                    let result = drive.read_fixed_batch(buffer);
+                                    bracketed_read.set(false);
+                                    result
                                 })?;
-                                body_guard.verify_proof()?;
                                 checked.verify_proof()?;
                                 Ok(short_at)
                             })? {
@@ -597,7 +618,7 @@ impl ActiveMediaReader<'_> {
                     }
                     result => result?,
                 };
-                SessionBody::Range(bytes)
+                (SessionBody::Streamed, Some(bytes))
             }
             (None, None, Some(file)) => {
                 let mut range_checksums = RangeChecksumBuilder::new(&plan);
@@ -644,7 +665,7 @@ impl ActiveMediaReader<'_> {
                     );
                 }
                 writer.file.rewind()?;
-                SessionBody::File(writer.file)
+                (SessionBody::File(writer.file), None)
             }
             _ => unreachable!("checked read output"),
         };
@@ -713,9 +734,10 @@ impl ActiveMediaReader<'_> {
         {
             log::warn!("登记可重建的范围摘要失败: {error}");
         }
-        if let Some((_, output)) = range {
+        if let (Some((_, output)), Some(last)) = (range, last_frame) {
             lease.check()?;
-            output.check_live()?;
+            body_reader.check_device_permission()?;
+            output.finish(last)?;
         }
         if measure && whole_digest.is_some() {
             log::info!(

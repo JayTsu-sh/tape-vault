@@ -200,6 +200,13 @@ impl RangeOutput {
         }))
     }
 
+    pub(super) fn finish(&self, last: Bytes) -> io::Result<()> {
+        self.check_live()?;
+        self.sender
+            .try_send(RangeFrame::Data(last))
+            .map_err(|_| disconnected())
+    }
+
     pub(crate) fn complete(self, result: Result<Option<Bytes>, ReadError>) {
         let frame = match result {
             Ok(Some(last)) => RangeFrame::Data(last),
@@ -612,10 +619,14 @@ impl<'a> RangeWriter<'a> {
         let mut scratch = None;
         let mut next_record = |target: &mut [u8], remaining: u64| {
             let transferred = read(target)?;
-            if transferred == 0 || transferred > target.len() {
-                return Err(TapeError::Ltfs(format!(
-                    "范围正文记录长度异常: {transferred}，剩余 {remaining} 字节"
-                )));
+            if transferred == 0 {
+                return Err(TapeError::ReadIntegrity("已发布范围的正文提前结束"));
+            }
+            if transferred > target.len() {
+                return Err(TapeError::InvalidResponse {
+                    expected: target.len(),
+                    actual: transferred,
+                });
             }
             Ok(remaining.min(transferred as u64) as usize)
         };

@@ -896,6 +896,7 @@ impl ActiveMediaReader<'_> {
 
     async fn prepare_catalog_body_plan(
         &self,
+        authority: ReadAuthority<'_>,
         source: &ActiveReadSource,
         label: &LtfsLabel,
         spool_dir: &Path,
@@ -945,9 +946,9 @@ impl ActiveMediaReader<'_> {
             || plan.block_size() != label.blocksize
             || plan.partitions() != [label.index_partition, label.data_partition]
         {
-            return Err(TapeError::ReadIntegrity(
-                "FDB 正文布局与实际介质或副本不一致",
-            ));
+            return Err(self
+                .reject_read_integrity(authority, source, "FDB 正文布局与实际介质或副本不一致")
+                .await);
         }
         Ok(plan)
     }
@@ -1216,7 +1217,7 @@ impl ActiveMediaReader<'_> {
             }
         }
         let physical = if catalog_only {
-            self.prepare_catalog_body_plan(&source, &label, spool_dir, reclaim)
+            self.prepare_catalog_body_plan(authority, &source, &label, spool_dir, reclaim)
                 .await?
         } else {
             match captured_plan {
@@ -1278,8 +1279,23 @@ impl ActiveMediaReader<'_> {
             range_checksums: None,
             timing: None,
         };
+        let lease = if let (true, ReadAuthority::LoadedDrive(owner), Some(binding)) =
+            (catalog_only, authority, source.layout_binding())
+        {
+            Some(self.start_loaded_read_lease(owner, binding, None)?)
+        } else {
+            None
+        };
+        let reservation = crate::scsi::reservation::ReadHolderCheck::default();
         let checked = crate::daemon::executor::operation_guard::Guard::new(self.device, || {
-            futures_executor::block_on(self.check_readable_for(authority))
+            let Some(lease) = &lease else {
+                return futures_executor::block_on(self.check_readable_for(authority));
+            };
+            lease.check()?;
+            self.check_device_permission()?;
+            reservation.verify(self.device, self.key)?;
+            lease.check()?;
+            self.check_device_permission()
         });
         let device = if catalog_only { &checked } else { self.device };
         read_extent_plan_to_writer(
@@ -1332,6 +1348,10 @@ impl ActiveMediaReader<'_> {
             }
         }
         self.check_readable_for(authority).await?;
+        if let Some(lease) = &lease {
+            checked.verify_proof()?;
+            lease.check()?;
+        }
         writer.file.rewind()?;
         Ok(Some(ActiveMediaRead {
             metadata,

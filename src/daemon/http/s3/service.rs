@@ -941,9 +941,16 @@ async fn dispatch_loaded(
     let ((drive, owner), prepared) =
         if let Some(target) = loaded_target(s, serial, copy.volume_id).await? {
             (target, None)
-        } else if cold && parsed.bounds.is_none() {
+        } else if cold {
             let namespace = s.routes[serial].route.namespace;
+            s.catalog
+                .require_cold_read_layout(namespace, *id, head)
+                .await
+                .map_err(catalog_error)?;
             let prepare = async {
+                if parsed.bounds.is_some() {
+                    return None;
+                }
                 let (binding, checksums) = s
                     .catalog
                     .prefetch_whole_checksums(namespace, *id, head)
@@ -956,11 +963,6 @@ async fn dispatch_loaded(
                 tokio::time::timeout(std::time::Duration::from_secs(1), prepare),
             );
             (target?, prepared.ok().flatten())
-        } else if cold {
-            (
-                wait_for_recall(s, serial, pool, copy.volume_id, None).await?,
-                None,
-            )
         } else {
             return Err(unavailable("目标卷尚未在可用驱动器中装载"));
         };

@@ -296,6 +296,30 @@ impl ManagedCatalog {
         Ok(())
     }
 
+    /// Reject a stale or ineligible physical copy before admitting a cold recall.
+    /// The drive repeats the read admission with its own execution authority.
+    pub(crate) async fn require_cold_read_layout(
+        &self,
+        namespace: Uuid,
+        file: Uuid,
+        head: &FileHead,
+    ) -> Result<()> {
+        let tr = self.db.create_trx()?;
+        let binding = binding_at(&tr, namespace, file, head.copy_id)
+            .await?
+            .ok_or(CatalogError::MediaUnavailable)?;
+        if binding.version != head.version
+            || binding.length != head.size
+            || binding.content_digest == ContentDigest::Unknown
+            || !require_current(&tr, &binding).await?
+            || !has_required_copy_at(&tr, namespace, file, head.copy_id).await?
+        {
+            return Err(CatalogError::MediaUnavailable);
+        }
+        require_complete(&tr, namespace, binding.manifest).await?;
+        require_copy_not_quarantined_at(&tr, &binding).await
+    }
+
     /// Snapshot for a pending whole GET. The drive must compare the returned
     /// binding with its own currently authorized resolution before using it.
     pub(crate) async fn prefetch_whole_checksums(

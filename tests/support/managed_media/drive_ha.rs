@@ -34,6 +34,8 @@ struct Reads {
     fixed_reads: AtomicUsize,
     fixed_read_gate: Mutex<Option<FixedReadGate>>,
     short_fixed_after: AtomicUsize,
+    lose_fixed_owner: AtomicBool,
+    loss_trace_end: Mutex<Option<usize>>,
     corrupt_body: AtomicBool,
 }
 
@@ -187,6 +189,14 @@ impl ScsiTransport for ObservedDrive {
         let fixed_read = cdb[0] == 0x08 && cdb[1] & 1 != 0;
         let read_number =
             fixed_read.then(|| self.reads.fixed_reads.fetch_add(1, Ordering::Relaxed) + 1);
+        if fixed_read && self.reads.lose_fixed_owner.swap(false, Ordering::Relaxed) {
+            *self.reads.loss_trace_end.lock().unwrap() =
+                Some(self.reads.range_commands.lock().unwrap().len());
+            return Err(TapeError::OwnershipLost {
+                device: self.identity().into(),
+                detail: "模拟固定块 READ 执行权失效".into(),
+            });
+        }
         let result = if fixed_read
             && self
                 .reads
@@ -273,6 +283,9 @@ impl ScsiTransport for ObservedDrive {
         self.check_path()?;
         if self.writes.is_none() {
             assert!(matches!(cdb[0], 0x5f | 0x55), "正文读只可更改预留和块模式");
+        }
+        if self.trace_ranges {
+            self.reads.range_commands.lock().unwrap().push(cdb[0]);
         }
         self.trace_mutation_during_fdb_outage(cdb[0]);
         let result = self.inner.execute_write(cdb, buf, ms)?;
@@ -1926,6 +1939,18 @@ fn exercise_drive_reads(scenario: Scenario, read_fdb_fault: bool) {
             assert!(prefix.len() + suffix.len() < batched.2.len());
             assert_eq!(reads.fixed_reads.load(Ordering::Relaxed), fixed + 3);
             kill(fd, Signal::SIGCONT).unwrap();
+        } else if std::env::var("TAPE_RS_WHOLE_READ_PR_WINDOW").as_deref() == Ok("4") {
+            reads.lose_fixed_owner.store(true, Ordering::Relaxed);
+            let lost = servers[&73].request("GET", &format!("/{bucket}/batched"), None);
+            assert_eq!(lost.0, 503);
+            let after_loss = reads.loss_trace_end.lock().unwrap().unwrap();
+            let trace = reads.range_commands.lock().unwrap();
+            let before_new_fence = trace[after_loss..].iter().take_while(|&&op| op != 0x5f);
+            assert!(
+                !before_new_fence.into_iter().any(|&op| op == 0x55),
+                "旧执行者在正文 READ 失权后不得恢复块模式: {:x?}",
+                &trace[after_loss..]
+            );
         }
     } else if scenario == Scenario::Cold {
         wait_status(73, 0, &|s| s["state"] == "idle" && s["owner"] == 71);
