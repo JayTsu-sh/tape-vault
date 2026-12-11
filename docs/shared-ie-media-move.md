@@ -1,6 +1,6 @@
 # 共享 I/E 槽的机械搬带设计
 
-本文是目标设计。入口、状态和错误码均为拟定契约。[现行 FDB 搬带文档](fdb-tape-move.md)描述已实现行为。[ADR 0006](adr/0006-shared-ie-slots.md)记录资源归属决策。
+本文是目标设计。入口、状态和错误码均为拟定契约。共享模式的已实现接口和限制见[网关契约](reference/shared-ie-gateway.md)。[现行 FDB 搬带文档](fdb-tape-move.md)描述已实现行为。[ADR 0006](adr/0006-shared-ie-slots.md)记录资源归属决策。
 
 ## MOVE 有哪些场景
 

@@ -69,10 +69,10 @@ CLI 的 `--management-domain UUID` 选择认证批次接口，`-e` 使用部署�
 - `POST /libraries/{serial}/admin/ie-deposits` 接收 `request_id`。关门后，以本次放入代次发布待认领介质。
 - `POST /libraries/{serial}/admin/ie-reconciliations/{case_id}/removals` 按原核对 ID 申请取空。取出和关门均须由设备记录。原介质身份存疑时，保留原槽占用和核对记录。
 - 门周期返回 `door_id` 和 `status_url`。查询使用 `GET /libraries/{serial}/admin/ie-door-operations/{door_id}`。以上路径携带 `?management_domain={uuid}`。开门授权包含实际锁域及其所有 I/E 地址。
-- `POST /libraries/{serial}/admin/tapes/{barcode}/intake` 接收 `request_id` 和 `logical_library`。已知旧带只回原逻辑库的可信 home。首次入库要求离线布局申请已提供 `history_manifest`，每项包含 `barcode`、`logical_library` 和 `home`。清单须覆盖库外已知归属，空数组表示经审核没有这类历史。服务同时登记盘点确认的库内介质。首次入库选用无既有 home 的空槽，保留未分池状态。
+- `POST /libraries/{serial}/admin/tapes/{barcode}/intake` 接收 `request_id`、`logical_library` 和 `deposit_generation`。正常放入使用已确认 `pending_claim` 的 `door_id`，同槽换带使用核对回执中的新放入代次。缺少代次返回 400，代次失效返回 409，均不认领。已知旧带只回原逻辑库的可信 home。首次入库要求离线布局申请已提供 `history_manifest`，每项包含 `barcode`、`logical_library` 和 `home`。清单须覆盖库外已知归属，空数组表示经审核没有这类历史。服务同时登记盘点确认的库内介质。首次入库选用无既有 home 的空槽，保留未分池状态。
 - `POST /libraries/{serial}/admin/tapes/{barcode}/return` 按 `request_id`、`logical_library` 和 `handoff_generation` 收回仍在共享槽的原交接。入库与收回均可通过 `GET /libraries/{serial}/admin/ie-intakes/{operation}` 查询。
 
-CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape intake`，指定 `--management-domain`、认证网关和原 `--request FILE`。首次入库使用 `-l UUID --physical-library SERIAL`。已有共享槽交接可用 `tape move -L homeslot` 走批次，或附 `--handoff-generation` 固定单盘原交接。
+CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape intake`，指定 `--management-domain`、认证网关和原 `--request FILE`。首次提交入库使用 `-l UUID --physical-library SERIAL --deposit-generation UUID`。SDK 的 `request_intake` 最后一个参数为该放入代次。原文件缺少代次时须先查原操作，确认未受理并重新核实实物后才能创建新请求。已有共享槽交接可用 `tape move -L homeslot` 走批次，或附 `--handoff-generation` 固定单盘原交接。
 
 ## 人工结清
 
@@ -113,7 +113,7 @@ CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape inta
 
 ## 授权查询
 
-`ltfsd` 通过部署提供的受信授权服务，以操作者 UUID、管理域、操作和精确资源范围查询当前权限。只有明确允许才执行本次操作。写入端点接入后，受理时还须保存原操作者和请求范围，后台执行者在提交每个新设备命令意图前重新查询当前权限。
+`ltfsd` 通过部署提供的受信授权服务，以操作者 UUID、管理域、操作和精确资源范围查询当前权限。只有明确允许才执行本次操作。受理时还须保存原操作者和请求范围，后台执行者在提交每个新设备命令意图前重新查询当前权限。
 
 授权服务通过单独配置的 Unix socket 提供 `POST /v1/authorize`，双方核对对端 UID。每个请求的 `scopes` 列出本次决策的全部资源。以下是后续取带入口的授权请求示例，范围覆盖开门可触及的两个槽。
 

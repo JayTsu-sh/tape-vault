@@ -9,6 +9,8 @@ pub(crate) struct IntakeRequest {
     pub(crate) logical_library: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) handoff_generation: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) deposit_generation: Option<Uuid>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -186,6 +188,7 @@ pub(super) async fn plan(
             .await?
             .filter(|deposit| {
                 deposit.barcode == barcode
+                    && request.deposit_generation == Some(deposit.generation)
                     && !deposit.quarantined
                     && deposit.layout == layout.generation
             })

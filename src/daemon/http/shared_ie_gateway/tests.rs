@@ -989,11 +989,21 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
     let (status, refused) = send(
         "POST",
         &intake_path,
-        json!({"request_id":Uuid::new_v4(),"logical_library":Uuid::new_v4()}),
+        json!({"request_id":Uuid::new_v4(),"logical_library":Uuid::new_v4(),"deposit_generation":deposit["door_id"]}),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
-    let intake_request = json!({"request_id":Uuid::new_v4(),"logical_library":logical});
+    let mut intake_request = json!({"request_id":Uuid::new_v4(),"logical_library":logical});
+    assert_eq!(
+        send("POST", &intake_path, intake_request.clone()).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    intake_request["deposit_generation"] = json!(Uuid::new_v4());
+    assert_eq!(
+        send("POST", &intake_path, intake_request.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    intake_request["deposit_generation"] = deposit["door_id"].clone();
     let (status, intake) = send("POST", &intake_path, intake_request.clone()).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{intake}");
     assert_eq!(intake["target"], 1001);
@@ -1063,7 +1073,7 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
     let (status, receipt) = send(
         "POST",
         &new_intake_path,
-        json!({"request_id":Uuid::new_v4(),"logical_library":logical}),
+        json!({"request_id":Uuid::new_v4(),"logical_library":logical,"deposit_generation":deposit_new["door_id"]}),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");

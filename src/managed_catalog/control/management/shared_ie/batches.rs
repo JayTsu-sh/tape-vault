@@ -288,6 +288,7 @@ async fn resolve_return(
         request_id: request.request_id,
         logical_library: logical,
         handoff_generation: Some(operation),
+        deposit_generation: None,
     };
     let task = match intake::plan(
         tr,

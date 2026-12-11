@@ -912,7 +912,10 @@ async fn request_ie_inbound(
     let Ok(input) = serde_json::from_slice::<IntakeRequest>(&bytes) else {
         return error(StatusCode::BAD_REQUEST, "invalid_ie_intake");
     };
-    if returning != input.handoff_generation.is_some() {
+    if returning != input.handoff_generation.is_some()
+        || returning == input.deposit_generation.is_some()
+        || input.deposit_generation.is_some_and(|id| id.is_nil())
+    {
         return error(StatusCode::BAD_REQUEST, "invalid_ie_intake");
     }
     let intake = match ctx

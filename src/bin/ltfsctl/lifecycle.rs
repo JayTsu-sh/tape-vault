@@ -85,6 +85,9 @@ pub struct Intake {
     /// 共享 I/E 所在的物理带库序列号
     #[arg(long)]
     physical_library: Option<String>,
+    /// 本次放入代次，正常放入时取自待认领回执的 door_id
+    #[arg(long)]
+    deposit_generation: Option<Uuid>,
     /// 保存或读取原入库请求
     #[arg(long)]
     request: PathBuf,
@@ -771,6 +774,7 @@ fn submit_door(
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct IntakeCheckpoint {
+    deposit_generation: Uuid,
     domain: Uuid,
     serial: String,
     logical: Uuid,
@@ -789,6 +793,9 @@ pub fn intake(
     let original = if path.is_file() {
         let saved: IntakeCheckpoint = read_shared_ie_checkpoint(path)?;
         if domain != saved.domain
+            || command
+                .deposit_generation
+                .is_some_and(|id| id != saved.deposit_generation)
             || logical.is_some_and(|logical| logical != saved.logical)
             || command
                 .barcode
@@ -799,11 +806,15 @@ pub fn intake(
                 .as_ref()
                 .is_some_and(|serial| serial != &saved.serial)
         {
-            return Err("请沿用原入库请求的带库、条码和管理域".into());
+            return Err("请沿用原入库请求的带库、条码、管理域和放入代次".into());
         }
         saved
     } else {
         let original = IntakeCheckpoint {
+            deposit_generation: command
+                .deposit_generation
+                .filter(|id| !id.is_nil())
+                .ok_or("入库须指定 --deposit-generation")?,
             domain,
             logical: logical.ok_or("入库须用 -l 指定逻辑带库 UUID")?,
             serial: command
@@ -821,6 +832,7 @@ pub fn intake(
         &original.barcode,
         original.logical,
         original.request,
+        original.deposit_generation,
     )?);
     Ok(())
 }

@@ -72,19 +72,24 @@ impl FdbClient {
         barcode: &str,
         logical: Uuid,
         request: Uuid,
+        generation: Uuid,
     ) -> Result<Value> {
-        if !valid_management_barcode(barcode) || logical.is_nil() {
-            return Err(invalid("共享入库条码或逻辑库无效"));
+        if !valid_management_barcode(barcode) || logical.is_nil() || generation.is_nil() {
+            return Err(invalid("共享入库条码、逻辑库或放入代次无效"));
         }
         let barcode = crate::client::encode_query(barcode);
-        self.shared_ie_request(
+        let receipt = self.shared_ie_request(
             domain,
             serial,
             &format!("tapes/{barcode}/intake"),
             request,
-            Some(json!({"request_id":request,"logical_library":logical})),
+            Some(json!({"request_id":request,"logical_library":logical,"deposit_generation":generation})),
             "operation",
-        )
+        )?;
+        if receipt["deposit_generation"] != json!(generation) {
+            return Err(ClientError::Verification("入库回执与原放入代次不符".into()));
+        }
+        Ok(receipt)
     }
 
     pub fn return_shared_move_home(
