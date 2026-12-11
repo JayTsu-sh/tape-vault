@@ -8,7 +8,7 @@ use crate::ltfs::recovery::CapturedIndexSource;
 
 /// Extraction alone does not grant publication or device authority. The one
 /// decoded body's extent Vec is moved here, never duplicated for staging.
-struct CapturedImportBody {
+pub(in crate::managed_catalog) struct CapturedImportBody {
     source: IndexSourceIdentity,
     scan: Uuid,
     logical_uid: u64,
@@ -19,12 +19,104 @@ struct CapturedImportBody {
     layout: BodyLayout<'static>,
 }
 
+pub(in crate::managed_catalog) async fn captured_import_body(
+    catalog: &ManagedCatalog,
+    import: &TapeImport,
+    owner: u64,
+    captured: &CapturedIndexSource,
+    label: &LtfsLabel,
+    row: &StagedImportEntry,
+    binding: &ImportSourceBinding,
+) -> Result<Option<CapturedImportBody>> {
+    if !matches!(
+        row.source_data.as_deref(),
+        Some([StagedSourceData::Data { .. }])
+    ) {
+        return Ok(None);
+    }
+    let CapturedImportEntry::Data(body) = capture_body(captured, label, row, 0, binding)? else {
+        return Err(CatalogError::Corrupt("导入正文缺少实带布局"));
+    };
+    if body.content_digest == ContentDigest::Unknown {
+        return Err(CatalogError::Invalid("导入正文缺少可信摘要"));
+    }
+    let namespace = binding.placement.namespace;
+    let manifest = body.layout.manifest()?;
+    let marker = progress_key(namespace, manifest);
+    let mut next = 0;
+    while next < manifest.chunks {
+        let expected = next;
+        let layout = &body.layout;
+        let identity = &body.source;
+        let marker = &marker;
+        next = catalog
+            .db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        import.require_layout_stage(&tr, owner, identity).await?;
+                        let saved = tr.get(marker, false).await?;
+                        let first = saved
+                            .as_deref()
+                            .map(|raw| decode_progress(raw, manifest))
+                            .transpose()?
+                            .unwrap_or(0);
+                        if first > expected {
+                            return Ok(first);
+                        }
+                        if first < expected {
+                            return Err(CatalogError::Corrupt("导入正文布局暂存进度倒退"));
+                        }
+                        let end = (first + CHUNKS_PER_TRANSACTION as u32).min(manifest.chunks);
+                        for index in first..end {
+                            let bytes = layout.chunk(manifest, index)?;
+                            let key = chunk_key(namespace, manifest, index);
+                            match tr.get(&key, false).await? {
+                                Some(old) if old.as_ref() != bytes => {
+                                    return Err(CatalogError::Corrupt("导入正文布局分片冲突"));
+                                }
+                                Some(_) => {}
+                                None => tr.set(&key, &bytes),
+                            }
+                        }
+                        tr.set(marker, &progress(manifest, end));
+                        Ok(end)
+                    }
+                    .await,
+                )
+            })
+            .await??;
+    }
+    catalog
+        .verify_body_layout_object(namespace, manifest)
+        .await?;
+    Ok(Some(body))
+}
+
 enum CapturedImportEntry {
     Data(CapturedImportBody),
     MetadataOnly,
 }
 
 impl CapturedImportBody {
+    pub(in crate::managed_catalog) async fn binding_rows(
+        &self,
+        tr: &Transaction,
+        namespace: Uuid,
+        file: Uuid,
+        copy_id: Uuid,
+        copy: &PhysicalCopy,
+        exact_raw: &[u8],
+    ) -> Result<[(Vec<u8>, Vec<u8>); 2]> {
+        let binding = self.bind_exact_copy(namespace, file, copy_id, copy, exact_raw)?;
+        require_complete(tr, namespace, binding.manifest).await?;
+        let raw = binding.encode()?;
+        let marker = required_copy_value(&raw).to_vec();
+        Ok([
+            (binding_key(namespace, file, copy_id), raw),
+            (required_copy_key(namespace, file, copy_id), marker),
+        ])
+    }
     // The original projection transaction chooses the inode/copy/version and
     // encodes exact R first. No stage record predicts or reserves those IDs.
     fn bind_exact_copy(

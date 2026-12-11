@@ -165,13 +165,7 @@ impl Worker {
                     })
                     .ok_or_else(|| unavailable("接入发布后物理驱动器位置或卷身份不符"))?;
                 self.reader(active, permit)
-                    .verify_loaded_drive(
-                        &owner,
-                        &placement.barcode,
-                        &label,
-                        self.files.spool_dir(),
-                        false,
-                    )
+                    .verify_loaded_drive(&owner, &placement.barcode, &label, self.files.spool_dir())
                     .await
                     .map_err(|error| unavailable(format!("{error:?}")))?;
                 active.owner = Some(owner);

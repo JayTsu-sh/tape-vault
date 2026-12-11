@@ -29,6 +29,31 @@ struct Reads {
     arrived: Mutex<u8>,
     both: Condvar,
     range_commands: Mutex<Vec<u8>>,
+    index_reads: AtomicUsize,
+    body_reads: AtomicUsize,
+    fixed_reads: AtomicUsize,
+    fixed_read_gate: Mutex<Option<FixedReadGate>>,
+    short_fixed_after: AtomicUsize,
+    corrupt_body: AtomicBool,
+}
+
+struct FixedReadGate {
+    at: usize,
+    reached: mpsc::Sender<()>,
+    resume: mpsc::Receiver<()>,
+}
+
+fn batched_payload() -> Vec<u8> {
+    // At least three commands let the fault stop an in-flight READ after
+    // the client already holds a verified prefix.
+    let full_mib = if std::env::var("TAPE_RS_WHOLE_READ_BATCH_MIB").as_deref() == Ok("8") {
+        20
+    } else {
+        12
+    };
+    (0usize..(full_mib * (1 << 20) + (1 << 19) + 37))
+        .map(|offset| ((offset.wrapping_mul(17) + (offset >> 19)) % 251) as u8)
+        .collect()
 }
 
 #[derive(Default)]
@@ -159,7 +184,72 @@ impl ScsiTransport for ObservedDrive {
         if self.trace_ranges {
             self.reads.range_commands.lock().unwrap().push(cdb[0]);
         }
-        let result = self.inner.execute_read(cdb, buf, ms)?;
+        let fixed_read = cdb[0] == 0x08 && cdb[1] & 1 != 0;
+        let read_number =
+            fixed_read.then(|| self.reads.fixed_reads.fetch_add(1, Ordering::Relaxed) + 1);
+        let result = if fixed_read
+            && self
+                .reads
+                .short_fixed_after
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                == Ok(1)
+        {
+            let mut shorter = <[u8; 6]>::try_from(cdb).unwrap();
+            shorter[4] = 3;
+            let mut result = self
+                .inner
+                .execute_read(&shorter, &mut buf[..3 * (512 << 10)], ms)?;
+            result.status = 2;
+            result.sense = tape_rs::scsi::sense::SenseInfo::from_bytes(&[
+                0xf0,
+                0,
+                0x20,
+                0,
+                0,
+                0,
+                cdb[4] - shorter[4],
+                10,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]);
+            result
+        } else {
+            self.inner.execute_read(cdb, buf, ms)?
+        };
+        let gate = read_number.and_then(|at| {
+            let mut gate = self.reads.fixed_read_gate.lock().unwrap();
+            if gate.as_ref().is_some_and(|gate| gate.at == at) {
+                gate.take()
+            } else {
+                None
+            }
+        });
+        if let Some(gate) = gate {
+            gate.reached.send(()).unwrap();
+            gate.resume.recv_timeout(Duration::from_secs(8)).unwrap();
+        }
+        if cdb[0] == 0x08
+            && buf[..result.transferred]
+                .split(|byte| *byte == b'<')
+                .skip(1)
+                .any(|bytes| bytes.starts_with(b"ltfsindex"))
+        {
+            self.reads.index_reads.fetch_add(1, Ordering::Relaxed);
+        }
+        if cdb[0] == 0x08 && buf[..result.transferred].starts_with(self.body) {
+            self.reads.body_reads.fetch_add(1, Ordering::Relaxed);
+            if self.reads.corrupt_body.load(Ordering::Relaxed) {
+                buf[0] ^= 1;
+            }
+        }
         if self.require_overlap
             && cdb.first() == Some(&0x08)
             && buf[..result.transferred].starts_with(self.body)
@@ -182,7 +272,7 @@ impl ScsiTransport for ObservedDrive {
     fn execute_write(&self, cdb: &[u8], buf: &[u8], ms: u32) -> Result<ScsiResult> {
         self.check_path()?;
         if self.writes.is_none() {
-            assert_eq!(cdb[0], 0x5f, "已装卷读取驱动器只可更改预留");
+            assert!(matches!(cdb[0], 0x5f | 0x55), "正文读只可更改预留和块模式");
         }
         self.trace_mutation_during_fdb_outage(cdb[0]);
         let result = self.inner.execute_write(cdb, buf, ms)?;
@@ -241,6 +331,12 @@ struct ChangerTrace {
     moves: Mutex<Vec<(u64, u16, u16)>>,
     hide_postcondition: AtomicBool,
     lose_owner: AtomicBool,
+    drive_handoff: Mutex<Option<DrivePathHandoff>>,
+}
+
+struct DrivePathHandoff {
+    original: Arc<AtomicBool>,
+    successor: Arc<AtomicBool>,
 }
 
 struct ObservedChanger {
@@ -271,6 +367,12 @@ impl ScsiTransport for ObservedChanger {
             u16::from_be_bytes([cdb[6], cdb[7]]),
         ));
         self.trace.ongoing.fetch_sub(1, Ordering::SeqCst);
+        if result.is_ok()
+            && let Some(paths) = self.trace.drive_handoff.lock().unwrap().take()
+        {
+            paths.original.store(false, Ordering::SeqCst);
+            paths.successor.store(true, Ordering::SeqCst);
+        }
         if result.is_ok() && self.trace.lose_owner.swap(false, Ordering::SeqCst) {
             self.enabled.store(false, Ordering::SeqCst);
             return Err(TapeError::NotReady(
@@ -309,8 +411,10 @@ enum Scenario {
     WriteRecovery,
     WriteFdbFault,
     Cold,
+    CatalogCold,
     ColdMountLimit,
     ChangerFailover,
+    MovedDriveFailover,
 }
 
 impl Scenario {
@@ -443,6 +547,18 @@ fn s3_get_recalls_two_cold_volumes() {
 }
 
 #[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；三节点 Raft、S3 TCP 和 SimLibrary"]
+fn s3_cold_get_reads_published_layout_without_scanning_tape_index() {
+    run_drive_reads(Scenario::CatalogCold);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER 和私有 fdbserver PID，验证流式 GET 在途读期间目录断连"]
+fn s3_streaming_get_stops_after_fdb_permission_is_lost() {
+    exercise_drive_reads(Scenario::CatalogCold, true);
+}
+
+#[test]
 #[ignore = "需要隔离 FDB；用异构驱动器验证冷读按池挂载上限退带"]
 fn s3_cold_get_frees_mount_capacity_on_another_drive() {
     run_drive_reads(Scenario::ColdMountLimit);
@@ -452,6 +568,12 @@ fn s3_cold_get_frees_mount_capacity_on_another_drive() {
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；模拟 MOVE 回执丢失、库存不可用和机械手接管"]
 fn s3_cold_get_recovers_original_move_after_changer_takeover() {
     run_drive_reads(Scenario::ChangerFailover);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB；机械搬带后原驱动 owner 丢失，接任完成同一召回"]
+fn s3_cold_get_recovers_moved_recall_after_drive_takeover() {
+    run_drive_reads(Scenario::MovedDriveFailover);
 }
 
 #[test]
@@ -479,6 +601,7 @@ fn drive_fixture(
     cluster: &str,
     third_tape_pool: usize,
     mount_limit: bool,
+    import_seed: bool,
 ) -> Fixture {
     use super::library_bootstrap::{start_native_actor, stop_native_actors};
     use tape_rs::client::fdb::FdbClient;
@@ -533,19 +656,22 @@ fn drive_fixture(
             &tape,
             &MkltfsOptions {
                 volume_id: format!("READ{index:02}"),
-                block_size: 64 << 10,
+                block_size: if import_seed && index == 0 {
+                    512 << 10
+                } else {
+                    64 << 10
+                },
                 ..Default::default()
             },
         )
         .unwrap();
-        let mut volume = LtfsVolume::mount(&tape).unwrap();
-        volume
-            .append_file(
-                &format!("/file-{index}"),
-                &mut format!("content-{index}").as_bytes(),
-            )
-            .unwrap();
-        volume.commit().unwrap();
+        if import_seed && index == 0 {
+            let mut volume = LtfsVolume::mount(&tape).unwrap();
+            volume
+                .append_file("/imported", &mut b"imported payload".as_slice())
+                .unwrap();
+            volume.commit().unwrap();
+        }
         TapeDrive::new(&tape).unload().unwrap();
         library
             .insert_cartridge(medium.cartridge(barcode).unwrap(), index)
@@ -643,6 +769,66 @@ fn drive_fixture(
             assert!(Instant::now() < deadline, "逐驱夹具导入未结清：{status}");
             std::thread::sleep(Duration::from_millis(50));
         }
+        {
+            let mut files = vec![(
+                format!("file-{index}"),
+                format!("content-{index}").into_bytes(),
+            )];
+            if import_seed && index == 0 {
+                files.push(("batched".into(), batched_payload()));
+            }
+            for (name, bytes) in files {
+                let parent = client.stat(&serial, pool, "/").unwrap().unwrap();
+                let condition = UploadCondition::Create {
+                    namespace,
+                    parent: parent["id"].as_str().unwrap().parse().unwrap(),
+                };
+                let source = root.join(format!("seed-body-{name}"));
+                let journal = root.join(format!("seed-upload-{name}"));
+                fs::write(&source, bytes).unwrap();
+                client
+                    .prepare_file(
+                        &serial,
+                        pool,
+                        &format!("/{name}"),
+                        &source,
+                        condition,
+                        Some(barcode),
+                        &journal,
+                    )
+                    .unwrap();
+                client.upload_saved(&journal).unwrap();
+            }
+            let pool_text = pool.to_string();
+            let tape = client
+                .tape(&serial, &namespace.to_string(), Some(&pool_text), barcode)
+                .unwrap();
+            let assignment = &tape["tape"]["assignment"];
+            let home = root.join(format!("seed-home-{index}.json"));
+            client
+                .prepare_control(
+                    &serial,
+                    namespace,
+                    json!({
+                        "kind":"media-move","barcode":barcode,"destination":"homeslot",
+                        "pool":pool,"volume":volume,"revision":assignment["revision"],
+                    }),
+                )
+                .unwrap()
+                .save_new(&home)
+                .unwrap();
+            client.submit_management(&home).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(25);
+            loop {
+                let task = client.management_request_status(&home, false).unwrap();
+                if task["status"] == "succeeded" {
+                    break;
+                }
+                assert_ne!(task["status"], "failed", "{task}");
+                assert!(Instant::now() < deadline, "夹具归槽未结清：{task}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
     }
     if mount_limit {
         let request = root.join("mount-limit.json");
@@ -690,6 +876,10 @@ fn drive_fixture(
 }
 
 fn run_drive_reads(scenario: Scenario) {
+    exercise_drive_reads(scenario, false);
+}
+
+fn exercise_drive_reads(scenario: Scenario, read_fdb_fault: bool) {
     let _ = env_logger::builder().is_test(true).try_init();
     let write_yield = matches!(
         scenario,
@@ -699,13 +889,15 @@ fn run_drive_reads(scenario: Scenario) {
         || matches!(
             scenario,
             Scenario::Cold
+                | Scenario::CatalogCold
                 | Scenario::ColdMountLimit
                 | Scenario::ChangerFailover
+                | Scenario::MovedDriveFailover
                 | Scenario::WriteCold
         );
     let cluster = std::env::var("FDB_TEST_CLUSTER").expect("需要隔离 FDB");
-    let isolated_fdb =
-        (scenario == Scenario::WriteFdbFault).then(|| ResumeIsolatedFdb::from_fixture(&cluster));
+    let isolated_fdb = (scenario == Scenario::WriteFdbFault || read_fdb_fault)
+        .then(|| ResumeIsolatedFdb::from_fixture(&cluster));
     let _network = unsafe { foundationdb::boot() };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -716,6 +908,7 @@ fn run_drive_reads(scenario: Scenario) {
         &cluster,
         usize::from(!write_yield),
         scenario == Scenario::ColdMountLimit,
+        scenario == Scenario::CatalogCold,
     );
     if cold {
         for drive in 0..2 {
@@ -828,7 +1021,10 @@ fn run_drive_reads(scenario: Scenario) {
                         body: [b"content-0", b"content-1"][index],
                         bit: 1 << index,
                         require_overlap: scenario == Scenario::Loaded,
-                        trace_ranges: scenario == Scenario::WriteLoaded && index == 0,
+                        trace_ranges: matches!(
+                            scenario,
+                            Scenario::WriteLoaded | Scenario::CatalogCold
+                        ) && index == 0,
                         writes: (scenario.writes() || scenario == Scenario::NativeWrite)
                             .then(|| (writes.clone(), id, index)),
                     };
@@ -924,7 +1120,10 @@ fn run_drive_reads(scenario: Scenario) {
         let server = listener.map(|listener| {
             let native = matches!(
                 scenario,
-                Scenario::Cold | Scenario::ChangerFailover | Scenario::NativeWrite
+                Scenario::Cold
+                    | Scenario::CatalogCold
+                    | Scenario::ChangerFailover
+                    | Scenario::NativeWrite
             )
             .then(|| {
                 catalog_http::drive_ha_writer_router(
@@ -1595,6 +1794,138 @@ fn run_drive_reads(scenario: Scenario) {
                 assert_eq!(reply.0, 200, "{}", String::from_utf8_lossy(&reply.2));
                 assert_eq!(reply.2, body);
             }
+        }
+    } else if scenario == Scenario::MovedDriveFailover {
+        wait_status(73, 0, &|s| s["state"] == "idle" && s["owner"] == 71);
+        *changer.drive_handoff.lock().unwrap() = Some(DrivePathHandoff {
+            original: paths[&(71, 0)].clone(),
+            successor: paths[&(73, 0)].clone(),
+        });
+        expect_body(0);
+        wait_status(73, 0, &|s| s["state"] == "ready" && s["owner"] == 73);
+        assert_eq!(changer.moves.lock().unwrap().len(), 1);
+        assert_eq!(f.library.loaded_barcode(0).as_deref(), Some(BARCODES[0]));
+    } else if scenario == Scenario::CatalogCold {
+        wait_status(73, 0, &|s| s["state"] == "idle" && s["owner"] == 71);
+        wait_status(73, 1, &|s| s["state"] == "idle" && s["owner"] == 72);
+        assert!(changer.moves.lock().unwrap().is_empty());
+        let before = reads.index_reads.load(Ordering::Relaxed);
+        expect_body(0);
+        assert_eq!(changer.moves.lock().unwrap().len(), 1);
+        assert_eq!(
+            reads.index_reads.load(Ordering::Relaxed),
+            before,
+            "从槽位召回后的 S3 GET 必须直接读取正文，不能扫描 LTFS 索引"
+        );
+        let bucket = s3::bucket_name(&f.serial, &f.pools[0].to_string());
+        let imported = servers[&73].request("GET", &format!("/{bucket}/imported"), None);
+        assert_eq!(imported.0, 200);
+        assert_eq!(imported.2, b"imported payload");
+        let fixed = reads.fixed_reads.load(Ordering::Relaxed);
+        let trace_start = reads.range_commands.lock().unwrap().len();
+        let batched = servers[&73].request("GET", &format!("/{bucket}/batched"), None);
+        assert_eq!(batched.0, 200);
+        assert_eq!(batched.2, batched_payload());
+        if std::env::var("TAPE_RS_WHOLE_READ_PR_WINDOW").as_deref() == Ok("4") {
+            let trace = reads.range_commands.lock().unwrap();
+            let body = trace[trace_start..]
+                .iter()
+                .copied()
+                .filter(|op| matches!(op, 0x08 | 0x5e))
+                .collect::<Vec<_>>();
+            assert!(
+                body.windows(2).any(|commands| commands == [0x08, 0x08]),
+                "连续正文读取窗口必须有相邻 READ，中间无需再次检查 PR"
+            );
+        }
+        let whole_batches = match std::env::var("TAPE_RS_WHOLE_READ_BATCH_MIB").as_deref() {
+            Ok("4" | "8") => 3,
+            _ => 6,
+        };
+        assert_eq!(
+            reads.fixed_reads.load(Ordering::Relaxed) - fixed,
+            whole_batches
+        );
+        let fixed = reads.fixed_reads.load(Ordering::Relaxed);
+        let range = servers[&73].request(
+            "GET",
+            &format!("/{bucket}/batched"),
+            Some("Range: bytes=0-8388607\r\n"),
+        );
+        assert_eq!(range.0, 206);
+        assert_eq!(range.2, batched.2[..8 << 20]);
+        assert_eq!(reads.fixed_reads.load(Ordering::Relaxed) - fixed, 4);
+        reads.short_fixed_after.store(2, Ordering::Relaxed);
+        let fixed = reads.fixed_reads.load(Ordering::Relaxed);
+        let recovered = servers[&73].request("GET", &format!("/{bucket}/batched"), None);
+        assert_eq!(
+            recovered.0,
+            200,
+            "{}",
+            String::from_utf8_lossy(&recovered.2)
+        );
+        assert_eq!(recovered.2, batched.2);
+        assert_eq!(reads.fixed_reads.load(Ordering::Relaxed) - fixed, 2);
+        assert_eq!(reads.index_reads.load(Ordering::Relaxed), before);
+        reads.corrupt_body.store(true, Ordering::Relaxed);
+        let corrupt = get(0, None);
+        assert_eq!(corrupt.0, 503, "摘要不符时不能返回成功正文");
+        assert_eq!(reads.index_reads.load(Ordering::Relaxed), before);
+        reads.corrupt_body.store(false, Ordering::Relaxed);
+        let read_attempts = reads.body_reads.load(Ordering::Relaxed);
+        assert_eq!(get(0, None).0, 503, "已经隔离的原副本不能再次读取");
+        assert_eq!(reads.body_reads.load(Ordering::Relaxed), read_attempts);
+        expect_body(1);
+        if read_fdb_fault {
+            let fd = isolated_fdb.as_ref().unwrap().0;
+            let path = format!("/{bucket}/batched");
+            let fixed = reads.fixed_reads.load(Ordering::Relaxed);
+            let (reached, reading) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            *reads.fixed_read_gate.lock().unwrap() = Some(FixedReadGate {
+                at: fixed + 3,
+                reached,
+                resume,
+            });
+
+            use std::io::{BufRead, BufReader};
+            let mut client = std::net::TcpStream::connect(&servers[&73].address).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            write!(
+                client,
+                "GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut wire = BufReader::new(client);
+            let mut header = String::new();
+            while !header.ends_with("\r\n\r\n") {
+                assert_ne!(wire.read_line(&mut header).unwrap(), 0);
+            }
+            assert!(header.starts_with("HTTP/1.1 200 "), "{header}");
+            assert!(
+                header
+                    .to_ascii_lowercase()
+                    .contains(&format!("content-length: {}", batched.2.len()))
+            );
+            let mut prefix = [0u8; 32];
+            wire.read_exact(&mut prefix).unwrap();
+            assert_eq!(prefix, batched.2[..prefix.len()]);
+            reading.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            kill(fd, Signal::SIGSTOP).unwrap();
+            std::thread::sleep(Duration::from_millis(1_200));
+            let returned = Instant::now();
+            release.send(()).unwrap();
+            let mut suffix = Vec::new();
+            if let Err(error) = wire.read_to_end(&mut suffix) {
+                assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+            }
+            assert!(returned.elapsed() < Duration::from_secs(3));
+            assert!(prefix.len() + suffix.len() < batched.2.len());
+            assert_eq!(reads.fixed_reads.load(Ordering::Relaxed), fixed + 3);
+            kill(fd, Signal::SIGCONT).unwrap();
         }
     } else if scenario == Scenario::Cold {
         wait_status(73, 0, &|s| s["state"] == "idle" && s["owner"] == 71);

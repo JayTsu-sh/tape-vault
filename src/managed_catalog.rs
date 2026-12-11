@@ -11,7 +11,7 @@ mod attribute_objects;
 mod body_layouts;
 pub(crate) use body_layouts::{
     BodyLayout, CommittedLayoutSource, CopyLayoutBinding, RANGE_CHUNK_BYTES, RangeChecksumBuilder,
-    RangeChecksums, VerifiedExistingCopyLayout,
+    RangeChecksums, UploadChunkDigests, VerifiedExistingCopyLayout,
 };
 mod upload_receipts;
 pub use upload_receipts::{ActiveUploadReceipt, UploadReceiptOutcome};
@@ -582,8 +582,9 @@ enum ScanAction {
     Cancel,
 }
 
+#[derive(Clone)]
 pub struct ManagedCatalog {
-    db: Database,
+    db: std::sync::Arc<Database>,
 }
 
 impl ManagedCatalog {
@@ -591,7 +592,9 @@ impl ManagedCatalog {
         let db = Database::new(cluster_file)?;
         db.set_option(DatabaseOption::TransactionTimeout(5000))?;
         db.set_option(DatabaseOption::TransactionRetryLimit(8))?;
-        Ok(Self { db })
+        Ok(Self {
+            db: std::sync::Arc::new(db),
+        })
     }
 
     /// Initialize an empty namespace. The nil inode is its stable root.

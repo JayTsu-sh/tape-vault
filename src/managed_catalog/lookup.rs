@@ -150,6 +150,10 @@ impl ActiveReadSource {
         self.layout.as_ref()
     }
 
+    pub(in crate::managed_catalog) fn binding_location(&self) -> &body_layouts::BindingLocation {
+        &self.location
+    }
+
     pub(crate) fn needs_marker_upgrade(&self) -> bool {
         self.marker_upgrade
     }
@@ -172,6 +176,20 @@ impl ActiveReadSource {
     pub(crate) fn is_retained(&self) -> bool {
         self.ledger.is_some()
     }
+    pub(crate) async fn prepare_inline_body_plan(
+        &self,
+        catalog: &ManagedCatalog,
+        maximum_bytes: u64,
+    ) -> crate::error::Result<Option<VerifiedPhysicalPlan>> {
+        let binding = self
+            .layout
+            .as_ref()
+            .ok_or_else(|| crate::error::TapeError::Catalog("缺少 FDB 正文布局绑定".into()))?;
+        catalog
+            .prepare_inline_body_read_plan_at(binding, &self.location, maximum_bytes)
+            .await
+    }
+
     pub(crate) async fn prepare_body_plan(
         &self,
         catalog: &ManagedCatalog,
@@ -261,66 +279,6 @@ impl ActiveReadSource {
             }
         }
         Ok((path, node))
-    }
-
-    /// An ordinary immutable body may also be proved by the currently verified
-    /// index. Imported aliases and hashless/changed historical bodies retain
-    /// their exact original-source read path. This never grants device access.
-    pub(crate) fn plan_current_body(
-        &self,
-        entry: crate::ltfs::index::IndexEntry,
-    ) -> Option<ResolvedRead> {
-        let ResolvedPath::File {
-            id,
-            head,
-            copy,
-            placement,
-            attributes,
-            ..
-        } = self.resolved.clone()
-        else {
-            return None;
-        };
-        let ContentDigest::Sha256(expected) = copy.content_digest else {
-            return None;
-        };
-        if copy.media.is_some() {
-            return None;
-        }
-        let crate::ltfs::index::IndexEntry::File { path, node } = entry else {
-            return None;
-        };
-        let mut hashes = node
-            .xattrs
-            .iter()
-            .filter(|x| x.key == crate::ltfs::index::XATTR_SHA256);
-        let hash = hashes.next()?;
-        if node.meta.file_uid != copy.ltfs_file_uid
-            || node.length != copy.size
-            || node.symlink.is_some()
-            || hash.base64
-            || hash.value
-                != expected
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>()
-            || hashes.next().is_some()
-        {
-            return None;
-        }
-        Some(ResolvedRead {
-            id,
-            head,
-            copy: *copy,
-            placement,
-            physical: CachedFile {
-                path,
-                length: node.length,
-                symlink: None,
-                extents: node.extents,
-            },
-            attributes,
-        })
     }
 
     /// The projection is selected at the same FDB read version as the copy.

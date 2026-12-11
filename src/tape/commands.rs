@@ -25,6 +25,8 @@ pub(crate) const SCSI_6_TRANSFER_MAX: usize = 0xFF_FFFF;
 pub(crate) const BATCH_RECORD_BYTES: usize = 512 << 10;
 #[cfg(feature = "fdb")]
 pub(crate) const BATCH_RECORDS: usize = 4;
+#[cfg(feature = "fdb")]
+pub(crate) const MAX_BATCH_RECORDS: usize = 4 * BATCH_RECORDS;
 
 #[cfg(feature = "fdb")]
 pub(crate) fn block_mode_rejected(error: &TapeError) -> bool {
@@ -395,12 +397,15 @@ impl<'a> TapeDrive<'a> {
     /// False means a complete current ILI, so the caller may re-position.
     #[cfg(feature = "fdb")]
     pub(crate) fn read_fixed_batch(&self, buf: &mut [u8]) -> Result<bool> {
-        if buf.len() != BATCH_RECORD_BYTES * BATCH_RECORDS {
+        let records = buf.len() / BATCH_RECORD_BYTES;
+        if !buf.len().is_multiple_of(BATCH_RECORD_BYTES)
+            || ![BATCH_RECORDS, 2 * BATCH_RECORDS, MAX_BATCH_RECORDS].contains(&records)
+        {
             return Err(TapeError::Refused {
-                reason: "固定块 READ 必须提供四条记录的缓冲".into(),
+                reason: "固定块 READ 必须提供四条、八条或十六条记录的缓冲".into(),
             });
         }
-        let cdb = cdb::read_6(true, BATCH_RECORDS as u32);
+        let cdb = cdb::read_6(true, records as u32);
         let result = self.device.execute_read(&cdb, buf, 120_000)?;
         let sense = result.sense;
         if result.status == 0
@@ -418,7 +423,7 @@ impl<'a> TapeDrive<'a> {
             && sense.current_condition() == Some((0, 0, 0))
             && sense
                 .information
-                .is_some_and(|n| (1..=BATCH_RECORDS as i32).contains(&n))
+                .is_some_and(|n| (1..=records as i32).contains(&n))
         {
             return Ok(false);
         }

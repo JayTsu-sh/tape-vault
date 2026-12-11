@@ -1,5 +1,6 @@
 //! Active media intake. The pool gate hides provisional nodes until the whole
 //! immutable source is projected; a durable undo journal supports cancellation.
+use super::super::body_layouts::{CapturedImportBody, captured_import_body, import_binding_key};
 use super::*;
 use crate::catalog::volume_extents::ExpectedIndex;
 use crate::ltfs::recovery::IndexSourceIdentity;
@@ -45,6 +46,40 @@ impl TapeImportSource {
 }
 
 impl TapeImport {
+    pub(in crate::managed_catalog) async fn require_layout_stage(
+        &self,
+        tr: &Transaction,
+        owner: u64,
+        identity: &IndexSourceIdentity,
+    ) -> Result<()> {
+        let value = state(tr, self, owner).await?;
+        if value["abort"] == true {
+            return Err(CatalogError::PoolImporting);
+        }
+        let proof = source(&value["source"])?.ok_or(CatalogError::Incomplete)?;
+        if value["phase"] != "materialize" || &proof.identity != identity {
+            return Err(CatalogError::Incomplete);
+        }
+        Ok(())
+    }
+
+    fn layout_source(&self, proof: &TapeImportSource) -> ImportSourceBinding {
+        let index = proof.index();
+        ImportSourceBinding {
+            placement: VolumePlacement {
+                volume_id: index.volume_uuid,
+                namespace: self.request.namespace(),
+                pool_id: self.pool(),
+                library_serial: self.serial().into(),
+                barcode: self.barcode().into(),
+            },
+            scan: VolumeScan {
+                generation: index.generation,
+                id: self.scan(),
+            },
+            source: index,
+        }
+    }
     async fn require_authority(&self, tr: &Transaction, owner: u64) -> Result<()> {
         self.actor
             .require(tr, self.serial(), self.route, owner)
@@ -573,14 +608,53 @@ impl ManagedCatalog {
         Ok(true)
     }
 
-    /// Validate or project one independently verified logical entry. Existing
-    /// directories keep their identity and attributes; files never overwrite.
-    pub async fn project_tape_import_entry(
+    pub(crate) async fn preflight_tape_import_entry(
+        &self,
+        import: &TapeImport,
+        owner: u64,
+        entry: &StagedImportEntry,
+    ) -> Result<()> {
+        self.project_tape_import_entry_inner(import, owner, entry, false, None)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(in crate::managed_catalog) async fn project_tape_import_entry(
         &self,
         import: &TapeImport,
         owner: u64,
         entry: &StagedImportEntry,
         write: bool,
+    ) -> Result<()> {
+        self.project_tape_import_entry_inner(import, owner, entry, write, None)
+            .await
+    }
+
+    /// Project a single entry from the physical source captured by this import.
+    pub(crate) async fn project_captured_tape_import_entry(
+        &self,
+        import: &TapeImport,
+        owner: u64,
+        entry: &StagedImportEntry,
+        captured: &crate::ltfs::recovery::CapturedIndexSource,
+        label: &crate::ltfs::label::LtfsLabel,
+        proof: &TapeImportSource,
+    ) -> Result<()> {
+        import.require_projection_actor()?;
+        let binding = import.layout_source(proof);
+        let body =
+            captured_import_body(self, import, owner, captured, label, entry, &binding).await?;
+        self.project_tape_import_entry_inner(import, owner, entry, true, body.as_ref())
+            .await
+    }
+
+    async fn project_tape_import_entry_inner(
+        &self,
+        import: &TapeImport,
+        owner: u64,
+        entry: &StagedImportEntry,
+        write: bool,
+        body: Option<&CapturedImportBody>,
     ) -> Result<()> {
         import.require_projection_actor()?;
         if write {
@@ -626,9 +700,11 @@ impl ManagedCatalog {
                                 return Err(CatalogError::Corrupt("介质入口路径与来源不符"));
                             }
                             if import.refresh.is_some() {
-                                return refresh::project(&tr, import, entry, write, value, &proof)
-                                    .await
-                                    .map(|()| true);
+                                return refresh::project(
+                                    &tr, import, entry, write, value, &proof, body,
+                                )
+                                .await
+                                .map(|()| true);
                             }
                             retired_nodes::require_native_path_allowed(
                                 &tr,
@@ -671,20 +747,7 @@ impl ManagedCatalog {
                             else {
                                 return Ok(false);
                             };
-                            let binding = ImportSourceBinding {
-                                placement: VolumePlacement {
-                                    volume_id: proof.index().volume_uuid,
-                                    namespace: import.request.namespace(),
-                                    pool_id: import.pool(),
-                                    library_serial: import.serial().into(),
-                                    barcode: import.barcode().into(),
-                                },
-                                scan: VolumeScan {
-                                    generation: proof.index().generation,
-                                    id: import.scan(),
-                                },
-                                source: proof.index(),
-                            };
+                            let binding = import.layout_source(&proof);
                             let parent = mapping.parent;
                             let name = mapping.name.as_bytes().to_vec();
                             let child = child_key(import.request.namespace(), parent, &name);
@@ -733,6 +796,19 @@ impl ManagedCatalog {
                                 plan.parent = parent;
                                 let copy = &plan.copies[0];
                                 let copy_value = encode_physical_copy(&copy.copy)?;
+                                if let Some(body) = body {
+                                    writes.extend(
+                                        body.binding_rows(
+                                            &tr,
+                                            import.request.namespace(),
+                                            plan.id,
+                                            copy.id,
+                                            &copy.copy,
+                                            &copy_value,
+                                        )
+                                        .await?,
+                                    );
+                                }
                                 let mut reverse = copy.copy.version.to_be_bytes().to_vec();
                                 reverse.extend_from_slice(&Sha256::digest(&copy_value));
                                 writes.extend([
@@ -1660,6 +1736,7 @@ fn validate_undo_key(import: &TapeImport, proof: &TapeImportSource, key: &[u8]) 
     let origin = refresh::origin_prefix(ns, proof.index().volume_uuid, import.scan());
     let suppressed = refresh::suppression_prefix(ns, proof.index().volume_uuid, import.scan());
     if !namespace_owned
+        && !import_binding_key(ns, key)
         && !key.starts_with(&volume)
         && !key.starts_with(&origin)
         && !key.starts_with(&suppressed)
@@ -1739,7 +1816,7 @@ fn decode_journal(raw: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
             .collect::<std::collections::BTreeSet<_>>()
             .len()
             != keys.len()
-        || keys.len() > 8
+        || keys.len() > 10
         || keys
             .iter()
             .any(|(key, hash)| key.is_empty() || hash.len() != 32)

@@ -621,7 +621,7 @@ impl ManagedCatalog {
                             if (projection.kind == NodeKind::Directory) != copy.is_none() {
                                 return Err(CatalogError::Corrupt("节点发布类型与原始副本不符"));
                             }
-                            let file_rows = if let Some((id, copy)) = &copy {
+                            let file_rows = if let Some(target_copy @ (id, copy)) = &copy {
                                 match (&baseline.current, &attempt.source_copy) {
                                     (
                                         Some(ResolvedPath::File {
@@ -656,6 +656,16 @@ impl ManagedCatalog {
                                     return Err(CatalogError::Corrupt(
                                         "节点属性发布存在孤立目标副本或反向记录",
                                     ));
+                                }
+                                if let Some(source) = &attempt.source_copy {
+                                    body_layouts::inherit_body_layout_at(
+                                        &tr,
+                                        attempt.namespace,
+                                        c.node,
+                                        source,
+                                        target_copy,
+                                    )
+                                    .await?;
                                 }
                                 let encoded = encode_physical_copy(copy)?;
                                 let mut volume_value = version.to_be_bytes().to_vec();

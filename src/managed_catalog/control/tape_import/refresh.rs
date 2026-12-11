@@ -628,7 +628,7 @@ fn checked_undo(
 ) -> Result<Undo> {
     let undo: Undo = parse(raw)?;
     if undo.version != 1
-        || undo.changes.len() > 8
+        || undo.changes.len() > 10
         || undo.path.len() > 2048
         || lookup::path_components(undo.path.as_bytes()).is_err()
         || undo.path == "/"
@@ -685,6 +685,7 @@ pub(super) async fn project(
     write: bool,
     value: Value,
     proof: &TapeImportSource,
+    body: Option<&CapturedImportBody>,
 ) -> Result<()> {
     let ns = import.request.namespace();
     let path = &entry.path.logical_path;
@@ -798,6 +799,17 @@ pub(super) async fn project(
             plan.copies[0].copy.version = version;
             let copy = &plan.copies[0];
             let bytes = encode_physical_copy(&copy.copy)?;
+            if let Some(body) = body {
+                let rows = body
+                    .binding_rows(tr, ns, id, copy.id, &copy.copy, &bytes)
+                    .await?;
+                for (key, value) in rows {
+                    if tr.get(&key, false).await?.is_some() {
+                        return Err(bad());
+                    }
+                    writes.push((key, Some(value)));
+                }
+            }
             let mut reverse = version.to_be_bytes().to_vec();
             reverse.extend_from_slice(&Sha256::digest(&bytes));
             if old.is_none() && tr.get(&node_key(ns, id), false).await?.is_some() {

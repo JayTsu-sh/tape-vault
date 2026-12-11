@@ -1,23 +1,56 @@
 use std::io::{self, Write};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::HttpBody;
 use bytes::Bytes;
 use hyper::body::{Frame as HttpFrame, SizeHint};
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
+use tokio::task::coop::unconstrained;
 use uuid::Uuid;
 
 use super::super::executor::ReadError;
 use crate::error::{Result as TapeResult, TapeError};
-use crate::managed_catalog::{RANGE_CHUNK_BYTES, RangeChecksums};
+use crate::managed_catalog::{CopyLayoutBinding, RANGE_CHUNK_BYTES, RangeChecksums};
 use crate::scsi::buffer::TransferBuffer;
+use crate::tape::commands::{BATCH_RECORDS, MAX_BATCH_RECORDS};
 
 pub(crate) const MAX_RANGE_MIB: u64 = 256;
 pub(crate) const MAX_RANGE_BYTES: u64 = MAX_RANGE_MIB << 20;
+const MAX_BATCH_CHUNKS: usize = MAX_BATCH_RECORDS / BATCH_RECORDS;
+
+#[derive(Debug, Default)]
+pub(super) struct StreamReadTiming {
+    pub(super) buffer_wait_us: AtomicU64,
+    pub(super) buffer_empty: AtomicU64,
+    pub(super) chunk_hash_us: AtomicU64,
+    pub(super) whole_hash_us: AtomicU64,
+    pub(super) send_us: AtomicU64,
+    pub(super) buffer_hold_us: AtomicU64,
+}
+
+fn observe(counter: &AtomicU64, since: Instant) {
+    counter.fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+}
+
+fn buffer_bytes(whole: bool, length: u64) -> usize {
+    static WHOLE_BATCH: OnceLock<usize> = OnceLock::new();
+    let chunk = RANGE_CHUNK_BYTES as usize;
+    if !whole || length < 4 * RANGE_CHUNK_BYTES {
+        return chunk;
+    }
+    *WHOLE_BATCH.get_or_init(
+        || match std::env::var("TAPE_RS_WHOLE_READ_BATCH_MIB").as_deref() {
+            Ok("8") => MAX_BATCH_CHUNKS * chunk,
+            Ok("4") => 2 * chunk,
+            _ => chunk,
+        },
+    )
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct RangeRequest {
@@ -36,6 +69,70 @@ impl RangeRequest {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StreamReadRequest {
+    Range(RangeRequest),
+    Whole {
+        object: Option<(Uuid, u64)>,
+        length: u64,
+    },
+}
+
+/// Speculative metadata and buffers held only for the existing admitted
+/// request. It grants no tape access and cannot be forwarded to another node.
+pub struct PreparedWholeRead {
+    binding: CopyLayoutBinding,
+    checksums: RangeChecksums,
+    buffers: Vec<TransferBuffer>,
+}
+
+impl std::fmt::Debug for PreparedWholeRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedWholeRead")
+            .field("buffers", &self.buffers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedWholeRead {
+    pub(crate) fn new(
+        binding: CopyLayoutBinding,
+        checksums: RangeChecksums,
+        length: u64,
+    ) -> io::Result<Self> {
+        let buffers = allocate_buffers(
+            stream_buffers(length > RANGE_CHUNK_BYTES, true),
+            buffer_bytes(true, length),
+        )?;
+        Ok(Self {
+            binding,
+            checksums,
+            buffers,
+        })
+    }
+
+    pub(super) fn matching(
+        self,
+        binding: &CopyLayoutBinding,
+    ) -> Option<(RangeChecksums, Vec<TransferBuffer>)> {
+        (self.binding == *binding).then_some((self.checksums, self.buffers))
+    }
+}
+
+fn stream_buffers(pipelined: bool, whole: bool) -> usize {
+    match (pipelined, whole) {
+        (true, true) => 4,
+        (true, false) => 2,
+        (false, _) => 1,
+    }
+}
+
+fn allocate_buffers(count: usize, bytes: usize) -> io::Result<Vec<TransferBuffer>> {
+    (0..count)
+        .map(|_| TransferBuffer::try_new(bytes).map_err(io::Error::other))
+        .collect()
+}
+
 pub(crate) enum RangeFrame {
     Data(Bytes),
     Unsupported,
@@ -47,6 +144,7 @@ pub struct RangeOutput {
     sender: mpsc::Sender<RangeFrame>,
     deadline: tokio::task::AbortHandle,
     expired: watch::Receiver<bool>,
+    cancel: watch::Sender<bool>,
     // A timed out HTTP request cannot return the permit while the drive still runs.
     _permit: Arc<OwnedSemaphorePermit>,
 }
@@ -57,6 +155,7 @@ pub(crate) fn pipe(
 ) -> (RangeOutput, mpsc::Receiver<RangeFrame>) {
     let (sender, receiver) = mpsc::channel(2);
     let (expire, expired) = watch::channel(false);
+    let cancel = expire.clone();
     let deadline = tokio::spawn(async move {
         tokio::time::sleep(timeout).await;
         let _ = expire.send(true);
@@ -67,6 +166,7 @@ pub(crate) fn pipe(
             sender,
             deadline,
             expired,
+            cancel,
             _permit: permit,
         },
         receiver,
@@ -74,11 +174,30 @@ pub(crate) fn pipe(
 }
 
 impl RangeOutput {
+    pub(super) fn cancellation(&self) -> watch::Sender<bool> {
+        self.cancel.clone()
+    }
+
     pub(crate) fn check_live(&self) -> io::Result<()> {
         if self.sender.is_closed() || *self.expired.borrow() {
             return Err(disconnected());
         }
         Ok(())
+    }
+
+    // This is the only sender after the verifier exits. Claim room for the
+    // final frame before proving the read, so a slow client cannot postpone
+    // its publication beyond the final authorization checks.
+    pub(super) fn wait_to_complete(&self) -> io::Result<()> {
+        self.check_live()?;
+        let mut expired = self.expired.clone();
+        futures_executor::block_on(unconstrained(async {
+            tokio::select! {
+                biased;
+                _ = expired.wait_for(|expired| *expired) => Err(disconnected()),
+                result = self.sender.reserve() => result.map(|_| ()).map_err(|_| disconnected()),
+            }
+        }))
     }
 
     pub(crate) fn complete(self, result: Result<Option<Bytes>, ReadError>) {
@@ -98,13 +217,13 @@ impl RangeOutput {
     fn send(&self, frame: RangeFrame) -> io::Result<()> {
         self.check_live()?;
         let mut expired = self.expired.clone();
-        futures_executor::block_on(async {
+        futures_executor::block_on(unconstrained(async {
             tokio::select! {
                 biased;
                 _ = expired.wait_for(|expired| *expired) => Err(disconnected()),
                 result = self.sender.send(frame) => result.map_err(|_| disconnected()),
             }
-        })
+        }))
     }
 }
 
@@ -174,6 +293,7 @@ struct BodyBuffer {
     start: usize,
     end: usize,
     recycle: mpsc::Sender<TransferBuffer>,
+    timing: Option<(Arc<StreamReadTiming>, Instant)>,
 }
 
 impl AsRef<[u8]> for BodyBuffer {
@@ -184,6 +304,9 @@ impl AsRef<[u8]> for BodyBuffer {
 
 impl Drop for BodyBuffer {
     fn drop(&mut self) {
+        if let Some((timing, since)) = &self.timing {
+            observe(&timing.buffer_hold_us, *since);
+        }
         if let Some(bytes) = self.bytes.take() {
             let _ = self.recycle.try_send(bytes);
         }
@@ -193,23 +316,104 @@ impl Drop for BodyBuffer {
 struct UnverifiedChunk {
     body: BodyBuffer,
     len: usize,
-    sha256: [u8; 32],
+    sha256: [[u8; 32]; MAX_BATCH_CHUNKS],
     last: bool,
 }
 
 impl UnverifiedChunk {
-    fn verify(self) -> TapeResult<Bytes> {
-        let data = self.body.bytes.as_ref().expect("range buffer").as_slice();
-        let digest: [u8; 32] = Sha256::digest(&data[..self.len]).into();
-        if digest != self.sha256 {
-            return Err(TapeError::ReadIntegrity("磁带范围正文 SHA-256 不符"));
-        }
-        Ok(Bytes::from_owner(self.body))
+    fn data(&self) -> &[u8] {
+        &self.body.bytes.as_ref().expect("range buffer").as_slice()[..self.len]
     }
+
+    fn verify_chunks(&self, timing: Option<&StreamReadTiming>) -> TapeResult<()> {
+        let start = timing.map(|_| Instant::now());
+        for (index, chunk) in self.data().chunks(RANGE_CHUNK_BYTES as usize).enumerate() {
+            let digest: [u8; 32] = Sha256::digest(chunk).into();
+            if digest != self.sha256[index] {
+                return Err(TapeError::ReadIntegrity("磁带范围正文 SHA-256 不符"));
+            }
+        }
+        if let Some((timing, start)) = timing.zip(start) {
+            observe(&timing.chunk_hash_us, start);
+        }
+        Ok(())
+    }
+
+    fn finish(self, whole: Option<&mut Sha256>, timing: Option<&StreamReadTiming>) -> Bytes {
+        if let Some(whole) = whole {
+            let start = timing.map(|_| Instant::now());
+            whole.update(self.data());
+            if let Some((timing, start)) = timing.zip(start) {
+                observe(&timing.whole_hash_us, start);
+            }
+        }
+        Bytes::from_owner(self.body)
+    }
+}
+
+fn verify_whole(proof: Option<(Sha256, [u8; 32])>) -> TapeResult<()> {
+    if let Some((hash, expected)) = proof
+        && <[u8; 32]>::from(hash.finalize()) != expected
+    {
+        return Err(TapeError::ReadIntegrity("磁带整对象 SHA-256 不符"));
+    }
+    Ok(())
 }
 
 fn missing_chunk() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "范围正文或摘要缺失")
+}
+
+// Only validated batches enter this stage. The whole digest and the client
+// consume them in tape order, with the last batch reserved for final proofs.
+fn finish_stream(
+    mut next: impl FnMut() -> TapeResult<UnverifiedChunk>,
+    output: &RangeOutput,
+    whole: Option<[u8; 32]>,
+    timing: Option<&StreamReadTiming>,
+) -> TapeResult<Bytes> {
+    let mut sha = whole.map(|_| Sha256::new());
+    loop {
+        let chunk = next()?;
+        output.check_live()?;
+        let last = chunk.last;
+        let body = chunk.finish(sha.as_mut(), timing);
+        if last {
+            verify_whole(sha.zip(whole))?;
+            return Ok(body);
+        }
+        let start = timing.map(|_| Instant::now());
+        output.send(RangeFrame::Data(body))?;
+        if let Some((timing, start)) = timing.zip(start) {
+            observe(&timing.send_us, start);
+        }
+    }
+}
+
+pub(super) struct StreamReadOptions<'a> {
+    prepared: Option<Vec<TransferBuffer>>,
+    timing: Option<&'a Arc<StreamReadTiming>>,
+    batch_bytes: usize,
+    parallel_hash: bool,
+}
+
+impl<'a> StreamReadOptions<'a> {
+    pub(super) fn new(
+        whole_length: Option<u64>,
+        prepared: Option<Vec<TransferBuffer>>,
+        timing: Option<&'a Arc<StreamReadTiming>>,
+    ) -> Self {
+        static PARALLEL_HASH: OnceLock<bool> = OnceLock::new();
+        Self {
+            prepared,
+            timing,
+            batch_bytes: buffer_bytes(whole_length.is_some(), whole_length.unwrap_or_default()),
+            parallel_hash: whole_length.is_some_and(|len| len > RANGE_CHUNK_BYTES)
+                && *PARALLEL_HASH.get_or_init(|| {
+                    std::env::var("TAPE_RS_WHOLE_READ_PARALLEL_SHA256").as_deref() == Ok("1")
+                }),
+        }
+    }
 }
 
 pub(crate) struct RangeWriter<'a> {
@@ -224,9 +428,11 @@ pub(crate) struct RangeWriter<'a> {
     pending: mpsc::Sender<UnverifiedChunk>,
     recycle: mpsc::Sender<TransferBuffer>,
     available: mpsc::Receiver<TransferBuffer>,
+    timing: Option<&'a Arc<StreamReadTiming>>,
 }
 
 impl<'a> RangeWriter<'a> {
+    #[cfg(test)]
     pub(crate) fn stream(
         request: RangeRequest,
         checksums: RangeChecksums,
@@ -234,12 +440,44 @@ impl<'a> RangeWriter<'a> {
         output: &'a RangeOutput,
         read: impl FnOnce(&mut Self) -> TapeResult<()>,
     ) -> TapeResult<Bytes> {
+        Self::stream_with_digest(
+            request,
+            checksums,
+            expanded_end,
+            output,
+            None,
+            StreamReadOptions::new(None, None, None),
+            read,
+        )
+    }
+
+    pub(super) fn stream_with_digest(
+        request: RangeRequest,
+        checksums: RangeChecksums,
+        expanded_end: u64,
+        output: &'a RangeOutput,
+        whole: Option<[u8; 32]>,
+        StreamReadOptions {
+            prepared,
+            timing,
+            batch_bytes,
+            parallel_hash,
+        }: StreamReadOptions<'a>,
+        read: impl FnOnce(&mut Self) -> TapeResult<()>,
+    ) -> TapeResult<Bytes> {
         let pipelined = expanded_end.saturating_sub(checksums.first_offset) > RANGE_CHUNK_BYTES;
-        let buffers = if pipelined { 2 } else { 1 };
+        let buffers = stream_buffers(pipelined, whole.is_some());
         let (recycle, available) = mpsc::channel(buffers);
-        for _ in 0..buffers {
-            let buffer =
-                TransferBuffer::try_new(RANGE_CHUNK_BYTES as usize).map_err(io::Error::other)?;
+        let pool = match prepared {
+            Some(pool)
+                if pool.len() == buffers
+                    && pool.iter().all(|buf| buf.as_slice().len() == batch_bytes) =>
+            {
+                pool
+            }
+            _ => allocate_buffers(buffers, batch_bytes)?,
+        };
+        for buffer in pool {
             assert!(recycle.try_send(buffer).is_ok(), "free range buffer slot");
         }
         let (pending, mut chunks) = mpsc::channel(buffers);
@@ -255,30 +493,62 @@ impl<'a> RangeWriter<'a> {
             pending,
             recycle,
             available,
+            timing,
         };
+        let timing = timing.map(Arc::as_ref);
         // A single checksum chunk is the last frame. Verify it on the
         // reader and return it to the caller for the final read proofs.
         if !pipelined {
             read(&mut writer)?;
             output.check_live()?;
-            return chunks.try_recv().map_err(|_| missing_chunk())?.verify();
+            let chunk = chunks.try_recv().map_err(|_| missing_chunk())?;
+            chunk.verify_chunks(timing)?;
+            let mut sha = whole.map(|_| Sha256::new());
+            let body = chunk.finish(sha.as_mut(), timing);
+            verify_whole(sha.zip(whole))?;
+            return Ok(body);
         }
-        // Each of the two transfer buffers is owned by exactly one stage.
+        // Each buffer is owned by exactly one stage.
         // Join before publishing the terminal frame, including on a read failure.
         std::thread::scope(|scope| {
             let verify = std::thread::Builder::new()
                 .name("ltfsd-range-verify".into())
-                .spawn_scoped(scope, move || -> TapeResult<Bytes> {
-                    while let Some(chunk) = chunks.blocking_recv() {
+                .spawn_scoped(scope, move || {
+                    let next_verified = || {
+                        let chunk = chunks.blocking_recv().ok_or_else(missing_chunk)?;
                         output.check_live()?;
-                        let last = chunk.last;
-                        let body = chunk.verify()?;
-                        if last {
-                            return Ok(body);
-                        }
-                        output.send(RangeFrame::Data(body))?;
+                        chunk.verify_chunks(timing)?;
+                        Ok(chunk)
+                    };
+                    if !parallel_hash {
+                        return finish_stream(next_verified, output, whole, timing);
                     }
-                    Err(missing_chunk().into())
+                    std::thread::scope(|scope| {
+                        let (sender, verified) = std::sync::mpsc::sync_channel(buffers);
+                        let chunk_worker = std::thread::Builder::new()
+                            .name("ltfsd-chunk-verify".into())
+                            .spawn_scoped(scope, move || {
+                                let mut next_verified = next_verified;
+                                loop {
+                                    let next = next_verified();
+                                    let last = next.as_ref().map_or(true, |chunk| chunk.last);
+                                    if sender.send(next).is_err() || last {
+                                        break;
+                                    }
+                                }
+                            })?;
+                        let result = finish_stream(
+                            || verified.recv().map_err(|_| missing_chunk())?,
+                            output,
+                            whole,
+                            timing,
+                        );
+                        drop(verified);
+                        chunk_worker
+                            .join()
+                            .map_err(|_| io::Error::other("分块摘要校验线程退出"))?;
+                        result
+                    })
                 })?;
             let read = read(&mut writer);
             drop(writer);
@@ -314,13 +584,19 @@ impl<'a> RangeWriter<'a> {
         mut read: impl FnMut(&mut [u8]) -> TapeResult<bool>,
     ) -> TapeResult<Option<u64>> {
         while self.expanded_end - self.offset >= RANGE_CHUNK_BYTES {
-            if !read(self.buffer()?)? {
+            let left = self.expanded_end - self.offset;
+            let buffer = self.buffer()?;
+            let chunks = (left / RANGE_CHUNK_BYTES).min(buffer.len() as u64 / RANGE_CHUNK_BYTES);
+            // Finish an uneven extent with supported smaller CDBs.
+            let chunks = 1_u64 << chunks.ilog2();
+            let count = (chunks * RANGE_CHUNK_BYTES) as usize;
+            if !read(&mut buffer[..count])? {
                 // A confirmed ILI consumed tape records but did not contribute a
                 // checksum block. The caller must restore mode and re-position.
                 return Ok(Some(self.offset));
             }
             self.check_live()?;
-            self.consume(RANGE_CHUNK_BYTES as usize)?;
+            self.publish(count)?;
         }
         Ok(None)
     }
@@ -365,8 +641,23 @@ impl<'a> RangeWriter<'a> {
     }
 
     fn next_buffer(&mut self) -> io::Result<()> {
+        self.check_live()?;
+        match self.available.try_recv() {
+            Ok(buffer) => {
+                self.buffer = Some(buffer);
+                return Ok(());
+            }
+            Err(mpsc::error::TryRecvError::Disconnected) => return Err(disconnected()),
+            Err(mpsc::error::TryRecvError::Empty) => {}
+        }
+        let start = self.timing.map(|timing| {
+            timing.buffer_empty.fetch_add(1, Relaxed);
+            Instant::now()
+        });
         let mut expired = self.output.expired.clone();
-        self.buffer = futures_executor::block_on(async {
+        // This wait runs on the dedicated drive thread inside a synchronous
+        // read. It cannot return to the Tokio scheduler to refill its budget.
+        self.buffer = futures_executor::block_on(unconstrained(async {
             tokio::select! {
                 biased;
                 _ = self.pending.closed() => None,
@@ -374,7 +665,10 @@ impl<'a> RangeWriter<'a> {
                 _ = expired.wait_for(|expired| *expired) => None,
                 buffer = self.available.recv() => buffer,
             }
-        });
+        }));
+        if let Some((timing, start)) = self.timing.zip(start) {
+            observe(&timing.buffer_wait_us, start);
+        }
         self.buffer.as_ref().map(|_| ()).ok_or_else(disconnected)
     }
 
@@ -395,25 +689,35 @@ impl<'a> RangeWriter<'a> {
         if self.filled < want {
             return Ok(());
         }
-        let sha256 = *self
+        self.publish(want)
+    }
+
+    fn publish(&mut self, count: usize) -> io::Result<()> {
+        let chunks = count.div_ceil(RANGE_CHUNK_BYTES as usize);
+        let expected = self
             .checksums
             .digests
-            .get(self.index)
+            .get(self.index..self.index + chunks)
             .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "范围正文摘要缺失"))?;
-        self.index += 1;
-        let next = self.offset + want as u64;
+        let mut sha256 = [[0; 32]; MAX_BATCH_CHUNKS];
+        sha256[..chunks].copy_from_slice(expected);
+        self.index += chunks;
+        let next = self.offset + count as u64;
         let body = BodyBuffer {
             bytes: self.buffer.take(),
             start: (self.request.start.max(self.offset) - self.offset) as usize,
             end: (self.request.end.min(next) - self.offset) as usize,
             recycle: self.recycle.clone(),
+            timing: self
+                .timing
+                .map(|timing| (Arc::clone(timing), Instant::now())),
         };
         self.offset = next;
         self.filled = 0;
         self.pending
             .try_send(UnverifiedChunk {
                 body,
-                len: want,
+                len: count,
                 sha256,
                 last: next == self.expanded_end,
             })
@@ -500,6 +804,199 @@ mod tests {
             receiver.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn drive_can_recycle_more_than_128_buffers_without_returning_to_tokio() {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                tokio::spawn(async {
+                    let permit = Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap());
+                    let (output, _receiver) = pipe(permit, Duration::from_secs(30));
+                    let (recycle, available) = mpsc::channel(1);
+                    let (pending, _chunks) = mpsc::channel(1);
+                    recycle.try_send(TransferBuffer::new(4096)).unwrap();
+                    let mut writer = RangeWriter {
+                        request: RangeRequest {
+                            file: Uuid::nil(),
+                            version: 1,
+                            start: 0,
+                            end: 0,
+                        },
+                        output: &output,
+                        checksums: RangeChecksums {
+                            first_offset: 0,
+                            digests: Vec::new(),
+                        },
+                        expanded_end: 0,
+                        index: 0,
+                        offset: 0,
+                        buffer: None,
+                        filled: 0,
+                        pending,
+                        recycle,
+                        available,
+                        timing: None,
+                    };
+                    for _ in 0..130 {
+                        writer.next_buffer().unwrap();
+                        writer
+                            .recycle
+                            .try_send(writer.buffer.take().unwrap())
+                            .unwrap();
+                    }
+                })
+                .await
+                .unwrap();
+            });
+            done.send(()).unwrap();
+        });
+        result
+            .recv_timeout(Duration::from_secs(3))
+            .expect("驱动器同步循环必须能继续取得缓冲");
+    }
+
+    #[tokio::test]
+    async fn whole_read_verifies_each_checksum_and_uses_smaller_batches_at_the_tail() {
+        let chunk_bytes = RANGE_CHUNK_BYTES as usize;
+        let input = [
+            vec![11; chunk_bytes],
+            vec![17; chunk_bytes],
+            vec![23; chunk_bytes],
+            vec![31; chunk_bytes],
+            vec![37; chunk_bytes],
+            vec![41; chunk_bytes],
+            vec![43; chunk_bytes],
+            vec![29; 17],
+        ]
+        .concat();
+        let request = RangeRequest {
+            file: Uuid::new_v4(),
+            version: 1,
+            start: 0,
+            end: input.len() as u64,
+        };
+        let permit = Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap());
+        let (output, receiver) = pipe(permit.clone(), Duration::from_secs(5));
+        let expected = input.clone();
+        let producer = tokio::task::spawn_blocking(move || {
+            let checksums = RangeChecksums {
+                first_offset: 0,
+                digests: input
+                    .chunks(chunk_bytes)
+                    .map(|chunk| Sha256::digest(chunk).into())
+                    .collect(),
+            };
+            let mut cursor = 0;
+            let mut io_sizes = Vec::new();
+            let mut first_address = 0;
+            let result = RangeWriter::stream_with_digest(
+                request,
+                checksums,
+                request.end,
+                &output,
+                Some(Sha256::digest(&input).into()),
+                StreamReadOptions {
+                    prepared: None,
+                    timing: None,
+                    batch_bytes: 4 * chunk_bytes,
+                    parallel_hash: true,
+                },
+                |writer| {
+                    writer.read_batches(|buffer| {
+                        if cursor == 0 {
+                            first_address = buffer.as_ptr() as usize;
+                        }
+                        io_sizes.push(buffer.len());
+                        buffer.copy_from_slice(&input[cursor..cursor + buffer.len()]);
+                        cursor += buffer.len();
+                        Ok(true)
+                    })?;
+                    writer.read_records(512 << 10, |buffer| {
+                        buffer[..17].copy_from_slice(&input[cursor..]);
+                        Ok(17)
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(io_sizes, [4 * chunk_bytes, 2 * chunk_bytes, chunk_bytes]);
+            assert_eq!(result.as_ref(), &[29; 17]);
+            output.complete(Ok(Some(result)));
+            first_address
+        });
+        let mut body = RangeBody {
+            first: None,
+            receiver,
+            remaining: request.end,
+            _permit: permit,
+        };
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(first.as_ref(), &expected[..4 * chunk_bytes]);
+        let tail = body.collect().await.unwrap().to_bytes();
+        assert_eq!(first.as_ptr() as usize, producer.await.unwrap());
+        assert_eq!(tail.as_ref(), &expected[4 * chunk_bytes..]);
+    }
+
+    #[tokio::test]
+    async fn full_get_never_sends_the_last_frame_when_whole_digest_disagrees() {
+        let request = RangeRequest {
+            file: Uuid::new_v4(),
+            version: 1,
+            start: 0,
+            end: 2 * RANGE_CHUNK_BYTES,
+        };
+        let permit = Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap());
+        let (out, receiver) = pipe(permit.clone(), Duration::from_secs(3));
+        let producer = tokio::task::spawn_blocking(move || {
+            let input = vec![29; RANGE_CHUNK_BYTES as usize];
+            let chunks = RangeChecksums {
+                first_offset: 0,
+                digests: vec![Sha256::digest(&input).into(); 2],
+            };
+            let result = RangeWriter::stream_with_digest(
+                request,
+                chunks,
+                request.end,
+                &out,
+                Some([0; 32]),
+                StreamReadOptions {
+                    parallel_hash: true,
+                    ..StreamReadOptions::new(Some(request.end), None, None)
+                },
+                |writer| {
+                    writer
+                        .read_batches(|slot| {
+                            slot.copy_from_slice(&input);
+                            Ok(true)
+                        })
+                        .map(|_| ())
+                },
+            );
+            assert!(matches!(
+                result,
+                Err(TapeError::ReadIntegrity("磁带整对象 SHA-256 不符"))
+            ));
+            out.complete(
+                result
+                    .map(Some)
+                    .map_err(|error| ReadError::Failed(error.to_string())),
+            );
+        });
+        let mut body = RangeBody {
+            first: None,
+            receiver,
+            remaining: request.end,
+            _permit: permit,
+        };
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(first.len(), RANGE_CHUNK_BYTES as usize);
+        assert!(body.frame().await.unwrap().is_err());
+        producer.await.unwrap();
     }
 
     #[test]

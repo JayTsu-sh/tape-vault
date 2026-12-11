@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use md5::Md5;
 use sha2::{Digest, Sha256};
@@ -35,7 +36,7 @@ pub use crate::local_read_storage::ReadStorageBudget;
 use crate::local_read_storage::{download_file, reclaim_cache_space, retry_after_space_reclaim};
 
 mod session;
-pub(crate) use session::ReadSession;
+pub(crate) use session::{MountedReadLabel, ReadSession};
 pub(crate) mod range;
 mod raw_reclaim;
 mod reclaim_session;
@@ -797,7 +798,7 @@ impl ActiveMediaReader<'_> {
             .await
     }
 
-    pub(crate) async fn read_loaded_drive(
+    async fn read_loaded_drive(
         &self,
         owner: &DriveReadOwner,
         path: &[u8],
@@ -819,7 +820,7 @@ impl ActiveMediaReader<'_> {
         owner: &DriveReadOwner,
         selection: &ReplicaRead,
         spool_dir: &Path,
-    ) -> Result<Option<ActiveMediaRead>> {
+    ) -> Result<Option<File>> {
         self.read_scoped(
             ReadTarget::Replica(selection, Some(owner)),
             Some(selection.pool),
@@ -828,6 +829,7 @@ impl ActiveMediaReader<'_> {
             None,
         )
         .await
+        .map(|read| read.map(|value| value.file))
     }
 
     pub(crate) async fn verify_loaded_drive(
@@ -836,13 +838,8 @@ impl ActiveMediaReader<'_> {
         barcode: &str,
         label: &LtfsLabel,
         spool_dir: &Path,
-        recalled: bool,
     ) -> Result<crate::managed_catalog::ActiveIndexIdentity> {
-        let authority = if recalled {
-            ReadAuthority::RecalledDrive(owner)
-        } else {
-            ReadAuthority::LoadedDrive(owner)
-        };
+        let authority = ReadAuthority::LoadedDrive(owner);
         self.verify_media_head_with_prior_label(
             barcode,
             owner.volume,
@@ -853,6 +850,132 @@ impl ActiveMediaReader<'_> {
         )
         .await
         .map(|(_, head, _)| head.index)
+    }
+
+    pub(crate) async fn check_recalled_volume(
+        &self,
+        owner: &DriveReadOwner,
+        barcode: &str,
+        label: &LtfsLabel,
+    ) -> Result<()> {
+        let authority = ReadAuthority::RecalledDrive(owner);
+        self.catalog_read_head(barcode, owner.volume, authority, label)
+            .await?;
+        Ok(())
+    }
+
+    async fn catalog_read_head(
+        &self,
+        barcode: &str,
+        volume: Uuid,
+        authority: ReadAuthority<'_>,
+        label: &LtfsLabel,
+    ) -> Result<ActiveLoadedVolumeHead> {
+        self.check_readable_for(authority).await?;
+        let head = self
+            .catalog
+            .active_loaded_volume_head_with_fence(
+                self.serial,
+                barcode,
+                self.route,
+                authority.catalog_fence(self),
+            )
+            .await
+            .map_err(|error| TapeError::Catalog(error.to_string()))?
+            .ok_or_else(|| TapeError::Catalog("FDB 读取卷未绑定当前带库".into()))?;
+        if label.volume_uuid != volume || head.volume_id != volume {
+            return Err(TapeError::ReadIntegrity("实际 LTFS 卷身份与 FDB 不符"));
+        }
+        if !head.online || head.blacklisted {
+            return Err(TapeError::MediaUnavailable {
+                barcode: barcode.into(),
+            });
+        }
+        Ok(head)
+    }
+
+    async fn prepare_catalog_body_plan(
+        &self,
+        source: &ActiveReadSource,
+        label: &LtfsLabel,
+        spool_dir: &Path,
+        reclaim: impl FnOnce() -> Result<bool>,
+    ) -> Result<VerifiedPhysicalPlan> {
+        let binding = source
+            .layout_binding()
+            .filter(|_| !source.needs_marker_upgrade())
+            .ok_or(TapeError::ReadIntegrity("副本缺少已发布的 FDB 正文布局"))?;
+        self.catalog
+            .require_copy_not_quarantined(binding)
+            .await
+            .map_err(|error| {
+                if matches!(
+                    error.domain(),
+                    crate::managed_catalog::CatalogError::MediaUnavailable
+                ) {
+                    TapeError::ReadIntegrity("原副本已隔离，需通过维护恢复")
+                } else {
+                    TapeError::Catalog(format!("核对副本隔离状态失败: {error}"))
+                }
+            })?;
+        if source.copy().content_digest == ContentDigest::Unknown {
+            return Err(TapeError::ReadIntegrity("副本缺少已发布的 FDB 正文摘要"));
+        }
+        let budget = ReadStorageBudget {
+            download_bytes: self.storage.index_bytes,
+            ..self.storage
+        };
+        let plan = if let Some(plan) = source
+            .prepare_inline_body_plan(self.catalog, budget.index_bytes)
+            .await?
+        {
+            plan
+        } else {
+            let temporary = retry_after_space_reclaim(
+                || download_file(spool_dir, binding.encoded_bytes(), budget),
+                reclaim,
+            )?;
+            source
+                .prepare_body_plan(self.catalog, temporary, budget.index_bytes)
+                .await?
+        };
+        if plan.volume() != label.volume_uuid
+            || plan.uid() != source.copy().ltfs_file_uid
+            || plan.length() != source.copy().size
+            || plan.block_size() != label.blocksize
+            || plan.partitions() != [label.index_partition, label.data_partition]
+        {
+            return Err(TapeError::ReadIntegrity(
+                "FDB 正文布局与实际介质或副本不一致",
+            ));
+        }
+        Ok(plan)
+    }
+
+    async fn reject_read_integrity(
+        &self,
+        authority: ReadAuthority<'_>,
+        source: &ActiveReadSource,
+        reason: &'static str,
+    ) -> TapeError {
+        if let ReadAuthority::LoadedDrive(owner) = authority {
+            let outcome = async {
+                self.check_device_owner()?;
+                self.catalog
+                    .quarantine_read_copy(self.route, owner, source)
+                    .await
+                    .map_err(|error| TapeError::Catalog(error.to_string()))
+            }
+            .await;
+            if let Err(error) = outcome {
+                log::warn!(
+                    "副本 {} 正文不符，隔离未确认: {reason}: {error}",
+                    source.metadata().head.copy_id
+                );
+                return TapeError::ReadIntegrity("副本正文校验失败，持久隔离未确认");
+            }
+        }
+        TapeError::ReadIntegrity(reason)
     }
 
     pub(crate) async fn read_replica(
@@ -988,18 +1111,45 @@ impl ActiveMediaReader<'_> {
             || download_file(spool_dir, metadata.copy.size, self.storage),
             reclaim,
         )?;
-        let (label, head, _) = self
-            .verify_media_head(
-                &metadata.placement.barcode,
-                source.source.volume_uuid,
-                spool_dir,
-                authority,
-                reclaim,
-            )
-            .await?;
+        let catalog_only = self.reclaim.is_none()
+            && matches!(
+                target,
+                ReadTarget::LoadedDrive(..) | ReadTarget::Replica(_, Some(_))
+            );
+        let (label, head) = if catalog_only {
+            self.check_readable_for(authority).await?;
+            let label = read_label_only(self.device)?;
+            let head = self
+                .catalog_read_head(
+                    &metadata.placement.barcode,
+                    source.source.volume_uuid,
+                    authority,
+                    &label,
+                )
+                .await?;
+            if head.pool_id != metadata.placement.pool_id
+                || head.index.generation < source.source.generation
+                || (head.index.generation == source.source.generation
+                    && head.index != source.source)
+            {
+                return Err(TapeError::ReadIntegrity("读取来源与 FDB 当前卷头不一致"));
+            }
+            (label, head)
+        } else {
+            let (label, head, _) = self
+                .verify_media_head(
+                    &metadata.placement.barcode,
+                    source.source.volume_uuid,
+                    spool_dir,
+                    authority,
+                    reclaim,
+                )
+                .await?;
+            (label, head)
+        };
 
         let mut captured_plan = None;
-        if source.layout_binding().is_none() || source.needs_marker_upgrade() {
+        if !catalog_only && (source.layout_binding().is_none() || source.needs_marker_upgrade()) {
             let mut budget = RecoveryBudget::default();
             budget.index_scratch.directory = spool_dir.to_path_buf();
             budget.index_scratch.max_bytes = self.storage.index_bytes;
@@ -1065,28 +1215,33 @@ impl ActiveMediaReader<'_> {
                 source = refreshed;
             }
         }
-        let physical = match captured_plan {
-            Some(plan) => plan,
-            None => {
-                let binding = source
-                    .layout_binding()
-                    .ok_or_else(|| TapeError::Catalog("原副本缺少完整 FDB 正文布局".into()))?;
-                let temporary = retry_after_space_reclaim(
-                    || {
-                        download_file(
-                            spool_dir,
-                            binding.encoded_bytes(),
-                            ReadStorageBudget {
-                                download_bytes: self.storage.index_bytes,
-                                ..self.storage
-                            },
-                        )
-                    },
-                    reclaim,
-                )?;
-                source
-                    .prepare_body_plan(self.catalog, temporary, self.storage.index_bytes)
-                    .await?
+        let physical = if catalog_only {
+            self.prepare_catalog_body_plan(&source, &label, spool_dir, reclaim)
+                .await?
+        } else {
+            match captured_plan {
+                Some(plan) => plan,
+                None => {
+                    let binding = source
+                        .layout_binding()
+                        .ok_or_else(|| TapeError::Catalog("原副本缺少完整 FDB 正文布局".into()))?;
+                    let temporary = retry_after_space_reclaim(
+                        || {
+                            download_file(
+                                spool_dir,
+                                binding.encoded_bytes(),
+                                ReadStorageBudget {
+                                    download_bytes: self.storage.index_bytes,
+                                    ..self.storage
+                                },
+                            )
+                        },
+                        reclaim,
+                    )?;
+                    source
+                        .prepare_body_plan(self.catalog, temporary, self.storage.index_bytes)
+                        .await?
+                }
             }
         };
         if physical.volume() != source.source.volume_uuid
@@ -1097,9 +1252,12 @@ impl ActiveMediaReader<'_> {
         {
             return Err(TapeError::Catalog("正文布局与实际介质或副本不一致".into()));
         }
-        if let Some(identity) = source.baseline.as_ref().filter(|identity| {
-            identity.head().incremental || ActiveIndexIdentity::from(identity.head()) != head.index
-        }) {
+        if !catalog_only
+            && let Some(identity) = source.baseline.as_ref().filter(|identity| {
+                identity.head().incremental
+                    || ActiveIndexIdentity::from(identity.head()) != head.index
+            })
+        {
             crate::ltfs::recovery::verify_recorded_source_constructs(
                 &TapeDrive::new(self.device),
                 &label,
@@ -1118,9 +1276,14 @@ impl ActiveMediaReader<'_> {
                 ContentDigest::Sha256(_) => ReadDigest::Sha256(Sha256::new()),
             },
             range_checksums: None,
+            timing: None,
         };
+        let checked = crate::daemon::executor::operation_guard::Guard::new(self.device, || {
+            futures_executor::block_on(self.check_readable_for(authority))
+        });
+        let device = if catalog_only { &checked } else { self.device };
         read_extent_plan_to_writer(
-            self.device,
+            device,
             &label,
             physical.path(),
             physical.length(),
@@ -1136,6 +1299,11 @@ impl ActiveMediaReader<'_> {
             ReadDigest::Sha256(hash) => ContentDigest::Sha256(hash.finalize().into()),
         };
         if actual != metadata.copy.content_digest {
+            if catalog_only {
+                return Err(self
+                    .reject_read_integrity(authority, &source, "FDB 文件读取摘要不符")
+                    .await);
+            }
             return Err(read_integrity(target, "FDB 文件读取摘要不符"));
         }
         self.check_device_owner()?;
@@ -1158,7 +1326,9 @@ impl ActiveMediaReader<'_> {
             let mut hash = Sha256::new();
             let length = std::io::copy(&mut writer.file, &mut hash)?;
             if length != selection.size || <[u8; 32]>::from(hash.finalize()) != selection.digest {
-                return Err(TapeError::ReadIntegrity("多副本文件正文摘要或长度不匹配"));
+                return Err(self
+                    .reject_read_integrity(authority, &source, "多副本文件正文摘要或长度不匹配")
+                    .await);
             }
         }
         self.check_readable_for(authority).await?;
@@ -1173,7 +1343,10 @@ impl ActiveMediaReader<'_> {
 }
 
 fn read_integrity(target: ReadTarget<'_>, reason: &'static str) -> TapeError {
-    if matches!(target, ReadTarget::Replica(..)) {
+    if matches!(
+        target,
+        ReadTarget::Replica(..) | ReadTarget::LoadedDrive(..)
+    ) {
         TapeError::ReadIntegrity(reason)
     } else {
         TapeError::Catalog(reason.into())
@@ -1200,6 +1373,13 @@ struct DigestingFile {
     remaining: u64,
     digest: ReadDigest,
     range_checksums: Option<crate::managed_catalog::RangeChecksumBuilder>,
+    timing: Option<BodyWriteTiming>,
+}
+
+#[derive(Default)]
+struct BodyWriteTiming {
+    spool: Duration,
+    digest: Duration,
 }
 
 impl Write for DigestingFile {
@@ -1210,7 +1390,9 @@ impl Write for DigestingFile {
                 "读取内容超过预留长度",
             ));
         }
+        let spool_start = self.timing.as_ref().map(|_| Instant::now());
         let count = self.file.write(bytes)?;
+        let digest_start = self.timing.as_ref().map(|_| Instant::now());
         self.remaining -= count as u64;
         if self
             .range_checksums
@@ -1223,6 +1405,12 @@ impl Write for DigestingFile {
             ReadDigest::Unknown => {}
             ReadDigest::Md5(hash) => hash.update(&bytes[..count]),
             ReadDigest::Sha256(hash) => hash.update(&bytes[..count]),
+        }
+        if let (Some(timing), Some(spool_start), Some(digest_start)) =
+            (&mut self.timing, spool_start, digest_start)
+        {
+            timing.spool += digest_start - spool_start;
+            timing.digest += digest_start.elapsed();
         }
         Ok(count)
     }

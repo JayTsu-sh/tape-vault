@@ -591,10 +591,15 @@ impl ManagedCatalog {
         let tr = self.db.create_trx()?;
         let ns =
             routing::require_expected_active_namespace(&tr, &selection.serial, Some(route)).await?;
-        Ok(Self::replica_read_source(&tr, ns, selection)
-            .await?
-            .copy()
-            .volume_id)
+        let source = Self::replica_read_source(&tr, ns, selection).await?;
+        let binding = source
+            .layout_binding()
+            .ok_or(CatalogError::MediaUnavailable)?;
+        if source.needs_marker_upgrade() || source.copy().content_digest == ContentDigest::Unknown {
+            return Err(CatalogError::MediaUnavailable);
+        }
+        body_layouts::require_copy_not_quarantined_at(&tr, binding).await?;
+        Ok(source.copy().volume_id)
     }
 
     pub(crate) async fn resolve_replica_read_on_drive(

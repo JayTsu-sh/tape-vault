@@ -18,6 +18,7 @@ use std::sync::Arc;
 mod attach_test_fault;
 mod backfill;
 mod import_source;
+pub(in crate::managed_catalog) use import_source::{CapturedImportBody, captured_import_body};
 mod object_refs;
 #[cfg(test)]
 pub(in crate::managed_catalog) use attach_test_fault::{AttachTestPoint, arm_attach_test_fault};
@@ -30,7 +31,10 @@ pub(in crate::managed_catalog) use retained::{
 mod read_plan;
 pub use read_plan::{PhysicalPlanProvenance, PlanExtents, VerifiedPhysicalPlan};
 mod range_checksums;
-pub(crate) use range_checksums::{RANGE_CHUNK_BYTES, RangeChecksumBuilder, RangeChecksums};
+pub(super) use range_checksums::store_upload_digests_at;
+pub(crate) use range_checksums::{
+    RANGE_CHUNK_BYTES, RangeChecksumBuilder, RangeChecksums, UploadChunkDigests,
+};
 
 const CHUNK_BYTES: usize = 32_768;
 const CHUNKS_PER_TRANSACTION: usize = 4;
@@ -44,6 +48,7 @@ const IMPORT_STAGE_SUBTYPE: u8 = 5;
 const OBJECT_REFS_SUBTYPE: u8 = 6;
 // Reserved by the authority design: 7 = policy; 8 = migration/coverage.
 // Neither policy activation nor object GC is enabled by this producer slice.
+const READ_QUARANTINE_SUBTYPE: u8 = 9;
 // ReadStorageBudget::index_bytes is a disk budget, not a heap admission. Keep
 // this compatibility decoder bounded. Managed reads use the paged fd plan.
 pub(super) const MAX_READ_LAYOUT_BYTES: u64 = 8 << 20;
@@ -920,6 +925,97 @@ fn required_copy_key(namespace: Uuid, file: Uuid, copy: Uuid) -> Vec<u8> {
     key.extend_from_slice(copy.as_bytes());
     key
 }
+
+fn read_quarantine_key(binding: &CopyLayoutBinding) -> Vec<u8> {
+    let mut key = namespace_prefix(binding.namespace);
+    key.push(READ_QUARANTINE_SUBTYPE);
+    key.extend_from_slice(binding.source.volume_uuid.as_bytes());
+    key.extend_from_slice(binding.scan.as_bytes());
+    key.extend_from_slice(&binding.source.generation.to_be_bytes());
+    key.extend_from_slice(&binding.body_uid.to_be_bytes());
+    key
+}
+
+pub(in crate::managed_catalog) async fn require_copy_not_quarantined_at(
+    tr: &Transaction,
+    binding: &CopyLayoutBinding,
+) -> Result<()> {
+    if tr
+        .get(&read_quarantine_key(binding), false)
+        .await?
+        .is_some()
+    {
+        return Err(CatalogError::MediaUnavailable);
+    }
+    Ok(())
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn require_copy_not_quarantined(
+        &self,
+        binding: &CopyLayoutBinding,
+    ) -> Result<()> {
+        require_copy_not_quarantined_at(&self.db.create_trx()?, binding).await
+    }
+
+    /// Mark the physical body so metadata-only versions share its quarantine.
+    pub(crate) async fn quarantine_read_copy(
+        &self,
+        route: ActiveLibraryRoute,
+        owner: &DriveReadOwner,
+        source: &ActiveReadSource,
+    ) -> Result<()> {
+        let placement = source.placement();
+        let binding = source
+            .layout_binding()
+            .ok_or(CatalogError::MediaUnavailable)?;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let namespace = drive_ownership::require_at(
+                            &tr,
+                            &placement.library_serial,
+                            route,
+                            owner,
+                        )
+                        .await?;
+                        if namespace != binding.namespace || owner.volume != placement.volume_id {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        let location = source.binding_location();
+                        location.require_at(&tr).await?;
+                        if location.selected_binding_at(&tr, binding).await?.as_ref()
+                            != Some(binding)
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        if !location.retained() {
+                            let raw = tr
+                                .get(&copy_key(namespace, binding.file, binding.copy), false)
+                                .await?;
+                            if !binding.matches_raw_copy(raw.as_deref())
+                                || !matches!(raw.as_deref().map(decode_stored_copy).transpose()?,
+                            Some(StoredCopy::Present(copy)) if &copy == source.copy())
+                            {
+                                return Err(CatalogError::OwnerFenced);
+                            }
+                        }
+                        tr.set(&read_quarantine_key(binding), b"body_integrity");
+                        Ok(())
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+}
+
+pub(in crate::managed_catalog) fn import_binding_key(namespace: Uuid, key: &[u8]) -> bool {
+    let prefix = namespace_prefix(namespace);
+    key.strip_prefix(prefix.as_slice())
+        .is_some_and(|suffix| suffix.len() == 33 && matches!(suffix[0], 1 | 4))
+}
 fn required_copy_value(raw_binding: &[u8]) -> [u8; 35] {
     let digest = Sha256::new()
         .chain_update(b"tape-rs/copy-layout-required/1")
@@ -1041,6 +1137,46 @@ async fn install_global_binding_at(
         tr.set(&key, &expected);
     }
     Ok(())
+}
+
+/// Metadata publication advances the catalog version while keeping the original tape body.
+pub(in crate::managed_catalog) async fn inherit_body_layout_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    file: Uuid,
+    source: &(Uuid, PhysicalCopy),
+    target: &(Uuid, PhysicalCopy),
+) -> Result<()> {
+    let (source_id, source_copy) = source;
+    let (target_id, target_copy) = target;
+    let Some(mut binding) = binding_at(tr, namespace, file, *source_id).await? else {
+        return Ok(());
+    };
+    if !has_required_copy_at(tr, namespace, file, *source_id).await? {
+        return Ok(());
+    }
+    let mut expected = source_copy.clone();
+    expected.version = target_copy.version;
+    let original = tr
+        .get(&copy_key(namespace, file, *source_id), false)
+        .await?;
+    if source_id == target_id
+        || expected != *target_copy
+        || !binding.matches_copy(namespace, file, *source_id, source_copy, binding.source)
+        || !binding.matches_raw_copy(original.as_deref())
+    {
+        return Err(CatalogError::Corrupt("元数据发布的正文布局与原副本不同"));
+    }
+    binding.copy = *target_id;
+    binding.version = target_copy.version;
+    if let LayoutProvenance::VerifiedCopySource {
+        copy_record_sha, ..
+    } = &mut binding.provenance
+    {
+        *copy_record_sha = copy_record_digest(&encode_physical_copy(target_copy)?);
+    }
+    require_complete(tr, namespace, binding.manifest).await?;
+    install_global_binding_at(tr, &binding, &binding.encode()?).await
 }
 
 /// Called inside the original active batch preparation/publication transaction.

@@ -1,7 +1,9 @@
 //! Explicit, read-only media intake on the sole fenced device actor.
 use super::*;
 use crate::catalog::volume_extents::{ExpectedIndex, VolumeExtentCache};
-use crate::managed_catalog::{CatalogError, ImportSpool, TapeImport, TapeImportSource};
+use crate::managed_catalog::{
+    CatalogError, ContentDigest, ImportSpool, StagedSourceData, TapeImport, TapeImportSource,
+};
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
@@ -344,7 +346,6 @@ pub(in crate::daemon) async fn project_loaded_source(
         VolumeExtentCache::build_captured(&captured, &cache_path, &mut reserved)
             .map_err(physical)?;
     }
-    drop(captured);
     let cache = VolumeExtentCache::open_captured(&cache_path, &identity).map_err(physical)?;
     spool.verify_extent_cache(&cache).map_err(physical)?;
     let pool = control
@@ -389,9 +390,18 @@ pub(in crate::daemon) async fn project_loaded_source(
                 let entry = intake
                     .entry(&spool, candidate)
                     .map_err(|e| ReadError::Failed(e.to_string()))?;
+                if matches!(
+                    entry.source_data.as_deref(),
+                    Some([StagedSourceData::Data {
+                        content_digest: ContentDigest::Unknown,
+                        ..
+                    }])
+                ) {
+                    return Err(ReadError::Failed("导入正文缺少可信摘要".into()));
+                }
                 control
                     .catalog
-                    .project_tape_import_entry(intake, round, &entry, false)
+                    .preflight_tape_import_entry(intake, round, &entry)
                     .await
                     .map_err(projection_error)?;
             }
@@ -423,17 +433,27 @@ pub(in crate::daemon) async fn project_loaded_source(
             let entry = intake
                 .entry(&spool, candidate)
                 .map_err(|e| ReadError::Failed(e.to_string()))?;
-            if replicated && !entry.path.current().candidate.deleted {
+            if !entry.path.current().candidate.deleted
+                && (replicated
+                    || matches!(
+                        entry.source_data.as_deref(),
+                        Some([StagedSourceData::Data { .. }])
+                    ))
+            {
                 let digest = verified_content(device, &label, &cache, &entry).map_err(physical)?;
-                control
-                    .catalog
-                    .record_replicated_intake(intake, round, &proof, &entry, digest)
-                    .await
-                    .map_err(projection_error)?;
+                if replicated {
+                    control
+                        .catalog
+                        .record_replicated_intake(intake, round, &proof, &entry, digest)
+                        .await
+                        .map_err(projection_error)?;
+                }
             }
             control
                 .catalog
-                .project_tape_import_entry(intake, round, &entry, true)
+                .project_captured_tape_import_entry(
+                    intake, round, &entry, &captured, &label, &proof,
+                )
                 .await
                 .map_err(projection_error)?;
         }
@@ -442,6 +462,7 @@ pub(in crate::daemon) async fn project_loaded_source(
             break;
         }
     }
+    drop(captured);
     live().await?;
     let latest_label = crate::ltfs::volume::read_label_only(device).map_err(physical)?;
     if latest_label.volume_uuid != label.volume_uuid {
