@@ -1,6 +1,9 @@
 //! Dedicated Unix ingress for authenticated physical I/E administration.
 
-use crate::managed_catalog::{ActiveLibraryRoute, ManagedCatalog, SharedIeLayoutIntent};
+use crate::managed_catalog::{
+    ActiveLibraryRoute, CatalogError, DoorRequest, DoorScope, IntakeRequest, ManagedCatalog,
+    MoveBatchScope, PrepareMoveBatch, SharedIeHandoffRequest, SharedIeLayoutIntent,
+};
 use axum::body::Bytes;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -11,9 +14,9 @@ use axum::{
 };
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path as FilePath, PathBuf};
@@ -66,6 +69,44 @@ impl SharedIeGatewayConfig {
 
     pub(crate) fn management_domain(&self) -> Uuid {
         self.management_domain
+    }
+
+    pub(crate) async fn authorize_move(
+        &self,
+        principal: Uuid,
+        scope: &MoveBatchScope,
+    ) -> crate::error::Result<bool> {
+        self.authorize_media("move", principal, scope).await
+    }
+
+    pub(crate) async fn authorize_media(
+        &self,
+        action: &'static str,
+        principal: Uuid,
+        scope: &MoveBatchScope,
+    ) -> crate::error::Result<bool> {
+        match authorize_scopes(self, principal, action, std::slice::from_ref(scope)).await {
+            Ok(()) => Ok(true),
+            Err((StatusCode::FORBIDDEN, _)) => Ok(false),
+            Err((_, code)) => Err(crate::error::TapeError::NotReady(format!(
+                "共享出库授权不可用（{code}）"
+            ))),
+        }
+    }
+
+    pub(crate) async fn authorize_door(
+        &self,
+        principal: Uuid,
+        action: &'static str,
+        scope: &DoorScope,
+    ) -> crate::error::Result<bool> {
+        match authorize_scopes(self, principal, action, std::slice::from_ref(scope)).await {
+            Ok(()) => Ok(true),
+            Err((StatusCode::FORBIDDEN, _)) => Ok(false),
+            Err((_, code)) => Err(crate::error::TapeError::NotReady(format!(
+                "共享 I/E 站门授权不可用（{code}）"
+            ))),
+        }
     }
 
     pub(crate) async fn authorize_layout_change(
@@ -184,6 +225,44 @@ fn router(ctx: Arc<Context>) -> Router {
             "/libraries/{serial}/admin/shared-ie/layout-intents",
             post(prepare_layout),
         )
+        .route("/admin/move-batches/prepare", post(prepare_batch))
+        .route("/admin/move-batches", post(submit_batch))
+        .route("/admin/move-batches/{batch}", get(read_batch))
+        .route("/admin/move-batches/{batch}/cancel", post(cancel_batch))
+        .route("/admin/move-batches/{batch}/items/{item}", get(read_batch))
+        .route(
+            "/admin/move-batches/{batch}/items/{item}/cancel",
+            post(cancel_batch),
+        )
+        .route("/libraries/{serial}/admin/ie-pickups", post(request_pickup))
+        .route(
+            "/libraries/{serial}/admin/ie-deposits",
+            post(request_deposit),
+        )
+        .route(
+            "/libraries/{serial}/admin/ie-door-operations/{operation}",
+            get(door_status),
+        )
+        .route(
+            "/libraries/{serial}/admin/tapes/{barcode}/intake",
+            post(request_intake),
+        )
+        .route(
+            "/libraries/{serial}/admin/ie-intakes/{operation}",
+            get(intake_status),
+        )
+        .route(
+            "/libraries/{serial}/admin/shared-ie/handoff-manifests",
+            post(prepare_handoff_manifest),
+        )
+        .route(
+            "/libraries/{serial}/admin/ie-reconciliations/{case}/removals",
+            post(request_inspect_remove),
+        )
+        .route(
+            "/libraries/{serial}/admin/tapes/{barcode}/return",
+            post(request_return),
+        )
         .with_state(ctx)
 }
 
@@ -205,7 +284,7 @@ fn principal(headers: &HeaderMap) -> Option<Uuid> {
 
 type Rejection = (StatusCode, &'static str);
 
-fn request_principal(ctx: &Context, serial: &str, request: &Request) -> Result<Uuid, Rejection> {
+fn trusted_principal(ctx: &Context, request: &Request) -> Result<Uuid, Rejection> {
     if !request
         .extensions()
         .get::<PeerUid>()
@@ -216,6 +295,11 @@ fn request_principal(ctx: &Context, serial: &str, request: &Request) -> Result<U
     let Some(principal) = principal(request.headers()) else {
         return Err((StatusCode::UNAUTHORIZED, "invalid_principal"));
     };
+    Ok(principal)
+}
+
+fn request_principal(ctx: &Context, serial: &str, request: &Request) -> Result<Uuid, Rejection> {
+    let principal = trusted_principal(ctx, request)?;
     let domain = request
         .uri()
         .query()
@@ -236,14 +320,32 @@ async fn authorize_action(
     serial: &str,
     action: &'static str,
 ) -> Result<(), Rejection> {
-    let decision = tokio::time::timeout(AUTH_TIMEOUT, authorize(config, principal, serial, action))
+    authorize_scopes(
+        config,
+        principal,
+        action,
+        &[MoveBatchScope {
+            library_serial: serial.to_owned(),
+            logical_library: None,
+        }],
+    )
+    .await
+}
+
+async fn authorize_scopes<T: Serialize + Sync>(
+    config: &SharedIeGatewayConfig,
+    principal: Uuid,
+    action: &'static str,
+    scopes: &[T],
+) -> Result<(), Rejection> {
+    let decision = tokio::time::timeout(AUTH_TIMEOUT, authorize(config, principal, action, scopes))
         .await
         .unwrap_or_else(|error| Err(io::Error::new(io::ErrorKind::TimedOut, error)));
     match decision {
         Ok(true) => Ok(()),
         Ok(false) => Err((StatusCode::FORBIDDEN, "shared_ie_forbidden")),
         Err(failure) => {
-            log::warn!("带库 {serial} 的共享 I/E 授权 {action} 失败: {failure}");
+            log::warn!("共享 I/E 授权 {action} 失败: {failure}");
             Err((StatusCode::SERVICE_UNAVAILABLE, "authorizer_unavailable"))
         }
     }
@@ -342,6 +444,572 @@ async fn prepare_layout(
     }
 }
 
+async fn prepare_handoff_manifest(
+    State(ctx): State<Arc<Context>>,
+    Path(serial): Path<String>,
+    request: Request,
+) -> Response {
+    let principal = match request_principal(&ctx, &serial, &request) {
+        Ok(principal) => principal,
+        Err((status, code)) => return error(status, code),
+    };
+    let Ok(_permit) = ctx.requests.try_acquire() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
+    };
+    let Some(&route) = ctx.routes.get(&serial) else {
+        return error(StatusCode::NOT_FOUND, "library_not_found");
+    };
+    if let Err((status, code)) =
+        authorize_action(&ctx.config, principal, &serial, "handoff_shared_ie").await
+    {
+        return error(status, code);
+    }
+    let Ok(Ok(bytes)) = tokio::time::timeout(
+        AUTH_TIMEOUT,
+        axum::body::to_bytes(request.into_body(), MAX_LAYOUT_INTENT_BYTES),
+    )
+    .await
+    else {
+        return error(StatusCode::BAD_REQUEST, "invalid_ie_handoff_manifest");
+    };
+    let Ok(input) = serde_json::from_slice::<SharedIeHandoffRequest>(&bytes) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_ie_handoff_manifest");
+    };
+    match ctx
+        .catalog
+        .prepare_shared_ie_handoff(
+            &serial,
+            route,
+            ctx.config.management_domain,
+            principal,
+            &input,
+        )
+        .await
+    {
+        Ok(receipt) => super::json_reply(StatusCode::ACCEPTED, receipt),
+        Err(failure) => door_error(failure),
+    }
+}
+
+async fn request_pickup(
+    State(ctx): State<Arc<Context>>,
+    Path(serial): Path<String>,
+    request: Request,
+) -> Response {
+    request_door(&ctx, &serial, request, true, None).await
+}
+
+async fn request_deposit(
+    State(ctx): State<Arc<Context>>,
+    Path(serial): Path<String>,
+    request: Request,
+) -> Response {
+    request_door(&ctx, &serial, request, false, None).await
+}
+
+async fn request_inspect_remove(
+    State(ctx): State<Arc<Context>>,
+    Path((serial, case)): Path<(String, Uuid)>,
+    request: Request,
+) -> Response {
+    request_door(&ctx, &serial, request, false, Some(case)).await
+}
+
+async fn request_door(
+    ctx: &Context,
+    serial: &str,
+    request: Request,
+    pickup: bool,
+    case: Option<Uuid>,
+) -> Response {
+    let principal = match request_principal(ctx, serial, &request) {
+        Ok(principal) => principal,
+        Err((status, code)) => return error(status, code),
+    };
+    let Ok(_permit) = ctx.requests.try_acquire() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
+    };
+    let Some(&route) = ctx.routes.get(serial) else {
+        return error(StatusCode::NOT_FOUND, "library_not_found");
+    };
+    let Ok(Ok(bytes)) = tokio::time::timeout(
+        AUTH_TIMEOUT,
+        axum::body::to_bytes(request.into_body(), 4096),
+    )
+    .await
+    else {
+        return error(StatusCode::BAD_REQUEST, "invalid_door_request");
+    };
+    let Ok(mut input) = serde_json::from_slice::<DoorRequest>(&bytes) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_door_request");
+    };
+    if input.case.is_some() && input.case != case {
+        return error(StatusCode::BAD_REQUEST, "invalid_door_request");
+    }
+    input.case = case;
+    if !input.valid(pickup) {
+        return error(StatusCode::BAD_REQUEST, "invalid_door_request");
+    }
+    let task = match ctx
+        .catalog
+        .door_request_preview(
+            ctx.config.management_domain,
+            serial,
+            route,
+            principal,
+            &input,
+        )
+        .await
+    {
+        Ok(task) => task,
+        Err(failure) => return door_error(failure),
+    };
+    if let Err((status, code)) = authorize_scopes(
+        &ctx.config,
+        principal,
+        task.action(),
+        std::slice::from_ref(&task.scope),
+    )
+    .await
+    {
+        return error(status, code);
+    }
+    if case.is_some()
+        && let Err((status, code)) = authorize_scopes(
+            &ctx.config,
+            principal,
+            "pickup",
+            std::slice::from_ref(&task.scope),
+        )
+        .await
+    {
+        return error(status, code);
+    }
+    match ctx.catalog.request_ie_door(route, &task).await {
+        Ok(receipt) => super::json_reply(StatusCode::ACCEPTED, receipt),
+        Err(failure) => door_error(failure),
+    }
+}
+
+async fn door_status(
+    State(ctx): State<Arc<Context>>,
+    Path((serial, operation)): Path<(String, Uuid)>,
+    request: Request,
+) -> Response {
+    let principal = match request_principal(&ctx, &serial, &request) {
+        Ok(principal) => principal,
+        Err((status, code)) => return error(status, code),
+    };
+    let Ok(_permit) = ctx.requests.try_acquire() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
+    };
+    let Some(&route) = ctx.routes.get(&serial) else {
+        return error(StatusCode::NOT_FOUND, "library_not_found");
+    };
+    let task = match ctx
+        .catalog
+        .ie_door_status(
+            ctx.config.management_domain,
+            &serial,
+            route,
+            principal,
+            operation,
+        )
+        .await
+    {
+        Ok(Some(task)) => task,
+        Ok(None) => return error(StatusCode::NOT_FOUND, "door_operation_not_found"),
+        Err(failure) => return door_error(failure),
+    };
+    if let Err((status, code)) = authorize_scopes(
+        &ctx.config,
+        principal,
+        task.action(),
+        std::slice::from_ref(&task.scope),
+    )
+    .await
+    {
+        return error(status, code);
+    }
+    super::json_reply(StatusCode::OK, task.receipt())
+}
+
+fn door_error(failure: CatalogError) -> Response {
+    match failure.domain() {
+        CatalogError::IdempotencyMismatch
+        | CatalogError::OwnerFenced
+        | CatalogError::PoolBusy
+        | CatalogError::Invalid(_) => error(StatusCode::CONFLICT, "shared_ie_door_conflict"),
+        _ => {
+            log::warn!("共享 I/E 站门操作失败: {failure}");
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shared_ie_catalog_unavailable",
+            )
+        }
+    }
+}
+
+async fn request_intake(
+    State(ctx): State<Arc<Context>>,
+    Path((serial, barcode)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    request_ie_inbound(&ctx, serial, barcode, request, false).await
+}
+
+async fn request_return(
+    State(ctx): State<Arc<Context>>,
+    Path((serial, barcode)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    request_ie_inbound(&ctx, serial, barcode, request, true).await
+}
+
+async fn request_ie_inbound(
+    ctx: &Context,
+    serial: String,
+    barcode: String,
+    request: Request,
+    returning: bool,
+) -> Response {
+    let principal = match request_principal(ctx, &serial, &request) {
+        Ok(principal) => principal,
+        Err((status, code)) => return error(status, code),
+    };
+    let Ok(_permit) = ctx.requests.try_acquire() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
+    };
+    let Some(&route) = ctx.routes.get(&serial) else {
+        return error(StatusCode::NOT_FOUND, "library_not_found");
+    };
+    let Ok(Ok(bytes)) = tokio::time::timeout(
+        AUTH_TIMEOUT,
+        axum::body::to_bytes(request.into_body(), 4096),
+    )
+    .await
+    else {
+        return error(StatusCode::BAD_REQUEST, "invalid_ie_intake");
+    };
+    let Ok(input) = serde_json::from_slice::<IntakeRequest>(&bytes) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_ie_intake");
+    };
+    if returning != input.handoff_generation.is_some() {
+        return error(StatusCode::BAD_REQUEST, "invalid_ie_intake");
+    }
+    let intake = match ctx
+        .catalog
+        .ie_intake_preview(
+            &serial,
+            route,
+            ctx.config.management_domain,
+            principal,
+            &barcode,
+            &input,
+        )
+        .await
+    {
+        Ok(intake) => intake,
+        Err(failure) => return door_error(failure),
+    };
+    if let Err((status, code)) = authorize_scopes(
+        &ctx.config,
+        principal,
+        intake.action(),
+        std::slice::from_ref(&intake.scope),
+    )
+    .await
+    {
+        return error(status, code);
+    }
+    match ctx.catalog.request_ie_intake(route, &intake).await {
+        Ok(receipt) => super::json_reply(StatusCode::ACCEPTED, receipt),
+        Err(failure) => door_error(failure),
+    }
+}
+
+async fn intake_status(
+    State(ctx): State<Arc<Context>>,
+    Path((serial, operation)): Path<(String, Uuid)>,
+    request: Request,
+) -> Response {
+    let principal = match request_principal(&ctx, &serial, &request) {
+        Ok(principal) => principal,
+        Err((status, code)) => return error(status, code),
+    };
+    let Ok(_permit) = ctx.requests.try_acquire() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
+    };
+    let Some(&route) = ctx.routes.get(&serial) else {
+        return error(StatusCode::NOT_FOUND, "library_not_found");
+    };
+    let intake = match ctx
+        .catalog
+        .ie_intake_status(
+            &serial,
+            route,
+            ctx.config.management_domain,
+            principal,
+            operation,
+        )
+        .await
+    {
+        Ok(Some(intake)) => intake,
+        Ok(None) => return error(StatusCode::NOT_FOUND, "intake_not_found"),
+        Err(failure) => return door_error(failure),
+    };
+    if let Err((status, code)) = authorize_scopes(
+        &ctx.config,
+        principal,
+        intake.action(),
+        std::slice::from_ref(&intake.scope),
+    )
+    .await
+    {
+        return error(status, code);
+    }
+    super::json_reply(StatusCode::OK, intake.receipt())
+}
+
+fn move_batch_error(failure: CatalogError) -> Response {
+    match failure.domain() {
+        CatalogError::IdempotencyMismatch => error(StatusCode::CONFLICT, "move_request_conflict"),
+        CatalogError::OwnerFenced => error(StatusCode::CONFLICT, "move_source_changed"),
+        CatalogError::Invalid(_) => error(StatusCode::BAD_REQUEST, "invalid_move_batch"),
+        _ => {
+            log::warn!("共享 I/E MOVE 批次失败: {failure}");
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shared_ie_catalog_unavailable",
+            )
+        }
+    }
+}
+
+async fn prepare_batch(State(ctx): State<Arc<Context>>, request: Request) -> Response {
+    let principal = match trusted_principal(&ctx, &request) {
+        Ok(principal) => principal,
+        Err((status, code)) => return error(status, code),
+    };
+    let Ok(_permit) = ctx.requests.try_acquire() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
+    };
+    let Ok(Ok(body)) = tokio::time::timeout(
+        AUTH_TIMEOUT,
+        axum::body::to_bytes(request.into_body(), MAX_LAYOUT_INTENT_BYTES),
+    )
+    .await
+    else {
+        return error(StatusCode::BAD_REQUEST, "invalid_move_batch");
+    };
+    let Ok(mut request) = serde_json::from_slice::<PrepareMoveBatch>(&body) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_move_batch");
+    };
+    if request.management_domain != ctx.config.management_domain {
+        return error(StatusCode::BAD_REQUEST, "management_domain_mismatch");
+    }
+    if request.normalize().is_err() {
+        return error(StatusCode::BAD_REQUEST, "invalid_move_batch");
+    }
+    let preview = match ctx
+        .catalog
+        .preview_move_batch(&ctx.routes, principal, &request)
+        .await
+    {
+        Ok(preview) => preview,
+        Err(failure) => return move_batch_error(failure),
+    };
+    let mut denied = BTreeSet::new();
+    let scopes = preview.scopes().into_iter().collect::<Vec<_>>();
+    if preview.replay {
+        if !scopes.is_empty()
+            && let Err((status, code)) =
+                authorize_scopes(&ctx.config, principal, "move", &scopes).await
+        {
+            return error(status, code);
+        }
+    } else {
+        for scope in scopes {
+            match authorize_scopes(&ctx.config, principal, "move", std::slice::from_ref(&scope))
+                .await
+            {
+                Ok(()) => {}
+                Err((StatusCode::FORBIDDEN, _)) => {
+                    denied.insert(scope);
+                }
+                Err((status, code)) => return error(status, code),
+            }
+        }
+    }
+    match ctx
+        .catalog
+        .prepare_move_batch(&ctx.routes, principal, &request, &preview, &denied)
+        .await
+    {
+        Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
+        Err(failure) => move_batch_error(failure),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmitMoveBatch {
+    management_domain: Uuid,
+    request_id: Uuid,
+    barcodes: Vec<String>,
+    location: String,
+    library: Option<String>,
+    pool: Option<Uuid>,
+    #[serde(default)]
+    source_proofs: BTreeMap<String, Uuid>,
+}
+
+async fn submit_batch(State(ctx): State<Arc<Context>>, request: Request) -> Response {
+    let principal = match trusted_principal(&ctx, &request) {
+        Ok(principal) => principal,
+        Err((status, code)) => return error(status, code),
+    };
+    let Ok(_permit) = ctx.requests.try_acquire() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
+    };
+    let Ok(Ok(body)) = tokio::time::timeout(
+        AUTH_TIMEOUT,
+        axum::body::to_bytes(request.into_body(), MAX_LAYOUT_INTENT_BYTES),
+    )
+    .await
+    else {
+        return error(StatusCode::BAD_REQUEST, "invalid_move_batch");
+    };
+    let Ok(wire) = serde_json::from_slice::<SubmitMoveBatch>(&body) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_move_batch");
+    };
+    let mut request = PrepareMoveBatch {
+        management_domain: wire.management_domain,
+        request_id: wire.request_id,
+        barcodes: wire.barcodes,
+        location: wire.location,
+        library: wire.library,
+        pool: wire.pool,
+    };
+    if request.management_domain != ctx.config.management_domain {
+        return error(StatusCode::BAD_REQUEST, "management_domain_mismatch");
+    }
+    if request.normalize().is_err() {
+        return error(StatusCode::BAD_REQUEST, "invalid_move_batch");
+    }
+    let preview = match ctx
+        .catalog
+        .preview_prepared_move_batch(principal, &request)
+        .await
+    {
+        Ok(preview) => preview,
+        Err(failure) => return move_batch_error(failure),
+    };
+    let scopes = preview.scopes().into_iter().collect::<Vec<_>>();
+    if !scopes.is_empty()
+        && let Err((status, code)) = authorize_scopes(&ctx.config, principal, "move", &scopes).await
+    {
+        return error(status, code);
+    }
+    match ctx
+        .catalog
+        .submit_move_batch(
+            &ctx.routes,
+            principal,
+            &request,
+            &preview,
+            &wire.source_proofs,
+        )
+        .await
+    {
+        Ok(receipt) => super::json_reply(StatusCode::ACCEPTED, receipt),
+        Err(failure) => move_batch_error(failure),
+    }
+}
+
+#[derive(Deserialize)]
+struct MoveBatchPath {
+    batch: String,
+    item: Option<Uuid>,
+}
+
+async fn read_batch(
+    State(ctx): State<Arc<Context>>,
+    Path(path): Path<MoveBatchPath>,
+    request: Request,
+) -> Response {
+    batch_status(&ctx, path, request, false).await
+}
+
+async fn cancel_batch(
+    State(ctx): State<Arc<Context>>,
+    Path(path): Path<MoveBatchPath>,
+    request: Request,
+) -> Response {
+    batch_status(&ctx, path, request, true).await
+}
+
+async fn batch_status(
+    ctx: &Context,
+    path: MoveBatchPath,
+    request: Request,
+    cancel: bool,
+) -> Response {
+    let principal = match trusted_principal(ctx, &request) {
+        Ok(principal) => principal,
+        Err((status, code)) => return error(status, code),
+    };
+    let domain = request
+        .uri()
+        .query()
+        .and_then(|query| query.strip_prefix("management_domain="))
+        .and_then(canonical_uuid);
+    let Some(domain) = domain.filter(|&domain| domain == ctx.config.management_domain) else {
+        return error(StatusCode::BAD_REQUEST, "management_domain_mismatch");
+    };
+    let Some(batch) = path.batch.strip_prefix("batch-").and_then(canonical_uuid) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_move_batch_id");
+    };
+    let Ok(_permit) = ctx.requests.try_acquire() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
+    };
+    let scopes = match ctx
+        .catalog
+        .move_batch_scopes(domain, principal, batch, path.item)
+        .await
+    {
+        Ok(Some(scopes)) => scopes.into_iter().collect::<Vec<_>>(),
+        Ok(None) => return error(StatusCode::NOT_FOUND, "move_batch_not_found"),
+        Err(failure) => return move_batch_error(failure),
+    };
+    if !scopes.is_empty() {
+        if let Err((status, code)) =
+            authorize_scopes(&ctx.config, principal, "query_move", &scopes).await
+        {
+            return error(status, code);
+        }
+        if cancel
+            && let Err((status, code)) =
+                authorize_scopes(&ctx.config, principal, "cancel_move", &scopes).await
+        {
+            return error(status, code);
+        }
+    }
+    let result = if cancel {
+        ctx.catalog
+            .cancel_move_batch(domain, principal, batch, path.item)
+            .await
+    } else {
+        ctx.catalog
+            .get_move_batch(domain, principal, batch, path.item)
+            .await
+    };
+    match result {
+        Ok(Some(receipt)) => super::json_reply(StatusCode::OK, receipt),
+        Ok(None) => error(StatusCode::NOT_FOUND, "move_batch_not_found"),
+        Err(failure) => move_batch_error(failure),
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Decision {
@@ -358,11 +1026,11 @@ impl Drop for AuthorizationConnection {
     }
 }
 
-async fn authorize(
+async fn authorize<T: Serialize + Sync>(
     config: &SharedIeGatewayConfig,
     principal: Uuid,
-    serial: &str,
     action: &'static str,
+    scopes: &[T],
 ) -> io::Result<bool> {
     let socket = UnixStream::connect(&config.authorizer)
         .await
@@ -384,7 +1052,7 @@ async fn authorize(
     let id = Uuid::new_v4();
     let body = json!({"version":1,"check_id":id,"principal":principal,
         "management_domain":config.management_domain,"action":action,
-        "scopes":[{"library_serial":serial}]});
+        "scopes":scopes});
     let request = hyper::Request::post("/v1/authorize")
         .header("host", "localhost")
         .header("content-type", "application/json")

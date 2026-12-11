@@ -210,10 +210,20 @@ impl ManagedCatalog {
                             };
                         }
                         require_admitting(&tr, ns, serial).await?;
-                        let blocking = shared_ie::blocking_exports_at(&tr, serial).await?;
-                        if !blocking.is_empty() {
-                            return Err(CatalogError::LibraryHandoffBusy(blocking));
+                        let gate = if let Some(task) = shared_ie::shared_export_gate_at(&tr, ns, serial).await? {
+                            Some(task)
+                        } else if let Some(task) = shared_ie::door_gate_at(&tr, ns, serial).await? {
+                            Some(task)
+                        } else {
+                            shared_ie::intake_gate_at(&tr, ns, serial).await?
+                        };
+                        if let Some(task) = gate {
+                            let operation = task["operation"].as_str()
+                                .and_then(|id| Uuid::parse_str(id).ok())
+                                .ok_or(CatalogError::Corrupt("共享 I/E 原操作身份无效"))?;
+                            return Err(CatalogError::LibraryHandoffBusy(vec![operation]));
                         }
+                        shared_ie::require_handoff_manifest_at(&tr, ns, serial, operation).await?;
                         let activation = activation_at(&tr, ns, serial).await?;
                         let fallback = if let Some(release) = activation.release {
                             let origin = read_at(&tr, ns, serial, Some(release))

@@ -64,6 +64,15 @@ pub(in crate::managed_catalog::control) async fn pending_at(
     ns: Uuid,
     serial: &str,
 ) -> Result<Option<Value>> {
+    if let Some(task) = shared_ie::shared_export_gate_at(tr, ns, serial).await? {
+        return Ok(Some(task));
+    }
+    if let Some(task) = shared_ie::door_gate_at(tr, ns, serial).await? {
+        return Ok(Some(task));
+    }
+    if let Some(task) = shared_ie::intake_gate_at(tr, ns, serial).await? {
+        return Ok(Some(task));
+    }
     let Some(raw) = tr
         .get(&native_device::library_gate(ns, serial), false)
         .await?
@@ -294,9 +303,11 @@ pub(super) async fn require_tape_policy_change_at(
     shared_ie::require_unreserved_barcode_at(tr, serial, barcode).await?;
     if pending_at(tr, ns, serial).await?.is_some_and(|task| {
         let change = &task["request"]["change"];
-        change["kind"] == "media-move"
-            && change["barcode"] == barcode
-            && task["execution"]["phase"] != "prepared"
+        change["barcode"] == barcode
+            && (matches!(
+                change["kind"].as_str(),
+                Some("shared-ie-export" | "shared-ie-intake")
+            ) || change["kind"] == "media-move" && task["execution"]["phase"] != "prepared")
     }) {
         return Err(CatalogError::PoolBusy);
     }

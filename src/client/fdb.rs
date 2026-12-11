@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 mod conditions;
 pub use conditions::UploadCondition;
+mod ie_door;
 mod inventory;
 mod library_handoff;
 mod listing;
@@ -15,6 +16,8 @@ mod logical_libraries;
 pub mod management;
 mod notifications;
 pub use management::PreparedManagementRequest;
+mod move_batches;
+pub use move_batches::{MoveBatchRequest, PreparedMoveBatch};
 mod nodes;
 mod receipts;
 pub use nodes::{NodeCondition, NodeJournal, PreparedNodeMutation};

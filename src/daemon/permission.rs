@@ -208,6 +208,69 @@ impl ScsiTransport for GuardedTransport {
         self.check(&[]).ok()?;
         self.inner.ie_station_continuity(address)
     }
+    fn ie_lock_state(
+        &self,
+        address: u16,
+        operation: uuid::Uuid,
+    ) -> Result<crate::scsi::transport::IeLockState> {
+        self.check(&[])?;
+        self.inner.ie_lock_state(address, operation)
+    }
+
+    fn acquire_ie_lock(
+        &self,
+        address: u16,
+        operation: uuid::Uuid,
+        holder: crate::scsi::reservation::ReservationKey,
+    ) -> Result<[u8; 24]> {
+        self.check(&[])?;
+        let lock = self.inner.acquire_ie_lock(address, operation, holder)?;
+        self.check(&[])?;
+        Ok(lock)
+    }
+
+    fn release_ie_lock(
+        &self,
+        address: u16,
+        operation: uuid::Uuid,
+        token: [u8; 24],
+        holder: crate::scsi::reservation::ReservationKey,
+    ) -> Result<()> {
+        self.check(&[])?;
+        self.inner
+            .release_ie_lock(address, operation, token, holder)?;
+        self.check(&[])
+    }
+
+    fn ie_slot_generation(&self, address: u16) -> Option<[u8; 24]> {
+        self.check(&[]).ok()?;
+        self.inner.ie_slot_generation(address)
+    }
+
+    fn ie_door_scope(&self) -> Option<Vec<u16>> {
+        self.check(&[]).ok()?;
+        self.inner.ie_door_scope()
+    }
+
+    fn ie_door_cycle(
+        &self,
+        operation: uuid::Uuid,
+    ) -> Result<Option<crate::scsi::transport::IeDoorCycle>> {
+        self.check(&[])?;
+        self.inner.ie_door_cycle(operation)
+    }
+
+    fn open_ie_door(
+        &self,
+        scope: &[u16],
+        operation: uuid::Uuid,
+        holder: crate::scsi::reservation::ReservationKey,
+    ) -> Result<()> {
+        self.check(&[])?;
+        self.inner.open_ie_door(scope, operation, holder)?;
+        self.check(&[])
+    }
+
     fn changer_inventory_revision(&self) -> Option<[u8; 24]> {
         self.check(&[]).ok()?;
         self.inner.changer_inventory_revision()

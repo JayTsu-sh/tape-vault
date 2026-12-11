@@ -3,11 +3,27 @@
 use super::*;
 use crate::changer::commands::MediumChanger;
 use crate::changer::element::{ElementAddressMap, ElementStatus, ElementType};
-use crate::managed_catalog::{MoveLocationKind, MovePlan};
+use crate::managed_catalog::{MoveLocation, MoveLocationKind, MovePlan};
 use crate::scsi::transport::ScsiTransport;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod batches;
+mod door;
+pub(in crate::managed_catalog::control) use batches::dispatch::shared_export_gate_at;
+pub(crate) use batches::dispatch::{CleanupReason, DispatchPhase, ExportDispatch, ExportWork};
+pub(crate) use batches::{MoveBatchScope, PrepareMoveBatch};
+pub(crate) use door::{DoorPhase, DoorRequest, DoorScope};
+pub(in crate::managed_catalog::control) use door::{blocking_deposits_at, door_gate_at};
+pub(in crate::managed_catalog) mod history;
+mod shared_handoff;
+pub(crate) use shared_handoff::SharedIeHandoffRequest;
+pub(in crate::managed_catalog::control) use shared_handoff::{
+    reconcile_handoff_manifest_at, require_handoff_manifest_at,
+};
+mod intake;
+pub(in crate::managed_catalog::control) use intake::intake_gate_at;
+pub(crate) use intake::{IntakePhase, IntakeProof, IntakeRequest};
 mod layout;
 pub(crate) use layout::SharedIeLayoutIntent;
 
@@ -29,13 +45,13 @@ pub(in crate::managed_catalog) struct SharedIeLayout {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::managed_catalog) struct SharedExport {
+pub(crate) struct SharedExport {
     pub(in crate::managed_catalog) namespace: Uuid,
     pub(in crate::managed_catalog) operation: Uuid,
-    pub(in crate::managed_catalog) principal: Uuid,
+    pub(crate) principal: Uuid,
     pub(in crate::managed_catalog) logical_library: Uuid,
     pub(in crate::managed_catalog) layout: Uuid,
-    pub(in crate::managed_catalog) plan: MovePlan,
+    pub(crate) plan: MovePlan,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -44,6 +60,9 @@ pub(in crate::managed_catalog) enum SharedExportPhase {
     Reserved,
     Moving { command: Uuid },
     AwaitingPickup { command: Uuid },
+    PickedUp { door: Uuid },
+    Returned { operation: Uuid },
+    NeedsReconciliation { door: Uuid },
     Cancelled,
 }
 
@@ -54,9 +73,11 @@ struct ExportRecord {
     station_continuity: [u8; 24],
     source_placement: [u8; 24],
     phase: SharedExportPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_placement: Option<[u8; 24]>,
 }
 
-pub(in crate::managed_catalog) struct SharedIeObservation<'a> {
+pub(crate) struct SharedIeObservation<'a> {
     device: &'a dyn ScsiTransport,
     inventory_revision: [u8; 24],
     map: ElementAddressMap,
@@ -64,11 +85,12 @@ pub(in crate::managed_catalog) struct SharedIeObservation<'a> {
     continuity: [u8; 24],
     source_address: u16,
     source_placement: Option<[u8; 24]>,
+    target_placement: Option<[u8; 24]>,
     elements: Vec<ElementStatus>,
 }
 
 impl<'a> SharedIeObservation<'a> {
-    pub(in crate::managed_catalog) fn capture(
+    pub(crate) fn capture(
         device: &'a dyn ScsiTransport,
         address: u16,
         source_address: u16,
@@ -79,6 +101,7 @@ impl<'a> SharedIeObservation<'a> {
         let before = device.ie_station_continuity(address).ok_or_else(unproven)?;
         let inventory_revision = device.changer_inventory_revision().ok_or_else(unproven)?;
         let source_placement = device.storage_placement(source_address);
+        let target_placement = device.ie_slot_generation(address);
         let mut changer = MediumChanger::new(device);
         let map = changer.load_address_map()?.clone();
         let elements = changer.read_all_status()?;
@@ -90,6 +113,7 @@ impl<'a> SharedIeObservation<'a> {
             continuity: before,
             source_address,
             source_placement,
+            target_placement,
             elements,
         };
         if !observation.is_current() {
@@ -102,10 +126,11 @@ impl<'a> SharedIeObservation<'a> {
         self.device.changer_inventory_revision() == Some(self.inventory_revision)
             && self.device.ie_station_continuity(self.address) == Some(self.continuity)
             && self.device.storage_placement(self.source_address) == self.source_placement
+            && self.device.ie_slot_generation(self.address) == self.target_placement
             && self.device.changer_inventory_revision() == Some(self.inventory_revision)
     }
 
-    fn confirms(&self, export: &SharedExport, arrived: bool) -> bool {
+    pub(crate) fn confirms(&self, export: &SharedExport, arrived: bool) -> bool {
         let plan = &export.plan;
         if self.address != plan.destination.address
             || self.source_address != plan.source.address
@@ -147,12 +172,57 @@ impl<'a> SharedIeObservation<'a> {
                 == 1
             && self.is_current()
     }
+
+    pub(crate) fn confirms_intake(&self, plan: &MovePlan, arrived: bool, deposited: bool) -> bool {
+        if self.address != plan.source.address
+            || self.source_address != plan.destination.address
+            || self.map != plan.map
+            || !self.is_current()
+        {
+            return false;
+        }
+        let at = |address| {
+            self.elements.iter().find(|row| {
+                row.address == address
+                    && row.accessible == Some(true)
+                    && !row.exception
+                    && !row.disabled
+            })
+        };
+        let (Some(ie), Some(storage)) = (at(self.address), at(self.source_address)) else {
+            return false;
+        };
+        if ie.element_type != ElementType::ImportExport
+            || storage.element_type != ElementType::Storage
+            || ie.import_enabled != Some(true)
+        {
+            return false;
+        }
+        let (full, empty) = if arrived {
+            (storage, ie)
+        } else {
+            (ie, storage)
+        };
+        full.is_data_medium()
+            && full.volume_tag.as_deref() == Some(plan.barcode.as_str())
+            && !empty.full
+            && if arrived {
+                self.source_placement.is_some()
+            } else {
+                ie.operator_inserted == Some(deposited) && self.source_placement.is_none()
+            }
+            && self
+                .elements
+                .iter()
+                .filter(|row| row.full && row.volume_tag.as_deref() == Some(plan.barcode.as_str()))
+                .count()
+                == 1
+    }
 }
 
 impl SharedIeLayout {
     fn valid(&self) -> bool {
         !self.generation.is_nil()
-            && !self.slots.is_empty()
             && self.slots.len() <= 256
             && self.slots.values().all(|slot| {
                 !slot.station.is_empty()
@@ -255,6 +325,112 @@ pub(in crate::managed_catalog) async fn require_exclusive_ie_at(
         return Err(CatalogError::Invalid("共享 I/E 槽须通过原交接操作使用"));
     }
     Ok(())
+}
+
+async fn export_at_address(
+    tr: &Transaction,
+    serial: &str,
+    address: u16,
+) -> Result<Option<ExportRecord>> {
+    let Some(raw) = tr
+        .get(&physical_key(serial, b's', &address.to_be_bytes()), false)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let operation = uuid_from(&raw)?;
+    let record = read_export(tr, serial, operation)
+        .await?
+        .filter(|record| {
+            record.binding.plan.destination.address == address
+                && !matches!(
+                    record.phase,
+                    SharedExportPhase::Cancelled
+                        | SharedExportPhase::PickedUp { .. }
+                        | SharedExportPhase::Returned { .. }
+                )
+        })
+        .ok_or(CatalogError::Corrupt("共享 I/E 预约与原操作不符"))?;
+    Ok(Some(record))
+}
+
+pub(in crate::managed_catalog) async fn observed_export_library_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    address: u16,
+    barcode: &str,
+) -> Result<Option<Uuid>> {
+    let Some(record) = export_at_address(tr, serial, address).await? else {
+        return Ok(None);
+    };
+    if record.binding.namespace == ns
+        && record.binding.plan.barcode == barcode
+        && matches!(record.phase, SharedExportPhase::AwaitingPickup { .. })
+    {
+        Ok(Some(record.binding.logical_library))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(in crate::managed_catalog) async fn logical_ie_status_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    logical: Uuid,
+    inventory: &Value,
+) -> Result<Option<Value>> {
+    let Some(layout) = layout_at(tr, serial).await? else {
+        return Ok(None);
+    };
+    let mut slots = Vec::new();
+    for (address, slot) in layout.slots {
+        if !slot.libraries.contains(&logical) {
+            continue;
+        }
+        let mut value = json!({"address":address,"station":slot.station,"state":"unverified"});
+        if let Some(record) = export_at_address(tr, serial, address).await? {
+            value["state"] = json!("reserved");
+            if record.binding.namespace == ns && record.binding.logical_library == logical {
+                value["operation"] = json!(record.binding.operation);
+                value["barcode"] = json!(record.binding.plan.barcode);
+                value["state"] = json!(match record.phase {
+                    SharedExportPhase::AwaitingPickup { .. } => "awaiting_pickup",
+                    SharedExportPhase::Moving { .. } => "outcome_unconfirmed",
+                    SharedExportPhase::NeedsReconciliation { .. } => "needs_reconciliation",
+                    _ => "reserved",
+                });
+            }
+        } else if inventory["status"] == "current"
+            && let Some(volumes) = inventory["observation"]["volumes"].as_array()
+        {
+            value["state"] = json!(
+                if volumes.iter().any(|volume| volume["address"] == address) {
+                    "occupied"
+                } else {
+                    "unreserved"
+                }
+            );
+        }
+        slots.push(value);
+    }
+    Ok(Some(
+        json!({"layout_generation":layout.generation,"slots":slots}),
+    ))
+}
+
+pub(in crate::managed_catalog) async fn uses_logical_library_at(
+    tr: &Transaction,
+    serial: &str,
+    logical: Uuid,
+) -> Result<bool> {
+    Ok(layout_at(tr, serial).await?.is_some_and(|layout| {
+        layout
+            .slots
+            .values()
+            .any(|slot| slot.libraries.contains(&logical))
+    }))
 }
 
 pub(in crate::managed_catalog) async fn configured_ie_at(
@@ -425,6 +601,7 @@ pub(in crate::managed_catalog) async fn reserve_export_at(
             station_continuity: observed.continuity,
             source_placement,
             phase: SharedExportPhase::Reserved,
+            target_placement: None,
         },
     )?;
     for key in &keys {
@@ -497,6 +674,7 @@ pub(in crate::managed_catalog) async fn confirm_export_at(
         return Err(CatalogError::Incomplete);
     }
     record.phase = SharedExportPhase::AwaitingPickup { command };
+    record.target_placement = observed.target_placement;
     save_export(tr, serial, &record)
 }
 
@@ -589,6 +767,7 @@ impl ManagedCatalog {
         require_management_domain(&tr, domain).await?;
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
         let layout = layout_at(&tr, serial).await?;
+        let gate = shared_export_gate_at(&tr, ns, serial).await?;
         let mut slots = Vec::new();
         if let Some(layout) = &layout {
             for (&address, slot) in &layout.slots {
@@ -601,7 +780,12 @@ impl ManagedCatalog {
                         .await?
                         .ok_or(CatalogError::Corrupt("共享 I/E 预约缺少原操作"))?;
                     if record.binding.plan.destination.address != address
-                        || record.phase == SharedExportPhase::Cancelled
+                        || matches!(
+                            record.phase,
+                            SharedExportPhase::Cancelled
+                                | SharedExportPhase::PickedUp { .. }
+                                | SharedExportPhase::Returned { .. }
+                        )
                         || record.binding.layout != layout.generation
                     {
                         return Err(CatalogError::Corrupt("共享 I/E 预约与原操作不符"));
@@ -609,19 +793,39 @@ impl ManagedCatalog {
                     let state = match record.phase {
                         SharedExportPhase::Reserved => "reserved",
                         SharedExportPhase::Moving { .. } => "outcome_unconfirmed",
+                        SharedExportPhase::AwaitingPickup { .. }
+                            if gate
+                                .as_ref()
+                                .is_some_and(|gate| gate["operation"] == json!(operation)) =>
+                        {
+                            "unlocking"
+                        }
                         SharedExportPhase::AwaitingPickup { .. } => "awaiting_pickup",
-                        SharedExportPhase::Cancelled => unreachable!("checked occupancy"),
+                        SharedExportPhase::NeedsReconciliation { .. } => "needs_reconciliation",
+                        SharedExportPhase::Cancelled
+                        | SharedExportPhase::PickedUp { .. }
+                        | SharedExportPhase::Returned { .. } => {
+                            unreachable!("checked occupancy")
+                        }
                     };
                     Some(
-                        json!({"operation":operation,"namespace":record.binding.namespace,
+                        json!({"operation":operation,"handoff_generation":operation,"namespace":record.binding.namespace,
                         "logical_library":record.binding.logical_library,"barcode":record.binding.plan.barcode,
                         "source":record.binding.plan.source.address,"state":state}),
                     )
                 } else {
                     None
                 };
+                let reservation = if reservation.is_none() {
+                    door::deposit_at(&tr, serial, address).await?.map(|deposit| {
+                        json!({"state":"pending_claim","generation":deposit.generation,"barcode":deposit.barcode})
+                    })
+                } else {
+                    reservation
+                };
+                let case = door::quarantine_case_at(&tr, serial, address).await?;
                 slots.push(json!({"address":address,"station":slot.station,
-                    "logical_libraries":slot.libraries,"reservation":reservation}));
+                    "logical_libraries":slot.libraries,"reservation":reservation,"case_id":case}));
             }
         }
         Ok(

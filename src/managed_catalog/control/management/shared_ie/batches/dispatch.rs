@@ -1,0 +1,617 @@
+//! Shared export uses the physical mechanical gate used by ordinary tasks.
+use super::*;
+use crate::scsi::transport::IeLockState;
+
+#[derive(Clone)]
+pub(crate) struct QueuedExport {
+    index: QueuedItem,
+    pub(crate) scope: MoveBatchScope,
+    pub(crate) barcode: String,
+    pub(crate) source_address: u16,
+    pub(crate) source_generation: [u8; 24],
+    pub(crate) targets: Vec<u16>,
+}
+
+impl QueuedExport {
+    pub(crate) fn operation(&self) -> Uuid {
+        self.index.item
+    }
+    pub(crate) fn principal(&self) -> Uuid {
+        self.index.principal
+    }
+    pub(crate) fn domain(&self) -> Uuid {
+        self.index.domain
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub(crate) enum DispatchPhase {
+    Locking,
+    Moving {
+        command: Uuid,
+    },
+    Unlocking {
+        token: [u8; 24],
+    },
+    Cleaning {
+        token: Option<[u8; 24]>,
+        reason: CleanupReason,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CleanupReason {
+    AuthorizationRevoked,
+    OriginalSourceChanged,
+    OriginalOwnerChanged,
+}
+
+impl CleanupReason {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::AuthorizationRevoked => "authorization_revoked",
+            Self::OriginalSourceChanged => "source_proof_stale",
+            Self::OriginalOwnerChanged => "source_owner_changed",
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExportDispatch {
+    version: u8,
+    index: QueuedItem,
+    claim: DeviceClaim,
+    pub(crate) binding: SharedExport,
+    pub(crate) phase: DispatchPhase,
+    pub(crate) scope: MoveBatchScope,
+    pool: Option<Value>,
+}
+
+impl ExportDispatch {
+    pub(crate) fn name(&self) -> Uuid {
+        self.binding.operation
+    }
+    pub(crate) fn started_by(&self, claim: DeviceClaim) -> bool {
+        self.claim == claim
+    }
+    pub(crate) fn domain(&self) -> Uuid {
+        self.index.domain
+    }
+}
+
+pub(crate) enum ExportWork {
+    Pending(Box<ExportDispatch>),
+    Waiting(Vec<QueuedExport>),
+}
+
+async fn indexed(tr: &Transaction, index: &QueuedItem) -> Result<(Vec<u8>, AcceptedBatch, usize)> {
+    let key = accepted_key(index.domain, index.principal, index.batch);
+    let saved = read::<AcceptedBatch>(tr, &key)
+        .await?
+        .filter(|saved| {
+            saved.prepared.principal == index.principal
+                && saved.prepared.request.management_domain == index.domain
+                && saved.prepared.batch_id == index.batch
+        })
+        .ok_or(CatalogError::Corrupt("共享出库索引与原批次不符"))?;
+    let pos = saved
+        .prepared
+        .items
+        .iter()
+        .position(|item| item.item_id == index.item)
+        .filter(|&pos| pos < saved.items.len())
+        .ok_or(CatalogError::Corrupt("共享出库索引缺少原项目"))?;
+    Ok((key, saved, pos))
+}
+
+fn fields(batch: &AcceptedBatch, pos: usize) -> Result<(&MoveBatchScope, &ExportSource, &str)> {
+    let original = &batch.prepared.items[pos];
+    let (Some(scope), Some(source)) = (&original.resolution.scope, &original.resolution.source)
+    else {
+        return Err(CatalogError::Corrupt("共享出库项目缺少已准备的源"));
+    };
+    Ok((scope, source, &batch.prepared.request.barcodes[pos]))
+}
+
+async fn dispatch_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<ExportDispatch>> {
+    let key = native_device::library_gate(ns, serial);
+    let Some(raw) = tr.get(&key, false).await? else {
+        return Ok(None);
+    };
+    if raw.len() > MAX_RECORD_BYTES {
+        return Err(CatalogError::Corrupt("机械任务 gate 过大"));
+    }
+    let value: Value =
+        serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("机械任务 gate 无效"))?;
+    if value["version"] != 2 {
+        return Ok(None);
+    }
+    let gate = read::<ExportDispatch>(tr, &key)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if gate.binding.namespace != ns
+        || gate.scope.library_serial != serial
+        || gate.scope.logical_library != Some(gate.binding.logical_library)
+        || gate.name() != gate.index.item
+        || gate.binding.principal != gate.index.principal
+    {
+        return Err(CatalogError::Corrupt("共享出库 gate 与任务不符"));
+    }
+    gate.claim.validate()?;
+    gate.binding.validate()?;
+    Ok(Some(gate))
+}
+
+pub(in crate::managed_catalog::control) async fn shared_export_gate_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<Value>> {
+    let Some(gate) = dispatch_at(tr, ns, serial).await? else {
+        return Ok(None);
+    };
+    let (_, saved, pos) = indexed(tr, &gate.index).await?;
+    let expected = match gate.phase {
+        DispatchPhase::Locking => BatchItemState::Dispatching,
+        DispatchPhase::Moving { .. } => BatchItemState::OutcomeUnconfirmed,
+        DispatchPhase::Unlocking { .. } | DispatchPhase::Cleaning { .. } => {
+            BatchItemState::Unlocking
+        }
+    };
+    if saved.items[pos].state != expected {
+        return Err(CatalogError::Corrupt("共享出库 gate 缺少对应的批次项阶段"));
+    }
+    Ok(Some(
+        json!({"status":"running","operation":gate.name(),"request":{"change":{
+        "kind":"shared-ie-export","logical_library":gate.binding.logical_library,
+        "pool":gate.pool,"barcode":gate.binding.plan.barcode}}}),
+    ))
+}
+
+async fn source_still_valid(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    batch: &AcceptedBatch,
+    pos: usize,
+) -> Result<bool> {
+    let (scope, source, barcode) = fields(batch, pos)?;
+    if scope.library_serial != serial || source.namespace != ns {
+        return Err(CatalogError::OwnerFenced);
+    }
+    let fresh = resolve_storage(
+        tr,
+        ns,
+        serial,
+        barcode,
+        &batch.prepared.request,
+        scope.logical_library,
+    )
+    .await?;
+    Ok(fresh.as_ref().and_then(|item| item.source.as_ref()) == Some(source))
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn shared_export_work(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        domain: Uuid,
+    ) -> Result<ExportWork> {
+        let tr = self.db.create_trx()?;
+        require_management_domain(&tr, domain).await?;
+        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+        if let Some(gate) = dispatch_at(&tr, ns, serial).await? {
+            rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
+            if gate.domain() != domain {
+                return Err(CatalogError::OwnerFenced);
+            }
+            return Ok(ExportWork::Pending(Box::new(gate)));
+        }
+        if let Err(error) = handoff::drive::require_admitting(&tr, ns, serial).await {
+            return if matches!(error.domain(), CatalogError::OwnerFenced) {
+                Ok(ExportWork::Waiting(Vec::new()))
+            } else {
+                Err(error)
+            };
+        }
+        rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
+        let Some(layout) = layout_at(&tr, serial).await? else {
+            return Ok(ExportWork::Waiting(Vec::new()));
+        };
+        let mut targets = Vec::new();
+        for (address, slot) in layout.slots {
+            if tr
+                .get(&physical_key(serial, b's', &address.to_be_bytes()), false)
+                .await?
+                .is_none()
+            {
+                targets.push((address, slot));
+            }
+        }
+        let prefix = physical_key(serial, b'q', &[]);
+        let page = read_page(&tr, &prefix, None, MAX_WAITING_ITEMS, false).await?;
+        let mut jobs = Vec::new();
+        for (key, raw) in page.items {
+            let index: QueuedItem = serde_json::from_slice(&raw)
+                .map_err(|_| CatalogError::Corrupt("共享出库队列编码无效"))?;
+            let (_, batch, pos) = indexed(&tr, &index).await?;
+            if batch.prepared.items[pos].resolution.inbound.is_some() {
+                continue;
+            }
+            let (scope, source, barcode) = fields(&batch, pos)?;
+            if index.domain != domain
+                || scope.library_serial != serial
+                || source.namespace != ns
+                || batch.items[pos].state != BatchItemState::WaitingResource
+                || batch.items[pos]
+                    .queue_order
+                    .is_none_or(|order| queue_key(serial, order) != key)
+            {
+                return Err(CatalogError::Corrupt("共享出库队列与原请求不符"));
+            }
+            jobs.push(QueuedExport {
+                index,
+                scope: scope.clone(),
+                barcode: barcode.to_owned(),
+                source_address: source.placement.address,
+                source_generation: source.placement.generation,
+                targets: targets
+                    .iter()
+                    .filter(|(_, slot)| {
+                        scope
+                            .logical_library
+                            .is_some_and(|id| slot.libraries.contains(&id))
+                    })
+                    .map(|(address, _)| *address)
+                    .collect(),
+            });
+        }
+        Ok(ExportWork::Waiting(jobs))
+    }
+
+    pub(crate) async fn arm_shared_export(
+        &self,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        queued: &QueuedExport,
+        plan: Option<&MovePlan>,
+    ) -> Result<Option<ExportDispatch>> {
+        let serial = &queued.scope.library_serial;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        require_management_domain(&tr, queued.domain()).await?;
+                        handoff::drive::require_admitting(&tr, ns, serial).await?;
+                        rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
+                        let (key, mut saved, pos) = indexed(&tr, &queued.index).await?;
+                        if saved.items[pos].state != BatchItemState::WaitingResource {
+                            return Ok(None);
+                        }
+                        let reason = if chrono::Utc::now().timestamp() >= saved.queue_deadline {
+                            Some("queue_deadline_exceeded")
+                        } else if !source_still_valid(&tr, ns, serial, &saved, pos).await? {
+                            Some("source_proof_stale")
+                        } else {
+                            None
+                        };
+                        let order = saved.items[pos]
+                            .queue_order
+                            .ok_or(CatalogError::Corrupt("共享出库项目缺少排队顺序"))?;
+                        let queued_key = queue_key(serial, order);
+                        if read::<QueuedItem>(&tr, &queued_key).await?.as_ref()
+                            != Some(&queued.index)
+                        {
+                            return Err(CatalogError::Corrupt("共享出库项目缺少原队列记录"));
+                        }
+                        if let Some(reason) = reason {
+                            tr.clear(&queued_key);
+                            saved.items[pos] = BatchItemResult::reject(reason);
+                            write(&tr, &key, &saved)?;
+                            return Ok(None);
+                        }
+                        let Some(plan) = plan else {
+                            return Ok(None);
+                        };
+                        exclusion::require_available_at(&tr, ns, serial).await?;
+                        native_device::require_library_available(&tr, ns, serial).await?;
+                        let (scope, source, barcode) = fields(&saved, pos)?;
+                        selected_pool::require_tape_available(&tr, ns, serial, barcode).await?;
+                        if let Some(home) = moves::home_at(&tr, ns, serial, barcode).await?
+                            && (home.home_address != plan.home_address || home.map != plan.map)
+                        {
+                            return Err(CatalogError::Invalid("共享出库原 home 与源槽或布局不符"));
+                        }
+                        let logical = scope
+                            .logical_library
+                            .ok_or(CatalogError::Corrupt("共享出库缺少逻辑库"))?;
+                        let binding = SharedExport {
+                            namespace: ns,
+                            operation: queued.operation(),
+                            principal: queued.principal(),
+                            logical_library: logical,
+                            layout: source.layout,
+                            plan: plan.clone(),
+                        };
+                        binding.validate()?;
+                        history::require_home(&tr, serial, &binding).await?;
+                        require_layout_slot(&tr, serial, &binding).await?;
+                        if barcode != plan.barcode
+                            || plan.source.address != source.placement.address
+                            || source.placement.claim != claim
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        if door::deposit_at(&tr, serial, binding.plan.destination.address)
+                            .await?
+                            .is_some()
+                            || door::quarantine_case_at(
+                                &tr,
+                                serial,
+                                binding.plan.destination.address,
+                            )
+                            .await?
+                            .is_some()
+                        {
+                            return Err(CatalogError::PoolBusy);
+                        }
+                        for resource in reservation_keys(serial, &binding) {
+                            if tr.get(&resource, false).await?.is_some() {
+                                return Err(CatalogError::PoolBusy);
+                            }
+                        }
+                        let pool = source
+                            .assignment
+                            .as_ref()
+                            .map(|assignment| assignment["pool"].clone());
+                        let gate = ExportDispatch {
+                            version: 2,
+                            index: queued.index.clone(),
+                            claim,
+                            binding,
+                            phase: DispatchPhase::Locking,
+                            scope: scope.clone(),
+                            pool,
+                        };
+                        tr.clear(&queued_key);
+                        saved.items[pos].state = BatchItemState::Dispatching;
+                        saved.items[pos].queue_order = None;
+                        saved.items[pos].target = Some(plan.destination.address);
+                        write(&tr, &key, &saved)?;
+                        write(&tr, &native_device::library_gate(ns, serial), &gate)?;
+                        Ok(Some(gate))
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn begin_shared_export_command(
+        &self,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        gate: &ExportDispatch,
+        command: Uuid,
+        observation: &SharedIeObservation<'_>,
+    ) -> Result<bool> {
+        let serial = &gate.scope.library_serial;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        require_management_domain(&tr, gate.domain()).await?;
+                        handoff::drive::require_admitting(&tr, ns, serial).await?;
+                        rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
+                        if gate.phase != DispatchPhase::Locking
+                            || !gate.started_by(claim)
+                            || dispatch_at(&tr, ns, serial).await?.as_ref() != Some(gate)
+                        {
+                            return Ok(false);
+                        }
+                        let (key, mut saved, pos) = indexed(&tr, &gate.index).await?;
+                        let (_, source, _) = fields(&saved, pos)?;
+                        if !source_still_valid(&tr, ns, serial, &saved, pos).await?
+                            || observation.source_placement != Some(source.placement.generation)
+                        {
+                            return Err(CatalogError::Incomplete);
+                        }
+                        reserve_export_at(&tr, serial, &gate.binding, observation).await?;
+                        if !begin_export_at(&tr, serial, &gate.binding, command, observation)
+                            .await?
+                        {
+                            return Ok(false);
+                        }
+                        let mut next = gate.clone();
+                        next.phase = DispatchPhase::Moving { command };
+                        saved.items[pos].state = BatchItemState::OutcomeUnconfirmed;
+                        library_observations::invalidate_storage_placements(&tr, ns, serial);
+                        write(&tr, &key, &saved)?;
+                        write(&tr, &native_device::library_gate(ns, serial), &next)?;
+                        Ok(true)
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn require_shared_export_command(
+        &self,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        serial: &str,
+        operation: Uuid,
+        command: Uuid,
+    ) -> Result<()> {
+        let tr = self.db.create_trx()?;
+        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+        handoff::drive::require_admitting(&tr, ns, serial).await?;
+        rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
+        if dispatch_at(&tr, ns, serial).await?.is_some_and(|gate| {
+            gate.name() == operation
+                && gate.started_by(claim)
+                && gate.phase == (DispatchPhase::Moving { command })
+        }) {
+            Ok(())
+        } else {
+            Err(CatalogError::OwnerFenced)
+        }
+    }
+
+    pub(crate) async fn confirm_shared_export_command(
+        &self,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        gate: &ExportDispatch,
+        observation: &SharedIeObservation<'_>,
+        inventory: &Value,
+        placements: Option<&BTreeMap<u16, [u8; 24]>>,
+    ) -> Result<()> {
+        let serial = &gate.scope.library_serial;
+        library_observations::validate_storage_placements(serial, claim, inventory, placements)?;
+        let DispatchPhase::Moving { command } = gate.phase else {
+            return Err(CatalogError::OwnerFenced);
+        };
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
+                        let (key, mut saved, pos) = indexed(&tr, &gate.index).await?;
+                        if saved.items[pos].state == BatchItemState::Unlocking {
+                            return Ok(());
+                        }
+                        if dispatch_at(&tr, ns, serial).await?.as_ref() != Some(gate) {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        confirm_export_at(&tr, serial, &gate.binding, command, observation).await?;
+                        history::record(&tr, serial, &gate.binding).await?;
+                        library_observations::commit_changer_inventory_at(
+                            &tr, ns, serial, claim, inventory,
+                        )
+                        .await?;
+                        library_observations::write_storage_placements_at(
+                            &tr, ns, serial, inventory, placements,
+                        );
+                        saved.items[pos].state = BatchItemState::Unlocking;
+                        let mut next = gate.clone();
+                        next.phase = DispatchPhase::Unlocking {
+                            token: observation.continuity,
+                        };
+                        write(&tr, &key, &saved)?;
+                        write(&tr, &native_device::library_gate(ns, serial), &next)
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn begin_shared_export_cleanup(
+        &self,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        gate: &ExportDispatch,
+        lock: IeLockState,
+        reason: CleanupReason,
+    ) -> Result<()> {
+        let token = match lock {
+            IeLockState::Available => None,
+            IeLockState::Locked(token) => Some(token),
+            _ => return Err(CatalogError::Incomplete),
+        };
+        if gate.phase != DispatchPhase::Locking {
+            return Err(CatalogError::OwnerFenced);
+        }
+        let serial = &gate.scope.library_serial;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
+                        if dispatch_at(&tr, ns, serial).await?.as_ref() != Some(gate) {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        let (key, mut saved, pos) = indexed(&tr, &gate.index).await?;
+                        let mut next = gate.clone();
+                        next.phase = DispatchPhase::Cleaning { token, reason };
+                        saved.items[pos].state = BatchItemState::Unlocking;
+                        write(&tr, &key, &saved)?;
+                        write(&tr, &native_device::library_gate(ns, serial), &next)
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn finish_shared_export(
+        &self,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        gate: &ExportDispatch,
+        released: IeLockState,
+    ) -> Result<()> {
+        let serial = &gate.scope.library_serial;
+        let (result, reason, proof) = match gate.phase {
+            DispatchPhase::Unlocking { token } => (
+                BatchItemState::Succeeded,
+                None,
+                IeLockState::Released(token),
+            ),
+            DispatchPhase::Cleaning { token, reason } => (
+                BatchItemState::Rejected,
+                Some(reason.code().into()),
+                token.map_or(IeLockState::Available, IeLockState::Released),
+            ),
+            _ => return Err(CatalogError::OwnerFenced),
+        };
+        if released != proof {
+            return Err(CatalogError::Incomplete);
+        }
+        self.db
+            .run(|tr, _| {
+                let reason = &reason;
+                async move {
+                    requests::retry_result(
+                        async {
+                            let ns =
+                                routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                            rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
+                            let (key, mut saved, pos) = indexed(&tr, &gate.index).await?;
+                            if saved.items[pos].state == result
+                                && &saved.items[pos].reason == reason
+                            {
+                                return Ok(());
+                            }
+                            if dispatch_at(&tr, ns, serial).await?.as_ref() != Some(gate) {
+                                return Err(CatalogError::OwnerFenced);
+                            }
+                            saved.items[pos].state = result;
+                            saved.items[pos].reason = reason.clone();
+                            write(&tr, &key, &saved)?;
+                            tr.clear(&native_device::library_gate(ns, serial));
+                            Ok(())
+                        }
+                        .await
+                        .map_err(notifications::atomic_error),
+                    )
+                }
+            })
+            .await?
+    }
+}

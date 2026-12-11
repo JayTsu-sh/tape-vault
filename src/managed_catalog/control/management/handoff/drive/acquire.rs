@@ -445,6 +445,11 @@ impl ManagedCatalog {
                             require_drained_at(&tr, ns, serial).await?;
                             match evidence {
                                 DeviceAcquireEvidence::Changer(inventory) if device == serial => {
+                                    shared_ie::reconcile_handoff_manifest_at(
+                                        &tr, ns, serial,
+                                        row.release.ok_or(CatalogError::Corrupt("重新取得缺少原交还身份"))?,
+                                        row.operation,
+                                    ).await?;
                                     recall::store_acquired_changer_at(&tr, ns, serial, claim)
                                         .await?;
                                     row.attempt_key = Some(claim.reservation().0);

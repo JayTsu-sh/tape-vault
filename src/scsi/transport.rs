@@ -12,6 +12,32 @@ use log::warn;
 use crate::error::{Result, TapeError};
 use crate::scsi::device::{ScsiDevice, ScsiResult};
 
+/// State of a station lock identified by its original durable operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IeLockState {
+    Unsupported,
+    Available,
+    Locked([u8; 24]),
+    Released([u8; 24]),
+    Unavailable,
+}
+
+/// A controller-observed change during one authorized door cycle.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IeDoorChange {
+    pub address: u16,
+    pub barcode: String,
+    pub inserted: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IeDoorCycle {
+    pub operation: uuid::Uuid,
+    pub open: bool,
+    pub changes: Vec<IeDoorChange>,
+    pub evidence_complete: bool,
+}
+
 pub trait ScsiTransport {
     /// 无数据传输的命令。
     fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult>;
@@ -47,6 +73,52 @@ pub trait ScsiTransport {
     /// snapshot by itself cannot implement this contract.
     fn ie_station_continuity(&self, _address: u16) -> Option<[u8; 24]> {
         None
+    }
+
+    /// Inspect the station lock without changing its state.
+    fn ie_lock_state(&self, _address: u16, _operation: uuid::Uuid) -> Result<IeLockState> {
+        Ok(IeLockState::Unsupported)
+    }
+
+    fn acquire_ie_lock(
+        &self,
+        _address: u16,
+        _operation: uuid::Uuid,
+        _holder: crate::scsi::reservation::ReservationKey,
+    ) -> Result<[u8; 24]> {
+        Err(TapeError::NotReady("设备未验证 I/E 站互锁能力".into()))
+    }
+
+    fn release_ie_lock(
+        &self,
+        _address: u16,
+        _operation: uuid::Uuid,
+        _token: [u8; 24],
+        _holder: crate::scsi::reservation::ReservationKey,
+    ) -> Result<()> {
+        Err(TapeError::NotReady("设备未验证 I/E 站互锁能力".into()))
+    }
+
+    fn ie_slot_generation(&self, _address: u16) -> Option<[u8; 24]> {
+        None
+    }
+
+    /// Complete physical elements exposed by the door opened by this operation.
+    fn ie_door_scope(&self) -> Option<Vec<u16>> {
+        None
+    }
+
+    fn ie_door_cycle(&self, _operation: uuid::Uuid) -> Result<Option<IeDoorCycle>> {
+        Ok(None)
+    }
+
+    fn open_ie_door(
+        &self,
+        _scope: &[u16],
+        _operation: uuid::Uuid,
+        _holder: crate::scsi::reservation::ReservationKey,
+    ) -> Result<()> {
+        Err(TapeError::NotReady("设备未验证一次性 I/E 开门许可".into()))
     }
 
     /// Inventory generation that changes on robot movement, operator access,

@@ -20,7 +20,7 @@
 
 网关使用 `GET /libraries/{serial}/admin/shared-ie?management_domain={uuid}` 查询一个物理库。授权请求的 `action` 为 `inspect_shared_ie`，`scopes` 只包含该 `library_serial`。响应返回当前 namespace、布局代次和物理槽预约。尚未写入共享布局时，`layout_generation` 为 `null`，`slots` 为空。预约的 `outcome_unconfirmed` 表示曾提交命令意图但结果仍未确认。
 
-状态查询只读 FDB。写入类交接入口和机械手执行仍待接入。
+状态查询只读 FDB。受管出库在模拟设备上使用同一机械 gate。真实传输尚无已验证的站锁实现。
 
 ## 申请共享布局
 
@@ -47,6 +47,36 @@
 已完成原整库交还并停止各 LTFS 服务和外部设备访问后，使用 `ltfsd --apply-shared-ie-layout-offline SERIAL`，同时传入 `--handoff-namespace`、`--shared-ie-layout-operation`、`--shared-ie-layout-authorization` 和 `--confirm-layout-commands-drained`。该模式沿用离线交还的进程锁、同伴离线检查、FDB 配置及多库设备配置。授权配置文件沿用本页的网关 JSON 格式。授权服务仍需可用，离线命令会在盘点前和提交前询问原操作者的当前权限。
 
 离线模式读取完整设备库存，核对原地址布局、受影响槽位及设备预留。当前只接受可访问、已清空、进出方向均已确认的 I/E 槽。发布在同一 FDB 事务保存布局、移除旧独占声明、保存原回执并提升活动路由格式版本。旧二进制会拒绝该版本。回放已发布的原申请查询原回执，仍会核对当前权限。真实设备上的共享搬运还须通过独立的站锁、门事件及接管验收。
+
+## 恢复独占 I/E 槽
+
+从共享布局移除地址时，在原离线申请中加入 `exclusive_restore`，键为被移除的物理地址，值为恢复独占分配的逻辑库 UUID。映射须覆盖本次移除的全部槽。全部移除时传入空的 `slots`，新的布局代次仍作为后续配置的比较依据。共享授权、恢复独占索引和逻辑库修订号在同一事务提交。活动共享预约仍会阻止整库交还和布局切换。
+
+## 认证批量 MOVE
+
+网关转发以下路径至专用 Unix 入口。调用方的连接认证沿用部署环境。网关校验操作者后注入本页约定的身份头。
+
+- `POST /admin/move-batches/prepare` 接收 `management_domain`、`request_id`、`barcodes`、`location`、可选 `library` 和可选 `pool`。支持从存储槽准备 `ieslot` 出库，以及为仍在共享槽的原交接准备 `homeslot` 收回。每批最多 32 项。响应包含稳定的 `batch_id`、按原顺序返回的 `item_id` 和 `source_proofs`。客户端在提交前保存这些字段与原请求。凭证有效期为 300 秒。
+- `POST /admin/move-batches` 携带原请求及 `source_proofs` 受理。HTTP 202 返回持久批次及各盘独立状态。等槽期限为 900 秒，每个物理库最多保留 100 个等待项。相同请求重放查询原批次，改参或改凭证返回 409。
+- `GET /admin/move-batches/{batch_id}?management_domain={uuid}` 查询原批次。在路径追加 `/items/{item_id}` 查询单项。以 POST 调用相同路径的 `/cancel` 子路径取消仍在等待的项。取消和提交机械意图竞争同一 FDB 记录。
+- 受理及发令用 `move`，查询用 `query_move`，取消同时要求 `query_move` 和 `cancel_move`。授权服务根据已经解析的物理库及逻辑库核权。批次状态显示等待、执行、结果未知和解锁。出库成功保留原共享槽占用。
+
+CLI 的 `--management-domain UUID` 选择认证批次接口，`-e` 使用部署的认证网关。用 `tape move BARCODE -l LIBRARY -L ieslot --request FILE` 准备并保存原回执，加入 `--async` 可在持久受理后返回。带原请求文件的重试沿用原批次。查询和取消分别使用 `task show BATCH_ID` 和 `task cancel BATCH_ID`，可附 `--item ITEM_ID`。Rust SDK 使用 `FdbClient` 的同名批次方法和 `PreparedMoveBatch` 保存原准备回执。
+
+## 现场门周期与入库
+
+- `POST /libraries/{serial}/admin/ie-pickups` 接收 `request_id`、`export` 和 `handoff_generation`。出库回执提供原交接代次。
+- `POST /libraries/{serial}/admin/ie-deposits` 接收 `request_id`。关门后，以本次放入代次发布待认领介质。
+- `POST /libraries/{serial}/admin/ie-reconciliations/{case_id}/removals` 按原核对 ID 申请取空。取出和关门均须由设备记录。原介质身份存疑时，保留原槽占用和核对记录。
+- 门周期返回 `door_id` 和 `status_url`。查询使用 `GET /libraries/{serial}/admin/ie-door-operations/{door_id}`。以上路径携带 `?management_domain={uuid}`。开门授权包含实际锁域及其所有 I/E 地址。
+- `POST /libraries/{serial}/admin/tapes/{barcode}/intake` 接收 `request_id` 和 `logical_library`。已知旧带只回原逻辑库的可信 home。首次入库要求离线布局申请已提供 `history_manifest`，每项包含 `barcode`、`logical_library` 和 `home`。清单须覆盖库外已知归属，空数组表示经审核没有这类历史。服务同时登记盘点确认的库内介质。首次入库选用无既有 home 的空槽，保留未分池状态。
+- `POST /libraries/{serial}/admin/tapes/{barcode}/return` 按 `request_id`、`logical_library` 和 `handoff_generation` 收回仍在共享槽的原交接。入库与收回均可通过 `GET /libraries/{serial}/admin/ie-intakes/{operation}` 查询。
+
+CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape intake`，指定 `--management-domain`、认证网关和原 `--request FILE`。首次入库使用 `-l UUID --physical-library SERIAL`。已有共享槽交接可用 `tape move -L homeslot` 走批次，或附 `--handoff-generation` 固定单盘原交接。
+
+## 整库交还清单
+
+`POST /libraries/{serial}/admin/shared-ie/handoff-manifests?management_domain={uuid}` 接收 `release`、`layout_generation` 和 `slots`。其中 `slots` 映射物理地址到原交接或放入代次。用 `handoff_shared_ie` 校验物理库管理权限。以同一 release UUID 提交整库交还时，服务再次比较完整清单。设备命令或门周期仍在途时保留原执行权。重新取得后隔离清单内的原占用，当前库存中的同槽同码不会恢复外部控制前的连续性。
 
 ## 连接和操作者身份
 

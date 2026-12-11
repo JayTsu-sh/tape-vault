@@ -19,7 +19,8 @@ const MONITOR_EVENT: &str = "library.monitor.changed";
 const LIBRARY_INVENTORY: u8 = 1;
 const CHANGER_INVENTORY: u8 = 2;
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct StoragePlacementProof {
     pub(crate) claim: DeviceClaim,
     pub(crate) address: u16,
@@ -513,6 +514,47 @@ fn changer_inventory(serial: &str, claim: DeviceClaim, value: &Value) -> Result<
     Ok(observation)
 }
 
+pub(super) fn validate_storage_placements(
+    serial: &str,
+    claim: DeviceClaim,
+    value: &Value,
+    placements: Option<&BTreeMap<u16, [u8; 24]>>,
+) -> Result<()> {
+    let observation = changer_inventory(serial, claim, value)?;
+    if let Some(placements) = placements {
+        let observed: BTreeSet<_> = observation
+            .volumes
+            .iter()
+            .filter(|volume| volume.element_type == 2 && matches!(volume.medium_type, Some(1 | 4)))
+            .map(|volume| volume.address)
+            .collect();
+        if placements.keys().any(|address| !observed.contains(address)) {
+            return Err(CatalogError::Invalid("存储槽凭证与本次库存不符"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn write_storage_placements_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    value: &Value,
+    placements: Option<&BTreeMap<u16, [u8; 24]>>,
+) {
+    if let Some(placements) = placements.filter(|slots| !slots.is_empty()) {
+        let prefix = placement_prefix(ns, serial);
+        tr.clear_range(&prefix, &prefix_end(&prefix));
+        for (&address, generation) in placements {
+            tr.set(&placement_key(&prefix, address), generation);
+        }
+        let observed_at = value["observed_at"]
+            .as_str()
+            .expect("validated observation time");
+        tr.set(&placement_stamp(ns, serial), observed_at.as_bytes());
+    }
+}
+
 pub(super) fn canonical_inventory(serial: &str, owner: u64, value: &Value) -> Result<Value> {
     input(serial, owner, value).map(|observation| json_value(&observation))
 }
@@ -690,6 +732,137 @@ async fn record_monitor_at(
     Ok(())
 }
 
+async fn current_changer_inventory_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<(DeviceClaim, InventoryRecord)>> {
+    let Some(claim) = inventory_changer_at(tr, ns, serial).await? else {
+        return Ok(None);
+    };
+    let Some(inventory) = inventory_at(tr, ns, serial).await?.filter(|inventory| {
+        inventory.version == CHANGER_INVENTORY
+            && inventory.owner_epoch == claim.round
+            && inventory.observation.owner == u64::from(claim.node)
+    }) else {
+        return Ok(None);
+    };
+    let at = chrono::DateTime::parse_from_rfc3339(&inventory.observation.observed_at)
+        .map_err(|_| CatalogError::Corrupt("存储槽凭证采样时间无效"))?;
+    let age = chrono::Utc::now().signed_duration_since(at);
+    if age < chrono::TimeDelta::seconds(-5) || age > chrono::TimeDelta::seconds(90) {
+        return Ok(None);
+    }
+    Ok(Some((claim, inventory)))
+}
+
+pub(super) struct IeInventory {
+    pub(super) claim: DeviceClaim,
+    pub(super) observed_at: String,
+    pub(super) slots: BTreeMap<u16, Option<String>>,
+    pub(super) occupied_storage: BTreeSet<u16>,
+}
+
+pub(super) async fn current_ie_inventory_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<IeInventory>> {
+    let Some((claim, inventory)) = current_changer_inventory_at(tr, ns, serial).await? else {
+        return Ok(None);
+    };
+    let observation = inventory.observation;
+    let layout = observation.slot_layout.ok_or(CatalogError::Incomplete)?;
+    let mut slots = BTreeMap::new();
+    for offset in 0..observation.num_of_ieslots {
+        let address = layout
+            .ie_start
+            .checked_add(offset)
+            .ok_or(CatalogError::Corrupt("I/E 库存元素地址溢出"))?;
+        let barcode = observation
+            .volumes
+            .iter()
+            .find(|volume| volume.element_type == 3 && volume.address == address)
+            .map(|volume| volume.barcode.clone());
+        slots.insert(address, barcode);
+    }
+    Ok(Some(IeInventory {
+        claim,
+        slots,
+        observed_at: observation.observed_at,
+        occupied_storage: observation
+            .volumes
+            .iter()
+            .filter(|volume| volume.element_type == 2)
+            .map(|volume| volume.address)
+            .collect(),
+    }))
+}
+
+pub(super) async fn current_barcode_location_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+) -> Result<Option<Option<(u8, u16)>>> {
+    Ok(current_changer_inventory_at(tr, ns, serial)
+        .await?
+        .map(|(_, inventory)| {
+            inventory
+                .observation
+                .volumes
+                .iter()
+                .find(|volume| volume.barcode == barcode)
+                .map(|volume| (volume.element_type, volume.address))
+        }))
+}
+
+pub(super) async fn current_storage_placement_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+) -> Result<Option<StoragePlacementProof>> {
+    let Some((claim, inventory)) = current_changer_inventory_at(tr, ns, serial).await? else {
+        return Ok(None);
+    };
+    let observed = &inventory.observation;
+    if tr
+        .get(&placement_stamp(ns, serial), false)
+        .await?
+        .as_deref()
+        != Some(observed.observed_at.as_bytes())
+    {
+        return Ok(None);
+    }
+    let Some(volume) = observed.volumes.iter().find(|volume| {
+        volume.barcode == barcode
+            && volume.element_type == 2
+            && matches!(volume.medium_type, Some(1 | 4))
+    }) else {
+        return Ok(None);
+    };
+    let address = volume.address;
+    let Some(raw) = tr
+        .get(
+            &placement_key(&placement_prefix(ns, serial), address),
+            false,
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let generation = raw
+        .as_ref()
+        .try_into()
+        .map_err(|_| CatalogError::Corrupt("存储槽在位代次无效"))?;
+    Ok(Some(StoragePlacementProof {
+        claim,
+        address,
+        generation,
+    }))
+}
+
 impl ManagedCatalog {
     pub(crate) async fn can_observe_changer_inventory(
         &self,
@@ -723,20 +896,7 @@ impl ManagedCatalog {
         value: &Value,
         placements: Option<&BTreeMap<u16, [u8; 24]>>,
     ) -> Result<()> {
-        let observation = changer_inventory(serial, claim, value)?;
-        if let Some(placements) = placements {
-            let observed: BTreeSet<_> = observation
-                .volumes
-                .iter()
-                .filter(|volume| {
-                    volume.element_type == 2 && matches!(volume.medium_type, Some(1 | 4))
-                })
-                .map(|volume| volume.address)
-                .collect();
-            if placements.keys().any(|address| !observed.contains(address)) {
-                return Err(CatalogError::Invalid("存储槽凭证与本次库存不符"));
-            }
-        }
+        validate_storage_placements(serial, claim, value, placements)?;
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
@@ -751,17 +911,7 @@ impl ManagedCatalog {
                         }
                         record_inventory(&tr, serial, ns, claim.round, value, CHANGER_INVENTORY)
                             .await?;
-                        if let Some(placements) = placements.filter(|slots| !slots.is_empty()) {
-                            let prefix = placement_prefix(ns, serial);
-                            tr.clear_range(&prefix, &prefix_end(&prefix));
-                            for (&address, generation) in placements {
-                                tr.set(&placement_key(&prefix, address), generation);
-                            }
-                            let observed_at = value["observed_at"]
-                                .as_str()
-                                .expect("validated observation time");
-                            tr.set(&placement_stamp(ns, serial), observed_at.as_bytes());
-                        }
+                        write_storage_placements_at(&tr, ns, serial, value, placements);
                         Ok(())
                     }
                     .await,
@@ -770,6 +920,7 @@ impl ManagedCatalog {
             .await?
     }
 
+    #[cfg(test)]
     pub(crate) async fn current_storage_placement(
         &self,
         serial: &str,
@@ -779,57 +930,7 @@ impl ManagedCatalog {
         validate_barcode(barcode)?;
         let tr = self.db.create_trx()?;
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
-        let Some(claim) = inventory_changer_at(&tr, ns, serial).await? else {
-            return Ok(None);
-        };
-        let Some(inventory) = inventory_at(&tr, ns, serial).await?.filter(|inventory| {
-            inventory.version == CHANGER_INVENTORY
-                && inventory.owner_epoch == claim.round
-                && inventory.observation.owner == u64::from(claim.node)
-        }) else {
-            return Ok(None);
-        };
-        let observed = &inventory.observation;
-        if tr
-            .get(&placement_stamp(ns, serial), false)
-            .await?
-            .as_deref()
-            != Some(observed.observed_at.as_bytes())
-        {
-            return Ok(None);
-        }
-        let at = chrono::DateTime::parse_from_rfc3339(&observed.observed_at)
-            .map_err(|_| CatalogError::Corrupt("存储槽凭证采样时间无效"))?;
-        let age = chrono::Utc::now().signed_duration_since(at);
-        if age < chrono::TimeDelta::seconds(-5) || age > chrono::TimeDelta::seconds(90) {
-            return Ok(None);
-        }
-        let Some(volume) = observed.volumes.iter().find(|volume| {
-            volume.barcode == barcode
-                && volume.element_type == 2
-                && matches!(volume.medium_type, Some(1 | 4))
-        }) else {
-            return Ok(None);
-        };
-        let address = volume.address;
-        let Some(raw) = tr
-            .get(
-                &placement_key(&placement_prefix(ns, serial), address),
-                false,
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-        let generation = raw
-            .as_ref()
-            .try_into()
-            .map_err(|_| CatalogError::Corrupt("存储槽在位代次无效"))?;
-        Ok(Some(StoragePlacementProof {
-            claim,
-            address,
-            generation,
-        }))
+        current_storage_placement_at(&tr, ns, serial, barcode).await
     }
 
     /// Persist one complete observation from a current, externally guarded owner.

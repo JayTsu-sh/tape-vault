@@ -9,6 +9,10 @@ pub(crate) struct SharedIeLayoutIntent {
     release: Uuid,
     expected_generation: Option<Uuid>,
     slots: Vec<LayoutSlot>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    exclusive_restore: BTreeMap<u16, Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history_manifest: Option<Vec<history::HistoryEntry>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -87,6 +91,20 @@ async fn layout_for_application(
     if current.as_ref().map(|layout| layout.generation) != intent.expected_generation {
         return Err(CatalogError::Invalid("共享 I/E 布局代次已改变"));
     }
+    let removed = current
+        .iter()
+        .flat_map(|layout| layout.slots.keys().copied())
+        .filter(|address| !intent.slots.iter().any(|slot| slot.address == *address))
+        .collect::<BTreeSet<_>>();
+    if !removed
+        .iter()
+        .copied()
+        .eq(intent.exclusive_restore.keys().copied())
+    {
+        return Err(CatalogError::Invalid(
+            "撤出共享布局的槽必须指定原子独占恢复范围",
+        ));
+    }
     Ok(current)
 }
 
@@ -96,11 +114,17 @@ impl SharedIeLayoutIntent {
             || self.operation.is_nil()
             || self.release.is_nil()
             || self.release == self.operation
+            || self.exclusive_restore.len() > 256
+            || self.exclusive_restore.values().any(Uuid::is_nil)
+            || self.slots.is_empty() && self.exclusive_restore.is_empty()
             || self
                 .expected_generation
                 .is_some_and(|id| id.is_nil() || id == self.operation)
         {
             return Err(CatalogError::Invalid("共享 I/E 布局请求身份无效"));
+        }
+        if let Some(history) = &mut self.history_manifest {
+            history::normalize_manifest(history)?;
         }
         self.slots.sort_unstable_by_key(|slot| slot.address);
         for slot in &mut self.slots {
@@ -178,10 +202,11 @@ impl ManagedCatalog {
                             return Ok(None);
                         }
                     } else {
-                        if layout_at(&tr, serial).await?.map(|layout| layout.generation)
-                            != request.expected_generation
-                        {
-                            return Ok(None);
+                        if let Err(error) = layout_for_application(&tr, serial, request).await {
+                            return match error.domain() {
+                                CatalogError::Invalid(_) => Ok(None),
+                                _ => Err(error),
+                            };
                         }
                         write(&tr, &key, &proposed)?;
                     }
@@ -253,6 +278,11 @@ impl ManagedCatalog {
                 }
                 layout_for_application(&tr, serial, intent).await?;
                 handoff::require_drained_at(&tr, ns, serial).await?;
+                if !blocking_exports_at(&tr, serial).await?.is_empty()
+                    || !blocking_deposits_at(&tr, serial).await?.is_empty()
+                {
+                    return Err(CatalogError::PoolBusy);
+                }
                 logical_libraries::require_shared_ie_original_layout(&tr, ns, serial, proof.geometry()).await?;
                 let layout = intent.layout();
                 let libraries: BTreeSet<_> = layout.slots.values().flat_map(|slot| slot.libraries.iter().copied()).collect();
@@ -260,6 +290,10 @@ impl ManagedCatalog {
                     logical_libraries::require_library_at(&tr, ns, serial, library).await?;
                 }
                 logical_libraries::transfer_ie_slots_to_shared(&tr, ns, serial, layout.slots.keys().copied()).await?;
+                logical_libraries::restore_exclusive_ie_slots(&tr, ns, serial, &intent.exclusive_restore).await?;
+                if let Some(entries) = &intent.history_manifest {
+                    history::publish_coverage(&tr, ns, serial, intent.operation, proof, entries).await?;
+                }
                 routing::mark_shared_ie_route(&tr, serial).await?;
                 write(&tr, &physical_key(serial, b'l', &[]), &layout)?;
                 let receipt = json!({"version":1,"management_domain":domain,"library_serial":serial,

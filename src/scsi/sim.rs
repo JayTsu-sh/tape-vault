@@ -192,8 +192,13 @@ struct LibState {
     storage_revisions: Vec<Option<u64>>,
     ie: Vec<Option<String>>,
     ie_operator_inserted: Vec<bool>,
+    ie_placements: Vec<Option<u64>>,
+    managed_ie: bool,
+    ie_door_cycle: Option<super::transport::IeDoorCycle>,
     ie_station_open: bool,
     ie_station_locked: bool,
+    ie_lock_operation: Option<uuid::Uuid>,
+    ie_lock_release: Option<(uuid::Uuid, [u8; 24])>,
     ie_station_revision: Option<u64>,
     drives: Vec<DriveState>,
 }
@@ -213,14 +218,88 @@ impl LibState {
 
     fn invalidate_ie_station_continuity(&mut self) {
         self.ie_station_locked = false;
+        self.ie_lock_operation = None;
+        self.ie_lock_release = None;
         self.ie_station_revision = self.ie_station_revision.and_then(|v| v.checked_add(1));
+    }
+
+    fn station_holder_matches(
+        &self,
+        initiator: u32,
+        key: crate::scsi::reservation::ReservationKey,
+    ) -> bool {
+        self.changer_pr.as_ref().is_some_and(|pr| {
+            pr.holder
+                == Some((
+                    initiator,
+                    crate::scsi::reservation::PR_TYPE_EXCLUSIVE_ACCESS,
+                ))
+                && pr.registrations.get(&initiator) == Some(&key.0)
+        })
+    }
+
+    fn station_token(&self) -> Option<[u8; 24]> {
+        let mut proof = [0; 24];
+        proof[..16].copy_from_slice(&self.change_scope);
+        proof[16..].copy_from_slice(&self.ie_station_revision?.to_be_bytes());
+        Some(proof)
+    }
+
+    fn station_lock_state(
+        &self,
+        address: u16,
+        operation: uuid::Uuid,
+    ) -> super::transport::IeLockState {
+        use super::transport::IeLockState;
+        if !matches!(self.resolve(address), Some(ElemRef::Ie(_))) {
+            return IeLockState::Unsupported;
+        }
+        if self.ie_station_locked {
+            return if self.ie_lock_operation == Some(operation) {
+                self.station_token()
+                    .map_or(IeLockState::Unavailable, IeLockState::Locked)
+            } else {
+                IeLockState::Unavailable
+            };
+        }
+        if let Some((previous, token)) = self.ie_lock_release {
+            if previous == operation {
+                return IeLockState::Released(token);
+            }
+        }
+        if !self.ie_station_open && self.ie_station_revision.is_some() {
+            IeLockState::Available
+        } else {
+            IeLockState::Unavailable
+        }
     }
 
     fn invalidate_changer_evidence(&mut self) {
         self.invalidate_ie_station_continuity();
+        self.ie_door_cycle = None;
+        for revision in &mut self.ie_placements {
+            *revision = revision.and_then(|value| value.checked_add(1));
+        }
         for revision in &mut self.storage_revisions {
             *revision = revision.and_then(|v| v.checked_add(1));
         }
+    }
+
+    fn replace_ie(&mut self, slot: usize, value: Option<String>, operator: bool) {
+        if operator && let Some(cycle) = self.ie_door_cycle.as_mut() {
+            if cycle.changes.len() >= 256 {
+                cycle.evidence_complete = false;
+            } else if let Some(barcode) = value.as_ref().or(self.ie[slot].as_ref()) {
+                cycle.changes.push(super::transport::IeDoorChange {
+                    address: IE_START + slot as u16,
+                    barcode: barcode.clone(),
+                    inserted: value.is_some(),
+                });
+            }
+        }
+        self.ie_placements[slot] = self.ie_placements[slot].and_then(|value| value.checked_add(1));
+        self.ie_operator_inserted[slot] = operator && value.is_some();
+        self.ie[slot] = value;
     }
 
     fn replace_storage(&mut self, slot: usize, value: Option<String>) {
@@ -358,8 +437,13 @@ impl SimLibrary {
                 storage_revisions: vec![Some(0); storage_slots],
                 ie: vec![None; ie_slots],
                 ie_operator_inserted: vec![false; ie_slots],
+                ie_placements: vec![Some(0); ie_slots],
+                managed_ie: false,
+                ie_door_cycle: None,
                 ie_station_open: false,
                 ie_station_locked: false,
+                ie_lock_operation: None,
+                ie_lock_release: None,
                 ie_station_revision: Some(0),
                 drives,
             })),
@@ -427,8 +511,7 @@ impl SimLibrary {
             .iter()
             .position(|item| item.as_deref() == Some(barcode))
         {
-            st.ie[slot] = None;
-            st.ie_operator_inserted[slot] = false;
+            st.replace_ie(slot, None, false);
             st.invalidate_ie_station_continuity();
         }
         let d = &mut st.drives[drive];
@@ -476,13 +559,16 @@ impl SimLibrary {
     /// All I/E elements of the simulator share one operator door.
     pub fn set_ie_station_open(&self, open: bool) -> Result<()> {
         let mut state = lock(&self.state);
-        if open && state.ie_station_locked {
+        if open && (state.ie_station_locked || state.managed_ie) {
             return Err(TapeError::Refused {
                 reason: "模拟 I/E 站已锁定".into(),
             });
         }
         if state.ie_station_open != open {
             state.ie_station_open = open;
+            if let Some(cycle) = state.ie_door_cycle.as_mut() {
+                cycle.open = open;
+            }
             state.invalidate_ie_station_continuity();
             state.invalidate_change_evidence();
         }
@@ -505,8 +591,7 @@ impl SimLibrary {
             .ok_or_else(refused)?
             .clone();
         let cartridge = state.cartridges.remove(&barcode).ok_or_else(refused)?;
-        state.ie[slot] = None;
-        state.ie_operator_inserted[slot] = false;
+        state.replace_ie(slot, None, true);
         state.invalidate_change_evidence();
         Ok(cartridge)
     }
@@ -524,8 +609,7 @@ impl SimLibrary {
         }
         let barcode = cartridge.barcode.clone();
         state.cartridges.insert(barcode.clone(), cartridge);
-        state.ie[slot] = Some(barcode);
-        state.ie_operator_inserted[slot] = true;
+        state.replace_ie(slot, Some(barcode), true);
         state.invalidate_change_evidence();
         Ok(())
     }
@@ -835,6 +919,148 @@ impl ScsiTransport for SimTransport {
         Some(proof)
     }
 
+    fn ie_lock_state(
+        &self,
+        address: u16,
+        operation: uuid::Uuid,
+    ) -> Result<super::transport::IeLockState> {
+        if !matches!(self.target, Target::Changer) {
+            return Ok(super::transport::IeLockState::Unsupported);
+        }
+        Ok(lock(&self.lib).station_lock_state(address, operation))
+    }
+
+    fn acquire_ie_lock(
+        &self,
+        address: u16,
+        operation: uuid::Uuid,
+        holder: crate::scsi::reservation::ReservationKey,
+    ) -> Result<[u8; 24]> {
+        use super::transport::IeLockState;
+        let mut state = lock(&self.lib);
+        if matches!(self.target, Target::Changer)
+            && !operation.is_nil()
+            && state.station_holder_matches(self.initiator, holder)
+        {
+            match state.station_lock_state(address, operation) {
+                IeLockState::Available => {
+                    state.ie_station_locked = true;
+                    state.managed_ie = true;
+                    state.ie_lock_operation = Some(operation);
+                    state.ie_lock_release = None;
+                    return Ok(state.station_token().expect("checked station revision"));
+                }
+                IeLockState::Locked(token) => return Ok(token),
+                _ => {}
+            }
+        }
+        Err(TapeError::NotReady("模拟 I/E 站互锁不可用".into()))
+    }
+
+    fn release_ie_lock(
+        &self,
+        address: u16,
+        operation: uuid::Uuid,
+        token: [u8; 24],
+        holder: crate::scsi::reservation::ReservationKey,
+    ) -> Result<()> {
+        use super::transport::IeLockState;
+        let mut state = lock(&self.lib);
+        if matches!(self.target, Target::Changer)
+            && !operation.is_nil()
+            && state.station_holder_matches(self.initiator, holder)
+        {
+            match state.station_lock_state(address, operation) {
+                IeLockState::Locked(original) if original == token => {
+                    state.invalidate_ie_station_continuity();
+                    state.ie_lock_release = Some((operation, token));
+                    return Ok(());
+                }
+                IeLockState::Released(original) if original == token => return Ok(()),
+                _ => {}
+            }
+        }
+        Err(TapeError::NotReady("模拟 I/E 站原互锁无法确认".into()))
+    }
+
+    fn ie_slot_generation(&self, address: u16) -> Option<[u8; 24]> {
+        if !matches!(self.target, Target::Changer) {
+            return None;
+        }
+        let state = lock(&self.lib);
+        let Some(ElemRef::Ie(slot)) = state.resolve(address) else {
+            return None;
+        };
+        let mut token = [0; 24];
+        token[..16].copy_from_slice(&state.change_scope);
+        token[16..].copy_from_slice(&state.ie_placements[slot]?.to_be_bytes());
+        Some(token)
+    }
+
+    fn ie_door_scope(&self) -> Option<Vec<u16>> {
+        matches!(self.target, Target::Changer).then(|| {
+            let state = lock(&self.lib);
+            (0..state.ie.len())
+                .map(|slot| IE_START + slot as u16)
+                .collect()
+        })
+    }
+
+    fn ie_door_cycle(
+        &self,
+        operation: uuid::Uuid,
+    ) -> Result<Option<super::transport::IeDoorCycle>> {
+        if !matches!(self.target, Target::Changer) {
+            return Ok(None);
+        }
+        Ok(lock(&self.lib)
+            .ie_door_cycle
+            .as_ref()
+            .filter(|cycle| cycle.operation == operation)
+            .cloned())
+    }
+
+    fn open_ie_door(
+        &self,
+        scope: &[u16],
+        operation: uuid::Uuid,
+        holder: crate::scsi::reservation::ReservationKey,
+    ) -> Result<()> {
+        let mut state = lock(&self.lib);
+        if !matches!(self.target, Target::Changer)
+            || operation.is_nil()
+            || !state.station_holder_matches(self.initiator, holder)
+            || scope.is_empty()
+            || scope
+                .iter()
+                .copied()
+                .ne((0..state.ie.len()).map(|slot| IE_START + slot as u16))
+        {
+            return Err(TapeError::NotReady("模拟开门的原持有者或锁域不符".into()));
+        }
+        if state
+            .ie_door_cycle
+            .as_ref()
+            .is_some_and(|cycle| cycle.operation == operation)
+        {
+            return Ok(());
+        }
+        if state.ie_station_open || state.ie_station_locked {
+            return Err(TapeError::NotReady("模拟站仍有原门周期或站锁".into()));
+        }
+        state.invalidate_ie_station_continuity();
+        state.invalidate_change_evidence();
+        state.managed_ie = true;
+        state.ie_station_open = true;
+        state.ie_door_cycle = Some(super::transport::IeDoorCycle {
+            operation,
+            open: true,
+            changes: Vec::new(),
+            evidence_complete: true,
+        });
+        Ok(())
+    }
+
     fn medium_change_token(&self) -> Option<[u8; 32]> {
         let st = lock(&self.lib);
         let Target::Drive(drive) = self.target else {
@@ -1106,11 +1332,10 @@ fn changer_command(st: &mut LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
             for (element, value) in [(s, None), (d, Some(bc))] {
                 if let ElemRef::Storage(slot) = element {
                     st.replace_storage(slot, value);
+                } else if let ElemRef::Ie(slot) = element {
+                    st.replace_ie(slot, value, false);
                 } else {
                     *st.slot_mut(element).unwrap() = value;
-                    if let ElemRef::Ie(slot) = element {
-                        st.ie_operator_inserted[slot] = false;
-                    }
                 }
             }
             if let ElemRef::Drive(i) = d {

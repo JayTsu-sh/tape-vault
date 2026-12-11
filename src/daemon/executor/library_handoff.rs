@@ -162,6 +162,8 @@ pub(crate) struct OfflineSharedIeInventory {
     release: LibraryHandoff,
     addresses: std::collections::BTreeSet<u16>,
     geometry: serde_json::Value,
+    map: crate::changer::element::ElementAddressMap,
+    elements: Vec<crate::changer::element::ElementStatus>,
 }
 
 impl OfflineSharedIeInventory {
@@ -175,6 +177,14 @@ impl OfflineSharedIeInventory {
 
     pub(crate) fn geometry(&self) -> &serde_json::Value {
         &self.geometry
+    }
+
+    pub(crate) fn map(&self) -> &crate::changer::element::ElementAddressMap {
+        &self.map
+    }
+
+    pub(crate) fn elements(&self) -> &[crate::changer::element::ElementStatus] {
+        &self.elements
     }
 }
 
@@ -279,6 +289,8 @@ pub async fn apply_shared_ie_layout_offline(
         release,
         addresses: application.addresses.clone(),
         geometry,
+        map,
+        elements,
     };
     catalog
         .publish_shared_ie_layout(route, domain, &application, &proof)

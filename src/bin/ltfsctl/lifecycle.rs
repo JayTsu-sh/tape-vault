@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tape_rs::client::{
     Client, ClientError,
-    fdb::{FdbClient, PreparedManagementRequest},
+    fdb::{FdbClient, MoveBatchRequest, PreparedManagementRequest, PreparedMoveBatch},
 };
 use tape_rs::management_task_id::ManagementTaskId;
 use uuid::Uuid;
@@ -58,7 +58,47 @@ pub struct Move {
     /// 持久受理后立即返回任务号
     #[arg(long = "async")]
     asynchronous: bool,
+    /// 收回仍在共享 I/E 中的原交接代次
+    #[arg(long, requires = "location")]
+    handoff_generation: Option<Uuid>,
 }
+#[derive(Args)]
+pub struct Pickup {
+    /// 共享出库原项目 UUID；使用原请求文件恢复时可省略
+    export: Option<Uuid>,
+    /// 保存或重用门周期原请求的文件
+    #[arg(long)]
+    request: PathBuf,
+}
+
+#[derive(Args)]
+pub struct Deposit {
+    /// 保存或重用门周期原请求的文件
+    #[arg(long)]
+    request: PathBuf,
+}
+
+#[derive(Args)]
+pub struct Intake {
+    /// 入库条码；恢复时可从原请求文件读取
+    barcode: Option<String>,
+    /// 共享 I/E 所在的物理带库序列号
+    #[arg(long)]
+    physical_library: Option<String>,
+    /// 保存或读取原入库请求
+    #[arg(long)]
+    request: PathBuf,
+}
+
+#[derive(Args)]
+pub struct InspectRemove {
+    /// 共享槽原核对 ID
+    case: Option<Uuid>,
+    /// 保存或读取原门周期请求
+    #[arg(long)]
+    request: PathBuf,
+}
+
 #[derive(Args)]
 pub struct Offline {
     #[command(flatten)]
@@ -506,6 +546,9 @@ pub fn move_tape(
     pool: Option<&str>,
     command: Move,
 ) -> Result<()> {
+    if command.handoff_generation.is_some() {
+        return Err("共享 I/E 收回须指定 --management-domain 和认证网关".into());
+    }
     run(
         client,
         control,
@@ -517,6 +560,418 @@ pub fn move_tape(
             asynchronous: command.asynchronous,
         },
     )
+}
+
+pub fn move_batch(
+    client: &FdbClient,
+    domain: Uuid,
+    library: Option<&str>,
+    pool: Option<&str>,
+    command: Move,
+) -> Result<()> {
+    if command.handoff_generation.is_some() {
+        return return_shared_move(client, domain, library, command);
+    }
+    let Move {
+        targets,
+        location,
+        asynchronous,
+        ..
+    } = command;
+    if library.is_some() && targets.logical_library.is_some() {
+        return Err("MOVE 批次只接受一个带库范围".into());
+    }
+    let scope = library
+        .map(str::to_owned)
+        .or_else(|| targets.logical_library.map(|id| id.to_string()));
+    let pool = pool.map(str::parse).transpose()?;
+    let prepared = if let Some(path) = targets.request.as_ref().filter(|path| path.is_file()) {
+        let saved = PreparedMoveBatch::load(path)?;
+        let original = saved.request();
+        if original.management_domain != domain
+            || !targets.barcodes.is_empty()
+            || location
+                .as_ref()
+                .is_some_and(|value| value != &original.location)
+            || scope
+                .as_ref()
+                .is_some_and(|value| Some(value) != original.library.as_ref())
+            || pool.is_some_and(|value| Some(value) != original.pool)
+        {
+            return Err("请沿用 MOVE 原请求文件的管理域和参数".into());
+        }
+        saved
+    } else {
+        let request_id = Uuid::new_v4();
+        let path = targets
+            .request
+            .unwrap_or_else(|| PathBuf::from(format!("move-{request_id}.json")));
+        let prepared = client.prepare_move_batch(MoveBatchRequest {
+            management_domain: domain,
+            request_id,
+            barcodes: targets.barcodes,
+            location: location.unwrap_or_else(|| "ieslot".into()),
+            library: scope,
+            pool,
+        })?;
+        prepared.save_new(&path)?;
+        eprintln!("MOVE 原请求已保存至 {}", path.display());
+        prepared
+    };
+    let batch = prepared.batch_id();
+    let mut receipt = client.submit_move_batch(&prepared)?;
+    if asynchronous {
+        crate::print_json(receipt);
+        return Ok(());
+    }
+    let deadline = Instant::now() + Duration::from_secs(900);
+    while receipt["status"] == "in_progress" {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            receipt["wait_error"] = json!("wait_timeout");
+            crate::print_json(receipt);
+            return Err(format!("MOVE 批次 {batch} 等待超时，请查询原批次").into());
+        }
+        std::thread::sleep(Duration::from_secs(1).min(remaining));
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(3));
+        if timeout.is_zero() {
+            continue;
+        }
+        let polling = client.clone().with_timeouts(Duration::ZERO, timeout);
+        match polling.get_move_batch(domain, batch) {
+            Ok(current) => receipt = current,
+            Err(ClientError::NoLeader(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let succeeded = receipt["status"] == "succeeded";
+    crate::print_json(receipt);
+    if succeeded {
+        return Ok(());
+    }
+    Err(format!("MOVE 批次 {batch} 有未成功的项目").into())
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct DoorCheckpoint {
+    version: u8,
+    domain: Uuid,
+    serial: String,
+    request: Uuid,
+    export: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    case: Option<Uuid>,
+}
+
+pub fn pickup(
+    client: &FdbClient,
+    domain: Uuid,
+    serial: Option<&str>,
+    command: Pickup,
+) -> Result<()> {
+    submit_door(
+        client,
+        domain,
+        serial,
+        Some(DoorPurpose::Pickup(command.export)),
+        command.request,
+    )
+}
+
+pub fn deposit(
+    client: &FdbClient,
+    domain: Uuid,
+    serial: Option<&str>,
+    command: Deposit,
+) -> Result<()> {
+    submit_door(client, domain, serial, None, command.request)
+}
+
+enum DoorPurpose {
+    Pickup(Option<Uuid>),
+    InspectRemove(Option<Uuid>),
+}
+
+pub fn inspect_remove(
+    client: &FdbClient,
+    domain: Uuid,
+    serial: Option<&str>,
+    command: InspectRemove,
+) -> Result<()> {
+    submit_door(
+        client,
+        domain,
+        serial,
+        Some(DoorPurpose::InspectRemove(command.case)),
+        command.request,
+    )
+}
+
+fn submit_door(
+    client: &FdbClient,
+    domain: Uuid,
+    serial: Option<&str>,
+    purpose: Option<DoorPurpose>,
+    path: PathBuf,
+) -> Result<()> {
+    let pickup = matches!(purpose.as_ref(), Some(DoorPurpose::Pickup(_)));
+    let inspecting = matches!(purpose.as_ref(), Some(DoorPurpose::InspectRemove(_)));
+    let (export, case) = match purpose {
+        Some(DoorPurpose::Pickup(export)) => (export, None),
+        Some(DoorPurpose::InspectRemove(case)) => (None, case),
+        None => (None, None),
+    };
+    let original = if path.is_file() {
+        let saved: DoorCheckpoint = read_shared_ie_checkpoint(&path)?;
+        if saved.version != 1
+            || saved.domain != domain
+            || serial.is_some_and(|serial| saved.serial != serial)
+            || pickup != saved.export.is_some()
+            || inspecting != saved.case.is_some()
+            || case.is_some_and(|case| saved.case != Some(case))
+            || export.is_some_and(|export| saved.export != Some(export))
+        {
+            return Err("请沿用共享 I/E 门周期的原请求参数".into());
+        }
+        saved
+    } else {
+        if pickup && export.is_none() {
+            return Err("取带须指定出库原项目 UUID".into());
+        }
+        if inspecting && case.is_none() {
+            return Err("核对取空须指定原核对 ID".into());
+        }
+        let original = DoorCheckpoint {
+            version: 1,
+            domain,
+            serial: serial.ok_or("须用 -l 选择物理带库")?.to_owned(),
+            request: Uuid::new_v4(),
+            export,
+            case,
+        };
+        write_shared_ie_checkpoint(&path, &original)?;
+        original
+    };
+    let receipt = match (original.export, original.case) {
+        (Some(export), _) => {
+            client.request_pickup(domain, &original.serial, original.request, export, export)?
+        }
+        (_, Some(case)) => {
+            client.request_inspection_removal(domain, &original.serial, case, original.request)?
+        }
+        _ => client.request_deposit(domain, &original.serial, original.request)?,
+    };
+    crate::print_json(receipt);
+    Ok(())
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct IntakeCheckpoint {
+    domain: Uuid,
+    serial: String,
+    logical: Uuid,
+    request: Uuid,
+    barcode: String,
+}
+
+pub fn intake(
+    client: &FdbClient,
+    domain: Uuid,
+    logical: Option<&str>,
+    command: Intake,
+) -> Result<()> {
+    let logical = logical.map(str::parse::<Uuid>).transpose()?;
+    let path = &command.request;
+    let original = if path.is_file() {
+        let saved: IntakeCheckpoint = read_shared_ie_checkpoint(path)?;
+        if domain != saved.domain
+            || logical.is_some_and(|logical| logical != saved.logical)
+            || command
+                .barcode
+                .as_ref()
+                .is_some_and(|barcode| barcode != &saved.barcode)
+            || command
+                .physical_library
+                .as_ref()
+                .is_some_and(|serial| serial != &saved.serial)
+        {
+            return Err("请沿用原入库请求的带库、条码和管理域".into());
+        }
+        saved
+    } else {
+        let original = IntakeCheckpoint {
+            domain,
+            logical: logical.ok_or("入库须用 -l 指定逻辑带库 UUID")?,
+            serial: command
+                .physical_library
+                .ok_or("入库须指定 --physical-library")?,
+            request: Uuid::new_v4(),
+            barcode: command.barcode.ok_or("入库须指定条码")?,
+        };
+        write_shared_ie_checkpoint(path, &original)?;
+        original
+    };
+    crate::print_json(client.request_intake(
+        domain,
+        &original.serial,
+        &original.barcode,
+        original.logical,
+        original.request,
+    )?);
+    Ok(())
+}
+
+fn read_shared_ie_checkpoint<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let input = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(path)?;
+    let mut bytes = Vec::new();
+    input.take(4097).read_to_end(&mut bytes)?;
+    if bytes.len() > 4096 {
+        return Err("共享 I/E 请求文件过大".into());
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn write_shared_ie_checkpoint(path: &std::path::Path, value: &impl serde::Serialize) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(path)?;
+    file.write_all(&serde_json::to_vec(value)?)?;
+    file.sync_all()?;
+    std::fs::File::open(
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new(".")),
+    )?
+    .sync_all()?;
+    eprintln!("共享 I/E 原请求已保存至 {}", path.display());
+    Ok(())
+}
+
+fn return_shared_move(
+    client: &FdbClient,
+    domain: Uuid,
+    serial: Option<&str>,
+    command: Move,
+) -> Result<()> {
+    if command.location.as_deref() != Some("homeslot") {
+        return Err("共享 I/E 收回只允许 -L homeslot".into());
+    }
+    let generation = command
+        .handoff_generation
+        .expect("selected original handoff");
+    let mut barcodes = command.targets.barcodes.into_iter();
+    let barcode = barcodes.next();
+    if barcodes.next().is_some() {
+        return Err("原交接代次仅绑定一盘磁带".into());
+    }
+    let path = command
+        .targets
+        .request
+        .unwrap_or_else(|| PathBuf::from(format!("move-return-{generation}.json")));
+    let original = if path.is_file() {
+        let saved: ReturnCheckpoint = read_shared_ie_checkpoint(&path)?;
+        if saved.domain != domain
+            || saved.generation != generation
+            || serial.is_some_and(|serial| saved.serial != serial)
+            || barcode
+                .as_ref()
+                .is_some_and(|barcode| &saved.barcode != barcode)
+            || command
+                .targets
+                .logical_library
+                .is_some_and(|logical| saved.logical != logical)
+        {
+            return Err("请沿用共享收回的原请求参数".into());
+        }
+        saved
+    } else {
+        let saved = ReturnCheckpoint {
+            domain,
+            generation,
+            serial: serial.ok_or("收回须用 -l 指定物理带库")?.to_owned(),
+            logical: command
+                .targets
+                .logical_library
+                .ok_or("收回须指定 --logical-library")?,
+            request: Uuid::new_v4(),
+            barcode: barcode.ok_or("收回须指定条码")?,
+        };
+        write_shared_ie_checkpoint(&path, &saved)?;
+        saved
+    };
+    let receipt = client.return_shared_move_home(
+        domain,
+        &original.serial,
+        &original.barcode,
+        original.logical,
+        original.request,
+        original.generation,
+    )?;
+    if command.asynchronous {
+        crate::print_json(receipt);
+        return Ok(());
+    }
+    let deadline = Instant::now() + Duration::from_secs(900);
+    let mut current = receipt;
+    loop {
+        match current["execution"]["phase"].as_str() {
+            Some("succeeded") => {
+                crate::print_json(current);
+                return Ok(());
+            }
+            Some("refused") => {
+                crate::print_json(current);
+                return Err("共享收回未发令并已结清".into());
+            }
+            _ => {}
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            current["wait_error"] = json!("wait_timeout");
+            crate::print_json(current);
+            return Err("共享收回等待超时，请查询原操作".into());
+        }
+        std::thread::sleep(remaining.min(Duration::from_secs(1)));
+        let budget = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(3));
+        if !budget.is_zero() {
+            match client
+                .clone()
+                .with_timeouts(Duration::ZERO, budget)
+                .get_ie_intake(domain, &original.serial, original.request)
+            {
+                Ok(status) => current = status,
+                Err(ClientError::NoLeader(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReturnCheckpoint {
+    domain: Uuid,
+    serial: String,
+    logical: Uuid,
+    request: Uuid,
+    generation: Uuid,
+    barcode: String,
 }
 
 pub(super) fn validate_move_library_option(

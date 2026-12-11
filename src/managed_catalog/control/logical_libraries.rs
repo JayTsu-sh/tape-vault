@@ -185,6 +185,33 @@ pub(in crate::managed_catalog) async fn require_library_at(
     Ok(())
 }
 
+pub(super) async fn storage_library_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    address: u16,
+) -> Result<Option<(Uuid, u64)>> {
+    let Some(raw) = tr
+        .get(&slot_key(&at(ns, serial, b'r'), b's', address), false)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let library = uuid_from(&raw)?;
+    let raw = tr
+        .get(&by_id(at(ns, serial, b'l'), library), false)
+        .await?
+        .ok_or(CatalogError::Corrupt("存储槽索引缺少逻辑带库"))?;
+    if !decode(library, &raw)?
+        .resources
+        .storage_slots
+        .contains(&address)
+    {
+        return Err(CatalogError::Corrupt("存储槽索引与逻辑带库不符"));
+    }
+    Ok(Some((library, revision_at(tr, ns, serial, library).await?)))
+}
+
 pub(in crate::managed_catalog) async fn transfer_ie_slots_to_shared(
     tr: &Transaction,
     ns: Uuid,
@@ -227,6 +254,47 @@ pub(in crate::managed_catalog) async fn transfer_ie_slots_to_shared(
             .ok_or(CatalogError::Invalid("逻辑带库修订号超限"))?;
         let encoded = serde_json::to_vec(&record).expect("logical library serializes");
         tr.set(&key, &encoded);
+        tr.set(
+            &by_id(at(ns, serial, b'v'), library),
+            &revision.to_be_bytes(),
+        );
+    }
+    Ok(())
+}
+
+pub(in crate::managed_catalog) async fn restore_exclusive_ie_slots(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    slots: &BTreeMap<u16, Uuid>,
+) -> Result<()> {
+    let prefix = at(ns, serial, b'r');
+    let mut allocated = BTreeMap::<Uuid, Vec<u16>>::new();
+    for (&address, &library) in slots {
+        let key = slot_key(&prefix, b'i', address);
+        if tr.get(&key, false).await?.is_some() {
+            return Err(CatalogError::PoolBusy);
+        }
+        tr.set(&key, library.as_bytes());
+        allocated.entry(library).or_default().push(address);
+    }
+    for (library, slots) in allocated {
+        let key = by_id(at(ns, serial, b'l'), library);
+        let raw = tr
+            .get(&key, false)
+            .await?
+            .ok_or(CatalogError::Invalid("独占 I/E 槽目标逻辑带库不存在"))?;
+        let mut record = decode(library, &raw)?;
+        record.resources.ie_slots.extend(slots);
+        record.normalize().map_err(CatalogError::Invalid)?;
+        let revision = revision_at(tr, ns, serial, library)
+            .await?
+            .checked_add(1)
+            .ok_or(CatalogError::Invalid("逻辑带库修订号超限"))?;
+        tr.set(
+            &key,
+            &serde_json::to_vec(&record).expect("logical library serializes"),
+        );
         tr.set(
             &by_id(at(ns, serial, b'v'), library),
             &revision.to_be_bytes(),
@@ -322,9 +390,11 @@ pub(super) async fn require_mechanical_locations(
             .as_str()
             .and_then(|id| Uuid::parse_str(id).ok())
     });
+    let barcode = request.value()["change"]["barcode"].as_str();
     if let Some(home) = home {
         tokio::try_join!(
             management::shared_ie::require_unreserved_storage_at(tr, serial, home),
+            management::shared_ie::history::require_home_for_barcode(tr, serial, home, barcode),
             selected_pool::require_home_available(tr, ns, serial, home, own_pool),
         )?;
         keys.push(slot_key(&prefix, b's', home));
@@ -336,6 +406,12 @@ pub(super) async fn require_mechanical_locations(
         if location.kind == MoveLocationKind::Storage && Some(location.address) != home {
             tokio::try_join!(
                 management::shared_ie::require_unreserved_storage_at(tr, serial, location.address),
+                management::shared_ie::history::require_home_for_barcode(
+                    tr,
+                    serial,
+                    location.address,
+                    barcode
+                ),
                 selected_pool::require_home_available(tr, ns, serial, location.address, own_pool),
             )?;
         }
@@ -1107,10 +1183,15 @@ impl ManagedCatalog {
             let inventory = Inventory::read(&tr, ns, serial, read_u64(&epoch)).await?;
             let revision = revision_at(&tr, ns, serial, id).await?;
             let reconciliation = reconciliation::conflict_at(&tr, ns, serial, id).await?;
-            return Ok(Some(
-                json!({"logical_library":definition(&record, revision),
-                "inventory":inventory.view(Some(&record.resources)), "reconciliation":reconciliation}),
-            ));
+            let mut result = json!({"logical_library":definition(&record, revision),
+                "inventory":inventory.view(Some(&record.resources)), "reconciliation":reconciliation});
+            let physical = inventory.view(None);
+            if let Some(shared) =
+                management::shared_ie::logical_ie_status_at(&tr, ns, serial, id, &physical).await?
+            {
+                result["shared_ie"] = shared;
+            }
+            return Ok(Some(result));
         }
 
         let page = read_page(&tr, &prefix, None, MAX_RESOURCES, false).await?;
@@ -1167,6 +1248,8 @@ async fn resources_idle(
     resources: &LogicalLibraryResources,
 ) -> Result<bool> {
     Ok(!inventory.has_occupied_resource(resources)
+        && !management::shared_ie::history::uses_storage_at(tr, serial, &resources.storage_slots)
+            .await?
         && native_device::home_claims_in(tr, ns, serial, &resources.storage_slots)
             .await?
             .is_empty()
@@ -1336,6 +1419,12 @@ impl ManagedCatalog {
                 }
                 if replacement.is_none() && requests::prefix_has_rows(&tr, &pool_membership_prefix(ns, serial, id)).await? {
                     return Ok(Change::Conflict("逻辑带库仍有 pool，不能删除"));
+                }
+                if replacement.is_none() && management::shared_ie::uses_logical_library_at(&tr, serial, id).await? {
+                    return Ok(Change::Conflict("逻辑带库仍有共享 I/E 槽授权，不能删除"));
+                }
+                if replacement.is_none() && management::shared_ie::history::uses_library_at(&tr, serial, id).await? {
+                    return Ok(Change::Conflict("逻辑带库仍有共享 I/E 历史归属，不能删除"));
                 }
                 let result_record = replacement.as_ref().unwrap_or(&old);
                 let deleting = replacement.is_none();

@@ -67,9 +67,14 @@ pub(super) fn run_libraries(
     };
     use std::collections::BTreeMap;
     use tape_rs::daemon::{
-        http::control,
+        http::{control, shared_ie_gateway},
         multilib::{self, GATEWAY, LibrariesConfig, LibraryRuntime},
     };
+    let shared_ie = args
+        .shared_ie_gateway_config
+        .as_deref()
+        .map(shared_ie_gateway::SharedIeGatewayConfig::load)
+        .transpose()?;
     let value = serde_json::from_slice(&std::fs::read(args.libraries_config.as_ref().unwrap())?)
         .map_err(|e| tape_rs::error::TapeError::Ltfs(format!("多库配置 JSON 无效：{e}")))?;
     let config = LibrariesConfig::parse(&value)?;
@@ -232,12 +237,13 @@ pub(super) fn run_libraries(
                 changer_target_port: library.changer_target_port.clone(),
                 drive_serials: Vec::new(),
             });
-            let changer = changer::spawn_changer_actor(
+            let changer = changer::spawn_changer_actor_with_shared_ie(
                 owner,
                 library.drive_serials.clone(),
                 args.id,
                 tx.clone(),
                 mode.writable,
+                shared_ie.clone(),
                 move || open_device(&provider),
             )?;
             changer_statuses.insert(serial.clone(), changer.status.clone());
@@ -364,13 +370,8 @@ pub(super) fn run_libraries(
                 client_addrs.clone(),
             )?;
         } else if let Some(mode) = drive_service {
-            if let Some(path) = &args.shared_ie_gateway_config {
-                use tape_rs::daemon::http::shared_ie_gateway;
-                shared_ie_gateway::serve(
-                    shared_ie_gateway::SharedIeGatewayConfig::load(path)?,
-                    mode.catalog.clone(),
-                    mode.routes.clone(),
-                )?;
+            if let Some(config) = shared_ie {
+                shared_ie_gateway::serve(config, mode.catalog.clone(), mode.routes.clone())?;
             }
             let cluster = args
                 .fdb_cluster_file

@@ -175,7 +175,25 @@ pub(in crate::managed_catalog) async fn require_drained_at(
     let mut uploads = key(b'0');
     uploads.extend_from_slice(ns.as_bytes());
     let mut blocking = selected_pool::pending_ids_at(tr, ns, serial, 16).await?;
-    blocking.extend(shared_ie::blocking_exports_at(tr, serial).await?);
+    let release = if routing::drive_mode_at(tr, serial).await? {
+        read_at(tr, ns, serial, None)
+            .await?
+            .and_then(|row| match row.phase {
+                LibraryHandoffPhase::Releasing | LibraryHandoffPhase::Released => {
+                    Some(row.operation)
+                }
+                LibraryHandoffPhase::Acquiring | LibraryHandoffPhase::Blocked => row.release,
+                _ => None,
+            })
+    } else {
+        None
+    };
+    if let Some(release) = release {
+        shared_ie::require_handoff_manifest_at(tr, ns, serial, release).await?;
+    } else {
+        blocking.extend(shared_ie::blocking_exports_at(tr, serial).await?);
+        blocking.extend(shared_ie::blocking_deposits_at(tr, serial).await?);
+    }
     if let Some(recall) =
         crate::managed_catalog::drive_ownership::recall::pending(tr, ns, serial).await?
     {
