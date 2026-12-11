@@ -2,7 +2,7 @@ use crate::error::{Result, TapeError};
 #[cfg(test)]
 use crate::ltfs::mkltfs::{MkltfsOptions, mkltfs};
 use crate::scsi::device::ScsiResult;
-use crate::scsi::transport::TapeTransport;
+use crate::scsi::transport::ScsiTransport;
 use std::sync::Mutex;
 
 /// Only a complete current CHECK CONDITION is a confirmed device rejection.
@@ -63,14 +63,14 @@ fn confirmed_response(cdb: &[u8], error: &TapeError) -> bool {
 
 /// 每条 CDB 前后核实原任务；一次失权即锁定此实例，不能因依赖恢复自行续写。
 pub(in crate::daemon) struct Guard<'a, F> {
-    inner: &'a dyn TapeTransport,
+    inner: &'a dyn ScsiTransport,
     authority: F,
     lost: Mutex<Option<String>>,
     latch_unit_attention: bool,
 }
 
 impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
-    pub(in crate::daemon) fn new(inner: &'a dyn TapeTransport, authority: F) -> Self {
+    pub(in crate::daemon) fn new(inner: &'a dyn ScsiTransport, authority: F) -> Self {
         Self {
             inner,
             authority,
@@ -82,7 +82,7 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
     /// A read that brackets several tape operations with one pair of
     /// observations must abandon the entire observation on Unit Attention.
     pub(in crate::daemon) fn new_bracketed_read(
-        inner: &'a dyn TapeTransport,
+        inner: &'a dyn ScsiTransport,
         authority: F,
     ) -> Self {
         Self {
@@ -146,7 +146,7 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
     }
 }
 
-impl<F: Fn() -> Result<()>> TapeTransport for Guard<'_, F> {
+impl<F: Fn() -> Result<()>> ScsiTransport for Guard<'_, F> {
     fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
         self.invoke(cdb, || self.inner.execute_no_data(cdb, timeout))
     }
@@ -172,7 +172,7 @@ impl<F: Fn() -> Result<()>> TapeTransport for Guard<'_, F> {
 
 #[cfg(test)]
 pub(super) fn format(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     options: &MkltfsOptions,
     authority: impl Fn() -> Result<()>,
 ) -> Result<uuid::Uuid> {
@@ -196,7 +196,7 @@ mod tests {
             response: u8,
             length: usize,
         }
-        impl TapeTransport for Response {
+        impl ScsiTransport for Response {
             fn identity(&self) -> &str {
                 "response-fixture"
             }
@@ -279,7 +279,7 @@ mod tests {
         }
     }
 
-    impl TapeTransport for DisconnectAfterFormat {
+    impl ScsiTransport for DisconnectAfterFormat {
         fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
             self.count();
             let result = self.inner.execute_no_data(cdb, timeout);

@@ -19,7 +19,6 @@ use uuid::Uuid;
 use crate::error::{Result, TapeError};
 use crate::ltfs::label::LTFS_VERSION;
 
-#[path = "index_read_budget.rs"]
 mod read_budget;
 
 /// Index 的"位置"：partition + 起始块号。

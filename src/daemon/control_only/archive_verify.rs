@@ -898,5 +898,4 @@ pub fn verify(request_fd: RawFd, evidence_dir_fd: RawFd) -> Result<Value> {
 }
 
 #[cfg(test)]
-#[path = "archive_verify_tests.rs"]
 mod tests;

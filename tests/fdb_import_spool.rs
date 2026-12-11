@@ -868,7 +868,7 @@ async fn confirmed_tombstone_is_private_and_verified_with_full_scan() {
         ],
     )
     .unwrap();
-    for record in tape_rs::daemon::files::catalog_of(&index).0 {
+    for record in tape_rs::ltfs::index_projection::project_volume_index(&index).0 {
         db.execute(
             "INSERT INTO files(pool_uuid,path,barcode,generation,length,sha256,ver_round,ver_seq,deleted,metadata)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
@@ -1246,7 +1246,7 @@ async fn staged_import_synthetic(project_file: bool, seal: bool) {
         ],
     )
     .unwrap();
-    for record in tape_rs::daemon::files::catalog_of(&index).0 {
+    for record in tape_rs::ltfs::index_projection::project_volume_index(&index).0 {
         db.execute(
             "INSERT INTO files(pool_uuid,path,barcode,generation,length,sha256,ver_round,ver_seq,deleted,metadata)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",

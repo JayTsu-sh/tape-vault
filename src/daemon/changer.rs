@@ -1,0 +1,953 @@
+//! The physical library's changer actor. It owns no data LUN.
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+use std::time::{Duration, Instant};
+
+use crate::changer::commands::MediumChanger;
+use crate::changer::element::{ElementStatus, ElementType};
+use crate::error::Result;
+use crate::managed_catalog::{
+    CatalogError, ChangerRescanSample, DeviceClaim, DriveRecall, ManagementRequest,
+    RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan,
+};
+use crate::scsi::reservation::{self, FenceOutcome};
+use crate::scsi::transport::ScsiTransport;
+
+use super::drive::{catalog, recall_density, unavailable};
+use super::executor::management::changer_snapshot::Snapshot;
+use super::executor::{DeviceCatalog, ExecEvent, ExecRequest};
+use super::multilib::{LibraryRuntime, scoped_sender};
+use super::net::NodeInput;
+use super::node::RaftNodeStatus;
+use super::permission::{GuardedTransport, Permission, Phase};
+
+mod assign;
+mod device;
+mod intake;
+mod media_move;
+mod reclaim;
+
+type OpenChanger = dyn Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync;
+const INVENTORY_INTERVAL: Duration = Duration::from_secs(30);
+const INVENTORY_RPC_BUDGET: Duration = Duration::from_secs(5);
+
+fn failed_rescan(captured_at: String, mut error: String) -> ChangerRescanSample {
+    error.truncate(error.floor_char_boundary(2048));
+    ChangerRescanSample::Failed { captured_at, error }
+}
+
+/// `open` 只打开本节点经核验的目标机械手 LUN。
+pub fn spawn_changer_actor(
+    control: DeviceCatalog,
+    drives: Vec<String>,
+    node: u8,
+    events: mpsc::Sender<NodeInput>,
+    writable: bool,
+    open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
+) -> Result<LibraryRuntime> {
+    for drive in &drives {
+        super::drive::scope(&control.serial, drive)?;
+    }
+    let id = control.serial.clone();
+    let scoped = scoped_sender(id.clone(), events);
+    let (exec, inbox) = mpsc::channel();
+    let runtime = LibraryRuntime {
+        id: id.clone(),
+        group: id,
+        drives: 0,
+        directory_file: None,
+        exec,
+        status: Arc::new(Mutex::new(RaftNodeStatus::default())),
+    };
+    std::thread::Builder::new()
+        .name(format!("ltfsd-changer-{}", runtime.id))
+        .spawn(move || {
+            Worker {
+                control,
+                drives,
+                node,
+                events: scoped,
+                writable,
+            }
+            .run(Arc::new(open), inbox)
+        })?;
+    Ok(runtime)
+}
+
+struct Worker {
+    control: DeviceCatalog,
+    drives: Vec<String>,
+    node: u8,
+    events: mpsc::Sender<NodeInput>,
+    writable: bool,
+}
+
+struct Active {
+    claim: DeviceClaim,
+    reload: Option<uuid::Uuid>,
+    device: GuardedTransport,
+    observed_recall: Option<(uuid::Uuid, Instant)>,
+    inventory_due: Instant,
+    pending_inventory: Option<serde_json::Value>,
+    rescan_due: Instant,
+    pending_rescan: Option<(ManagementRequest, ChangerRescanSample)>,
+    moves: media_move::MoveProgress,
+    import_due: Instant,
+    assign_due: Instant,
+    device_due: Instant,
+    reclaim_due: Instant,
+    reclaim_cleanup_after: Option<Vec<u8>>,
+    device_command: Option<(uuid::Uuid, uuid::Uuid)>,
+    assign_command: Option<(uuid::Uuid, uuid::Uuid)>,
+}
+
+impl Worker {
+    fn event(&self, event: ExecEvent) {
+        let _ = self.events.send(NodeInput::Exec(event));
+    }
+
+    async fn fence(
+        &self,
+        round: u64,
+        permit: &Arc<Permission>,
+        open: &OpenChanger,
+    ) -> Result<Active> {
+        let claim = DeviceClaim {
+            node: self.node,
+            round,
+        };
+        if !permit.allows(round, Phase::Fencing) {
+            return Err(unavailable("机械手缺少本轮隔离许可"));
+        }
+        let device = GuardedTransport::new(open()?, permit.clone(), round);
+        let control = &self.control;
+        let reload =
+            super::device_handoff::fence_acquire(control, &control.serial, &device, claim).await?;
+        if reload.is_none() {
+            let observed = reservation::read_handoff_status(&device)?;
+            let previous = control
+                .catalog
+                .begin_recall_changer(&control.serial, control.route, claim, &observed)
+                .await
+                .map_err(catalog)?;
+            match reservation::fence_expected(
+                &device,
+                claim.reservation(),
+                previous.map(DeviceClaim::reservation),
+            )? {
+                FenceOutcome::Fenced { .. } => {}
+                FenceOutcome::Unconfirmed { reason, .. } => return Err(unavailable(reason)),
+                _ => return Err(unavailable("机械手持久预留未确认")),
+            }
+        }
+        Ok(Active {
+            claim,
+            reload,
+            device,
+            observed_recall: None,
+            inventory_due: Instant::now(),
+            pending_inventory: None,
+            rescan_due: Instant::now(),
+            pending_rescan: None,
+            moves: media_move::MoveProgress::default(),
+            import_due: Instant::now(),
+            assign_due: Instant::now(),
+            device_due: Instant::now(),
+            reclaim_due: Instant::now(),
+            reclaim_cleanup_after: None,
+            device_command: None,
+            assign_command: None,
+        })
+    }
+
+    async fn recover(&self, active: &mut Active, permit: &Permission) -> Result<()> {
+        reservation::verify_holder(&active.device, active.claim.reservation())?;
+        if let Some(operation) = active.reload {
+            let claim = active.claim;
+            let control = &self.control;
+            let _activity = permit.begin_device_activity(claim.round)?;
+            let checked = super::executor::operation_guard::Guard::new(&active.device, || {
+                futures_executor::block_on(control.catalog.require_device_acquire_issue(
+                    &control.serial,
+                    control.route,
+                    &control.serial,
+                    operation,
+                    claim,
+                ))
+                .map_err(catalog)?;
+                reservation::verify_holder(&active.device, claim.reservation())
+            });
+            let snapshot = super::executor::management::capture_changer(
+                &checked,
+                &control.serial,
+                &self.drives,
+                claim.node,
+                claim.round,
+            )?;
+            checked.verify_proof()?;
+            control
+                .catalog
+                .confirm_device_acquire(
+                    &control.serial,
+                    control.route,
+                    &control.serial,
+                    operation,
+                    claim,
+                    &crate::managed_catalog::DeviceAcquireEvidence::Changer(snapshot.observation),
+                )
+                .await
+                .map_err(catalog)?;
+            active.reload = None;
+            return Ok(());
+        }
+        self.control
+            .catalog
+            .confirm_recall_changer(&self.control.serial, self.control.route, active.claim)
+            .await
+            .map_err(catalog)
+    }
+
+    fn inventory_deadline(&self, permit: &Permission, round: u64) -> Result<tokio::time::Instant> {
+        permit
+            .deadline(round, Phase::Serving)
+            .map(|end| {
+                tokio::time::Instant::from_std(end.min(Instant::now() + INVENTORY_RPC_BUDGET))
+            })
+            .ok_or_else(|| crate::error::TapeError::OwnershipLost {
+                device: self.control.serial.clone(),
+                detail: "机械手库存观测的执行许可已失效".into(),
+            })
+    }
+
+    fn capture_inventory(&self, active: &Active, permit: &Permission) -> Result<Snapshot> {
+        let claim = active.claim;
+        let _activity = permit.begin_device_activity(claim.round)?;
+        reservation::verify_holder(&active.device, claim.reservation())?;
+        let sample = super::executor::management::capture_changer(
+            &active.device,
+            &self.control.serial,
+            &self.drives,
+            claim.node,
+            claim.round,
+        )?;
+        reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+        Ok(sample)
+    }
+
+    async fn refresh_inventory(&self, active: &mut Active, permit: &Permission) -> Result<()> {
+        if Instant::now() < active.inventory_due {
+            return Ok(());
+        }
+        active.inventory_due = Instant::now() + INVENTORY_RPC_BUDGET;
+        let claim = active.claim;
+        let control = &self.control;
+        let authorized = tokio::time::timeout_at(
+            self.inventory_deadline(permit, claim.round)?,
+            control
+                .catalog
+                .can_observe_changer_inventory(&control.serial, control.route, claim),
+        )
+        .await
+        .map_err(|_| unavailable("机械手库存准入查询超时"))?
+        .map_err(catalog)?;
+        if !authorized {
+            active.pending_inventory = None;
+            active.inventory_due = Instant::now() + INVENTORY_INTERVAL;
+            return Ok(());
+        }
+        if active.pending_inventory.is_none() {
+            active.pending_inventory = Some(self.capture_inventory(active, permit)?.observation);
+        } else {
+            reservation::verify_holder(&active.device, claim.reservation())?;
+        }
+        let value = active
+            .pending_inventory
+            .as_ref()
+            .expect("captured inventory");
+        tokio::time::timeout_at(
+            self.inventory_deadline(permit, claim.round)?,
+            control
+                .catalog
+                .record_changer_inventory(&control.serial, control.route, claim, value),
+        )
+        .await
+        .map_err(|_| unavailable("机械手库存发布回执超时"))?
+        .map_err(catalog)?;
+        active.pending_inventory = None;
+        active.inventory_due = Instant::now() + INVENTORY_INTERVAL;
+        Ok(())
+    }
+
+    async fn poll_rescan(&self, active: &mut Active, permit: &Permission) -> Result<bool> {
+        if Instant::now() < active.rescan_due {
+            return Ok(active.pending_rescan.is_some());
+        }
+        let claim = active.claim;
+        let control = &self.control;
+        active.rescan_due = Instant::now() + Duration::from_secs(1);
+        if active.pending_rescan.is_none() {
+            let request = tokio::time::timeout_at(
+                self.inventory_deadline(permit, claim.round)?,
+                control
+                    .catalog
+                    .begin_next_changer_rescan(&control.serial, control.route, claim),
+            )
+            .await
+            .map_err(|_| unavailable("机械手重扫原任务查询超时"))?;
+            let Some(request) = (match request {
+                Err(error) if matches!(error.domain(), CatalogError::PoolBusy) => {
+                    return Ok(false);
+                }
+                other => other.map_err(catalog)?,
+            }) else {
+                return Ok(false);
+            };
+            let sample = match self.capture_inventory(active, permit) {
+                Ok(value) => ChangerRescanSample::Inventory(value.observation),
+                Err(error) if reservation::ownership_lost(&error) => return Err(error),
+                Err(error) => failed_rescan(crate::ltfs::label::ltfs_time_now(), error.to_string()),
+            };
+            active.pending_rescan = Some((request, sample));
+        }
+        let (request, sample) = active.pending_rescan.as_ref().expect("rescan sample");
+        reservation::verify_holder(&active.device, claim.reservation())?;
+        let result = tokio::time::timeout_at(
+            self.inventory_deadline(permit, claim.round)?,
+            control.catalog.complete_changer_rescan(
+                &control.serial,
+                control.route,
+                claim,
+                request,
+                sample,
+            ),
+        )
+        .await
+        .map_err(|_| unavailable(format!("机械手重扫 {} 发布回执超时", request.operation())))?;
+        if let Err(error) = result {
+            if matches!(error.domain(), CatalogError::Invalid(_))
+                && let ChangerRescanSample::Inventory(value) = sample
+            {
+                // Validation rejected the entire transaction. Keep the original
+                // capture time and report the failure without another device read.
+                let time = value["observed_at"]
+                    .as_str()
+                    .expect("capture time")
+                    .to_owned();
+                active.pending_rescan.as_mut().expect("rescan sample").1 =
+                    failed_rescan(time, error.to_string());
+                return Ok(true);
+            }
+            let detail = format!("机械手重扫 {} 原回执尚未确认：{error}", request.operation());
+            return Err(if matches!(error.domain(), CatalogError::OwnerFenced) {
+                crate::error::TapeError::OwnershipLost {
+                    device: control.serial.clone(),
+                    detail,
+                }
+            } else {
+                unavailable(detail)
+            });
+        }
+        active.pending_rescan = None;
+        active.pending_inventory = None;
+        active.inventory_due = Instant::now() + INVENTORY_INTERVAL;
+        Ok(true)
+    }
+
+    async fn tick(&self, active: &mut Active, permit: &Permission) -> Result<()> {
+        if active.pending_rescan.is_some() {
+            self.poll_rescan(active, permit).await?;
+            return Ok(());
+        }
+        if tokio::time::timeout_at(
+            self.inventory_deadline(permit, active.claim.round)?,
+            self.poll_move(active, permit),
+        )
+        .await
+        .map_err(|_| unavailable("搬带原任务回执超时"))??
+        {
+            return Ok(());
+        }
+        if self.writable
+            && tokio::time::timeout_at(
+                self.inventory_deadline(permit, active.claim.round)?,
+                self.poll_import(active, permit),
+            )
+            .await
+            .map_err(|_| unavailable("导入机械原任务回执超时"))??
+        {
+            return Ok(());
+        }
+        if tokio::time::timeout_at(
+            self.inventory_deadline(permit, active.claim.round)?,
+            self.poll_assign(active, permit),
+        )
+        .await
+        .map_err(|_| unavailable("分配机械任务回执超时"))??
+        {
+            return Ok(());
+        }
+        if self.writable
+            && tokio::time::timeout_at(
+                self.inventory_deadline(permit, active.claim.round)?,
+                self.poll_device_task(active, permit),
+            )
+            .await
+            .map_err(|_| unavailable("介质维护原任务回执超时"))??
+        {
+            return Ok(());
+        }
+        let control = &self.control;
+        if self.writable
+            && tokio::time::timeout_at(
+                self.inventory_deadline(permit, active.claim.round)?,
+                self.prepare_reclaim(active, permit),
+            )
+            .await
+            .map_err(|_| unavailable("原回收布局确认超时"))??
+        {
+            return Ok(());
+        }
+        let recall = control
+            .catalog
+            .pending_drive_recall(&control.serial, control.route)
+            .await;
+        let Some(recall) = (match recall {
+            Err(error) if matches!(error.domain(), CatalogError::PoolBusy) => return Ok(()),
+            other => other.map_err(catalog)?,
+        }) else {
+            if active.observed_recall.take().is_some() {
+                active.pending_inventory = None;
+                active.inventory_due = Instant::now();
+            }
+            return if self.poll_rescan(active, permit).await? {
+                Ok(())
+            } else {
+                self.refresh_inventory(active, permit).await
+            };
+        };
+        if active.observed_recall.is_none_or(|(id, _)| id != recall.id) {
+            active.observed_recall = Some((recall.id, Instant::now()));
+        }
+        let waited = active.observed_recall.unwrap().1.elapsed();
+        let Some(recall) = control
+            .catalog
+            .update_drive_recall_wait(&control.serial, control.route, active.claim, recall, waited)
+            .await
+            .map_err(catalog)?
+        else {
+            // A deferred upload can requeue with the same original ID
+            // immediately after its unstarted recall was cleared.
+            active.observed_recall = None;
+            active.pending_inventory = None;
+            active.inventory_due = Instant::now();
+            return self.refresh_inventory(active, permit).await;
+        };
+        if !matches!(
+            recall.phase,
+            RecallPhase::Waiting
+                | RecallPhase::Accepted { .. }
+                | RecallPhase::Moving { .. }
+                | RecallPhase::Unthreaded { .. }
+                | RecallPhase::Returning { .. }
+        ) {
+            return Ok(());
+        }
+        control
+            .catalog
+            .check_recall_changer(&control.serial, control.route, active.claim)
+            .await
+            .map_err(catalog)?;
+        reservation::verify_holder(&active.device, active.claim.reservation())?;
+        let _activity = if matches!(
+            recall.phase,
+            RecallPhase::Accepted { .. } | RecallPhase::Unthreaded { .. }
+        ) {
+            Some(permit.begin_device_activity(active.claim.round)?)
+        } else {
+            None
+        };
+        let mut robot = MediumChanger::new(&active.device);
+        robot.load_address_map()?;
+        let inventory = robot.read_all_status()?;
+        reservation::verify_holder_without_ua_retry(&active.device, active.claim.reservation())?;
+        match &recall.phase {
+            RecallPhase::Waiting => {
+                if let Some(plan) = self.select(&recall, &inventory).await? {
+                    log::debug!("召回 {} 提议驱动器 {}", recall.id, plan.drive);
+                    control
+                        .catalog
+                        .advance_drive_recall(
+                            &control.serial,
+                            control.route,
+                            active.claim,
+                            &recall,
+                            &RecallPhase::Offered { plan },
+                        )
+                        .await
+                        .map_err(catalog)?;
+                }
+            }
+            RecallPhase::Unthreaded { plan } if matches_eviction(&inventory, plan, false) => {
+                let phase = RecallPhase::Returning {
+                    plan: plan.clone(),
+                    changer: active.claim,
+                };
+                if control
+                    .catalog
+                    .advance_drive_recall(
+                        &control.serial,
+                        control.route,
+                        active.claim,
+                        &recall,
+                        &phase,
+                    )
+                    .await
+                    .map_err(catalog)?
+                {
+                    let old = plan.eviction.as_ref().expect("归槽计划");
+                    log::info!("冷读 {} 开始归槽 {}", recall.id, old.barcode);
+                    reservation::verify_holder(&active.device, active.claim.reservation())?;
+                    robot.move_medium_once(plan.destination, old.home)?;
+                }
+            }
+            RecallPhase::Returning { plan, .. } if matches_eviction(&inventory, plan, true) => {
+                let next = if plan.eviction_only {
+                    RecallPhase::Waiting
+                } else {
+                    RecallPhase::Accepted { plan: plan.clone() }
+                };
+                control
+                    .catalog
+                    .advance_drive_recall(
+                        &control.serial,
+                        control.route,
+                        active.claim,
+                        &recall,
+                        &next,
+                    )
+                    .await
+                    .map_err(catalog)?;
+            }
+            RecallPhase::Accepted { plan }
+                if matches_inventory(&inventory, &recall, plan, false) =>
+            {
+                let phase = RecallPhase::Moving {
+                    plan: plan.clone(),
+                    changer: active.claim,
+                };
+                if control
+                    .catalog
+                    .advance_drive_recall(
+                        &control.serial,
+                        control.route,
+                        active.claim,
+                        &recall,
+                        &phase,
+                    )
+                    .await
+                    .map_err(catalog)?
+                {
+                    log::info!("冷读 {} 开始向驱动器 {} 移带", recall.id, plan.drive);
+                    reservation::verify_holder(&active.device, active.claim.reservation())?;
+                    robot.move_medium_once(plan.source, plan.destination)?;
+                }
+            }
+            RecallPhase::Moving { plan, changer }
+                if matches_inventory(&inventory, &recall, plan, true) =>
+            {
+                control
+                    .catalog
+                    .advance_drive_recall(
+                        &control.serial,
+                        control.route,
+                        active.claim,
+                        &recall,
+                        &RecallPhase::Moved {
+                            plan: plan.clone(),
+                            changer: *changer,
+                        },
+                    )
+                    .await
+                    .map_err(catalog)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn select(
+        &self,
+        recall: &DriveRecall,
+        inventory: &[ElementStatus],
+    ) -> Result<Option<RecallPlan>> {
+        let Some(density) = super::scheduling::barcode_density(&recall.barcode).map(recall_density)
+        else {
+            return Ok(None);
+        };
+        let Some(source) = unique_cartridge(inventory, &recall.barcode).filter(|row| {
+            row.element_type == ElementType::Storage && accessible(row) && !row.is_cleaning()
+        }) else {
+            return Ok(None);
+        };
+        let mounted = inventory
+            .iter()
+            .filter(|row| row.element_type == ElementType::DataTransfer && row.full)
+            .filter_map(|row| row.volume_tag.as_deref())
+            .collect::<Vec<_>>();
+        use RecallCandidateKind::{BlockedByMountLimit, FreeMount, Load};
+        let mut empty_destination_blocked = false;
+        // Only free a slot on another drive after seeing a compatible empty
+        // destination and exhausting the direct placements.
+        for (occupied, allow_writer, kind) in [
+            (false, false, Load),
+            (true, false, Load),
+            (true, true, Load),
+            (false, false, BlockedByMountLimit),
+            (true, false, FreeMount),
+            (true, true, FreeMount),
+        ] {
+            if allow_writer && !recall.may_rotate_writer() {
+                continue;
+            }
+            if kind == FreeMount && !empty_destination_blocked {
+                break;
+            }
+            let mut least_recent: Option<(RecallPlan, i64)> = None;
+            for row in inventory
+                .iter()
+                .filter(|row| row.full == occupied && !row.exception && !row.disabled)
+            {
+                let Some(drive) = row
+                    .drive_serial()
+                    .filter(|d| self.drives.iter().any(|s| s == d))
+                else {
+                    continue;
+                };
+                if unique_drive(inventory, drive).is_none() {
+                    continue;
+                }
+                let loading = if occupied {
+                    let Some((barcode, home)) =
+                        row.volume_tag.as_deref().zip(row.source_address).filter(
+                            |(barcode, home)| {
+                                !row.is_cleaning()
+                                    && unique_cartridge(inventory, barcode).is_some()
+                                    && inventory.iter().any(|slot| {
+                                        slot.address == *home
+                                            && slot.element_type == ElementType::Storage
+                                            && !slot.full
+                                            && accessible(slot)
+                                    })
+                            },
+                        )
+                    else {
+                        continue;
+                    };
+                    Some((barcode, home))
+                } else if accessible(row) {
+                    None
+                } else {
+                    continue;
+                };
+                if let Some((plan, recent)) = self
+                    .control
+                    .catalog
+                    .select_recall_plan(
+                        &self.control.serial,
+                        self.control.route,
+                        recall,
+                        RecallCandidate {
+                            drive,
+                            density,
+                            source: source.address,
+                            destination: row.address,
+                            loaded: loading,
+                            mounted: &mounted,
+                            other_drives: if allow_writer { &self.drives } else { &[] },
+                            allow_writer,
+                            kind,
+                        },
+                    )
+                    .await
+                    .map_err(catalog)?
+                {
+                    if kind == BlockedByMountLimit {
+                        empty_destination_blocked = true;
+                        break;
+                    }
+                    if !occupied || allow_writer {
+                        return Ok(Some(plan));
+                    }
+                    if least_recent
+                        .as_ref()
+                        .is_none_or(|(_, selected)| recent < *selected)
+                    {
+                        least_recent = Some((plan, recent));
+                    }
+                }
+            }
+            if let Some((plan, _)) = least_recent {
+                return Ok(Some(plan));
+            }
+        }
+        Ok(None)
+    }
+
+    fn run(self, open: Arc<OpenChanger>, inbox: mpsc::Receiver<ExecRequest>) {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let probe = std::thread::spawn({
+            let stop = stop.clone();
+            let open = open.clone();
+            let events = self.events.clone();
+            let control = self.control.clone();
+            move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok();
+                let mut next_placement_check = Instant::now();
+                let mut last_placement = None;
+                while !stop.load(Ordering::Acquire) {
+                    let eligible = open().is_ok();
+                    if events
+                        .send(NodeInput::Exec(ExecEvent::Capability {
+                            // Like the gateway, advertise one eligibility slot.
+                            // The runtime itself owns zero data drives.
+                            drives: usize::from(eligible),
+                            eligible,
+                        }))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if let Some(runtime) = &runtime
+                        && Instant::now() >= next_placement_check
+                    {
+                        next_placement_check = Instant::now() + Duration::from_secs(1);
+                        let pair = runtime.block_on(async {
+                            tokio::time::timeout(
+                                Duration::from_millis(250),
+                                control
+                                    .catalog
+                                    .reclaim_drive_placement(&control.serial, control.route),
+                            )
+                            .await
+                        });
+                        if let Ok(Ok(pair)) = pair
+                            && pair != last_placement
+                        {
+                            last_placement = pair.clone();
+                            if events
+                                .send(NodeInput::Exec(ExecEvent::ReclaimPlacement(pair)))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    std::thread::park_timeout(Duration::from_millis(250));
+                }
+            }
+        });
+        let mut permission: Option<Arc<Permission>> = None;
+        let mut active: Option<Active> = None;
+        let mut last_release_check = Instant::now();
+        let shutdown = loop {
+            if last_release_check.elapsed() >= Duration::from_secs(1) {
+                last_release_check = Instant::now();
+                let held = active
+                    .as_ref()
+                    .zip(permission.as_deref())
+                    .and_then(|(a, permit)| {
+                        permit
+                            .allows(a.claim.round, Phase::Serving)
+                            .then_some((a.claim, &a.device as &dyn ScsiTransport))
+                    });
+                match runtime.block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(2),
+                        super::device_handoff::poll_release(
+                            &self.control,
+                            &self.control.serial,
+                            held,
+                            open.as_ref(),
+                        ),
+                    )
+                    .await
+                }) {
+                    Ok(Ok(true)) => {
+                        if let Some((a, permit)) = active.take().zip(permission.as_deref()) {
+                            permit.close(a.claim.round);
+                            self.event(ExecEvent::Lost {
+                                round: a.claim.round,
+                                reason: "机械手已确认交还".into(),
+                            });
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        log::debug!("带库 {} 机械手交还等待核验：{error}", self.control.serial)
+                    }
+                    _ => {}
+                }
+            }
+            match inbox.recv_timeout(Duration::from_millis(250)) {
+                Ok(ExecRequest::AttachPermission { permission: permit })
+                    if permission.is_none() =>
+                {
+                    permission = Some(permit)
+                }
+                Ok(ExecRequest::Takeover { round }) => {
+                    if active.as_ref().is_some_and(|a| a.claim.round >= round) {
+                        continue;
+                    }
+                    let Some(permit) = permission.as_ref() else {
+                        continue;
+                    };
+                    active = None;
+                    match runtime.block_on(self.fence(round, permit, open.as_ref())) {
+                        Ok(changer) => {
+                            active = Some(changer);
+                            self.event(ExecEvent::Fenced { round });
+                        }
+                        Err(error) => {
+                            permit.close(round);
+                            self.event(ExecEvent::FenceFailed {
+                                round,
+                                reason: error.to_string(),
+                            });
+                        }
+                    }
+                }
+                Ok(ExecRequest::Recover { round }) => {
+                    if let (Some(a), Some(permit)) = (
+                        active.as_mut().filter(|a| a.claim.round == round),
+                        permission.as_ref(),
+                    ) {
+                        match runtime.block_on(self.recover(a, permit)) {
+                            Ok(()) => self.event(ExecEvent::Serving {
+                                round,
+                                summary: "机械手 PR 已核验".into(),
+                            }),
+                            Err(error) => {
+                                active = None;
+                                permit.close(round);
+                                self.event(ExecEvent::Lost {
+                                    round,
+                                    reason: error.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+                Ok(ExecRequest::Stop { round, .. }) => {
+                    if active
+                        .as_ref()
+                        .is_some_and(|a| round.is_none_or(|r| r == a.claim.round))
+                        && let (Some(a), Some(permit)) = (active.take(), permission.as_ref())
+                    {
+                        permit.close(a.claim.round);
+                    }
+                }
+                Ok(ExecRequest::Shutdown { done }) => break done,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let (Some(a), Some(permit)) = (active.as_mut(), permission.as_deref())
+                        && permit.allows(a.claim.round, Phase::Serving)
+                        && let Err(error) = runtime.block_on(self.tick(a, permit))
+                    {
+                        if reservation::ownership_lost(&error) {
+                            let round = a.claim.round;
+                            active = None;
+                            permit.close(round);
+                            self.event(ExecEvent::Lost {
+                                round,
+                                reason: error.to_string(),
+                            });
+                        } else {
+                            log::warn!("带库 {} 机械手检查未完成：{error}", self.control.serial);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        };
+        if let (Some(a), Some(permit)) = (active.take(), permission.as_deref()) {
+            permit.close(a.claim.round);
+        }
+        stop.store(true, Ordering::Release);
+        probe.thread().unpark();
+        let _ = probe.join();
+        if let Some(done) = shutdown {
+            let _ = done.send(());
+        }
+    }
+}
+
+fn accessible(row: &ElementStatus) -> bool {
+    row.accessible == Some(true) && !row.exception && !row.disabled
+}
+
+fn unique_cartridge<'a>(
+    inventory: &'a [ElementStatus],
+    barcode: &str,
+) -> Option<&'a ElementStatus> {
+    let mut rows = inventory
+        .iter()
+        .filter(|r| r.full && r.volume_tag.as_deref() == Some(barcode));
+    let row = rows.next()?;
+    rows.next().is_none().then_some(row)
+}
+
+fn unique_drive<'a>(inventory: &'a [ElementStatus], serial: &str) -> Option<&'a ElementStatus> {
+    let mut rows = inventory
+        .iter()
+        .filter(|r| r.drive_serial() == Some(serial));
+    let row = rows.next()?;
+    rows.next().is_none().then_some(row)
+}
+
+fn matches_inventory(
+    inventory: &[ElementStatus],
+    recall: &DriveRecall,
+    plan: &RecallPlan,
+    moved: bool,
+) -> bool {
+    let source = inventory
+        .iter()
+        .find(|row| row.address == plan.source && row.element_type == ElementType::Storage);
+    let destination =
+        unique_drive(inventory, &plan.drive).filter(|row| row.address == plan.destination);
+    let loaded_address = if moved { plan.destination } else { plan.source };
+    source.is_some_and(|r| accessible(r) && r.full != moved)
+        && destination.is_some_and(|r| {
+            !r.exception
+                && !r.disabled
+                && (moved || accessible(r))
+                && r.full == moved
+                && (!moved || r.source_address.is_none_or(|home| home == plan.source))
+        })
+        && unique_cartridge(inventory, &recall.barcode).is_some_and(|r| r.address == loaded_address)
+}
+
+fn matches_eviction(inventory: &[ElementStatus], plan: &RecallPlan, returned: bool) -> bool {
+    let Some(old) = &plan.eviction else {
+        return false;
+    };
+    let home = inventory
+        .iter()
+        .find(|r| r.address == old.home && r.element_type == ElementType::Storage);
+    let drive = unique_drive(inventory, &plan.drive).filter(|row| row.address == plan.destination);
+    let loaded_address = if returned { old.home } else { plan.destination };
+    home.is_some_and(|r| accessible(r) && r.full == returned)
+        && drive.is_some_and(|r| accessible(r) && r.full != returned)
+        && unique_cartridge(inventory, &old.barcode).is_some_and(|r| r.address == loaded_address)
+}

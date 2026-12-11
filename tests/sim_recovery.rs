@@ -3,29 +3,18 @@
 use std::io::Cursor;
 
 use tape_rs::error::TapeError;
-use tape_rs::ltfs::mkltfs::{MkltfsOptions, mkltfs};
 use tape_rs::ltfs::recovery::{RecoveryBudget, TailKind};
 use tape_rs::ltfs::volume::LtfsVolume;
 use tape_rs::scsi::cdb::opcode;
-use tape_rs::scsi::sim::{
-    Fault, FaultAction, LogicalObject, SimCartridge, SimLibrary, SimTransport,
-};
+use tape_rs::scsi::sim::{Fault, FaultAction, LogicalObject, SimLibrary, SimTransport};
+
+#[path = "support/formatted_tape.rs"]
+mod formatted_tape;
 
 const BARCODE: &str = "REC001L8";
 
 fn setup() -> (SimLibrary, SimTransport) {
-    let lib = SimLibrary::new(1, 2, 1);
-    lib.insert_cartridge(SimCartridge::blank(BARCODE, 64 << 20), 0)
-        .unwrap();
-    lib.load_into_drive(BARCODE, 0).unwrap();
-    let dev = lib.drive(0);
-    let opts = MkltfsOptions {
-        volume_id: "REC001".into(),
-        block_size: 64 * 1024,
-        ..Default::default()
-    };
-    mkltfs(&dev, &opts).unwrap();
-    (lib, dev)
+    formatted_tape::formatted_tape(BARCODE, 2, "REC001", 64 * 1024)
 }
 
 fn payload(len: usize, seed: u8) -> Vec<u8> {

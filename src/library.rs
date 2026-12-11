@@ -15,7 +15,7 @@ use crate::ltfs::index::{LtfsIndex, MetadataChange};
 use crate::ltfs::volume::{LtfsVolume, VolumeSession};
 use crate::scsi::inquiry::read_unit_serial;
 use crate::scsi::reservation::{self, FenceOutcome, ReservationKey};
-use crate::scsi::transport::TapeTransport;
+use crate::scsi::transport::ScsiTransport;
 use crate::tape::commands::TapeDrive;
 
 mod admin;
@@ -107,7 +107,7 @@ pub struct Library<C, D> {
     _lock: nix::fcntl::Flock<std::fs::File>,
 }
 
-impl<C: TapeTransport, D: TapeTransport> Library<C, D> {
+impl<C: ScsiTransport, D: ScsiTransport> Library<C, D> {
     /// 打开资源库，仅查询设备身份/库存；不抢占、装带或写介质。
     pub fn open(
         changer: C,
@@ -461,7 +461,7 @@ impl<C: TapeTransport, D: TapeTransport> Library<C, D> {
         };
         Ok(Some(store.finish(id, state, message, None)?.to_json()))
     }
-    fn fence(&self, dev: &dyn TapeTransport) -> Result<()> {
+    fn fence(&self, dev: &dyn ScsiTransport) -> Result<()> {
         match reservation::fence(dev, self.key)? {
             FenceOutcome::Fenced { .. } => Ok(()),
             other => Err(refuse(format!("未取得设备独占资格: {other:?}"))),
@@ -874,7 +874,7 @@ fn file_stat(
         }),
     }
 }
-impl<C: TapeTransport + Send, D: TapeTransport + Send> crate::tapefs::Backend
+impl<C: ScsiTransport + Send, D: ScsiTransport + Send> crate::tapefs::Backend
     for LibraryBackend<C, D>
 {
     fn stat(&self, path: &str) -> crate::tapefs::Res<Option<crate::client::PathStat>> {

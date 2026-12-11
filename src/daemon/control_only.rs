@@ -534,7 +534,7 @@ impl BoundDirectoryAudit {
         }
         Ok(audit)
     }
-    pub(crate) fn verify_control_status(&self, status: &super::node::NodeStatus) -> Result<()> {
+    pub(crate) fn verify_control_status(&self, status: &super::node::RaftNodeStatus) -> Result<()> {
         let committed = lineage::verify(&self.binding, &self.config)?;
         let control = committed
             .controls

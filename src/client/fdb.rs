@@ -1,6 +1,4 @@
-//! FDB uploads preserve one target and original payload in a durable directory.
-//! An uncertain PUT is resolved by operation identity, never by path contents
-//! and never by preparing another upload or silently changing its tape.
+//! 原生目录 HTTP 客户端。目录、节点与上传操作共用有界请求传输。
 use super::*;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use std::fs::{self, File, OpenOptions};
@@ -16,7 +14,7 @@ mod listing;
 mod logical_libraries;
 pub mod management;
 mod notifications;
-pub use management::PreparedManagement;
+pub use management::PreparedManagementRequest;
 mod nodes;
 mod receipts;
 pub use nodes::{NodeCondition, NodeJournal, PreparedNodeMutation};
@@ -42,7 +40,9 @@ fn valid_management_barcode(barcode: &str) -> bool {
 }
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
+use transport::{Connection, connection_error, retry_delay};
 mod queries;
+mod transport;
 
 fn valid_logical_library(value: &str) -> bool {
     Uuid::parse_str(value).is_ok_and(|id| !id.is_nil() && id.to_string() == value)
@@ -257,216 +257,6 @@ pub struct FdbClient {
     logical_library: Option<String>,
 }
 
-// Each attempt owns and closes its connection, including timeout/error paths.
-struct Connection(tokio::task::JoinHandle<()>);
-impl Drop for Connection {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-fn connection_error(error: impl std::fmt::Display) -> ClientError {
-    ClientError::NoLeader(format!("FDB 管理连接暂不可用：{error}"))
-}
-fn retry_delay(attempt: u32) -> Duration {
-    Duration::from_millis((100_u64 << attempt.min(5)) + u64::from(Uuid::new_v4().as_bytes()[0]))
-}
-
-impl FdbClient {
-    pub fn new<S: Into<String>>(endpoints: impl IntoIterator<Item = S>) -> Result<Self> {
-        let transport = Client::new(endpoints);
-        if transport.endpoints.is_empty()
-            || transport.endpoints.iter().any(|address| {
-                address
-                    .parse::<hyper::http::uri::Authority>()
-                    .ok()
-                    .is_none_or(|a| a.port_u16().is_none())
-                    || !address.contains(':')
-                    || address.contains('@')
-                    || address.chars().any(char::is_whitespace)
-            })
-        {
-            return Err(invalid("FDB 节点地址须为不带路径的 host:port"));
-        }
-        Ok(Self {
-            transport,
-            logical_library: None,
-        })
-    }
-
-    /// Select the owning logical library for native file metadata, reads and new uploads.
-    pub fn with_logical_library(mut self, logical: Uuid) -> Result<Self> {
-        if logical.is_nil() {
-            return Err(invalid("逻辑带库 UUID 不能为零"));
-        }
-        self.logical_library = Some(logical.to_string());
-        Ok(self)
-    }
-
-    pub(crate) fn file_logical_scope(&self) -> Option<&str> {
-        self.logical_library.as_deref()
-    }
-
-    pub fn with_timeouts(mut self, retry: Duration, io: Duration) -> Self {
-        self.transport.retry_for = retry;
-        self.transport.io_timeout = io;
-        self
-    }
-    fn retry_request(
-        &self,
-        method: &str,
-        route: &str,
-        body: Option<&[u8]>,
-        headers: &[(&str, &str)],
-    ) -> Result<Response> {
-        let mut scoped_headers;
-        let headers = if let Some(logical) = self.file_logical_scope()
-            && route.starts_with("/v1/fdb/")
-            && !headers
-                .iter()
-                .any(|(name, _)| *name == "x-tapers-logical-library")
-        {
-            scoped_headers = headers.to_vec();
-            scoped_headers.push(("x-tapers-logical-library", logical));
-            &scoped_headers
-        } else {
-            headers
-        };
-        // Node requests carry bounded LTFS attributes, unlike small control
-        // requests. Keep their existing 8 MiB wire budget end to end.
-        let maximum =
-            if route.starts_with("/v1/fdb/nodes/") || route.starts_with("/v1/fdb/renames/") {
-                8 << 20
-            } else if route
-                .strip_prefix("/libraries/")
-                .and_then(|path| path.split_once('/'))
-                .and_then(|(_, path)| path.strip_prefix("admin/logical-libraries"))
-                .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
-            {
-                crate::logical_library::MAX_REQUEST_BYTES
-            } else {
-                16 * 1024
-            };
-        if body.is_some_and(|v| v.len() > maximum) {
-            return Err(invalid("FDB 请求体超过对应接口上限"));
-        }
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        // Zero disables retries, but still permits one bounded RPC attempt.
-        let single_attempt = self.transport.retry_for.is_zero();
-        let deadline = Instant::now()
-            + if single_attempt {
-                self.transport.io_timeout
-            } else {
-                self.transport.retry_for
-            };
-        let mut attempt = 0;
-        loop {
-            for endpoint in &self.transport.endpoints {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(connection_error("重试预算已耗尽"));
-                }
-                let result = rt.block_on(async {
-                    tokio::time::timeout(
-                        remaining.min(self.transport.io_timeout),
-                        rpc_once(endpoint, method, route, body, headers),
-                    )
-                    .await
-                });
-                match result {
-                    Ok(Ok(response)) if !matches!(response.status, 429 | 503 | 504) => {
-                        return Ok(response);
-                    }
-                    Ok(Err(error)) if !matches!(error, ClientError::NoLeader(_)) => {
-                        return Err(error);
-                    }
-                    _ => {}
-                }
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if single_attempt || remaining.is_zero() {
-                return Err(connection_error("重试预算已耗尽"));
-            }
-            std::thread::sleep(retry_delay(attempt).min(remaining));
-            attempt = attempt.saturating_add(1);
-        }
-    }
-}
-async fn rpc_once(
-    endpoint: &str,
-    method: &str,
-    path: &str,
-    body: Option<&[u8]>,
-    headers: &[(&str, &str)],
-) -> Result<Response> {
-    let socket = tokio::time::timeout(
-        Duration::from_secs(3),
-        tokio::net::TcpStream::connect(endpoint),
-    )
-    .await
-    .map_err(connection_error)?
-    .map_err(connection_error)?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
-        .await
-        .map_err(connection_error)?;
-    let _connection = Connection(tokio::spawn(async move {
-        let _ = connection.await;
-    }));
-    let mut request = hyper::Request::builder()
-        .method(method)
-        .uri(path)
-        .header("host", endpoint);
-    for (name, value) in headers {
-        request = request.header(*name, *value);
-    }
-    let request = request
-        .body(http_body_util::Full::new(bytes::Bytes::copy_from_slice(
-            body.unwrap_or_default(),
-        )))
-        .map_err(|_| invalid("FDB 管理请求无效"))?;
-    let response = sender
-        .send_request(request)
-        .await
-        .map_err(connection_error)?;
-    let status = response.status().as_u16();
-    if matches!(status, 429 | 503 | 504) {
-        return Ok(Response {
-            status,
-            body: Vec::new(),
-        });
-    }
-    let limit = if path.starts_with("/v1/fdb/attributes/") {
-        64 << 20
-    } else if path.starts_with("/v1/fdb/nodes/") || path.starts_with("/v1/fdb/renames/") {
-        (8 << 20) + 4096
-    } else {
-        2 << 20
-    };
-    if response
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .is_some_and(|v| v > limit as u64)
-    {
-        return Err(ClientError::Verification("FDB 响应超过对应接口上限".into()));
-    }
-    let mut incoming = response.into_body();
-    let mut bytes = Vec::new();
-    while let Some(frame) = incoming.frame().await {
-        if let Ok(data) = frame.map_err(connection_error)?.into_data() {
-            if data.len() > limit - bytes.len() {
-                return Err(ClientError::Verification("FDB 响应超过对应接口上限".into()));
-            }
-            bytes.extend_from_slice(&data);
-        }
-    }
-    Ok(Response {
-        status,
-        body: bytes,
-    })
-}
 fn rejected(response: Response) -> ClientError {
     ClientError::Rejected {
         status: response.status,

@@ -61,7 +61,8 @@ impl ManagedCatalog {
         logical_libraries::require_business_pool_at(&tr, namespace, serial, spec.pool_id).await?;
         logical_libraries::require_pool_inventory_ready_at(&tr, namespace, serial, spec.pool_id)
             .await?;
-        control::node_tasks::require_pool_writable_in(&tr, namespace, spec.pool_id, true).await?;
+        control::fs_node_tasks::require_pool_writable_in(&tr, namespace, spec.pool_id, true)
+            .await?;
         if let Some(barcode) = barcode {
             let assignment = Self::verified_assignment(&tr, serial, barcode)
                 .await?
@@ -87,7 +88,7 @@ impl ManagedCatalog {
         control::validate_physical_serial(serial)?;
         let tr = self.db.create_trx()?;
         let namespace =
-            drive_write_owner::require_for_barcode(&tr, serial, route, owner_epoch, barcode)
+            volume_write_binding::require_for_barcode(&tr, serial, route, owner_epoch, barcode)
                 .await?;
         logical_libraries::require_business_pool_at(&tr, namespace, serial, spec.pool_id).await?;
         require_upload_pool_at(&tr, namespace, owner_epoch, spec).await?;
@@ -103,13 +104,18 @@ async fn require_upload_pool_at(
     owner: u64,
     spec: &ActiveUploadSpec,
 ) -> Result<()> {
-    let drive_scoped = drive_write_owner::is_drive_epoch(owner);
+    let drive_scoped = volume_write_binding::is_drive_epoch(owner);
     if control::replicated_pools::archive::authorize_spec(tr, ns, spec).await? {
-        control::node_tasks::require_pool_mutation_barriers_in(tr, ns, spec.pool_id, drive_scoped)
-            .await?;
+        control::fs_node_tasks::require_pool_mutation_barriers_in(
+            tr,
+            ns,
+            spec.pool_id,
+            drive_scoped,
+        )
+        .await?;
         control::reclaim::require_pool_write_at(tr, ns, spec.pool_id).await
     } else {
-        control::node_tasks::require_pool_writable_in(tr, ns, spec.pool_id, drive_scoped).await
+        control::fs_node_tasks::require_pool_writable_in(tr, ns, spec.pool_id, drive_scoped).await
     }
 }
 
@@ -154,7 +160,7 @@ pub(super) async fn prepare_upload_at(
     // Drive-scoped preflight can queue a complete request behind the current
     // batch. Its actor fixes the generation when the original intent enters
     // the media kernel and the reservation transaction verifies it again.
-    if !drive_write_owner::is_drive_epoch(owner_epoch)
+    if !volume_write_binding::is_drive_epoch(owner_epoch)
         && (!reservation::volume_reservations_empty(tr, volume, generation).await?
             || !active_batch::unsealed_or_absent_for_recovery(tr, volume, generation).await?)
     {

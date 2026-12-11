@@ -260,7 +260,7 @@ impl ManagementRequestFile {
         }
         let expected = match &self.input {
             ManagementIntent::Native { change } => {
-                native::PreparedManagement::parse(self.request.clone())?;
+                requests::PreparedManagementRequest::parse(self.request.clone())?;
                 if &self.request["change"] != change
                     || self.request["library"] != self.library
                     || self.request["namespace"] != self.namespace
@@ -537,8 +537,8 @@ impl FdbClient {
         let value = self.metadata_page(library, namespace, "tasks", None, after)?;
         for record in value["items"].as_array().expect("validated page") {
             scope(record, library, namespace)?;
-            let request = PreparedManagement::parse(record["request"].clone())?;
-            native::verify_task_for_request(request.value(), record)?;
+            let request = PreparedManagementRequest::parse(record["request"].clone())?;
+            requests::verify_task_for_request(request.value(), record)?;
         }
         Ok(value)
     }
@@ -1027,7 +1027,7 @@ pub(super) fn check_pool(p: &Value, library: &str) -> Result<()> {
 }
 
 fn check_task(task: &Value, p: &ManagementRequestFile) -> Result<()> {
-    native::verify_task_for_request(&p.request, task)
+    requests::verify_task_for_request(&p.request, task)
 }
 
 impl FdbClient {
@@ -1078,8 +1078,8 @@ impl FdbClient {
             {
                 return Err(ClientError::Verification("任务回执与完整任务号不符".into()));
             }
-            let request = PreparedManagement::parse(value["request"].clone())?;
-            native::verify_task_for_request(request.value(), &value)
+            let request = PreparedManagementRequest::parse(value["request"].clone())?;
+            requests::verify_task_for_request(request.value(), &value)
         })();
         verify.map_err(|error| {
             if cancel {
@@ -1497,6 +1497,5 @@ mod tests {
     }
 }
 
-#[path = "management_native.rs"]
-mod native;
-pub use native::PreparedManagement;
+mod requests;
+pub use requests::PreparedManagementRequest;

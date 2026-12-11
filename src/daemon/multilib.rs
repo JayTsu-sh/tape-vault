@@ -19,11 +19,11 @@ use slog::Drain;
 use super::coordinator::{Coordinator, placement};
 use super::directory::Directory;
 use super::executor::{DeviceProvider, ExecEvent, ExecRequest};
-use super::files::FileService;
+use super::file_service::FileService;
 use super::net::{AdminReply, DirectoryFetch, Network, NodeInput};
 use super::node::{CoordinationConfig, NodeConfig, SharedStatus, on_ready, publish_status};
+use super::raft_store::RaftStore;
 use super::state::{Applied, Command, ControlSnapshot, ControlState};
-use super::store::RaftStore;
 use crate::error::{Result, TapeError};
 
 pub const GATEWAY: &str = "@gateway";
@@ -184,7 +184,7 @@ impl LibrariesConfig {
             .resolve_library(serial)
             .ok_or_else(|| invalid("未配置驱动器读取带库"))?;
         for drive in &library.drive_serials {
-            super::drive_read::scope(serial, drive)?;
+            super::drive::scope(serial, drive)?;
         }
         self.read_drive_libraries.insert(serial.into());
         Ok(self)
@@ -761,7 +761,7 @@ impl ClusterState {
                 .filter(|l| config.uses_loaded_drive_readers(&l.changer_serial))
             {
                 for drive in &library.drive_serials {
-                    let scope = super::drive_read::scope(&library.changer_serial, drive)
+                    let scope = super::drive::scope(&library.changer_serial, drive)
                         .expect("已验证驱动器作用域");
                     controls.insert(scope, ControlState::default());
                 }
@@ -922,7 +922,7 @@ impl ClusterState {
                     .drive_serials
                     .iter()
                     .map(|drive| {
-                        super::drive_read::scope(&library.changer_serial, drive)
+                        super::drive::scope(&library.changer_serial, drive)
                             .expect("已验证驱动器作用域")
                     })
                     .collect::<Vec<_>>();
@@ -1407,8 +1407,8 @@ pub fn run(
                         reclaim_placements.insert(
                             scope.clone(),
                             (
-                                super::drive_read::scope(&scope, &source)?,
-                                super::drive_read::scope(&scope, &destination)?,
+                                super::drive::scope(&scope, &source)?,
+                                super::drive::scope(&scope, &destination)?,
                             ),
                         );
                     } else {
@@ -1917,10 +1917,10 @@ fn install_bundle(
 
 #[cfg(test)]
 mod tests {
-    use super::super::node::NodeStatus;
-    use super::super::state::FileRec;
-    use super::super::store::SnapshotPolicy;
+    use super::super::node::RaftNodeStatus;
+    use super::super::raft_store::SnapshotPolicy;
     use super::*;
+    use crate::ltfs::index_projection::VolumePathRecord;
     use std::sync::Mutex;
     fn config() -> LibrariesConfig {
         LibrariesConfig::parse(&json!({"default_library":"a","libraries":[{"changer_serial":"b","drive_serials":["db"]},{"changer_serial":"a","drive_serials":["da"]}]})).unwrap()
@@ -1934,7 +1934,10 @@ mod tests {
         root: &Path,
         commands: &[Vec<u8>],
         applied: u64,
-    ) -> (RaftStore, RawNode<super::super::store::ControlStorage>) {
+    ) -> (
+        RaftStore,
+        RawNode<super::super::raft_store::RaftStorageView>,
+    ) {
         std::fs::create_dir_all(root).unwrap();
         let mut store = RaftStore::open(&root.join("raft.db"), &[1, 2, 3]).unwrap();
         let entries: Vec<_> = commands
@@ -2086,7 +2089,7 @@ mod tests {
                     generation: 1,
                     part: 0,
                     files: (0..4097)
-                        .map(|i| FileRec {
+                        .map(|i| VolumePathRecord {
                             path: format!("/{i}"),
                             length: 1,
                             sha256: String::new(),
@@ -2274,8 +2277,8 @@ mod tests {
 
         let split = legacy.with_drive_recalls("B").unwrap();
         let (mut restored, source, index) = ClusterState::restore(&split, &snapshot).unwrap();
-        let first = super::super::drive_read::scope("B", "D1").unwrap();
-        let second = super::super::drive_read::scope("B", "D2").unwrap();
+        let first = super::super::drive::scope("B", "D1").unwrap();
+        let second = super::super::drive::scope("B", "D2").unwrap();
         assert_eq!((source, index), (2, 5999));
         assert_eq!(restored.controls["B"].applied_index, 5998);
         assert_eq!(restored.controls[GATEWAY].applied_index, 5997);
@@ -2921,7 +2924,7 @@ mod tests {
                 drives: 1,
                 directory_file: None,
                 exec,
-                status: Arc::new(Mutex::new(NodeStatus::default())),
+                status: Arc::new(Mutex::new(RaftNodeStatus::default())),
             });
         }
         let (completed, result) = mpsc::channel();
@@ -3008,7 +3011,7 @@ mod tests {
             drives: 1,
             directory_file: Some(path.clone()),
             exec,
-            status: Arc::new(Mutex::new(NodeStatus::default())),
+            status: Arc::new(Mutex::new(RaftNodeStatus::default())),
         };
         let cfg = NodeConfig {
             id: 1,
@@ -3171,7 +3174,7 @@ mod tests {
         );
         for part in 0..2 {
             let files = (0..3000)
-                .map(|n| FileRec {
+                .map(|n| VolumePathRecord {
                     path: format!("/{part}/{n}"),
                     length: 1,
                     sha256: String::new(),
@@ -3415,7 +3418,7 @@ mod tests {
                 )
                 .unwrap();
             if id == "a" {
-                use super::super::state::FileRec;
+                use crate::ltfs::index_projection::VolumePathRecord;
                 directory
                     .apply(
                         2,
@@ -3433,7 +3436,7 @@ mod tests {
                             barcode: "same-tape".into(),
                             generation: 1,
                             part: 0,
-                            files: vec![FileRec {
+                            files: vec![VolumePathRecord {
                                 path: "/large-metadata".into(),
                                 length: 1,
                                 sha256: String::new(),

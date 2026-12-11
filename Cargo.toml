@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace]
-members = ["server", "fuse"]
-default-members = [".", "server", "fuse"]
+members = ["domain", "server", "fuse"]
+default-members = [".", "domain", "server", "fuse"]
 resolver = "3"
 
 [workspace.dependencies]
@@ -24,6 +24,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "fs", "io-util", 
 foundationdb = { version = "0.11", default-features = false, features = ["fdb-7_3", "embedded-fdb-include"] }
 
 [dependencies]
+tape-rs-domain = { path = "domain", version = "0.1.0" }
 nix.workspace = true
 clap.workspace = true
 thiserror = "2"

@@ -115,7 +115,7 @@ impl CommittedIndexConstruct {
 }
 
 pub struct LtfsVolume<'a> {
-    device: &'a dyn crate::scsi::transport::TapeTransport,
+    device: &'a dyn crate::scsi::transport::ScsiTransport,
     drive: TapeDrive<'a>,
     mam: Mam<'a>,
     label: LtfsLabel,
@@ -194,7 +194,7 @@ impl VolumeSession {
     #[cfg(feature = "fdb")]
     pub(crate) fn matches_device(
         &self,
-        device: &dyn crate::scsi::transport::TapeTransport,
+        device: &dyn crate::scsi::transport::ScsiTransport,
         key: crate::scsi::reservation::ReservationKey,
     ) -> bool {
         self.identity == device.identity()
@@ -209,7 +209,7 @@ impl VolumeSession {
 
     pub(crate) fn resume<'a>(
         self,
-        device: &'a dyn crate::scsi::transport::TapeTransport,
+        device: &'a dyn crate::scsi::transport::ScsiTransport,
         key: crate::scsi::reservation::ReservationKey,
     ) -> Result<LtfsVolume<'a>> {
         if self.identity != device.identity() || self.reservation_guard != Some(key) {
@@ -259,7 +259,7 @@ impl VolumeSession {
 impl ReadView {
     pub(crate) fn read_file_to_writer<W: Write>(
         &self,
-        device: &dyn crate::scsi::transport::TapeTransport,
+        device: &dyn crate::scsi::transport::ScsiTransport,
         path: &str,
         w: &mut W,
     ) -> Result<u64> {
@@ -276,7 +276,7 @@ impl ReadView {
 }
 
 fn read_index_file<W: Write>(
-    device: &dyn crate::scsi::transport::TapeTransport,
+    device: &dyn crate::scsi::transport::ScsiTransport,
     index: &LtfsIndex,
     block_size: u32,
     partitions: [char; 2],
@@ -321,7 +321,7 @@ fn read_index_file<W: Write>(
 
 #[cfg(feature = "fdb")]
 pub(crate) fn read_cached_file_to_writer<W: Write>(
-    device: &dyn crate::scsi::transport::TapeTransport,
+    device: &dyn crate::scsi::transport::ScsiTransport,
     label: &LtfsLabel,
     file: &crate::catalog::volume_extents::CachedFile,
     w: &mut W,
@@ -343,7 +343,7 @@ pub(crate) fn read_cached_file_to_writer<W: Write>(
 /// The first pass validates the full shape before any tape command is issued.
 #[cfg(feature = "fdb")]
 pub(crate) fn read_extent_plan_to_writer<W, I>(
-    device: &dyn crate::scsi::transport::TapeTransport,
+    device: &dyn crate::scsi::transport::ScsiTransport,
     label: &LtfsLabel,
     path: &str,
     length: u64,
@@ -367,7 +367,7 @@ where
 
 #[cfg(feature = "fdb")]
 pub(crate) fn read_extent_plan_sequential_to_writer<W, I>(
-    device: &dyn crate::scsi::transport::TapeTransport,
+    device: &dyn crate::scsi::transport::ScsiTransport,
     label: &LtfsLabel,
     path: &str,
     length: u64,
@@ -584,7 +584,7 @@ impl<'a> LtfsVolume<'a> {
     /// 挂载卷：读取双分区末索引并核验尾部及追加位置；一致 Full 使用正常挂载快速路径，
     /// 其他状态执行历史链核验。需要完整历史审计时用 `mount_with_budget`。
     /// 视图取 DP 末索引（可能比 IP 新）。尾部非完整时以只读挂载，不自动修复。
-    pub fn mount(device: &'a dyn crate::scsi::transport::TapeTransport) -> Result<Self> {
+    pub fn mount(device: &'a dyn crate::scsi::transport::ScsiTransport) -> Result<Self> {
         Self::mount_inner(device, None, &RecoveryBudget::default(), false, false)
     }
 
@@ -592,7 +592,7 @@ impl<'a> LtfsVolume<'a> {
     /// while the other reclaim drive is using its share of the index budget.
     #[cfg(feature = "fdb")]
     pub(crate) fn mount_for_reclaim_preflight(
-        device: &'a dyn crate::scsi::transport::TapeTransport,
+        device: &'a dyn crate::scsi::transport::ScsiTransport,
         label: LtfsLabel,
         head: CommittedIndexConstruct,
         dp_eod: u64,
@@ -607,14 +607,14 @@ impl<'a> LtfsVolume<'a> {
 
     /// 使用指定搜索预算执行完整历史链核验（不走正常挂载的 Full 快速路径）。
     pub fn mount_with_budget(
-        device: &'a dyn crate::scsi::transport::TapeTransport,
+        device: &'a dyn crate::scsi::transport::ScsiTransport,
         budget: &RecoveryBudget,
     ) -> Result<Self> {
         Self::mount_inner(device, None, budget, true, false)
     }
 
     fn mount_inner(
-        device: &'a dyn crate::scsi::transport::TapeTransport,
+        device: &'a dyn crate::scsi::transport::ScsiTransport,
         preflight: Option<(LtfsLabel, CommittedIndexConstruct, u64)>,
         budget: &RecoveryBudget,
         verify_history: bool,
@@ -2505,7 +2505,7 @@ pub enum FormatProbe {
 }
 
 /// 只读探测：定位到带首读一块。不写任何东西。
-pub fn probe_format(device: &dyn crate::scsi::transport::TapeTransport) -> Result<FormatProbe> {
+pub fn probe_format(device: &dyn crate::scsi::transport::ScsiTransport) -> Result<FormatProbe> {
     let drive = TapeDrive::new(device);
     drive.locate(0, VOL1_BLOCK, true)?;
     let mut buf = vec![0u8; DEFAULT_BLOCK_SIZE as usize];
@@ -2698,7 +2698,7 @@ fn ensure_dir<'d>(
 
 /// Read only the P0 LTFS label without parsing an index or materializing a
 /// directory tree. The caller must hold the drive's execution authority.
-pub fn read_label_only(device: &dyn crate::scsi::transport::TapeTransport) -> Result<LtfsLabel> {
+pub fn read_label_only(device: &dyn crate::scsi::transport::ScsiTransport) -> Result<LtfsLabel> {
     let drive = TapeDrive::new(device);
     let label_bytes = read_single_block(&drive, 0, LABEL_BLOCK, /*max=*/ 64 * 1024)?;
     LtfsLabel::parse(&label_bytes)
@@ -2708,7 +2708,7 @@ pub fn read_label_only(device: &dyn crate::scsi::transport::TapeTransport) -> Re
 /// §8.1.2). This grants neither repair nor write permission.
 #[cfg(feature = "fdb")]
 pub(crate) fn read_label_pair(
-    device: &dyn crate::scsi::transport::TapeTransport,
+    device: &dyn crate::scsi::transport::ScsiTransport,
 ) -> Result<LtfsLabel> {
     let drive = TapeDrive::new(device);
     let first = read_label_only(device)?;

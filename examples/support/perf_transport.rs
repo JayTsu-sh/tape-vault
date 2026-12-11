@@ -7,7 +7,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use tape_rs::error::Result;
 use tape_rs::scsi::device::ScsiResult;
-use tape_rs::scsi::transport::TapeTransport;
+use tape_rs::scsi::transport::ScsiTransport;
 
 #[derive(Default)]
 struct CommandStats {
@@ -20,14 +20,14 @@ struct CommandStats {
 }
 
 pub struct MeasuredTransport<'a> {
-    inner: &'a dyn TapeTransport,
+    inner: &'a dyn ScsiTransport,
     stats: RefCell<BTreeMap<String, CommandStats>>,
     enabled: bool,
     reports: RefCell<Vec<Value>>,
 }
 
 impl<'a> MeasuredTransport<'a> {
-    pub fn new(inner: &'a dyn TapeTransport, enabled: bool) -> Self {
+    pub fn new(inner: &'a dyn ScsiTransport, enabled: bool) -> Self {
         Self {
             inner,
             enabled,
@@ -118,7 +118,7 @@ impl<'a> MeasuredTransport<'a> {
     }
 }
 
-impl TapeTransport for MeasuredTransport<'_> {
+impl ScsiTransport for MeasuredTransport<'_> {
     fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult> {
         self.execute(cdb, "none", 0, || {
             self.inner.execute_no_data(cdb, timeout_ms)
@@ -160,7 +160,7 @@ mod tests {
         calls: RefCell<Vec<(Vec<u8>, Vec<u8>, u32)>>,
     }
 
-    impl TapeTransport for RecordingTransport {
+    impl ScsiTransport for RecordingTransport {
         fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
             self.calls
                 .borrow_mut()

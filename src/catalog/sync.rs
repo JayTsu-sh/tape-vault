@@ -14,7 +14,7 @@ use crate::error::Result;
 use crate::ltfs::index::FileNode;
 use crate::ltfs::mam::{ATTR_BARCODE, Mam, VolumeCapacity, read_volume_capacity};
 use crate::ltfs::volume::LtfsVolume;
-use crate::scsi::transport::TapeTransport;
+use crate::scsi::transport::ScsiTransport;
 
 use super::db::Catalog;
 
@@ -34,7 +34,7 @@ pub struct SyncStats {
 /// `barcode_override` 用于手工校正（老带条 MAM 没写或写错时）；`None` 则读 MAM 0x0806。
 pub fn sync_from_device(
     catalog: &mut Catalog,
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     barcode_override: Option<&str>,
 ) -> Result<SyncStats> {
     let vol = LtfsVolume::mount(device)?;
@@ -202,7 +202,7 @@ fn nonempty(s: &str) -> Option<&str> {
 }
 
 /// 从 MAM 0x0806 读 barcode，去掉 ASCII 空格填充。失败或空返回 `Ok(None)`。
-fn read_barcode(device: &dyn TapeTransport) -> Result<Option<String>> {
+fn read_barcode(device: &dyn ScsiTransport) -> Result<Option<String>> {
     let mam = Mam::new(device);
     let attr = match mam.read_attribute(ATTR_BARCODE)? {
         Some(a) => a,

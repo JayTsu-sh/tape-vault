@@ -1,0 +1,149 @@
+use super::*;
+use crate::managed_catalog::{LibraryHandoff, LibraryHandoffPhase};
+use uuid::Uuid;
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
+enum Change {
+    Release {},
+    Acquire { release: Uuid },
+}
+
+fn receipt(value: LibraryHandoff) -> Response {
+    let status = match value.phase {
+        LibraryHandoffPhase::Releasing | LibraryHandoffPhase::Acquiring => StatusCode::ACCEPTED,
+        _ => StatusCode::OK,
+    };
+    reply(status, json!(value))
+}
+
+pub(super) async fn status(
+    State(ctx): State<Arc<Context>>,
+    Path((serial, operation)): Path<(String, Uuid)>,
+    request: Request,
+) -> Response {
+    let route = match management::route(&ctx, &serial) {
+        Ok(route) => route,
+        Err(error) => return error,
+    };
+    if let Err(error) = management::header_scope(&request, route) {
+        return error;
+    }
+    match ctx
+        .catalog
+        .library_handoff(&serial, route, Some(operation))
+        .await
+    {
+        Ok(Some(value)) => reply(StatusCode::OK, json!(value)),
+        Ok(None) => reply(
+            StatusCode::NOT_FOUND,
+            json!({"error":"带库交还或加载请求不存在"}),
+        ),
+        Err(error) => catalog_error(error),
+    }
+}
+
+pub(super) async fn submit(
+    State(ctx): State<Arc<Context>>,
+    Path((serial, operation)): Path<(String, Uuid)>,
+    request: Request,
+) -> Response {
+    let route = match management::route(&ctx, &serial) {
+        Ok(route) => route,
+        Err(error) => return error,
+    };
+    if let Err(error) = management::header_scope(&request, route) {
+        return error;
+    }
+    if operation.is_nil() {
+        return invalid("操作 ID 不能为零");
+    }
+    let split = match ctx.catalog.drive_ha_devices(&serial, route).await {
+        Ok(devices) => devices.is_some(),
+        Err(error) => return catalog_error(error),
+    };
+    if ctx.upload_budget.is_none() || !split {
+        return reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error":"带库交还与加载需要逐驱动器 FDB writer"}),
+        );
+    }
+    let body = request.into_body();
+    let Ok(bytes) = axum::body::to_bytes(body, 1024).await else {
+        return invalid("交还或加载请求体过长");
+    };
+    let Ok(change) = serde_json::from_slice::<Change>(&bytes) else {
+        return invalid("请求必须是交还或加载 JSON 对象");
+    };
+    let release = match change {
+        Change::Release {} => None,
+        Change::Acquire { release } => Some(release),
+    };
+    if release.is_some_and(|id| id.is_nil() || id == operation) {
+        return invalid("加载须引用不同的有效交还回执 ID");
+    }
+    match ctx
+        .catalog
+        .library_handoff(&serial, route, Some(operation))
+        .await
+    {
+        Ok(Some(value)) if value.release == release => {
+            if value.phase != LibraryHandoffPhase::Blocked {
+                return receipt(value);
+            }
+        }
+        Ok(Some(_)) => return invalid("操作 ID 已由不同请求使用"),
+        Ok(None) => {}
+        Err(error) => return catalog_error(error),
+    }
+    let result = match release {
+        Some(release) => {
+            ctx.catalog
+                .begin_library_acquire(&serial, route, operation, release)
+                .await
+        }
+        None => {
+            ctx.catalog
+                .begin_drive_ha_release(&serial, route, operation)
+                .await
+        }
+    };
+    match result {
+        Ok(value) => receipt(value),
+        Err(error) => catalog_error_domain(error),
+    }
+}
+
+fn catalog_error_domain(error: CatalogError) -> Response {
+    match error.domain() {
+        CatalogError::Invalid(detail) => invalid(detail),
+        _ => catalog_error(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handoff_actions_require_explicit_valid_shapes() {
+        assert!(matches!(
+            serde_json::from_str::<Change>(r#"{"action":"release"}"#),
+            Ok(Change::Release {})
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Change>(
+                r#"{"action":"acquire","release":"11111111-1111-4111-8111-111111111111"}"#
+            ),
+            Ok(Change::Acquire { .. })
+        ));
+        for body in [
+            r#"{}"#,
+            r#"{"release":null}"#,
+            r#"{"action":"acquire"}"#,
+            r#"{"action":"release","release":null}"#,
+        ] {
+            assert!(serde_json::from_str::<Change>(body).is_err(), "{body}");
+        }
+    }
+}

@@ -156,7 +156,7 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
-                            if control::node_tasks::metadata_namespace(
+                            if control::fs_node_tasks::metadata_namespace(
                                 &tr,
                                 &input.library,
                                 route,

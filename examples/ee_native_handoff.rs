@@ -21,7 +21,7 @@ use tape_rs::scsi::cdb::opcode;
 use tape_rs::scsi::device::{ScsiDevice, ScsiResult};
 use tape_rs::scsi::inquiry::{read_unit_serial, standard_inquiry};
 use tape_rs::scsi::reservation::{self, FenceOutcome, ReservationKey};
-use tape_rs::scsi::transport::TapeTransport;
+use tape_rs::scsi::transport::ScsiTransport;
 use tape_rs::tape::commands::TapeDrive;
 use uuid::Uuid;
 
@@ -101,7 +101,7 @@ impl ProbeDevice {
     }
 }
 
-impl TapeTransport for ProbeDevice {
+impl ScsiTransport for ProbeDevice {
     fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult> {
         self.command(cdb, || self.device.execute_no_data(cdb, timeout_ms))
     }
@@ -138,7 +138,7 @@ fn event(file: &mut File, phase: &str, data: Value) -> Result<()> {
     Ok(())
 }
 
-fn require_no_pr(dev: &dyn TapeTransport) -> Result<()> {
+fn require_no_pr(dev: &dyn ScsiTransport) -> Result<()> {
     let status = reservation::read_status(dev)?;
     require(
         status.holder.is_none() && status.keys.is_empty(),
@@ -146,7 +146,7 @@ fn require_no_pr(dev: &dyn TapeTransport) -> Result<()> {
     )
 }
 
-fn acquire(dev: &dyn TapeTransport, key: ReservationKey) -> Result<()> {
+fn acquire(dev: &dyn ScsiTransport, key: ReservationKey) -> Result<()> {
     require_no_pr(dev)?;
     match reservation::fence(dev, key)? {
         FenceOutcome::Fenced { before, .. }
@@ -159,8 +159,8 @@ fn acquire(dev: &dyn TapeTransport, key: ReservationKey) -> Result<()> {
 }
 
 fn verify_both(
-    changer: &dyn TapeTransport,
-    drive: &dyn TapeTransport,
+    changer: &dyn ScsiTransport,
+    drive: &dyn ScsiTransport,
     key: ReservationKey,
 ) -> Result<()> {
     reservation::verify_holder(changer, key)?;

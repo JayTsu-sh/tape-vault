@@ -97,7 +97,7 @@ fn snapshot_preserves_unreleased_ownership_and_released_token_tombstones() {
 
 #[test]
 fn sqlite_snapshot_reopen_preserves_a_crashed_holders_record() {
-    use tape_rs::daemon::store::RaftStore;
+    use tape_rs::daemon::raft_store::RaftStore;
     let dir = std::env::temp_dir().join(format!("vip-snapshot-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("raft.db");

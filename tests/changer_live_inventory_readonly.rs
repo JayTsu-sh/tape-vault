@@ -11,7 +11,7 @@ use tape_rs::{
         device::{ScsiDevice, ScsiResult},
         inquiry::{fc_target_port, normalize_fc_target_port},
         reservation::{ReservationKey, read_status, verify_holder},
-        transport::TapeTransport,
+        transport::ScsiTransport,
     },
 };
 
@@ -27,7 +27,7 @@ struct ReadProbe<'a> {
     scope: ReplyScope,
     replies: Mutex<Vec<Value>>,
 }
-impl TapeTransport for ReadProbe<'_> {
+impl ScsiTransport for ReadProbe<'_> {
     fn identity(&self) -> &str {
         self.device.identity()
     }

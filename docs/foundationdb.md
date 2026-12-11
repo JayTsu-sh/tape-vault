@@ -805,7 +805,7 @@ ltfsctl -e <节点:7401> fdb rename cancel /var/lib/tape-client/rename-request
 
 ### FUSE rename 持久改名
 
-`tapefs::RenameState` 保存源与目标路径、完整两端条件以及同一原日志租约；`FdbBackend::mutate_rename` 返回包含源、两端父目录、原替换目标完整版本与目录标记的 `RenameOutcome`。规范条件先纯校验，再在已持有的日志根描述符下创建 `rename-UUID`；准备或登记响应不确定时保留原目录和独占租约，不根据旧路径重选请求。
+`tapefs::RenameState` 保存源与目标路径、完整两端条件以及同一原日志租约；`TapePoolBackend::mutate_rename` 返回包含源、两端父目录、原替换目标完整版本与目录标记的 `RenameOutcome`。规范条件先纯校验，再在已持有的日志根描述符下创建 `rename-UUID`；准备或登记响应不确定时保留原目录和独占租约，不根据旧路径重选请求。
 
 挂载恢复将上传、单节点和 rename 视为独立日志域。先逐项验证全部本地记录的库、namespace、池和原头/回执，再逐项恢复；任何错误作用域或损坏日志均阻止整次挂载，不先执行其他有效草稿。恢复沿用原 epoch、operation、时间与两端条件；源名字后来重建时仍只重取已完成原结果。日志根改名后继续使用原描述符，旧路径上的替代目录保持原样。
 

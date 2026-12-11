@@ -27,7 +27,7 @@ use crate::managed_catalog::{
     VerifiedExistingCopyLayout, VerifiedPhysicalPlan,
 };
 use crate::scsi::reservation::{ReservationKey, verify_holder};
-use crate::scsi::transport::TapeTransport;
+use crate::scsi::transport::ScsiTransport;
 use crate::tape::commands::TapeDrive;
 
 use super::permission::{Permission, Phase};
@@ -57,7 +57,7 @@ pub struct ActiveMediaRead {
 /// Reads can register derived range checksums after verifying the full body.
 pub struct ActiveMediaReader<'a> {
     pub catalog: &'a ManagedCatalog,
-    pub device: &'a dyn TapeTransport,
+    pub device: &'a dyn ScsiTransport,
     pub serial: &'a str,
     pub route: ActiveLibraryRoute,
     pub key: ReservationKey,
@@ -72,7 +72,7 @@ pub struct ActiveMediaReader<'a> {
 pub struct ReclaimDriveRead<'a> {
     pub(in crate::daemon) epoch: u64,
     pub(in crate::daemon) serial: &'a str,
-    pub(in crate::daemon) claim: crate::managed_catalog::DriveReadClaim,
+    pub(in crate::daemon) claim: crate::managed_catalog::DeviceClaim,
 }
 
 #[derive(Clone, Copy)]
@@ -234,7 +234,7 @@ impl ActiveMediaReader<'_> {
         let spec = reservation.spec();
         let path = format!("/{}{}", spec.pool(), file.path());
         let _activity = self.permission.begin_device_activity(self.key.round())?;
-        let checked = crate::daemon::executor::fdb_operation_guard::Guard::new(self.device, || {
+        let checked = crate::daemon::executor::operation_guard::Guard::new(self.device, || {
             futures_executor::block_on(
                 self.check_readable_for(ReadAuthority::Reclaim(reservation, spec.volume())),
             )
@@ -348,7 +348,7 @@ impl ActiveMediaReader<'_> {
             .ok_or_else(|| TapeError::Catalog("回收目的文件不存在".into()))?;
         let authority = ReadAuthority::Reclaim(reservation, current.copy().volume_id);
         let _activity = self.permission.begin_device_activity(self.key.round())?;
-        let checked = crate::daemon::executor::fdb_operation_guard::Guard::new(self.device, || {
+        let checked = crate::daemon::executor::operation_guard::Guard::new(self.device, || {
             futures_executor::block_on(self.check_readable_for(authority))
         });
         let reader = ActiveMediaReader {
@@ -475,7 +475,7 @@ impl ActiveMediaReader<'_> {
         }
         let authority = ReadAuthority::Reclaim(reservation, volume);
         let _activity = self.permission.begin_device_activity(self.key.round())?;
-        let checked = crate::daemon::executor::fdb_operation_guard::Guard::new(self.device, || {
+        let checked = crate::daemon::executor::operation_guard::Guard::new(self.device, || {
             futures_executor::block_on(self.check_readable_for(authority))
         });
         let reader = ActiveMediaReader {
@@ -642,7 +642,7 @@ impl ActiveMediaReader<'_> {
         spool: &Path,
     ) -> Result<ActiveIndexIdentity> {
         let authority = ReadAuthority::Reclaim(parent, destination.volume);
-        let checked = crate::daemon::executor::fdb_operation_guard::Guard::new(self.device, || {
+        let checked = crate::daemon::executor::operation_guard::Guard::new(self.device, || {
             futures_executor::block_on(self.check_readable_for(authority))
         });
         let reader = ActiveMediaReader {
@@ -878,7 +878,7 @@ impl ActiveMediaReader<'_> {
         spool_dir: &Path,
     ) -> Result<Option<ActiveMediaRead>> {
         let _activity = self.permission.begin_device_activity(self.key.round())?;
-        let checked = crate::daemon::executor::fdb_operation_guard::Guard::new(self.device, || {
+        let checked = crate::daemon::executor::operation_guard::Guard::new(self.device, || {
             futures_executor::block_on(self.check_readable_for(ReadAuthority::Reclaim(
                 reservation,
                 reservation.spec().volume(),

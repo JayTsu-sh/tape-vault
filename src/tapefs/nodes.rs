@@ -57,12 +57,7 @@ impl<B: Backend> TapeFs<B> {
         else {
             return Err(libc::ESTALE);
         };
-        if lock(&self.inodes)
-            .by_ino
-            .get(&ino)
-            .and_then(|r| r.fdb_identity)
-            != Some((namespace, inode))
-        {
+        if lock(&self.inodes).identity(ino) != Some((namespace, inode)) {
             return Err(libc::ESTALE);
         }
         Ok(())
@@ -70,17 +65,17 @@ impl<B: Backend> TapeFs<B> {
 
     // Caller holds namespace write lock. Parent versions may advance between
     // operations, but a re-created same-name parent must never replace this inode.
-    pub(super) fn fdb_node(
+    pub(super) fn mutate_managed_node(
         &self,
         path: &str,
         node: Option<(u64, FileVersion)>,
         change: Value,
     ) -> Res<Option<Attr>> {
         let cached = node.and_then(|(ino, _)| self.cached(ino));
-        self.fdb_node_cached(path, node, change, cached)
+        self.mutate_managed_node_with_cache(path, node, change, cached)
     }
 
-    pub(super) fn fdb_node_cached(
+    pub(super) fn mutate_managed_node_with_cache(
         &self,
         path: &str,
         node: Option<(u64, FileVersion)>,
@@ -89,9 +84,7 @@ impl<B: Backend> TapeFs<B> {
     ) -> Res<Option<Attr>> {
         let parent_path = parent_of(path);
         let parent_ino = lock(&self.inodes)
-            .by_path
-            .get(parent_path)
-            .copied()
+            .lookup_name(parent_path)
             .ok_or(libc::ESTALE)?;
         let parent = self
             .backend
@@ -152,8 +145,8 @@ impl<B: Backend> TapeFs<B> {
         let outcome = outcome?;
         if outcome.deleted {
             let mut inodes = lock(&self.inodes);
-            if inodes.by_path.get(&original.state.path).copied() == original.ino {
-                inodes.by_path.remove(&original.state.path);
+            if inodes.lookup_name(&original.state.path) == original.ino {
+                inodes.remove_name(&original.state.path);
             }
             if let Some(ino) = original.ino {
                 lock(&self.pending).remove(&ino);

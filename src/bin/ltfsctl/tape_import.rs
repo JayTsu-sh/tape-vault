@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use tape_rs::client::{
     Client,
-    fdb::{FdbClient, PreparedManagement},
+    fdb::{FdbClient, PreparedManagementRequest},
 };
 use uuid::Uuid;
 
@@ -49,7 +49,7 @@ pub fn run(
         let path = command
             .request
             .ok_or("导入须指定条码；恢复时使用 --request 原请求文件")?;
-        let request = PreparedManagement::load(&path)?;
+        let request = PreparedManagementRequest::load(&path)?;
         if request.value()["change"]["kind"] != "media-import" {
             return Err("该文件不是磁带导入请求".into());
         }

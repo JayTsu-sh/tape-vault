@@ -13,7 +13,7 @@ fn refused(detail: impl Into<String>) -> TapeError {
 
 /// Verify the exact original empty-volume format on both partitions. Ordinary mount reads only
 /// the IP label; that alone cannot certify a newly formatted two-partition volume.
-fn verify_labels(device: &dyn TapeTransport, expected: uuid::Uuid, barcode: &str) -> Result<()> {
+fn verify_labels(device: &dyn ScsiTransport, expected: uuid::Uuid, barcode: &str) -> Result<()> {
     use crate::ltfs::label::{
         LTFS_VERSION, LtfsLabel, PART_DATA, PART_INDEX, VOL1_IMPL_ID, Vol1Label,
     };
@@ -74,7 +74,7 @@ fn verify_labels(device: &dyn TapeTransport, expected: uuid::Uuid, barcode: &str
 }
 
 pub(in crate::daemon) fn initialize_empty(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     permission: &Permission,
     key: ReservationKey,
     expected: uuid::Uuid,
@@ -125,5 +125,4 @@ pub(in crate::daemon) fn initialize_empty(
 }
 
 #[cfg(test)]
-#[path = "initialize_tests.rs"]
 mod tests;

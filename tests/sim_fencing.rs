@@ -20,14 +20,14 @@ const NODE_B: u32 = 2;
 #[test]
 fn releasing_an_old_round_preserves_a_successor_on_the_same_initiator() {
     use tape_rs::scsi::device::ScsiResult;
-    use tape_rs::scsi::transport::TapeTransport;
+    use tape_rs::scsi::transport::ScsiTransport;
 
     struct SuccessorAfterRelease<'a> {
-        drive: &'a dyn TapeTransport,
+        drive: &'a dyn ScsiTransport,
         successor: ReservationKey,
     }
 
-    impl TapeTransport for SuccessorAfterRelease<'_> {
+    impl ScsiTransport for SuccessorAfterRelease<'_> {
         fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult, TapeError> {
             self.drive.execute_no_data(cdb, timeout_ms)
         }
@@ -94,7 +94,7 @@ fn setup() -> SimLibrary {
 }
 
 fn write_file(
-    dev: &dyn tape_rs::scsi::transport::TapeTransport,
+    dev: &dyn tape_rs::scsi::transport::ScsiTransport,
     key: ReservationKey,
     name: &str,
 ) -> Result<(), TapeError> {

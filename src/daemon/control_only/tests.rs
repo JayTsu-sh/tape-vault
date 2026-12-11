@@ -1,4 +1,4 @@
-use super::super::{files::FileService, http::HttpContext, node::NodeStatus};
+use super::super::{file_service::FileService, node::RaftNodeStatus, runtime::RuntimeContext};
 use super::*;
 use std::sync::Mutex;
 
@@ -29,7 +29,7 @@ impl Fixture {
         )
         .unwrap();
         let mut store =
-            super::super::store::RaftStore::open(&root.join("raft.db"), &[1, 2, 3]).unwrap();
+            super::super::raft_store::RaftStore::open(&root.join("raft.db"), &[1, 2, 3]).unwrap();
         let control = super::super::state::ControlState {
             applied_index: 72616,
             catalog_quiesce_index: Some(2058),
@@ -111,12 +111,12 @@ impl Fixture {
     fn files(&self) -> Arc<FileService> {
         FileService::control_only(Some(self.source.clone()))
     }
-    fn context(&self, files: Arc<FileService>) -> Arc<HttpContext> {
+    fn context(&self, files: Arc<FileService>) -> Arc<RuntimeContext> {
         let (exec, _) = std::sync::mpsc::channel();
         let (node, _) = std::sync::mpsc::channel();
-        Arc::new(HttpContext {
+        Arc::new(RuntimeContext {
             files,
-            status: Arc::new(Mutex::new(NodeStatus {
+            status: Arc::new(Mutex::new(RaftNodeStatus {
                 id: 1,
                 term: 2,
                 leader: 1,
@@ -290,7 +290,7 @@ fn control_only_http_is_a_local_allowlist_and_barrier_uses_real_actor() {
         .enable_all()
         .build()
         .unwrap();
-    let app = super::super::gateway::control_only_router(
+    let app = crate::daemon::http::control::control_only_router(
         f.config.clone(),
         BTreeMap::from([("LIB-B".into(), ctx.clone())]),
         f.context(FileService::control_only(None)),
@@ -369,8 +369,8 @@ fn control_only_three_nodes_commit_abandoned_on_original_chain_without_business_
         multilib::{self, GATEWAY, LibraryRuntime},
         net::{Network, NodeInput},
         node::{CoordinationConfig, NodeConfig},
+        raft_store::{RaftStore, SnapshotPolicy},
         state::{Candidate, ControlSnapshot, ControlState, Executor},
-        store::{RaftStore, SnapshotPolicy},
     };
     use raft::eraftpb::{ConfState, HardState, Snapshot};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -496,7 +496,7 @@ fn control_only_three_nodes_commit_abandoned_on_original_chain_without_business_
             } else {
                 FileService::control_only(None)
             };
-            let status = Arc::new(Mutex::new(NodeStatus::default()));
+            let status = Arc::new(Mutex::new(RaftNodeStatus::default()));
             let (exec, requests) = std::sync::mpsc::channel();
             let (events, event_rx) = std::sync::mpsc::channel();
             executors.push(std::thread::spawn(move || run_deny(requests, events)));
@@ -510,7 +510,7 @@ fn control_only_three_nodes_commit_abandoned_on_original_chain_without_business_
                 }
             });
             if name == "LIB-B" {
-                contexts.push(Arc::new(HttpContext {
+                contexts.push(Arc::new(RuntimeContext {
                     files: files.clone(),
                     status: status.clone(),
                     exec: Mutex::new(exec.clone()),
@@ -605,7 +605,7 @@ fn control_only_three_nodes_commit_abandoned_on_original_chain_without_business_
         let codes: Vec<_> = contexts
             .iter()
             .map(|ctx| {
-                runtime.block_on(super::super::gateway::native_barrier_test_adapter(
+                runtime.block_on(crate::daemon::http::control::native_barrier_test_adapter(
                     "LIB-B",
                     &members(),
                     ctx.clone(),
@@ -672,7 +672,7 @@ fn control_only_three_nodes_commit_abandoned_on_original_chain_without_business_
             } else {
                 FileService::control_only(None)
             };
-            let status = Arc::new(Mutex::new(NodeStatus::default()));
+            let status = Arc::new(Mutex::new(RaftNodeStatus::default()));
             let (exec, requests) = std::sync::mpsc::channel();
             let (events, event_rx) = std::sync::mpsc::channel();
             executors.push(std::thread::spawn(move || run_deny(requests, events)));
@@ -686,7 +686,7 @@ fn control_only_three_nodes_commit_abandoned_on_original_chain_without_business_
                 }
             });
             if name == "LIB-B" {
-                contexts.push(Arc::new(HttpContext {
+                contexts.push(Arc::new(RuntimeContext {
                     files: files.clone(),
                     status: status.clone(),
                     exec: Mutex::new(exec.clone()),
@@ -744,7 +744,7 @@ fn control_only_three_nodes_commit_abandoned_on_original_chain_without_business_
                 ready = false;
                 continue;
             }
-            let code = runtime.block_on(super::super::gateway::native_barrier_test_adapter(
+            let code = runtime.block_on(crate::daemon::http::control::native_barrier_test_adapter(
                 "LIB-B",
                 &members(),
                 ctx.clone(),
@@ -866,7 +866,7 @@ fn control_only_arbitrary_lineage_seal_is_rejected() {
 
 #[test]
 fn control_only_lineage_reads_committed_wal_and_refuses_stale_status() {
-    use super::super::{state::Command, store::RaftStore};
+    use super::super::{raft_store::RaftStore, state::Command};
     let f = Fixture::new();
     let mut writer = RaftStore::open(&f.root.join("raft.db"), &[1, 2, 3]).unwrap();
     let mut entry = raft::eraftpb::Entry::default();
@@ -893,11 +893,11 @@ fn control_only_lineage_reads_committed_wal_and_refuses_stale_status() {
     assert_eq!(verified.controls["LIB-B"].applied_index, 72617);
     let ctx = f.context(f.files());
     let stale = ctx.status.lock().unwrap().clone();
-    assert!(ctx.files.verify_control_only_status(&stale).is_err());
+    assert!(ctx.files.verify_bound_directory_status(&stale).is_err());
     let mut current = stale;
     current.applied_index = 72617;
     current.candidates = verified.controls["LIB-B"].candidates.clone();
-    ctx.files.verify_control_only_status(&current).unwrap();
+    ctx.files.verify_bound_directory_status(&current).unwrap();
     drop(writer);
     f.binding
         .validate_local(&f.root, 1, &members(), &f.cluster, &f.config)
@@ -906,7 +906,7 @@ fn control_only_lineage_reads_committed_wal_and_refuses_stale_status() {
 
 #[test]
 fn control_only_lineage_rejects_wrong_suffix_and_snapshot_replacement() {
-    use super::super::{state::Command, store::RaftStore};
+    use super::super::{raft_store::RaftStore, state::Command};
     for fault in 0..7 {
         let f = Fixture::new();
         let mut writer = RaftStore::open(&f.root.join("raft.db"), &[1, 2, 3]).unwrap();
@@ -1045,7 +1045,7 @@ fn control_only_seal_failure_stops_before_catalog_factory() {
 
 #[test]
 fn control_only_lineage_rejects_changed_committed_prefix_and_unbridged_compaction() {
-    use super::super::{state::ControlSnapshot, store::RaftStore};
+    use super::super::{raft_store::RaftStore, state::ControlSnapshot};
     use protobuf::Message as _;
     for compact in [false, true] {
         let f = Fixture::new();
@@ -1114,7 +1114,7 @@ fn control_only_lineage_rejects_changed_committed_prefix_and_unbridged_compactio
 fn control_only_lineage_rejects_local_instance_regression() {
     let f = Fixture::new();
     let mut writer =
-        super::super::store::RaftStore::open(&f.root.join("raft.db"), &[1, 2, 3]).unwrap();
+        super::super::raft_store::RaftStore::open(&f.root.join("raft.db"), &[1, 2, 3]).unwrap();
     for _ in 0..4 {
         writer.next_instance().unwrap();
     }

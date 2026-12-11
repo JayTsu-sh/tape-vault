@@ -1,7 +1,7 @@
 //! One serialized metadata attempt on an already selected/loaded target drive.
 //! The executor selects the original placement; this primitive never moves,
 //! fences, repairs or formats media. Errors retain Writing and all claims.
-use super::executor::fdb_operation_guard::Guard;
+use super::executor::operation_guard::Guard;
 use super::permission::{Permission, Phase};
 use crate::error::{Result, TapeError};
 use crate::ltfs::recovery::{
@@ -15,7 +15,7 @@ use crate::managed_catalog::{
     ReclaimMetadataUnwrittenEvidence, ReclaimMetadataWrite, ReclaimReservation,
 };
 use crate::scsi::reservation::{ReservationKey, verify_holder};
-use crate::scsi::transport::TapeTransport;
+use crate::scsi::transport::ScsiTransport;
 use crate::tape::commands::TapeDrive;
 
 mod recovery;
@@ -29,7 +29,7 @@ type BodyReadback = (u64, [u8; 32], Option<[u8; 16]>);
 pub struct ReclaimMetadataWriter<'a> {
     pub(crate) write_drive: super::media_read::ReclaimDriveRead<'a>,
     pub catalog: &'a ManagedCatalog,
-    pub device: &'a dyn TapeTransport,
+    pub device: &'a dyn ScsiTransport,
     pub route: ActiveLibraryRoute,
     pub key: ReservationKey,
     pub permission: &'a Permission,
@@ -125,7 +125,7 @@ impl ReclaimMetadataWriter<'_> {
     fn read_raw_result(
         &self,
         reservation: &ReclaimReservation,
-        checked: &dyn TapeTransport,
+        checked: &dyn ScsiTransport,
         label: &crate::ltfs::label::LtfsLabel,
         task: &ReclaimMetadataWrite,
         current: &CapturedIndexSource,

@@ -78,7 +78,7 @@ impl ManagedCatalog {
                 async move {
                     requests::retry_result(
                         async {
-                            if drive_write_owner::require_for_request(&tr, route, owner, request)
+                            if volume_write_binding::require_for_request(&tr, route, owner, request)
                                 .await?
                                 != request.namespace
                             {

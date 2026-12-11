@@ -1,7 +1,6 @@
 //! Native reclaim executor continuation. Temporary completion ledgers have a
 //! durable cleanup queue and are drained before ordinary takeover recovery.
 use super::*;
-#[path = "reclaim_driver.rs"]
 mod driver;
 #[cfg(test)]
 pub(super) use driver::arm_original_probe_seal_for_test;

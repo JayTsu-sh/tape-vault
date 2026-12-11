@@ -5,7 +5,7 @@ use tape_rs::ltfs::mkltfs::{MkltfsOptions, mkltfs};
 use tape_rs::ltfs::volume::LtfsVolume;
 use tape_rs::scsi::reservation::{ReservationKey, fence};
 use tape_rs::scsi::sim::{SimCartridge, SimLibrary, SimTransport};
-use tape_rs::scsi::transport::TapeTransport;
+use tape_rs::scsi::transport::ScsiTransport;
 use tape_rs::scsi::{cdb, device::ScsiResult};
 use tape_rs::tape::commands::TapeDrive;
 struct AppendOnly<'a> {
@@ -13,7 +13,7 @@ struct AppendOnly<'a> {
     permission: Cell<Option<(u8, u64)>>,
     allows: RefCell<Vec<Vec<u8>>>,
 }
-impl TapeTransport for AppendOnly<'_> {
+impl ScsiTransport for AppendOnly<'_> {
     fn execute_no_data(&self, c: &[u8], timeout: u32) -> Result<ScsiResult> {
         if c[0] == 0x82 {
             let p = TapeDrive::new(self.inner).read_position()?;
@@ -174,7 +174,7 @@ struct FormatAppendOnly<'a> {
     permission: Cell<bool>,
     commands: RefCell<Vec<Vec<u8>>>,
 }
-impl TapeTransport for FormatAppendOnly<'_> {
+impl ScsiTransport for FormatAppendOnly<'_> {
     fn identity(&self) -> &str {
         self.inner.identity()
     }

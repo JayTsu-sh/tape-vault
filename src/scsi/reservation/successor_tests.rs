@@ -23,7 +23,7 @@ enum OutFault {
     ShortTransfer,
 }
 struct Wire<'d> {
-    inner: &'d dyn TapeTransport,
+    inner: &'d dyn ScsiTransport,
     reads: Cell<usize>,
     outs: Cell<usize>,
     read_fault: Cell<ReadFault>,
@@ -32,7 +32,7 @@ struct Wire<'d> {
     log: Rc<RefCell<Vec<&'static str>>>,
 }
 impl<'d> Wire<'d> {
-    fn new(inner: &'d dyn TapeTransport) -> Self {
+    fn new(inner: &'d dyn ScsiTransport) -> Self {
         Self {
             inner,
             reads: Cell::new(0),
@@ -44,7 +44,7 @@ impl<'d> Wire<'d> {
         }
     }
 }
-impl TapeTransport for Wire<'_> {
+impl ScsiTransport for Wire<'_> {
     fn identity(&self) -> &str {
         self.inner.identity()
     }
@@ -116,7 +116,7 @@ impl TapeTransport for Wire<'_> {
 }
 
 struct Fake<'d> {
-    device: &'d dyn TapeTransport,
+    device: &'d dyn ScsiTransport,
     outs: &'d Cell<usize>,
     reads: &'d Cell<usize>,
     log: Rc<RefCell<Vec<&'static str>>>,
@@ -134,7 +134,7 @@ struct Fake<'d> {
 }
 impl sealed::Sealed for Fake<'_> {}
 impl<'d> SuccessorFenceAuthority<'d> for Fake<'d> {
-    fn transport(&self) -> &'d dyn TapeTransport {
+    fn transport(&self) -> &'d dyn ScsiTransport {
         self.device
     }
     fn binding(&self) -> &SuccessorFenceBinding {

@@ -16,7 +16,7 @@ use tape_rs::ltfs::recovery::{
 use tape_rs::ltfs::volume::{LtfsVolume, read_label_only};
 use tape_rs::scsi::device::ScsiResult;
 use tape_rs::scsi::sim::{LogicalObject, SimCartridge, SimLibrary, SimTransport};
-use tape_rs::scsi::transport::TapeTransport;
+use tape_rs::scsi::transport::ScsiTransport;
 use tape_rs::tape::commands::TapeDrive;
 
 const BARCODE: &str = "HIST01L8";
@@ -79,7 +79,7 @@ impl Trace<'_> {
     }
 }
 
-impl TapeTransport for Trace<'_> {
+impl ScsiTransport for Trace<'_> {
     fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult> {
         self.commands.borrow_mut().push(cdb.to_vec());
         if let Some((block, lib)) = self.reblock_repeat_dp_head.get()

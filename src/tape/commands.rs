@@ -7,7 +7,7 @@ use log::{debug, info};
 
 use crate::error::{Result, TapeError};
 use crate::scsi::cdb;
-use crate::scsi::transport::{TapeTransport, retry_unit_attention};
+use crate::scsi::transport::{ScsiTransport, retry_unit_attention};
 
 // LTO-9 首次装带可能执行最长两小时的介质优化；实机 LE 的 LOAD 同样使用7200000ms。
 // IBM TS4300 Media optimization：不要用普通机械操作的五分钟限制中断初始化。
@@ -66,11 +66,11 @@ pub struct TapePosition {
 
 /// 磁带机高层封装
 pub struct TapeDrive<'a> {
-    device: &'a dyn TapeTransport,
+    device: &'a dyn ScsiTransport,
 }
 
 impl<'a> TapeDrive<'a> {
-    pub fn new(device: &'a dyn TapeTransport) -> Self {
+    pub fn new(device: &'a dyn ScsiTransport) -> Self {
         Self { device }
     }
 
@@ -1124,7 +1124,7 @@ mod monitor_response_tests {
     use crate::scsi::device::ScsiResult;
 
     struct Reply(Vec<u8>);
-    impl TapeTransport for Reply {
+    impl ScsiTransport for Reply {
         fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
             panic!("监控不能发送无数据的机械命令")
         }

@@ -1,7 +1,7 @@
 //! One original quick-initialization attempt, or read-only result observation.
 //! Existing partition layout and manufacturer identity are mandatory. Every
 //! CDB checks the original durable issue, owner/Permission instance and PR.
-use super::executor::fdb_operation_guard::{Guard, confirmed_device_failure};
+use super::executor::operation_guard::{Guard, confirmed_device_failure};
 use super::permission::{Permission, Phase};
 use crate::error::{Result, TapeError};
 use crate::ltfs::index::{IndexLocation, LtfsIndex};
@@ -19,7 +19,7 @@ use crate::managed_catalog::{
     ReclaimFormatPlan, ReclaimFormatRetryEvidence, ReclaimReservation,
 };
 use crate::scsi::reservation::{ReservationKey, verify_holder, verify_holder_without_ua_retry};
-use crate::scsi::transport::TapeTransport;
+use crate::scsi::transport::ScsiTransport;
 use crate::tape::commands::TapeDrive;
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 pub struct ReclaimFormatter<'a> {
     pub catalog: &'a ManagedCatalog,
-    pub device: &'a dyn TapeTransport,
+    pub device: &'a dyn ScsiTransport,
     pub route: ActiveLibraryRoute,
     pub key: ReservationKey,
     pub permission: &'a Permission,
@@ -92,7 +92,7 @@ fn blank(error: &TapeError) -> bool {
     confirmed_device_failure(error) && matches!(error, TapeError::ScsiCommand { sense_key: 8, .. })
 }
 fn label_at(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     partition: u8,
     hash: &mut Sha256,
 ) -> Result<Option<LtfsLabel>> {
@@ -134,7 +134,7 @@ fn same_label(actual: &LtfsLabel, expected: &LtfsLabel, partition: u8) -> Result
 /// prefix returns the actual index record. Unexpected records, extra filemarks
 /// or a complete different index are never a retry.
 fn new_prefix(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     partition: u8,
     records: &[Option<Vec<u8>>],
     hash: &mut Sha256,
@@ -192,7 +192,7 @@ impl VerifiedEmptyReset {
 }
 
 fn capture_empty_reset_head(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     options: &MkltfsOptions,
     formatted_at: &str,
     max_index_bytes: usize,
@@ -243,7 +243,7 @@ fn capture_empty_reset_head(
 }
 
 fn mam_complete(
-    device: &dyn TapeTransport,
+    device: &dyn ScsiTransport,
     plan: &ReclaimFormatPlan,
     barcode: &str,
 ) -> Result<bool> {
@@ -354,7 +354,7 @@ impl ReclaimFormatter<'_> {
     }
     fn old_dp(
         &self,
-        device: &dyn TapeTransport,
+        device: &dyn ScsiTransport,
         plan: &ReclaimFormatPlan,
         label: &LtfsLabel,
         hash: &mut Sha256,
@@ -393,7 +393,7 @@ impl ReclaimFormatter<'_> {
         reservation: &ReclaimReservation,
         plan: &ReclaimFormatPlan,
         fresh_reset: bool,
-        read: impl FnOnce(&dyn TapeTransport, &MediumIdentity) -> Result<ReclaimFormatOutcome>,
+        read: impl FnOnce(&dyn ScsiTransport, &MediumIdentity) -> Result<ReclaimFormatOutcome>,
     ) -> Result<ReclaimFormatOutcome> {
         self.scope(reservation, plan).await?;
         let _activity = self.permission.begin_device_activity(self.key.round())?;
@@ -423,7 +423,7 @@ impl ReclaimFormatter<'_> {
     }
     fn classify_result(
         &self,
-        checked: &dyn TapeTransport,
+        checked: &dyn ScsiTransport,
         reservation: &ReclaimReservation,
         plan: &ReclaimFormatPlan,
         medium: &MediumIdentity,
@@ -494,7 +494,7 @@ impl ReclaimFormatter<'_> {
     }
     fn complete_evidence(
         &self,
-        checked: &dyn TapeTransport,
+        checked: &dyn ScsiTransport,
         plan: &ReclaimFormatPlan,
         label: &LtfsLabel,
     ) -> Result<ReclaimFormatOutcome> {
@@ -506,7 +506,7 @@ impl ReclaimFormatter<'_> {
     }
     fn verify_completed_reset(
         &self,
-        checked: &dyn TapeTransport,
+        checked: &dyn ScsiTransport,
         reservation: &ReclaimReservation,
         plan: &ReclaimFormatPlan,
     ) -> Result<ReclaimFormatOutcome> {
@@ -614,7 +614,7 @@ mod tests {
         bad_position: bool,
     }
 
-    impl TapeTransport for Trace<'_> {
+    impl ScsiTransport for Trace<'_> {
         fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
             if cdb[0] == opcode::LOCATE_16 {
                 let block = u64::from_be_bytes(cdb[4..12].try_into().unwrap());

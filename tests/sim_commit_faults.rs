@@ -6,31 +6,19 @@
 use std::io::Cursor;
 
 use tape_rs::error::TapeError;
-use tape_rs::ltfs::mkltfs::{MkltfsOptions, mkltfs};
 use tape_rs::ltfs::recovery::TailKind;
 use tape_rs::ltfs::volume::LtfsVolume;
 use tape_rs::scsi::cdb::opcode;
-use tape_rs::scsi::sim::{Fault, FaultAction, SimCartridge, SimLibrary, SimTransport};
+use tape_rs::scsi::sim::{Fault, FaultAction, SimLibrary, SimTransport};
+
+#[path = "support/formatted_tape.rs"]
+mod formatted_tape;
 
 const BARCODE: &str = "DV0001L8";
 const BLOCK: usize = 64 * 1024;
 
 fn setup() -> (SimLibrary, SimTransport) {
-    let lib = SimLibrary::new(1, 2, 1);
-    lib.insert_cartridge(SimCartridge::blank(BARCODE, 64 << 20), 0)
-        .unwrap();
-    lib.load_into_drive(BARCODE, 0).unwrap();
-    let dev = lib.drive(0);
-    mkltfs(
-        &dev,
-        &MkltfsOptions {
-            volume_id: "DV0001".into(),
-            block_size: BLOCK as u32,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    (lib, dev)
+    formatted_tape::formatted_tape(BARCODE, 2, "DV0001", BLOCK as u32)
 }
 
 fn payload(len: usize, seed: u8) -> Vec<u8> {

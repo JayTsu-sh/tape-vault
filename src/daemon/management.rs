@@ -1,6 +1,7 @@
 //! 集群管理状态：只应用已提交决策，不在 Raft 线程访问设备。
 use super::state::ControlState;
 use serde_json::{Value, json};
+use tape_rs_domain::drive_roles::DriveRoles;
 
 pub const MAX_TASKS: usize = 1024;
 pub const MAX_STATE: usize = 2 << 20;
@@ -272,8 +273,7 @@ fn validate_job(
             }
             if action == "role" {
                 let role = text(p, "role")?;
-                let mut seen = std::collections::BTreeSet::new();
-                if !role.chars().all(|r| "mrg".contains(r) && seen.insert(r)) {
+                if DriveRoles::parse(role).is_none() {
                     return Err("角色必须为无重复的 m/r/g 组合".into());
                 }
             }
@@ -506,8 +506,10 @@ pub fn pool_options(m: &Value, uuid: &str) -> Value {
 }
 
 /// 调度只复制资源策略，避免每次读取文件时复制整份管理任务历史。
-pub fn policy_view(st: &crate::daemon::node::NodeStatus) -> crate::daemon::node::NodeStatus {
-    crate::daemon::node::NodeStatus {
+pub fn policy_view(
+    st: &crate::daemon::node::RaftNodeStatus,
+) -> crate::daemon::node::RaftNodeStatus {
+    crate::daemon::node::RaftNodeStatus {
         pools: st.pools.clone(),
         tapes: st.tapes.clone(),
         management: std::sync::Arc::new(
@@ -694,7 +696,7 @@ fn capacity_fields(
 }
 
 /// Raft 应用进度与物理库存观测时间是两个独立维度。
-pub fn inventory_observation(s: &crate::daemon::node::NodeStatus) -> Value {
+pub fn inventory_observation(s: &crate::daemon::node::RaftNodeStatus) -> Value {
     let inv = &s.management["inventory"];
     let matches = inv["owner"]
         .as_u64()
@@ -713,7 +715,7 @@ pub fn inventory_observation(s: &crate::daemon::node::NodeStatus) -> Value {
 pub fn library_inventory_view(
     serial: &str,
     drives: &[String],
-    s: &crate::daemon::node::NodeStatus,
+    s: &crate::daemon::node::RaftNodeStatus,
 ) -> Value {
     let inv = &s.management["inventory"];
     json!({
@@ -734,7 +736,7 @@ pub fn library_inventory_view(
 }
 
 fn partition_view(
-    s: &crate::daemon::node::NodeStatus,
+    s: &crate::daemon::node::RaftNodeStatus,
     barcode: &str,
     key: &str,
     scope: &str,
@@ -918,7 +920,7 @@ fn tape_status(state: &str, volume_state: Option<&str>) -> &'static str {
         .map_or("unknown", |(_, status)| status)
 }
 
-pub fn tape_views(s: &crate::daemon::node::NodeStatus) -> Vec<Value> {
+pub fn tape_views(s: &crate::daemon::node::RaftNodeStatus) -> Vec<Value> {
     let m = &s.management;
     let volumes = m["inventory"]["volumes"].as_array();
     let mut barcodes: std::collections::BTreeSet<&str> =
@@ -969,7 +971,7 @@ pub fn tape_views(s: &crate::daemon::node::NodeStatus) -> Vec<Value> {
     }).collect()
 }
 
-pub fn drive_views(s: &crate::daemon::node::NodeStatus) -> Vec<Value> {
+pub fn drive_views(s: &crate::daemon::node::RaftNodeStatus) -> Vec<Value> {
     let m = &s.management;
     m["inventory"]["drives"]
         .as_array()
@@ -991,7 +993,7 @@ pub fn drive_views(s: &crate::daemon::node::NodeStatus) -> Vec<Value> {
 }
 
 pub fn pool_view(
-    s: &crate::daemon::node::NodeStatus,
+    s: &crate::daemon::node::RaftNodeStatus,
     pool: &crate::daemon::directory::PoolRow,
 ) -> Value {
     let options = pool_options(&s.management, &pool.uuid);
@@ -1223,7 +1225,7 @@ mod tests {
 
     #[test]
     fn cleaning_inventory_is_informational_and_cannot_enter_a_data_pool() {
-        use crate::daemon::node::NodeStatus;
+        use crate::daemon::node::RaftNodeStatus;
         let mut c = state();
         c.management["inventory"] = json!({"volumes":[
             {"barcode":"CUSTOM", "medium_type":2, "element_type":2},
@@ -1249,7 +1251,7 @@ mod tests {
                 Applied::Admin(Err(_))
             ));
         }
-        let mut s = NodeStatus {
+        let mut s = RaftNodeStatus {
             management: c.management.clone().into(),
             ..Default::default()
         };
@@ -1286,9 +1288,9 @@ mod tests {
     fn ee_status_preserves_health_when_assignment_or_access_changes() {
         use crate::daemon::{
             directory::PoolRow,
-            node::{NodeStatus, TapeRow},
+            node::{RaftNodeStatus, TapeRow},
         };
-        let mut s = NodeStatus {
+        let mut s = RaftNodeStatus {
             pools: vec![PoolRow {
                 uuid: "p".into(),
                 name: "pool".into(),
@@ -1341,9 +1343,9 @@ mod tests {
     fn ee_unassigned_capacity_is_zero_without_discarding_partition_history() {
         use crate::daemon::{
             directory::PoolRow,
-            node::{NodeStatus, TapeRow},
+            node::{RaftNodeStatus, TapeRow},
         };
-        let mut s = NodeStatus::default();
+        let mut s = RaftNodeStatus::default();
         s.tapes.insert(
             "B".into(),
             TapeRow {
@@ -1427,7 +1429,7 @@ mod tests {
             file_limit: 10,
             tapes: vec!["TEST01L8".into()],
         };
-        let mut s = crate::daemon::node::NodeStatus {
+        let mut s = crate::daemon::node::RaftNodeStatus {
             pools: vec![pool.clone()],
             ..Default::default()
         };

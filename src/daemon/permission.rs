@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use crate::error::{Result, TapeError};
 use crate::scsi::device::ScsiResult;
-use crate::scsi::transport::TapeTransport;
+use crate::scsi::transport::ScsiTransport;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Phase {
@@ -16,7 +16,6 @@ pub enum Phase {
     Serving,
 }
 
-#[path = "permission_activity.rs"]
 mod activity;
 pub(super) use activity::ActivityUpdate;
 pub use activity::{DeviceActivityGuard, DeviceActivityState};
@@ -132,14 +131,14 @@ impl Permission {
 /// 在每条 CDB 提交前、返回后核验许可。已在内核执行的命令不能由时钟撤销；
 /// 新 owner 仍必须执行设备级 PREEMPT AND ABORT 和回读，不能把许可超时当作隔离成功。
 pub struct GuardedTransport {
-    inner: Box<dyn TapeTransport + Send>,
+    inner: Box<dyn ScsiTransport + Send>,
     permission: Arc<Permission>,
     round: u64,
 }
 
 impl GuardedTransport {
     pub fn new(
-        inner: Box<dyn TapeTransport + Send>,
+        inner: Box<dyn ScsiTransport + Send>,
         permission: Arc<Permission>,
         round: u64,
     ) -> Self {
@@ -170,7 +169,7 @@ impl GuardedTransport {
     }
 }
 
-impl TapeTransport for GuardedTransport {
+impl ScsiTransport for GuardedTransport {
     fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult> {
         self.check(cdb)?;
         let result = self.inner.execute_no_data(cdb, timeout_ms)?;

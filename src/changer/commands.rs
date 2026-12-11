@@ -5,18 +5,18 @@ use log::{debug, info};
 
 use crate::error::{Result, TapeError};
 use crate::scsi::cdb;
-use crate::scsi::transport::{TapeTransport, retry_unit_attention};
+use crate::scsi::transport::{ScsiTransport, retry_unit_attention};
 
 use super::element::{ElementAddressMap, ElementStatus, ElementType};
 
 /// Medium Changer 高层封装
 pub struct MediumChanger<'a> {
-    device: &'a dyn TapeTransport,
+    device: &'a dyn ScsiTransport,
     address_map: Option<ElementAddressMap>,
 }
 
 impl<'a> MediumChanger<'a> {
-    pub fn new(device: &'a dyn TapeTransport) -> Self {
+    pub fn new(device: &'a dyn ScsiTransport) -> Self {
         Self {
             device,
             address_map: None,
@@ -700,7 +700,7 @@ mod tests {
         }
     }
     struct OmitOneStorage(crate::scsi::sim::SimTransport);
-    impl crate::scsi::transport::TapeTransport for OmitOneStorage {
+    impl crate::scsi::transport::ScsiTransport for OmitOneStorage {
         fn identity(&self) -> &str {
             self.0.identity()
         }

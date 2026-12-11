@@ -1,7 +1,7 @@
 //! 原链档案是部署者封存的输入，不能由运行副本更新。所有结论从真实制品和正式 codec 重算。
 use super::super::{
+    raft_store::fixed_voters,
     state::{Command, ControlSnapshot, ControlState},
-    store::fixed_voters,
 };
 use super::*;
 use protobuf::Message;

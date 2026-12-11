@@ -113,7 +113,7 @@ pub(crate) enum DeviceFenceProgress {
 }
 
 pub(crate) trait SuccessorFenceAuthority<'d>: sealed::Sealed {
-    fn transport(&self) -> &'d dyn TapeTransport;
+    fn transport(&self) -> &'d dyn ScsiTransport;
     fn binding(&self) -> &SuccessorFenceBinding;
     fn check_live(&mut self) -> Result<()>;
     fn checkpoint(&mut self) -> Result<DeviceFenceCheckpoint>;
@@ -211,7 +211,7 @@ impl SuccessorFenceBinding {
 }
 
 struct BoundIo<'d> {
-    device: &'d dyn TapeTransport,
+    device: &'d dyn ScsiTransport,
     binding: SuccessorFenceBinding,
 }
 impl<'d> BoundIo<'d> {

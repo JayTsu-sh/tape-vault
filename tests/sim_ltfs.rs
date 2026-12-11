@@ -13,21 +13,13 @@ use tape_rs::scsi::sim::{
     DT_START, Fault, FaultAction, STORAGE_START, SimCartridge, SimLibrary, SimQuirks,
 };
 
+#[path = "support/formatted_tape.rs"]
+mod formatted_tape;
+
 const BARCODE: &str = "SIM001L8";
 
 fn formatted_drive() -> (SimLibrary, tape_rs::scsi::sim::SimTransport) {
-    let lib = SimLibrary::new(1, 4, 1);
-    lib.insert_cartridge(SimCartridge::blank(BARCODE, 64 << 20), 0)
-        .unwrap();
-    lib.load_into_drive(BARCODE, 0).unwrap();
-    let dev = lib.drive(0);
-    let opts = MkltfsOptions {
-        volume_id: "SIM001".into(),
-        block_size: 64 * 1024,
-        ..Default::default()
-    };
-    mkltfs(&dev, &opts).expect("mkltfs on sim");
-    (lib, dev)
+    formatted_tape::formatted_tape(BARCODE, 4, "SIM001", 64 * 1024)
 }
 
 fn payload(len: usize, seed: u8) -> Vec<u8> {

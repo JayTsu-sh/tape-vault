@@ -58,16 +58,18 @@ pub use tape_monitor::{
     TapeCapacity, TapeMediaFault, TapeMonitorError, TapeMonitorRecord, TapeMonitorSample,
 };
 mod cutover;
-mod drive_read_owner;
-mod drive_write_owner;
+mod device_claim;
+pub(crate) use device_claim::DeviceClaim;
+mod drive_ownership;
+mod volume_write_binding;
 pub(crate) use control::management::handoff::drive::{
-    DeviceReload, DeviceReloadEvidence, ReleaseWork,
+    DeviceAcquireEvidence, DeviceAcquireWork, DeviceReleaseWork,
 };
-pub(crate) use drive_read_owner::recall::{
+pub(crate) use drive_ownership::recall::{
     DriveRecall, RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan, RecallRequest,
     WriteRecall,
 };
-pub(crate) use drive_read_owner::{DriveReadClaim, DriveReadOwner, ReadCatalogFence};
+pub(crate) use drive_ownership::{DriveReadOwner, ReadCatalogFence};
 mod ee_internal;
 mod history;
 mod import_materialize;
@@ -116,22 +118,22 @@ pub use cleanup::PurgeProgress;
 pub use control::ReplicaRead;
 pub use control::{
     ActivePoolCreation, AssignExecution, AssignPhase, AssignPlan, AutomaticMediaAction,
-    AutomaticMediaCommand, AutomaticMediaPlan, ControlOutcome, ManagementRequest, MoveExecution,
-    MoveLocation, MoveLocationKind, MovePhase, MovePlan, NativeDeviceTask, NativeMediaEvictionPlan,
-    NativeMediaImport, NativeMediaLoadPhase, NativeMediaLoadPlan, NativeMediaLoadProgress,
-    NativeMediaSource, NodeMutationAncestor, NodeMutationAttempt, NodeMutationAttemptClosure,
-    NodeMutationBaseline, NodeMutationDeletion, NodeMutationObservation, NodeMutationParent,
-    NodeMutationPublication, NodeMutationRequest, NodeMutationRequestContext, NodeMutationSpec,
-    NodeMutationTask, NodeMutationTaskKind, NodeMutationTaskOutcome, NodeMutationTaskState,
-    NodeMutationTaskStatus, NodeRenameAbsenceEvidence, NodeRenameAbsenceKind, NodeRenameAttempt,
-    NodeRenameAttemptPhase, NodeRenameBaseline, NodeRenameDataReferences, NodeRenameGlobalPlan,
-    NodeRenameIntentClosure, NodeRenameLiveFile, NodeRenameManifest, NodeRenameManifestCapture,
-    NodeRenameManifestReader, NodeRenameMediaPlan, NodeRenameObservation, NodeRenameParticipant,
-    NodeRenameParticipantsCapture, NodeRenameParticipantsSummary, NodeRenamePhysicalSource,
-    NodeRenamePhysicalSourceStats, NodeRenameProjectionSpool, NodeRenameProjectionStats,
-    NodeRenameProjectionVolume, NodeRenamePublication, NodeRenameReferenceRole, NodeRenameRequest,
-    NodeRenameRevision, NodeRenameS4Evidence, NodeRenameSpec, NodeRenameSubtreeCapture,
-    NodeRenameSubtreeEntry, NodeRenameSubtreePage, NodeRenameSubtreeSummary, NodeRenameVolumeGuard,
+    AutomaticMediaCommand, AutomaticMediaPlan, ControlOutcome, FilesystemNodeTask,
+    FilesystemNodeTaskKind, FilesystemNodeTaskOutcome, FilesystemNodeTaskState,
+    FilesystemNodeTaskStatus, ManagementRequest, MoveExecution, MoveLocation, MoveLocationKind,
+    MovePhase, MovePlan, NativeDeviceTask, NodeMutationAncestor, NodeMutationAttempt,
+    NodeMutationAttemptClosure, NodeMutationBaseline, NodeMutationDeletion,
+    NodeMutationObservation, NodeMutationParent, NodeMutationPublication, NodeMutationRequest,
+    NodeMutationRequestContext, NodeMutationSpec, NodeRenameAbsenceEvidence, NodeRenameAbsenceKind,
+    NodeRenameAttempt, NodeRenameAttemptPhase, NodeRenameBaseline, NodeRenameDataReferences,
+    NodeRenameGlobalPlan, NodeRenameIntentClosure, NodeRenameLiveFile, NodeRenameManifest,
+    NodeRenameManifestCapture, NodeRenameManifestReader, NodeRenameMediaPlan,
+    NodeRenameObservation, NodeRenameParticipant, NodeRenameParticipantsCapture,
+    NodeRenameParticipantsSummary, NodeRenamePhysicalSource, NodeRenamePhysicalSourceStats,
+    NodeRenameProjectionSpool, NodeRenameProjectionStats, NodeRenameProjectionVolume,
+    NodeRenamePublication, NodeRenameReferenceRole, NodeRenameRequest, NodeRenameRevision,
+    NodeRenameS4Evidence, NodeRenameSpec, NodeRenameSubtreeCapture, NodeRenameSubtreeEntry,
+    NodeRenameSubtreePage, NodeRenameSubtreeSummary, NodeRenameVolumeGuard,
     NodeRenameVolumeGuardStats, NodeRenameVolumeIntent, NodeRenameVolumePlan,
     NodeRenameVolumeProjection, NodeRenameVolumeProjectionStats, NotifyConnectionAction,
     NotifyFilter, PoolPolicy, PoolRecord, PreparedNodeMutationInputs, PreparedNodeRenameInputs,
@@ -150,7 +152,9 @@ pub use control::{
     ReclaimNodeDestination, ReclaimNodeMetadata, ReclaimNodeReadRequest, ReclaimObsoleteProgress,
     ReclaimRawReadContext, ReclaimRawSourceRead, ReclaimReadSource, ReclaimReservation,
     ReclaimSourceInventory, ReclaimSourceNode, ReclaimSourceNodeKind, ReclaimSourceProgress,
-    ReclaimSourceRead, ReclaimSpec, ReclaimWalk, TapeAssignment, VolumePlacement,
+    ReclaimSourceRead, ReclaimSpec, ReclaimWalk, TapeAssignment, TapeImport,
+    TapeImportEvictionPlan, TapeImportLoadPhase, TapeImportLoadPlan, TapeImportLoadProgress,
+    TapeImportSource, VolumePlacement,
 };
 pub(crate) use control::{LogicalLibraryChange, LogicalLibraryCreation};
 pub(crate) use control::{ReplicaFile, ReplicaObjectMetadata, ReplicaUpload};
