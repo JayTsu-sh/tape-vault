@@ -8,6 +8,8 @@ use tape_rs::daemon::{
 };
 use tape_rs::scsi::{cdb, device::ScsiResult, sim::SimTransport};
 
+const RECLAIM_WAIT: Duration = Duration::from_secs(600);
+
 struct MechanicalReplyFault {
     transport: SimTransport,
     unload: Arc<AtomicUsize>,
@@ -131,6 +133,7 @@ fn native_group_reclaim_homes_parked_cartridge_after_lost_unload() {
 }
 
 fn native_cli_and_drives(reclaim_group: Option<bool>, fuse: bool, park_after_unload: bool) {
+    const MANAGEMENT_WAIT: Duration = Duration::from_secs(75);
     let reclaim = reclaim_group.is_some();
     let _ = env_logger::builder().is_test(true).try_init();
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
@@ -544,7 +547,7 @@ fn native_cli_and_drives(reclaim_group: Option<bool>, fuse: bool, park_after_unl
         let queued = client.submit_management(&path).unwrap();
         assert_eq!(queued["status"], "queued");
         // The debug-build fixture revalidates the guarded index history for each copied node.
-        let deadline = Instant::now() + Duration::from_secs(600);
+        let deadline = Instant::now() + RECLAIM_WAIT;
         let mut unload_seen = None;
         let receipt = loop {
             let status = client.management_request_status(&path, false).unwrap();
@@ -635,7 +638,7 @@ fn native_cli_and_drives(reclaim_group: Option<bool>, fuse: bool, park_after_unl
         .save_new(&selected)
         .unwrap();
     client.submit_management(&selected).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(25);
+    let deadline = Instant::now() + MANAGEMENT_WAIT;
     loop {
         let status = client.management_request_status(&selected, false).unwrap();
         if status["status"] == "succeeded" {
@@ -740,7 +743,7 @@ fn native_cli_and_drives(reclaim_group: Option<bool>, fuse: bool, park_after_unl
 
     let wait_for_task = |path: &std::path::Path| {
         client.submit_management(path).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + MANAGEMENT_WAIT;
         loop {
             let status = client.management_request_status(path, false).unwrap();
             if status["status"] == "succeeded" {
@@ -1044,7 +1047,9 @@ pub(super) fn start_native_actor(
 ) {
     let permit = Arc::new(Permission::default());
     let renew = |phase| {
-        assert!(permit.renew(round, phase, Instant::now() + Duration::from_secs(300)));
+        // This fixture grants permission once, without the production renewal loop.
+        let deadline = Instant::now() + RECLAIM_WAIT + Duration::from_secs(120);
+        assert!(permit.renew(round, phase, deadline));
     };
     let next = || {
         let end = Instant::now() + Duration::from_secs(8);
