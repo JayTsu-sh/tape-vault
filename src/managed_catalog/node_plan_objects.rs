@@ -538,7 +538,7 @@ mod tests {
         let ns = Uuid::new_v4();
         let serial = format!("SIM-PLAN-{ns}");
         let challenge = Uuid::new_v4();
-        let replies = (1..=3).map(|id| json!({"version":1,"challenge":challenge.to_string(),"node_id":id,"term":7,"leader":2,
+        let replies = (1..=3).map(|id| json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":id,"term":7,"leader":2,
             "role":if id==2 {"Leader"} else {"Follower"},"members":{"1":"a:1","2":"b:2","3":"c:3"},
             "quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect::<Vec<_>>();
         let proof = verify_native_barriers(&serial, challenge, &replies).unwrap();

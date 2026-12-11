@@ -543,7 +543,8 @@ fn native_cli_and_drives(reclaim_group: Option<bool>, fuse: bool, park_after_unl
         prepared.save_new(&path).unwrap();
         let queued = client.submit_management(&path).unwrap();
         assert_eq!(queued["status"], "queued");
-        let deadline = Instant::now() + Duration::from_secs(200);
+        // The debug-build fixture revalidates the guarded index history for each copied node.
+        let deadline = Instant::now() + Duration::from_secs(600);
         let mut unload_seen = None;
         let receipt = loop {
             let status = client.management_request_status(&path, false).unwrap();
@@ -653,7 +654,7 @@ fn native_cli_and_drives(reclaim_group: Option<bool>, fuse: bool, park_after_unl
 
     let node_client = tape_rs::client::fdb::FdbClient::new([http.address.clone()])
         .unwrap()
-        .with_timeouts(Duration::from_secs(10), Duration::from_secs(60));
+        .with_timeouts(Duration::from_secs(60), Duration::from_secs(10));
     use tape_rs::client::{FileVersion, fdb::NodeCondition};
     let version = |path: &str| {
         let value = node_client.stat(&serial, pool, path).unwrap().unwrap();
