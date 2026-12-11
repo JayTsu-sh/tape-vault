@@ -483,6 +483,9 @@ impl ReclaimFormatter<'_> {
                     self.owner(),
                     medium,
                     original,
+                    original
+                        && plan.observe_append_only_mode()
+                        && TapeDrive::new(checked).append_only_mode()?,
                     hash.finalize().into(),
                 )
                 .map_err(error)?,
@@ -538,6 +541,11 @@ impl ReclaimFormatter<'_> {
         if admission.needs_observation() || matches!(observed, ReclaimFormatOutcome::Committed(_)) {
             return Ok(observed);
         }
+        if plan.append_only_recovery()
+            && !matches!(&observed, ReclaimFormatOutcome::Retry(proof) if proof.original_append_only_source())
+        {
+            return Err(refused("追加写恢复需要完整原卷及当前追加写模式"));
+        }
         self.scope(reservation, plan).await?;
         let _activity = self.permission.begin_device_activity(self.key.round())?;
         let timing = FormatAuthorityTiming::new(reservation, plan, "空卷写入");
@@ -559,6 +567,7 @@ impl ReclaimFormatter<'_> {
             &checked,
             &self.options(reservation, plan),
             plan.formatted_at(),
+            plan.append_only_recovery(),
         )?;
         checked.verify_proof()?;
         drop(checked);
@@ -595,7 +604,7 @@ mod tests {
             quick: true,
             ..Default::default()
         };
-        reset_ltfs_at(&device, &options, TIME).unwrap();
+        reset_ltfs_at(&device, &options, TIME, false).unwrap();
         (device, options)
     }
 
