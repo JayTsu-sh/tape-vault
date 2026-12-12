@@ -270,7 +270,7 @@ impl ManagedCatalog {
     ) -> Result<()> {
         let tr = self.db.create_trx()?;
         require_namespace(&tr, binding.namespace).await?;
-        require_complete(&tr, binding.namespace, binding.manifest).await?;
+        require_complete(&tr, binding.storage(), binding.manifest).await?;
         location.require_at(&tr).await?;
         if location.selected_binding_at(&tr, binding).await?.as_ref() != Some(binding) {
             return Err(CatalogError::Corrupt("正文临时读取计划绑定改变"));
@@ -351,7 +351,7 @@ impl ManagedCatalog {
         hash.update(LAYOUT_DOMAIN);
         let mut reader = LayoutReader {
             catalog: self,
-            namespace: binding.namespace,
+            storage: binding.storage(),
             manifest,
             next: 0,
             chunk: Vec::new(),

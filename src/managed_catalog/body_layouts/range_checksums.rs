@@ -324,7 +324,7 @@ impl ManagedCatalog {
         }
         require_copy_not_quarantined_at(&tr, &binding).await?;
         drop(tr);
-        self.verify_body_layout_object(namespace, binding.manifest)
+        self.verify_body_layout_object(binding.storage(), binding.manifest)
             .await
     }
 

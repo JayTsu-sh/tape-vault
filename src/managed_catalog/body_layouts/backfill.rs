@@ -372,6 +372,7 @@ impl VerifiedExistingCopyLayout {
             content_digest: metadata.copy.content_digest,
             source: source.source,
             provenance: LayoutProvenance::VerifiedCopySource {
+                import_scoped: false,
                 copy_record_sha: copy_record_digest(snapshot.original_record()),
                 source_identity_sha: identity.fingerprint(),
                 source_identity: identity,

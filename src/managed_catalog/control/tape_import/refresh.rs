@@ -1139,6 +1139,7 @@ pub(super) async fn rollback(tr: &Transaction, import: &TapeImport, value: &Valu
         json!(management::now().max(task["created_at_millis"].as_u64().ok_or_else(bad)?));
     management::write_task(tr, &import.request, &task).await?;
     management::clear_queued(tr, &import.request);
+    clear_import_layouts_at(tr, import);
     tr.clear(&import.gate());
     native_device::clear_import_gate_at(tr, import);
     tr.clear_range(

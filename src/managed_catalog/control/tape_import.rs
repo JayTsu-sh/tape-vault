@@ -1,6 +1,8 @@
 //! Active media intake. The pool gate hides provisional nodes until the whole
 //! immutable source is projected; a durable undo journal supports cancellation.
-use super::super::body_layouts::{CapturedImportBody, captured_import_body, import_binding_key};
+use super::super::body_layouts::{
+    CapturedImportBody, captured_import_body, clear_import_layouts_at, import_binding_key,
+};
 use super::*;
 use crate::catalog::volume_extents::ExpectedIndex;
 use crate::ltfs::recovery::IndexSourceIdentity;
@@ -1688,6 +1690,7 @@ impl ManagedCatalog {
                             import.serial(),
                             import.barcode(),
                         ));
+                        clear_import_layouts_at(&tr, import);
                         tr.clear(&import.gate());
                         native_device::clear_import_gate_at(&tr, import);
                         native_device::clear_intake_home_at(&tr, import);
@@ -3416,7 +3419,11 @@ mod tests {
             .unwrap();
         let temporary_id = import_materialize::import_inode(ns, pool.id, "/temporary");
         let temporary_key = node_key(ns, temporary_id);
+        let partial_layout = body_layouts::test_import_progress_key(ns, cancel.scan());
+        let other_layout = body_layouts::test_import_progress_key(ns, Uuid::new_v4());
         let tr = reopened.db.create_trx().unwrap();
+        tr.set(&partial_layout, b"cancelled scope");
+        tr.set(&other_layout, b"other scope");
         let original = tr
             .get(&temporary_key, false)
             .await
@@ -3466,6 +3473,12 @@ mod tests {
                 .rollback_tape_import_page(&cancel, 101)
                 .await
                 .unwrap()
+        );
+        let tr = reopened.db.create_trx().unwrap();
+        assert!(tr.get(&partial_layout, false).await.unwrap().is_none());
+        assert_eq!(
+            tr.get(&other_layout, false).await.unwrap().as_deref(),
+            Some(b"other scope".as_slice())
         );
         assert!(
             reopened

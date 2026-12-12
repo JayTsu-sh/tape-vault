@@ -449,6 +449,7 @@ enum LayoutProvenance {
         batch: Uuid,
     },
     VerifiedCopySource {
+        import_scoped: bool,
         copy_record_sha: [u8; 32],
         source_identity_sha: [u8; 32],
         source_identity: IndexSourceIdentity,
@@ -475,6 +476,19 @@ pub(crate) struct CopyLayoutBinding {
 impl CopyLayoutBinding {
     pub(crate) fn fingerprint(&self) -> Result<[u8; 32]> {
         Ok(Sha256::digest(self.encode()?).into())
+    }
+
+    fn storage(&self) -> LayoutStorage {
+        match &self.provenance {
+            LayoutProvenance::VerifiedCopySource {
+                import_scoped: true,
+                ..
+            } => LayoutStorage::Import {
+                namespace: self.namespace,
+                scan: self.scan,
+            },
+            _ => self.namespace.into(),
+        }
     }
 
     pub(crate) fn encoded_bytes(&self) -> u64 {
@@ -609,11 +623,12 @@ impl CopyLayoutBinding {
                 out.extend_from_slice(batch.as_bytes());
             }
             LayoutProvenance::VerifiedCopySource {
+                import_scoped,
                 copy_record_sha,
                 source_identity_sha,
                 source_identity,
             } => {
-                out.push(1);
+                out.push(if *import_scoped { 2 } else { 1 });
                 out.extend_from_slice(copy_record_sha);
                 out.extend_from_slice(source_identity_sha);
                 let identity = source_identity.to_bytes();
@@ -650,9 +665,11 @@ impl CopyLayoutBinding {
         let tag = reader.fixed::<1>()?[0];
         let content_digest = ContentDigest::decode(tag, reader.take(32)?)?;
         let provenance = if lb2 {
-            if reader.fixed::<1>()? != [1] {
-                return Err(CatalogError::Corrupt("LB2 来源种类"));
-            }
+            let import_scoped = match reader.fixed::<1>()? {
+                [1] => false,
+                [2] => true,
+                _ => return Err(CatalogError::Corrupt("LB2 来源种类")),
+            };
             let copy_record_sha = reader.fixed()?;
             let source_identity_sha = reader.fixed()?;
             let len = usize::from(u16::from_be_bytes(reader.fixed()?));
@@ -666,6 +683,7 @@ impl CopyLayoutBinding {
                 return Err(CatalogError::Corrupt("LB2 完整来源编码非规范"));
             }
             LayoutProvenance::VerifiedCopySource {
+                import_scoped,
                 copy_record_sha,
                 source_identity_sha,
                 source_identity,
@@ -835,21 +853,73 @@ fn namespace_prefix(namespace: Uuid) -> Vec<u8> {
     out
 }
 
-fn object_prefix(namespace: Uuid, manifest: LayoutManifest) -> Vec<u8> {
-    let mut out = namespace_prefix(namespace);
-    out.push(0);
+/// Imported objects have an exclusive prefix for their durable scan. Across
+/// rollback, committed objects and other imports never share that prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LayoutStorage {
+    Namespace(Uuid),
+    Import { namespace: Uuid, scan: Uuid },
+}
+
+impl From<Uuid> for LayoutStorage {
+    fn from(namespace: Uuid) -> Self {
+        Self::Namespace(namespace)
+    }
+}
+
+impl LayoutStorage {
+    fn prefix(self) -> Vec<u8> {
+        match self {
+            Self::Namespace(namespace) => {
+                let mut out = namespace_prefix(namespace);
+                out.push(0);
+                out
+            }
+            Self::Import { namespace, scan } => {
+                let mut out = namespace_prefix(namespace);
+                out.push(IMPORT_STAGE_SUBTYPE);
+                out.extend_from_slice(scan.as_bytes());
+                out
+            }
+        }
+    }
+}
+
+pub(in crate::managed_catalog) fn clear_import_layouts_at(tr: &Transaction, import: &TapeImport) {
+    let prefix = LayoutStorage::Import {
+        namespace: import.request().namespace(),
+        scan: import.scan(),
+    }
+    .prefix();
+    tr.clear_range(&prefix, &prefix_end(&prefix));
+}
+
+#[cfg(test)]
+pub(in crate::managed_catalog) fn test_import_progress_key(namespace: Uuid, scan: Uuid) -> Vec<u8> {
+    let storage = LayoutStorage::Import { namespace, scan };
+    let manifest = LayoutManifest {
+        digest: [7; 32],
+        len: LAYOUT_HEADER as u32,
+        extents: 0,
+        chunks: 1,
+    };
+    progress_key(storage, manifest)
+}
+
+fn object_prefix(storage: impl Into<LayoutStorage>, manifest: LayoutManifest) -> Vec<u8> {
+    let mut out = storage.into().prefix();
     out.extend_from_slice(&manifest.digest);
     out
 }
 
-fn progress_key(namespace: Uuid, manifest: LayoutManifest) -> Vec<u8> {
-    let mut out = object_prefix(namespace, manifest);
+fn progress_key(storage: impl Into<LayoutStorage>, manifest: LayoutManifest) -> Vec<u8> {
+    let mut out = object_prefix(storage, manifest);
     out.push(0);
     out
 }
 
-fn chunk_key(namespace: Uuid, manifest: LayoutManifest, chunk: u32) -> Vec<u8> {
-    let mut out = object_prefix(namespace, manifest);
+fn chunk_key(storage: impl Into<LayoutStorage>, manifest: LayoutManifest, chunk: u32) -> Vec<u8> {
+    let mut out = object_prefix(storage, manifest);
     out.push(1);
     out.extend_from_slice(&chunk.to_be_bytes());
     out
@@ -904,12 +974,12 @@ async fn require_namespace(tr: &Transaction, namespace: Uuid) -> Result<()> {
 
 async fn require_complete(
     tr: &Transaction,
-    namespace: Uuid,
+    storage: impl Into<LayoutStorage>,
     manifest: LayoutManifest,
 ) -> Result<()> {
     manifest.validate()?;
     let raw = tr
-        .get(&progress_key(namespace, manifest), false)
+        .get(&progress_key(storage, manifest), false)
         .await?
         .ok_or(CatalogError::Incomplete)?;
     if decode_progress(&raw, manifest)? != manifest.chunks {
@@ -1058,7 +1128,7 @@ pub(in crate::managed_catalog) fn test_first_extent_chunk(
     assert!(binding.manifest.extents > 0);
     // First extent's start-block least-significant byte in the real codec.
     (
-        chunk_key(binding.namespace, binding.manifest, 0),
+        chunk_key(binding.storage(), binding.manifest, 0),
         LAYOUT_HEADER + 8,
     )
 }
@@ -1068,9 +1138,9 @@ pub(in crate::managed_catalog) fn test_small_layout_object_keys(
     binding: &CopyLayoutBinding,
 ) -> Vec<Vec<u8>> {
     assert!(binding.manifest.chunks <= CHUNKS_PER_TRANSACTION as u32);
-    let mut keys = vec![progress_key(binding.namespace, binding.manifest)];
+    let mut keys = vec![progress_key(binding.storage(), binding.manifest)];
     for index in 0..binding.manifest.chunks {
-        keys.push(chunk_key(binding.namespace, binding.manifest, index));
+        keys.push(chunk_key(binding.storage(), binding.manifest, index));
     }
     keys
 }
@@ -1175,7 +1245,7 @@ pub(in crate::managed_catalog) async fn inherit_body_layout_at(
     {
         *copy_record_sha = copy_record_digest(&encode_physical_copy(target_copy)?);
     }
-    require_complete(tr, namespace, binding.manifest).await?;
+    require_complete(tr, binding.storage(), binding.manifest).await?;
     install_global_binding_at(tr, &binding, &binding.encode()?).await
 }
 
@@ -1197,7 +1267,7 @@ pub(super) async fn require_binding_at(
     if !has_required_copy_at(tr, receipt.namespace, receipt.file_id, receipt.copy_id).await? {
         return Err(CatalogError::Incomplete);
     }
-    require_complete(tr, receipt.namespace, binding.manifest).await
+    require_complete(tr, binding.storage(), binding.manifest).await
 }
 
 /// Optional constraint for a new daemon batch. Legacy batches have no record.
@@ -1430,7 +1500,7 @@ impl BatchLayoutRequirement {
 
 struct LayoutReader<'a> {
     catalog: &'a ManagedCatalog,
-    namespace: Uuid,
+    storage: LayoutStorage,
     manifest: LayoutManifest,
     next: u32,
     chunk: Vec<u8>,
@@ -1551,9 +1621,9 @@ impl LayoutReader<'_> {
         }
         let first = self.next;
         let count = ((self.manifest.chunks - first) as usize).min(CHUNKS_PER_TRANSACTION);
-        let mut prefix = object_prefix(self.namespace, self.manifest);
+        let mut prefix = object_prefix(self.storage, self.manifest);
         prefix.push(1);
-        let after = (first > 0).then(|| chunk_key(self.namespace, self.manifest, first - 1));
+        let after = (first > 0).then(|| chunk_key(self.storage, self.manifest, first - 1));
         let location = self.location.clone();
         let chunks = self
             .catalog
@@ -1583,13 +1653,13 @@ impl LayoutReader<'_> {
             let index = first + offset as u32;
             let expected =
                 (self.manifest.len as usize - index as usize * CHUNK_BYTES).min(CHUNK_BYTES);
-            if key != chunk_key(self.namespace, self.manifest, index) || bytes.len() != expected {
+            if key != chunk_key(self.storage, self.manifest, index) || bytes.len() != expected {
                 return Err(CatalogError::Corrupt("正文布局分片顺序或长度"));
             }
             self.chunk.extend_from_slice(&bytes);
         }
         if first as usize + count == self.manifest.chunks as usize {
-            let after = chunk_key(self.namespace, self.manifest, self.manifest.chunks - 1);
+            let after = chunk_key(self.storage, self.manifest, self.manifest.chunks - 1);
             let extra = self
                 .catalog
                 .db
@@ -1635,29 +1705,30 @@ impl LayoutReader<'_> {
 impl ManagedCatalog {
     async fn verify_body_layout_object(
         &self,
-        namespace: Uuid,
+        storage: impl Into<LayoutStorage>,
         manifest: LayoutManifest,
     ) -> Result<()> {
-        self.verify_body_layout_object_at(namespace, manifest, None)
+        self.verify_body_layout_object_at(storage, manifest, None)
             .await
     }
     async fn verify_body_layout_object_at(
         &self,
-        namespace: Uuid,
+        storage: impl Into<LayoutStorage>,
         manifest: LayoutManifest,
         location: Option<BindingLocation>,
     ) -> Result<()> {
+        let storage = storage.into();
         let tr = self.db.create_trx()?;
         if let Some(location) = &location {
             location.require_at(&tr).await?;
         }
-        require_complete(&tr, namespace, manifest).await?;
+        require_complete(&tr, storage, manifest).await?;
         drop(tr);
         let mut hash = Sha256::new();
         hash.update(LAYOUT_DOMAIN);
         let mut reader = LayoutReader {
             catalog: self,
-            namespace,
+            storage,
             manifest,
             next: 0,
             chunk: Vec::new(),
@@ -1827,7 +1898,7 @@ impl ManagedCatalog {
         let manifest = binding.manifest;
         let tr = self.db.create_trx()?;
         require_namespace(&tr, binding.namespace).await?;
-        require_complete(&tr, binding.namespace, manifest).await?;
+        require_complete(&tr, binding.storage(), manifest).await?;
         if binding_at(&tr, binding.namespace, binding.file, binding.copy)
             .await?
             .as_ref()
@@ -1846,7 +1917,7 @@ impl ManagedCatalog {
         hash.update(LAYOUT_DOMAIN);
         let mut reader = LayoutReader {
             catalog: self,
-            namespace: binding.namespace,
+            storage: binding.storage(),
             manifest,
             next: 0,
             chunk: Vec::new(),
@@ -1891,7 +1962,7 @@ impl ManagedCatalog {
         }
         let tr = self.db.create_trx()?;
         require_namespace(&tr, binding.namespace).await?;
-        require_complete(&tr, binding.namespace, manifest).await?;
+        require_complete(&tr, binding.storage(), manifest).await?;
         if binding_at(&tr, binding.namespace, binding.file, binding.copy)
             .await?
             .as_ref()

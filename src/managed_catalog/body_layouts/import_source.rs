@@ -40,9 +40,12 @@ pub(in crate::managed_catalog) async fn captured_import_body(
     if body.content_digest == ContentDigest::Unknown {
         return Err(CatalogError::Invalid("导入正文缺少可信摘要"));
     }
-    let namespace = binding.placement.namespace;
+    let storage = LayoutStorage::Import {
+        namespace: binding.placement.namespace,
+        scan: import.scan(),
+    };
     let manifest = body.layout.manifest()?;
-    let marker = progress_key(namespace, manifest);
+    let marker = progress_key(storage, manifest);
     let mut next = 0;
     while next < manifest.chunks {
         let expected = next;
@@ -70,7 +73,7 @@ pub(in crate::managed_catalog) async fn captured_import_body(
                         let end = (first + CHUNKS_PER_TRANSACTION as u32).min(manifest.chunks);
                         for index in first..end {
                             let bytes = layout.chunk(manifest, index)?;
-                            let key = chunk_key(namespace, manifest, index);
+                            let key = chunk_key(storage, manifest, index);
                             match tr.get(&key, false).await? {
                                 Some(old) if old.as_ref() != bytes => {
                                     return Err(CatalogError::Corrupt("导入正文布局分片冲突"));
@@ -87,9 +90,7 @@ pub(in crate::managed_catalog) async fn captured_import_body(
             })
             .await??;
     }
-    catalog
-        .verify_body_layout_object(namespace, manifest)
-        .await?;
+    catalog.verify_body_layout_object(storage, manifest).await?;
     Ok(Some(body))
 }
 
@@ -109,7 +110,7 @@ impl CapturedImportBody {
         exact_raw: &[u8],
     ) -> Result<[(Vec<u8>, Vec<u8>); 2]> {
         let binding = self.bind_exact_copy(namespace, file, copy_id, copy, exact_raw)?;
-        require_complete(tr, namespace, binding.manifest).await?;
+        require_complete(tr, binding.storage(), binding.manifest).await?;
         let raw = binding.encode()?;
         let marker = required_copy_value(&raw).to_vec();
         Ok([
@@ -158,6 +159,7 @@ impl CapturedImportBody {
             content_digest: copy.content_digest,
             source: self.source.head().into(),
             provenance: LayoutProvenance::VerifiedCopySource {
+                import_scoped: true,
                 copy_record_sha: copy_record_digest(exact_raw),
                 source_identity_sha: self.source.fingerprint(),
                 source_identity: self.source.clone(),

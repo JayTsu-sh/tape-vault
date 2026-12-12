@@ -807,6 +807,7 @@ fn lb2_codec_keeps_full_canonical_identity_and_strict_value_bounds() {
         binding.source = head.into();
         binding.path = format!("/{}", "x".repeat(u16::MAX as usize - 1));
         binding.provenance = LayoutProvenance::VerifiedCopySource {
+            import_scoped: false,
             copy_record_sha: copy_record_digest(b"exact original R bytes"),
             source_identity_sha: identity.fingerprint(),
             source_identity: identity.clone(),
@@ -837,6 +838,25 @@ fn lb2_codec_keeps_full_canonical_identity_and_strict_value_bounds() {
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert!(CopyLayoutBinding::decode(&trailing).is_err());
+        let original_storage = binding.storage();
+        let LayoutProvenance::VerifiedCopySource { import_scoped, .. } = &mut binding.provenance
+        else {
+            unreachable!()
+        };
+        *import_scoped = true;
+        let scoped = CopyLayoutBinding::decode(&binding.encode().unwrap()).unwrap();
+        assert_eq!(scoped, binding);
+        assert_eq!(
+            scoped.storage(),
+            LayoutStorage::Import {
+                namespace: binding.namespace,
+                scan: binding.scan,
+            }
+        );
+        assert_ne!(
+            chunk_key(scoped.storage(), binding.manifest, 0),
+            chunk_key(original_storage, binding.manifest, 0)
+        );
         binding.path.push('x');
         assert!(binding.encode().is_err());
     }
