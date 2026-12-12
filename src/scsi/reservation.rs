@@ -273,8 +273,16 @@ fn fence_inner(
         return Ok(FenceOutcome::Superseded { holder: newer });
     }
 
-    pr_out(dev, SA_OUT_REGISTER_IGNORE, 0, 0, key.0)?;
-    // 注册之后重新读：若持有者就是本发起方（同节点新一轮），预留已跟随新键，不需要也不能抢占自己。
+    let register = match target {
+        FenceTarget::Any => SA_OUT_REGISTER_IGNORE,
+        #[cfg(feature = "fdb")]
+        // RK=0 with REGISTER requires an unregistered I_T nexus. The target
+        // rejects a shared nexus atomically, preserving the original key.
+        FenceTarget::Known(_) => SA_OUT_REGISTER,
+    };
+    pr_out(dev, register, 0, 0, key.0)?;
+    // Standalone fencing can rekey the current nexus. Managed fencing must
+    // still see the original holder and abort its tasks before proceeding.
     let mid = read_status(dev)?;
     if !target.matches(&mid, Some(key)) {
         return Ok(FenceOutcome::Unconfirmed {
@@ -284,7 +292,7 @@ fn fence_inner(
     }
     if let Some(newer) = newer_round_holder(&mid, key) {
         // 两次读之间被更新的轮次抢先：撤回刚才的注册，不抢占
-        pr_out(dev, SA_OUT_REGISTER_IGNORE, 0, 0, 0)?;
+        pr_out(dev, SA_OUT_REGISTER, 0, key.0, 0)?;
         return Ok(FenceOutcome::Superseded { holder: newer });
     }
     match mid.holder {
@@ -762,7 +770,7 @@ mod bracketed_read_tests {
 
     #[cfg(feature = "fdb")]
     #[test]
-    fn changing_the_key_does_not_fence_another_handle_on_the_same_initiator() {
+    fn expected_takeover_cannot_replace_the_holder_on_the_same_initiator() {
         use crate::scsi::sim::SimCartridge;
         use crate::tape::commands::TapeDrive;
 
@@ -790,22 +798,28 @@ mod bracketed_read_tests {
         let mut data = [0; 32];
         let count = drive.read_block(&mut data).unwrap();
         assert_eq!(&data[..count], b"first");
+        let reservation = read_status(&original).unwrap();
         assert!(matches!(
-            fence_expected(&successor, new_key, Some(old_key)).unwrap(),
-            FenceOutcome::Unconfirmed { .. }
+            fence_expected(&successor, new_key, Some(old_key)),
+            Err(TapeError::ReservationConflict { .. })
         ));
-        verify_holder(&successor, new_key).unwrap();
+        assert_eq!(read_status(&original).unwrap(), reservation);
+        verify_holder(&original, old_key).unwrap();
         assert!(ownership_lost(
             &TapeDrive::new(&different_initiator)
                 .read_block(&mut data)
                 .unwrap_err()
         ));
-        assert!(ownership_lost(
-            &verify_holder(&original, old_key).unwrap_err()
-        ));
 
-        // A READ with only the old local permit still reaches the drive.
-        let count = drive.read_block(&mut data).unwrap();
+        assert!(matches!(
+            fence_expected(&different_initiator, new_key, Some(old_key)).unwrap(),
+            FenceOutcome::Fenced { .. }
+        ));
+        assert!(ownership_lost(&drive.read_block(&mut data).unwrap_err()));
+        // The refused takeover and the fenced old handle left the position alone.
+        let count = TapeDrive::new(&different_initiator)
+            .read_block(&mut data)
+            .unwrap();
         assert_eq!(&data[..count], b"second");
     }
 
