@@ -492,7 +492,10 @@ impl ManagedCatalog {
         };
         let key = proof.location.key(binding);
         #[cfg(test)]
-        attach_test_fault::fire(binding.namespace, attach_test_fault::AttachTestPoint::BeforeSubmit)?;
+        attach_test_fault::fire(
+            binding.namespace,
+            attach_test_fault::AttachTestPoint::BeforeSubmit,
+        )?;
         self.db
             .run(|tr, _| {
                 let raw = raw.clone();
