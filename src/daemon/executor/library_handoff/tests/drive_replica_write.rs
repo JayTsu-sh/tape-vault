@@ -999,9 +999,22 @@ fn run_native_sim(single: bool, native: bool, ordinary_fuse: Option<fuse_crash::
         let mut seen = writes.drives.lock().unwrap().clone();
         seen.sort();
         assert_eq!(seen, vec![0, 1]);
-        let (status, _, body) = rt.block_on(s3_request(address, "GET", &path, None, b""));
+        let (status, headers, body) = rt.block_on(s3_request(address, "GET", &path, None, b""));
         assert_eq!(status, 200);
         assert_eq!(body, PAYLOAD);
+        let resumed = rt.block_on(s3_request_with_headers(
+            peer_address,
+            "GET",
+            &path,
+            None,
+            b"",
+            &[
+                ("if-match", headers["etag"].to_str().unwrap()),
+                ("range", "bytes=1-3"),
+            ],
+        ));
+        assert_eq!(resumed.0, 206);
+        assert_eq!(resumed.2, PAYLOAD[1..4]);
         let archived = client.replicated_archive_status(pool, operation).unwrap();
         assert_eq!(archived["status"], "committed");
         assert_eq!(archived["file_version"], 1);
