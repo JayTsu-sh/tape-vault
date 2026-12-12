@@ -109,15 +109,16 @@ impl ActiveMediaReader<'_> {
         pool: Uuid,
         spool_dir: &Path,
         session: (&mut Option<ReadSession>, Option<MountedReadLabel>),
+        object: Option<(Uuid, u64)>,
     ) -> Result<Option<File>> {
-        let target = ReadTarget::LoadedDrive(path, owner);
+        let target = ReadTarget::LoadedDrive(path, owner, object);
         match self
             .read_session(target, pool, spool_dir, session, None, None)
             .await?
         {
             Some(SessionBody::File(file)) => Ok(Some(file)),
             None => self
-                .read_loaded_drive(owner, path, pool, spool_dir)
+                .read_loaded_drive(owner, path, pool, spool_dir, object)
                 .await
                 .map(|read| read.map(|value| value.file)),
             _ => unreachable!("whole read returned a range"),
@@ -135,9 +136,10 @@ impl ActiveMediaReader<'_> {
     ) -> Result<bool> {
         use crate::daemon::executor::LoadedRead;
         let (target, pool) = match target {
-            LoadedRead::File { path, pool } => {
-                (ReadTarget::LoadedDrive(path.as_bytes(), owner), *pool)
-            }
+            LoadedRead::File { path, pool, object } => (
+                ReadTarget::LoadedDrive(path.as_bytes(), owner, *object),
+                *pool,
+            ),
             LoadedRead::Replica(selection) => {
                 (ReadTarget::Replica(selection, Some(owner)), selection.pool)
             }
@@ -173,8 +175,30 @@ impl ActiveMediaReader<'_> {
         let binding = source.layout_binding();
         let mut whole_digest = None;
         let mut empty = false;
+        let window_allowed = matches!(
+            stream,
+            Some((
+                StreamReadRequest::Whole { .. } | StreamReadRequest::S3Range { .. },
+                _
+            ))
+        );
         let range = match stream {
             Some((StreamReadRequest::Range(request), output)) => Some((request, output)),
+            Some((StreamReadRequest::S3Range { start, end }, output)) => {
+                if matches!(target, ReadTarget::LoadedDrive(_, _, None)) {
+                    return Err(TapeError::ReadIntegrity("S3 范围读取缺少已准入的对象版本"));
+                }
+                let metadata = source.metadata();
+                Some((
+                    RangeRequest {
+                        file: metadata.id,
+                        version: metadata.head.version,
+                        start,
+                        end,
+                    },
+                    output,
+                ))
+            }
             Some((StreamReadRequest::Whole { object, length }, output)) => {
                 let metadata = source.metadata();
                 if object.is_some_and(|id| id != (metadata.id, metadata.head.version))
@@ -530,7 +554,7 @@ impl ActiveMediaReader<'_> {
                                         }
                                         drive.locate(partition, block, true)?;
                                     }
-                                    if !whole || !body_pr_window_enabled() {
+                                    if !window_allowed || !body_pr_window_enabled() {
                                         return writer
                                             .read_batches(|buffer| drive.read_fixed_batch(buffer));
                                     }

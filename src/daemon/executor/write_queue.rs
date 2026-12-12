@@ -158,6 +158,7 @@ mod tests {
             target: super::super::LoadedRead::File {
                 path: "/barrier".into(),
                 pool: Uuid::new_v4(),
+                object: None,
             },
             reply: channel().0,
         })

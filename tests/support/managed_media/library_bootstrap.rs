@@ -902,6 +902,7 @@ fn native_cli_and_drives(reclaim_group: Option<bool>, fuse: bool, park_after_unl
                 )
                 .unwrap(),
                 pool,
+                object: None,
             },
             reply,
         })

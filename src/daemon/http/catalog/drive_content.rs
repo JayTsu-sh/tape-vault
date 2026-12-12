@@ -204,6 +204,7 @@ pub(super) async fn read(
                 LoadedRead::File {
                     path: path.clone(),
                     pool: pool_id,
+                    object: None,
                 },
                 range,
                 permit,

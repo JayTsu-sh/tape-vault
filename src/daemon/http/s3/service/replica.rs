@@ -373,16 +373,23 @@ async fn dispatch_drive_replica(
         return Err(unavailable("转发期间副本驱动器 owner 已变化"));
     }
     if local == u64::from(owner.claim.node) {
-        use crate::daemon::media_read::range::StreamReadRequest;
-        if range.is_none()
+        use crate::daemon::media_read::range::{MAX_RANGE_BYTES, StreamReadRequest};
+        let stream = match range {
+            None => Some(StreamReadRequest::Whole {
+                object: None,
+                length: selection.size,
+            }),
+            Some(range) => download::parse_range(range, selection.size)
+                .and_then(Result::ok)
+                .filter(|(start, end)| end - start <= MAX_RANGE_BYTES)
+                .map(|(start, end)| StreamReadRequest::S3Range { start, end }),
+        };
+        if let Some(stream) = stream
             && let Some(response) = crate::daemon::http::drive_download::stream_loaded_content(
                 &drive.context,
                 &owner,
                 crate::daemon::executor::LoadedRead::Replica(Box::new(selection.clone())),
-                StreamReadRequest::Whole {
-                    object: None,
-                    length: selection.size,
-                },
+                stream,
                 None,
                 selection.size,
                 permit.clone(),

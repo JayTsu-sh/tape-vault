@@ -1192,7 +1192,7 @@ impl Worker {
                             let reader = self.reader_on(&tracked, drive.claim, permit);
                             let spool = self.files.spool_dir();
                             let result = match &target {
-                                LoadedRead::File { path, pool } => {
+                                LoadedRead::File { path, pool, object } => {
                                     reader
                                         .read_loaded_with_session(
                                             &owner,
@@ -1200,6 +1200,7 @@ impl Worker {
                                             *pool,
                                             spool,
                                             (&mut saved, label),
+                                            *object,
                                         )
                                         .await
                                 }
