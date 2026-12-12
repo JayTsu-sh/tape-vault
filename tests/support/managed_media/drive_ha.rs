@@ -1860,14 +1860,36 @@ fn exercise_drive_reads(scenario: Scenario, read_fdb_fault: bool) {
             whole_batches
         );
         let fixed = reads.fixed_reads.load(Ordering::Relaxed);
-        let range = servers[&73].request(
+        let etag = batched
+            .1
+            .lines()
+            .find_map(|line| line.strip_prefix("etag: "))
+            .expect("原对象响应缺少 ETag");
+        let trace_start = reads.range_commands.lock().unwrap().len();
+        let range = servers[&72].request(
             "GET",
             &format!("/{bucket}/batched"),
-            Some("Range: bytes=0-8388607\r\n"),
+            Some(&format!(
+                "Range: bytes=2097152-10485759\r\nIf-Match: {etag}\r\n"
+            )),
         );
         assert_eq!(range.0, 206);
-        assert_eq!(range.2, batched.2[..8 << 20]);
+        assert_eq!(range.2, batched.2[2 << 20..10 << 20]);
         assert_eq!(reads.fixed_reads.load(Ordering::Relaxed) - fixed, 4);
+        let range_used_window = {
+            let trace = reads.range_commands.lock().unwrap();
+            let body = trace[trace_start..]
+                .iter()
+                .copied()
+                .filter(|op| matches!(op, 0x08 | 0x5e))
+                .collect::<Vec<_>>();
+            body.windows(2).any(|commands| commands == [0x08, 0x08])
+        };
+        assert_eq!(
+            range_used_window,
+            std::env::var("TAPE_RS_WHOLE_READ_PR_WINDOW").as_deref() == Ok("4"),
+            "更换 S3 入口后的固定块 Range 续读必须遵守执行节点的 PR 窗口配置"
+        );
         reads.short_fixed_after.store(2, Ordering::Relaxed);
         let fixed = reads.fixed_reads.load(Ordering::Relaxed);
         let recovered = servers[&73].request("GET", &format!("/{bucket}/batched"), None);

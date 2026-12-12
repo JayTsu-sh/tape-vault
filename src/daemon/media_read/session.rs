@@ -530,7 +530,7 @@ impl ActiveMediaReader<'_> {
                                         }
                                         drive.locate(partition, block, true)?;
                                     }
-                                    if !whole || !body_pr_window_enabled() {
+                                    if !body_pr_window_enabled() {
                                         return writer
                                             .read_batches(|buffer| drive.read_fixed_batch(buffer));
                                     }
