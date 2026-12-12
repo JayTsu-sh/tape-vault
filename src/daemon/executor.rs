@@ -242,7 +242,11 @@ pub enum ExecRequest {
 #[cfg(feature = "fdb")]
 #[derive(Debug)]
 pub enum LoadedRead {
-    File { path: String, pool: uuid::Uuid },
+    File {
+        path: String,
+        pool: uuid::Uuid,
+        object: Option<(uuid::Uuid, u64)>,
+    },
     Replica(Box<crate::managed_catalog::ReplicaRead>),
 }
 

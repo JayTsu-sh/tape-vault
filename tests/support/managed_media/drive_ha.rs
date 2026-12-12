@@ -568,7 +568,13 @@ fn s3_cold_get_reads_published_layout_without_scanning_tape_index() {
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER 和私有 fdbserver PID，验证流式 GET 在途读期间目录断连"]
 fn s3_streaming_get_stops_after_fdb_permission_is_lost() {
-    exercise_drive_reads(Scenario::CatalogCold, true);
+    exercise_drive_reads(Scenario::CatalogCold, Some(ReadFault::Whole));
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER 和私有 fdbserver PID，验证 Range 续读在途失权"]
+fn s3_range_get_stops_after_fdb_permission_is_lost() {
+    exercise_drive_reads(Scenario::CatalogCold, Some(ReadFault::Range));
 }
 
 #[test]
@@ -889,10 +895,16 @@ fn drive_fixture(
 }
 
 fn run_drive_reads(scenario: Scenario) {
-    exercise_drive_reads(scenario, false);
+    exercise_drive_reads(scenario, None);
 }
 
-fn exercise_drive_reads(scenario: Scenario, read_fdb_fault: bool) {
+#[derive(Clone, Copy)]
+enum ReadFault {
+    Whole,
+    Range,
+}
+
+fn exercise_drive_reads(scenario: Scenario, read_fdb_fault: Option<ReadFault>) {
     let _ = env_logger::builder().is_test(true).try_init();
     let write_yield = matches!(
         scenario,
@@ -909,7 +921,7 @@ fn exercise_drive_reads(scenario: Scenario, read_fdb_fault: bool) {
                 | Scenario::WriteCold
         );
     let cluster = std::env::var("FDB_TEST_CLUSTER").expect("需要隔离 FDB");
-    let isolated_fdb = (scenario == Scenario::WriteFdbFault || read_fdb_fault)
+    let isolated_fdb = (scenario == Scenario::WriteFdbFault || read_fdb_fault.is_some())
         .then(|| ResumeIsolatedFdb::from_fixture(&cluster));
     let _network = unsafe { foundationdb::boot() };
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1834,21 +1846,28 @@ fn exercise_drive_reads(scenario: Scenario, read_fdb_fault: bool) {
         let imported = servers[&73].request("GET", &format!("/{bucket}/imported"), None);
         assert_eq!(imported.0, 200);
         assert_eq!(imported.2, b"imported payload");
-        let fixed = reads.fixed_reads.load(Ordering::Relaxed);
-        let trace_start = reads.range_commands.lock().unwrap().len();
-        let batched = servers[&73].request("GET", &format!("/{bucket}/batched"), None);
-        assert_eq!(batched.0, 200);
-        assert_eq!(batched.2, batched_payload());
-        if std::env::var("TAPE_RS_WHOLE_READ_PR_WINDOW").as_deref() == Ok("4") {
-            let trace = reads.range_commands.lock().unwrap();
-            let body = trace[trace_start..]
+        let window_enabled = std::env::var("TAPE_RS_WHOLE_READ_PR_WINDOW").as_deref() == Ok("4");
+        let batches_between_checks = |start: usize| {
+            reads.range_commands.lock().unwrap()[start..]
                 .iter()
                 .copied()
                 .filter(|op| matches!(op, 0x08 | 0x5e))
-                .collect::<Vec<_>>();
+                .collect::<Vec<_>>()
+                .split(|op| *op == 0x5e)
+                .map(<[_]>::len)
+                .max()
+                .unwrap_or_default()
+        };
+        let fixed = reads.fixed_reads.load(Ordering::Relaxed);
+        let trace_start = reads.range_commands.lock().unwrap().len();
+        let path = format!("/{bucket}/batched");
+        let batched = servers[&73].request("GET", &path, None);
+        assert_eq!(batched.0, 200);
+        assert_eq!(batched.2, batched_payload());
+        if window_enabled {
             assert!(
-                body.windows(2).any(|commands| commands == [0x08, 0x08]),
-                "连续正文读取窗口必须有相邻 READ，中间无需再次检查 PR"
+                batches_between_checks(trace_start) > 1,
+                "整对象正文读取窗口必须有相邻 READ"
             );
         }
         let whole_batches = match std::env::var("TAPE_RS_WHOLE_READ_BATCH_MIB").as_deref() {
@@ -1859,37 +1878,54 @@ fn exercise_drive_reads(scenario: Scenario, read_fdb_fault: bool) {
             reads.fixed_reads.load(Ordering::Relaxed) - fixed,
             whole_batches
         );
-        let fixed = reads.fixed_reads.load(Ordering::Relaxed);
+
+        let start = 2 << 20;
+        let end = 12 << 20;
         let etag = batched
             .1
             .lines()
             .find_map(|line| line.strip_prefix("etag: "))
             .expect("原对象响应缺少 ETag");
+        let headers = |tag| format!("Range: bytes={start}-{}\r\nIf-Match: {tag}\r\n", end - 1);
+        let resumed = || servers[&72].request("GET", &path, Some(&headers(etag)));
+        let fixed = reads.fixed_reads.load(Ordering::Relaxed);
+        let rejected = servers[&72].request("GET", &path, Some(&headers("\"stale\"")));
+        assert_eq!(rejected.0, 412);
+        assert_eq!(reads.fixed_reads.load(Ordering::Relaxed), fixed);
+
         let trace_start = reads.range_commands.lock().unwrap().len();
-        let range = servers[&72].request(
-            "GET",
-            &format!("/{bucket}/batched"),
-            Some(&format!(
-                "Range: bytes=2097152-10485759\r\nIf-Match: {etag}\r\n"
-            )),
-        );
+        let range = resumed();
         assert_eq!(range.0, 206);
-        assert_eq!(range.2, batched.2[2 << 20..10 << 20]);
-        assert_eq!(reads.fixed_reads.load(Ordering::Relaxed) - fixed, 4);
-        let range_used_window = {
-            let trace = reads.range_commands.lock().unwrap();
-            let body = trace[trace_start..]
-                .iter()
-                .copied()
-                .filter(|op| matches!(op, 0x08 | 0x5e))
-                .collect::<Vec<_>>();
-            body.windows(2).any(|commands| commands == [0x08, 0x08])
-        };
-        assert_eq!(
-            range_used_window,
-            std::env::var("TAPE_RS_WHOLE_READ_PR_WINDOW").as_deref() == Ok("4"),
-            "更换 S3 入口后的固定块 Range 续读必须遵守执行节点的 PR 窗口配置"
+        assert_eq!(range.2, batched.2[start..end]);
+        assert_eq!(reads.fixed_reads.load(Ordering::Relaxed) - fixed, 5);
+        let batches = batches_between_checks(trace_start);
+        if window_enabled {
+            assert!(
+                (2..=4).contains(&batches),
+                "Range READ 的 PR 窗口无效：{batches}"
+            );
+        } else {
+            assert_eq!(batches, 1, "默认逐条复核 Range READ");
+        }
+        let native_batched = format!(
+            "/v1/fdb/files/{}?pool={}&path=L2JhdGNoZWQ",
+            f.serial, f.pools[0]
         );
+        let trace_start = reads.range_commands.lock().unwrap().len();
+        let native_range = servers[&72].request(
+            "GET",
+            &native_batched,
+            Some(&format!("Range: bytes={start}-{}\r\n", end - 1)),
+        );
+        assert_eq!(native_range.0, 206);
+        assert_eq!(native_range.2, batched.2[start..end]);
+        assert_eq!(batches_between_checks(trace_start), 1);
+        reads.short_fixed_after.store(2, Ordering::Relaxed);
+        let fixed = reads.fixed_reads.load(Ordering::Relaxed);
+        let range = resumed();
+        assert_eq!(range.0, 206);
+        assert_eq!(range.2, batched.2[start..end]);
+        assert_eq!(reads.fixed_reads.load(Ordering::Relaxed) - fixed, 2);
         reads.short_fixed_after.store(2, Ordering::Relaxed);
         let fixed = reads.fixed_reads.load(Ordering::Relaxed);
         let recovered = servers[&73].request("GET", &format!("/{bucket}/batched"), None);
@@ -1911,7 +1947,7 @@ fn exercise_drive_reads(scenario: Scenario, read_fdb_fault: bool) {
         assert_eq!(get(0, None).0, 503, "已经隔离的原副本不能再次读取");
         assert_eq!(reads.body_reads.load(Ordering::Relaxed), read_attempts);
         expect_body(1);
-        if read_fdb_fault {
+        if let Some(read_fdb_fault) = read_fdb_fault {
             let fd = isolated_fdb.as_ref().unwrap().0;
             let path = format!("/{bucket}/batched");
             let fixed = reads.fixed_reads.load(Ordering::Relaxed);
@@ -1928,9 +1964,13 @@ fn exercise_drive_reads(scenario: Scenario, read_fdb_fault: bool) {
             client
                 .set_read_timeout(Some(Duration::from_secs(8)))
                 .unwrap();
+            let (extra, expected, status) = match read_fdb_fault {
+                ReadFault::Whole => (String::new(), batched.2.as_slice(), 200),
+                ReadFault::Range => (headers(etag), &batched.2[start..end], 206),
+            };
             write!(
                 client,
-                "GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"
+                "GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n{extra}\r\n"
             )
             .unwrap();
             let mut wire = BufReader::new(client);
@@ -1938,15 +1978,18 @@ fn exercise_drive_reads(scenario: Scenario, read_fdb_fault: bool) {
             while !header.ends_with("\r\n\r\n") {
                 assert_ne!(wire.read_line(&mut header).unwrap(), 0);
             }
-            assert!(header.starts_with("HTTP/1.1 200 "), "{header}");
+            assert!(
+                header.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{header}"
+            );
             assert!(
                 header
                     .to_ascii_lowercase()
-                    .contains(&format!("content-length: {}", batched.2.len()))
+                    .contains(&format!("content-length: {}", expected.len()))
             );
             let mut prefix = [0u8; 32];
             wire.read_exact(&mut prefix).unwrap();
-            assert_eq!(prefix, batched.2[..prefix.len()]);
+            assert_eq!(prefix, expected[..prefix.len()]);
             reading.recv_timeout(Duration::from_secs(5)).unwrap();
 
             kill(fd, Signal::SIGSTOP).unwrap();
@@ -1958,12 +2001,12 @@ fn exercise_drive_reads(scenario: Scenario, read_fdb_fault: bool) {
                 assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
             }
             assert!(returned.elapsed() < Duration::from_secs(3));
-            assert!(prefix.len() + suffix.len() < batched.2.len());
+            assert!(prefix.len() + suffix.len() < expected.len());
             assert_eq!(reads.fixed_reads.load(Ordering::Relaxed), fixed + 3);
             kill(fd, Signal::SIGCONT).unwrap();
-        } else if std::env::var("TAPE_RS_WHOLE_READ_PR_WINDOW").as_deref() == Ok("4") {
+        } else if window_enabled {
             reads.lose_fixed_owner.store(true, Ordering::Relaxed);
-            let lost = servers[&73].request("GET", &format!("/{bucket}/batched"), None);
+            let lost = resumed();
             assert_eq!(lost.0, 503);
             let after_loss = reads.loss_trace_end.lock().unwrap().unwrap();
             let trace = reads.range_commands.lock().unwrap();

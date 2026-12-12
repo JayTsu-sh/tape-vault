@@ -79,7 +79,7 @@ pub struct ReclaimDriveRead<'a> {
 #[derive(Clone, Copy)]
 enum ReadTarget<'a> {
     Published(&'a [u8]),
-    LoadedDrive(&'a [u8], &'a DriveReadOwner),
+    LoadedDrive(&'a [u8], &'a DriveReadOwner, Option<(Uuid, u64)>),
     Replica(&'a ReplicaRead, Option<&'a DriveReadOwner>),
     ReclaimSource(&'a ReclaimReservation, &'a ReclaimFile, &'a [u8]),
     ReclaimDestination(&'a ReclaimReservation, &'a [u8]),
@@ -121,7 +121,7 @@ impl<'a> ReadTarget<'a> {
     fn authority(self, volume: Uuid) -> ReadAuthority<'a> {
         match self {
             Self::Published(_) | Self::Replica(_, None) => ReadAuthority::Published,
-            Self::LoadedDrive(_, owner) | Self::Replica(_, Some(owner)) => {
+            Self::LoadedDrive(_, owner, _) | Self::Replica(_, Some(owner)) => {
                 ReadAuthority::LoadedDrive(owner)
             }
             Self::ReclaimSource(parent, _, _)
@@ -143,7 +143,7 @@ impl<'a> ReadTarget<'a> {
                     )
                     .await
             }
-            Self::LoadedDrive(path, owner) => {
+            Self::LoadedDrive(path, owner, _) => {
                 reader
                     .check_readable_for(ReadAuthority::LoadedDrive(owner))
                     .await?;
@@ -183,6 +183,12 @@ impl<'a> ReadTarget<'a> {
                 .map(|read| Some(read.into_source())),
         };
         let result = result.map_err(|error| TapeError::Catalog(error.to_string()))?;
+        if let Self::LoadedDrive(_, _, Some(expected)) = self
+            && let Some(source) = &result
+            && (source.metadata().id, source.metadata().head.version) != expected
+        {
+            return Err(TapeError::ReadIntegrity("读带前对象版本已变化"));
+        }
         if let Self::ReclaimSource(parent, file, _) = self
             && let Some(source) = &result
             && (source.copy().volume_id != parent.spec().volume()
@@ -804,9 +810,10 @@ impl ActiveMediaReader<'_> {
         path: &[u8],
         pool: Uuid,
         spool_dir: &Path,
+        object: Option<(Uuid, u64)>,
     ) -> Result<Option<ActiveMediaRead>> {
         self.read_scoped(
-            ReadTarget::LoadedDrive(path, owner),
+            ReadTarget::LoadedDrive(path, owner, object),
             Some(pool),
             spool_dir,
             spool_dir,

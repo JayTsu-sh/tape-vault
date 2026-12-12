@@ -72,10 +72,24 @@ impl RangeRequest {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum StreamReadRequest {
     Range(RangeRequest),
+    S3Range {
+        start: u64,
+        end: u64,
+    },
     Whole {
         object: Option<(Uuid, u64)>,
         length: u64,
     },
+}
+
+impl StreamReadRequest {
+    pub(crate) fn range_bounds(self) -> Option<(u64, u64)> {
+        match self {
+            Self::Range(request) => Some((request.start, request.end)),
+            Self::S3Range { start, end } => Some((start, end)),
+            Self::Whole { .. } => None,
+        }
+    }
 }
 
 /// Speculative metadata and buffers held only for the existing admitted

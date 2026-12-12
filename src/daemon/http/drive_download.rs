@@ -57,6 +57,7 @@ pub(super) async fn read_range_content(
         crate::daemon::executor::LoadedRead::File {
             path: path.into(),
             pool,
+            object: None,
         },
         StreamReadRequest::Range(request),
         None,
@@ -105,8 +106,11 @@ pub(super) async fn stream_loaded_content(
         }
     };
     let len = match request {
-        StreamReadRequest::Range(range) => range.end - range.start,
         StreamReadRequest::Whole { length, .. } => length,
+        range => {
+            let (start, end) = range.range_bounds().expect("range request");
+            end - start
+        }
     };
     let mut response = Response::new(Body::new(RangeBody {
         first: Some(first),
@@ -117,11 +121,11 @@ pub(super) async fn stream_loaded_content(
     response
         .headers_mut()
         .insert(header::CONTENT_LENGTH, len.into());
-    if let StreamReadRequest::Range(range) = request {
+    if let Some((start, end)) = request.range_bounds() {
         *response.status_mut() = StatusCode::PARTIAL_CONTENT;
         response.headers_mut().insert(
             header::CONTENT_RANGE,
-            format!("bytes {}-{}/{total}", range.start, range.end - 1)
+            format!("bytes {start}-{}/{total}", end - 1)
                 .parse()
                 .unwrap(),
         );
@@ -219,6 +223,7 @@ mod tests {
                 crate::daemon::executor::LoadedRead::File {
                     path: "/a".into(),
                     pool: uuid::Uuid::new_v4(),
+                    object: None,
                 },
                 None,
                 slots.clone().try_acquire_owned().unwrap(),

@@ -251,6 +251,7 @@ fn control_only_executor_never_reports_fenced_serving_or_business_success() {
             target: super::super::executor::LoadedRead::File {
                 path: "/x".into(),
                 pool: uuid::Uuid::new_v4(),
+                object: None,
             },
             reply,
         })

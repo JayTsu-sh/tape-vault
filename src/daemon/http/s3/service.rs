@@ -1147,14 +1147,9 @@ async fn get(
         let ReadDestination::Loaded(drive, owner) = &destination else {
             unreachable!("metadata request cannot read");
         };
-        use crate::daemon::media_read::range::{RangeRequest, StreamReadRequest};
+        use crate::daemon::media_read::range::StreamReadRequest;
         let request = if let Some(Ok((start, end))) = parsed {
-            StreamReadRequest::Range(RangeRequest {
-                file: id,
-                version: head.version,
-                start,
-                end,
-            })
+            StreamReadRequest::S3Range { start, end }
         } else {
             StreamReadRequest::Whole {
                 object: Some((id, head.version)),
@@ -1167,6 +1162,7 @@ async fn get(
             crate::daemon::executor::LoadedRead::File {
                 path: path.into(),
                 pool,
+                object: Some((id, head.version)),
             },
             request,
             prepared,
@@ -1186,6 +1182,7 @@ async fn get(
                         crate::daemon::executor::LoadedRead::File {
                             path: path.into(),
                             pool,
+                            object: Some((id, head.version)),
                         },
                         range.map(str::to_owned),
                         permit,
