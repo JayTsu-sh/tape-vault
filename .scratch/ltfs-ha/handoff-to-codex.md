@@ -1,3 +1,9 @@
+# 接续更新（2026-12-12，PR #81 复审）
+
+- 分支 `feat/shared-ie-move-reconciliation`，基线 `6f8832d`。入库按原放入代次核对实物与历史，新增等槽取消、物理库直管和入向 MOVE 独立证据恢复。逐驱回收依据原父任务验证双驱代次，单独校验设备执行许可与原 PR。
+- [复审记录](../shared-ie-move/PLAN.md)和[逐项结果](../shared-ie-move/review-81-results.tsv)记录全仓串行 1182 项、隔离联测 37 项通过。FUSE 卸载后读取一度返回 `NoLeader`，独立复测通过，具体诱因未确定。复测需为索引核验预留足够本地空间。
+- 仅验证隔离 FDB、模拟设备和本地测试挂载。未部署、未接触真实带库。授权服务新增动作与旧检查点限制见[网关契约](../../docs/reference/shared-ie-gateway.md)。
+
 # 接续更新（2026-12-11，共享 I/E MOVE 同槽换带结清）
 
 - 工作树 `/home/along/atl/tape-rs` 当前开发分支为 `feat/shared-ie-move-reconciliation`，包含原有两笔提交 `03b09af` 和 `4ffdb94`。本地 `main` 与 `origin/main` 均指向 `6f8832d`。现有 `feat/shared-ie-media-move` 工作树保留。
