@@ -22,9 +22,12 @@ pub(in crate::daemon) async fn resume_original_reclaim_checkpoint<'a>(
         context.current_index(),
         context.plan(),
     )?;
+    // The FDB pair epoch and the destination's physical reservation round
+    // are independently fenced. An adopted batch keeps the original issuer.
+    require_original_device(io.key(), io.transport().execution_guard())?;
     require_original_epochs(
         context.owner(),
-        io.key().round(),
+        io.scope().owner(),
         context.issuing_execution_epoch(),
         context.files(),
     )?;
@@ -301,14 +304,26 @@ fn require_original_commit(
     )
 }
 
+fn require_original_device(
+    key: crate::scsi::reservation::ReservationKey,
+    execution: Option<(u64, usize)>,
+) -> Result<()> {
+    if !key.is_ours() || execution.map(|guard| guard.0) != Some(key.round()) {
+        return Err(TapeError::Catalog(
+            "原回收检查点的驱动器执行许可与 PR 不符".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn require_original_epochs(
     live_owner: u64,
-    key_round: u64,
+    scope_owner: u64,
     issuer: u64,
     files: &[PreparedActiveFile],
 ) -> Result<()> {
     if live_owner == 0
-        || live_owner != key_round
+        || live_owner != scope_owner
         || issuer == 0
         || files.is_empty()
         || files.iter().any(|f| f.receipt.owner_epoch != issuer)
@@ -478,6 +493,13 @@ mod tests {
     fn live_authority_and_original_issuer_are_separate_and_both_required() {
         let (_library, _device, _current, file, _donor) = original_checkpoint();
         let files = std::slice::from_ref(&file);
+        let pair = (1u64 << 63) | 2;
+        let key = ReservationKey::new(1, 8);
+        assert!(require_original_device(key, Some((8, 1))).is_ok());
+        assert!(require_original_device(key, Some((pair, 1))).is_err());
+        assert!(require_original_device(key, None).is_err());
+        assert!(require_original_epochs(pair, pair, 7, files).is_ok());
+        assert!(require_original_epochs(pair, 8, 7, files).is_err());
         assert!(require_original_epochs(8, 8, 7, files).is_ok());
         assert!(require_original_epochs(7, 7, 7, files).is_ok());
         assert!(require_original_epochs(8, 7, 7, files).is_err());
