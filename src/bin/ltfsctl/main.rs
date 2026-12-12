@@ -19,12 +19,15 @@ struct Args {
     /// 节点的客户端接口地址，重复给出
     #[arg(short = 'e', long = "endpoint", required = true)]
     endpoints: Vec<String>,
-    /// 目标带库的真实 changer 序列号；省略时访问默认库
+    /// 带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
     #[arg(short = 'l', long, global = true)]
     library: Option<String>,
     /// 目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
     #[arg(short = 'p', long, global = true)]
     pool: Option<String>,
+    /// 共享 MOVE 管理域；-e 使用部署环境的认证网关
+    #[arg(long, global = true)]
+    management_domain: Option<uuid::Uuid>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -345,8 +348,18 @@ enum NodeCmd {
 #[derive(Subcommand)]
 enum TaskCmd {
     List,
-    Show { id: String },
-    Cancel { id: String },
+    Show {
+        id: String,
+        /// 批次内的原项目 UUID
+        #[arg(long)]
+        item: Option<uuid::Uuid>,
+    },
+    Cancel {
+        id: String,
+        /// 批次内的原项目 UUID
+        #[arg(long)]
+        item: Option<uuid::Uuid>,
+    },
 }
 
 #[derive(Clone, ValueEnum)]
@@ -360,6 +373,14 @@ enum AdminMethod {
 enum TapeCmd {
     /// 导入已有 LTFS 索引或刷新已分配卷的 FDB 目录；不格式化或擦除
     Import(tape_import::Command),
+    /// 申请一次按原交接取带
+    Pickup(lifecycle::Pickup),
+    /// 申请一次将新介质放入共享 I/E 槽
+    Deposit(lifecycle::Deposit),
+    /// 按原放入代次和介质历史归库
+    Intake(lifecycle::Intake),
+    /// 申请受控取空待核对的共享 I/E 槽
+    InspectRemove(lifecycle::InspectRemove),
     /// 列出磁带状态和容量
     List {
         #[command(flatten)]
@@ -377,7 +398,7 @@ enum TapeCmd {
     Assign(lifecycle::Assign),
     /// 异步证明无引用后解除池归属，不擦除介质
     Unassign(lifecycle::Targets),
-    /// 异步移动介质到 homeslot 或 ieslot
+    /// 移动介质到 homeslot 或 ieslot，默认等待任务结果
     Move(lifecycle::Move),
     /// 将已分配磁带设为离线；返回管理任务号
     Offline(lifecycle::Offline),
@@ -1040,11 +1061,29 @@ fn main() {
                         print_json(serde_json::json!({"version":1,"items":items}));
                     }
                     command => {
-                        let (text, cancel) = match command {
-                            TaskCmd::Show { id } => (id, false),
-                            TaskCmd::Cancel { id } => (id, true),
+                        let (text, item, cancel) = match command {
+                            TaskCmd::Show { id, item } => (id, item, false),
+                            TaskCmd::Cancel { id, item } => (id, item, true),
                             TaskCmd::List => unreachable!(),
                         };
+                        if text.starts_with("batch-") {
+                            let domain = args
+                                .management_domain
+                                .ok_or("批次任务须指定 --management-domain 和认证网关")?;
+                            let result = match (cancel, item) {
+                                (false, None) => client.get_move_batch(domain, &text)?,
+                                (false, Some(item)) => client.get_move_item(domain, &text, item)?,
+                                (true, None) => client.cancel_move_batch(domain, &text)?,
+                                (true, Some(item)) => {
+                                    client.cancel_move_item(domain, &text, item)?
+                                }
+                            };
+                            print_json(result);
+                            return Ok(());
+                        }
+                        if item.is_some() {
+                            return Err("--item 只用于 MOVE 批次任务".into());
+                        }
                         let id = text.parse::<tape_rs::management_task_id::ManagementTaskId>()?;
                         if args
                             .library
@@ -1127,14 +1166,80 @@ fn main() {
                 command,
             )?,
             Cmd::Tape {
+                cmd: TapeCmd::Pickup(command),
+            } => {
+                let domain = args
+                    .management_domain
+                    .ok_or("取带须指定 --management-domain 和认证网关")?;
+                lifecycle::pickup(
+                    &tape_rs::client::fdb::FdbClient::new(args.endpoints.clone())?,
+                    domain,
+                    args.library.as_deref(),
+                    command,
+                )?;
+            }
+            Cmd::Tape {
+                cmd: TapeCmd::Deposit(command),
+            } => {
+                let domain = args
+                    .management_domain
+                    .ok_or("放带须指定 --management-domain 和认证网关")?;
+                lifecycle::deposit(
+                    &tape_rs::client::fdb::FdbClient::new(args.endpoints.clone())?,
+                    domain,
+                    args.library.as_deref(),
+                    command,
+                )?;
+            }
+            Cmd::Tape {
+                cmd: TapeCmd::Intake(command),
+            } => {
+                let domain = args
+                    .management_domain
+                    .ok_or("入库须指定 --management-domain 和认证网关")?;
+                lifecycle::intake(
+                    &tape_rs::client::fdb::FdbClient::new(args.endpoints.clone())?,
+                    domain,
+                    args.library.as_deref(),
+                    command,
+                )?;
+            }
+            Cmd::Tape {
+                cmd: TapeCmd::InspectRemove(command),
+            } => {
+                let domain = args
+                    .management_domain
+                    .ok_or("核对取空须指定 --management-domain 和认证网关")?;
+                lifecycle::inspect_remove(
+                    &tape_rs::client::fdb::FdbClient::new(args.endpoints.clone())?,
+                    domain,
+                    args.library.as_deref(),
+                    command,
+                )?;
+            }
+            Cmd::Tape {
                 cmd: TapeCmd::Move(command),
-            } => lifecycle::move_tape(
-                &tape_rs::client::fdb::FdbClient::new(args.endpoints.clone())?,
-                &mut c,
-                args.library.as_deref(),
-                args.pool.as_deref(),
-                command,
-            )?,
+            } => {
+                lifecycle::validate_move_library_option(std::env::args_os().skip(1))?;
+                let client = tape_rs::client::fdb::FdbClient::new(args.endpoints.clone())?;
+                if let Some(domain) = args.management_domain {
+                    lifecycle::move_batch(
+                        &client,
+                        domain,
+                        args.library.as_deref(),
+                        args.pool.as_deref(),
+                        command,
+                    )?;
+                } else {
+                    lifecycle::move_tape(
+                        &client,
+                        &mut c,
+                        args.library.as_deref(),
+                        args.pool.as_deref(),
+                        command,
+                    )?;
+                }
+            }
             Cmd::Tape {
                 cmd: TapeCmd::Offline(command),
             } => lifecycle::offline(
@@ -1295,6 +1400,9 @@ mod inventory_cli_tests {
             vec!["tape", "validate", "TAPE00L8", "-l", "LIB", "-p", "archive"],
             vec!["tape", "unassign", "TAPE00L8", "-l", "LIB", "-p", "archive"],
             vec!["tape", "move", "TAPE00L8", "-l", "LIB", "-L", "ieslot"],
+            vec![
+                "tape", "move", "TAPE00L8", "-l", "LIB", "-L", "ieslot", "--async",
+            ],
             vec!["tape", "move", "--request", "original.json"],
             vec![
                 "tape",

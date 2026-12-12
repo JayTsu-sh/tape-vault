@@ -50,6 +50,11 @@ pub struct ElementStatus {
     pub full: bool,
     /// Access 位；机械手 descriptor 没有该字段。
     pub accessible: Option<bool>,
+    /// InEnab 和 ExEnab 只存在于 I/E 元素描述符。
+    pub import_enabled: Option<bool>,
+    pub export_enabled: Option<bool>,
+    /// I/E 描述符的 ImpExp 位，表示介质由操作员放入。
+    pub operator_inserted: Option<bool>,
     /// Except 位；异常细节保留原始 ASC/ASCQ。
     pub exception: bool,
     pub asc: u8,
@@ -84,6 +89,11 @@ impl ElementStatus {
     pub fn is_cleaning(&self) -> bool {
         self.cleaning_source().is_some()
     }
+
+    pub(crate) fn is_data_medium(&self) -> bool {
+        // TS4300 Element Status: 1 = data medium, 4 = WORM medium.
+        self.full && matches!(self.medium_type, Some(1 | 4)) && !self.is_cleaning()
+    }
 }
 
 /// IBM TS4300 SCSI Reference SC27-4641-00，READ ELEMENT STATUS：2=Cleaning。
@@ -117,6 +127,9 @@ mod tests {
             element_type: ElementType::DataTransfer,
             full: false,
             accessible: Some(true),
+            import_enabled: None,
+            export_enabled: None,
+            operator_inserted: None,
             exception: false,
             asc: 0,
             ascq: 0,

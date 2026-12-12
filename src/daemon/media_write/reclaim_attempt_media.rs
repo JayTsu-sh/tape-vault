@@ -105,8 +105,8 @@ pub(in crate::daemon) async fn probe_original_attempt(
 ) -> Result<CapturedAttemptEvidence> {
     let scope = io.scope();
     if !io.key().is_ours()
-        || io.key().round() != scope.owner()
-        || io.transport().execution_guard().map(|guard| guard.0) != Some(scope.owner())
+        || scope.owner() == 0
+        || io.transport().execution_guard().map(|guard| guard.0) != Some(io.key().round())
     {
         return Err(restricted("原attempt探测缺少当前owner/PR/多数派设备守卫"));
     }

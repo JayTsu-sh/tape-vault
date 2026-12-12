@@ -61,10 +61,13 @@ fn confirmed_response(cdb: &[u8], error: &TapeError) -> bool {
             ))
 }
 
+type Preflight<'a> = &'a dyn Fn(&[u8]) -> Result<()>;
+
 /// 每条 CDB 前后核实原任务；一次失权即锁定此实例，不能因依赖恢复自行续写。
 pub(in crate::daemon) struct Guard<'a, F> {
     inner: &'a dyn ScsiTransport,
     authority: F,
+    preflight: Option<Preflight<'a>>,
     lost: Mutex<Option<String>>,
     latch_unit_attention: bool,
 }
@@ -74,9 +77,16 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
         Self {
             inner,
             authority,
+            preflight: None,
             lost: Mutex::new(None),
             latch_unit_attention: false,
         }
+    }
+
+    /// Verify command preconditions that the command itself can invalidate.
+    pub(in crate::daemon) fn with_preflight(mut self, preflight: Preflight<'a>) -> Self {
+        self.preflight = Some(preflight);
+        self
     }
 
     /// A read that brackets several tape operations with one pair of
@@ -125,6 +135,9 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
         operation: impl FnOnce() -> Result<ScsiResult>,
     ) -> Result<ScsiResult> {
         self.check()?;
+        if let Some(preflight) = self.preflight {
+            preflight(cdb)?;
+        }
         let result = operation();
         if let Err(error) = &result
             && (!confirmed_response(cdb, error)
@@ -161,6 +174,18 @@ impl<F: Fn() -> Result<()>> ScsiTransport for Guard<'_, F> {
     }
     fn medium_change_token(&self) -> Option<[u8; 32]> {
         self.inner.medium_change_token()
+    }
+    fn ie_station_continuity(&self, address: u16) -> Option<[u8; 24]> {
+        self.check().ok()?;
+        self.inner.ie_station_continuity(address)
+    }
+    fn changer_inventory_revision(&self) -> Option<[u8; 24]> {
+        self.check().ok()?;
+        self.inner.changer_inventory_revision()
+    }
+    fn storage_placement(&self, address: u16) -> Option<[u8; 24]> {
+        self.check().ok()?;
+        self.inner.storage_placement(address)
     }
     fn session_epoch(&self) -> Option<u64> {
         self.inner.session_epoch()

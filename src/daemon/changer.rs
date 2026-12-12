@@ -19,6 +19,7 @@ use crate::scsi::transport::ScsiTransport;
 use super::drive::{catalog, recall_density, unavailable};
 use super::executor::management::changer_snapshot::Snapshot;
 use super::executor::{DeviceCatalog, ExecEvent, ExecRequest};
+use super::http::shared_ie_gateway::SharedIeGatewayConfig;
 use super::multilib::{LibraryRuntime, scoped_sender};
 use super::net::NodeInput;
 use super::node::RaftNodeStatus;
@@ -29,6 +30,9 @@ mod device;
 mod intake;
 mod media_move;
 mod reclaim;
+mod shared_ie;
+mod shared_ie_door;
+mod shared_ie_intake;
 
 type OpenChanger = dyn Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync;
 const INVENTORY_INTERVAL: Duration = Duration::from_secs(30);
@@ -46,6 +50,18 @@ pub fn spawn_changer_actor(
     node: u8,
     events: mpsc::Sender<NodeInput>,
     writable: bool,
+    open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
+) -> Result<LibraryRuntime> {
+    spawn_changer_actor_with_shared_ie(control, drives, node, events, writable, None, open)
+}
+
+pub fn spawn_changer_actor_with_shared_ie(
+    control: DeviceCatalog,
+    drives: Vec<String>,
+    node: u8,
+    events: mpsc::Sender<NodeInput>,
+    writable: bool,
+    shared_ie: Option<SharedIeGatewayConfig>,
     open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
 ) -> Result<LibraryRuntime> {
     for drive in &drives {
@@ -71,6 +87,7 @@ pub fn spawn_changer_actor(
                 node,
                 events: scoped,
                 writable,
+                shared_ie,
             }
             .run(Arc::new(open), inbox)
         })?;
@@ -83,6 +100,7 @@ struct Worker {
     node: u8,
     events: mpsc::Sender<NodeInput>,
     writable: bool,
+    shared_ie: Option<SharedIeGatewayConfig>,
 }
 
 struct Active {
@@ -91,10 +109,11 @@ struct Active {
     device: GuardedTransport,
     observed_recall: Option<(uuid::Uuid, Instant)>,
     inventory_due: Instant,
-    pending_inventory: Option<serde_json::Value>,
+    pending_inventory: Option<Snapshot>,
     rescan_due: Instant,
     pending_rescan: Option<(ManagementRequest, ChangerRescanSample)>,
     moves: media_move::MoveProgress,
+    shared_export_due: Instant,
     import_due: Instant,
     assign_due: Instant,
     device_due: Instant,
@@ -153,6 +172,7 @@ impl Worker {
             rescan_due: Instant::now(),
             pending_rescan: None,
             moves: media_move::MoveProgress::default(),
+            shared_export_due: Instant::now(),
             import_due: Instant::now(),
             assign_due: Instant::now(),
             device_due: Instant::now(),
@@ -258,20 +278,33 @@ impl Worker {
             active.inventory_due = Instant::now() + INVENTORY_INTERVAL;
             return Ok(());
         }
-        if active.pending_inventory.is_none() {
-            active.pending_inventory = Some(self.capture_inventory(active, permit)?.observation);
+        if active.pending_inventory.is_none()
+            || active
+                .pending_inventory
+                .as_ref()
+                .and_then(|sample| sample.element_placements.as_ref())
+                .is_some_and(|placements| {
+                    active.device.changer_inventory_revision()
+                        != Some(placements.inventory_revision)
+                })
+        {
+            active.pending_inventory = Some(self.capture_inventory(active, permit)?);
         } else {
             reservation::verify_holder(&active.device, claim.reservation())?;
         }
-        let value = active
+        let sample = active
             .pending_inventory
             .as_ref()
             .expect("captured inventory");
         tokio::time::timeout_at(
             self.inventory_deadline(permit, claim.round)?,
-            control
-                .catalog
-                .record_changer_inventory(&control.serial, control.route, claim, value),
+            control.catalog.record_changer_inventory_sample(
+                &control.serial,
+                control.route,
+                claim,
+                &sample.observation,
+                sample.element_placements.as_ref().map(|proof| &proof.slots),
+            ),
         )
         .await
         .map_err(|_| unavailable("机械手库存发布回执超时"))?
@@ -359,6 +392,37 @@ impl Worker {
     async fn tick(&self, active: &mut Active, permit: &Permission) -> Result<()> {
         if active.pending_rescan.is_some() {
             self.poll_rescan(active, permit).await?;
+            return Ok(());
+        }
+        if self.shared_ie.is_some()
+            && tokio::time::timeout_at(
+                self.inventory_deadline(permit, active.claim.round)?,
+                self.poll_ie_door(active, permit),
+            )
+            .await
+            .map_err(|_| unavailable("共享 I/E 门周期回执超时"))??
+        {
+            active.inventory_due = Instant::now();
+            return Ok(());
+        }
+        if self.shared_ie.is_some()
+            && tokio::time::timeout_at(
+                self.inventory_deadline(permit, active.claim.round)?,
+                self.poll_ie_intake(active, permit),
+            )
+            .await
+            .map_err(|_| unavailable("共享 I/E 入库回执超时"))??
+        {
+            return Ok(());
+        }
+        if self.shared_ie.is_some()
+            && tokio::time::timeout_at(
+                self.inventory_deadline(permit, active.claim.round)?,
+                self.poll_shared_export(active, permit),
+            )
+            .await
+            .map_err(|_| unavailable("共享出库回执超时"))??
+        {
             return Ok(());
         }
         if tokio::time::timeout_at(

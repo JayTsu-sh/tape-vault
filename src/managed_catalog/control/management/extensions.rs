@@ -136,11 +136,12 @@ async fn apply_change(
     match text(change, "kind")? {
         "pool-delete" => Err(CatalogError::Invalid("池操作必须由共享池执行器处理")),
         "tape" => {
+            let barcode = text(change, "barcode")?;
             logical_libraries::mechanical_resources_at(tr, namespace, serial, request).await?;
             exclusion::require_available_at(tr, namespace, serial).await?;
+            moves::require_tape_policy_change_at(tr, namespace, serial, barcode).await?;
             reclaim::require_pool_write_at(tr, namespace, id(change, "pool")?).await?;
-            let mut assignment =
-                tape_policy_at(tr, namespace, serial, text(change, "barcode")?).await?;
+            let mut assignment = tape_policy_at(tr, namespace, serial, barcode).await?;
             super::tape_import::require_pool_readable(tr, namespace, assignment.pool_id).await?;
             if assignment.pool_id != id(change, "pool")?
                 || assignment.volume_id != Some(id(change, "volume")?)

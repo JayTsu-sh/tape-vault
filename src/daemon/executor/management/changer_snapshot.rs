@@ -3,6 +3,7 @@ use crate::changer::element::{ElementAddressMap, ElementStatus, ElementType};
 use crate::error::{Result, TapeError};
 use crate::managed_catalog::{ManagementRequest, MoveLocation, MoveLocationKind, MovePlan};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 fn refused(reason: impl Into<String>) -> TapeError {
     TapeError::Refused {
@@ -14,6 +15,12 @@ pub(in crate::daemon) struct Snapshot {
     pub(in crate::daemon) map: ElementAddressMap,
     pub(in crate::daemon) rows: Vec<ElementStatus>,
     pub(in crate::daemon) observation: Value,
+    pub(in crate::daemon) element_placements: Option<ElementPlacementSample>,
+}
+
+pub(in crate::daemon) struct ElementPlacementSample {
+    pub(in crate::daemon) inventory_revision: [u8; 24],
+    pub(in crate::daemon) slots: BTreeMap<u16, [u8; 24]>,
 }
 impl Snapshot {
     pub(in crate::daemon) fn at(&self, address: u16) -> Result<&ElementStatus> {
@@ -23,10 +30,19 @@ impl Snapshot {
             .ok_or_else(|| refused(format!("完整库存缺少元素 {address:#06x}")))
     }
     pub(in crate::daemon) fn barcode(&self, barcode: &str) -> Result<&ElementStatus> {
-        self.rows
+        let mut locations = self
+            .rows
             .iter()
-            .find(|e| e.full && e.volume_tag.as_deref() == Some(barcode))
-            .ok_or_else(|| refused(format!("完整库存中未找到条码 {barcode}")))
+            .filter(|e| e.full && e.volume_tag.as_deref() == Some(barcode));
+        let source = locations
+            .next()
+            .ok_or_else(|| refused(format!("完整库存中未找到条码 {barcode}")))?;
+        if locations.next().is_some() {
+            return Err(refused(format!(
+                "物理带库中条码 {barcode} 重复，需核对实物"
+            )));
+        }
+        Ok(source)
     }
     pub(in crate::daemon) fn enabled(element: &ElementStatus, access: bool) -> Result<()> {
         if element.exception || element.disabled || access && element.accessible != Some(true) {
@@ -73,15 +89,22 @@ impl Snapshot {
         request: &ManagementRequest,
         home: Option<&MovePlan>,
         resources: Option<&crate::logical_library::LogicalLibraryResources>,
+        shared_ie_addresses: &[u16],
     ) -> Result<MovePlan> {
         self.robot()?;
         let barcode = request.value()["change"]["barcode"]
             .as_str()
             .expect("barcode");
         let source = self.barcode(barcode)?;
+        if request.value()["change"]["destination"] == "ieslot"
+            && source.element_type == ElementType::DataTransfer
+        {
+            return Err(refused(crate::library::DRIVE_EXPORT_REQUIRES_HOME));
+        }
         if source.is_cleaning() {
             return Err(refused("清洗带不支持运维搬带"));
         }
+        Self::require_data_medium(source)?;
         Self::enabled(source, source.element_type != ElementType::DataTransfer)?;
         let source_location = Self::location(source)?;
         if home.is_some_and(|h| h.map != self.map) {
@@ -104,15 +127,19 @@ impl Snapshot {
             Some("homeslot") => {
                 self.at(home_address.ok_or_else(|| refused("没有可信home，不能任意选择存储槽"))?)?
             }
-            Some("ieslot") if source.element_type == ElementType::ImportExport => source,
+            Some("ieslot") if source.element_type == ElementType::ImportExport => {
+                return Err(refused("介质已在 I/E 槽，请核对原出库任务"));
+            }
             Some("ieslot") => self
                 .rows
                 .iter()
                 .filter(|e| e.element_type == ElementType::ImportExport && !e.full)
+                .filter(|e| !shared_ie_addresses.contains(&e.address))
                 .filter(|e| Self::enabled(e, true).is_ok())
+                .filter(|e| e.export_enabled == Some(true))
                 .filter(|e| resources.is_none_or(|r| r.ie_slots.contains(&e.address)))
                 .min_by_key(|e| e.address)
-                .ok_or_else(|| refused("请求范围内没有可访问的空I/E槽"))?,
+                .ok_or_else(|| refused("请求范围内没有可访问且允许出库的空 I/E 槽"))?,
             _ => return Err(refused("未知搬带目标")),
         };
         Self::enabled(destination, true)?;
@@ -132,8 +159,37 @@ impl Snapshot {
             home_address,
         };
         plan.validate().map_err(|e| refused(e.to_string()))?;
+        if plan.source != plan.destination {
+            self.require_move_capabilities(&plan)?;
+        }
         Ok(plan)
     }
+
+    fn require_data_medium(element: &ElementStatus) -> Result<()> {
+        if !element.is_data_medium() {
+            return Err(refused("介质类型待核对，须由设备确认是数据带"));
+        }
+        Ok(())
+    }
+
+    pub(in crate::daemon) fn require_move_capabilities(&self, plan: &MovePlan) -> Result<()> {
+        let source = self.at(plan.source.address)?;
+        Self::require_data_medium(source)?;
+        if source.operator_inserted == Some(true) {
+            return Err(refused("I/E 介质由人工放入，须走显式入库流程"));
+        }
+        if plan.source.kind == MoveLocationKind::ImportExport && source.import_enabled != Some(true)
+        {
+            return Err(refused("原 I/E 槽未确认允许入库"));
+        }
+        if plan.destination.kind == MoveLocationKind::ImportExport
+            && self.at(plan.destination.address)?.export_enabled != Some(true)
+        {
+            return Err(refused("原 I/E 槽未确认允许出库"));
+        }
+        Ok(())
+    }
+
     pub(in crate::daemon) fn reconcile(&self, plan: &MovePlan) -> Result<bool> {
         if self.map != plan.map {
             return Err(refused("地址map改变，保留原计划，禁止重选目标"));
@@ -146,6 +202,9 @@ impl Snapshot {
         let destination = self.at(plan.destination.address)?;
         Self::enabled(destination, true)?;
         if Self::location(actual)? == plan.destination {
+            if actual.operator_inserted == Some(true) {
+                return Err(refused("原目标 I/E 槽内有人工放入的介质，须核对原交接"));
+            }
             if plan.source.address != plan.destination.address && self.at(plan.source.address)?.full
             {
                 return Err(refused("目标已有原条码但原源位置被占用，需核对"));
@@ -157,5 +216,95 @@ impl Snapshot {
         }
         Self::enabled(actual, actual.element_type != ElementType::DataTransfer)?;
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::changer::commands::MediumChanger;
+    use crate::scsi::sim::{SimCartridge, SimLibrary};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    #[test]
+    fn move_planning_rejects_duplicate_media_and_unproven_ie_directions() {
+        let library = SimLibrary::new(1, 2, 2);
+        library
+            .insert_cartridge(SimCartridge::blank("TEST01L8", 1 << 20), 0)
+            .unwrap();
+        let device = library.changer();
+        let mut changer = MediumChanger::new(&device);
+        let map = changer.load_address_map().unwrap().clone();
+        let mut snapshot = Snapshot {
+            element_placements: None,
+            map,
+            rows: changer.read_all_status().unwrap(),
+            observation: json!({"observed_at":crate::ltfs::label::ltfs_time_now()}),
+        };
+        let request = ManagementRequest::parse(json!({"version":1,"library":"SIMLIB",
+            "namespace":Uuid::new_v4(),"epoch":1,"operation":Uuid::new_v4(),"change":{
+                "kind":"media-move","barcode":"TEST01L8","destination":"ieslot", "pool":null,
+                "volume":null,"revision":null}}))
+        .unwrap();
+        let plan = snapshot.plan(&request, None, None, &[]).unwrap();
+        let other_ie = plan.destination.address + 1;
+        let other = snapshot
+            .plan(&request, None, None, &[plan.destination.address])
+            .unwrap();
+        assert_eq!(other.destination.address, other_ie);
+        let mut duplicate = snapshot.at(plan.source.address).unwrap().clone();
+        duplicate.address += 1;
+        snapshot.rows.push(duplicate);
+        assert!(
+            snapshot
+                .plan(&request, None, None, &[])
+                .unwrap_err()
+                .to_string()
+                .contains("重复")
+        );
+        snapshot.rows.pop();
+
+        let ie = snapshot
+            .rows
+            .iter_mut()
+            .find(|row| row.address == plan.destination.address)
+            .unwrap();
+        ie.export_enabled = Some(false);
+        assert!(
+            snapshot
+                .plan(&request, None, None, &[other_ie])
+                .unwrap_err()
+                .to_string()
+                .contains("允许出库")
+        );
+        assert!(snapshot.require_move_capabilities(&plan).is_err());
+
+        changer
+            .move_medium(plan.source.address, plan.destination.address)
+            .unwrap();
+        snapshot.rows = changer.read_all_status().unwrap();
+        let mut return_request = request.value().clone();
+        return_request["change"]["destination"] = json!("homeslot");
+        let return_request = ManagementRequest::parse(return_request).unwrap();
+        assert!(
+            snapshot
+                .plan(&return_request, Some(&plan), None, &[])
+                .is_ok()
+        );
+        let ie = snapshot
+            .rows
+            .iter_mut()
+            .find(|row| row.address == plan.destination.address)
+            .unwrap();
+        ie.operator_inserted = Some(true);
+        assert!(
+            snapshot
+                .plan(&return_request, Some(&plan), None, &[])
+                .unwrap_err()
+                .to_string()
+                .contains("人工放入")
+        );
+        assert!(snapshot.reconcile(&plan).is_err());
     }
 }

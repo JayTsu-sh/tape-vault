@@ -462,6 +462,10 @@ fn parse_descriptor(
         full,
         // IBM TS4300 SC27-4641-00，printed50–58；固定 descriptor 前缀为12字节。
         accessible: (element_type != ElementType::Transport).then_some(desc[2] & 0x08 != 0),
+        import_enabled: (element_type == ElementType::ImportExport).then_some(desc[2] & 0x20 != 0),
+        export_enabled: (element_type == ElementType::ImportExport).then_some(desc[2] & 0x10 != 0),
+        operator_inserted: (element_type == ElementType::ImportExport)
+            .then_some(desc[2] & 0x02 != 0),
         exception: desc[2] & 0x04 != 0,
         asc: desc.get(4).copied().unwrap_or(0),
         ascq: desc.get(5).copied().unwrap_or(0),
@@ -551,6 +555,28 @@ mod tests {
             let e = parse_descriptor(&desc, ty, false, false);
             assert_eq!(e.accessible, (ty != 1).then_some(false));
             assert!(!e.exception && !e.disabled && !e.full);
+        }
+    }
+
+    #[test]
+    fn ie_direction_bits_are_independent_and_do_not_apply_to_storage() {
+        for (bits, import, export) in [(0x20, true, false), (0x10, false, true), (0, false, false)]
+        {
+            let mut report = one_element_report();
+            report[8] = 3;
+            report[18] = 0x08 | bits;
+            let rows = parse_element_status_data(&report).unwrap();
+            assert_eq!(rows[0].import_enabled, Some(import));
+            assert_eq!(rows[0].export_enabled, Some(export));
+            assert_eq!(rows[0].operator_inserted, Some(false));
+            report[18] |= 0x03;
+            let rows = parse_element_status_data(&report).unwrap();
+            assert_eq!(rows[0].operator_inserted, Some(true));
+            report[8] = 2;
+            let rows = parse_element_status_data(&report).unwrap();
+            assert_eq!(rows[0].import_enabled, None);
+            assert_eq!(rows[0].export_enabled, None);
+            assert_eq!(rows[0].operator_inserted, None);
         }
     }
 

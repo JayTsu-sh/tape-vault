@@ -4,7 +4,7 @@
 
 本页由 `tools/generate-cli-reference.py` 从实际构建产物递归采集 `--help` 生成，不表示所有服务模式均支持所有命令，也不表示列出的操作均已完成硬件验收。可选命令随构建特性变化，下面的帮助为本次构建内容。
 
-构建产物 SHA256：`fc08ecc194f71024e849690a29a177a0b5e0dd3a8466576c2a815668731e68ea`。共 97 个帮助入口。
+构建产物 SHA256：`7e84661948acbfe1a8a75772bf3d927df5ca7d8a7e357cbb4f61302f639b64c4`。共 101 个帮助入口。
 
 ## 目录
 
@@ -95,6 +95,10 @@
 - [ltfsctl logical-library change-status](#ltfsctl-logical-library-change-status)
 - [ltfsctl tape](#ltfsctl-tape)
 - [ltfsctl tape import](#ltfsctl-tape-import)
+- [ltfsctl tape pickup](#ltfsctl-tape-pickup)
+- [ltfsctl tape deposit](#ltfsctl-tape-deposit)
+- [ltfsctl tape intake](#ltfsctl-tape-intake)
+- [ltfsctl tape inspect-remove](#ltfsctl-tape-inspect-remove)
 - [ltfsctl tape list](#ltfsctl-tape-list)
 - [ltfsctl tape show](#ltfsctl-tape-show)
 - [ltfsctl tape assign](#ltfsctl-tape-assign)
@@ -131,10 +135,11 @@ Commands:
   help             Print this message or the help of the given subcommand(s)
 
 Options:
-  -e, --endpoint <ENDPOINTS>  节点的客户端接口地址，重复给出
-  -l, --library <LIBRARY>     目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>           目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                  Print help
+  -e, --endpoint <ENDPOINTS>                   节点的客户端接口地址，重复给出
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl notify
@@ -156,9 +161,10 @@ Commands:
   help    Print this message or the help of the given subcommand(s)
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl notify inject
@@ -169,12 +175,13 @@ Options:
 Usage: ltfsctl notify inject [OPTIONS] --operation <OPERATION> --event-type <EVENT_TYPE> --data <DATA>
 
 Options:
-      --operation <OPERATION>    同一次注入重试必须保持此 UUID 和内容不变
+      --operation <OPERATION>                  同一次注入重试必须保持此 UUID 和内容不变
       --event-type <EVENT_TYPE>
-  -l, --library <LIBRARY>        目标带库的真实 changer 序列号；省略时访问默认库
-      --data <DATA>              事件data对象的JSON，最大8KiB
-  -p, --pool <POOL>              目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                     Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --data <DATA>                            事件data对象的JSON，最大8KiB
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl notify create
@@ -188,12 +195,13 @@ Arguments:
   <ID>
 
 Options:
-      --from-start                回放保留的全部历史；默认从创建订阅时的位置开始
+      --from-start                             回放保留的全部历史；默认从创建订阅时的位置开始
       --barcode <BARCODES>
-  -l, --library <LIBRARY>         目标带库的真实 changer 序列号；省略时访问默认库
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --event-type <EVENT_TYPES>
-  -p, --pool <POOL>               目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                      Print help
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl notify list
@@ -204,9 +212,10 @@ Options:
 Usage: ltfsctl notify list [OPTIONS]
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl notify show
@@ -220,9 +229,10 @@ Arguments:
   <ID>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl notify read
@@ -237,9 +247,10 @@ Arguments:
 
 Options:
       --generation <GENERATION>
-  -l, --library <LIBRARY>        目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>              目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                     Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl notify watch
@@ -254,11 +265,12 @@ Arguments:
 
 Options:
       --generation <GENERATION>
-      --event-type <EVENT_TYPES>  指定包含原订阅类型的集合；允许扩大，不允许缩小
-  -l, --library <LIBRARY>         目标带库的真实 changer 序列号；省略时访问默认库
-      --all-event-types           扩大到全部事件类型
-  -p, --pool <POOL>               目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                      Print help
+      --event-type <EVENT_TYPES>               指定包含原订阅类型的集合；允许扩大，不允许缩小
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --all-event-types                        扩大到全部事件类型
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl notify ack
@@ -274,10 +286,11 @@ Arguments:
 Options:
       --generation <GENERATION>
       --delivery-id <DELIVERY_ID>
-  -l, --library <LIBRARY>          目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>                目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --through <THROUGH>
-  -h, --help                       Print help
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl notify delete
@@ -293,9 +306,10 @@ Arguments:
 Options:
       --generation <GENERATION>
       --abandon-unacknowledged
-  -l, --library <LIBRARY>        目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>              目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                     Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb
@@ -321,10 +335,11 @@ Commands:
   help      Print this message or the help of the given subcommand(s)
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  原生文件读取和上传使用的逻辑带库 UUID
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+      --logical-library <LOGICAL_LIBRARY>      原生文件读取和上传使用的逻辑带库 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb rename
@@ -342,9 +357,10 @@ Commands:
   help     Print this message or the help of the given subcommand(s)
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb rename prepare
@@ -361,9 +377,10 @@ Arguments:
 Options:
       --expected-version <EXPECTED_VERSION>                必须匹配的原源节点逻辑版本
       --expected-target-version <EXPECTED_TARGET_VERSION>  替换目标时必须指定其原逻辑版本；省略表示原目标不存在
-  -l, --library <LIBRARY>                                  目标带库的真实 changer 序列号；省略时访问默认库
+  -l, --library <LIBRARY>                                  带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --no-replace                                         明确要求目标不存在
   -p, --pool <POOL>                                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>              共享 MOVE 管理域；-e 使用部署环境的认证网关
       --namespace <NAMESPACE>                              预期的 Active namespace，防止切换后误改另一目录
       --request <REQUEST>                                  原请求的保存位置；目标必须不存在，文件系统变更使用目录
   -h, --help                                               Print help
@@ -380,9 +397,10 @@ Arguments:
   <REQUEST>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb rename status
@@ -396,9 +414,10 @@ Arguments:
   <REQUEST>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb rename cancel
@@ -412,9 +431,10 @@ Arguments:
   <REQUEST>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb fs
@@ -433,9 +453,10 @@ Commands:
   help        Print this message or the help of the given subcommand(s)
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb fs attributes
@@ -449,9 +470,10 @@ Arguments:
   <PATH>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb fs prepare
@@ -465,13 +487,14 @@ Arguments:
   <PATH>
 
 Options:
-      --expected-version <EXPECTED_VERSION>  修改或删除时要求的原逻辑版本；创建时省略
-      --change <CHANGE>                      类型化逻辑变更 JSON，例如 {"kind":"create-directory"}
-  -l, --library <LIBRARY>                    目标带库的真实 changer 序列号；省略时访问默认库
-      --namespace <NAMESPACE>                预期的 Active namespace，防止切换后误改另一目录
-  -p, --pool <POOL>                          目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --request <REQUEST>                    原请求的保存位置；目标必须不存在，文件系统变更使用目录
-  -h, --help                                 Print help
+      --expected-version <EXPECTED_VERSION>    修改或删除时要求的原逻辑版本；创建时省略
+      --change <CHANGE>                        类型化逻辑变更 JSON，例如 {"kind":"create-directory"}
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --namespace <NAMESPACE>                  预期的 Active namespace，防止切换后误改另一目录
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --request <REQUEST>                      原请求的保存位置；目标必须不存在，文件系统变更使用目录
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb fs run
@@ -485,9 +508,10 @@ Arguments:
   <REQUEST>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb fs status
@@ -501,9 +525,10 @@ Arguments:
   <REQUEST>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb fs cancel
@@ -517,9 +542,10 @@ Arguments:
   <REQUEST>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb control
@@ -537,9 +563,10 @@ Commands:
   help    Print this message or the help of the given subcommand(s)
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb control run
@@ -553,9 +580,10 @@ Arguments:
   <REQUEST>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb control status
@@ -569,9 +597,10 @@ Arguments:
   <REQUEST>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb control cancel
@@ -585,9 +614,10 @@ Arguments:
   <REQUEST>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb control list
@@ -596,11 +626,12 @@ Options:
 Usage: ltfsctl fdb control list [OPTIONS]
 
 Options:
-      --limit <LIMIT>      管理任务分页目前固定为 100 条 [default: 100]
+      --limit <LIMIT>                          管理任务分页目前固定为 100 条 [default: 100]
       --after <AFTER>
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb drive
@@ -616,9 +647,10 @@ Commands:
   help  Print this message or the help of the given subcommand(s)
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb drive show
@@ -630,9 +662,10 @@ Arguments:
   <SERIAL>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb drive set
@@ -647,16 +680,15 @@ Arguments:
 
 Options:
       --patch <PATCH>
-  -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
-      --namespace <NAMESPACE>  预期的 Active namespace，防止切换后误改另一目录
-  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --request <REQUEST>      原请求的保存位置；目标必须不存在，文件系统变更使用目录
-  -h, --help                   Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --namespace <NAMESPACE>                  预期的 Active namespace，防止切换后误改另一目录
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --request <REQUEST>                      原请求的保存位置；目标必须不存在，文件系统变更使用目录
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb init
-
-三节点的冻结水位、物理库序列号和驱动器配置必须一致。初始化一次性发布空 FoundationDB 目录与逐驱动器路由。启动设备服务后，机械手和每台驱动器分别取得本轮许可与持久预留。设备为空或尚未连接时，可以先完成目录初始化。
 
 ```text
 从三节点冻结屏障初始化全新空目录；需 fdb 特性，不导入旧目录、不操作磁带
@@ -665,10 +697,11 @@ Usage: ltfsctl fdb init [OPTIONS] --cluster-file <CLUSTER_FILE> --namespace <NAM
 
 Options:
       --cluster-file <CLUSTER_FILE>
-  -l, --library <LIBRARY>            目标带库的真实 changer 序列号；省略时访问默认库
-      --namespace <NAMESPACE>        稳定初始化身份；重复执行必须使用同一 UUID
-  -p, --pool <POOL>                  目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                         Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --namespace <NAMESPACE>                  稳定初始化身份；重复执行必须使用同一 UUID
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb stat
@@ -682,9 +715,10 @@ Arguments:
   <PATH>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb list
@@ -697,10 +731,11 @@ Usage: ltfsctl fdb list [OPTIONS]
 Options:
       --prefix <PREFIX>                          [default: ""]
       --delimiter <DELIMITER>                    [default: ""]
-  -l, --library <LIBRARY>                        目标带库的真实 changer 序列号；省略时访问默认库
+  -l, --library <LIBRARY>                        带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --max-keys <MAX_KEYS>                      [default: 1000]
   -p, --pool <POOL>                              目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --continuation-token <CONTINUATION_TOKEN>
+      --management-domain <MANAGEMENT_DOMAIN>    共享 MOVE 管理域；-e 使用部署环境的认证网关
       --start-after <START_AFTER>
   -h, --help                                     Print help
 ```
@@ -716,11 +751,12 @@ Arguments:
   <PATH>
 
 Options:
-      --limit <LIMIT>      [default: 100]
+      --limit <LIMIT>                          [default: 100]
       --after <AFTER>
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb get
@@ -735,9 +771,10 @@ Arguments:
   <OUTPUT>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb prepare
@@ -752,12 +789,13 @@ Arguments:
   <PATH>
 
 Options:
-      --request <REQUEST>                    保存原请求与正文的目录，目标必须不存在
-      --expected-version <EXPECTED_VERSION>  覆盖时必须给出当前 FDB 文件版本
-  -l, --library <LIBRARY>                    目标带库的真实 changer 序列号；省略时访问默认库
-      --barcode <BARCODE>                    可选诊断约束；省略时由服务端从所选池自动选带
-  -p, --pool <POOL>                          目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                                 Print help
+      --request <REQUEST>                      保存原请求与正文的目录，目标必须不存在
+      --expected-version <EXPECTED_VERSION>    覆盖时必须给出当前 FDB 文件版本
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --barcode <BARCODE>                      可选诊断约束；省略时由服务端从所选池自动选带
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb upload
@@ -771,9 +809,10 @@ Arguments:
   <REQUEST>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl fdb status
@@ -787,10 +826,11 @@ Arguments:
   <REQUEST>
 
 Options:
-      --details            查询原提交的完整属性与物理身份，无需当前路径或 owner
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+      --details                                查询原提交的完整属性与物理身份，无需当前路径或 owner
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl get
@@ -805,9 +845,10 @@ Arguments:
   <OUTPUT>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl stat
@@ -821,9 +862,10 @@ Arguments:
   <PATH>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl list
@@ -835,9 +877,10 @@ Usage: ltfsctl --endpoint <ENDPOINTS> list [OPTIONS]
 
 Options:
       --dir <DIR>
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl cluster
@@ -848,9 +891,10 @@ Options:
 Usage: ltfsctl --endpoint <ENDPOINTS> cluster [OPTIONS]
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl library
@@ -871,9 +915,10 @@ Commands:
   help            Print this message or the help of the given subcommand(s)
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl library native-barrier
@@ -885,9 +930,10 @@ Usage: ltfsctl library native-barrier [OPTIONS] --challenge <CHALLENGE>
 
 Options:
       --challenge <CHALLENGE>
-  -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                   Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl library list
@@ -900,10 +946,11 @@ Usage: ltfsctl library list [OPTIONS]
 Options:
       --json
       --jsonpp
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --no-header
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl library show
@@ -917,12 +964,13 @@ Arguments:
   [SERIAL]
 
 Options:
-  -a, --attribute <ATTRIBUTE>  只显示指定属性
+  -a, --attribute <ATTRIBUTE>                  只显示指定属性
       --json
-  -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --jsonpp
-  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                   Print help
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl library rescan
@@ -933,10 +981,11 @@ Options:
 Usage: ltfsctl library rescan [OPTIONS]
 
 Options:
-      --request <REQUEST>  原请求文件；多库新扫描时为各库请求的目录
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+      --request <REQUEST>                      原请求文件；多库新扫描时为各库请求的目录
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl library release
@@ -948,10 +997,11 @@ Usage: ltfsctl library release [OPTIONS] --namespace <NAMESPACE> --operation <OP
 
 Options:
       --namespace <NAMESPACE>
-  -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --operation <OPERATION>
-  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                   Print help
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl library acquire
@@ -963,11 +1013,12 @@ Usage: ltfsctl library acquire [OPTIONS] --namespace <NAMESPACE> --operation <OP
 
 Options:
       --namespace <NAMESPACE>
-  -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --operation <OPERATION>
-  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --release <RELEASE>
-  -h, --help                   Print help
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl library handoff-status
@@ -979,10 +1030,11 @@ Usage: ltfsctl library handoff-status [OPTIONS] --namespace <NAMESPACE> --operat
 
 Options:
       --namespace <NAMESPACE>
-  -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --operation <OPERATION>
-  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                   Print help
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl drive
@@ -998,9 +1050,10 @@ Commands:
   help  Print this message or the help of the given subcommand(s)
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl drive list
@@ -1009,9 +1062,10 @@ Options:
 Usage: ltfsctl drive list [OPTIONS]
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl drive show
@@ -1023,9 +1077,10 @@ Arguments:
   <ID>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl node
@@ -1041,9 +1096,10 @@ Commands:
   help  Print this message or the help of the given subcommand(s)
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl node list
@@ -1052,9 +1108,10 @@ Options:
 Usage: ltfsctl node list [OPTIONS]
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl node show
@@ -1066,9 +1123,10 @@ Arguments:
   <ID>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl task
@@ -1085,9 +1143,10 @@ Commands:
   help    Print this message or the help of the given subcommand(s)
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl task list
@@ -1096,9 +1155,10 @@ Options:
 Usage: ltfsctl task list [OPTIONS]
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl task show
@@ -1110,9 +1170,11 @@ Arguments:
   <ID>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+      --item <ITEM>                            批次内的原项目 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl task cancel
@@ -1124,9 +1186,11 @@ Arguments:
   <ID>
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+      --item <ITEM>                            批次内的原项目 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl admin
@@ -1141,10 +1205,11 @@ Arguments:
   <ROUTE>   `/admin/...` 路径；库由 --library 选择
 
 Options:
-      --body <BODY>        JSON 请求体；省略时发送空对象
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+      --body <BODY>                            JSON 请求体；省略时发送空对象
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl pool
@@ -1165,10 +1230,11 @@ Commands:
   help           Print this message or the help of the given subcommand(s)
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+      --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl pool replicated
@@ -1191,10 +1257,11 @@ Commands:
   help            Print this message or the help of the given subcommand(s)
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+      --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl pool replicated create
@@ -1205,11 +1272,12 @@ Options:
 Usage: ltfsctl pool replicated create [OPTIONS] --request <REQUEST>
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+      --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
       --request <REQUEST>
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl pool replicated show
@@ -1223,10 +1291,11 @@ Arguments:
   <ID>
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+      --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl pool replicated files
@@ -1241,11 +1310,12 @@ Arguments:
 
 Options:
       --after <AFTER>
-      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-      --limit <LIMIT>                      [default: 100]
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+      --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --limit <LIMIT>                          [default: 100]
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl pool replicated resolve
@@ -1259,13 +1329,14 @@ Arguments:
   <ID>
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+      --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
       --path <PATH>
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --revision <REVISION>
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --volume <VOLUME>
-  -h, --help                               Print help
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl pool replicated archive
@@ -1279,12 +1350,13 @@ Arguments:
   <ID>
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+      --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
       --request <REQUEST>
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --source <SOURCE>
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl pool replicated archive-status
@@ -1299,10 +1371,11 @@ Arguments:
   <OPERATION>
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+      --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl pool replicated archive-cancel
@@ -1317,10 +1390,11 @@ Arguments:
   <OPERATION>
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+      --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl pool replicated stat
@@ -1335,10 +1409,11 @@ Arguments:
   <PATH>
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+      --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl pool replicated get
@@ -1354,11 +1429,12 @@ Arguments:
   <OUTPUT>
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+      --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
       --member <MEMBER>
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl pool create
@@ -1372,15 +1448,16 @@ Arguments:
   <NAME>
 
 Options:
-      --file-limit <FILE_LIMIT>            [default: 200000]
-      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-      --preview                            只读检查池名称和磁带清单
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --tape <TAPES>                       指定磁带条码，可重复指定
-      --confirm-format                     允许初始化经验证的空白磁带
-      --request <REQUEST>                  首次调用前保存请求身份；重试须用相同文件和参数
-  -h, --help                               Print help
+      --file-limit <FILE_LIMIT>                [default: 200000]
+      --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --preview                                只读检查池名称和磁带清单
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --tape <TAPES>                           指定磁带条码，可重复指定
+      --confirm-format                         允许初始化经验证的空白磁带
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --request <REQUEST>                      首次调用前保存请求身份；重试须用相同文件和参数
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl pool create-status
@@ -1394,11 +1471,12 @@ Arguments:
   <ID>
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+      --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
       --namespace <NAMESPACE>
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl pool list
@@ -1410,10 +1488,11 @@ Usage: ltfsctl pool list [OPTIONS]
 
 Options:
       --json
-      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+      --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl pool show
@@ -1425,10 +1504,11 @@ Arguments:
   <SELECTOR>
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+      --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl pool set
@@ -1444,11 +1524,12 @@ Arguments:
   <VALUE>
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+      --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
       --request <REQUEST>
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl pool delete
@@ -1462,11 +1543,12 @@ Arguments:
   <SELECTOR>
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  目标逻辑带库的 UUID
+      --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
       --request <REQUEST>
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl logical-library
@@ -1486,9 +1568,10 @@ Commands:
   help           Print this message or the help of the given subcommand(s)
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl logical-library create
@@ -1503,13 +1586,14 @@ Arguments:
 
 Options:
       --namespace <NAMESPACE>
-      --id <ID>                       预先生成并保存此 UUID，结果未知时使用相同请求重试
-  -l, --library <LIBRARY>             目标带库的真实 changer 序列号；省略时访问默认库
-      --drive <DRIVES>                驱动器序列号，可重复指定
-  -p, --pool <POOL>                   目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --storage-slot <STORAGE_SLOTS>  物理库存中的存储元素地址，可重复指定
-      --ie-slot <IE_SLOTS>            物理库存中的 I/E 元素地址，可重复指定
-  -h, --help                          Print help
+      --id <ID>                                预先生成并保存此 UUID，结果未知时使用相同请求重试
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --drive <DRIVES>                         驱动器序列号，可重复指定
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --storage-slot <STORAGE_SLOTS>           物理库存中的存储元素地址，可重复指定
+      --ie-slot <IE_SLOTS>                     物理库存中的 I/E 元素地址，可重复指定
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl logical-library list
@@ -1521,9 +1605,10 @@ Usage: ltfsctl logical-library list [OPTIONS] --namespace <NAMESPACE>
 
 Options:
       --namespace <NAMESPACE>
-  -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                   Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl logical-library show
@@ -1538,9 +1623,10 @@ Arguments:
 
 Options:
       --namespace <NAMESPACE>
-  -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                   Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl logical-library set
@@ -1555,15 +1641,16 @@ Arguments:
 
 Options:
       --namespace <NAMESPACE>
-  -l, --library <LIBRARY>             目标带库的真实 changer 序列号；省略时访问默认库
-      --revision <REVISION>           原配置的修订号
-      --operation <OPERATION>         保存此 UUID，按原操作查询或重试
-  -p, --pool <POOL>                   目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --revision <REVISION>                    原配置的修订号
+      --operation <OPERATION>                  保存此 UUID，按原操作查询或重试
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
       --name <NAME>
-      --drive <DRIVES>                驱动器序列号，可重复指定
-      --storage-slot <STORAGE_SLOTS>  物理库存中的存储元素地址，可重复指定
-      --ie-slot <IE_SLOTS>            物理库存中的 I/E 元素地址，可重复指定
-  -h, --help                          Print help
+      --drive <DRIVES>                         驱动器序列号，可重复指定
+      --storage-slot <STORAGE_SLOTS>           物理库存中的存储元素地址，可重复指定
+      --ie-slot <IE_SLOTS>                     物理库存中的 I/E 元素地址，可重复指定
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl logical-library delete
@@ -1578,11 +1665,12 @@ Arguments:
 
 Options:
       --namespace <NAMESPACE>
-  -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
-      --revision <REVISION>    原配置的修订号
-      --operation <OPERATION>  保存此 UUID，按原操作查询或重试
-  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                   Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --revision <REVISION>                    原配置的修订号
+      --operation <OPERATION>                  保存此 UUID，按原操作查询或重试
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl logical-library change-status
@@ -1597,10 +1685,11 @@ Arguments:
 
 Options:
       --namespace <NAMESPACE>
-  -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --operation <OPERATION>
-  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                   Print help
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl tape
@@ -1611,23 +1700,28 @@ Options:
 Usage: ltfsctl --endpoint <ENDPOINTS> tape [OPTIONS] <COMMAND>
 
 Commands:
-  import    导入已有 LTFS 索引或刷新已分配卷的 FDB 目录；不格式化或擦除
-  list      列出磁带状态和容量
-  show      查询磁带详情
-  assign    异步检查/初始化磁带并归入池；格式化须 --yes
-  unassign  异步证明无引用后解除池归属，不擦除介质
-  move      异步移动介质到 homeslot 或 ieslot
-  offline   将已分配磁带设为离线；返回管理任务号
-  online    实际装带验证后解除离线；返回管理任务号
-  set       设置黑名单及离线属性；返回管理任务号
-  validate  异步核验标签、LTFS 索引和结构；不读取全部文件正文
-  reclaim   异步原生回收：同池迁移并实读校验，完整覆盖且零引用后重新初始化源带；须 --yes
-  help      Print this message or the help of the given subcommand(s)
+  import          导入已有 LTFS 索引或刷新已分配卷的 FDB 目录；不格式化或擦除
+  pickup          申请一次按原交接取带
+  deposit         申请一次将新介质放入共享 I/E 槽
+  intake          按原放入代次和介质历史归库
+  inspect-remove  申请受控取空待核对的共享 I/E 槽
+  list            列出磁带状态和容量
+  show            查询磁带详情
+  assign          异步检查/初始化磁带并归入池；格式化须 --yes
+  unassign        异步证明无引用后解除池归属，不擦除介质
+  move            移动介质到 homeslot 或 ieslot，默认等待任务结果
+  offline         将已分配磁带设为离线；返回管理任务号
+  online          实际装带验证后解除离线；返回管理任务号
+  set             设置黑名单及离线属性；返回管理任务号
+  validate        异步核验标签、LTFS 索引和结构；不读取全部文件正文
+  reclaim         异步原生回收：同池迁移并实读校验，完整覆盖且零引用后重新初始化源带；须 --yes
+  help            Print this message or the help of the given subcommand(s)
 
 Options:
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help               Print help
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl tape import
@@ -1641,13 +1735,86 @@ Arguments:
   [BARCODES]...  要导入的条码；使用 --request 恢复原请求时省略
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  逻辑带库 UUID
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-      --request <REQUEST>                  单盘请求文件或多盘请求目录；省略时在本机状态目录自动保存
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -P, --path <PATH>                        首次导入的池内目录，默认 /IMPORT；已分配卷刷新沿用原路径映射
-  -R, --merge-tapes                        首次导入直接合并到目录，不追加条码；刷新不另建导入目录
-  -h, --help                               Print help
+      --logical-library <LOGICAL_LIBRARY>      逻辑带库 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --request <REQUEST>                      单盘请求文件或多盘请求目录；省略时在本机状态目录自动保存
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+  -P, --path <PATH>                            首次导入的池内目录，默认 /IMPORT；已分配卷刷新沿用原路径映射
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -R, --merge-tapes                            首次导入直接合并到目录，不追加条码；刷新不另建导入目录
+  -h, --help                                   Print help
+```
+
+## ltfsctl tape pickup
+
+```text
+申请一次按原交接取带
+
+Usage: ltfsctl tape pickup [OPTIONS] --request <REQUEST> [EXPORT]
+
+Arguments:
+  [EXPORT]  共享出库原项目 UUID；使用原请求文件恢复时可省略
+
+Options:
+      --request <REQUEST>                      保存或重用门周期原请求的文件
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
+```
+
+## ltfsctl tape deposit
+
+```text
+申请一次将新介质放入共享 I/E 槽
+
+Usage: ltfsctl tape deposit [OPTIONS] --request <REQUEST>
+
+Options:
+      --request <REQUEST>                      保存或重用门周期原请求的文件
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
+```
+
+## ltfsctl tape intake
+
+```text
+按原放入代次和介质历史归库
+
+Usage: ltfsctl tape intake [OPTIONS] --request <REQUEST> [BARCODE]
+
+Arguments:
+  [BARCODE]  入库条码；恢复时可从原请求文件读取
+
+Options:
+      --physical-library <PHYSICAL_LIBRARY>      已划分逻辑库时指定物理库序列号，-l 指定目标逻辑库 UUID
+      --deposit-generation <DEPOSIT_GENERATION>  本次放入代次，正常放入时取自待认领回执的 door_id
+  -l, --library <LIBRARY>                        带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --cancel                                   使用原请求文件取消尚在等槽的认领
+  -p, --pool <POOL>                              目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>    共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --request <REQUEST>                        保存或读取原入库请求
+  -h, --help                                     Print help
+```
+
+## ltfsctl tape inspect-remove
+
+```text
+申请受控取空待核对的共享 I/E 槽
+
+Usage: ltfsctl tape inspect-remove [OPTIONS] --request <REQUEST> [CASE]
+
+Arguments:
+  [CASE]  共享槽原核对 ID
+
+Options:
+      --request <REQUEST>                      保存或读取原门周期请求
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl tape list
@@ -1660,11 +1827,12 @@ Usage: ltfsctl tape list [OPTIONS]
 Options:
       --json
       --jsonpp
-  -l, --library <LIBRARY>  目标带库的真实 changer 序列号；省略时访问默认库
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --no-header
-  -p, --pool <POOL>        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --unit <UNIT>        [possible values: decimal, binary]
-  -h, --help               Print help
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --unit <UNIT>                            [possible values: decimal, binary]
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl tape show
@@ -1678,12 +1846,13 @@ Arguments:
   <BARCODE>
 
 Options:
-  -a, --attribute <ATTRIBUTE>  只显示指定属性
+  -a, --attribute <ATTRIBUTE>                  只显示指定属性
       --json
-  -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --jsonpp
-  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                   Print help
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl tape assign
@@ -1697,13 +1866,14 @@ Arguments:
   [BARCODES]...  目标条码；恢复时省略并指定原请求文件
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  逻辑带库 UUID
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-      --request <REQUEST>                  单盘原请求文件，或多盘新请求目录
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --yes                                确认允许初始化/格式化指定介质
-  -f, --force-format                       允许格式化已有文件的介质；必须同时 --yes
-  -h, --help                               Print help
+      --logical-library <LOGICAL_LIBRARY>      逻辑带库 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --request <REQUEST>                      单盘原请求文件，或多盘新请求目录
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --yes                                    确认允许初始化/格式化指定介质
+  -f, --force-format                           允许格式化已有文件的介质；必须同时 --yes
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl tape unassign
@@ -1717,17 +1887,18 @@ Arguments:
   [BARCODES]...  目标条码；恢复时省略并指定原请求文件
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  逻辑带库 UUID
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-      --request <REQUEST>                  单盘原请求文件，或多盘新请求目录
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+      --logical-library <LOGICAL_LIBRARY>      逻辑带库 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --request <REQUEST>                      单盘原请求文件，或多盘新请求目录
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl tape move
 
 ```text
-异步移动介质到 homeslot 或 ieslot
+移动介质到 homeslot 或 ieslot，默认等待任务结果
 
 Usage: ltfsctl tape move [OPTIONS] [BARCODES]...
 
@@ -1735,12 +1906,24 @@ Arguments:
   [BARCODES]...  目标条码；恢复时省略并指定原请求文件
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  逻辑带库 UUID
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-      --request <REQUEST>                  单盘原请求文件，或多盘新请求目录
-  -L, --location <LOCATION>                目的位置；已分池卷出库前须 offline [possible values: homeslot, ieslot]
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+      --logical-library <LOGICAL_LIBRARY>
+          逻辑带库 UUID
+  -l, --library <LIBRARY>
+          带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --request <REQUEST>
+          单盘原请求文件，或多盘新请求目录
+  -L, --location <LOCATION>
+          目的位置；已分池卷出库前须 offline [possible values: homeslot, ieslot]
+  -p, --pool <POOL>
+          目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --async
+          持久受理后立即返回任务号
+      --management-domain <MANAGEMENT_DOMAIN>
+          共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --handoff-generation <HANDOFF_GENERATION>
+          收回仍在共享 I/E 中的原交接代次
+  -h, --help
+          Print help
 ```
 
 ## ltfsctl tape offline
@@ -1754,12 +1937,13 @@ Arguments:
   [BARCODES]...  目标条码；恢复时省略并指定原请求文件
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  逻辑带库 UUID
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-      --request <REQUEST>                  单盘原请求文件，或多盘新请求目录
-  -o, --offline-msg <MESSAGE>              离线说明，1–63 个英文字母、数字、空格、下划线或连字符；默认当天日期
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+      --logical-library <LOGICAL_LIBRARY>      逻辑带库 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --request <REQUEST>                      单盘原请求文件，或多盘新请求目录
+  -o, --offline-msg <MESSAGE>                  离线说明，1–63 个英文字母、数字、空格、下划线或连字符；默认当天日期
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl tape online
@@ -1773,11 +1957,12 @@ Arguments:
   [BARCODES]...  目标条码；恢复时省略并指定原请求文件
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  逻辑带库 UUID
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-      --request <REQUEST>                  单盘原请求文件，或多盘新请求目录
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+      --logical-library <LOGICAL_LIBRARY>      逻辑带库 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --request <REQUEST>                      单盘原请求文件，或多盘新请求目录
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl tape set
@@ -1791,12 +1976,13 @@ Arguments:
   [BARCODES]...  目标条码；恢复时省略并指定原请求文件
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  逻辑带库 UUID
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-      --request <REQUEST>                  单盘原请求文件，或多盘新请求目录
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --patch <PATCH>                      JSON 属性：blacklisted、online=false、offline_message
-  -h, --help                               Print help
+      --logical-library <LOGICAL_LIBRARY>      逻辑带库 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --request <REQUEST>                      单盘原请求文件，或多盘新请求目录
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --patch <PATCH>                          JSON 属性：blacklisted、online=false、offline_message
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl tape validate
@@ -1810,11 +1996,12 @@ Arguments:
   [BARCODES]...  目标条码；恢复时省略并指定原请求文件
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  逻辑带库 UUID
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-      --request <REQUEST>                  单盘原请求文件，或多盘新请求目录
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                               Print help
+      --logical-library <LOGICAL_LIBRARY>      逻辑带库 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --request <REQUEST>                      单盘原请求文件，或多盘新请求目录
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -h, --help                                   Print help
 ```
 
 ## ltfsctl tape reclaim
@@ -1828,12 +2015,13 @@ Arguments:
   [BARCODES]...  目标条码；恢复时省略并指定原请求文件
 
 Options:
-      --logical-library <LOGICAL_LIBRARY>  逻辑带库 UUID
-  -l, --library <LIBRARY>                  目标带库的真实 changer 序列号；省略时访问默认库
-      --request <REQUEST>                  单盘原请求文件，或多盘新请求目录
-  -p, --pool <POOL>                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --yes                                确认迁移校验完成后重新初始化源带
-  -u, --unassign                           完成后将源带归槽并解除池归属
-      --group-only                         仅执行完整输入能装入单组的普通managed文件回收；不支持时保留原请求
-  -h, --help                               Print help
+      --logical-library <LOGICAL_LIBRARY>      逻辑带库 UUID
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+      --request <REQUEST>                      单盘原请求文件，或多盘新请求目录
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --yes                                    确认迁移校验完成后重新初始化源带
+      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+  -u, --unassign                               完成后将源带归槽并解除池归属
+      --group-only                             仅执行完整输入能装入单组的普通managed文件回收；不支持时保留原请求
+  -h, --help                                   Print help
 ```

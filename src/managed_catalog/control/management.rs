@@ -10,6 +10,7 @@ pub(in crate::managed_catalog) mod handoff;
 pub(super) mod rescan;
 
 pub(in crate::managed_catalog) mod moves;
+pub(in crate::managed_catalog) mod shared_ie;
 
 pub(super) mod assigns;
 

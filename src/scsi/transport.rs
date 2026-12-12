@@ -12,6 +12,46 @@ use log::warn;
 use crate::error::{Result, TapeError};
 use crate::scsi::device::{ScsiDevice, ScsiResult};
 
+/// State of a station lock identified by its original durable operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IeLockState {
+    Unsupported,
+    Available,
+    Locked([u8; 24]),
+    Released([u8; 24]),
+    Unavailable,
+}
+
+/// A controller-observed change during one authorized door cycle.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IeDoorChange {
+    pub address: u16,
+    pub barcode: String,
+    pub inserted: bool,
+    pub media_identity: Option<uuid::Uuid>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IeDoorCycle {
+    pub operation: uuid::Uuid,
+    pub open: bool,
+    pub changes: Vec<IeDoorChange>,
+    pub evidence_complete: bool,
+}
+
+/// Device attestation of the physical occupant and its current threading
+/// generation. The occupancy portion also changes on resets or lost evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct DriveMountGeneration(pub(crate) [u8; 24]);
+
+impl DriveMountGeneration {
+    pub(crate) fn after_unload(self, original: Self) -> bool {
+        let generation = |token: Self| u32::from_be_bytes(token.0[20..].try_into().unwrap());
+        self.0[..20] == original.0[..20]
+            && (self == original || generation(original).checked_add(1) == Some(generation(self)))
+    }
+}
+
 pub trait ScsiTransport {
     /// 无数据传输的命令。
     fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult>;
@@ -37,6 +77,103 @@ pub trait ScsiTransport {
     /// returns None. A handle-local epoch or a merely valid VCR is insufficient.
     /// Real SG_IO devices currently provide no such guarantee and keep None.
     fn medium_change_token(&self) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// Opaque evidence for the station containing this I/E element. Equal
+    /// proofs exclude operator access and interruptions of station observation
+    /// between samples, including across initiators. Ordinary robot movement
+    /// under the mechanical gate may preserve the proof. A closed-door
+    /// snapshot by itself cannot implement this contract.
+    fn ie_station_continuity(&self, _address: u16) -> Option<[u8; 24]> {
+        None
+    }
+
+    /// Inspect the station lock without changing its state.
+    fn ie_lock_state(&self, _address: u16, _operation: uuid::Uuid) -> Result<IeLockState> {
+        Ok(IeLockState::Unsupported)
+    }
+
+    fn acquire_ie_lock(
+        &self,
+        _address: u16,
+        _operation: uuid::Uuid,
+        _holder: crate::scsi::reservation::ReservationKey,
+    ) -> Result<[u8; 24]> {
+        Err(TapeError::NotReady("设备未验证 I/E 站互锁能力".into()))
+    }
+
+    fn release_ie_lock(
+        &self,
+        _address: u16,
+        _operation: uuid::Uuid,
+        _token: [u8; 24],
+        _holder: crate::scsi::reservation::ReservationKey,
+    ) -> Result<()> {
+        Err(TapeError::NotReady("设备未验证 I/E 站互锁能力".into()))
+    }
+
+    /// Active drive load evidence. The changer and the matching drive may
+    /// report the same generation for this absolute drive element address.
+    fn drive_mount_generation(&self, _address: u16) -> Option<DriveMountGeneration> {
+        None
+    }
+
+    /// An immutable cartridge identity independently observed by the controller.
+    /// A volume tag or an element-occupancy generation cannot supply this identity.
+    fn element_media_identity(&self, _address: u16) -> Option<uuid::Uuid> {
+        None
+    }
+
+    fn ie_slot_generation(&self, _address: u16) -> Option<[u8; 24]> {
+        None
+    }
+
+    /// Complete physical elements exposed by the door opened by this operation.
+    fn ie_door_scope(&self) -> Option<Vec<u16>> {
+        None
+    }
+
+    fn ie_door_cycle(&self, _operation: uuid::Uuid) -> Result<Option<IeDoorCycle>> {
+        Ok(None)
+    }
+
+    /// Stable across ownership transfer, invalidated by any door movement or loss of evidence.
+    fn ie_door_revision(&self) -> Option<[u8; 24]> {
+        None
+    }
+
+    /// Atomically fence late submissions and prove that this door operation
+    /// never started. Absence of a cycle alone cannot establish this.
+    fn revoke_unused_ie_door(
+        &self,
+        _operation: uuid::Uuid,
+        _revision: [u8; 24],
+        _holder: crate::scsi::reservation::ReservationKey,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn open_ie_door(
+        &self,
+        _scope: &[u16],
+        _operation: uuid::Uuid,
+        _holder: crate::scsi::reservation::ReservationKey,
+    ) -> Result<()> {
+        Err(TapeError::NotReady("设备未验证一次性 I/E 开门许可".into()))
+    }
+
+    /// Inventory generation that changes on robot movement, operator access,
+    /// and loss of observation. Used to validate a complete inventory sample.
+    fn changer_inventory_revision(&self) -> Option<[u8; 24]> {
+        None
+    }
+
+    /// Opaque generation of the current occupancy of a storage element.
+    /// Vacant elements and devices without continuous evidence return None.
+    /// A departure followed by replacement must invalidate the old generation,
+    /// even when the barcode stays the same.
+    fn storage_placement(&self, _address: u16) -> Option<[u8; 24]> {
         None
     }
 

@@ -275,7 +275,12 @@ pub(in crate::managed_catalog) async fn reconcile_after_acquire(
                 .map(|serial| drive_key(&prefix, serial)),
             _ => None,
         };
-        let actual = key.and_then(|key| claims.get(&key).copied());
+        let mut actual = key.and_then(|key| claims.get(&key).copied());
+        if actual.is_none() && kind == 3 {
+            actual =
+                management::shared_ie::observed_export_library_at(tr, ns, serial, address, barcode)
+                    .await?;
+        }
         if actual != Some(expected) {
             let detail = format!("磁带 {barcode} 位于池所属逻辑带库之外的元素 {address:#06x}");
             conflicts.entry(expected).or_insert_with(|| detail.clone());

@@ -6,7 +6,7 @@ use crate::managed_catalog::drive_ownership::recall::inventory_changer_at;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_RECORD: usize = 90_000;
 const MAX_ITEMS: usize = 4096;
@@ -18,6 +18,14 @@ const INVENTORY_EVENT: &str = "library.inventory.changed";
 const MONITOR_EVENT: &str = "library.monitor.changed";
 const LIBRARY_INVENTORY: u8 = 1;
 const CHANGER_INVENTORY: u8 = 2;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoragePlacementProof {
+    pub(crate) claim: DeviceClaim,
+    pub(crate) address: u16,
+    pub(crate) generation: [u8; 24],
+}
 
 pub(crate) enum ChangerRescanSample {
     Inventory(Value),
@@ -98,6 +106,53 @@ fn inventory_key(ns: Uuid, serial: &str) -> Vec<u8> {
 }
 fn monitor_key(ns: Uuid, serial: &str) -> Vec<u8> {
     cache_key(ns, serial, b"/monitor/")
+}
+
+fn placement_prefix(ns: Uuid, serial: &str) -> Vec<u8> {
+    cache_key(ns, serial, b"/storage-placements/")
+}
+
+fn placement_stamp(ns: Uuid, serial: &str) -> Vec<u8> {
+    cache_key(ns, serial, b"/storage-placement-stamp/")
+}
+
+fn element_sample_key(ns: Uuid, serial: &str) -> Vec<u8> {
+    cache_key(ns, serial, b"/element-sample/1/")
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ElementSample {
+    observed_at: String,
+    map: crate::changer::element::ElementAddressMap,
+    drive_media: BTreeMap<u16, Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ie_media: BTreeMap<u16, Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    storage_media: BTreeMap<u16, Uuid>,
+}
+
+async fn element_sample_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    observed_at: &str,
+) -> Result<Option<ElementSample>> {
+    let Some(raw) = tr.get(&element_sample_key(ns, serial), false).await? else {
+        return Ok(None);
+    };
+    let sample: ElementSample = serde_json::from_slice(&raw)
+        .map_err(|_| CatalogError::Corrupt("机械布局或驱动器介质证据损坏"))?;
+    Ok((sample.observed_at == observed_at).then_some(sample))
+}
+
+pub(super) fn invalidate_element_placements(tr: &Transaction, ns: Uuid, serial: &str) {
+    tr.clear(&placement_stamp(ns, serial));
+    tr.clear(&element_sample_key(ns, serial));
+}
+
+fn placement_key(prefix: &[u8], address: u16) -> Vec<u8> {
+    [prefix, &address.to_be_bytes()].concat()
 }
 fn json_value<T: Serialize>(value: &T) -> Value {
     serde_json::to_value(value)
@@ -248,6 +303,34 @@ fn input(serial: &str, owner: u64, value: &Value) -> Result<Observation> {
         }
         names.push("slot_layout");
     }
+    if let Some(map) = value.get("move_map") {
+        if !fields(
+            map,
+            &[
+                "transport_start",
+                "transport_count",
+                "storage_start",
+                "storage_count",
+                "ie_start",
+                "ie_count",
+                "dt_start",
+                "dt_count",
+            ],
+        ) || !map
+            .as_object()
+            .expect("validated map")
+            .values()
+            .all(|v| number(v, u16::MAX.into()))
+            || value.get("slot_layout").is_none()
+            || map["storage_start"] != value["slot_layout"]["storage_start"]
+            || map["ie_start"] != value["slot_layout"]["ie_start"]
+            || map["storage_count"] != value["num_of_slots"]
+            || map["ie_count"] != value["num_of_ieslots"]
+        {
+            return Err(CatalogError::Invalid("带库库存搬带布局无效"));
+        }
+        names.push("move_map");
+    }
     if !fields(value, &names)
         || !number(&value["num_of_slots"], u16::MAX.into())
         || !number(&value["num_of_ieslots"], u16::MAX.into())
@@ -267,17 +350,26 @@ fn input(serial: &str, owner: u64, value: &Value) -> Result<Observation> {
             .is_none_or(|s| s.len() > 64)
         || value["observed_at"].as_str().is_none_or(|s| s.len() > 64)
         || volumes.iter().any(|v| {
-            !fields(
-                v,
-                &[
-                    "barcode",
-                    "address",
-                    "element_type",
-                    "medium_type",
-                    "source_address",
-                    "home_slot",
-                ],
-            ) || v["barcode"].as_str().is_none_or(|s| s.len() > 64)
+            let mut names = vec![
+                "barcode",
+                "address",
+                "element_type",
+                "medium_type",
+                "source_address",
+                "home_slot",
+            ];
+            if let Some(identity) = v.get("media_identity") {
+                if !identity
+                    .as_str()
+                    .and_then(|value| Uuid::parse_str(value).ok())
+                    .is_some_and(|id| !id.is_nil())
+                {
+                    return true;
+                }
+                names.push("media_identity");
+            }
+            !fields(v, &names)
+                || v["barcode"].as_str().is_none_or(|s| s.len() > 64)
                 || !number(&v["address"], u16::MAX.into())
                 || !number(&v["element_type"], u8::MAX.into())
                 || !optional_number(&v["medium_type"], u8::MAX.into())
@@ -293,7 +385,23 @@ fn input(serial: &str, owner: u64, value: &Value) -> Result<Observation> {
     {
         return Err(CatalogError::Invalid("带库观测字段或大小无效"));
     }
-    let mut observation: Observation = serde_json::from_value(value.clone())
+    // Keep the inventory/event encoding readable by existing owners. The
+    // sample-only evidence is published in its own key in the same transaction.
+    let mut inventory = value.clone();
+    inventory
+        .as_object_mut()
+        .expect("validated inventory")
+        .remove("move_map");
+    for volume in inventory["volumes"]
+        .as_array_mut()
+        .expect("validated volumes")
+    {
+        volume
+            .as_object_mut()
+            .expect("validated volume")
+            .remove("media_identity");
+    }
+    let mut observation: Observation = serde_json::from_value(inventory)
         .map_err(|_| CatalogError::Invalid("带库观测字段类型无效"))?;
     normalize(&mut observation, serial, owner)?;
     Ok(observation)
@@ -490,6 +598,86 @@ fn changer_inventory(serial: &str, claim: DeviceClaim, value: &Value) -> Result<
     Ok(observation)
 }
 
+pub(super) fn validate_element_placements(
+    serial: &str,
+    claim: DeviceClaim,
+    value: &Value,
+    placements: Option<&BTreeMap<u16, [u8; 24]>>,
+) -> Result<()> {
+    let observation = changer_inventory(serial, claim, value)?;
+    if let Some(placements) = placements {
+        let ie_start = u32::from(
+            observation
+                .slot_layout
+                .as_ref()
+                .expect("validated layout")
+                .ie_start,
+        );
+        let ie_range = ie_start..ie_start + u32::from(observation.num_of_ieslots);
+        let observed: BTreeSet<_> = observation
+            .volumes
+            .iter()
+            .filter(|volume| {
+                matches!(volume.element_type, 2 | 4) && matches!(volume.medium_type, Some(1 | 4))
+            })
+            .map(|volume| volume.address)
+            .collect();
+        if placements
+            .keys()
+            .any(|address| !observed.contains(address) && !ie_range.contains(&u32::from(*address)))
+        {
+            return Err(CatalogError::Invalid("元素凭证与本次库存不符"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn write_element_placements_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    value: &Value,
+    placements: Option<&BTreeMap<u16, [u8; 24]>>,
+) {
+    let observed_at = value["observed_at"]
+        .as_str()
+        .expect("validated observation time");
+    if let Some(map) = value.get("move_map") {
+        let media = |kind: u8| {
+            value["volumes"]
+                .as_array()
+                .expect("validated volumes")
+                .iter()
+                .filter(|volume| volume["element_type"] == json!(kind))
+                .filter_map(|volume| {
+                    let identity = volume["media_identity"].as_str()?.parse().ok()?;
+                    let address = u16::try_from(volume["address"].as_u64()?).ok()?;
+                    Some((address, identity))
+                })
+                .collect()
+        };
+        let sample = ElementSample {
+            observed_at: observed_at.to_owned(),
+            map: serde_json::from_value(map.clone()).expect("validated map"),
+            drive_media: media(4),
+            ie_media: media(3),
+            storage_media: media(2),
+        };
+        tr.set(
+            &element_sample_key(ns, serial),
+            &json_value(&sample).to_string().into_bytes(),
+        );
+    }
+    if let Some(placements) = placements.filter(|slots| !slots.is_empty()) {
+        let prefix = placement_prefix(ns, serial);
+        tr.clear_range(&prefix, &prefix_end(&prefix));
+        for (&address, generation) in placements {
+            tr.set(&placement_key(&prefix, address), generation);
+        }
+        tr.set(&placement_stamp(ns, serial), observed_at.as_bytes());
+    }
+}
+
 pub(super) fn canonical_inventory(serial: &str, owner: u64, value: &Value) -> Result<Value> {
     input(serial, owner, value).map(|observation| json_value(&observation))
 }
@@ -534,6 +722,9 @@ async fn record_inventory(
     )
     .await?;
     tr.set(&inventory_key(ns, serial), &raw);
+    // Every new inventory invalidates the previous proof set. The specific
+    // changer sample can publish new proof in this same transaction.
+    invalidate_element_placements(tr, ns, serial);
     let mut names = std::collections::BTreeSet::new();
     for observation in [
         old.as_ref().map(|r| json_value(&r.observation)),
@@ -664,6 +855,390 @@ async fn record_monitor_at(
     Ok(())
 }
 
+async fn current_changer_inventory_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<(DeviceClaim, InventoryRecord)>> {
+    let Some(claim) = inventory_changer_at(tr, ns, serial).await? else {
+        return Ok(None);
+    };
+    let Some(inventory) = inventory_at(tr, ns, serial).await?.filter(|inventory| {
+        inventory.version == CHANGER_INVENTORY
+            && inventory.owner_epoch == claim.round
+            && inventory.observation.owner == u64::from(claim.node)
+    }) else {
+        return Ok(None);
+    };
+    let at = chrono::DateTime::parse_from_rfc3339(&inventory.observation.observed_at)
+        .map_err(|_| CatalogError::Corrupt("存储槽凭证采样时间无效"))?;
+    let age = chrono::Utc::now().signed_duration_since(at);
+    if age < chrono::TimeDelta::seconds(-5) || age > chrono::TimeDelta::seconds(90) {
+        return Ok(None);
+    }
+    Ok(Some((claim, inventory)))
+}
+
+pub(super) async fn require_legacy_move_inventory_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    plan: &crate::managed_catalog::MovePlan,
+    (occupied, empty, kind): (u16, u16, u8),
+) -> Result<(DeviceClaim, String)> {
+    let Some((claim, inventory)) = current_changer_inventory_at(tr, ns, serial).await? else {
+        return Err(CatalogError::Incomplete);
+    };
+    let observation = inventory.observation;
+    if element_sample_at(tr, ns, serial, &observation.observed_at)
+        .await?
+        .is_none_or(|sample| sample.map != plan.map)
+        || observation
+            .volumes
+            .iter()
+            .any(|row| row.element_type == 1 || row.address == empty)
+        || !observation.volumes.iter().any(|row| {
+            row.address == occupied
+                && row.element_type == kind
+                && row.barcode == plan.barcode
+                && matches!(row.medium_type, Some(1 | 4))
+        })
+        || !observation.drives.iter().any(|drive| {
+            drive.address == plan.source.address
+                && Some(drive.serial.as_str()) == plan.source.drive_serial.as_deref()
+        })
+    {
+        return Err(CatalogError::Invalid("完整库存与旧直出原路径不符"));
+    }
+    Ok((claim, observation.observed_at))
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ExportPickupInventory {
+    pub(super) changer: DeviceClaim,
+    pub(super) observed_at: String,
+    pub(super) placement: [u8; 24],
+    pub(super) medium: Option<ReplacementMedium>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReplacementMedium {
+    pub(super) barcode: String,
+    pub(super) identity: Uuid,
+}
+
+pub(super) async fn export_pickup_inventory_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    plan: &crate::managed_catalog::MovePlan,
+) -> Result<ExportPickupInventory> {
+    let (changer, inventory) = current_changer_inventory_at(tr, ns, serial)
+        .await?
+        .ok_or(CatalogError::Invalid("当前执行者缺少完整库存"))?;
+    let observation = inventory.observation;
+    let address = plan.destination.address;
+    let source = plan.source.address;
+    let sample = element_sample_at(tr, ns, serial, &observation.observed_at)
+        .await?
+        .filter(|sample| sample.map == plan.map)
+        .ok_or(CatalogError::Invalid("当前库存缺少原地址布局证明"))?;
+    if observation.volumes.iter().any(|row| {
+        row.element_type == 1
+            || row.address == source
+            || (row.address != address && row.barcode == plan.barcode)
+    }) {
+        return Err(CatalogError::Invalid("完整库存与原取走结论不符"));
+    }
+    let placement = placement_generation_at(tr, ns, serial, address, &observation.observed_at)
+        .await?
+        .ok_or(CatalogError::Invalid("当前库存缺少原 I/E 槽的在位代次"))?;
+    let medium = observation
+        .volumes
+        .iter()
+        .find(|row| row.address == address)
+        .map(|row| {
+            let identity = sample
+                .ie_media
+                .get(&address)
+                .copied()
+                .filter(|id| {
+                    !id.is_nil() && row.element_type == 3 && matches!(row.medium_type, Some(1 | 4))
+                })
+                .ok_or(CatalogError::Invalid("当前介质缺少可核对的 I/E 实物身份"))?;
+            Ok::<_, CatalogError>(ReplacementMedium {
+                barcode: row.barcode.clone(),
+                identity,
+            })
+        })
+        .transpose()?;
+    Ok(ExportPickupInventory {
+        changer,
+        observed_at: observation.observed_at,
+        placement,
+        medium,
+    })
+}
+
+pub(super) async fn inbound_inventory_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    plan: &crate::managed_catalog::MovePlan,
+    identity: Uuid,
+    arrived: bool,
+) -> Result<(DeviceClaim, String, [u8; 24])> {
+    let (claim, inventory) = current_changer_inventory_at(tr, ns, serial)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let observed = inventory.observation;
+    let sample = element_sample_at(tr, ns, serial, &observed.observed_at)
+        .await?
+        .filter(|s| s.map == plan.map)
+        .ok_or(CatalogError::Incomplete)?;
+    let source = plan.source.address;
+    let home = plan.destination.address;
+    let (address, empty, kind, media) = if arrived {
+        (home, source, 2, sample.storage_media)
+    } else {
+        (source, home, 3, sample.ie_media)
+    };
+    if media.get(&address) != Some(&identity)
+        || observed.volumes.iter().any(|row| {
+            row.address == empty
+                || row.element_type == 1
+                || (row.barcode == plan.barcode && row.address != address)
+        })
+        || !observed.volumes.iter().any(|row| {
+            row.address == address
+                && row.barcode == plan.barcode
+                && row.element_type == kind
+                && matches!(row.medium_type, Some(1 | 4))
+        })
+    {
+        return Err(CatalogError::Invalid("入向核对的实物、原位置或目标不符"));
+    }
+    let placement = placement_generation_at(tr, ns, serial, address, &observed.observed_at)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    Ok((claim, observed.observed_at, placement))
+}
+
+pub(super) struct IeInventory {
+    pub(super) claim: DeviceClaim,
+    pub(super) observed_at: String,
+    pub(super) slots: BTreeMap<u16, Option<String>>,
+    pub(super) occupied_storage: BTreeSet<u16>,
+    pub(super) data_slots: BTreeSet<u16>,
+}
+
+pub(super) async fn current_ie_inventory_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<IeInventory>> {
+    let Some((claim, inventory)) = current_changer_inventory_at(tr, ns, serial).await? else {
+        return Ok(None);
+    };
+    let observation = inventory.observation;
+    let layout = observation.slot_layout.ok_or(CatalogError::Incomplete)?;
+    let mut slots = BTreeMap::new();
+    for offset in 0..observation.num_of_ieslots {
+        let address = layout
+            .ie_start
+            .checked_add(offset)
+            .ok_or(CatalogError::Corrupt("I/E 库存元素地址溢出"))?;
+        let barcode = observation
+            .volumes
+            .iter()
+            .find(|volume| volume.element_type == 3 && volume.address == address)
+            .map(|volume| volume.barcode.clone());
+        slots.insert(address, barcode);
+    }
+    Ok(Some(IeInventory {
+        data_slots: observation
+            .volumes
+            .iter()
+            .filter(|row| row.element_type == 3 && matches!(row.medium_type, Some(1 | 4)))
+            .map(|row| row.address)
+            .collect(),
+        claim,
+        slots,
+        observed_at: observation.observed_at,
+        occupied_storage: observation
+            .volumes
+            .iter()
+            .filter(|volume| volume.element_type == 2)
+            .map(|volume| volume.address)
+            .collect(),
+    }))
+}
+
+pub(super) async fn current_barcode_location_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+) -> Result<Option<Option<(u8, u16)>>> {
+    Ok(current_changer_inventory_at(tr, ns, serial)
+        .await?
+        .map(|(_, inventory)| {
+            inventory
+                .observation
+                .volumes
+                .iter()
+                .find(|volume| volume.barcode == barcode)
+                .map(|volume| (volume.element_type, volume.address))
+        }))
+}
+
+/// Require the generation of the *current* empty I/E slot, attested by the
+/// current changer claim and published with the same complete inventory.
+pub(super) async fn current_ie_generation_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    address: u16,
+    barcode: Option<&str>,
+) -> Result<Option<[u8; 24]>> {
+    let Some(inventory) = current_ie_inventory_at(tr, ns, serial).await? else {
+        return Ok(None);
+    };
+    if inventory.slots.get(&address).map(|value| value.as_deref()) != Some(barcode) {
+        return Ok(None);
+    }
+    placement_generation_at(tr, ns, serial, address, &inventory.observed_at).await
+}
+
+async fn placement_generation_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    address: u16,
+    observed_at: &str,
+) -> Result<Option<[u8; 24]>> {
+    if tr
+        .get(&placement_stamp(ns, serial), false)
+        .await?
+        .as_deref()
+        != Some(observed_at.as_bytes())
+    {
+        return Ok(None);
+    }
+    tr.get(
+        &placement_key(&placement_prefix(ns, serial), address),
+        false,
+    )
+    .await?
+    .map(|raw| {
+        raw.as_ref()
+            .try_into()
+            .map_err(|_| CatalogError::Corrupt("元素在位代次无效"))
+    })
+    .transpose()
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::managed_catalog::control) struct DriveMountProof {
+    pub(in crate::managed_catalog::control) drive_claim: DeviceClaim,
+    pub(in crate::managed_catalog::control) changer_claim: DeviceClaim,
+    pub(in crate::managed_catalog::control) address: u16,
+    pub(in crate::managed_catalog::control) drive: String,
+    pub(in crate::managed_catalog::control) generation:
+        crate::scsi::transport::DriveMountGeneration,
+    pub(in crate::managed_catalog::control) media_identity: Uuid,
+    pub(in crate::managed_catalog::control) map: crate::changer::element::ElementAddressMap,
+}
+
+pub(super) async fn current_drive_mount_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+    volume: Option<Uuid>,
+) -> Result<Option<(DriveMountProof, String)>> {
+    use crate::managed_catalog::drive_ownership::{Phase, current, owner_key};
+    let Some((changer_claim, inventory)) = current_changer_inventory_at(tr, ns, serial).await?
+    else {
+        return Ok(None);
+    };
+    let observed = inventory.observation;
+    let Some(sample) = element_sample_at(tr, ns, serial, &observed.observed_at).await? else {
+        return Ok(None);
+    };
+    let Some(drive) = observed
+        .drives
+        .iter()
+        .find(|drive| drive.barcode.as_deref() == Some(barcode))
+    else {
+        return Ok(None);
+    };
+    let Some(&media_identity) = sample
+        .drive_media
+        .get(&drive.address)
+        .filter(|id| !id.is_nil())
+    else {
+        return Ok(None);
+    };
+    let phase = volume.map_or(Phase::Idle, |volume| Phase::Reading { volume });
+    let Some(device) = current(tr, &owner_key(ns, serial, &drive.serial))
+        .await?
+        .filter(|record| record.phase == phase)
+    else {
+        return Ok(None);
+    };
+    let Some(generation) =
+        placement_generation_at(tr, ns, serial, drive.address, &observed.observed_at).await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((
+        DriveMountProof {
+            drive_claim: device.claim,
+            changer_claim,
+            address: drive.address,
+            drive: drive.serial.clone(),
+            generation: crate::scsi::transport::DriveMountGeneration(generation),
+            media_identity,
+            map: sample.map,
+        },
+        observed.observed_at,
+    )))
+}
+
+pub(super) async fn current_storage_placement_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+) -> Result<Option<StoragePlacementProof>> {
+    let Some((claim, inventory)) = current_changer_inventory_at(tr, ns, serial).await? else {
+        return Ok(None);
+    };
+    let observed = &inventory.observation;
+    let Some(volume) = observed.volumes.iter().find(|volume| {
+        volume.barcode == barcode
+            && volume.element_type == 2
+            && matches!(volume.medium_type, Some(1 | 4))
+    }) else {
+        return Ok(None);
+    };
+    let address = volume.address;
+    let Some(generation) =
+        placement_generation_at(tr, ns, serial, address, &observed.observed_at).await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(StoragePlacementProof {
+        claim,
+        address,
+        generation,
+    }))
+}
+
 impl ManagedCatalog {
     pub(crate) async fn can_observe_changer_inventory(
         &self,
@@ -677,6 +1252,7 @@ impl ManagedCatalog {
             && inventory_changer_at(&tr, ns, serial).await? == Some(claim))
     }
 
+    #[cfg(test)]
     pub(crate) async fn record_changer_inventory(
         &self,
         serial: &str,
@@ -684,7 +1260,19 @@ impl ManagedCatalog {
         claim: DeviceClaim,
         value: &Value,
     ) -> Result<()> {
-        changer_inventory(serial, claim, value)?;
+        self.record_changer_inventory_sample(serial, route, claim, value, None)
+            .await
+    }
+
+    pub(crate) async fn record_changer_inventory_sample(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        value: &Value,
+        placements: Option<&BTreeMap<u16, [u8; 24]>>,
+    ) -> Result<()> {
+        validate_element_placements(serial, claim, value, placements)?;
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
@@ -698,12 +1286,27 @@ impl ManagedCatalog {
                             return Err(CatalogError::OwnerFenced);
                         }
                         record_inventory(&tr, serial, ns, claim.round, value, CHANGER_INVENTORY)
-                            .await
+                            .await?;
+                        write_element_placements_at(&tr, ns, serial, value, placements);
+                        Ok(())
                     }
                     .await,
                 )
             })
             .await?
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn current_storage_placement(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        barcode: &str,
+    ) -> Result<Option<StoragePlacementProof>> {
+        validate_barcode(barcode)?;
+        let tr = self.db.create_trx()?;
+        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+        current_storage_placement_at(&tr, ns, serial, barcode).await
     }
 
     /// Persist one complete observation from a current, externally guarded owner.

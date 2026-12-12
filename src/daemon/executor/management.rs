@@ -64,20 +64,83 @@ pub(in crate::daemon) fn capture_changer(
     node: u8,
     round: u64,
 ) -> Result<changer_snapshot::Snapshot> {
+    let inventory_revision = changer.changer_inventory_revision();
     let mut robot = MediumChanger::new(changer);
     let map = robot.load_address_map()?.clone();
     let rows = robot.read_all_status()?;
     let descriptor = crate::scsi::inquiry::standard_inquiry(changer)?;
     let drives: Vec<_> = drives.iter().map(String::as_str).collect();
-    let observation =
+    let mut observation =
         observation_for_drives(serial, &drives, node, round, &map, &rows, &descriptor)?;
     if observation["slot_layout"].is_null() {
         return Err(error("机械手库存缺少完整的槽位或驱动器证据"));
     }
+    observation["move_map"] = json!(map);
+    let element_placements = inventory_revision.and_then(|inventory_revision| {
+        let media = rows
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.element_type,
+                    ElementType::Storage | ElementType::DataTransfer | ElementType::ImportExport
+                ) && row.is_data_medium()
+                    && row.volume_tag.is_some()
+            })
+            .filter_map(|row| {
+                changer
+                    .element_media_identity(row.address)
+                    .map(|identity| (row.address, identity))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let slots = rows
+            .iter()
+            .filter(|row| {
+                !row.exception
+                    && !row.disabled
+                    && (row.accessible == Some(true)
+                        || row.element_type == ElementType::DataTransfer)
+            })
+            .filter_map(|row| {
+                let generation = match row.element_type {
+                    ElementType::Storage if row.is_data_medium() && row.volume_tag.is_some() => {
+                        changer.storage_placement(row.address)
+                    }
+                    ElementType::ImportExport => changer.ie_slot_generation(row.address),
+                    ElementType::DataTransfer
+                        if row.is_data_medium() && row.volume_tag.is_some() =>
+                    {
+                        changer
+                            .drive_mount_generation(row.address)
+                            .map(|mount| mount.0)
+                    }
+                    _ => None,
+                };
+                generation.map(|proof| (row.address, proof))
+            })
+            .collect();
+        (changer.changer_inventory_revision() == Some(inventory_revision)).then(|| {
+            if let Some(volumes) = observation["volumes"].as_array_mut() {
+                for volume in volumes {
+                    if let Some(identity) = volume["address"]
+                        .as_u64()
+                        .and_then(|address| u16::try_from(address).ok())
+                        .and_then(|address| media.get(&address))
+                    {
+                        volume["media_identity"] = json!(identity);
+                    }
+                }
+            }
+            changer_snapshot::ElementPlacementSample {
+                inventory_revision,
+                slots,
+            }
+        })
+    });
     Ok(changer_snapshot::Snapshot {
         map,
         rows,
         observation,
+        element_placements,
     })
 }
 
@@ -135,6 +198,119 @@ fn observation_for_drives(
 
 #[cfg(test)]
 mod physical_inventory_tests;
+
+#[cfg(all(test, feature = "fdb"))]
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；源带观测使用 SimLibrary"]
+async fn published_storage_placement_changes_after_same_barcode_leaves_and_returns() {
+    use crate::managed_catalog::{DeviceClaim, ManagedCatalog, verify_native_barriers};
+    use crate::scsi::sim::{STORAGE_START, SimCartridge, SimLibrary};
+    use uuid::Uuid;
+
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let serial = format!("PLACEMENT-{}", Uuid::new_v4());
+    let challenge = Uuid::new_v4();
+    let barriers: Vec<_> = (1..=3).map(|node| json!({"version":1,"library_serial":serial,
+        "challenge":challenge,"node_id":node,"term":7,"leader":2,"role":if node==2 {"Leader"} else {"Follower"},
+        "members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,
+        "applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,
+        "catalog_empty":true,"devices":[serial,"SIMDRV0000"]})).collect();
+    let verified = verify_native_barriers(&serial, challenge, &barriers).unwrap();
+    let route = catalog
+        .initialize_native_drive_library(Uuid::new_v4(), &verified)
+        .await
+        .unwrap();
+    let sim = SimLibrary::new(1, 3, 1);
+    sim.enable_changer_pr();
+    sim.insert_cartridge(SimCartridge::blank("T00001L8", 1 << 20), 0)
+        .unwrap();
+    sim.insert_cartridge(SimCartridge::blank("T00002L8", 1 << 20), 1)
+        .unwrap();
+    let changer = sim.changer_as(1);
+    let claim = DeviceClaim {
+        node: 1,
+        round: 101,
+    };
+    let observed = crate::scsi::reservation::read_handoff_status(&changer).unwrap();
+    catalog
+        .begin_recall_changer(&serial, route, claim, &observed)
+        .await
+        .unwrap();
+    crate::scsi::reservation::fence(&changer, claim.reservation()).unwrap();
+    catalog
+        .confirm_recall_changer(&serial, route, claim)
+        .await
+        .unwrap();
+
+    let drives = ["SIMDRV0000".into()];
+    let capture = || capture_changer(&changer, &serial, &drives, claim.node, claim.round).unwrap();
+    let source = |barcode: &'static str| catalog.current_storage_placement(&serial, route, barcode);
+    let first = capture();
+    catalog
+        .record_changer_inventory_sample(
+            &serial,
+            route,
+            claim,
+            &first.observation,
+            first.element_placements.as_ref().map(|proof| &proof.slots),
+        )
+        .await
+        .unwrap();
+    let original = source("T00001L8").await.unwrap().unwrap();
+    let neighbor = source("T00002L8").await.unwrap().unwrap();
+
+    let mut robot = MediumChanger::new(&changer);
+    robot.load_address_map().unwrap();
+    robot
+        .move_medium_once(STORAGE_START, STORAGE_START + 2)
+        .unwrap();
+    robot
+        .move_medium_once(STORAGE_START + 2, STORAGE_START)
+        .unwrap();
+    let returned = capture();
+    catalog
+        .record_changer_inventory_sample(
+            &serial,
+            route,
+            claim,
+            &returned.observation,
+            returned
+                .element_placements
+                .as_ref()
+                .map(|proof| &proof.slots),
+        )
+        .await
+        .unwrap();
+    assert_ne!(source("T00001L8").await.unwrap(), Some(original));
+    assert_eq!(source("T00002L8").await.unwrap(), Some(neighbor));
+
+    // A normal inventory writer cannot carry forward evidence it never observed.
+    catalog
+        .record_changer_inventory(&serial, route, claim, &returned.observation)
+        .await
+        .unwrap();
+    assert_eq!(source("T00001L8").await.unwrap(), None);
+
+    let fresh = capture();
+    catalog
+        .record_changer_inventory_sample(
+            &serial,
+            route,
+            claim,
+            &fresh.observation,
+            fresh.element_placements.as_ref().map(|proof| &proof.slots),
+        )
+        .await
+        .unwrap();
+    assert!(source("T00001L8").await.unwrap().is_some());
+    catalog
+        .begin_drive_ha_release(&serial, route, Uuid::new_v4())
+        .await
+        .unwrap();
+    assert_eq!(source("T00001L8").await.unwrap(), None);
+}
 
 #[cfg(test)]
 mod inventory_tests {
