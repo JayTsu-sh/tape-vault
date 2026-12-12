@@ -760,6 +760,55 @@ mod bracketed_read_tests {
         verify_holder(&foreign, key).unwrap();
     }
 
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn changing_the_key_does_not_fence_another_handle_on_the_same_initiator() {
+        use crate::scsi::sim::SimCartridge;
+        use crate::tape::commands::TapeDrive;
+
+        let library = SimLibrary::new(1, 1, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("SAME01L8", 64 << 20), 0)
+            .unwrap();
+        library.load_into_drive("SAME01L8", 0).unwrap();
+
+        let original = library.drive_as(0, 7);
+        let successor = library.drive_as(0, 7);
+        let different_initiator = library.drive_as(0, 8);
+        let drive = TapeDrive::new(&original);
+        let old_key = ReservationKey::new(1, 10);
+        let new_key = ReservationKey::new(1, 11);
+        assert!(matches!(
+            fence(&original, old_key).unwrap(),
+            FenceOutcome::Fenced { .. }
+        ));
+        drive.write_block(b"first").unwrap();
+        drive.write_block(b"second").unwrap();
+        drive.rewind().unwrap();
+        verify_holder(&original, old_key).unwrap();
+
+        let mut data = [0; 32];
+        let count = drive.read_block(&mut data).unwrap();
+        assert_eq!(&data[..count], b"first");
+        assert!(matches!(
+            fence_expected(&successor, new_key, Some(old_key)).unwrap(),
+            FenceOutcome::Unconfirmed { .. }
+        ));
+        verify_holder(&successor, new_key).unwrap();
+        assert!(ownership_lost(
+            &TapeDrive::new(&different_initiator)
+                .read_block(&mut data)
+                .unwrap_err()
+        ));
+        assert!(ownership_lost(
+            &verify_holder(&original, old_key).unwrap_err()
+        ));
+
+        // A READ with only the old local permit still reaches the drive.
+        let count = drive.read_block(&mut data).unwrap();
+        assert_eq!(&data[..count], b"second");
+    }
+
     #[test]
     fn holder_check_without_ua_retry_preserves_live_reservation() {
         let library = SimLibrary::new(1, 1, 1);
