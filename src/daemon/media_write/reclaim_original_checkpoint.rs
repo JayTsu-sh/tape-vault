@@ -112,34 +112,26 @@ pub(in crate::daemon) async fn publish_original_reclaim_checkpoint<'a>(
         {
             let source = CommittedLayoutSource::new(&mut committed.volume)
                 .map_err(|error| catalog_error("核对已提交正文布局", error))?;
-            let mut supported = true;
+            expect_outcome(
+                "声明正文布局要求",
+                publisher
+                    .require_layouts()
+                    .await
+                    .map_err(|error| catalog_error("声明正文布局要求", error))?,
+                &[
+                    ActivePreparationOutcome::Prepared,
+                    ActivePreparationOutcome::AlreadyPrepared,
+                ],
+            )?;
             for file in &committed.files {
-                supported &= source
-                    .projection_supported(layout_path(&committed.physical_paths, file)?)
-                    .map_err(|error| catalog_error("正文布局尺寸预检", error))?;
-            }
-            if supported {
-                expect_outcome(
-                    "声明正文布局要求",
-                    publisher
-                        .require_layouts()
-                        .await
-                        .map_err(|error| catalog_error("声明正文布局要求", error))?,
-                    &[
-                        ActivePreparationOutcome::Prepared,
-                        ActivePreparationOutcome::AlreadyPrepared,
-                    ],
-                )?;
-                for file in &committed.files {
-                    let layout = source
-                        .prepared(layout_path(&committed.physical_paths, file)?, file)
-                        .map_err(|error| catalog_error("提取已提交正文布局", error))?
-                        .ok_or_else(|| TapeError::Catalog("正文布局支持范围在预检后改变".into()))?;
-                    publisher
-                        .stage_layout(&layout)
-                        .await
-                        .map_err(|error| catalog_error("持久化已提交正文布局", error))?;
-                }
+                let layout = source
+                    .prepared(layout_path(&committed.physical_paths, file)?, file)
+                    .map_err(|error| catalog_error("提取已提交正文布局", error))?
+                    .ok_or(TapeError::ReadIntegrity("回收检查点缺少可发布的正文布局"))?;
+                publisher
+                    .stage_layout(&layout)
+                    .await
+                    .map_err(|error| catalog_error("持久化已提交正文布局", error))?;
             }
         }
 

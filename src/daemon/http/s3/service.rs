@@ -903,6 +903,7 @@ async fn dispatch_loaded(
     mut request: Request,
     permit: OwnedSemaphorePermit,
 ) -> S3Result<Response> {
+    use crate::daemon::media_read::range::PreparedWholeRead;
     const EXPECTED: &str = "x-tapers-loaded-drive-round";
     let before = metadata(s, serial, pool, path).await?;
     let ResolvedPath::File {
@@ -929,6 +930,7 @@ async fn dispatch_loaded(
             head_only,
             Some(before),
             ReadDestination::Metadata,
+            None,
             permit,
         )
         .await;
@@ -936,13 +938,34 @@ async fn dispatch_loaded(
     let cold = s.recalls.contains(serial)
         && request.method() == axum::http::Method::GET
         && !request.headers().contains_key("x-tapers-forwarded");
-    let (drive, owner) = if let Some(target) = loaded_target(s, serial, copy.volume_id).await? {
-        target
-    } else if cold {
-        wait_for_recall(s, serial, pool, copy.volume_id, None).await?
-    } else {
-        return Err(unavailable("目标卷尚未在可用驱动器中装载"));
-    };
+    let ((drive, owner), prepared) =
+        if let Some(target) = loaded_target(s, serial, copy.volume_id).await? {
+            (target, None)
+        } else if cold {
+            let namespace = s.routes[serial].route.namespace;
+            s.catalog
+                .require_cold_read_layout(namespace, *id, head)
+                .await
+                .map_err(catalog_error)?;
+            let prepare = async {
+                if parsed.bounds.is_some() {
+                    return None;
+                }
+                let (binding, checksums) = s
+                    .catalog
+                    .prefetch_whole_checksums(namespace, *id, head)
+                    .await
+                    .ok()??;
+                PreparedWholeRead::new(binding, checksums, head.size).ok()
+            };
+            let (target, prepared) = tokio::join!(
+                wait_for_recall(s, serial, pool, copy.volume_id, None),
+                tokio::time::timeout(std::time::Duration::from_secs(1), prepare),
+            );
+            (target?, prepared.ok().flatten())
+        } else {
+            return Err(unavailable("目标卷尚未在可用驱动器中装载"));
+        };
     let local = ready_drive_node(drive, &owner)?;
     let expected = owner.claim.round.to_string();
     if request.headers().contains_key("x-tapers-forwarded")
@@ -954,6 +977,7 @@ async fn dispatch_loaded(
         return Err(unavailable("转发期间驱动器 owner 已变化"));
     }
     if local != u64::from(owner.claim.node) {
+        drop(prepared);
         if request.headers().contains_key("x-tapers-forwarded") {
             return Err(unavailable("目标驱动器 owner 已变化"));
         }
@@ -988,6 +1012,7 @@ async fn dispatch_loaded(
         head_only,
         Some(before),
         ReadDestination::Loaded(drive, &owner),
+        prepared,
         permit,
     )
     .await
@@ -1067,6 +1092,7 @@ async fn get(
     head_only: bool,
     before: Option<ResolvedPath>,
     destination: ReadDestination<'_>,
+    prepared: Option<crate::daemon::media_read::range::PreparedWholeRead>,
     permit: OwnedSemaphorePermit,
 ) -> S3Result<Response> {
     let before = match before {
@@ -1118,29 +1144,36 @@ async fn get(
     } else {
         destination.check(s, serial).await?;
         let permit = Arc::new(permit);
-        let streamed = if let Some(Ok((start, end))) = parsed {
-            let (context, owner) = match &destination {
-                ReadDestination::Metadata => unreachable!("metadata request cannot read"),
-                ReadDestination::Loaded(drive, owner) => (&drive.context, *owner),
-            };
-            crate::daemon::http::drive_download::read_range_content(
-                context,
-                path,
-                pool,
-                owner,
-                crate::daemon::media_read::range::RangeRequest {
-                    file: id,
-                    version: head.version,
-                    start,
-                    end,
-                },
-                head.size,
-                permit.clone(),
-            )
-            .await
-        } else {
-            None
+        let ReadDestination::Loaded(drive, owner) = &destination else {
+            unreachable!("metadata request cannot read");
         };
+        use crate::daemon::media_read::range::{RangeRequest, StreamReadRequest};
+        let request = if let Some(Ok((start, end))) = parsed {
+            StreamReadRequest::Range(RangeRequest {
+                file: id,
+                version: head.version,
+                start,
+                end,
+            })
+        } else {
+            StreamReadRequest::Whole {
+                object: Some((id, head.version)),
+                length: head.size,
+            }
+        };
+        let streamed = crate::daemon::http::drive_download::stream_loaded_content(
+            &drive.context,
+            owner,
+            crate::daemon::executor::LoadedRead::File {
+                path: path.into(),
+                pool,
+            },
+            request,
+            prepared,
+            head.size,
+            permit.clone(),
+        )
+        .await;
         let r = if let Some(streamed) = streamed {
             streamed
         } else {
@@ -1182,7 +1215,7 @@ async fn get(
             .and_then(|v| v.parse::<u64>().ok())
             != Some(end - start)
         {
-            return Err(unavailable("读取暂存长度与 FDB 对象记录不符"));
+            return Err(unavailable("响应正文长度与 FDB 对象记录不符"));
         }
         r
     };

@@ -28,8 +28,8 @@ use crate::managed_catalog::{
     ActiveFinalizationOutcome, ActiveIndexIdentity, ActiveIndexOutcome, ActiveLibraryRoute,
     ActiveMaterializationOutcome, ActiveOwnerOutcome, ActivePreparationOutcome,
     ActivePublicationOutcome, ActiveRecoveryOutcome, CommitReceipt, CommittedLayoutSource,
-    ManagedCatalog, PreparedActiveFile, PublishOutcome, ResolvedPath, pool_catalog_path,
-    prepare_active_file, prepare_committed_active_file,
+    ContentDigest, ManagedCatalog, PreparedActiveFile, PublishOutcome, ResolvedPath,
+    UploadChunkDigests, pool_catalog_path, prepare_active_file, prepare_committed_active_file,
 };
 use crate::scsi::reservation::ReservationKey;
 
@@ -770,52 +770,14 @@ pub async fn resume_observed_active_media_batch<'a>(
     }
     if !status.completed {
         if !status.published {
-            {
-                let source = CommittedLayoutSource::new(&mut volume)
-                    .map_err(|error| catalog_error("恢复已提交正文布局", error))?;
-                let mut supported = true;
-                for file in pages.iter().flatten() {
-                    supported &= source
-                        .projection_supported(layout_path(&physical_paths, file)?)
-                        .map_err(|error| catalog_error("恢复正文布局尺寸预检", error))?;
-                }
-                if supported {
-                    expect_outcome(
-                        "恢复正文布局要求",
-                        catalog
-                            .require_observed_active_body_layouts(
-                                serial,
-                                owner_epoch,
-                                current.volume_uuid,
-                                current.generation,
-                                status.batch_id,
-                            )
-                            .await
-                            .map_err(|error| catalog_error("恢复正文布局要求", error))?,
-                        &[
-                            ActivePreparationOutcome::Prepared,
-                            ActivePreparationOutcome::AlreadyPrepared,
-                        ],
-                    )?;
-                    for file in pages.iter().flatten() {
-                        let layout = source
-                            .prepared(layout_path(&physical_paths, file)?, file)
-                            .map_err(|error| catalog_error("恢复提取正文布局", error))?
-                            .ok_or_else(|| {
-                                TapeError::Catalog("恢复正文布局支持范围在预检后改变".into())
-                            })?;
-                        catalog
-                            .stage_observed_body_layout(
-                                serial,
-                                owner_epoch,
-                                status.batch_id,
-                                &layout,
-                            )
-                            .await
-                            .map_err(|error| catalog_error("恢复持久化正文布局", error))?;
-                    }
-                }
-            }
+            stage_required_read_layouts(
+                catalog,
+                &mut volume,
+                status.batch_id,
+                pages.iter().flatten(),
+                &physical_paths,
+            )
+            .await?;
             for (page, files) in pages.iter().enumerate() {
                 for file in files {
                     expect_outcome(
@@ -1579,7 +1541,11 @@ pub async fn commit_active_media_batch<'a>(
                 .map_err(|error| pool_gate_error("写前预约", pool_id, error))?,
             &[PublishOutcome::Registered],
         )?;
-        let mut spool = BufReader::new(File::open(&upload.spool)?);
+        let mut spool = UploadChunkDigests::new(
+            BufReader::new(File::open(&upload.spool)?),
+            upload.intent.expected_size,
+            upload.intent.expected_digest,
+        );
         if let Some(metadata) = metadata {
             volume.append_replacement_file(path, &mut spool, &metadata)?;
         } else {
@@ -1587,10 +1553,13 @@ pub async fn commit_active_media_batch<'a>(
         }
         let prepared = prepare_active_file(&volume, path, &upload.intent)
             .map_err(|error| catalog_error("核对物理收据", error))?;
+        let digests = spool
+            .finish()
+            .map_err(|error| catalog_error("确认上传分块摘要", error))?;
         expect_outcome(
             "升级物理收据",
             catalog
-                .complete_active_file(&prepared.receipt)
+                .complete_active_file_with_digests(&prepared.receipt, &digests)
                 .await
                 .map_err(|error| catalog_error("升级物理收据", error))?,
             &[PublishOutcome::Registered],
@@ -1667,6 +1636,54 @@ pub async fn commit_active_media_batch<'a>(
     })
 }
 
+async fn stage_required_read_layouts<'a>(
+    catalog: &ManagedCatalog,
+    volume: &mut LtfsVolume<'_>,
+    batch: Uuid,
+    mut files: impl Iterator<Item = &'a PreparedActiveFile>,
+    paths: &HashMap<Uuid, String>,
+) -> Result<()> {
+    let first = files
+        .next()
+        .ok_or_else(|| TapeError::Catalog("正文布局发布批次为空".into()))?;
+    let receipt = &first.receipt;
+    let serial = &receipt.library_serial;
+    let owner = receipt.owner_epoch;
+    let source = CommittedLayoutSource::new(volume)
+        .map_err(|error| catalog_error("核对已提交正文布局", error))?;
+    expect_outcome(
+        "声明正文布局要求",
+        catalog
+            .require_observed_active_body_layouts(
+                serial,
+                owner,
+                receipt.volume_id,
+                receipt.volume_generation,
+                batch,
+            )
+            .await
+            .map_err(|error| catalog_error("声明正文布局要求", error))?,
+        &[
+            ActivePreparationOutcome::Prepared,
+            ActivePreparationOutcome::AlreadyPrepared,
+        ],
+    )?;
+    for file in std::iter::once(first).chain(files) {
+        if file.receipt.content_digest == ContentDigest::Unknown {
+            return Err(TapeError::ReadIntegrity("已提交对象缺少正文摘要"));
+        }
+        let layout = source
+            .prepared(layout_path(paths, file)?, file)
+            .map_err(|error| catalog_error("提取已提交正文布局", error))?
+            .ok_or(TapeError::ReadIntegrity("已提交对象缺少可发布的正文布局"))?;
+        catalog
+            .stage_observed_body_layout(serial, owner, batch, &layout)
+            .await
+            .map_err(|error| catalog_error("持久化已提交正文布局", error))?;
+    }
+    Ok(())
+}
+
 /// Finish the observed S4 batch while the same owner still holds the PR. Each
 /// FDB step is idempotent; after a failure the next fenced owner resumes from
 /// durable batch, index and page records rather than appending again.
@@ -1699,45 +1716,14 @@ pub async fn publish_active_media_batch<'a>(
         ));
     }
 
-    {
-        let source = CommittedLayoutSource::new(&mut committed.volume)
-            .map_err(|error| catalog_error("核对已提交正文布局", error))?;
-        let mut supported = true;
-        for file in &committed.files {
-            supported &= source
-                .projection_supported(layout_path(&committed.physical_paths, file)?)
-                .map_err(|error| catalog_error("正文布局尺寸预检", error))?;
-        }
-        if supported {
-            expect_outcome(
-                "声明正文布局要求",
-                catalog
-                    .require_observed_active_body_layouts(
-                        serial,
-                        owner_epoch,
-                        volume,
-                        generation,
-                        committed.batch_id,
-                    )
-                    .await
-                    .map_err(|error| catalog_error("声明正文布局要求", error))?,
-                &[
-                    ActivePreparationOutcome::Prepared,
-                    ActivePreparationOutcome::AlreadyPrepared,
-                ],
-            )?;
-            for file in &committed.files {
-                let layout = source
-                    .prepared(layout_path(&committed.physical_paths, file)?, file)
-                    .map_err(|error| catalog_error("提取已提交正文布局", error))?
-                    .ok_or_else(|| TapeError::Catalog("正文布局支持范围在预检后改变".into()))?;
-                catalog
-                    .stage_observed_body_layout(serial, owner_epoch, committed.batch_id, &layout)
-                    .await
-                    .map_err(|error| catalog_error("持久化已提交正文布局", error))?;
-            }
-        }
-    }
+    stage_required_read_layouts(
+        catalog,
+        &mut committed.volume,
+        committed.batch_id,
+        committed.files.iter(),
+        &committed.physical_paths,
+    )
+    .await?;
 
     committed
         .files

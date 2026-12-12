@@ -521,7 +521,7 @@ pub(super) async fn require_drive_fence_available(
                     ..recall
                 },
             )?;
-        } else {
+        } else if recall.write.is_some() || !matches!(recall.phase, RecallPhase::Moved { .. }) {
             return Err(CatalogError::PoolBusy);
         }
     }
@@ -743,6 +743,69 @@ pub(super) async fn require_recalled_at(
 }
 
 impl ManagedCatalog {
+    /// Resume an original recall after a successor has fenced the drive. Moved
+    /// proves the changer finished and the predecessor never admitted LOAD.
+    pub(crate) async fn recover_moved_read_recall(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        drive: &str,
+        claim: DeviceClaim,
+        densities: (u16, u16),
+    ) -> Result<Option<Uuid>> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = drive_namespace(&tr, serial, route).await?;
+                        let Some(mut recall) = pending(&tr, ns, serial).await? else {
+                            return Ok(None);
+                        };
+                        let RecallPhase::Moved { plan, changer } = &recall.phase else {
+                            return Ok(None);
+                        };
+                        if plan.drive != drive || recall.write.is_some() {
+                            return Ok(None);
+                        }
+                        let key = owner_key(ns, serial, drive);
+                        let record = current(&tr, &key)
+                            .await?
+                            .filter(|record| record.claim == claim)
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        if record.phase == Phase::Idle && plan.claim == claim {
+                            return Ok(Some(recall.id));
+                        }
+                        if !matches!(record.phase, Phase::Fencing { .. })
+                            || plan.claim.round >= claim.round
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        let mut plan = plan.clone();
+                        plan.claim = claim;
+                        recall.phase = RecallPhase::Moved {
+                            plan: plan.clone(),
+                            changer: *changer,
+                        };
+                        store(
+                            &tr,
+                            &key,
+                            Record {
+                                phase: Phase::Idle,
+                                densities: densities.0,
+                                write_densities: densities.1,
+                                ..record
+                            },
+                        )?;
+                        require_plan(&tr, ns, serial, &recall, &plan, Phase::Idle).await?;
+                        write(&tr, &recall_key(ns, serial), &recall)?;
+                        Ok(Some(recall.id))
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
     pub(crate) async fn begin_recall_changer(
         &self,
         serial: &str,
@@ -1396,6 +1459,25 @@ impl ManagedCatalog {
         require_recalled_at(&self.db.create_trx()?, serial, route, owner)
             .await
             .map(|_| ())
+    }
+
+    pub(crate) async fn record_loaded_read_access(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: &DriveReadOwner,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = require_at(&tr, serial, route, owner).await?;
+                        record_access_at(&tr, ns, serial, owner).await
+                    }
+                    .await,
+                )
+            })
+            .await?
     }
 
     pub(crate) async fn publish_recalled_drive(

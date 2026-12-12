@@ -43,7 +43,7 @@ pub(super) async fn read(
         Ok(None) => return reply(StatusCode::NOT_FOUND, json!({"error":"not_found"})),
         Err(error) => return catalog_error(error),
     };
-    let (file, version, size, volume) = match &metadata {
+    let (file, head, volume) = match &metadata {
         ResolvedPath::File {
             id,
             head,
@@ -58,13 +58,14 @@ pub(super) async fn read(
             {
                 return reply(StatusCode::CONFLICT, json!({"error":"is_symlink"}));
             }
-            (*id, head.version, head.size, copy.volume_id)
+            (*id, head, copy.volume_id)
         }
         ResolvedPath::Directory { .. } => {
             return reply(StatusCode::CONFLICT, json!({"error":"is_directory"}));
         }
         _ => return reply(StatusCode::NOT_FOUND, json!({"error":"not_found"})),
     };
+    let (version, size) = (head.version, head.size);
     let bounds = match range
         .as_deref()
         .and_then(|range| download::parse_range(range, size))
@@ -93,19 +94,28 @@ pub(super) async fn read(
     let (drive, owner) = match dispatch.loaded_target(volume).await {
         Ok(Some(target)) => target,
         Ok(None) if forwarded => return unavailable("目标驱动器已不再装载原卷"),
-        Ok(None) => match dispatch
-            .wait_for_recall(
-                pool_id,
-                volume,
-                None,
-                std::time::Duration::from_secs(600),
-                ctx.upload_budget.is_some(),
-            )
-            .await
-        {
-            Ok(target) => target,
-            Err(error) => return access_error(error),
-        },
+        Ok(None) => {
+            if let Err(error) = ctx
+                .catalog
+                .require_cold_read_layout(route.route.namespace, file, head)
+                .await
+            {
+                return catalog_error(error);
+            }
+            match dispatch
+                .wait_for_recall(
+                    pool_id,
+                    volume,
+                    None,
+                    std::time::Duration::from_secs(600),
+                    ctx.upload_budget.is_some(),
+                )
+                .await
+            {
+                Ok(target) => target,
+                Err(error) => return access_error(error),
+            }
+        }
         Err(error) => return access_error(error),
     };
     let local = match drive.ready_node(&owner) {

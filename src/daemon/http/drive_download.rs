@@ -50,28 +50,53 @@ pub(super) async fn read_range_content(
     total: u64,
     permit: Arc<OwnedSemaphorePermit>,
 ) -> Option<Response> {
-    use crate::daemon::media_read::range::{RangeBody, RangeFrame, pipe};
+    use crate::daemon::media_read::range::StreamReadRequest;
+    stream_loaded_content(
+        context,
+        owner,
+        crate::daemon::executor::LoadedRead::File {
+            path: path.into(),
+            pool,
+        },
+        StreamReadRequest::Range(request),
+        None,
+        total,
+        permit,
+    )
+    .await
+}
+
+pub(super) async fn stream_loaded_content(
+    context: &Arc<RuntimeContext>,
+    owner: &crate::managed_catalog::DriveReadOwner,
+    target: crate::daemon::executor::LoadedRead,
+    request: crate::daemon::media_read::range::StreamReadRequest,
+    prepared: Option<crate::daemon::media_read::range::PreparedWholeRead>,
+    total: u64,
+    permit: Arc<OwnedSemaphorePermit>,
+) -> Option<Response> {
+    use crate::daemon::media_read::range::{RangeBody, RangeFrame, StreamReadRequest, pipe};
     let (output, mut receiver) = pipe(permit.clone(), context.wait_timeout);
     if context
         .exec
         .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .send(ExecRequest::FdbReadRange {
-            path: path.into(),
-            pool,
+        .unwrap_or_else(|e| e.into_inner())
+        .send(ExecRequest::FdbStreamLoaded {
+            target,
             owner: (owner.claim.round, owner.volume),
             request,
+            prepared: prepared.map(Box::new),
             output,
         })
         .is_err()
     {
-        return Some(unavailable("范围读取的设备线程已停止"));
+        return Some(unavailable("正文读取的设备线程已停止"));
     }
     let first = match tokio::time::timeout(context.wait_timeout, receiver.recv()).await {
         Ok(Some(RangeFrame::Data(first))) => first,
         Ok(Some(RangeFrame::Failed(error))) => return Some(unavailable(&error.to_string())),
         Ok(Some(RangeFrame::Unsupported)) => return None,
-        Ok(None) => return Some(unavailable("范围读取未收到设备回执")),
+        Ok(None) => return Some(unavailable("正文读取未收到设备回执")),
         Err(_) => {
             return Some(reply(
                 StatusCode::GATEWAY_TIMEOUT,
@@ -79,23 +104,28 @@ pub(super) async fn read_range_content(
             ));
         }
     };
-    let len = request.end - request.start;
+    let len = match request {
+        StreamReadRequest::Range(range) => range.end - range.start,
+        StreamReadRequest::Whole { length, .. } => length,
+    };
     let mut response = Response::new(Body::new(RangeBody {
         first: Some(first),
         receiver,
         remaining: len,
         _permit: permit,
     }));
-    *response.status_mut() = StatusCode::PARTIAL_CONTENT;
     response
         .headers_mut()
         .insert(header::CONTENT_LENGTH, len.into());
-    response.headers_mut().insert(
-        header::CONTENT_RANGE,
-        format!("bytes {}-{}/{total}", request.start, request.end - 1)
-            .parse()
-            .unwrap(),
-    );
+    if let StreamReadRequest::Range(range) = request {
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+        response.headers_mut().insert(
+            header::CONTENT_RANGE,
+            format!("bytes {}-{}/{total}", range.start, range.end - 1)
+                .parse()
+                .unwrap(),
+        );
+    }
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());

@@ -1,16 +1,33 @@
 //! One bounded, non-transferable read proof per library execution instance.
 //! The client supplies read order; actual extent positioning remains verified.
-use super::range::{RangeOutput, RangeRequest, RangeWriter};
+use super::range::{
+    PreparedWholeRead, RangeOutput, RangeRequest, RangeWriter, StreamReadOptions,
+    StreamReadRequest, StreamReadTiming,
+};
 use super::*;
+use crate::daemon::executor::operation_guard::Guard;
 use crate::ltfs::mam::{Mam, vcr_is_valid, vcr_matches};
-use crate::ltfs::recovery::{CapturedReadIndex, capture_current_read_index};
-use crate::managed_catalog::{RANGE_CHUNK_BYTES, RangeChecksumBuilder};
+use crate::managed_catalog::{CopyLayoutBinding, RANGE_CHUNK_BYTES, RangeChecksumBuilder};
 use crate::tape::commands::{BATCH_RECORD_BYTES, BATCH_RECORDS};
+use std::cell::Cell;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, OnceLock};
+
+mod lease;
+pub(super) use lease::ReadLease;
+mod whole;
 
 const _: () = assert!(RANGE_CHUNK_BYTES as usize == BATCH_RECORD_BYTES * BATCH_RECORDS);
 // Four complete checksum chunks were the first size with a consistent
 // batching benefit in the B-library HTTP measurements.
 const MIN_FIXED_READ_BYTES: u64 = 8 << 20;
+const BODY_PR_WINDOW_BATCHES: usize = 4;
+const BODY_PR_WINDOW_TIME: Duration = Duration::from_millis(100);
+
+fn body_pr_window_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TAPE_RS_WHOLE_READ_PR_WINDOW").as_deref() == Ok("4"))
+}
 
 pub(crate) struct ReadSession {
     device: String,
@@ -23,7 +40,6 @@ pub(crate) struct ReadSession {
     vcr: Vec<u8>,
     label: LtfsLabel,
     head: ActiveLoadedVolumeHead,
-    captured: CapturedReadIndex,
 }
 
 /// The label read during this request's guarded cold mount.
@@ -54,145 +70,139 @@ impl MountedReadLabel {
 
 enum SessionBody {
     File(File),
-    Range(bytes::Bytes),
-}
-
-struct SessionRead {
-    verified_head: ActiveIndexIdentity,
-    metadata: ReadMetadata,
-    physical: VerifiedPhysicalPlan,
-    body: SessionBody,
+    Streamed,
 }
 
 impl ActiveMediaReader<'_> {
-    /// Reuse only a live, unchanged physical head. Unsupported transports,
-    /// imported aliases and historical/hashless bodies use the original path.
-    /// Taking the old proof makes every error discard it rather than renew it.
-    pub(crate) async fn read_with_session(
+    pub(super) fn start_loaded_read_lease(
         &self,
-        path: &[u8],
-        pool: Option<Uuid>,
-        cache_dir: &Path,
-        spool_dir: &Path,
-        session: (&mut Option<ReadSession>, Option<MountedReadLabel>),
-    ) -> Result<Option<ActiveMediaRead>> {
-        let result = self
-            .read_session(
-                ReadTarget::Published(path),
-                pool,
-                cache_dir,
-                spool_dir,
-                session,
-                None,
-            )
-            .await?;
-        match result {
-            Some(SessionRead {
-                verified_head,
-                metadata,
-                physical,
-                body: SessionBody::File(file),
-            }) => Ok(Some(ActiveMediaRead {
-                verified_head,
-                metadata,
-                physical,
-                file,
-            })),
-            None => {
-                self.read_with_cache_scoped(path, pool, cache_dir, spool_dir)
-                    .await
-            }
-            _ => unreachable!("whole read returned a range"),
-        }
+        owner: &DriveReadOwner,
+        binding: &CopyLayoutBinding,
+        output: Option<&RangeOutput>,
+    ) -> Result<ReadLease> {
+        let catalog = self.catalog.clone();
+        let serial = self.serial.to_owned();
+        let route = self.route;
+        let owner = owner.clone();
+        let binding = binding.clone();
+        let cancel_stream = output.map(RangeOutput::cancellation);
+        ReadLease::start(
+            move || {
+                futures_executor::block_on(
+                    catalog.require_current_read_copy(&serial, route, &owner, &binding),
+                )
+                .map_err(|error| TapeError::Catalog(error.to_string()))
+            },
+            move || {
+                if let Some(cancel) = cancel_stream {
+                    cancel.send_replace(true);
+                }
+            },
+        )
     }
 
+    /// Reuse the label while the device and the FDB volume head stay unchanged.
     pub(crate) async fn read_loaded_with_session(
         &self,
         owner: &DriveReadOwner,
         path: &[u8],
         pool: Uuid,
         spool_dir: &Path,
-        saved: &mut Option<ReadSession>,
-    ) -> Result<Option<ActiveMediaRead>> {
+        session: (&mut Option<ReadSession>, Option<MountedReadLabel>),
+    ) -> Result<Option<File>> {
         let target = ReadTarget::LoadedDrive(path, owner);
         match self
-            .read_session(
-                target,
-                Some(pool),
-                spool_dir,
-                spool_dir,
-                (saved, None),
-                None,
-            )
+            .read_session(target, pool, spool_dir, session, None, None)
             .await?
         {
-            Some(SessionRead {
-                verified_head,
-                metadata,
-                physical,
-                body: SessionBody::File(file),
-            }) => Ok(Some(ActiveMediaRead {
-                verified_head,
-                metadata,
-                physical,
-                file,
-            })),
-            None => self.read_loaded_drive(owner, path, pool, spool_dir).await,
+            Some(SessionBody::File(file)) => Ok(Some(file)),
+            None => self
+                .read_loaded_drive(owner, path, pool, spool_dir)
+                .await
+                .map(|read| read.map(|value| value.file)),
             _ => unreachable!("whole read returned a range"),
         }
     }
 
-    pub(crate) async fn read_range_with_session(
+    pub(crate) async fn stream_loaded_with_session(
         &self,
-        path: &[u8],
-        pool: Uuid,
-        owner: Option<&DriveReadOwner>,
+        target: &crate::daemon::executor::LoadedRead,
+        owner: &DriveReadOwner,
         spool_dir: &Path,
         session: (&mut Option<ReadSession>, Option<MountedReadLabel>),
-        range: (RangeRequest, &RangeOutput),
-    ) -> Result<Option<(ActiveIndexIdentity, bytes::Bytes)>> {
-        let target = match owner {
-            Some(owner) => ReadTarget::LoadedDrive(path, owner),
-            None => ReadTarget::Published(path),
+        stream: (StreamReadRequest, &RangeOutput),
+        prepared: Option<PreparedWholeRead>,
+    ) -> Result<bool> {
+        use crate::daemon::executor::LoadedRead;
+        let (target, pool) = match target {
+            LoadedRead::File { path, pool } => {
+                (ReadTarget::LoadedDrive(path.as_bytes(), owner), *pool)
+            }
+            LoadedRead::Replica(selection) => {
+                (ReadTarget::Replica(selection, Some(owner)), selection.pool)
+            }
         };
-        let result = self
-            .read_session(
-                target,
-                Some(pool),
-                spool_dir,
-                spool_dir,
-                session,
-                Some(range),
-            )
-            .await?;
-        match result {
-            Some(SessionRead {
-                verified_head,
-                body: SessionBody::Range(bytes),
-                ..
-            }) => Ok(Some((verified_head, bytes))),
-            None => Ok(None),
-            _ => unreachable!("range read returned a whole file"),
+        match self
+            .read_session(target, pool, spool_dir, session, Some(stream), prepared)
+            .await?
+        {
+            Some(SessionBody::Streamed) => Ok(true),
+            None => Ok(false),
+            _ => unreachable!("stream read returned a file"),
         }
     }
 
     async fn read_session(
         &self,
         target: ReadTarget<'_>,
-        pool: Option<Uuid>,
-        cache_dir: &Path,
+        pool: Uuid,
         spool_dir: &Path,
         (saved, mounted_label): (&mut Option<ReadSession>, Option<MountedReadLabel>),
-        range: Option<(RangeRequest, &RangeOutput)>,
-    ) -> Result<Option<SessionRead>> {
+        stream: Option<(StreamReadRequest, &RangeOutput)>,
+        prepared: Option<PreparedWholeRead>,
+    ) -> Result<Option<SessionBody>> {
+        if let Some((_, output)) = stream {
+            output.check_live()?;
+        }
         let Some(source) = target.resolve(self).await? else {
             return Ok(None);
         };
-        require_pool(pool, source.placement().pool_id)?;
+        require_pool(Some(pool), source.placement().pool_id)?;
         let authority = target.authority(source.copy().volume_id);
         let fence = authority.catalog_fence(self);
         let binding = source.layout_binding();
-        let expected = if let Some((request, _)) = range {
+        let mut whole_digest = None;
+        let mut empty = false;
+        let range = match stream {
+            Some((StreamReadRequest::Range(request), output)) => Some((request, output)),
+            Some((StreamReadRequest::Whole { object, length }, output)) => {
+                let metadata = source.metadata();
+                if object.is_some_and(|id| id != (metadata.id, metadata.head.version))
+                    || length != source.copy().size
+                {
+                    return Err(TapeError::NotReady(
+                        "整对象读取期间对象版本或长度改变".into(),
+                    ));
+                }
+                let ContentDigest::Sha256(digest) = source.copy().content_digest else {
+                    return Ok(None);
+                };
+                whole_digest = Some(digest);
+                empty = length == 0;
+                Some((
+                    RangeRequest {
+                        file: metadata.id,
+                        version: metadata.head.version,
+                        start: 0,
+                        end: length,
+                    },
+                    output,
+                ))
+            }
+            None => None,
+        };
+        let mut prepared_buffers = None;
+        let expected = if let Some((request, _)) = range.filter(|_| !empty) {
             let metadata = source.metadata();
             if metadata.id != request.file || metadata.head.version != request.version {
                 return Err(TapeError::ReadIntegrity("范围读取期间对象版本改变"));
@@ -200,15 +210,23 @@ impl ActiveMediaReader<'_> {
             let Some(binding) = binding else {
                 return Ok(None);
             };
-            let Some(checksums) = self
-                .catalog
-                .read_range_checksums(binding, request.start, request.end)
-                .await
-                .map_err(|e| TapeError::Catalog(e.to_string()))?
-            else {
-                return Ok(None);
-            };
-            Some(checksums)
+            if whole_digest.is_some()
+                && let Some((checksums, buffers)) =
+                    prepared.and_then(|value| value.matching(binding))
+            {
+                prepared_buffers = Some(buffers);
+                Some(checksums)
+            } else {
+                let Some(checksums) = self
+                    .catalog
+                    .read_range_checksums(binding, request.start, request.end)
+                    .await
+                    .map_err(|e| TapeError::Catalog(e.to_string()))?
+                else {
+                    return Ok(None);
+                };
+                Some(checksums)
+            }
         } else {
             None
         };
@@ -223,12 +241,12 @@ impl ActiveMediaReader<'_> {
 
             return Ok(None);
         }
-        // Admission precedes label/index/body reads and no bytes escape this
+        // Admission precedes label/body reads and no bytes escape this
         // anonymous file before the final data, catalog and device checks.
         let file = if range.is_none() {
             Some(retry_after_space_reclaim(
                 || download_file(spool_dir, source.copy().size, self.storage),
-                || reclaim_cache_space(cache_dir, self.storage),
+                || reclaim_cache_space(spool_dir, self.storage),
             )?)
         } else {
             None
@@ -262,8 +280,7 @@ impl ActiveMediaReader<'_> {
             .device
             .execution_guard()
             .ok_or_else(|| TapeError::NotReady("顺序读缺少原执行守卫".into()))?;
-        // Do not consume a reset UA and then accept an old proof. Cold reads
-        // still use the established label/recovery path below.
+        // Do not consume a reset UA and then accept an old proof.
         let previous = previous.filter(|s| {
             s.device == self.device.identity()
                 && s.route == self.route
@@ -273,6 +290,9 @@ impl ActiveMediaReader<'_> {
                 && (range.is_none() || s.medium_change == medium_change)
                 && s.head == head
         });
+        if let Some((_, output)) = range {
+            output.check_live()?;
+        }
         if previous.is_some() {
             self.device
                 .execute_no_data(&crate::scsi::cdb::test_unit_ready(), 10_000)?;
@@ -339,12 +359,15 @@ impl ActiveMediaReader<'_> {
         if adjacent && (omit_vcr || list_vcr) && reusable.is_none() {
             return Err(TapeError::NotReady("顺序续读准备期间设备代次改变".into()));
         }
-        let same_captured_medium = reusable
+        let same_session_medium = reusable
             .as_ref()
             .is_none_or(|session| session.medium_change == medium_change);
         let mut session = match reusable {
             Some(session) => session,
             None => {
+                if let Some((_, output)) = range {
+                    output.check_live()?;
+                }
                 let label = match mounted_label {
                     Some(mounted) if mounted.matches(self.device, head.volume_id) => mounted.label,
                     _ => read_label_only(self.device)?,
@@ -352,34 +375,6 @@ impl ActiveMediaReader<'_> {
                 if label.volume_uuid != head.volume_id {
                     return Err(TapeError::Catalog("顺序读介质卷 UUID 不符".into()));
                 }
-                let mut budget = RecoveryBudget::default();
-                budget.index_scratch.directory = spool_dir.to_path_buf();
-                budget.index_scratch.max_bytes = self.storage.index_bytes;
-                budget.index_scratch.headroom_bytes = self.storage.headroom_bytes;
-                let captured = retry_after_space_reclaim(
-                    || capture_current_read_index(&TapeDrive::new(self.device), &label, &budget),
-                    || reclaim_cache_space(cache_dir, self.storage),
-                )?;
-                if ActiveIndexIdentity::from(captured.construct()) != head.index {
-                    return Err(TapeError::Catalog(
-                        "顺序读实测索引与 FDB 当前卷头不符".into(),
-                    ));
-                }
-                self.catalog
-                    .verify_active_index_predecessors_with_fence(
-                        self.serial,
-                        self.route,
-                        fence,
-                        head.index,
-                        &captured
-                            .predecessors()
-                            .iter()
-                            .copied()
-                            .map(ActiveIndexIdentity::from)
-                            .collect::<Vec<_>>(),
-                    )
-                    .await
-                    .map_err(|e| TapeError::Catalog(e.to_string()))?;
                 self.check_readable_for(authority).await?;
                 ReadSession {
                     device: self.device.identity().into(),
@@ -392,63 +387,14 @@ impl ActiveMediaReader<'_> {
                     vcr: vcr.to_vec(),
                     label,
                     head,
-                    captured,
                 }
             }
         };
-        let plan = VerifiedPhysicalPlan::from_current_read(
-            &source,
-            &session.captured,
-            &session.label,
-            spool_dir,
-            self.storage,
-        )?;
-        let Some(plan) = plan else {
-            // A retained historical UID may no longer occur in the current
-            // tree, or may describe a different version. Preserve its exact
-            // original construct; never redirect it merely by name or size.
-            drop(session);
-            drop(file);
-
-            return Ok(None);
-        };
-        let plan = if let Some(binding) = source.layout_binding() {
-            if plan.scratch_bytes().saturating_add(binding.encoded_bytes())
-                > self.storage.index_bytes
-            {
-                // Optional session comparison must not double the plan budget.
-                drop(plan);
-                drop(session);
-                drop(file);
-
-                return Ok(None);
-            }
-            let temporary = download_file(
-                spool_dir,
-                binding.encoded_bytes(),
-                ReadStorageBudget {
-                    download_bytes: self.storage.index_bytes,
-                    ..self.storage
-                },
-            )?;
-            let stored = self
-                .catalog
-                .prepare_body_read_plan(binding, temporary, self.storage.index_bytes)
-                .await?;
-            if !plan.same_location(&stored)? {
-                // The current view cannot substitute a different physical
-                // position for this original copy's authoritative FDB layout.
-                drop(stored);
-                drop(plan);
-                drop(session);
-                drop(file);
-
-                return Ok(None);
-            }
-            stored
-        } else {
-            return Err(TapeError::Catalog("顺序读缺少已发布 FDB 正文布局".into()));
-        };
+        let plan = self
+            .prepare_catalog_body_plan(authority, &source, &session.label, spool_dir, || {
+                reclaim_cache_space(spool_dir, self.storage)
+            })
+            .await?;
         let tracked =
             crate::daemon::executor::monitor::Tracked::new(self.device, "sequential_read");
         let body_reader = ActiveMediaReader {
@@ -462,21 +408,42 @@ impl ActiveMediaReader<'_> {
             storage: self.storage,
         };
         let reservation = crate::scsi::reservation::ReadHolderCheck::default();
-        let checked = crate::daemon::executor::operation_guard::Guard::new(&tracked, || {
-            let reject_error = || {
-                if let Some(error) = tracked.error() {
-                    Err(TapeError::NotReady(format!(
-                        "顺序读遇到介质或设备异常，须重新核验: {}",
-                        error.message
-                    )))
-                } else {
-                    Ok(())
-                }
-            };
+        let measure =
+            (range.is_none() || whole_digest.is_some()) && plan.length() >= MIN_FIXED_READ_BYTES;
+        let pr_time = Cell::new(Duration::ZERO);
+        let (ReadAuthority::LoadedDrive(owner), Some(binding)) = (authority, binding) else {
+            return Err(TapeError::NotReady("顺序读缺少原副本和驱动器执行权".into()));
+        };
+        let started = Instant::now();
+        let lease =
+            self.start_loaded_read_lease(owner, binding, range.map(|(_, output)| output))?;
+        let admission_time = started.elapsed();
+        let reject_error = || {
+            if let Some(error) = tracked.error() {
+                Err(TapeError::NotReady(format!(
+                    "顺序读遇到介质或设备异常，须重新核验: {}",
+                    error.message
+                )))
+            } else {
+                Ok(())
+            }
+        };
+        let check_local = || {
+            lease.check()?;
+            body_reader.check_device_permission()
+        };
+        let bracketed_read = Cell::new(false);
+        let checked = Guard::new(&tracked, || {
             reject_error()?;
-            futures_executor::block_on(body_reader.check_read_catalog_for(authority))?;
-            body_reader.check_device_permission()?;
-            reservation.verify(body_reader.device, body_reader.key)?;
+            check_local()?;
+            if !bracketed_read.get() {
+                let start = measure.then(Instant::now);
+                reservation.verify(body_reader.device, body_reader.key, check_local)?;
+                check_local()?;
+                if let Some(start) = start {
+                    pr_time.set(pr_time.get() + start.elapsed());
+                }
+            }
             reject_error()
         });
         if range.is_some()
@@ -488,7 +455,16 @@ impl ActiveMediaReader<'_> {
             ));
         }
         let mut collector = None;
-        let body = match (range, expected, file) {
+        let (body, last_frame) = match (range, expected, file) {
+            (Some((_, output)), None, None) if empty => {
+                output.check_live()?;
+                if plan.length() != 0 || whole_digest != Some(Sha256::digest([]).into()) {
+                    return Err(self
+                        .reject_read_integrity(authority, &source, "空对象正文摘要不符")
+                        .await);
+                }
+                (SessionBody::Streamed, Some(bytes::Bytes::new()))
+            }
             (Some((request, output)), Some(checksums), None) => {
                 output.check_live()?;
                 let mut extents = plan.extents();
@@ -515,64 +491,200 @@ impl ActiveMediaReader<'_> {
                     [session.label.index_partition, session.label.data_partition],
                 )?;
                 let drive = TapeDrive::new(&checked);
-                let bytes = RangeWriter::stream(request, checksums, end, output, |writer| {
-                    drive.read_forward_to(
-                        partition,
-                        block,
-                        &mut writer.buffer()?[..record_size as usize],
-                    )?;
-                    let full_bytes = (end - start) / RANGE_CHUNK_BYTES * RANGE_CHUNK_BYTES;
-                    if record_size == BATCH_RECORD_BYTES as u64
-                        && full_bytes >= MIN_FIXED_READ_BYTES
-                        && let Some(batch_end) = block.checked_add(full_bytes / record_size)
-                        && batch_end <= u64::from(u32::MAX)
-                        && let Some(short_at) = drive.with_fixed_batches(|| {
-                            writer.read_batches(|buffer| drive.read_fixed_batch(buffer))
-                        })?
-                    {
-                        if let Some(short_at) = short_at {
-                            let retry = block + (short_at - start) / record_size;
-                            drive.locate(partition, retry, true)?;
-                            if !drive.position_matches(partition, retry)? {
-                                return Err(TapeError::NotReady("短记录回退后的带位不符".into()));
-                            }
-                        } else if !drive.position_matches(partition, batch_end)? {
-                            return Err(TapeError::NotReady("固定块批读后的带位不符".into()));
+                let stream_body_started = Instant::now();
+                let used_prefetch = prepared_buffers.is_some();
+                let timing = measure.then(|| Arc::new(StreamReadTiming::default()));
+                let bytes = RangeWriter::stream_with_digest(
+                    request,
+                    checksums,
+                    end,
+                    output,
+                    whole_digest,
+                    StreamReadOptions::new(
+                        whole_digest.map(|_| end - start),
+                        prepared_buffers,
+                        timing.as_ref(),
+                    ),
+                    |writer| {
+                        output.check_live()?;
+                        let full_bytes = (end - start) / RANGE_CHUNK_BYTES * RANGE_CHUNK_BYTES;
+                        let whole = whole_digest.is_some();
+                        if !whole {
+                            drive.read_forward_to(
+                                partition,
+                                block,
+                                &mut writer.buffer()?[..record_size as usize],
+                            )?;
                         }
+                        let batched = if record_size == BATCH_RECORD_BYTES as u64
+                            && full_bytes >= MIN_FIXED_READ_BYTES
+                            && let Some(batch_end) = block.checked_add(full_bytes / record_size)
+                            && batch_end <= u64::from(u32::MAX)
+                            && let Some(short_at) = drive.with_fixed_batches(
+                                || Ok(output.check_live()?),
+                                || {
+                                    output.check_live()?;
+                                    if whole {
+                                        if timing.is_some() {
+                                            tracked.time_body_from_locate();
+                                        }
+                                        drive.locate(partition, block, true)?;
+                                    }
+                                    if !whole || !body_pr_window_enabled() {
+                                        return writer
+                                            .read_batches(|buffer| drive.read_fixed_batch(buffer));
+                                    }
+                                    checked.verify_proof()?;
+                                    let mut verified_at = Instant::now();
+                                    let mut batches = 0;
+                                    let short_at = writer.read_batches(|buffer| {
+                                        if batches >= BODY_PR_WINDOW_BATCHES
+                                            || verified_at.elapsed() >= BODY_PR_WINDOW_TIME
+                                        {
+                                            checked.verify_proof()?;
+                                            verified_at = Instant::now();
+                                            batches = 0;
+                                        }
+                                        batches += 1;
+                                        // Use the same guard as MODE SELECT and the tail. A failed
+                                        // READ must also block the block-mode restoration CDB.
+                                        bracketed_read.set(true);
+                                        let result = drive.read_fixed_batch(buffer);
+                                        bracketed_read.set(false);
+                                        result
+                                    })?;
+                                    checked.verify_proof()?;
+                                    Ok(short_at)
+                                },
+                            )? {
+                            if let Some(short_at) = short_at {
+                                output.check_live()?;
+                                let retry = block + (short_at - start) / record_size;
+                                drive.locate(partition, retry, true)?;
+                                if !drive.position_matches(partition, retry)? {
+                                    return Err(TapeError::NotReady(
+                                        "短记录回退后的带位不符".into(),
+                                    ));
+                                }
+                            } else if !drive.position_matches(partition, batch_end)? {
+                                return Err(TapeError::NotReady("固定块批读后的带位不符".into()));
+                            }
+                            true
+                        } else {
+                            false
+                        };
+                        if whole && !batched {
+                            output.check_live()?;
+                            if timing.is_some() {
+                                tracked.time_body_from_locate();
+                            }
+                            drive.locate(partition, block, true)?;
+                        }
+                        writer.read_records(record_size as usize, |buffer| drive.read_block(buffer))
+                    },
+                );
+                if measure {
+                    log::info!(
+                        "整对象流式读取计时 path={:?} bytes={} sequential_fdb_checks=0 fdb_admission_us={} pr_us={} spool_bytes=0 prefetched={} position_read_and_digest_us={}",
+                        plan.path(),
+                        plan.length(),
+                        admission_time.as_micros(),
+                        pr_time.get().as_micros(),
+                        u8::from(used_prefetch),
+                        stream_body_started.elapsed().as_micros(),
+                    );
+                }
+                if let Some(timing) = timing {
+                    let tape = tracked.body_read_timing();
+                    log::info!(
+                        "正文流水线计时 path={:?} ok={} bytes={} body_us={} last_read_to_log_us={} first_read_us={} read_calls={} requested_bytes={} read_transport_us={} read_gap_us={} gap_pr_us={} buffer_wait_us={} buffer_empty={} chunk_hash_us={} whole_hash_us={} send_us={} buffer_hold_us={}",
+                        plan.path(),
+                        bytes.is_ok(),
+                        plan.length(),
+                        tape.elapsed().as_micros(),
+                        tape.since_last_read().as_micros(),
+                        tape.first_read_delay.as_micros(),
+                        tape.calls,
+                        tape.requested_bytes,
+                        tape.read_time.as_micros(),
+                        tape.read_gaps.as_micros(),
+                        tape.gap_pr_time.as_micros(),
+                        timing.buffer_wait_us.load(Relaxed),
+                        timing.buffer_empty.load(Relaxed),
+                        timing.chunk_hash_us.load(Relaxed),
+                        timing.whole_hash_us.load(Relaxed),
+                        timing.send_us.load(Relaxed),
+                        timing.buffer_hold_us.load(Relaxed),
+                    );
+                }
+                let bytes = match bytes {
+                    Err(TapeError::ReadIntegrity(reason)) => {
+                        return Err(self.reject_read_integrity(authority, &source, reason).await);
                     }
-                    writer.read_records(record_size as usize, |buffer| drive.read_block(buffer))
-                })?;
-                SessionBody::Range(bytes)
+                    Err(error @ TapeError::Io(_)) => {
+                        lease.check()?;
+                        return Err(error);
+                    }
+                    result => result?,
+                };
+                (SessionBody::Streamed, Some(bytes))
             }
             (None, None, Some(file)) => {
+                let mut range_checksums = RangeChecksumBuilder::new(&plan);
+                if range_checksums.is_some()
+                    && matches!(
+                        self.catalog
+                            .read_range_checksums(binding, 0, plan.length())
+                            .await,
+                        Ok(Some(_))
+                    )
+                {
+                    range_checksums = None;
+                }
                 let mut writer = DigestingFile {
                     file,
                     remaining: source.copy().size,
                     digest: ReadDigest::Sha256(Sha256::new()),
-                    range_checksums: RangeChecksumBuilder::new(&plan),
+                    range_checksums,
+                    timing: measure.then(BodyWriteTiming::default),
                 };
-                crate::ltfs::volume::read_extent_plan_sequential_to_writer(
-                    &checked,
-                    &session.label,
-                    plan.path(),
-                    plan.length(),
-                    plan.extents(),
-                    &mut writer,
-                )?;
+                let buffer_wait =
+                    whole::read_whole_body(&checked, &session.label, &plan, &mut writer)?;
                 let ReadDigest::Sha256(hash) = writer.digest else {
                     unreachable!("SHA-only sequential body proof")
                 };
                 if writer.remaining != 0
                     || ContentDigest::Sha256(hash.finalize().into()) != source.copy().content_digest
                 {
-                    return Err(TapeError::Catalog("顺序读正文长度或 SHA-256 不符".into()));
+                    return Err(self
+                        .reject_read_integrity(authority, &source, "顺序读正文长度或 SHA-256 不符")
+                        .await);
                 }
                 collector = writer.range_checksums;
+                if let Some(timing) = writer.timing {
+                    log::info!(
+                        "正文读取计时 path={:?} bytes={} sequential_fdb_checks=0 fdb_admission_us={} pr_us={} spool_us={} digest_us={} buffer_wait_us={}",
+                        plan.path(),
+                        plan.length(),
+                        admission_time.as_micros(),
+                        pr_time.get().as_micros(),
+                        timing.spool.as_micros(),
+                        timing.digest.as_micros(),
+                        buffer_wait.as_micros(),
+                    );
+                }
                 writer.file.rewind()?;
-                SessionBody::File(writer.file)
+                (SessionBody::File(writer.file), None)
             }
             _ => unreachable!("checked read output"),
         };
+        if let Some((_, output)) = range
+            && let Err(error) = output.wait_to_complete()
+        {
+            lease.check()?;
+            return Err(error.into());
+        }
+        let completion_started = Instant::now();
         checked.verify_proof()?;
         // All expected position changes have ended. The final catalog and
         // reservation checks must preserve the device observations just proved.
@@ -616,13 +728,14 @@ impl ActiveMediaReader<'_> {
         // advance the epoch; only this successfully checked read renews it.
         session.epoch =
             finished_epoch.ok_or_else(|| TapeError::NotReady("顺序读设备代次不可确认".into()))?;
-        session.medium_change = medium_change.filter(|_| same_captured_medium && same_medium);
-        session.last_range = if session.medium_change.is_some() || list_vcr {
-            range.map(|(request, _)| request)
-        } else {
-            None
-        };
-        if let (Some(binding), Some(collector)) = (binding, collector)
+        session.medium_change = medium_change.filter(|_| same_session_medium && same_medium);
+        session.last_range =
+            if whole_digest.is_none() && (session.medium_change.is_some() || list_vcr) {
+                range.map(|(request, _)| request)
+            } else {
+                None
+            };
+        if let Some(collector) = collector
             && let Err(error) = self
                 .catalog
                 .record_range_checksums(self.serial, self.route, fence, binding, collector)
@@ -630,12 +743,21 @@ impl ActiveMediaReader<'_> {
         {
             log::warn!("登记可重建的范围摘要失败: {error}");
         }
+        if measure && whole_digest.is_some() {
+            log::info!(
+                "整对象最终校验通过 path={:?} bytes={} finish_us={}",
+                plan.path(),
+                plan.length(),
+                completion_started.elapsed().as_micros(),
+            );
+        }
+        if let (Some((_, output)), Some(last)) = (range, last_frame) {
+            lease.publish_frame(|| {
+                body_reader.check_device_permission()?;
+                Ok(output.finish(last)?)
+            })?;
+        }
         *saved = Some(session);
-        Ok(Some(SessionRead {
-            metadata: source.metadata(),
-            physical: plan,
-            verified_head: head.index,
-            body,
-        }))
+        Ok(Some(body))
     }
 }

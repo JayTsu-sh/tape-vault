@@ -141,4 +141,29 @@ impl Worker {
             );
         }
     }
+
+    pub(super) async fn note_catalog_read(
+        &self,
+        owner: &DriveReadOwner,
+        permit: &Permission,
+        tracked: &Tracked<'_>,
+        completed: bool,
+    ) {
+        if !completed {
+            self.note_tape_io(owner, permit, tracked, None).await;
+            return;
+        }
+        let control = &self.control;
+        if let Err(error) = control
+            .catalog
+            .record_loaded_read_access(&control.serial, control.route, owner)
+            .await
+        {
+            log::warn!(
+                "驱动器 {} 卷 {} 更新最近读取失败：{error}",
+                self.drive,
+                owner.volume
+            );
+        }
+    }
 }

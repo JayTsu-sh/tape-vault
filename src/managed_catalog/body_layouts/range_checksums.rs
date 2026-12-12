@@ -1,10 +1,143 @@
 use super::*;
+use std::io::Read;
 
 pub(crate) const RANGE_CHUNK_BYTES: u64 = 2 << 20;
 const DIGESTS_PER_PAGE: usize = CHUNK_BYTES / 32;
 // Keep the atomic metadata publication well below the transaction byte limit.
 const MAX_DIGESTS: usize = (1 << 20) / 32;
 const RANGE_CHECKSUM_SUBTYPE: u8 = 9;
+const UPLOAD_DIGEST_TAG: u8 = 1;
+
+/// Hashes the same bytes consumed by the LTFS writer, independently of how
+/// reads from the spool split those bytes into physical records.
+pub(crate) struct UploadChunkDigests<R> {
+    inner: R,
+    length: u64,
+    offset: u64,
+    hash: Option<Sha256>,
+    digests: Vec<[u8; 32]>,
+}
+
+impl<R: Read> UploadChunkDigests<R> {
+    pub(crate) fn new(inner: R, length: u64, digest: ContentDigest) -> Self {
+        let count = length.div_ceil(RANGE_CHUNK_BYTES);
+        let enabled =
+            count != 0 && count <= MAX_DIGESTS as u64 && matches!(digest, ContentDigest::Sha256(_));
+        Self {
+            inner,
+            length,
+            offset: 0,
+            hash: enabled.then(Sha256::new),
+            digests: Vec::new(),
+        }
+    }
+
+    pub(crate) fn finish(self) -> Result<Vec<[u8; 32]>> {
+        if self.hash.is_some() && self.offset != self.length {
+            return Err(CatalogError::Invalid("写入分块摘要长度不符"));
+        }
+        Ok(self.digests)
+    }
+}
+
+impl<R: Read> Read for UploadChunkDigests<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let len = self.inner.read(buffer)?;
+        if let Some(hash) = self.hash.as_mut() {
+            if len as u64 > self.length - self.offset {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "上传正文超过原长度",
+                ));
+            }
+            let mut data = &buffer[..len];
+            while !data.is_empty() {
+                let left = RANGE_CHUNK_BYTES - self.offset % RANGE_CHUNK_BYTES;
+                let count = data.len().min(left as usize);
+                hash.update(&data[..count]);
+                self.offset += count as u64;
+                if self.offset == self.length || self.offset.is_multiple_of(RANGE_CHUNK_BYTES) {
+                    self.digests.push(std::mem::take(hash).finalize().into());
+                }
+                data = &data[count..];
+            }
+        }
+        Ok(len)
+    }
+}
+
+fn upload_digest_key(
+    namespace: Uuid,
+    identity: (Uuid, Uuid, u64, u64),
+    length: u64,
+    digest: ContentDigest,
+    page: u32,
+) -> Option<Vec<u8>> {
+    let ContentDigest::Sha256(sha) = digest else {
+        return None;
+    };
+    let (volume, scan, generation, uid) = identity;
+    let mut key = namespace_prefix(namespace);
+    key.extend_from_slice(&[RANGE_CHECKSUM_SUBTYPE, UPLOAD_DIGEST_TAG]);
+    key.extend_from_slice(volume.as_bytes());
+    key.extend_from_slice(scan.as_bytes());
+    key.extend_from_slice(&generation.to_be_bytes());
+    key.extend_from_slice(&uid.to_be_bytes());
+    key.extend_from_slice(&length.to_be_bytes());
+    key.extend_from_slice(&sha);
+    key.extend_from_slice(&page.to_be_bytes());
+    Some(key)
+}
+
+fn binding_digest_key(binding: &CopyLayoutBinding, page: u32) -> Option<Vec<u8>> {
+    upload_digest_key(
+        binding.namespace,
+        (
+            binding.source.volume_uuid,
+            binding.scan,
+            binding.source.generation,
+            binding.body_uid,
+        ),
+        binding.length,
+        binding.content_digest,
+        page,
+    )
+}
+
+pub(in crate::managed_catalog) async fn store_upload_digests_at(
+    tr: &Transaction,
+    receipt: &CommitReceipt,
+    digests: &[[u8; 32]],
+) -> Result<()> {
+    let count = receipt.size.div_ceil(RANGE_CHUNK_BYTES);
+    if count as usize != digests.len() || count > MAX_DIGESTS as u64 {
+        return Err(CatalogError::Invalid("上传分块摘要未覆盖原文件"));
+    }
+    for (page, hashes) in digests.chunks(DIGESTS_PER_PAGE).enumerate() {
+        let key = upload_digest_key(
+            receipt.namespace,
+            (
+                receipt.volume_id,
+                receipt.volume_scan_id,
+                receipt.volume_generation,
+                receipt.ltfs_file_uid,
+            ),
+            receipt.size,
+            receipt.content_digest,
+            page as u32,
+        )
+        .ok_or(CatalogError::Invalid("上传分块摘要缺少整对象 SHA-256"))?;
+        let bytes: Vec<_> = hashes.iter().flatten().copied().collect();
+        if let Some(saved) = tr.get(&key, false).await? {
+            if saved.as_ref() != bytes {
+                return Err(CatalogError::Corrupt("上传分块摘要重试改变原值"));
+            }
+        } else {
+            tr.set(&key, &bytes);
+        }
+    }
+    Ok(())
+}
 
 pub(crate) struct RangeChecksumBuilder {
     record_bytes: u64,
@@ -42,14 +175,20 @@ impl RangeChecksumBuilder {
 
     pub(crate) fn record(&mut self, data: &[u8]) -> bool {
         let size = data.len() as u64;
-        if size == 0 || size != (self.length - self.offset).min(self.record_bytes) {
+        let remaining = self.length - self.offset;
+        if size == 0
+            || size > remaining
+            || (size != remaining && !size.is_multiple_of(self.record_bytes))
+        {
             return false;
         }
-        self.hash.update(data);
-        self.offset += size;
-        if self.offset == self.length || self.offset.is_multiple_of(RANGE_CHUNK_BYTES) {
-            self.digests
-                .push(std::mem::take(&mut self.hash).finalize().into());
+        for record in data.chunks(self.record_bytes as usize) {
+            self.hash.update(record);
+            self.offset += record.len() as u64;
+            if self.offset == self.length || self.offset.is_multiple_of(RANGE_CHUNK_BYTES) {
+                self.digests
+                    .push(std::mem::take(&mut self.hash).finalize().into());
+            }
         }
         true
     }
@@ -70,13 +209,19 @@ fn range_key(binding: &CopyLayoutBinding, page: u32) -> Result<Vec<u8>> {
 
 async fn require_current(tr: &Transaction, binding: &CopyLayoutBinding) -> Result<bool> {
     require_namespace(tr, binding.namespace).await?;
-    let Some(head) = tr
-        .get(&head_key(binding.namespace, binding.file), false)
-        .await?
-    else {
-        return Ok(false);
+    let head = if let Some((_, receipt, _)) =
+        lookup::published_file_receipt_at(tr, binding.namespace, binding.file).await?
+    {
+        lookup::candidate_head(&receipt)?
+    } else {
+        let Some(raw) = tr
+            .get(&head_key(binding.namespace, binding.file), false)
+            .await?
+        else {
+            return Ok(false);
+        };
+        decode_head(&raw)?
     };
-    let head = decode_head(&head)?;
     Ok(head.version == binding.version
         && head.copy_id == binding.copy
         && head.size == binding.length
@@ -87,6 +232,28 @@ async fn require_current(tr: &Transaction, binding: &CopyLayoutBinding) -> Resul
 }
 
 impl ManagedCatalog {
+    pub(crate) async fn require_current_read_copy(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: &DriveReadOwner,
+        binding: &CopyLayoutBinding,
+    ) -> Result<()> {
+        use foundationdb::options::TransactionOption;
+        let tr = self.db.create_trx()?;
+        tr.set_option(TransactionOption::Timeout(500))?;
+        tr.set_option(TransactionOption::RetryLimit(0))?;
+        let ns =
+            crate::managed_catalog::drive_ownership::require_at(&tr, serial, route, owner).await?;
+        if ns != binding.namespace
+            || owner.volume != binding.source.volume_uuid
+            || !require_current(&tr, binding).await?
+        {
+            return Err(CatalogError::OwnerFenced);
+        }
+        require_copy_not_quarantined_at(&tr, binding).await
+    }
+
     /// The caller has checked the complete original digest and final drive proof.
     pub(crate) async fn record_range_checksums(
         &self,
@@ -135,6 +302,58 @@ impl ManagedCatalog {
         Ok(())
     }
 
+    /// Reject a stale or ineligible physical copy before admitting a cold recall.
+    /// The drive repeats the read admission with its own execution authority.
+    pub(crate) async fn require_cold_read_layout(
+        &self,
+        namespace: Uuid,
+        file: Uuid,
+        head: &FileHead,
+    ) -> Result<()> {
+        let tr = self.db.create_trx()?;
+        let binding = binding_at(&tr, namespace, file, head.copy_id)
+            .await?
+            .ok_or(CatalogError::MediaUnavailable)?;
+        if binding.version != head.version
+            || binding.length != head.size
+            || binding.content_digest == ContentDigest::Unknown
+            || !require_current(&tr, &binding).await?
+            || !has_required_copy_at(&tr, namespace, file, head.copy_id).await?
+        {
+            return Err(CatalogError::MediaUnavailable);
+        }
+        require_copy_not_quarantined_at(&tr, &binding).await?;
+        drop(tr);
+        self.verify_body_layout_object(binding.storage(), binding.manifest)
+            .await
+    }
+
+    /// Snapshot for a pending whole GET. The drive must compare the returned
+    /// binding with its own currently authorized resolution before using it.
+    pub(crate) async fn prefetch_whole_checksums(
+        &self,
+        namespace: Uuid,
+        file: Uuid,
+        head: &crate::managed_catalog::FileHead,
+    ) -> Result<Option<(CopyLayoutBinding, RangeChecksums)>> {
+        if head.size == 0 || head.size.div_ceil(RANGE_CHUNK_BYTES) > MAX_DIGESTS as u64 {
+            return Ok(None);
+        }
+        let tr = self.db.create_trx()?;
+        let Some(binding) = binding_at(&tr, namespace, file, head.copy_id).await? else {
+            return Ok(None);
+        };
+        if binding.version != head.version
+            || binding.length != head.size
+            || binding.manifest.extents != 1
+            || !matches!(binding.content_digest, ContentDigest::Sha256(_))
+        {
+            return Ok(None);
+        }
+        let checksums = self.read_range_checksums(&binding, 0, head.size).await?;
+        Ok(checksums.map(|checksums| (binding, checksums)))
+    }
+
     pub(crate) async fn read_range_checksums(
         &self,
         binding: &CopyLayoutBinding,
@@ -157,8 +376,19 @@ impl ManagedCatalog {
         let mut digests = Vec::with_capacity(end - first);
         for page in first / DIGESTS_PER_PAGE..=(end - 1) / DIGESTS_PER_PAGE {
             let offset = page * DIGESTS_PER_PAGE;
-            let Some(bytes) = tr.get(&range_key(binding, page as u32)?, false).await? else {
-                return Ok(None);
+            let uploaded = match binding_digest_key(binding, page as u32) {
+                Some(key) => tr.get(&key, false).await?,
+                None => None,
+            };
+            let bytes = match uploaded {
+                Some(bytes) => bytes,
+                None => {
+                    let Some(bytes) = tr.get(&range_key(binding, page as u32)?, false).await?
+                    else {
+                        return Ok(None);
+                    };
+                    bytes
+                }
             };
             if bytes.len() != ((count as usize - offset).min(DIGESTS_PER_PAGE) * 32) {
                 return Err(CatalogError::Corrupt("正文范围摘要页长度不符"));
