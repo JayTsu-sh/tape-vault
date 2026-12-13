@@ -502,10 +502,12 @@ fn main() {
                 drive_serials: library.drive_serials.clone(),
             });
             if let Some(operation) = args.shared_ie_layout_operation {
-                let authorization =
-                    tape_rs::daemon::http::shared_ie_gateway::SharedIeGatewayConfig::load(
+                let authorization = runtime.block_on(
+                    tape_rs::daemon::http::shared_ie_gateway::SharedIeGatewayConfig::load_offline(
                         args.shared_ie_layout_authorization.as_deref().unwrap(),
-                    )?;
+                        &catalog,
+                    ),
+                )?;
                 let applied = runtime.block_on(executor::apply_shared_ie_layout_offline(
                     &catalog,
                     serial,

@@ -31,7 +31,7 @@ struct Args {
     /// 目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
     #[arg(short = 'p', long, global = true)]
     pool: Option<String>,
-    /// 共享 MOVE 管理域；-e 使用部署环境的认证网关
+    /// 外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
     #[arg(
         long,
         global = true,
@@ -443,7 +443,9 @@ fn main() {
         args.management_domain = None;
     }
     if matches.value_source("endpoints") == Some(ValueSource::EnvVariable)
-        && (!shared || args.management_domain.is_none())
+        && (!shared
+            || (args.management_domain.is_none()
+                && !matches!(args.endpoints.as_slice(),[endpoint] if endpoint.starts_with("unix:/"))))
     {
         Args::command()
             .error(
@@ -454,6 +456,14 @@ fn main() {
     }
     let mut c = Client::new(args.endpoints.clone());
     let r: Result<(), Box<dyn std::error::Error>> = (|| {
+        if let [endpoint] = args.endpoints.as_slice()
+            && endpoint.starts_with("unix:/")
+            && args.management_domain.is_none()
+        {
+            args.management_domain = Some(
+                tape_rs::client::fdb::FdbClient::new(args.endpoints.clone())?.local_ie_domain()?,
+            );
+        }
         if args.pool.is_some() && matches!(&args.cmd, Cmd::Library { .. } | Cmd::Task { .. }) {
             return Err("library 与 task 管理命令不接受 --pool".into());
         }

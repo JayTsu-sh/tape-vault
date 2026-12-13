@@ -18,6 +18,16 @@ pub(super) fn retry_delay(attempt: u32) -> Duration {
 impl FdbClient {
     pub fn new<S: Into<String>>(endpoints: impl IntoIterator<Item = S>) -> Result<Self> {
         let transport = Client::new(endpoints);
+        if let [endpoint] = transport.endpoints.as_slice()
+            && let Some(path) = endpoint.strip_prefix("unix:")
+            && std::path::Path::new(path).is_absolute()
+            && !path.contains('\0')
+        {
+            return Ok(Self {
+                transport,
+                logical_library: None,
+            });
+        }
         if transport.endpoints.is_empty()
             || transport.endpoints.iter().any(|address| {
                 address
@@ -35,6 +45,23 @@ impl FdbClient {
             transport,
             logical_library: None,
         })
+    }
+
+    /// Discover the domain only on a local root-owned gateway. Checkpoints
+    /// still carry and validate their original domain on every retry.
+    pub fn local_ie_domain(&self) -> Result<Uuid> {
+        if !matches!(self.transport.endpoints.as_slice(),[endpoint] if endpoint.starts_with("unix:/"))
+        {
+            return Err(invalid("管理域发现仅支持本机共享 I/E socket"));
+        }
+        let reply = self.retry_request("GET", "/admin/shared-ie/domain", None, &[])?;
+        if reply.status != 200 {
+            return Err(rejected(reply));
+        }
+        serde_json::from_value::<Uuid>(reply.json()["management_domain"].clone())
+            .ok()
+            .filter(|id| !id.is_nil())
+            .ok_or_else(|| invalid("共享 I/E 管理域无效"))
     }
 
     /// Select the owning logical library for native file metadata, reads and new uploads.
@@ -144,6 +171,22 @@ async fn rpc_once(
     body: Option<&[u8]>,
     headers: &[(&str, &str)],
 ) -> Result<Response> {
+    if let Some(file) = endpoint
+        .strip_prefix("unix:")
+        .filter(|path| path.starts_with('/'))
+    {
+        let socket = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::UnixStream::connect(file),
+        )
+        .await
+        .map_err(connection_error)?
+        .map_err(connection_error)?;
+        if socket.peer_cred().map_err(connection_error)?.uid() != 0 {
+            return Err(invalid("共享 I/E 服务端必须由 root 运行"));
+        }
+        return exchange(socket, "localhost", method, path, body, headers).await;
+    }
     let socket = tokio::time::timeout(
         Duration::from_secs(3),
         tokio::net::TcpStream::connect(endpoint),
@@ -151,6 +194,17 @@ async fn rpc_once(
     .await
     .map_err(connection_error)?
     .map_err(connection_error)?;
+    exchange(socket, endpoint, method, path, body, headers).await
+}
+
+async fn exchange(
+    socket: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    endpoint: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    headers: &[(&str, &str)],
+) -> Result<Response> {
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
         .await
         .map_err(connection_error)?;
@@ -210,4 +264,11 @@ async fn rpc_once(
         status,
         body: bytes,
     })
+}
+
+#[test]
+fn local_gateway_is_explicit_and_never_fails_over_to_tcp() {
+    assert!(FdbClient::new(["unix:/run/tape-rs/ie.sock"]).is_ok());
+    assert!(FdbClient::new(["unix:relative"]).is_err());
+    assert!(FdbClient::new(["unix:/run/tape-rs/ie.sock", "127.0.0.1:8080"]).is_err());
 }

@@ -564,3 +564,24 @@ async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
         receipt
     );
 }
+
+#[tokio::test]
+#[ignore = "需要全新隔离 FDB_TEST_CLUSTER"]
+async fn local_and_external_gateway_cannot_both_claim_a_catalog() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let external = Uuid::new_v4();
+    let (local, remote) = tokio::join!(
+        catalog.local_ie_identity(true),
+        catalog.bind_shared_ie_management_domain(external)
+    );
+    assert_ne!(local.is_ok(), remote.is_ok());
+    if let Ok(pair) = local {
+        assert_eq!(catalog.local_ie_identity(false).await.unwrap(), pair);
+        assert!(catalog.check_external_ie_domain(pair.0).await.is_err());
+    } else {
+        catalog.check_external_ie_domain(external).await.unwrap();
+        assert!(catalog.local_ie_identity(true).await.is_err());
+    }
+}

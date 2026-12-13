@@ -25,7 +25,7 @@ foundationdb = { version = "0.11", default-features = false, features = ["fdb-7_
 
 [dependencies]
 tape-rs-domain = { path = "domain", version = "0.1.0" }
-nix.workspace = true
+nix = { workspace = true, features = ["user"] }
 clap.workspace = true
 thiserror = "2"
 log.workspace = true

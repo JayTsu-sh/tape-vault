@@ -748,6 +748,10 @@ pub(in crate::managed_catalog) async fn export_phase_at(
         .ok_or(CatalogError::Invalid("缺少原共享 I/E 操作"))
 }
 
+fn local_principal_key() -> Vec<u8> {
+    [PREFIX, b"shared-ie/local-root/1"].concat()
+}
+
 fn management_domain_key() -> Vec<u8> {
     [PREFIX, b"shared-ie/domain/1"].concat()
 }
@@ -762,6 +766,56 @@ pub(super) async fn require_management_domain(tr: &Transaction, domain: Uuid) ->
 }
 
 impl ManagedCatalog {
+    // The pair belongs to the catalog, never to a particular HA node. Read
+    // both keys with conflicts so a concurrent external bind cannot win too.
+    pub(crate) async fn local_ie_identity(&self, initialize: bool) -> Result<(Uuid, Uuid)> {
+        let candidate = (Uuid::new_v4(), Uuid::new_v4());
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let key = management_domain_key();
+                        let root = local_principal_key();
+                        match (tr.get(&key, false).await?, tr.get(&root, false).await?) {
+                            (None, None) if initialize => {
+                                tr.set(&key, candidate.0.as_bytes());
+                                tr.set(&root, candidate.1.as_bytes());
+                                Ok(candidate)
+                            }
+                            (Some(domain), Some(operator)) => {
+                                let parse = |bytes: &[u8]| {
+                                    Uuid::from_slice(bytes)
+                                        .ok()
+                                        .filter(|id| !id.is_nil())
+                                        .ok_or(CatalogError::Invalid("内置共享 I/E 身份损坏"))
+                                };
+                                let pair = (parse(&domain)?, parse(&operator)?);
+                                if pair.0 == pair.1 {
+                                    return Err(CatalogError::Invalid("共享 I/E 域和操作者重复"));
+                                }
+                                Ok(pair)
+                            }
+                            _ => Err(CatalogError::Invalid(
+                                "未初始化内置共享 I/E 或已绑定外部网关",
+                            )),
+                        }
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn check_external_ie_domain(&self, domain: Uuid) -> Result<()> {
+        let tr = self.db.create_trx()?;
+        require_management_domain(&tr, domain).await?;
+        if tr.get(&local_principal_key(), false).await?.is_some() {
+            return Err(CatalogError::Invalid("已启用内置共享 I/E 管理"));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn bind_shared_ie_management_domain(&self, domain: Uuid) -> Result<()> {
         if domain.is_nil() {
             return Err(CatalogError::Invalid("共享 I/E 管理域 UUID 无效"));
@@ -771,6 +825,9 @@ impl ManagedCatalog {
                 requests::retry_result(
                     async {
                         let key = management_domain_key();
+                        if tr.get(&local_principal_key(), false).await?.is_some() {
+                            return Err(CatalogError::Invalid("已启用内置共享 I/E 管理"));
+                        }
                         if let Some(saved) = tr.get(&key, false).await? {
                             if saved.as_ref() != domain.as_bytes() {
                                 return Err(CatalogError::Invalid("共享 I/E 管理域与 FDB 不符"));

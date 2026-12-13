@@ -1,8 +1,24 @@
 # 共享 I/E 认证网关对接契约
 
-共享 I/E 的管理请求由部署环境的可信网关认证。以下接口供网关和 `ltfsd` 对接，启用前须验证连接身份、权限撤销和节点切换。
+一套 HA 集群可直接使用 `ltfsd` 内置的本机管理入口。需要分用户授权或第三方证据核验的部署可选择外部网关。两种模式均须显式启用，普通 TCP 接口不接收共享管理权限。
 
-## 当前查询入口
+## 单套集群的内置入口
+
+在每个可写 owner 上用 `--shared-ie-gateway-config FILE` 指定以下 JSON。服务和客户端均以 root 运行，socket 放在 root 独占的运行目录中。
+
+```json
+{"listen":"/run/tape-rs/ie.sock","local_root":true}
+```
+
+监听路径占用时启动失败。首次取得监听路径后，同一 FDB 事务创建管理域和本机管理员两个 UUID。所有 HA 节点和重启实例复用这两个值。离线布局审核只读取已有身份，沿用这份配置。外部模式和内置模式不得混用或自动切换。备份和恢复时须保留目录中的 `shared-ie/domain/1` 和 `shared-ie/local-root/1`。不要删除这些键重新初始化。节点先取得设备文件锁和集群监听端口，再初始化身份。若后续 HTTP 或 S3 启动失败，排除端口或配置问题后按原模式重启。
+
+服务以 Unix 对端 UID 0 认证本机管理员，拒绝注入 `x-tapers-principal`。管理员对集群内各库拥有相同操作权限，审计记录共用一个主体。内置策略逐次核对该主体和允许的操作，不能为新介质签发来源证明、核准历史证据或代替外部见证。需要这些证明的流程缺证即停。撤销本机登录权限不会撤销已受理的集群管理员任务。
+
+`ltfsctl -e unix:/run/tape-rs/ie.sock` 自动发现管理域，SDK 可调用 `FdbClient::local_ie_domain()`。仅支持单个本机 socket，客户端也检查服务端 UID。HTTP 客户端先通过同一 socket 调用 `GET /admin/shared-ie/domain`，再沿用下述管理域字段和查询参数。重试仍须核对原请求中的域和参数。
+
+启用入口不会变更布局、移带或打开站门。真实设备若无法证明站锁、连续在位和原门周期，受控操作仍拒绝。[IBM TS4300 SCSI 参考](https://www.ibm.com/support/pages/system/files/inline-files/%24FILE/SC27-4641-00_1.pdf) 描述的防移除、Full、IMPEX 和 Unit Attention 信号不足以单独充当跨接管的原操作凭证。
+
+## 外部网关配置
 
 在 `--fdb-owner-writable` 模式下，用 `--shared-ie-gateway-config FILE` 启用单独的 Unix 监听。配置文件使用 JSON，所有节点使用同一个管理域 UUID。第一次启动在取得监听路径后将配置的 UUID 绑定到 FDB，后续节点提交其他 UUID 时启动失败。
 
@@ -17,6 +33,8 @@
 ```
 
 部署负责创建受控 socket 目录并设置运行用户、组与 umask。服务拒绝覆盖已经存在的监听路径。维护重启时，由部署流程核实旧进程已退出后清理它原有的 socket。
+
+## 通用查询入口
 
 网关使用 `GET /libraries/{serial}/admin/shared-ie?management_domain={uuid}` 查询一个物理库。授权请求的 `action` 为 `inspect_shared_ie`，`scopes` 只包含该 `library_serial`。响应返回当前 namespace、布局代次和物理槽预约。尚未写入共享布局时，`layout_generation` 为 `null`，`slots` 为空。预约的 `outcome_unconfirmed` 表示曾提交命令意图但结果仍未确认。
 
@@ -65,7 +83,7 @@
 
 已在可信原槽的 `homeslot`、原交接仍在位的 `ieslot` 也须准备和提交。服务再次核对原在位代次及权限后返回 `succeeded`，原因分别为 `already_home` 和 `already_at_ie`。这两项不排队、不发机械命令、不创建新交接。
 
-共享 MOVE 和 intake 可用 `TAPE_RS_ENDPOINT` 和 `TAPE_RS_MANAGEMENT_DOMAIN` 指定认证网关和管理域，显式参数优先。两项已配置时可直接用 `ltfsctl tape move BARCODE -L ieslot` 和 `ltfsctl tape intake BARCODE -l UUID`。未配置管理域时保留原来的 MOVE 模式。认证调用失败不会降级。
+共享 MOVE 和 intake 可用 `TAPE_RS_ENDPOINT` 和 `TAPE_RS_MANAGEMENT_DOMAIN` 指定认证网关和管理域，显式参数优先。两项已配置时可直接用 `ltfsctl tape move BARCODE -L ieslot` 和 `ltfsctl tape intake BARCODE -l UUID`。显式指定 TCP 地址且未配置管理域时保留原来的 MOVE 模式。单个内置 Unix 地址自动发现管理域。认证调用失败不会降级。
 
 CLI 的 `--management-domain UUID` 选择认证批次接口，`-e` 使用部署的认证网关。用 `tape move BARCODE -l LIBRARY -L ieslot --request FILE` 准备并保存原回执，加入 `--async` 可在持久受理后返回。带原请求文件的重试沿用原批次。查询和取消分别使用 `task show BATCH_ID` 和 `task cancel BATCH_ID`，可附 `--item ITEM_ID`。Rust SDK 使用 `FdbClient` 的同名批次方法和 `PreparedMoveBatch` 保存原准备回执。
 
@@ -138,13 +156,13 @@ CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape inta
 
 `POST /libraries/{serial}/admin/shared-ie/handoff-manifests?management_domain={uuid}` 接收 `release`、`layout_generation` 和 `slots`。其中 `slots` 映射物理地址到原交接或放入代次。用 `handoff_shared_ie` 校验物理库管理权限。服务逐槽冻结原交接、放入实物、隔离记录和等槽认领。清单重放和交还均比较完整快照，即使同代次取消后重新认领也要重新准备。升级前已提交交还的旧清单仅可在原交还或接管期间沿用，未交还时须以新 release 重新准备。重新接管时原认领标记为 `claim_ended`。设备命令或门周期仍在途时保留原执行权。重新取得后隔离清单内的原占用，当前库存中的同槽同码不会恢复外部控制前的连续性。
 
-## 连接和操作者身份
+## 外部网关的连接和操作者身份
 
 - 网关将共享 I/E 请求转发至目标 `ltfsd` 的专用 Unix socket。部署在各服务节点配置允许的网关 UID 和 socket 目录权限。`ltfsd` 用 `SO_PEERCRED` 验证对端 UID，通过验证后才读取 HTTP 请求和网关注入的操作者身份。UID 不符时直接关闭连接。
 - 网关删除客户端提供的 `x-tapers-principal`，完成认证后重新设置且只发送一个值。值为身份提供方分配的稳定 UUID，用户改名、客户端换节点及重复请求均沿用同一 UUID。身份头缺失、重复或格式无效时拒绝。普通 TCP 监听收到的该请求头没有授权效力。
 - FDB 的管理域标识约束请求可在哪个集群执行。网关注入的操作者 UUID 用于鉴权、审计和幂等键，原请求仍需携带其管理域。来自其他管理域的请求在读取原结果或新增预约前拒绝。
 
-## 授权查询
+## 外部网关的授权查询
 
 `ltfsd` 通过部署提供的受信授权服务，以操作者 UUID、管理域、操作和精确资源范围查询当前权限。只有明确允许才执行本次操作。受理时还须保存原操作者和请求范围，后台执行者在提交每个新设备命令意图前重新查询当前权限。
 
@@ -174,6 +192,6 @@ CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape inta
 
 ## 节点切换和验收
 
-每个可受理共享 I/E 的节点通过同一网关认证规则和授权服务验收。请求改投另一节点时沿用原管理域、原操作者和原请求 ID。节点间转发必须通过同等受信连接传播已核实的操作者身份。普通管理接口应拒绝对共享资源创建缺少原操作者身份的工作。
+所有节点须使用同一种认证模式。外部模式还须通过同一授权服务验收。请求改投另一节点时沿用原管理域、原操作者和原请求 ID。节点间转发必须通过同等受信连接传播已核实的操作者身份。普通管理接口应拒绝对共享资源创建缺少原操作者身份的工作。
 
 上线前验证伪造身份头、连接 UID 不符、目标槽越权、批次部分越权、开门前撤权、服务不可用、跨管理域重放和节点切换。检查原预约、回执和设备命令计数，证明拒绝不会取得或释放设备资源。

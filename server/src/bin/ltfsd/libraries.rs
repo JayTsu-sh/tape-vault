@@ -70,11 +70,6 @@ pub(super) fn run_libraries(
         http::{control, shared_ie_gateway},
         multilib::{self, GATEWAY, LibrariesConfig, LibraryRuntime},
     };
-    let shared_ie = args
-        .shared_ie_gateway_config
-        .as_deref()
-        .map(shared_ie_gateway::SharedIeGatewayConfig::load)
-        .transpose()?;
     let value = serde_json::from_slice(&std::fs::read(args.libraries_config.as_ref().unwrap())?)
         .map_err(|e| tape_rs::error::TapeError::Ltfs(format!("多库配置 JSON 无效：{e}")))?;
     let config = LibrariesConfig::parse(&value)?;
@@ -148,6 +143,18 @@ pub(super) fn run_libraries(
         tx.clone(),
         bootstrap.then(|| tape_rs::daemon::directory::Directory::snapshot_path(&bundle)),
     )?;
+    let ie_gateway = match (&args.shared_ie_gateway_config, drive_service) {
+        (Some(path), Some(service)) => {
+            Some(shared_ie_gateway::Gateway::prepare(path, &service.catalog)?)
+        }
+        (Some(_), None) => {
+            return Err(tape_rs::error::TapeError::NotReady(
+                "共享 I/E 需要可写驱动器服务".into(),
+            ));
+        }
+        _ => None,
+    };
+    let shared_ie = ie_gateway.as_ref().map(shared_ie_gateway::Gateway::config);
     let fetcher = net.fetcher();
     let validity = Duration::from_millis(args.execution_permit_ms);
     let group = format!(
@@ -373,8 +380,8 @@ pub(super) fn run_libraries(
                 client_addrs.clone(),
             )?;
         } else if let Some(mode) = drive_service {
-            if let Some(config) = shared_ie {
-                shared_ie_gateway::serve(config, mode.catalog.clone(), mode.routes.clone())?;
+            if let Some(gateway) = ie_gateway {
+                gateway.serve(mode.catalog.clone(), mode.routes.clone())?;
             }
             let cluster = args
                 .fdb_cluster_file

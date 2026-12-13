@@ -39,10 +39,42 @@ pub struct SharedIeGatewayConfig {
     authorizer: PathBuf,
     authorizer_uid: u32,
     management_domain: Uuid,
+    #[serde(skip)]
+    local_root: Option<Uuid>,
 }
 
 impl SharedIeGatewayConfig {
-    pub fn load(path: &FilePath) -> io::Result<Self> {
+    fn local(listen: PathBuf, management_domain: Uuid, operator: Uuid) -> io::Result<Self> {
+        if !listen.is_absolute() {
+            return Err(io::Error::other("内置共享 I/E 需要绝对 socket 路径"));
+        }
+        Ok(Self {
+            listen,
+            gateway_uid: 0,
+            authorizer: PathBuf::new(),
+            authorizer_uid: 0,
+            management_domain,
+            local_root: Some(operator),
+        })
+    }
+
+    pub async fn load_offline(path: &FilePath, catalog: &ManagedCatalog) -> io::Result<Self> {
+        Self::load(path, catalog, false)
+            .await
+            .map(|(config, _)| config)
+    }
+
+    async fn load(
+        path: &FilePath,
+        catalog: &ManagedCatalog,
+        online: bool,
+    ) -> io::Result<(Self, Option<Endpoint>)> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Local {
+            listen: PathBuf,
+            local_root: bool,
+        }
         let mut bytes = Vec::new();
         std::fs::File::open(path)?
             .take(8193)
@@ -52,6 +84,22 @@ impl SharedIeGatewayConfig {
                 io::ErrorKind::InvalidInput,
                 "共享 I/E 网关配置过大",
             ));
+        }
+        if let Ok(local) = serde_json::from_slice::<Local>(&bytes) {
+            if !local.local_root
+                || !local.listen.is_absolute()
+                || !nix::unistd::Uid::effective().is_root()
+            {
+                return Err(io::Error::other(
+                    "内置共享 I/E 仅允许 root 使用绝对 socket 路径",
+                ));
+            }
+            let endpoint = online.then(|| Endpoint::bind(&local.listen)).transpose()?;
+            let (domain, operator) = catalog
+                .local_ie_identity(online)
+                .await
+                .map_err(io::Error::other)?;
+            return Ok((Self::local(local.listen, domain, operator)?, endpoint));
         }
         let config: Self = serde_json::from_slice(&bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -65,7 +113,19 @@ impl SharedIeGatewayConfig {
                 "共享 I/E 网关 socket 或管理域无效",
             ));
         }
-        Ok(config)
+        let endpoint = online.then(|| Endpoint::bind(&config.listen)).transpose()?;
+        if online {
+            catalog
+                .bind_shared_ie_management_domain(config.management_domain)
+                .await
+                .map_err(io::Error::other)?;
+        } else {
+            catalog
+                .check_external_ie_domain(config.management_domain)
+                .await
+                .map_err(io::Error::other)?;
+        }
+        Ok((config, endpoint))
     }
 
     pub(crate) fn management_domain(&self) -> Uuid {
@@ -165,77 +225,112 @@ impl Drop for SocketPath {
     }
 }
 
-pub fn serve(
-    config: SharedIeGatewayConfig,
-    catalog: Arc<ManagedCatalog>,
-    routes: BTreeMap<String, ActiveLibraryRoute>,
-) -> io::Result<()> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
-    // Occupy the configured endpoint before committing its management domain.
-    let listener = std::os::unix::net::UnixListener::bind(&config.listen)?;
-    let metadata = std::fs::symlink_metadata(&config.listen)?;
-    let socket_path = SocketPath {
-        path: config.listen.clone(),
-        identity: (metadata.dev(), metadata.ino()),
-    };
-    listener.set_nonblocking(true)?;
-    let listener = {
-        let _entered = runtime.enter();
-        tokio::net::UnixListener::from_std(listener)?
-    };
-    runtime
-        .block_on(catalog.bind_shared_ie_management_domain(config.management_domain))
-        .map_err(io::Error::other)?;
-    let gateway_uid = config.gateway_uid;
-    let app = router(Arc::new(Context {
-        config,
-        catalog,
-        routes,
-        requests: Semaphore::new(32),
-    }));
-    std::thread::Builder::new()
-        .name("ltfsd-ie-gateway".into())
-        .spawn(move || {
-            let _socket_path = socket_path;
-            let app = app.layer(axum::Extension(PeerUid(gateway_uid)));
-            runtime.block_on(async move {
-                let connections = Arc::new(Semaphore::new(super::MAX_CONNECTIONS));
-                loop {
-                    match listener.accept().await {
-                        Ok((conn, _)) => {
-                            match conn.peer_cred() {
-                                Ok(credentials) if credentials.uid() == gateway_uid => {}
-                                Ok(_) => continue,
-                                Err(error) => {
-                                    log::warn!("共享 I/E 网关无法识别连接身份: {error}");
-                                    continue;
+struct Endpoint(std::os::unix::net::UnixListener, SocketPath);
+
+impl Endpoint {
+    fn bind(path: &FilePath) -> io::Result<Self> {
+        let listener = std::os::unix::net::UnixListener::bind(path)?;
+        let metadata = std::fs::symlink_metadata(path)?;
+        let guard = SocketPath {
+            path: path.to_owned(),
+            identity: (metadata.dev(), metadata.ino()),
+        };
+        listener.set_nonblocking(true)?;
+        Ok(Self(listener, guard))
+    }
+}
+
+pub struct Gateway(SharedIeGatewayConfig, Endpoint);
+impl Gateway {
+    pub fn prepare(path: &FilePath, catalog: &ManagedCatalog) -> io::Result<Self> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (config, endpoint) = rt.block_on(SharedIeGatewayConfig::load(path, catalog, true))?;
+        Ok(Self(
+            config,
+            endpoint.expect("online gateway binds a socket"),
+        ))
+    }
+    pub fn config(&self) -> SharedIeGatewayConfig {
+        self.0.clone()
+    }
+    pub fn serve(
+        self,
+        catalog: Arc<ManagedCatalog>,
+        routes: BTreeMap<String, ActiveLibraryRoute>,
+    ) -> io::Result<()> {
+        let Self(config, Endpoint(listener, socket_path)) = self;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let listener = {
+            let _entered = runtime.enter();
+            tokio::net::UnixListener::from_std(listener)?
+        };
+        let gateway_uid = config.gateway_uid;
+        let app = router(Arc::new(Context {
+            config,
+            catalog,
+            routes,
+            requests: Semaphore::new(32),
+        }));
+        std::thread::Builder::new()
+            .name("ltfsd-ie-gateway".into())
+            .spawn(move || {
+                let _socket_path = socket_path;
+                let app = app.layer(axum::Extension(PeerUid(gateway_uid)));
+                runtime.block_on(async move {
+                    let connections = Arc::new(Semaphore::new(super::MAX_CONNECTIONS));
+                    loop {
+                        match listener.accept().await {
+                            Ok((conn, _)) => {
+                                match conn.peer_cred() {
+                                    Ok(credentials) if credentials.uid() == gateway_uid => {}
+                                    Ok(_) => continue,
+                                    Err(error) => {
+                                        log::warn!("共享 I/E 网关无法识别连接身份: {error}");
+                                        continue;
+                                    }
                                 }
+                                let Ok(permit) = connections.clone().try_acquire_owned() else {
+                                    continue;
+                                };
+                                let app = app.clone();
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    super::serve_connection(conn, app, false).await;
+                                });
                             }
-                            let Ok(permit) = connections.clone().try_acquire_owned() else {
-                                continue;
-                            };
-                            let app = app.clone();
-                            tokio::spawn(async move {
-                                let _permit = permit;
-                                super::serve_connection(conn, app, false).await;
-                            });
-                        }
-                        Err(error) => {
-                            log::warn!("共享 I/E 网关接受连接失败: {error}");
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            Err(error) => {
+                                log::warn!("共享 I/E 网关接受连接失败: {error}");
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
                         }
                     }
-                }
-            });
-        })?;
-    Ok(())
+                });
+            })?;
+        Ok(())
+    }
+}
+
+async fn local_domain(State(ctx): State<Arc<Context>>, request: Request) -> Response {
+    if ctx.config.local_root.is_none() {
+        return error(StatusCode::NOT_FOUND, "local_gateway_disabled");
+    }
+    if let Err((status, code)) = trusted_principal(&ctx, &request) {
+        return error(status, code);
+    }
+    super::json_reply(
+        StatusCode::OK,
+        json!({"management_domain":ctx.config.management_domain}),
+    )
 }
 
 fn router(ctx: Arc<Context>) -> Router {
     Router::new()
+        .route("/admin/shared-ie/domain", get(local_domain))
         .route("/libraries/{serial}/admin/shared-ie", get(inspect))
         .route(
             "/libraries/{serial}/admin/shared-ie/layout-intents",
@@ -333,6 +428,12 @@ fn trusted_principal(ctx: &Context, request: &Request) -> Result<Uuid, Rejection
     {
         return Err((StatusCode::UNAUTHORIZED, "untrusted_gateway"));
     }
+    if let Some(root) = ctx.config.local_root {
+        if request.headers().contains_key(PRINCIPAL) {
+            return Err((StatusCode::UNAUTHORIZED, "invalid_principal"));
+        }
+        return Ok(root);
+    }
     let Some(principal) = principal(request.headers()) else {
         return Err((StatusCode::UNAUTHORIZED, "invalid_principal"));
     };
@@ -379,6 +480,29 @@ async fn authorize_scopes<T: Serialize + Sync>(
     action: &'static str,
     scopes: &[T],
 ) -> Result<(), Rejection> {
+    if let Some(root) = config.local_root {
+        // Local administrative authority never certifies physical evidence.
+        return if principal == root
+            && matches!(
+                action,
+                "inspect_shared_ie"
+                    | "configure_shared_ie"
+                    | "handoff_shared_ie"
+                    | "reconcile_shared_ie"
+                    | "move"
+                    | "query_move"
+                    | "cancel_move"
+                    | "pickup"
+                    | "deposit"
+                    | "inspect_remove"
+                    | "intake"
+                    | "cancel_intake"
+            ) {
+            Ok(())
+        } else {
+            Err((StatusCode::FORBIDDEN, "shared_ie_forbidden"))
+        };
+    }
     let decision = tokio::time::timeout(AUTH_TIMEOUT, authorize(config, principal, action, scopes))
         .await
         .unwrap_or_else(|error| Err(io::Error::new(io::ErrorKind::TimedOut, error)));
