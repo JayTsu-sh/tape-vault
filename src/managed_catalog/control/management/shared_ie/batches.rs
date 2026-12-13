@@ -216,8 +216,7 @@ async fn resolve_move_source(
         .as_ref()
         .map(|r| (r.binding.operation, r.binding.plan.source.address));
     let home = returning.map_or(placement.address, |(_, home)| home);
-    let dynamic_return = original.as_ref().filter(|r| r.storage_released);
-    let owner = if let Some(record) = dynamic_return {
+    let owner = if let Some(record) = &original {
         if let Some(logical) = record.binding.logical_library {
             Some((
                 logical,
@@ -305,14 +304,9 @@ async fn resolve_move_source(
             || placement.robot_map.as_ref() != Some(&plan.map)
             || record.media_identity != placement.identity
             || record.target_placement != placement.generation
-            || dynamic_return.is_some()
-                && history::intake_home(tr, ns, serial, barcode, logical)
-                    .await?
-                    .is_none_or(|(address, map)| address != home || map != plan.map)
-            || dynamic_return.is_none()
-                && library_observations::current_ie_inventory_at(tr, ns, serial)
-                    .await?
-                    .is_none_or(|i| i.occupied_storage.contains(&home))
+            || history::intake_home(tr, ns, serial, barcode, logical)
+                .await?
+                .is_none_or(|(address, map)| address != home || map != plan.map)
         {
             return Ok(Some(ResolvedSource::rejection(
                 scope,

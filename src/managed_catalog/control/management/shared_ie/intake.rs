@@ -194,7 +194,7 @@ async fn candidate(
     barcode: &str,
     source_request: SourceRequest<'_>,
 ) -> Result<Admission> {
-    let (request, batch) = match source_request {
+    let (request, select_on_dispatch) = match source_request {
         SourceRequest::Direct(request) => (request, false),
         SourceRequest::Batch(request) => (request, true),
     };
@@ -295,18 +295,12 @@ async fn candidate(
         )
         .await?;
     }
-    let dynamic = routing::dynamic_storage_at(tr, serial).await?;
     let saved = task_at(tr, ns, serial, request.request_id).await?;
-    let select_on_dispatch = dynamic && batch;
     let (preferred, map) =
         match known {
             Some((last, old_map)) => {
-                if dynamic {
-                    let map = inventory.map.clone().ok_or(CatalogError::Incomplete)?;
-                    ((map == old_map).then_some(last), map)
-                } else {
-                    (Some(last), old_map)
-                }
+                let map = inventory.map.clone().ok_or(CatalogError::Incomplete)?;
+                ((map == old_map).then_some(last), map)
             }
             None if assignment.is_some() => {
                 return Err(CatalogError::Invalid("已登记磁带缺少已核对的历史归属"));
@@ -315,7 +309,7 @@ async fn candidate(
                 let map = history::coverage_geometry(tr, ns, serial).await?.ok_or(
                     CatalogError::Invalid("介质历史覆盖未验证，需要先核对原归属"),
                 )?;
-                if dynamic && inventory.map.as_ref() != Some(&map) {
+                if inventory.map.as_ref() != Some(&map) {
                     return Err(CatalogError::Incomplete);
                 }
                 (None, map)
@@ -323,19 +317,6 @@ async fn candidate(
         };
     let home = if select_on_dispatch {
         preferred.ok_or(CatalogError::Incomplete)?
-    } else if !dynamic && !first_intake {
-        let address = preferred.ok_or(CatalogError::Incomplete)?;
-        if inventory.occupied_storage.contains(&address) {
-            return Err(CatalogError::PoolBusy);
-        }
-        if logical_libraries::storage_library_at(tr, ns, serial, address)
-            .await?
-            .map(|v| v.0)
-            != request.logical_library
-        {
-            return Err(CatalogError::Invalid("原 home 已不属于目标逻辑带库"));
-        }
-        address
     } else {
         let pinned = saved.as_ref().map(|t| t.plan.destination.address);
         let in_progress = saved.is_none() && pending_at(tr, ns, serial).await?.is_some();
@@ -827,8 +808,7 @@ impl ManagedCatalog {
                                 )?;
                                 library_observations::write_element_placements_at(
                                     &tr, ns, serial, inventory, storage,
-                                )
-                                .await?;
+                                );
                                 IntakePhase::Unlocking {
                                     lock,
                                     arrived: true,
@@ -917,7 +897,6 @@ async fn commit_arrival(tr: &Transaction, ns: Uuid, serial: &str, task: &IntakeT
     let home = task.plan.destination.address;
     let logical = task.request.logical_library;
     let known = history::intake_home(tr, ns, serial, &task.plan.barcode, logical).await?;
-    let dynamic = routing::dynamic_storage_at(tr, serial).await?;
     if logical_libraries::storage_library_at(tr, ns, serial, home)
         .await?
         .map(|(id, _)| id)
@@ -928,11 +907,10 @@ async fn commit_arrival(tr: &Transaction, ns: Uuid, serial: &str, task: &IntakeT
             .map(TapeAssignment::to_json)
             != task.assignment
         || known.is_none() != task.first_intake
-        || !dynamic && known.is_some_and(|(address, map)| address != home || map != task.plan.map)
     {
         return Err(CatalogError::OwnerFenced);
     }
-    if dynamic && !task.first_intake {
+    if !task.first_intake {
         history::arrive(
             tr,
             serial,
@@ -943,8 +921,7 @@ async fn commit_arrival(tr: &Transaction, ns: Uuid, serial: &str, task: &IntakeT
             &task.plan.map,
         )
         .await?;
-    }
-    if task.first_intake {
+    } else {
         history::record_first_intake(
             tr,
             ns,

@@ -204,9 +204,6 @@ async fn return_target(
     scope: &MoveBatchScope,
     preferred: u16,
 ) -> Result<Option<u16>> {
-    if !routing::dynamic_storage_at(tr, serial).await? {
-        return Ok(Some(preferred));
-    }
     let map = source
         .placement
         .robot_map
@@ -405,9 +402,7 @@ impl ManagedCatalog {
                             plan: plan.clone(),
                         };
                         binding.validate()?;
-                        let dynamic_return = source.returning.is_some()
-                            && routing::dynamic_storage_at(&tr, serial).await?;
-                        if !dynamic_return {
+                        if source.returning.is_none() {
                             history::require_home(&tr, serial, &binding).await?;
                         }
                         require_layout_slot(&tr, serial, &binding).await?;
@@ -442,16 +437,11 @@ impl ManagedCatalog {
                         {
                             return Err(CatalogError::PoolBusy);
                         }
-                        if dynamic_return {
+                        if source.returning.is_some() {
                             require_unreserved_storage_at(&tr, serial, plan.source.address).await?;
                         } else {
                             for resource in reservation_keys(serial, &binding) {
-                                if tr.get(&resource, false).await?.as_deref()
-                                    != source
-                                        .returning
-                                        .as_ref()
-                                        .map(|(op, _)| op.as_bytes().as_slice())
-                                {
+                                if tr.get(&resource, false).await?.is_some() {
                                     return Err(CatalogError::PoolBusy);
                                 }
                             }
@@ -657,8 +647,6 @@ impl ManagedCatalog {
                                 || record.binding.namespace != ns
                                 || record.binding.logical_library != gate.binding.logical_library
                                 || record.binding.plan.barcode != plan.barcode
-                                || !record.storage_released
-                                    && record.binding.plan.source != plan.source
                                 || record.binding.plan.destination != plan.destination
                                 || record.binding.plan.map != plan.map
                                 || record.media_identity != observation.source_identity
@@ -674,18 +662,16 @@ impl ManagedCatalog {
                                 false,
                             )
                             .await?;
-                            if record.storage_released {
-                                history::arrive(
-                                    &tr,
-                                    serial,
-                                    ns,
-                                    gate.binding.logical_library,
-                                    &plan.barcode,
-                                    plan.source.address,
-                                    &plan.map,
-                                )
-                                .await?;
-                            }
+                            history::arrive(
+                                &tr,
+                                serial,
+                                ns,
+                                gate.binding.logical_library,
+                                &plan.barcode,
+                                plan.source.address,
+                                &plan.map,
+                            )
+                            .await?;
                             for resource in record.held_keys(serial) {
                                 tr.clear(&resource);
                             }
@@ -705,8 +691,7 @@ impl ManagedCatalog {
                         .await?;
                         library_observations::write_element_placements_at(
                             &tr, ns, serial, inventory, placements,
-                        )
-                        .await?;
+                        );
                         if gate.robot_only {
                             saved.items[pos].state = BatchItemState::Succeeded;
                             tr.clear(&native_device::library_gate(ns, serial));

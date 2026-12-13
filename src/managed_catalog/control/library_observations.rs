@@ -651,13 +651,13 @@ pub(super) fn validate_element_placements(
     Ok(())
 }
 
-pub(super) async fn write_element_placements_at(
+pub(super) fn write_element_placements_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     value: &Value,
     placements: Option<&BTreeMap<u16, [u8; 24]>>,
-) -> Result<()> {
+) {
     let observed_at = value["observed_at"]
         .as_str()
         .expect("validated observation time");
@@ -676,16 +676,10 @@ pub(super) async fn write_element_placements_at(
                 .collect()
         };
         let sample = ElementSample {
-            unavailable_storage: if routing::dynamic_storage_at(tr, serial).await? {
-                value
-                    .get("unavailable_storage")
-                    .map(|v| {
-                        serde_json::from_value(v.clone()).expect("validated storage addresses")
-                    })
-                    .unwrap_or_default()
-            } else {
-                BTreeSet::new()
-            },
+            unavailable_storage: value
+                .get("unavailable_storage")
+                .map(|v| serde_json::from_value(v.clone()).expect("validated storage addresses"))
+                .unwrap_or_default(),
             observed_at: observed_at.to_owned(),
             map: serde_json::from_value(map.clone()).expect("validated map"),
             drive_media: media(4),
@@ -705,7 +699,6 @@ pub(super) async fn write_element_placements_at(
         }
         tr.set(&placement_stamp(ns, serial), observed_at.as_bytes());
     }
-    Ok(())
 }
 
 pub(super) fn canonical_inventory(serial: &str, owner: u64, value: &Value) -> Result<Value> {
@@ -1385,7 +1378,7 @@ impl ManagedCatalog {
                         }
                         record_inventory(&tr, serial, ns, claim.round, value, CHANGER_INVENTORY)
                             .await?;
-                        write_element_placements_at(&tr, ns, serial, value, placements).await?;
+                        write_element_placements_at(&tr, ns, serial, value, placements);
                         Ok(())
                     }
                     .await,

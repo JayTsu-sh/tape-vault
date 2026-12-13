@@ -1249,7 +1249,7 @@ impl ManagedCatalog {
                                 .await?;
                                 library_observations::write_element_placements_at(
                                     &tr, ns, serial, value, placements,
-                                ).await?;
+                                );
                                 (result, value.clone())
                             }
                         };

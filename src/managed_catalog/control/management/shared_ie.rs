@@ -82,8 +82,6 @@ pub(in crate::managed_catalog) enum SharedExportPhase {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ExportRecord {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    storage_released: bool,
     binding: SharedExport,
     station_continuity: Option<[u8; 24]>,
     source_placement: Option<[u8; 24]>,
@@ -399,7 +397,7 @@ pub(in crate::managed_catalog::control) async fn require_return_capacity(
     let mut demand = 0;
     for address in layout.slots.keys() {
         if let Some(record) = export_at_address(tr, serial, *address).await?
-            && record.storage_released
+            && !record.holds_source()
             && record.binding.namespace == ns
             && record.binding.logical_library == logical
         {
@@ -458,7 +456,6 @@ pub(in crate::managed_catalog::control) async fn released_sources_at(
         for address in layout.slots.keys() {
             if let Some(record) = export_at_address(tr, serial, *address).await?
                 && record.binding.namespace == ns
-                && record.storage_released
                 && matches!(record.phase, SharedExportPhase::AwaitingPickup { .. })
             {
                 require_reservation(tr, serial, &record.binding).await?;
@@ -664,11 +661,18 @@ fn reservation_keys(serial: &str, binding: &SharedExport) -> [Vec<u8>; 3] {
 }
 
 impl ExportRecord {
+    fn holds_source(&self) -> bool {
+        matches!(
+            self.phase,
+            SharedExportPhase::Reserved | SharedExportPhase::Moving { .. }
+        )
+    }
+
     fn held_keys(&self, serial: &str) -> impl Iterator<Item = Vec<u8>> {
         let [ie, storage, barcode] = reservation_keys(serial, &self.binding);
         [ie, barcode]
             .into_iter()
-            .chain((!self.storage_released).then_some(storage))
+            .chain(self.holds_source().then_some(storage))
     }
 }
 
@@ -734,7 +738,6 @@ pub(in crate::managed_catalog) async fn reserve_export_at(
         tr,
         serial,
         &ExportRecord {
-            storage_released: false,
             binding: binding.clone(),
             station_continuity: observed.continuity,
             source_placement: observed.source_placement,
@@ -815,15 +818,12 @@ pub(in crate::managed_catalog) async fn confirm_export_at(
     {
         return Err(CatalogError::Incomplete);
     }
-    if routing::dynamic_storage_at(tr, serial).await? {
-        // require_reservation read all three keys with conflicts in this transaction.
-        tr.clear(&physical_key(
-            serial,
-            b'h',
-            &binding.plan.source.address.to_be_bytes(),
-        ));
-        record.storage_released = true;
-    }
+    // require_reservation read all three keys with conflicts in this transaction.
+    tr.clear(&physical_key(
+        serial,
+        b'h',
+        &binding.plan.source.address.to_be_bytes(),
+    ));
     record.phase = SharedExportPhase::AwaitingPickup { command };
     record.target_placement = observed.target_placement;
     record.media_identity = observed.target_identity;

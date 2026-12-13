@@ -167,18 +167,15 @@ pub(super) async fn require_home(
     export: &SharedExport,
 ) -> Result<()> {
     existing(tr, serial, export).await?;
-    if routing::dynamic_storage_at(tr, serial).await? {
-        require_matching_claims(
-            tr,
-            export.namespace,
-            serial,
-            &export.plan.barcode,
-            export.plan.home_address.ok_or(CatalogError::Incomplete)?,
-            &export.plan.map,
-        )
-        .await?;
-    }
-    Ok(())
+    require_matching_claims(
+        tr,
+        export.namespace,
+        serial,
+        &export.plan.barcode,
+        export.plan.home_address.ok_or(CatalogError::Incomplete)?,
+        &export.plan.map,
+    )
+    .await
 }
 
 pub(super) async fn record(tr: &Transaction, serial: &str, export: &SharedExport) -> Result<()> {
@@ -203,13 +200,10 @@ pub(super) async fn record(tr: &Transaction, serial: &str, export: &SharedExport
         )
         .await?;
     }
-    if routing::dynamic_storage_at(tr, serial).await? {
-        let mut history = read::<MediaHistory>(tr, &barcode_key(serial, &export.plan.barcode))
-            .await?
-            .ok_or(CatalogError::Incomplete)?;
-        release_home(tr, serial, &mut history).await?;
-    }
-    Ok(())
+    let mut history = read::<MediaHistory>(tr, &barcode_key(serial, &export.plan.barcode))
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    release_home(tr, serial, &mut history).await
 }
 
 // A verified departure retires only this barcode's active storage references.
@@ -260,89 +254,6 @@ pub(super) async fn arrive(
     history.outside = false;
     write(tr, &barcode_key(serial, barcode), &history)?;
     write(tr, &home_key(serial, address), &history.barcode)
-}
-
-pub(super) async fn migrate(
-    tr: &Transaction,
-    ns: Uuid,
-    serial: &str,
-    map: &ElementAddressMap,
-    elements: &[ElementStatus],
-) -> Result<()> {
-    if routing::dynamic_storage_at(tr, serial).await? {
-        return Ok(());
-    }
-    // Read both directions before retiring any legacy key. Neither a dangling
-    // home nor a missing reverse index may silently become allocatable.
-    let labels = physical_key(serial, b'H', &[]);
-    let mut cursor = None;
-    loop {
-        let page = read_page(tr, &labels, cursor.as_deref(), 100, false).await?;
-        for (key, raw) in page.items {
-            let row: MediaHistory = serde_json::from_slice(&raw)
-                .map_err(|_| CatalogError::Corrupt("原介质归属记录无效"))?;
-            if row.outside
-                || row.namespace != ns
-                || key != barcode_key(serial, &row.barcode)
-                || read::<String>(tr, &home_key(serial, row.home))
-                    .await?
-                    .as_deref()
-                    != Some(&row.barcode)
-            {
-                return Err(CatalogError::OwnerFenced);
-            }
-        }
-        cursor = page.next;
-        if cursor.is_none() {
-            break;
-        }
-    }
-    let prefix = physical_key(serial, b'K', &[]);
-    let mut after = None;
-    loop {
-        let page = read_page(tr, &prefix, after.as_deref(), 100, false).await?;
-        for (key, raw) in page.items {
-            let barcode: String = serde_json::from_slice(&raw)
-                .map_err(|_| CatalogError::Corrupt("原归槽索引无效"))?;
-            let mut history = read::<MediaHistory>(tr, &barcode_key(serial, &barcode))
-                .await?
-                .ok_or(CatalogError::Incomplete)?;
-            if history.namespace != ns
-                || history.barcode != barcode
-                || history.map != *map
-                || key != home_key(serial, history.home)
-                || history.outside
-            {
-                return Err(CatalogError::OwnerFenced);
-            }
-            let row = elements
-                .iter()
-                .find(|e| e.address == history.home && e.element_type == ElementType::Storage)
-                .ok_or(CatalogError::Incomplete)?;
-            if row.full && row.volume_tag.as_deref() == Some(&barcode) {
-                continue;
-            }
-            if row.full
-                || row.accessible != Some(true)
-                || row.exception
-                || row.disabled
-                || elements.iter().any(|r| {
-                    r.full
-                        && (r.volume_tag.is_none()
-                            || r.volume_tag.as_deref() == Some(&barcode)
-                            || r.element_type == ElementType::DataTransfer)
-                })
-            {
-                return Err(CatalogError::Incomplete);
-            }
-            require_unreserved_storage_at(tr, serial, history.home).await?;
-            release_home(tr, serial, &mut history).await?;
-        }
-        after = page.next;
-        if after.is_none() {
-            return Ok(());
-        }
-    }
 }
 
 async fn save(tr: &Transaction, serial: &str, saved: MediaHistory) -> Result<()> {
@@ -588,8 +499,7 @@ pub(super) async fn intake_home(
     barcode: &str,
     logical: Option<Uuid>,
 ) -> Result<Option<(u16, ElementAddressMap)>> {
-    let outside = routing::dynamic_storage_at(tr, serial).await?;
-    checked_home(tr, namespace, serial, barcode, logical, outside).await
+    checked_home(tr, namespace, serial, barcode, logical, true).await
 }
 
 async fn checked_home(

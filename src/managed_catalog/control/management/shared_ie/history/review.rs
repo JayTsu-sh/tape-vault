@@ -116,30 +116,12 @@ impl HistoryReview {
         native_device::require_library_available(tr, ns, serial).await?;
         exclusion::require_available_at(tr, ns, serial).await?;
         require_unreserved_barcode_at(tr, serial, &entry.barcode).await?;
-        let outside = routing::dynamic_storage_at(tr, serial).await?;
-        if !outside {
-            require_unreserved_storage_at(tr, serial, entry.home).await?;
-        }
         logical_libraries::require_business_scope_at(tr, ns, serial, entry.logical_library).await?;
         self.require_outside_or_deposited(tr, ns, serial, &entry.barcode)
             .await?;
         if entry.barcode != self.barcode
             || entry.home.wrapping_sub(map.storage_start) >= map.storage_count
             || moves::pending_at(tr, ns, serial).await?.is_some()
-            || !outside
-                && (logical_libraries::storage_library_at(tr, ns, serial, entry.home)
-                    .await?
-                    .map(|(id, _)| id)
-                    != entry.logical_library
-                    || !moves::home_claims_in(tr, ns, serial, &[entry.home])
-                        .await?
-                        .is_empty()
-                    || !native_device::home_claims_in(tr, ns, serial, &[entry.home])
-                        .await?
-                        .is_empty()
-                    || library_observations::current_ie_inventory_at(tr, ns, serial)
-                        .await?
-                        .is_none_or(|v| v.occupied_storage.contains(&entry.home)))
         {
             return Err(CatalogError::Invalid("补录归属或 home 与当前记录冲突"));
         }
@@ -154,7 +136,7 @@ impl HistoryReview {
                 home: entry.home,
                 map,
                 first_export: self.request_id,
-                outside,
+                outside: true,
             },
         )
         .await

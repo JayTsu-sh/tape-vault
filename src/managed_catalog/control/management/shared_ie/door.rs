@@ -757,8 +757,7 @@ impl ManagedCatalog {
                         .await?;
                         library_observations::write_element_placements_at(
                             &tr, ns, serial, inventory, storage,
-                        )
-                        .await?;
+                        );
                         write(&tr, &task_key(serial, task.request.request_id), &next)?;
                         tr.clear(&native_device::library_gate(ns, serial));
                         Ok(())
