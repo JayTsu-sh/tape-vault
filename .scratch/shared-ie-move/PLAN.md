@@ -89,3 +89,26 @@
 [37 项隔离联测](review-81-results.tsv)最终逐项通过。每项使用独立 FDB 目录和端口，按完整测试名执行。暂停 FDB 的用例只接收本轮子进程 PID。进程结束后确认没有残留 fdbserver。首轮并行时部分 S3 与整库用例超时，改为逐项复测。回收临时盘须满足完整索引核验的空间预留，本轮使用有 335 GiB 可用空间的本地分区。内核 FUSE 用例需要本地 tape-fuse 与 fusermount3。卸载后读取另一文件曾出现 NoLeader，清理临时数据后诊断构建和正式测试构建分别通过，尚未确定该间歇性失败的原因。
 
 未部署到现场，未验证真实门锁、机械手接管或生产授权服务。以上结果只覆盖所列软件场景。
+
+## 2026-12-13 PR #81 第二轮复审
+
+从 `30b5382` 继续核对短命令、实物换标与争议、FIFO 认领、原位 MOVE 和交还清单。按 code-review 的规范与设计两条线复审后，限制环境默认值适用范围，要求新 MOVE 显式指定目的地，用同一文件原子发布原凭证，旧入库请求仅重放。实物冻结可引用不同旧码，已交还的旧版清单仍可按原 release 接管。接口和部署授权要求见[网关契约](../../docs/reference/shared-ie-gateway.md)。
+
+全仓串行测试 1184 项通过，0 项失败，191 项默认忽略。格式检查、全目标全特性编译、Clippy 和差异检查通过。Clippy 与上一轮的 199 条告警按文本和频次比较无变化。回环网关检查了短命令、权限模式 0600、请求重放、缺少目的地时零请求及非共享命令显式端点要求。
+
+与编译和全仓测试同时运行时逐驱分配超时一次，网关入库返回 409 一次。受理改为容许单纯刷新观测时间戳，保留全部路径和代次校验，补充同一放入代次重新观测的回归测试。不能据此确认两次失败的唯一原因。最终各阶段分开执行，下列 12 项均在独立回环 FDB 和模拟环境逐项通过，结束后无残留 fdbserver。上一轮的 37 项记录保留，本轮未重复所有无关的 S3、FUSE 与回收用例。
+
+- `daemon::executor::library_handoff::tests::drive_handoff::drive_ha_cutover_and_releases_every_device_with_the_original_receipt`
+- `daemon::multilib::tests::drive_ha_restores_compacted_whole_library_control`
+- `managed_catalog::control::management::moves::tests::legacy_drive_export_closes_only_without_a_command_intent`
+- `managed_catalog::control::management::exclusion::tests::library_task_exclusion_is_durable_scoped_and_never_repairs_missing_ownership`
+- `daemon::executor::library_handoff::tests::logical_activation_requires_original_release_and_stable_inventory`
+- `managed_catalog::control::management::moves::tests::media_move_journal_keeps_original_plan_and_gate_until_confirmed`
+- `daemon::executor::library_handoff::tests::drive_handoff::offline_release_verifies_the_original_device_scope`
+- `managed_catalog::control::management::shared_ie::tests::physical_slot_keeps_original_reservation_across_conflict_and_lost_continuity`
+- `daemon::executor::management::published_storage_placement_changes_after_same_barcode_leaves_and_returns`
+- `daemon::http::shared_ie_gateway::tests::unix_gateway_requires_peer_identity_and_current_authorization`
+- `managed_catalog::control::management::shared_ie::tests::physical_only_ie_binds_intake_to_its_serial_and_preserves_history`
+- `managed_catalog::control::management::shared_ie::intake::waiting::fifo_keeps_legacy_claims_and_ends_only_the_frozen_deposit`
+
+本轮未部署，未访问真实带库、生产环境或外部授权服务。已分池或另有 home 绑定的介质不能直接换标。真实门锁、控制器证据和现场接管仍未验收。

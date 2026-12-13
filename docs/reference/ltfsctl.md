@@ -4,7 +4,7 @@
 
 本页由 `tools/generate-cli-reference.py` 从实际构建产物递归采集 `--help` 生成，不表示所有服务模式均支持所有命令，也不表示列出的操作均已完成硬件验收。可选命令随构建特性变化，下面的帮助为本次构建内容。
 
-构建产物 SHA256：`7e84661948acbfe1a8a75772bf3d927df5ca7d8a7e357cbb4f61302f639b64c4`。共 101 个帮助入口。
+构建产物 SHA256：`0f868194030e96c968bea3da17ebb10bc0d8817c75dc1af8776e4607e2602029`。共 101 个帮助入口。
 
 ## 目录
 
@@ -1783,7 +1783,7 @@ Options:
 ```text
 按原放入代次和介质历史归库
 
-Usage: ltfsctl tape intake [OPTIONS] --request <REQUEST> [BARCODE]
+Usage: ltfsctl tape intake [OPTIONS] [BARCODE]
 
 Arguments:
   [BARCODE]  入库条码；恢复时可从原请求文件读取
@@ -1795,8 +1795,10 @@ Options:
       --cancel                                   使用原请求文件取消尚在等槽的认领
   -p, --pool <POOL>                              目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --management-domain <MANAGEMENT_DOMAIN>    共享 MOVE 管理域；-e 使用部署环境的认证网关
-      --request <REQUEST>                        保存或读取原入库请求
+      --request <REQUEST>                        保存或读取原入库请求，默认使用 intake-<UUID>.json
   -h, --help                                     Print help
+
+共享入库可用 TAPE_RS_ENDPOINT 和 TAPE_RS_MANAGEMENT_DOMAIN 配置认证网关与管理域。
 ```
 
 ## ltfsctl tape inspect-remove
@@ -1924,6 +1926,8 @@ Options:
           收回仍在共享 I/E 中的原交接代次
   -h, --help
           Print help
+
+共享 MOVE 可用 TAPE_RS_ENDPOINT 和 TAPE_RS_MANAGEMENT_DOMAIN 配置认证网关与管理域。首次请求须指定 -L。
 ```
 
 ## ltfsctl tape offline

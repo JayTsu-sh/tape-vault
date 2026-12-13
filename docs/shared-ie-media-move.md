@@ -171,7 +171,7 @@
 | 首次提交 move 归槽 | `ltfsctl tape move BARCODE -L homeslot` | 适用于驱动器归槽和共享 I/E 原交接收回；自动保存请求文件 |
 | 首次提交 intake（拟新增） | `ltfsctl tape intake BARCODE -l UUID` | 条码和目标库必填；由服务端查历史、选槽，不接受池或强制跨库参数 |
 | 查状态 | `ltfsctl -e NODE:7411 task show TASK_ID` | 当前 move 提交输出 requests 数组，取对应项的 task_id 查询。受理成功后继续查任务和实际设备位置 |
-| 客户端没收到提交回执 | 出库与归槽均用 `ltfsctl tape move --request FILE`（FILE 为首次执行时显示的路径）；intake 拟采用 `ltfsctl -e NODE:7411 tape intake --request intake.json` | 按原文件重新提交，同一操作 ID。恢复时省略条码和 -L，不能替换目的地 |
+| 客户端没收到提交回执 | 出库与归槽均用 `ltfsctl tape move --request FILE`（FILE 为首次执行时显示的路径）；入库用 `ltfsctl tape intake --request intake.json`，沿用原认证网关与管理域 | 按原文件重新提交，同一操作 ID。恢复时省略条码和 -L，不能替换目的地 |
 | 取消 | `ltfsctl -e NODE:7411 task cancel TASK_ID` | 排队时可取消；请求返回后查原任务。已发机械命令时保留原计划直至结果核实 |
 | 判断是否可取带 | 查询出库任务及对应共享槽交接状态（共享槽展示为拟新增） | 回执应同时显示逻辑库、条码、源和目标、已完成阶段、最后可信库存，以及是否等待取走；只看到 queued 或 running 时不可取带 |
 
