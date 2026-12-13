@@ -64,7 +64,7 @@ async fn assets(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<Asset
     };
     let mut slots = BTreeMap::new();
     let mut facts = BTreeMap::new();
-    for &address in layout.slots.keys() {
+    for &address in &layout.slots {
         let export = export_at_address(tr, serial, address).await?;
         let deposit = door::deposit_at(tr, serial, address).await?;
         let case = door::quarantine_case_at(tr, serial, address).await?;

@@ -214,12 +214,8 @@ async fn candidate(
     if layout.robot_only {
         return Err(CatalogError::Invalid("纯机械共享 I/E 仅允许原交接归槽"));
     }
-    if !layout
-        .slots
-        .get(&source)
-        .is_some_and(|slot| slot.permits(request.logical_library))
-    {
-        return Err(CatalogError::Invalid("I/E 槽与目标逻辑库授权不符"));
+    if !layout.slots.contains(&source) {
+        return Err(CatalogError::Invalid("放入位置不属于当前共享 I/E 区"));
     }
     let (generation, placement, identity) = if let Some(export) = request.handoff_generation {
         let record = export_at_address(tr, serial, source)

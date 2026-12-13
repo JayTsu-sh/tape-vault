@@ -296,19 +296,28 @@ impl Worker {
             .pending_inventory
             .as_ref()
             .expect("captured inventory");
-        tokio::time::timeout_at(
+        let published = tokio::time::timeout_at(
             self.inventory_deadline(permit, claim.round)?,
-            control.catalog.record_changer_inventory_sample(
+            control.catalog.publish_changer_inventory(
                 &control.serial,
                 control.route,
                 claim,
                 &sample.observation,
                 sample.element_placements.as_ref().map(|proof| &proof.slots),
+                self.shared_ie
+                    .as_ref()
+                    .map(SharedIeGatewayConfig::inventory_policy),
             ),
         )
         .await
-        .map_err(|_| unavailable("机械手库存发布回执超时"))?
-        .map_err(catalog)?;
+        .map_err(|_| unavailable("机械手库存发布回执超时"))?;
+        if published
+            .as_ref()
+            .is_err_and(|error| matches!(error.domain(), CatalogError::Invalid(_)))
+        {
+            active.pending_inventory = None;
+        }
+        published.map_err(catalog)?;
         active.pending_inventory = None;
         active.inventory_due = Instant::now() + INVENTORY_INTERVAL;
         Ok(())

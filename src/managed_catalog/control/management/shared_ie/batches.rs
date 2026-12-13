@@ -277,9 +277,7 @@ async fn resolve_move_source(
             };
         }
     }
-    let Some(layout) =
-        layout.filter(|layout| layout.slots.values().any(|slot| slot.permits(logical)))
-    else {
+    let Some(layout) = layout else {
         return Ok(Some(ResolvedSource::rejection(
             scope,
             "no_authorized_shared_slot",

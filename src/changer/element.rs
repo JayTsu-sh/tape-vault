@@ -39,6 +39,17 @@ pub struct ElementAddressMap {
     pub dt_count: u16,
 }
 
+impl ElementAddressMap {
+    pub(crate) fn shared_ie_addresses(&self) -> Option<std::collections::BTreeSet<u16>> {
+        if self.ie_count > 256 {
+            return None;
+        }
+        (0..self.ie_count)
+            .map(|offset| self.ie_start.checked_add(offset))
+            .collect()
+    }
+}
+
 /// 单个 Element 的状态
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ElementStatus {

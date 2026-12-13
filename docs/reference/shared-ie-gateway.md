@@ -1,6 +1,6 @@
 # 共享 I/E 认证网关对接契约
 
-> 所有共享 I/E 布局在介质确认到达 I/E 后释放存储源，保留条码和 I/E 交接。首次启用在整库交还窗口发布布局。开发阶段无双版本兼容、单独的路由升级命令或旧目录迁移。参见[动态归槽设计](../shared-ie-media-move.md)。
+> 所有共享 I/E 布局在介质确认到达 I/E 后释放存储源，保留条码和 I/E 交接。首次启用由在线盘点自动登记。开发阶段无双版本兼容、单独的路由升级命令或旧目录迁移。参见[动态归槽设计](../shared-ie-media-move.md)。
 
 一套 HA 集群可直接使用 `ltfsd` 内置的本机管理入口。需要分用户授权或第三方证据核验的部署可选择外部网关。两种模式均须显式启用，普通 TCP 接口不接收共享管理权限。
 
@@ -60,15 +60,15 @@ ltfsctl -e unix:/run/tape-rs/ie.sock -l SERIAL library shared-ie
 
 ## 选择布局的作业范围
 
-若现场能在布局生效的整个期间禁止人工开门、换带和其他系统搬带，管理员可在下方布局申请顶层显式写入 `"robot_only": true`。发布回执和物理库状态返回 `robot_only`。旧申请省略该字段时仍要求受控取放能力。能力缺失不会切换模式。切换和撤销沿用离线布局申请及原代次核验。
+启用可信 Unix 网关后，当前机械手执行者按完整地址表自动登记物理库的全部 I/E 槽。同一物理库下的所有逻辑库共享这些槽，无需逐槽配置、分配逻辑库名单或为首次共享交还整库。内置入口首次登记采用 `robot_only: true`，启用前必须确保全程禁止人工取放。外部入口默认受控。后续盘点不会切换已有模式。查询返回 `robot_only`、`layout_generation` 及带 `shared: true` 的槽记录。登记包含满槽和不可用槽，实际选槽还需核验方向、状态、预约和隔离情况。
 
 纯机械布局的共享槽只支持存储槽与共享 I/E 之间的原带往返。独立的驱动器归槽沿用原规则，仍禁止驱动器直出。使用 `tape move BARCODE -L ieslot` 暂存，再用 `tape move BARCODE -L homeslot` 收回。到位显示 `at_ie`，条码和 I/E 继续保留，原库保留一份回程容量。归槽复核原交接、最近地址、地址图、归属和空槽，归槽发令意图落库后原交接显示 `outcome_unconfirmed`，确认到位后释放。整库交还前须先收回所有暂存带。禁止取带、放带、人工入库及以门事件结清出库。
 
 该模式依赖唯一条码、单一执行系统和现场隔离。缺少控制器代次时，系统核对当前执行者、布局、真实库存和上次归槽记录，无法识别两次盘点之间未经系统的同码替换。若无法保证隔离，请使用受控布局。发现异常须停用搬带并核对现场，禁止清预约后重试。
 
-## 申请共享布局
+## 可选维护流程（切换作业模式或核验历史）
 
-物理库管理员使用 `POST /libraries/{serial}/admin/shared-ie/layout-intents?management_domain={uuid}` 保存待核验的原布局申请。授权操作 `configure_shared_ie` 需要整个物理库的管理权限。正文使用 JSON，`expected_generation` 填当前配置代次，首次配置填 `null`。`release` 绑定这次维护窗口的原整库交还 UUID。
+物理库管理员使用 `POST /libraries/{serial}/admin/shared-ie/layout-intents?management_domain={uuid}` 保存待核验的原布局申请。授权操作 `configure_shared_ie` 需要整个物理库的管理权限。正文使用 JSON，`expected_generation` 填当前配置代次，尚未自动登记时填 `null`。`release` 绑定这次维护窗口的原整库交还 UUID。
 
 ```json
 {
@@ -76,27 +76,17 @@ ltfsctl -e unix:/run/tape-rs/ie.sock -l SERIAL library shared-ie
   "operation": "550e8400-e29b-41d4-a716-446655440000",
   "release": "c6052296-956e-4581-a8e3-bcc6c19c1685",
   "expected_generation": null,
-  "slots": [
-    {
-      "address": 101,
-      "station": "front",
-      "logical_libraries": ["646f042a-5db8-4c97-a0df-1a01d943713c"]
-    }
-  ]
+  "robot_only": false
 }
 ```
 
-未启用逻辑库时，每个共享槽使用空的 `logical_libraries` 数组，历史清单的 `logical_library` 为 `null`，授权范围仅限原物理库。启用逻辑库后，每槽必须列出至少一个已登记的逻辑库 UUID。发布时在同一事务核对划分状态。
+地址全部取自受管设备。请求不接受 `slots`、`logical_libraries` 或 `exclusive_restore`。可选 `history_manifest` 沿用历史核验规则。未划分逻辑库时历史条目的 `logical_library` 为 `null`。
 
 成功返回 HTTP 202 和原 `operation`、`release`、`namespace` 及 `awaiting_offline_inventory` 状态。原操作者以同一参数重试取得同一受理回执。修改原参数、改投其他物理库或预期布局代次已改变时返回 409。受理保持当前生效布局，离线确认空槽和原交还后才能发布新布局。
 
 已完成原整库交还并停止各 LTFS 服务和外部设备访问后，使用 `ltfsd --apply-shared-ie-layout-offline SERIAL`，同时传入 `--handoff-namespace`、`--shared-ie-layout-operation`、`--shared-ie-layout-authorization` 和 `--confirm-layout-commands-drained`。该模式沿用离线交还的进程锁、同伴离线检查、FDB 配置及多库设备配置。授权配置文件沿用本页的网关 JSON 格式。离线命令在盘点前和提交前核对原操作者的当前权限。仅外部模式需要授权服务。
 
 离线模式读取完整设备库存，核对原地址布局、受影响槽位及设备预留。当前只接受可访问、已清空、进出方向均已确认的 I/E 槽。纯机械布局在重新授权后再读一次地址图和完整库存，要求两次一致。受控布局还要核对每个受影响槽的站锁可用状态和在位代次、完整的开门范围以及贯穿盘点和再次授权的门代次与库存代次。若无法取得证明，保留原申请和原布局，不触发锁站、开门或移动。发布在同一 FDB 事务保存布局、移除旧独占声明、保存原回执并提升活动路由格式版本。旧二进制会拒绝该版本。回放已发布的原申请查询原回执，仍会核对当前权限。真实设备上的受控取放还须通过独立的站锁、门事件及接管验收。
-
-## 恢复独占 I/E 槽
-
-未划分逻辑库的物理库移除地址时不传 `exclusive_restore`。已划分逻辑库的物理库从共享布局移除地址时，在原离线申请中加入 `exclusive_restore`，键为被移除的物理地址，值为恢复独占分配的逻辑库 UUID。映射须覆盖本次移除的全部槽。全部移除时传入空的 `slots`，新的布局代次仍作为后续配置的比较依据。共享授权、恢复独占索引和逻辑库修订号在同一事务提交。活动共享预约仍会阻止整库交还和布局切换。
 
 ## 认证批量 MOVE
 

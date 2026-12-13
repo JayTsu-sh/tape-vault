@@ -479,39 +479,42 @@ async fn gateway_scenario(robot_only: bool) {
 
     let operation = Uuid::new_v4();
     let release = Uuid::new_v4();
-    let submit = |target: &str, address: u16| {
-        let request = hyper::Request::post(format!(
-            "/libraries/{target}/admin/shared-ie/layout-intents?management_domain={domain}"
-        ))
-        .header("host", "localhost")
-        .header("content-type", "application/json")
-        .header(PRINCIPAL, operator.to_string())
-        .body(Full::new(Bytes::from(
-            json!({"version":1,"operation":operation,
-                "release":release,"expected_generation":null,"slots":[{"address":address,
-                    "station":"front","logical_libraries":[logical]}]})
-            .to_string(),
-        )))
-        .unwrap();
-        let listener = &listener;
-        async move { exchange(UnixStream::connect(listener).await.unwrap(), request).await }
-    };
-    decision.store(3, Ordering::SeqCst);
-    assert_eq!(submit(&serial, 102).await.0, StatusCode::FORBIDDEN);
-    decision.store(0, Ordering::SeqCst);
-    let (status, receipt) = submit(&serial, 101).await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(receipt["operation"], json!(operation));
-    assert_eq!(receipt["release"], json!(release));
-    assert_eq!(receipt["status"], "awaiting_offline_inventory");
-    assert_eq!(submit(&serial, 101).await, (StatusCode::ACCEPTED, receipt));
-    assert_eq!(submit(&serial, 102).await.0, StatusCode::CONFLICT);
-    assert_eq!(submit(&other_serial, 101).await.0, StatusCode::CONFLICT);
-    let (_, after_intent) = query_gateway(&listener, &serial, domain, &[operator]).await;
-    assert_eq!(after_intent["layout_generation"], Value::Null);
-    assert_eq!(after_intent["slots"], json!([]));
-    assert_eq!(requests.load(Ordering::SeqCst), 16);
-
+    if !robot_only {
+        let submit = |target: &str, mechanical: bool| {
+            let request = hyper::Request::post(format!(
+                "/libraries/{target}/admin/shared-ie/layout-intents?management_domain={domain}"
+            ))
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .header(PRINCIPAL, operator.to_string())
+            .body(Full::new(Bytes::from(
+                json!({"version":1,"operation":operation,
+                "release":release,"expected_generation":null,"robot_only":mechanical})
+                .to_string(),
+            )))
+            .unwrap();
+            let listener = &listener;
+            async move { exchange(UnixStream::connect(listener).await.unwrap(), request).await }
+        };
+        decision.store(3, Ordering::SeqCst);
+        assert_eq!(submit(&serial, true).await.0, StatusCode::FORBIDDEN);
+        decision.store(0, Ordering::SeqCst);
+        let (status, receipt) = submit(&serial, false).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(receipt["operation"], json!(operation));
+        assert_eq!(receipt["release"], json!(release));
+        assert_eq!(receipt["status"], "awaiting_offline_inventory");
+        assert_eq!(
+            submit(&serial, false).await,
+            (StatusCode::ACCEPTED, receipt)
+        );
+        assert_eq!(submit(&serial, true).await.0, StatusCode::CONFLICT);
+        assert_eq!(submit(&other_serial, false).await.0, StatusCode::CONFLICT);
+        let (_, after_intent) = query_gateway(&listener, &serial, domain, &[operator]).await;
+        assert_eq!(after_intent["layout_generation"], Value::Null);
+        assert_eq!(after_intent["slots"], json!([]));
+        assert_eq!(requests.load(Ordering::SeqCst), 16);
+    }
     sim.enable_changer_pr();
     let provider = OfflineDevices {
         basic: false,
@@ -520,12 +523,14 @@ async fn gateway_scenario(robot_only: bool) {
         revoke_on_open: None,
     };
     let namespace = route.route.namespace;
-    let apply = || {
-        executor::apply_shared_ie_layout_offline(
-            &catalog, &serial, namespace, operation, &config, &provider,
-        )
-    };
-    assert!(apply().await.is_err());
+    if !robot_only {
+        let apply = || {
+            executor::apply_shared_ie_layout_offline(
+                &catalog, &serial, namespace, operation, &config, &provider,
+            )
+        };
+        assert!(apply().await.is_err());
+    }
     let claim = DeviceClaim {
         node: 2,
         round: route.initial_owner_epoch + 1,
@@ -567,174 +572,133 @@ async fn gateway_scenario(robot_only: bool) {
     .unwrap();
     assert_eq!(activated["status"], "enabled", "{activated}");
 
-    sim.set_ie_station_open(true).unwrap();
-    sim.insert_into_ie(SimCartridge::blank("T00001L8", 1 << 20), 0)
-        .unwrap();
-    sim.set_ie_station_open(false).unwrap();
-    assert!(apply().await.unwrap_err().to_string().contains("空槽"));
-    sim.set_ie_station_open(true).unwrap();
-    sim.remove_from_ie(0).unwrap();
-    sim.set_ie_station_open(false).unwrap();
-    decision.store(1, Ordering::SeqCst);
-    assert!(apply().await.is_err());
-    decision.store(0, Ordering::SeqCst);
-    let revoked = OfflineDevices {
-        revoke_on_open: Some(&decision),
-        ..provider
-    };
-    assert!(
-        executor::apply_shared_ie_layout_offline(
-            &catalog, &serial, namespace, operation, &config, &revoked,
-        )
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("授权")
-    );
-    decision.store(0, Ordering::SeqCst);
-    let resized = SimLibrary::new(1, 4, 2);
-    resized.enable_changer_pr();
-    let wrong_layout = OfflineDevices {
-        library: &resized,
-        ..provider
-    };
-    assert!(
+    let reenable = Uuid::new_v4();
+    if !robot_only {
+        let apply = || {
+            executor::apply_shared_ie_layout_offline(
+                &catalog, &serial, namespace, operation, &config, &provider,
+            )
+        };
+        sim.set_ie_station_open(true).unwrap();
+        sim.insert_into_ie(SimCartridge::blank("T00001L8", 1 << 20), 0)
+            .unwrap();
+        sim.set_ie_station_open(false).unwrap();
+        assert!(apply().await.unwrap_err().to_string().contains("空槽"));
+        sim.set_ie_station_open(true).unwrap();
+        sim.remove_from_ie(0).unwrap();
+        sim.set_ie_station_open(false).unwrap();
+        decision.store(1, Ordering::SeqCst);
+        assert!(apply().await.is_err());
+        decision.store(0, Ordering::SeqCst);
+        let revoked = OfflineDevices {
+            revoke_on_open: Some(&decision),
+            ..provider
+        };
+        assert!(
+            executor::apply_shared_ie_layout_offline(
+                &catalog, &serial, namespace, operation, &config, &revoked,
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("授权")
+        );
+        decision.store(0, Ordering::SeqCst);
+        let resized = SimLibrary::new(1, 4, 2);
+        resized.enable_changer_pr();
+        let wrong_layout = OfflineDevices {
+            library: &resized,
+            ..provider
+        };
+        assert!(
+            executor::apply_shared_ie_layout_offline(
+                &catalog,
+                &serial,
+                namespace,
+                operation,
+                &config,
+                &wrong_layout,
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("原始布局")
+        );
+        sim.set_ie_station_open(true).unwrap();
+        assert!(apply().await.unwrap_err().to_string().contains("可访问"));
+        sim.set_ie_station_open(false).unwrap();
+        let other_lock = sim.lock_ie_station().unwrap();
+        assert!(apply().await.unwrap_err().to_string().contains("站锁"));
+        drop(other_lock);
+        // The same empty slots after authorization do not prove continuity.
+        door_on_check.store(requests.load(Ordering::SeqCst) + 2, Ordering::SeqCst);
+        assert!(
+            apply()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("站门范围或代次")
+        );
+        let (_, before_apply) = query_gateway(&listener, &serial, domain, &[operator]).await;
+        assert_eq!(before_apply["layout_generation"], Value::Null);
+        assert_eq!(
+            catalog
+                .logical_library_view(&serial, route, Some("default"))
+                .await
+                .unwrap()
+                .unwrap()["logical_library"]["resources"]["ie_slots"],
+            json!([101])
+        );
+
+        let applied = apply().await.unwrap();
+        assert_eq!(applied["status"], "applied");
+        assert_eq!(applied["layout_generation"], json!(operation));
+        assert_eq!(apply().await.unwrap(), applied);
+        let (_, active) = query_gateway(&listener, &serial, domain, &[operator]).await;
+        assert_eq!(active["layout_generation"], json!(operation));
+        assert_eq!(active["slots"][0]["shared"], true);
+        let default = catalog
+            .logical_library_view(&serial, route, Some("default"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            default["logical_library"]["resources"]["ie_slots"],
+            json!([])
+        );
+        assert_eq!(default["logical_library"]["revision"], 2);
+        let layout_request = |operation: Uuid, expected: Uuid| {
+            let intent = json!({"version":1,"operation":operation,"release":release,
+        "expected_generation":expected,"history_manifest":[]});
+            let request = hyper::Request::post(format!(
+                "/libraries/{serial}/admin/shared-ie/layout-intents?management_domain={domain}"
+            ))
+            .header("host", "localhost")
+            .header(PRINCIPAL, operator.to_string())
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(intent.to_string())))
+            .unwrap();
+            let listener = &listener;
+            async move { exchange(UnixStream::connect(listener).await.unwrap(), request).await }
+        };
+        assert_eq!(
+            layout_request(reenable, operation).await.0,
+            StatusCode::ACCEPTED
+        );
         executor::apply_shared_ie_layout_offline(
             &catalog,
             &serial,
             namespace,
-            operation,
-            &config,
-            &wrong_layout,
-        )
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("原始布局")
-    );
-    sim.set_ie_station_open(true).unwrap();
-    assert!(apply().await.unwrap_err().to_string().contains("可访问"));
-    sim.set_ie_station_open(false).unwrap();
-    let other_lock = sim.lock_ie_station().unwrap();
-    assert!(apply().await.unwrap_err().to_string().contains("站锁"));
-    drop(other_lock);
-    // The same empty slots after authorization do not prove continuity.
-    door_on_check.store(requests.load(Ordering::SeqCst) + 2, Ordering::SeqCst);
-    assert!(
-        apply()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("站门范围或代次")
-    );
-    let (_, before_apply) = query_gateway(&listener, &serial, domain, &[operator]).await;
-    assert_eq!(before_apply["layout_generation"], Value::Null);
-    assert_eq!(
-        catalog
-            .logical_library_view(&serial, route, Some("default"))
-            .await
-            .unwrap()
-            .unwrap()["logical_library"]["resources"]["ie_slots"],
-        json!([101])
-    );
-
-    let applied = apply().await.unwrap();
-    assert_eq!(applied["status"], "applied");
-    assert_eq!(applied["layout_generation"], json!(operation));
-    assert_eq!(apply().await.unwrap(), applied);
-    let (_, active) = query_gateway(&listener, &serial, domain, &[operator]).await;
-    assert_eq!(active["layout_generation"], json!(operation));
-    assert_eq!(active["slots"][0]["logical_libraries"], json!([logical]));
-    let default = catalog
-        .logical_library_view(&serial, route, Some("default"))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        default["logical_library"]["resources"]["ie_slots"],
-        json!([])
-    );
-    assert_eq!(default["logical_library"]["revision"], 2);
-    let layout_request = |operation: Uuid, expected: Uuid, slots: Value, restore: Value| {
-        let mut intent = json!({"version":1,"operation":operation,"release":release,
-            "expected_generation":expected,"slots":slots,"exclusive_restore":restore});
-        if intent["slots"]
-            .as_array()
-            .is_some_and(|slots| !slots.is_empty())
-        {
-            if robot_only {
-                intent["robot_only"] = json!(true);
-            } else {
-                intent["history_manifest"] = json!([]);
-            }
-        }
-        let request = hyper::Request::post(format!(
-            "/libraries/{serial}/admin/shared-ie/layout-intents?management_domain={domain}"
-        ))
-        .header("host", "localhost")
-        .header(PRINCIPAL, operator.to_string())
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(intent.to_string())))
-        .unwrap();
-        let listener = &listener;
-        async move { exchange(UnixStream::connect(listener).await.unwrap(), request).await }
-    };
-    let rollback = Uuid::new_v4();
-    assert_eq!(
-        layout_request(rollback, operation, json!([]), json!({"102":logical}))
-            .await
-            .0,
-        StatusCode::CONFLICT,
-    );
-    assert_eq!(
-        layout_request(rollback, operation, json!([]), json!({"101":logical}))
-            .await
-            .0,
-        StatusCode::ACCEPTED,
-    );
-    let restored = executor::apply_shared_ie_layout_offline(
-        &catalog, &serial, namespace, rollback, &config, &provider,
-    )
-    .await
-    .unwrap();
-    assert_eq!(restored["layout_generation"], json!(rollback));
-    let restored_view = catalog
-        .logical_library_view(&serial, route, Some("default"))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        restored_view["logical_library"]["resources"]["ie_slots"],
-        json!([101])
-    );
-    let (_, inactive) = query_gateway(&listener, &serial, domain, &[operator]).await;
-    assert_eq!(inactive["slots"], json!([]));
-    let reenable = Uuid::new_v4();
-    assert_eq!(
-        layout_request(
             reenable,
-            rollback,
-            json!([{"address":101,"station":"front","logical_libraries":[logical]}]),
-            json!({})
+            &config,
+            &OfflineDevices {
+                basic: robot_only,
+                ..provider
+            },
         )
         .await
-        .0,
-        StatusCode::ACCEPTED,
-    );
-    executor::apply_shared_ie_layout_offline(
-        &catalog,
-        &serial,
-        namespace,
-        reenable,
-        &config,
-        &OfflineDevices {
-            basic: robot_only,
-            ..provider
-        },
-    )
-    .await
-    .unwrap();
-
+        .unwrap();
+    }
     let control = executor::DeviceCatalog {
         catalog: catalog.clone(),
         serial: serial.clone(),
@@ -811,18 +775,30 @@ async fn gateway_scenario(robot_only: bool) {
     let publish = || async {
         let sample = capture();
         catalog
-            .record_changer_inventory_sample(
+            .publish_changer_inventory(
                 &serial,
                 route,
                 changer_claim,
                 &sample.observation,
                 sample.element_placements.as_ref().map(|proof| &proof.slots),
+                Some((domain, robot_only)),
             )
             .await
             .unwrap();
     };
     publish().await;
     let (_, evidence) = query_gateway(&listener, &serial, domain, &[operator]).await;
+    assert_eq!(evidence["slots"][0]["address"], 101);
+    assert_eq!(evidence["robot_only"], robot_only);
+    assert_eq!(capture().observation["deposit_slots"], json!([101]));
+    assert_eq!(
+        catalog
+            .logical_library_view(&serial, route, Some("default"))
+            .await
+            .unwrap()
+            .unwrap()["logical_library"]["resources"]["ie_slots"],
+        json!([])
+    );
     assert_eq!(evidence["evidence"]["inventory"], "current");
     assert_eq!(evidence["evidence"]["placement_sample"], true);
     assert_eq!(evidence["evidence"]["round"], changer_claim.round);

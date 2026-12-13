@@ -93,6 +93,18 @@ fn coverage_key(serial: &str) -> Vec<u8> {
     physical_key(serial, b'F', &[])
 }
 
+pub(in crate::managed_catalog) async fn require_no_direct_history(
+    tr: &Transaction,
+    serial: &str,
+) -> Result<()> {
+    if requests::prefix_has_rows(tr, &physical_key(serial, b'H', &[])).await? {
+        return Err(CatalogError::Invalid(
+            "物理库仍有直接归属的共享 I/E 历史，须先核对归属再启用逻辑库",
+        ));
+    }
+    Ok(())
+}
+
 fn barcode_key(serial: &str, barcode: &str) -> Vec<u8> {
     physical_key(serial, b'H', barcode.as_bytes())
 }

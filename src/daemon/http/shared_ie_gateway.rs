@@ -128,6 +128,10 @@ impl SharedIeGatewayConfig {
         Ok((config, endpoint))
     }
 
+    pub(crate) fn inventory_policy(&self) -> (Uuid, bool) {
+        (self.management_domain, self.local_root.is_some())
+    }
+
     pub(crate) fn management_domain(&self) -> Uuid {
         self.management_domain
     }

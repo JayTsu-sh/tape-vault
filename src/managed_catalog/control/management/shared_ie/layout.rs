@@ -10,19 +10,8 @@ pub(crate) struct SharedIeLayoutIntent {
     operation: Uuid,
     release: Uuid,
     expected_generation: Option<Uuid>,
-    slots: Vec<LayoutSlot>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    exclusive_restore: BTreeMap<u16, Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     history_manifest: Option<Vec<history::HistoryEntry>>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-struct LayoutSlot {
-    address: u16,
-    station: String,
-    logical_libraries: Vec<Uuid>,
 }
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
@@ -35,7 +24,6 @@ struct IntentRecord {
 
 pub(crate) struct SharedIeLayoutApplication {
     original: IntentRecord,
-    pub(crate) addresses: BTreeSet<u16>,
     pub(crate) receipt: Option<Value>,
 }
 
@@ -97,25 +85,6 @@ async fn layout_for_application(
     if current.as_ref().map(|layout| layout.generation) != intent.expected_generation {
         return Err(CatalogError::Invalid("共享 I/E 布局代次已改变"));
     }
-    let removed = current
-        .iter()
-        .flat_map(|layout| layout.slots.keys().copied())
-        .filter(|address| {
-            current
-                .as_ref()
-                .is_some_and(|layout| !layout.slots[address].libraries.is_empty())
-        })
-        .filter(|address| !intent.slots.iter().any(|slot| slot.address == *address))
-        .collect::<BTreeSet<_>>();
-    if !removed
-        .iter()
-        .copied()
-        .eq(intent.exclusive_restore.keys().copied())
-    {
-        return Err(CatalogError::Invalid(
-            "撤出共享布局的槽必须指定原子独占恢复范围",
-        ));
-    }
     Ok(current)
 }
 
@@ -125,11 +94,6 @@ impl SharedIeLayoutIntent {
             || self.operation.is_nil()
             || self.release.is_nil()
             || self.release == self.operation
-            || self.exclusive_restore.len() > 256
-            || self.exclusive_restore.values().any(Uuid::is_nil)
-            || self.slots.is_empty()
-                && self.exclusive_restore.is_empty()
-                && self.expected_generation.is_none()
             || self
                 .expected_generation
                 .is_some_and(|id| id.is_nil() || id == self.operation)
@@ -139,47 +103,77 @@ impl SharedIeLayoutIntent {
         if let Some(history) = &mut self.history_manifest {
             history::normalize_manifest(history)?;
         }
-        self.slots.sort_unstable_by_key(|slot| slot.address);
-        for slot in &mut self.slots {
-            slot.logical_libraries.sort_unstable();
-            if slot
-                .logical_libraries
-                .windows(2)
-                .any(|pair| pair[0] == pair[1])
-            {
-                return Err(CatalogError::Invalid("共享 I/E 逻辑带库重复"));
-            }
-        }
-        if self
-            .slots
-            .windows(2)
-            .any(|pair| pair[0].address == pair[1].address)
-            || !self.layout().valid()
-        {
-            return Err(CatalogError::Invalid("共享 I/E 布局请求无效"));
-        }
         Ok(())
     }
+}
 
-    fn layout(&self) -> SharedIeLayout {
-        SharedIeLayout {
-            generation: self.operation,
-            robot_only: self.robot_only,
-            slots: self
-                .slots
-                .iter()
-                .map(|slot| {
-                    (
-                        slot.address,
-                        SharedIeSlot {
-                            station: slot.station.clone(),
-                            libraries: slot.logical_libraries.iter().copied().collect(),
-                        },
-                    )
-                })
-                .collect(),
-        }
+async fn install(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    geometry: &Value,
+    layout: &SharedIeLayout,
+) -> Result<()> {
+    if !layout.valid() {
+        return Err(CatalogError::Invalid("共享 I/E 地址范围无效"));
     }
+    logical_libraries::require_shared_ie_original_layout(tr, ns, serial, geometry).await?;
+    logical_libraries::transfer_ie_slots_to_shared(tr, ns, serial, layout.slots.iter().copied())
+        .await?;
+    routing::mark_shared_ie_route(tr, serial).await?;
+    write(tr, &physical_key(serial, b'l', &[]), layout)
+}
+
+// Only the current changer may install the initial physical range. Repeated
+// samples never change the mode, generation or reservations of a live station.
+pub(in crate::managed_catalog) async fn discover_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    geometry: &Value,
+    domain: Uuid,
+    robot_only: bool,
+    generation: Uuid,
+) -> Result<()> {
+    require_management_domain(tr, domain).await?;
+    let map: ElementAddressMap = serde_json::from_value(geometry["move_map"].clone())
+        .map_err(|_| CatalogError::Incomplete)?;
+    let slots = map
+        .shared_ie_addresses()
+        .ok_or(CatalogError::Invalid("共享 I/E 地址范围无效"))?;
+    if let Some(layout) = layout_at(tr, serial).await? {
+        if layout.slots != slots {
+            return Err(CatalogError::Invalid("共享 I/E 地址变化，须核验原布局"));
+        }
+        return Ok(());
+    }
+    if slots.is_empty() || moves::pending_at(tr, ns, serial).await?.is_some() {
+        return Ok(());
+    }
+    if let Err(error) = handoff::drive::require_admitting(tr, ns, serial).await {
+        return match error.domain() {
+            CatalogError::OwnerFenced => Ok(()),
+            _ => Err(error),
+        };
+    }
+    if let Err(error) = native_device::require_library_available(tr, ns, serial).await {
+        return match error.domain() {
+            CatalogError::PoolBusy => Ok(()),
+            _ => Err(error),
+        };
+    }
+    install(
+        tr,
+        ns,
+        serial,
+        geometry,
+        &SharedIeLayout {
+            generation,
+            robot_only,
+            slots,
+        },
+    )
+    .await
 }
 
 impl ManagedCatalog {
@@ -247,18 +241,10 @@ impl ManagedCatalog {
         let namespace = routing::require_drive_ha_namespace(&tr, serial, route).await?;
         let original = original_intent(&tr, serial, namespace, operation).await?;
         let receipt = read(&tr, &physical_key(serial, b'k', operation.as_bytes())).await?;
-        let mut addresses = BTreeSet::new();
         if receipt.is_none() {
-            if let Some(current) = layout_for_application(&tr, serial, &original.request).await? {
-                addresses.extend(current.slots.into_keys());
-            }
-            addresses.extend(original.request.slots.iter().map(|slot| slot.address));
+            layout_for_application(&tr, serial, &original.request).await?;
         }
-        Ok(SharedIeLayoutApplication {
-            original,
-            addresses,
-            receipt,
-        })
+        Ok(SharedIeLayoutApplication { original, receipt })
     }
 
     pub(crate) async fn publish_shared_ie_layout(
@@ -269,9 +255,6 @@ impl ManagedCatalog {
         proof: &OfflineSharedIeInventory,
     ) -> Result<Value> {
         let release = proof.release();
-        if proof.addresses() != &application.addresses {
-            return Err(CatalogError::Incomplete);
-        }
         let serial = release.library_serial.as_str();
         let intent = &application.original.request;
         self.db.run(|tr, _| async move {
@@ -291,7 +274,7 @@ impl ManagedCatalog {
                     return Err(CatalogError::OwnerFenced);
                 }
                 if let Some(previous)=layout_for_application(&tr, serial, intent).await? {
-                    for address in previous.slots.keys() {
+                    for address in &previous.slots {
                         if door::quarantine_case_at(&tr,serial,*address).await?.is_some() {return Err(CatalogError::PoolBusy);}
                     }
                 }
@@ -301,23 +284,11 @@ impl ManagedCatalog {
                 {
                     return Err(CatalogError::PoolBusy);
                 }
-                logical_libraries::require_shared_ie_original_layout(&tr, ns, serial, proof.geometry()).await?;
-                let layout = intent.layout();
-                let partitioned=logical_libraries::logical_business_enabled_at(&tr,serial).await?;
-                if layout.slots.values().any(|slot|slot.libraries.is_empty()==partitioned) || !partitioned && !intent.exclusive_restore.is_empty() {
-                    return Err(CatalogError::Invalid("共享槽的逻辑库授权与物理库划分状态不符"));
-                }
-                let libraries: BTreeSet<_> = layout.slots.values().flat_map(|slot| slot.libraries.iter().copied()).collect();
-                for library in libraries {
-                    logical_libraries::require_library_at(&tr, ns, serial, library).await?;
-                }
-                logical_libraries::transfer_ie_slots_to_shared(&tr, ns, serial, layout.slots.keys().copied()).await?;
-                logical_libraries::restore_exclusive_ie_slots(&tr, ns, serial, &intent.exclusive_restore).await?;
+                let layout = SharedIeLayout{generation:intent.operation, robot_only:intent.robot_only, slots:proof.addresses().clone()};
+                install(&tr,ns,serial,proof.geometry(),&layout).await?;
                 if let Some(entries) = &intent.history_manifest {
                     history::publish_coverage(&tr, ns, serial, intent.operation, proof, entries).await?;
                 }
-                routing::mark_shared_ie_route(&tr, serial).await?;
-                write(&tr, &physical_key(serial, b'l', &[]), &layout)?;
                 let receipt = json!({"version":1,"management_domain":domain,"library_serial":serial,
                     "namespace":ns,"operation":intent.operation,"release":intent.release,
                     "layout_generation":layout.generation,"robot_only":layout.robot_only,"status":"applied"});

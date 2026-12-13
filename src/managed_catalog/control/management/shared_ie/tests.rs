@@ -38,22 +38,7 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
     let layout = SharedIeLayout {
         robot_only: false,
         generation: Uuid::new_v4(),
-        slots: BTreeMap::from([
-            (
-                IE_START,
-                SharedIeSlot {
-                    station: "station".into(),
-                    libraries: BTreeSet::from([a, b]),
-                },
-            ),
-            (
-                IE_START + 1,
-                SharedIeSlot {
-                    station: "station".into(),
-                    libraries: BTreeSet::from([a, b]),
-                },
-            ),
-        ]),
+        slots: BTreeSet::from([IE_START, IE_START + 1]),
     };
     let setup = catalog.db.create_trx().unwrap();
     install_layout_at(&setup, &serial, &layout).await.unwrap();
@@ -402,47 +387,8 @@ async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
-    let serial = format!("DIRECT-{}", Uuid::new_v4());
-    let domain = Uuid::new_v4();
     let principal = Uuid::new_v4();
-    let challenge = Uuid::new_v4();
-    let barriers:Vec<_>=(1..=3).map(|node|json!({"version":1,"library_serial":serial,
-            "challenge":challenge,"node_id":node,"term":7,"leader":2,"role":if node==2 {"Leader"} else {"Follower"},
-            "members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,
-            "applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,
-            "catalog_empty":true,"devices":[serial,"SIMDRV0000"]})).collect();
-    let proof =
-        crate::managed_catalog::verify_native_barriers(&serial, challenge, &barriers).unwrap();
-    let ns = Uuid::new_v4();
-    let route = catalog
-        .initialize_native_drive_library(ns, &proof)
-        .await
-        .unwrap();
-    catalog
-        .bind_shared_ie_management_domain(domain)
-        .await
-        .unwrap();
-    let claim = DeviceClaim {
-        node: 1,
-        round: 100,
-    };
-    catalog
-        .begin_recall_changer(
-            &serial,
-            route,
-            claim,
-            &crate::scsi::reservation::PrStatus {
-                generation: 0,
-                keys: vec![],
-                holder: None,
-            },
-        )
-        .await
-        .unwrap();
-    catalog
-        .confirm_recall_changer(&serial, route, claim)
-        .await
-        .unwrap();
+    let (serial, domain, ns, route, claim) = new_physical_library(&catalog).await;
     let library = SimLibrary::new(1, 1, 1);
     let device = library.changer_as(1);
     let mut changer = MediumChanger::new(&device);
@@ -450,13 +396,7 @@ async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
     let layout = SharedIeLayout {
         robot_only: false,
         generation: Uuid::new_v4(),
-        slots: BTreeMap::from([(
-            IE_START,
-            SharedIeSlot {
-                station: "front".into(),
-                libraries: BTreeSet::new(),
-            },
-        )]),
+        slots: BTreeSet::from([IE_START]),
     };
     let tr = catalog.db.create_trx().unwrap();
     install_layout_at(&tr, &serial, &layout).await.unwrap();
@@ -480,6 +420,11 @@ async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
     history::record_first_intake(&tr, ns, &serial, None, Uuid::new_v4(), &history_plan)
         .await
         .unwrap();
+    assert!(
+        history::require_no_direct_history(&tr, &serial)
+            .await
+            .is_err()
+    );
     let mut departure = history_plan.clone();
     std::mem::swap(&mut departure.source, &mut departure.destination);
     let export = SharedExport {
@@ -674,5 +619,144 @@ impl ManagedCatalog {
                 .0,
             1001
         );
+    }
+}
+
+async fn new_physical_library(
+    catalog: &ManagedCatalog,
+) -> (String, Uuid, Uuid, ActiveLibraryRoute, DeviceClaim) {
+    let serial = format!("DIRECT-{}", Uuid::new_v4());
+    let domain = Uuid::new_v4();
+    let challenge = Uuid::new_v4();
+    let barriers:Vec<_>=(1..=3).map(|node|json!({"version":1,"library_serial":serial,
+            "challenge":challenge,"node_id":node,"term":7,"leader":2,"role":if node==2 {"Leader"} else {"Follower"},
+            "members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,
+            "applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,
+            "catalog_empty":true,"devices":[serial,"SIMDRV0000"]})).collect();
+    let proof =
+        crate::managed_catalog::verify_native_barriers(&serial, challenge, &barriers).unwrap();
+    let ns = Uuid::new_v4();
+    let route = catalog
+        .initialize_native_drive_library(ns, &proof)
+        .await
+        .unwrap();
+    catalog
+        .bind_shared_ie_management_domain(domain)
+        .await
+        .unwrap();
+    let claim = DeviceClaim {
+        node: 1,
+        round: 100,
+    };
+    catalog
+        .begin_recall_changer(
+            &serial,
+            route,
+            claim,
+            &crate::scsi::reservation::PrStatus {
+                generation: 0,
+                keys: vec![],
+                holder: None,
+            },
+        )
+        .await
+        .unwrap();
+    catalog
+        .confirm_recall_changer(&serial, route, claim)
+        .await
+        .unwrap();
+    (serial, domain, ns, route, claim)
+}
+
+#[tokio::test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER，仅使用 SimLibrary"]
+async fn automatic_ie_discovery_is_atomic_and_skips_ineligible_deposit_slots() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, domain, ns, route, claim) = new_physical_library(&catalog).await;
+    let library = SimLibrary::new(1, 2, 2);
+    let device = library.changer_as(1);
+    let map = MediumChanger::new(&device)
+        .load_address_map()
+        .unwrap()
+        .clone();
+    let sample = json!({"num_of_slots":2,"num_of_ieslots":2,"scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER",
+        "scsi_firmware_revision":"0001","library_serial":serial,"owner":claim.node,"round":claim.round,
+        "observed_at":crate::ltfs::label::ltfs_time_now(),"deposit_slots":[IE_START+1],
+        "slot_layout":{"storage_start":map.storage_start,"ie_start":map.ie_start},"move_map":map,
+        "volumes":[],"drives":[{"serial":"SIMDRV0000","address":map.dt_start,"barcode":null}]});
+    let publish = |robot| {
+        catalog.publish_changer_inventory(
+            &serial,
+            route,
+            claim,
+            &sample,
+            None,
+            Some((domain, robot)),
+        )
+    };
+    // A damaged owner index causes an error after the index clear was staged.
+    let key = logical_libraries::test_ie_index(ns, &serial, IE_START);
+    let owner = Uuid::new_v4();
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&key, owner.as_bytes());
+    tr.commit().await.unwrap();
+    assert!(publish(false).await.is_err());
+    let tr = catalog.db.create_trx().unwrap();
+    assert_eq!(
+        tr.get(&key, false).await.unwrap().as_deref(),
+        Some(owner.as_bytes().as_slice())
+    );
+    assert!(layout_at(&tr, &serial).await.unwrap().is_none());
+    tr.clear(&key);
+    tr.commit().await.unwrap();
+    publish(false).await.unwrap();
+    let first = catalog
+        .shared_ie_physical_view(&serial, route, domain)
+        .await
+        .unwrap();
+    assert_eq!(first["slots"].as_array().unwrap().len(), 2);
+    publish(true).await.unwrap();
+    let second = catalog
+        .shared_ie_physical_view(&serial, route, domain)
+        .await
+        .unwrap();
+    assert_eq!(first["layout_generation"], second["layout_generation"]);
+    assert_eq!(second["robot_only"], false);
+    let task = catalog
+        .door_request_preview(
+            domain,
+            &serial,
+            route,
+            Uuid::new_v4(),
+            &DoorRequest {
+                request_id: Uuid::new_v4(),
+                export: None,
+                handoff_generation: None,
+                case: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(task.target, IE_START + 1);
+    assert_eq!(task.scope.ie_slots, vec![IE_START, IE_START + 1]);
+}
+
+#[test]
+fn maintenance_does_not_accept_manual_ie_assignments() {
+    let intent = json!({"version":1,"operation":Uuid::new_v4(),"release":Uuid::new_v4(),"expected_generation":null});
+    serde_json::from_value::<SharedIeLayoutIntent>(intent.clone())
+        .unwrap()
+        .normalize()
+        .unwrap();
+    for field in ["slots", "logical_libraries", "exclusive_restore"] {
+        let mut manual = intent.clone();
+        manual[field] = if field == "exclusive_restore" {
+            json!({})
+        } else {
+            json!([])
+        };
+        assert!(serde_json::from_value::<SharedIeLayoutIntent>(manual).is_err());
     }
 }

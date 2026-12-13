@@ -88,6 +88,17 @@ pub(in crate::daemon) fn capture_changer(
     if !unavailable.is_empty() {
         observation["unavailable_storage"] = json!(unavailable);
     }
+    let deposit_slots: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row.element_type == ElementType::ImportExport
+                && !row.full
+                && row.import_enabled == Some(true)
+                && changer_snapshot::Snapshot::enabled(row, true).is_ok()
+        })
+        .map(|row| row.address)
+        .collect();
+    observation["deposit_slots"] = json!(deposit_slots);
     let element_placements = inventory_revision.and_then(|inventory_revision| {
         let media = rows
             .iter()

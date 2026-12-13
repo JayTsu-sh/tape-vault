@@ -129,6 +129,8 @@ fn element_sample_key(ns: Uuid, serial: &str) -> Vec<u8> {
 struct ElementSample {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     unavailable_storage: BTreeSet<u16>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    deposit_slots: BTreeSet<u16>,
     observed_at: String,
     map: crate::changer::element::ElementAddressMap,
     drive_media: BTreeMap<u16, Uuid>,
@@ -335,14 +337,16 @@ fn input(serial: &str, owner: u64, value: &Value) -> Result<Observation> {
         {
             return Err(CatalogError::Invalid("带库库存搬带布局无效"));
         }
-        if let Some(blocked) = value.get("unavailable_storage") {
-            if !blocked
-                .as_array()
-                .is_some_and(|items| items.iter().all(|v| number(v, u16::MAX.into())))
-            {
-                return Err(CatalogError::Invalid("不可用存储槽清单无效"));
+        for field in ["unavailable_storage", "deposit_slots"] {
+            if let Some(addresses) = value.get(field) {
+                if !addresses
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(|v| number(v, u16::MAX.into())))
+                {
+                    return Err(CatalogError::Invalid("库存槽位能力清单无效"));
+                }
+                names.push(field);
             }
-            names.push("unavailable_storage");
         }
         names.push("move_map");
     }
@@ -403,14 +407,12 @@ fn input(serial: &str, owner: u64, value: &Value) -> Result<Observation> {
     // Keep the inventory/event encoding readable by existing owners. The
     // sample-only evidence is published in its own key in the same transaction.
     let mut inventory = value.clone();
-    inventory
-        .as_object_mut()
-        .expect("validated inventory")
-        .remove("move_map");
-    inventory
-        .as_object_mut()
-        .unwrap()
-        .remove("unavailable_storage");
+    for field in ["move_map", "unavailable_storage", "deposit_slots"] {
+        inventory
+            .as_object_mut()
+            .expect("validated inventory")
+            .remove(field);
+    }
     for volume in inventory["volumes"]
         .as_array_mut()
         .expect("validated volumes")
@@ -676,6 +678,10 @@ pub(super) fn write_element_placements_at(
                 .collect()
         };
         let sample = ElementSample {
+            deposit_slots: value
+                .get("deposit_slots")
+                .map(|v| serde_json::from_value(v.clone()).expect("validated deposit slots"))
+                .unwrap_or_default(),
             unavailable_storage: value
                 .get("unavailable_storage")
                 .map(|v| serde_json::from_value(v.clone()).expect("validated storage addresses"))
@@ -1077,6 +1083,7 @@ pub(super) async fn inbound_inventory_at(
 pub(super) struct IeInventory {
     pub(super) map: Option<crate::changer::element::ElementAddressMap>,
     pub(super) unavailable_storage: BTreeSet<u16>,
+    pub(super) deposit_slots: BTreeSet<u16>,
     pub(super) claim: DeviceClaim,
     pub(super) observed_at: String,
     pub(super) slots: BTreeMap<u16, Option<String>>,
@@ -1110,6 +1117,10 @@ pub(super) async fn current_ie_inventory_at(
     let sample = element_sample_at(tr, ns, serial, &observation.observed_at).await?;
     Ok(Some(IeInventory {
         map: sample.as_ref().map(|v| v.map.clone()),
+        deposit_slots: sample
+            .as_ref()
+            .map(|v| v.deposit_slots.clone())
+            .unwrap_or_default(),
         unavailable_storage: sample.map(|v| v.unavailable_storage).unwrap_or_default(),
         data_slots: observation
             .volumes
@@ -1355,6 +1366,7 @@ impl ManagedCatalog {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn record_changer_inventory_sample(
         &self,
         serial: &str,
@@ -1363,6 +1375,20 @@ impl ManagedCatalog {
         value: &Value,
         placements: Option<&BTreeMap<u16, [u8; 24]>>,
     ) -> Result<()> {
+        self.publish_changer_inventory(serial, route, claim, value, placements, None)
+            .await
+    }
+
+    pub(crate) async fn publish_changer_inventory(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        value: &Value,
+        placements: Option<&BTreeMap<u16, [u8; 24]>>,
+        gateway: Option<(Uuid, bool)>,
+    ) -> Result<()> {
+        let discovery = gateway.map(|(domain, robot_only)| (domain, robot_only, Uuid::new_v4()));
         validate_element_placements(serial, claim, value, placements)?;
         self.db
             .run(|tr, _| async move {
@@ -1376,8 +1402,18 @@ impl ManagedCatalog {
                         {
                             return Err(CatalogError::OwnerFenced);
                         }
+                        // Ownership checks are read-only. Preserve their domain errors.
+                        // Once discovery can stage index writes, any error must abort.
+                        if let Some((domain, robot_only, generation)) = discovery {
+                            management::shared_ie::discover_at(
+                                &tr, ns, serial, value, domain, robot_only, generation,
+                            )
+                            .await
+                            .map_err(notifications::atomic_error)?;
+                        }
                         record_inventory(&tr, serial, ns, claim.round, value, CHANGER_INVENTORY)
-                            .await?;
+                            .await
+                            .map_err(notifications::atomic_error)?;
                         write_element_placements_at(&tr, ns, serial, value, placements);
                         Ok(())
                     }

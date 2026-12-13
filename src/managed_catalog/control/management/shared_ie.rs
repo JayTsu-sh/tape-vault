@@ -36,15 +36,9 @@ pub(crate) use intake::{
 };
 mod layout;
 pub(crate) use layout::SharedIeLayoutIntent;
+pub(in crate::managed_catalog) use layout::discover_at;
 
 const MAX_RECORD_BYTES: usize = 64 * 1024;
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(in crate::managed_catalog) struct SharedIeSlot {
-    pub(in crate::managed_catalog) station: String,
-    pub(in crate::managed_catalog) libraries: BTreeSet<Uuid>,
-}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -52,7 +46,7 @@ pub(in crate::managed_catalog) struct SharedIeLayout {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     robot_only: bool,
     pub(in crate::managed_catalog) generation: Uuid,
-    pub(in crate::managed_catalog) slots: BTreeMap<u16, SharedIeSlot>,
+    pub(in crate::managed_catalog) slots: BTreeSet<u16>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -266,28 +260,9 @@ impl<'a> SharedIeObservation<'a> {
     }
 }
 
-impl SharedIeSlot {
-    fn permits(&self, logical: Option<Uuid>) -> bool {
-        logical.map_or_else(
-            || self.libraries.is_empty(),
-            |id| self.libraries.contains(&id),
-        )
-    }
-}
-
 impl SharedIeLayout {
     fn valid(&self) -> bool {
-        !self.generation.is_nil()
-            && self.slots.len() <= 256
-            && self.slots.values().all(|slot| {
-                !slot.station.is_empty()
-                    && slot.station.len() <= 64
-                    && slot
-                        .station
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-                    && slot.libraries.iter().all(|library| !library.is_nil())
-            })
+        !self.generation.is_nil() && (1..=256).contains(&self.slots.len())
     }
 }
 
@@ -368,7 +343,7 @@ pub(in crate::managed_catalog) async fn require_exclusive_ie_at(
 ) -> Result<()> {
     if layout_at(tr, serial)
         .await?
-        .is_some_and(|layout| layout.slots.contains_key(&address))
+        .is_some_and(|layout| layout.slots.contains(&address))
         || tr
             .get(&physical_key(serial, b's', &address.to_be_bytes()), false)
             .await?
@@ -395,7 +370,7 @@ pub(in crate::managed_catalog::control) async fn require_return_capacity(
         return Ok(());
     };
     let mut demand = 0;
-    for address in layout.slots.keys() {
+    for address in &layout.slots {
         if let Some(record) = export_at_address(tr, serial, *address).await?
             && !record.holds_source()
             && record.binding.namespace == ns
@@ -453,7 +428,7 @@ pub(in crate::managed_catalog::control) async fn released_sources_at(
 ) -> Result<BTreeSet<(u16, u16, String)>> {
     let mut released = BTreeSet::new();
     if let Some(layout) = layout_at(tr, serial).await? {
-        for address in layout.slots.keys() {
+        for address in &layout.slots {
             if let Some(record) = export_at_address(tr, serial, *address).await?
                 && record.binding.namespace == ns
                 && matches!(record.phase, SharedExportPhase::AwaitingPickup { .. })
@@ -501,11 +476,8 @@ pub(in crate::managed_catalog) async fn logical_ie_status_at(
         return Ok(None);
     };
     let mut slots = Vec::new();
-    for (address, slot) in layout.slots {
-        if !slot.libraries.contains(&logical) {
-            continue;
-        }
-        let mut value = json!({"address":address,"station":slot.station,"state":"unverified"});
+    for address in layout.slots {
+        let mut value = json!({"address":address,"state":"unverified"});
         if let Some(record) = export_at_address(tr, serial, address).await? {
             value["state"] = json!("reserved");
             if record.binding.namespace == ns && record.binding.logical_library == Some(logical) {
@@ -538,26 +510,13 @@ pub(in crate::managed_catalog) async fn logical_ie_status_at(
     ))
 }
 
-pub(in crate::managed_catalog) async fn uses_logical_library_at(
-    tr: &Transaction,
-    serial: &str,
-    logical: Uuid,
-) -> Result<bool> {
-    Ok(layout_at(tr, serial).await?.is_some_and(|layout| {
-        layout
-            .slots
-            .values()
-            .any(|slot| slot.libraries.contains(&logical))
-    }))
-}
-
 pub(in crate::managed_catalog) async fn configured_ie_at(
     tr: &Transaction,
     serial: &str,
 ) -> Result<Vec<u16>> {
     Ok(layout_at(tr, serial)
         .await?
-        .map_or_else(Vec::new, |layout| layout.slots.into_keys().collect()))
+        .map_or_else(Vec::new, |layout| layout.slots.into_iter().collect()))
 }
 
 pub(in crate::managed_catalog) async fn require_unreserved_storage_at(
@@ -757,10 +716,7 @@ async fn require_layout_slot(tr: &Transaction, serial: &str, binding: &SharedExp
         .await?
         .ok_or(CatalogError::Invalid("物理库未启用共享 I/E 布局"))?;
     if layout.generation != binding.layout
-        || !layout
-            .slots
-            .get(&binding.plan.destination.address)
-            .is_some_and(|slot| slot.permits(binding.logical_library))
+        || !layout.slots.contains(&binding.plan.destination.address)
     {
         return Err(CatalogError::Invalid("共享 I/E 布局已改变或目标槽未授权"));
     }
@@ -981,7 +937,7 @@ impl ManagedCatalog {
         let gate = shared_export_gate_at(&tr, ns, serial).await?;
         let mut slots = Vec::new();
         if let Some(layout) = &layout {
-            for (&address, slot) in &layout.slots {
+            for &address in &layout.slots {
                 let reservation = if let Some(raw) = tr
                     .get(&physical_key(serial, b's', &address.to_be_bytes()), false)
                     .await?
@@ -1038,8 +994,7 @@ impl ManagedCatalog {
                     reservation
                 };
                 let case = door::quarantine_case_at(&tr, serial, address).await?;
-                slots.push(json!({"address":address,"station":slot.station,
-                    "logical_libraries":slot.libraries,"reservation":reservation,"case_id":case}));
+                slots.push(json!({"address":address,"shared":true,"reservation":reservation,"case_id":case}));
             }
         }
         let evidence =

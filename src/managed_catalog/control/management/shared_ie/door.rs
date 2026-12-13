@@ -348,8 +348,9 @@ async fn plan(
         (address, Some(record.binding.plan.barcode), Some(placement))
     } else {
         let mut selected = None;
-        for &address in layout.slots.keys() {
-            if inventory.slots.get(&address) == Some(&None)
+        for &address in &layout.slots {
+            if inventory.deposit_slots.contains(&address)
+                && inventory.slots.get(&address) == Some(&None)
                 && export_at_address(tr, serial, address).await?.is_none()
                 && deposit_at(tr, serial, address).await?.is_none()
                 && quarantine_case_at(tr, serial, address).await?.is_none()

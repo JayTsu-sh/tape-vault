@@ -113,6 +113,11 @@ fn drive_key(prefix: &[u8], drive: &str) -> Vec<u8> {
     key
 }
 
+#[cfg(test)]
+pub(in crate::managed_catalog) fn test_ie_index(ns: Uuid, serial: &str, address: u16) -> Vec<u8> {
+    slot_key(&at(ns, serial, b'r'), b'i', address)
+}
+
 fn slot_key(prefix: &[u8], kind: u8, addr: u16) -> Vec<u8> {
     let mut key = prefix.to_vec();
     key.push(kind);
@@ -148,7 +153,7 @@ fn decode(id: Uuid, raw: &[u8]) -> Result<CreateLogicalLibrary> {
         return Err(error());
     }
     let mut record: CreateLogicalLibrary = serde_json::from_slice(raw).map_err(|_| error())?;
-    record.normalize().map_err(|_| error())?;
+    record.normalize_stored().map_err(|_| error())?;
     if record.id != id || serde_json::to_vec(&record).map_err(|_| error())? != raw {
         return Err(error());
     }
@@ -287,54 +292,13 @@ pub(in crate::managed_catalog) async fn transfer_ie_slots_to_shared(
             .resources
             .ie_slots
             .retain(|address| !slots.contains(address));
-        record.normalize().map_err(CatalogError::Invalid)?;
+        record.normalize_stored().map_err(CatalogError::Invalid)?;
         let revision = revision_at(tr, ns, serial, library)
             .await?
             .checked_add(1)
             .ok_or(CatalogError::Invalid("逻辑带库修订号超限"))?;
         let encoded = serde_json::to_vec(&record).expect("logical library serializes");
         tr.set(&key, &encoded);
-        tr.set(
-            &by_id(at(ns, serial, b'v'), library),
-            &revision.to_be_bytes(),
-        );
-    }
-    Ok(())
-}
-
-pub(in crate::managed_catalog) async fn restore_exclusive_ie_slots(
-    tr: &Transaction,
-    ns: Uuid,
-    serial: &str,
-    slots: &BTreeMap<u16, Uuid>,
-) -> Result<()> {
-    let prefix = at(ns, serial, b'r');
-    let mut allocated = BTreeMap::<Uuid, Vec<u16>>::new();
-    for (&address, &library) in slots {
-        let key = slot_key(&prefix, b'i', address);
-        if tr.get(&key, false).await?.is_some() {
-            return Err(CatalogError::PoolBusy);
-        }
-        tr.set(&key, library.as_bytes());
-        allocated.entry(library).or_default().push(address);
-    }
-    for (library, slots) in allocated {
-        let key = by_id(at(ns, serial, b'l'), library);
-        let raw = tr
-            .get(&key, false)
-            .await?
-            .ok_or(CatalogError::Invalid("独占 I/E 槽目标逻辑带库不存在"))?;
-        let mut record = decode(library, &raw)?;
-        record.resources.ie_slots.extend(slots);
-        record.normalize().map_err(CatalogError::Invalid)?;
-        let revision = revision_at(tr, ns, serial, library)
-            .await?
-            .checked_add(1)
-            .ok_or(CatalogError::Invalid("逻辑带库修订号超限"))?;
-        tr.set(
-            &key,
-            &serde_json::to_vec(&record).expect("logical library serializes"),
-        );
         tr.set(
             &by_id(at(ns, serial, b'v'), library),
             &revision.to_be_bytes(),
@@ -1480,9 +1444,6 @@ impl ManagedCatalog {
                 }
                 if replacement.is_none() && requests::prefix_has_rows(&tr, &pool_membership_prefix(ns, serial, id)).await? {
                     return Ok(Change::Conflict("逻辑带库仍有 pool，不能删除"));
-                }
-                if replacement.is_none() && management::shared_ie::uses_logical_library_at(&tr, serial, id).await? {
-                    return Ok(Change::Conflict("逻辑带库仍有共享 I/E 槽授权，不能删除"));
                 }
                 if replacement.is_none() && management::shared_ie::history::uses_library_at(&tr, serial, id).await? {
                     return Ok(Change::Conflict("逻辑带库仍有共享 I/E 历史归属，不能删除"));

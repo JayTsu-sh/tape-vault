@@ -255,7 +255,10 @@ pub async fn apply_shared_ie_layout_offline(
     let mut changer = MediumChanger::new(device.dev.as_ref());
     let map = changer.load_address_map()?.clone();
     let elements = changer.read_all_status()?;
-    for &address in &application.addresses {
+    let addresses = map
+        .shared_ie_addresses()
+        .ok_or_else(|| TapeError::NotReady("共享 I/E 地址范围无效".into()))?;
+    for &address in &addresses {
         if !elements.iter().any(|element| {
             element.address == address
                 && element.element_type == ElementType::ImportExport
@@ -292,7 +295,7 @@ pub async fn apply_shared_ie_layout_offline(
         // Do not publish a layout which this controller cannot protect. This
         // read-only check does not acquire a lock or consume a door permit.
         use crate::scsi::transport::IeLockState;
-        for &address in &application.addresses {
+        for &address in &addresses {
             if transport.ie_lock_state(address, operation)? != IeLockState::Available {
                 return Err(TapeError::NotReady(format!(
                     "共享 I/E 元素 {address} 站锁不可用或无法核验"
@@ -329,7 +332,7 @@ pub async fn apply_shared_ie_layout_offline(
     }
     let proof = OfflineSharedIeInventory {
         release,
-        addresses: application.addresses.clone(),
+        addresses,
         geometry,
         map,
         elements,

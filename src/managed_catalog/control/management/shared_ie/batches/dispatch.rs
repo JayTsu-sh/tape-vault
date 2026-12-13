@@ -282,7 +282,7 @@ impl ManagedCatalog {
             return Ok(ExportWork::Waiting(Vec::new()));
         };
         let mut targets = Vec::new();
-        for (address, slot) in layout.slots {
+        for address in layout.slots {
             if tr
                 .get(&physical_key(serial, b's', &address.to_be_bytes()), false)
                 .await?
@@ -292,7 +292,7 @@ impl ManagedCatalog {
                     .await?
                     .is_none()
             {
-                targets.push((address, slot));
+                targets.push(address);
             }
         }
         let prefix = physical_key(serial, b'q', &[]);
@@ -328,11 +328,7 @@ impl ManagedCatalog {
                     Some((_, home)) => return_target(&tr, serial, source, scope, home).await?,
                     None => None,
                 },
-                targets: targets
-                    .iter()
-                    .filter(|(_, slot)| slot.permits(scope.logical_library))
-                    .map(|(address, _)| *address)
-                    .collect(),
+                targets: targets.clone(),
             });
         }
         Ok(ExportWork::Waiting(jobs))
