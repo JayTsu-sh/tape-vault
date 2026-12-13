@@ -15,7 +15,38 @@ pub struct PreparedIntake {
     pub source_proofs: std::collections::BTreeMap<String, Uuid>,
 }
 
+fn valid_serial(serial: &str) -> bool {
+    !serial.is_empty()
+        && serial.len() <= 64
+        && serial
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
 impl FdbClient {
+    /// Read the physical layout, reservations and current inventory evidence.
+    pub fn shared_ie_status(&self, domain: Uuid, serial: &str) -> Result<Value> {
+        if domain.is_nil() || !valid_serial(serial) {
+            return Err(invalid("共享 I/E 管理域或带库序列号无效"));
+        }
+        let route = format!("/libraries/{serial}/admin/shared-ie?management_domain={domain}");
+        let reply = self.retry_request("GET", &route, None, &[])?;
+        if reply.status != 200 {
+            return Err(rejected(reply));
+        }
+        let view = reply.json();
+        if view["version"] != 1
+            || view["management_domain"] != json!(domain)
+            || view["library_serial"] != serial
+            || !view["slots"].is_array()
+        {
+            return Err(ClientError::Verification(
+                "共享 I/E 查询回执与原请求不符".into(),
+            ));
+        }
+        Ok(view)
+    }
+
     pub fn request_pickup(
         &self,
         domain: Uuid,
@@ -268,14 +299,7 @@ impl FdbClient {
         request: Option<Value>,
         receipt_key: &str,
     ) -> Result<Value> {
-        if domain.is_nil()
-            || operation.is_nil()
-            || serial.is_empty()
-            || serial.len() > 64
-            || !serial
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        {
+        if domain.is_nil() || operation.is_nil() || !valid_serial(serial) {
             return Err(invalid("共享 I/E 站门原请求身份无效"));
         }
         let route = format!("/libraries/{serial}/admin/{path}?management_domain={domain}");

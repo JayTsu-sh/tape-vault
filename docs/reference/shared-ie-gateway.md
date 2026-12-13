@@ -38,7 +38,23 @@
 
 网关使用 `GET /libraries/{serial}/admin/shared-ie?management_domain={uuid}` 查询一个物理库。授权请求的 `action` 为 `inspect_shared_ie`，`scopes` 只包含该 `library_serial`。响应返回当前 namespace、布局代次和物理槽预约。尚未写入共享布局时，`layout_generation` 为 `null`，`slots` 为空。预约的 `outcome_unconfirmed` 表示曾提交命令意图但结果仍未确认。
 
-状态查询只读 FDB。受管出库在模拟设备上使用同一机械 gate。真实传输尚无已验证的站锁实现。
+状态查询只读 FDB，无须停服、交还或打开站门。SDK 使用 `FdbClient::shared_ie_status(domain, serial)`。在内置模式下可直接执行以下查询。
+
+```bash
+ltfsctl -e unix:/run/tape-rs/ie.sock -l SERIAL library shared-ie
+```
+
+先看 `layout_generation` 确认共享布局是否已发布，再核对同一 FDB 事务中的 `evidence`。
+
+| 字段 | 含义 |
+|---|---|
+| `inventory` | `unavailable` 表示缺少当前执行者的有效库存，包括接管后尚未刷新、超过 90 秒或采样时间超前 5 秒以上。此时不提供其余证据字段。 |
+| `observed_at`、`owner`、`round` | 当前库存的采样时间、执行节点和代次。 |
+| `product`、`firmware`、`ie_slots` | 换带器报告的产品、固件和 I/E 槽总数。 |
+| `placement_sample` | 当前库存是否同时发布了至少一个元素的在位代次。为真时，仍须检查具体源和目的元素。 |
+| `storage_media_identities` | 设备证据中可独立识别的存储槽介质数。缺少同次样本时为 `null`。 |
+
+这些字段仅供诊断。即使库存有效也必须独立核对站锁、门周期和原请求。当前真实 SCSI 传输尚无已验证的站锁实现。
 
 ## 申请共享布局
 
@@ -64,9 +80,9 @@
 
 成功返回 HTTP 202 和原 `operation`、`release`、`namespace` 及 `awaiting_offline_inventory` 状态。原操作者以同一参数重试取得同一受理回执。修改原参数、改投其他物理库或预期布局代次已改变时返回 409。受理保持当前生效布局，离线确认空槽和原交还后才能发布新布局。
 
-已完成原整库交还并停止各 LTFS 服务和外部设备访问后，使用 `ltfsd --apply-shared-ie-layout-offline SERIAL`，同时传入 `--handoff-namespace`、`--shared-ie-layout-operation`、`--shared-ie-layout-authorization` 和 `--confirm-layout-commands-drained`。该模式沿用离线交还的进程锁、同伴离线检查、FDB 配置及多库设备配置。授权配置文件沿用本页的网关 JSON 格式。授权服务仍需可用，离线命令会在盘点前和提交前询问原操作者的当前权限。
+已完成原整库交还并停止各 LTFS 服务和外部设备访问后，使用 `ltfsd --apply-shared-ie-layout-offline SERIAL`，同时传入 `--handoff-namespace`、`--shared-ie-layout-operation`、`--shared-ie-layout-authorization` 和 `--confirm-layout-commands-drained`。该模式沿用离线交还的进程锁、同伴离线检查、FDB 配置及多库设备配置。授权配置文件沿用本页的网关 JSON 格式。离线命令在盘点前和提交前核对原操作者的当前权限。仅外部模式需要授权服务。
 
-离线模式读取完整设备库存，核对原地址布局、受影响槽位及设备预留。当前只接受可访问、已清空、进出方向均已确认的 I/E 槽。发布在同一 FDB 事务保存布局、移除旧独占声明、保存原回执并提升活动路由格式版本。旧二进制会拒绝该版本。回放已发布的原申请查询原回执，仍会核对当前权限。真实设备上的共享搬运还须通过独立的站锁、门事件及接管验收。
+离线模式读取完整设备库存，核对原地址布局、受影响槽位及设备预留。当前只接受可访问、已清空、进出方向均已确认的 I/E 槽。还要核对每个受影响槽的站锁可用状态和在位代次、完整的开门范围以及贯穿盘点和再次授权的门代次与库存代次。若无法取得证明，保留原申请和原布局，不触发锁站、开门或移动。发布在同一 FDB 事务保存布局、移除旧独占声明、保存原回执并提升活动路由格式版本。旧二进制会拒绝该版本。回放已发布的原申请查询原回执，仍会核对当前权限。真实设备上的共享搬运还须通过独立的站锁、门事件及接管验收。
 
 ## 恢复独占 I/E 槽
 

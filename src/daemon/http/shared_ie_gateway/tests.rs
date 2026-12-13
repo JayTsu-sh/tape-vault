@@ -161,6 +161,10 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
     let requests = Arc::new(AtomicUsize::new(0));
     let decision = Arc::new(AtomicUsize::new(0));
     let counter = requests.clone();
+    let sim = SimLibrary::new(1, 4, 1);
+    let door_on_check = Arc::new(AtomicUsize::new(0));
+    let check_number = door_on_check.clone();
+    let station = sim.clone();
     let behavior = decision.clone();
     let verified_pickup = Arc::new(Mutex::new(None::<Value>));
     let controller_attestation = verified_pickup.clone();
@@ -174,6 +178,8 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
         let expected_serial = expected_serial.clone();
         let expected_other = expected_other.clone();
         let counter = counter.clone();
+        let check_number = check_number.clone();
+        let station=station.clone();
         let behavior = behavior.clone();
         let controller_attestation = controller_attestation.clone();
         let refresh_on_authorize = refresh_on_authorize.clone();
@@ -182,7 +188,11 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
         async move {
             let bytes = axum::body::to_bytes(request.into_body(), 4096).await.unwrap();
             let request: Value = serde_json::from_slice(&bytes).unwrap();
-            counter.fetch_add(1, Ordering::SeqCst);
+            let check=counter.fetch_add(1, Ordering::SeqCst)+1;
+            if request["action"]=="configure_shared_ie" && check_number.load(Ordering::SeqCst)==check {
+                station.set_ie_station_open(true).unwrap();
+                station.set_ie_station_open(false).unwrap();
+            }
             assert_eq!(request["principal"], json!(operator));
             assert_eq!(request["management_domain"], json!(domain));
             if request["action"] == "attest_ie_inbound" {
@@ -451,7 +461,6 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
     assert_eq!(after_intent["slots"], json!([]));
     assert_eq!(requests.load(Ordering::SeqCst), 16);
 
-    let sim = SimLibrary::new(1, 4, 1);
     sim.enable_changer_pr();
     let provider = OfflineDevices {
         serial: &serial,
@@ -550,6 +559,21 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
         .unwrap_err()
         .to_string()
         .contains("原始布局")
+    );
+    sim.set_ie_station_open(true).unwrap();
+    assert!(apply().await.unwrap_err().to_string().contains("可访问"));
+    sim.set_ie_station_open(false).unwrap();
+    let other_lock = sim.lock_ie_station().unwrap();
+    assert!(apply().await.unwrap_err().to_string().contains("站锁"));
+    drop(other_lock);
+    // The same empty slots after authorization do not prove continuity.
+    door_on_check.store(requests.load(Ordering::SeqCst) + 2, Ordering::SeqCst);
+    assert!(
+        apply()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("站门范围或代次")
     );
     let (_, before_apply) = query_gateway(&listener, &serial, domain, &[operator]).await;
     assert_eq!(before_apply["layout_generation"], Value::Null);
@@ -734,7 +758,11 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
             .unwrap();
     };
     publish().await;
-
+    let (_, evidence) = query_gateway(&listener, &serial, domain, &[operator]).await;
+    assert_eq!(evidence["evidence"]["inventory"], "current");
+    assert_eq!(evidence["evidence"]["placement_sample"], true);
+    assert_eq!(evidence["evidence"]["round"], changer_claim.round);
+    assert_eq!(evidence["evidence"]["storage_media_identities"], 2);
     let send = |method: &'static str, path: &str, body: Value| {
         let request = hyper::Request::builder()
             .method(method)
@@ -1511,6 +1539,7 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
         "needs_reconciliation"
     );
     assert_eq!(after_handoff["slots"][0]["case_id"], case);
+    assert_ne!(after_handoff["evidence"]["placement_sample"], true);
 
     let sample = executor::management::capture_changer(
         &changer,
@@ -2304,6 +2333,10 @@ async fn local_cluster_reuses_identity_and_rejects_impersonation() {
         let peer = FdbClient::new([format!("unix:{}", second_path.display())]).unwrap();
         assert_eq!(first.local_ie_domain().unwrap(), domain);
         assert_eq!(peer.local_ie_domain().unwrap(), domain);
+        let report = first.shared_ie_status(domain, &serial).unwrap();
+        assert!(report["layout_generation"].is_null());
+        assert_eq!(report["evidence"]["inventory"], "unavailable");
+        assert!(peer.shared_ie_status(Uuid::new_v4(), &serial).is_err());
         let mut request = MoveBatchRequest {
             management_domain: domain,
             request_id: Uuid::new_v4(),

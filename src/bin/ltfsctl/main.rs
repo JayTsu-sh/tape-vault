@@ -305,6 +305,8 @@ fn require_namespace(
 
 #[derive(Subcommand)]
 enum LibraryCmd {
+    /// 只读查询物理库共享布局、预约和当前库存凭证，需要 -l 序列号
+    SharedIe,
     /// 从单一物理节点读取已冻结空目录屏障，不写FDB或磁带
     NativeBarrier {
         #[arg(long)]
@@ -437,6 +439,8 @@ fn main() {
         &args.cmd,
         Cmd::Tape {
             cmd: TapeCmd::Intake(_) | TapeCmd::Move(_)
+        } | Cmd::Library {
+            cmd: LibraryCmd::SharedIe
         }
     );
     if !shared && matches.value_source("management_domain") == Some(ValueSource::EnvVariable) {
@@ -964,6 +968,19 @@ fn main() {
                 args.pool.as_deref(),
                 cmd,
             )?,
+            Cmd::Library {
+                cmd: LibraryCmd::SharedIe,
+            } => {
+                let serial = args
+                    .library
+                    .as_deref()
+                    .ok_or("查询共享 I/E 须用 -l 指定物理库序列号")?;
+                let domain = args
+                    .management_domain
+                    .ok_or("查询共享 I/E 需要本机 Unix 入口或指定认证网关管理域")?;
+                let client = tape_rs::client::fdb::FdbClient::new(args.endpoints.clone())?;
+                print_json(client.shared_ie_status(domain, serial)?);
+            }
             Cmd::Library {
                 cmd: LibraryCmd::NativeBarrier { challenge },
             } => print_json(c.native_library_barrier(challenge)?),

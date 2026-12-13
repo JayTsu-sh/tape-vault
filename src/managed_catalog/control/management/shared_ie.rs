@@ -916,8 +916,13 @@ impl ManagedCatalog {
                     "logical_libraries":slot.libraries,"reservation":reservation,"case_id":case}));
             }
         }
+        let evidence =
+            crate::managed_catalog::control::library_observations::shared_ie_evidence_at(
+                &tr, ns, serial,
+            )
+            .await?;
         Ok(
-            json!({"version":1,"management_domain":domain,"library_serial":serial,
+            json!({"version":1,"management_domain":domain,"library_serial":serial,"evidence":evidence,
             "namespace":ns,"layout_generation":layout.map(|layout| layout.generation),"slots":slots}),
         )
     }

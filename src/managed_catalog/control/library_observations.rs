@@ -855,6 +855,31 @@ async fn record_monitor_at(
     Ok(())
 }
 
+/// Report only evidence tied to the current owner and this inventory. The
+/// stamp proves that a non-empty placement sample exists, never that a
+/// particular tape can be moved or that the station is locked.
+pub(super) async fn shared_ie_evidence_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Value> {
+    let Some((claim, inventory)) = current_changer_inventory_at(tr, ns, serial).await? else {
+        return Ok(json!({"inventory":"unavailable"}));
+    };
+    let obs = inventory.observation;
+    let placements = tr
+        .get(&placement_stamp(ns, serial), false)
+        .await?
+        .as_deref()
+        == Some(obs.observed_at.as_bytes());
+    let media = element_sample_at(tr, ns, serial, &obs.observed_at).await?;
+    Ok(
+        json!({"inventory":"current","observed_at":obs.observed_at,"owner":claim.node,"round":claim.round,
+        "product":obs.scsi_product_id,"firmware":obs.scsi_firmware_revision,"ie_slots":obs.num_of_ieslots,
+        "placement_sample":placements,"storage_media_identities":media.as_ref().map(|m|m.storage_media.len())}),
+    )
+}
+
 async fn current_changer_inventory_at(
     tr: &Transaction,
     ns: Uuid,
