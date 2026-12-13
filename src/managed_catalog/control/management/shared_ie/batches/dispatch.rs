@@ -197,6 +197,41 @@ pub(in crate::managed_catalog::control) async fn shared_export_gate_at(
     ))
 }
 
+async fn return_target(
+    tr: &Transaction,
+    serial: &str,
+    source: &ExportSource,
+    scope: &MoveBatchScope,
+    preferred: u16,
+) -> Result<Option<u16>> {
+    if !routing::dynamic_storage_at(tr, serial).await? {
+        return Ok(Some(preferred));
+    }
+    let map = source
+        .placement
+        .robot_map
+        .as_ref()
+        .ok_or(CatalogError::Incomplete)?;
+    let Some(inventory) =
+        library_observations::current_ie_inventory_at(tr, source.namespace, serial).await?
+    else {
+        return Ok(None);
+    };
+    if inventory.map.as_ref() != Some(map) {
+        return Ok(None);
+    }
+    intake::select_home(
+        tr,
+        source.namespace,
+        serial,
+        scope.logical_library,
+        map,
+        &inventory,
+        Some(preferred),
+    )
+    .await
+}
+
 async fn source_still_valid(
     tr: &Transaction,
     ns: Uuid,
@@ -292,7 +327,10 @@ impl ManagedCatalog {
                 source_address: source.placement.address,
                 source_generation: source.placement.generation,
                 robot_only: source.placement.robot_map.is_some(),
-                return_home: source.returning.map(|(_, home)| home),
+                return_home: match source.returning {
+                    Some((_, home)) => return_target(&tr, serial, source, scope, home).await?,
+                    None => None,
+                },
                 targets: targets
                     .iter()
                     .filter(|(_, slot)| slot.permits(scope.logical_library))
@@ -367,7 +405,11 @@ impl ManagedCatalog {
                             plan: plan.clone(),
                         };
                         binding.validate()?;
-                        history::require_home(&tr, serial, &binding).await?;
+                        let dynamic_return = source.returning.is_some()
+                            && routing::dynamic_storage_at(&tr, serial).await?;
+                        if !dynamic_return {
+                            history::require_home(&tr, serial, &binding).await?;
+                        }
                         require_layout_slot(&tr, serial, &binding).await?;
                         if barcode != plan.barcode
                             || source
@@ -377,7 +419,8 @@ impl ManagedCatalog {
                                 .is_some_and(|map| map != &plan.map)
                             || match source.returning {
                                 Some((_, home)) => {
-                                    plan.source.address != home
+                                    return_target(&tr, serial, source, scope, home).await?
+                                        != Some(plan.source.address)
                                         || plan.destination.address != source.placement.address
                                 }
                                 None => plan.source.address != source.placement.address,
@@ -399,14 +442,18 @@ impl ManagedCatalog {
                         {
                             return Err(CatalogError::PoolBusy);
                         }
-                        for resource in reservation_keys(serial, &binding) {
-                            if tr.get(&resource, false).await?.as_deref()
-                                != source
-                                    .returning
-                                    .as_ref()
-                                    .map(|(op, _)| op.as_bytes().as_slice())
-                            {
-                                return Err(CatalogError::PoolBusy);
+                        if dynamic_return {
+                            require_unreserved_storage_at(&tr, serial, plan.source.address).await?;
+                        } else {
+                            for resource in reservation_keys(serial, &binding) {
+                                if tr.get(&resource, false).await?.as_deref()
+                                    != source
+                                        .returning
+                                        .as_ref()
+                                        .map(|(op, _)| op.as_bytes().as_slice())
+                                {
+                                    return Err(CatalogError::PoolBusy);
+                                }
                             }
                         }
                         let pool = source
@@ -473,6 +520,19 @@ impl ManagedCatalog {
                         if !source_still_valid(&tr, ns, serial, &saved, pos).await?
                             || gate.robot_only != source.placement.robot_map.is_some()
                             || gate.returning != source.returning.map(|(op, _)| op)
+                        {
+                            return Err(CatalogError::Incomplete);
+                        }
+                        if gate.returning.is_some()
+                            && return_target(
+                                &tr,
+                                serial,
+                                source,
+                                &gate.scope,
+                                gate.binding.plan.source.address,
+                            )
+                            .await?
+                                != Some(gate.binding.plan.source.address)
                         {
                             return Err(CatalogError::Incomplete);
                         }
@@ -597,7 +657,8 @@ impl ManagedCatalog {
                                 || record.binding.namespace != ns
                                 || record.binding.logical_library != gate.binding.logical_library
                                 || record.binding.plan.barcode != plan.barcode
-                                || record.binding.plan.source != plan.source
+                                || !record.storage_released
+                                    && record.binding.plan.source != plan.source
                                 || record.binding.plan.destination != plan.destination
                                 || record.binding.plan.map != plan.map
                                 || record.media_identity != observation.source_identity
@@ -613,7 +674,19 @@ impl ManagedCatalog {
                                 false,
                             )
                             .await?;
-                            for resource in reservation_keys(serial, &record.binding) {
+                            if record.storage_released {
+                                history::arrive(
+                                    &tr,
+                                    serial,
+                                    ns,
+                                    gate.binding.logical_library,
+                                    &plan.barcode,
+                                    plan.source.address,
+                                    &plan.map,
+                                )
+                                .await?;
+                            }
+                            for resource in record.held_keys(serial) {
                                 tr.clear(&resource);
                             }
                             record.phase = SharedExportPhase::Returned {
@@ -632,7 +705,8 @@ impl ManagedCatalog {
                         .await?;
                         library_observations::write_element_placements_at(
                             &tr, ns, serial, inventory, placements,
-                        );
+                        )
+                        .await?;
                         if gate.robot_only {
                             saved.items[pos].state = BatchItemState::Succeeded;
                             tr.clear(&native_device::library_gate(ns, serial));

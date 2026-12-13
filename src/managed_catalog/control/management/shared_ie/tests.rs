@@ -476,6 +476,70 @@ async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
     history::record_first_intake(&tr, ns, &serial, None, Uuid::new_v4(), &history_plan)
         .await
         .unwrap();
+    // Exercise the offline conversion without committing it to this legacy fixture.
+    let upgrade = catalog.db.create_trx().unwrap();
+    history::record_first_intake(&upgrade, ns, &serial, None, Uuid::new_v4(), &history_plan)
+        .await
+        .unwrap();
+    let reverse = physical_key(&serial, b'K', &STORAGE_START.to_be_bytes());
+    upgrade.clear(&reverse);
+    assert!(
+        history::migrate(
+            &upgrade,
+            ns,
+            &serial,
+            &map,
+            &changer.read_all_status().unwrap()
+        )
+        .await
+        .is_err()
+    );
+    write(&upgrade, &reverse, &history_plan.barcode).unwrap();
+    let mut inventory = changer.read_all_status().unwrap();
+    let row = inventory
+        .iter_mut()
+        .find(|r| r.element_type == ElementType::Storage)
+        .unwrap();
+    row.disabled = true;
+    assert!(
+        history::migrate(&upgrade, ns, &serial, &map, &inventory)
+            .await
+            .is_err()
+    );
+    assert!(
+        history::uses_storage_at(&upgrade, &serial, &[STORAGE_START])
+            .await
+            .unwrap()
+    );
+    history::migrate(
+        &upgrade,
+        ns,
+        &serial,
+        &map,
+        &changer.read_all_status().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !history::uses_storage_at(&upgrade, &serial, &[STORAGE_START])
+            .await
+            .unwrap()
+    );
+    routing::mark_shared_ie_route(&upgrade, &serial)
+        .await
+        .unwrap();
+    assert!(
+        history::intake_home(&upgrade, ns, &serial, "OLD001L8", None)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        history::verified_home(&upgrade, ns, &serial, "OLD001L8", None)
+            .await
+            .is_err()
+    );
+    drop(upgrade);
     library.set_ie_station_open(true).unwrap();
     library
         .insert_into_ie(SimCartridge::blank("DIRECTL8", 1 << 20), 0)
@@ -581,9 +645,17 @@ async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
         .unwrap();
     let tr = catalog.db.create_trx().unwrap();
     assert!(
-        intake::plan(&tr, ns, &serial, domain, principal, "DIRECTL8", &request)
-            .await
-            .is_err()
+        intake::plan(
+            &tr,
+            ns,
+            &serial,
+            domain,
+            principal,
+            "DIRECTL8",
+            intake::SourceRequest::Direct(&request)
+        )
+        .await
+        .is_err()
     );
     assert_eq!(
         catalog.request_ie_intake(route, &intake).await.unwrap(),
@@ -609,5 +681,31 @@ async fn local_and_external_gateway_cannot_both_claim_a_catalog() {
     } else {
         catalog.check_external_ie_domain(external).await.unwrap();
         assert!(catalog.local_ie_identity(true).await.is_err());
+    }
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn assert_robot_return_capacity(&self, serial: &str) {
+        let tr = self.db.create_trx().unwrap();
+        let record = export_at_address(&tr, serial, IE_START)
+            .await
+            .unwrap()
+            .unwrap();
+        let ns = record.binding.namespace;
+        let logical = record.binding.logical_library;
+        let check = |slots| require_return_capacity(&tr, ns, serial, logical, slots);
+        check(&[1003]).await.unwrap();
+        assert!(matches!(
+            check(&[1003, 1004]).await.unwrap_err().domain(),
+            CatalogError::PoolBusy
+        ));
+        assert_eq!(
+            history::intake_home(&tr, ns, serial, &record.binding.plan.barcode, logical)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            1001
+        );
     }
 }

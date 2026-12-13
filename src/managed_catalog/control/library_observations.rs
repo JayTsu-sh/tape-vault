@@ -127,6 +127,8 @@ fn element_sample_key(ns: Uuid, serial: &str) -> Vec<u8> {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ElementSample {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unavailable_storage: BTreeSet<u16>,
     observed_at: String,
     map: crate::changer::element::ElementAddressMap,
     drive_media: BTreeMap<u16, Uuid>,
@@ -333,6 +335,15 @@ fn input(serial: &str, owner: u64, value: &Value) -> Result<Observation> {
         {
             return Err(CatalogError::Invalid("带库库存搬带布局无效"));
         }
+        if let Some(blocked) = value.get("unavailable_storage") {
+            if !blocked
+                .as_array()
+                .is_some_and(|items| items.iter().all(|v| number(v, u16::MAX.into())))
+            {
+                return Err(CatalogError::Invalid("不可用存储槽清单无效"));
+            }
+            names.push("unavailable_storage");
+        }
         names.push("move_map");
     }
     if !fields(value, &names)
@@ -396,6 +407,10 @@ fn input(serial: &str, owner: u64, value: &Value) -> Result<Observation> {
         .as_object_mut()
         .expect("validated inventory")
         .remove("move_map");
+    inventory
+        .as_object_mut()
+        .unwrap()
+        .remove("unavailable_storage");
     for volume in inventory["volumes"]
         .as_array_mut()
         .expect("validated volumes")
@@ -636,13 +651,13 @@ pub(super) fn validate_element_placements(
     Ok(())
 }
 
-pub(super) fn write_element_placements_at(
+pub(super) async fn write_element_placements_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     value: &Value,
     placements: Option<&BTreeMap<u16, [u8; 24]>>,
-) {
+) -> Result<()> {
     let observed_at = value["observed_at"]
         .as_str()
         .expect("validated observation time");
@@ -661,6 +676,16 @@ pub(super) fn write_element_placements_at(
                 .collect()
         };
         let sample = ElementSample {
+            unavailable_storage: if routing::dynamic_storage_at(tr, serial).await? {
+                value
+                    .get("unavailable_storage")
+                    .map(|v| {
+                        serde_json::from_value(v.clone()).expect("validated storage addresses")
+                    })
+                    .unwrap_or_default()
+            } else {
+                BTreeSet::new()
+            },
             observed_at: observed_at.to_owned(),
             map: serde_json::from_value(map.clone()).expect("validated map"),
             drive_media: media(4),
@@ -680,6 +705,7 @@ pub(super) fn write_element_placements_at(
         }
         tr.set(&placement_stamp(ns, serial), observed_at.as_bytes());
     }
+    Ok(())
 }
 
 pub(super) fn canonical_inventory(serial: &str, owner: u64, value: &Value) -> Result<Value> {
@@ -1056,6 +1082,8 @@ pub(super) async fn inbound_inventory_at(
 }
 
 pub(super) struct IeInventory {
+    pub(super) map: Option<crate::changer::element::ElementAddressMap>,
+    pub(super) unavailable_storage: BTreeSet<u16>,
     pub(super) claim: DeviceClaim,
     pub(super) observed_at: String,
     pub(super) slots: BTreeMap<u16, Option<String>>,
@@ -1086,7 +1114,10 @@ pub(super) async fn current_ie_inventory_at(
             .map(|volume| volume.barcode.clone());
         slots.insert(address, barcode);
     }
+    let sample = element_sample_at(tr, ns, serial, &observation.observed_at).await?;
     Ok(Some(IeInventory {
+        map: sample.as_ref().map(|v| v.map.clone()),
+        unavailable_storage: sample.map(|v| v.unavailable_storage).unwrap_or_default(),
         data_slots: observation
             .volumes
             .iter()
@@ -1354,7 +1385,7 @@ impl ManagedCatalog {
                         }
                         record_inventory(&tr, serial, ns, claim.round, value, CHANGER_INVENTORY)
                             .await?;
-                        write_element_placements_at(&tr, ns, serial, value, placements);
+                        write_element_placements_at(&tr, ns, serial, value, placements).await?;
                         Ok(())
                     }
                     .await,

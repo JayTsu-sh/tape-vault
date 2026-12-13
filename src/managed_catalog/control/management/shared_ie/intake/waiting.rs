@@ -4,6 +4,8 @@ use super::*;
 #[derive(Clone, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Waiting {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) known: bool,
     pub(super) request: IntakeRequest,
     pub(super) principal: Uuid,
     pub(super) domain: Uuid,
@@ -42,6 +44,7 @@ impl Admission {
     pub(crate) fn action(&self) -> &'static str {
         match self {
             Self::Task(task) => task.action(),
+            Self::Claim(wait) if wait.request.handoff_generation.is_some() => "move",
             Self::Claim(_) => "intake",
         }
     }
@@ -66,7 +69,7 @@ impl Admission {
     pub(crate) fn issuance_scope(&self) -> Option<Value> {
         match self {
             Self::Task(task)=>task.issuance_scope(),
-            Self::Claim(wait)=>(wait.phase==ClaimPhase::WaitingResource).then(||json!({
+            Self::Claim(wait)=>(!wait.known && wait.phase==ClaimPhase::WaitingResource).then(||json!({
                 "library_serial":wait.scope.library_serial,"logical_library":wait.request.logical_library,
                 "request_id":wait.request.request_id,"barcode":wait.barcode,"deposit_generation":wait.generation,
                 "media_identity":wait.identity
@@ -101,7 +104,11 @@ pub(super) async fn current(
     Ok(saved)
 }
 
-pub(super) async fn require_free(tr: &Transaction, serial: &str, address: u16) -> Result<()> {
+pub(in super::super) async fn require_free(
+    tr: &Transaction,
+    serial: &str,
+    address: u16,
+) -> Result<()> {
     if tr.get(&index(serial, address), false).await?.is_some() {
         return Err(CatalogError::PoolBusy);
     }
@@ -140,6 +147,65 @@ pub(in super::super) async fn ordered(
     Ok(queue)
 }
 
+impl Waiting {
+    pub(super) fn matches_task(&self, task: &IntakeTask) -> bool {
+        self.request == task.request
+            && self.domain == task.domain
+            && self.principal == task.principal
+            && self.namespace == task.namespace
+            && self.scope == task.scope
+            && self.layout == task.layout
+            && self.source == task.plan.source.address
+            && self.generation == task.deposit
+            && self.placement == task.placement
+            && Some(self.identity) == task.media_identity
+            && self.barcode == task.plan.barcode
+            && self.history_revision == task.history_revision
+            && self.known != task.first_intake
+    }
+}
+
+pub(super) async fn enqueue(
+    tr: &Transaction,
+    mut fresh: Box<Waiting>,
+    deadline: i64,
+) -> Result<Value> {
+    let wait = fresh.as_ref();
+    let serial = wait.scope.library_serial.clone();
+    let serial = serial.as_str();
+    let id = wait.request.request_id;
+    let ns = wait.namespace;
+    let source = wait.source;
+    if read_page(tr, &physical_key(serial, 0x04, &[]), None, 256, false)
+        .await?
+        .items
+        .len()
+        >= 256
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    if pending_at(tr, ns, serial).await?.is_none() {
+        native_device::require_library_available(tr, ns, serial).await?;
+    }
+    exclusion::require_available_at(tr, ns, serial).await?;
+    if wait.request.handoff_generation.is_none() {
+        require_unreserved_barcode_at(tr, serial, &wait.barcode).await?;
+    }
+    history::check_identity(tr, serial, &wait.barcode, wait.identity, true).await?;
+    let counter = physical_key(serial, 0x05, &[]);
+    let order = read::<u64>(tr, &counter)
+        .await?
+        .unwrap_or_default()
+        .checked_add(1)
+        .ok_or(CatalogError::Incomplete)?;
+    write(tr, &counter, &order)?;
+    fresh.order = Some(order);
+    fresh.deadline = deadline;
+    write(tr, &key(serial, id), &fresh)?;
+    write(tr, &index(serial, source), &id)?;
+    Ok(Admission::Claim(fresh).receipt())
+}
+
 impl ManagedCatalog {
     pub(super) async fn request_claim(
         &self,
@@ -169,22 +235,14 @@ impl ManagedCatalog {
                             return Err(CatalogError::IdempotencyMismatch);
                         }
                         require_free(&tr, serial, wait.source).await?;
-                        if read_page(&tr, &physical_key(serial, 0x04, &[]), None, 256, false)
-                            .await?
-                            .items
-                            .len()
-                            >= 256
-                        {
-                            return Err(CatalogError::PoolBusy);
-                        }
-                        let Admission::Claim(mut fresh) = candidate(
+                        let Admission::Claim(fresh) = candidate(
                             &tr,
                             ns,
                             serial,
                             wait.domain,
                             wait.principal,
                             &wait.barcode,
-                            &wait.request,
+                            SourceRequest::Direct(&wait.request),
                         )
                         .await?
                         else {
@@ -193,23 +251,7 @@ impl ManagedCatalog {
                         if *fresh != *wait {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        native_device::require_library_available(&tr, ns, serial).await?;
-                        exclusion::require_available_at(&tr, ns, serial).await?;
-                        require_unreserved_barcode_at(&tr, serial, &wait.barcode).await?;
-                        history::check_identity(&tr, serial, &wait.barcode, wait.identity, true)
-                            .await?;
-                        let counter = physical_key(serial, 0x05, &[]);
-                        let order = read::<u64>(&tr, &counter)
-                            .await?
-                            .unwrap_or_default()
-                            .checked_add(1)
-                            .ok_or(CatalogError::Incomplete)?;
-                        write(&tr, &counter, &order)?;
-                        fresh.order = Some(order);
-                        fresh.deadline = deadline;
-                        write(&tr, &key(serial, id), &fresh)?;
-                        write(&tr, &index(serial, wait.source), &id)?;
-                        Ok(Admission::Claim(fresh).receipt())
+                        enqueue(&tr, fresh, deadline).await
                     }
                     .await
                     .map_err(notifications::atomic_error),
@@ -294,13 +336,13 @@ impl ManagedCatalog {
                                 wait.domain,
                                 wait.principal,
                                 &wait.barcode,
-                                &wait.request,
+                                SourceRequest::Direct(&wait.request),
                             )
                             .await
                             {
                                 Ok(Admission::Claim(_)) => continue,
                                 Ok(Admission::Task(task))
-                                    if task.first_intake
+                                    if task.first_intake != wait.known
                                         && task.history_revision == wait.history_revision
                                         && task.layout == wait.layout
                                         && task.placement == wait.placement
@@ -339,7 +381,10 @@ impl ManagedCatalog {
                                 task.plan.destination.address,
                             )
                             .await?;
-                            require_unreserved_barcode_at(&tr, serial, &task.plan.barcode).await?;
+                            if !task.is_return() {
+                                require_unreserved_barcode_at(&tr, serial, &task.plan.barcode)
+                                    .await?;
+                            }
                             if task_at(&tr, ns, serial, id).await?.is_some() {
                                 return Err(CatalogError::IdempotencyMismatch);
                             }
@@ -409,6 +454,7 @@ async fn fifo_keeps_legacy_claims_and_ends_only_the_frozen_deposit() {
     for (source, order) in [(101, Some(2)), (102, Some(1)), (103, None)] {
         let id = Uuid::new_v4();
         let wait = Waiting {
+            known: false,
             request: IntakeRequest {
                 version: None,
                 management_domain: None,

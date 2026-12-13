@@ -112,19 +112,19 @@ impl PreparedBatch {
                     result["state"] = json!("prepared");
                     result["scope"] = json!(item.resolution.scope);
                     result["source"] = json!(source.placement.address);
-                    if let Some((id, home)) = source.returning {
+                    if let Some((id, _)) = source.returning {
                         result["handoff_generation"] = json!(id);
-                        result["target"] = json!(if self.request.location == "homeslot" {
-                            home
-                        } else {
-                            source.placement.address
-                        });
+                        if self.request.location == "ieslot" {
+                            result["target"] = json!(source.placement.address);
+                        }
                     }
                 } else if let Some(task) = &item.resolution.inbound {
                     result["state"] = json!("prepared");
                     result["scope"] = json!(item.resolution.scope);
                     result["source"] = json!(task.plan.source.address);
-                    result["target"] = json!(task.plan.destination.address);
+                    if !task.select_on_dispatch {
+                        result["target"] = json!(task.plan.destination.address);
+                    }
                     result["handoff_generation"] = json!(task.request.handoff_generation);
                 } else if let Some(path) = &item.resolution.drive {
                     result["state"] = json!("prepared");
@@ -216,7 +216,19 @@ async fn resolve_move_source(
         .as_ref()
         .map(|r| (r.binding.operation, r.binding.plan.source.address));
     let home = returning.map_or(placement.address, |(_, home)| home);
-    let owner = logical_libraries::storage_library_at(tr, ns, serial, home).await?;
+    let dynamic_return = original.as_ref().filter(|r| r.storage_released);
+    let owner = if let Some(record) = dynamic_return {
+        if let Some(logical) = record.binding.logical_library {
+            Some((
+                logical,
+                logical_libraries::revision_at(tr, ns, serial, logical).await?,
+            ))
+        } else {
+            None
+        }
+    } else {
+        logical_libraries::storage_library_at(tr, ns, serial, home).await?
+    };
     let (logical, logical_revision) = owner.unzip();
     if owner.is_none() && logical_libraries::logical_business_enabled_at(tr, serial).await? {
         if logical_filter.is_some() {
@@ -293,9 +305,14 @@ async fn resolve_move_source(
             || placement.robot_map.as_ref() != Some(&plan.map)
             || record.media_identity != placement.identity
             || record.target_placement != placement.generation
-            || library_observations::current_ie_inventory_at(tr, ns, serial)
-                .await?
-                .is_none_or(|i| i.occupied_storage.contains(&home))
+            || dynamic_return.is_some()
+                && history::intake_home(tr, ns, serial, barcode, logical)
+                    .await?
+                    .is_none_or(|(address, map)| address != home || map != plan.map)
+            || dynamic_return.is_none()
+                && library_observations::current_ie_inventory_at(tr, ns, serial)
+                    .await?
+                    .is_none_or(|i| i.occupied_storage.contains(&home))
         {
             return Ok(Some(ResolvedSource::rejection(
                 scope,
@@ -406,6 +423,7 @@ async fn resolve_return(
     if layout_at(tr, serial).await?.is_some_and(|l| l.robot_only) {
         return resolve_move_source(tr, ns, serial, barcode, request, logical_filter).await;
     }
+    intake::waiting::require_free(tr, serial, record.binding.plan.destination.address).await?;
     let original = intake::IntakeRequest {
         version: None,
         management_domain: None,
@@ -423,7 +441,7 @@ async fn resolve_return(
         request.management_domain,
         principal,
         barcode,
-        &original,
+        intake::SourceRequest::Batch(&original),
     )
     .await
     {
@@ -952,7 +970,7 @@ async fn accept_item(
             state: BatchItemState::WaitingResource,
             reason: None,
             queue_order: Some(order),
-            target: Some(task.plan.destination.address),
+            target: (!task.select_on_dispatch).then_some(task.plan.destination.address),
         });
     }
     if let Some(path) = &original.resolution.drive {
@@ -1264,6 +1282,12 @@ async fn inbound_still_bound(
     ns: Uuid,
     task: &intake::IntakeTask,
 ) -> Result<bool> {
+    if intake::waiting::snapshot(tr, ns, &task.scope.library_serial, task.plan.source.address)
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
     match intake::plan(
         tr,
         ns,
@@ -1271,7 +1295,7 @@ async fn inbound_still_bound(
         task.domain,
         task.principal,
         &task.plan.barcode,
-        &task.request,
+        intake::SourceRequest::Batch(&task.request),
     )
     .await
     {
@@ -1405,6 +1429,30 @@ impl ManagedCatalog {
                             }
                             available?;
                             let mut task = task.clone();
+                            if task.select_on_dispatch {
+                                let inv =
+                                    library_observations::current_ie_inventory_at(&tr, ns, serial)
+                                        .await?
+                                        .ok_or(CatalogError::Incomplete)?;
+                                let Some(target) = intake::select_home(
+                                    &tr,
+                                    ns,
+                                    serial,
+                                    task.scope.logical_library,
+                                    &task.plan.map,
+                                    &inv,
+                                    task.plan.home_address,
+                                )
+                                .await?
+                                else {
+                                    continue;
+                                };
+                                task.plan.destination.address = target;
+                                task.plan.home_address = Some(target);
+                                task.plan.validate()?;
+                                task.select_on_dispatch = false;
+                                saved.items[pos].target = Some(target);
+                            }
                             task.request.request_id = idx.item;
                             task.batch = Some(idx.batch);
                             saved.items[pos].state = BatchItemState::Dispatching;

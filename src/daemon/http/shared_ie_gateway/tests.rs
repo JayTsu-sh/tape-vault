@@ -979,9 +979,9 @@ async fn gateway_scenario(robot_only: bool) {
         let mut observed_pending_return = false;
         for (location, target) in [
             ("ieslot", 101),
-            ("homeslot", 1001),
+            ("homeslot", 1003),
             ("ieslot", 101),
-            ("homeslot", 1001),
+            ("homeslot", 1003),
         ] {
             let deadline = Instant::now() + Duration::from_secs(12);
             let body = loop {
@@ -1035,6 +1035,26 @@ async fn gateway_scenario(robot_only: bool) {
                     );
                     if location == "ieslot" {
                         assert_eq!(batch["items"][0]["handoff"], "at_ie");
+                        if moves.load(Ordering::SeqCst) == 1 {
+                            sim.insert_cartridge(SimCartridge::blank("REUSEL8", 1 << 20), 0)
+                                .unwrap();
+                            let basic = BasicChanger(sim.changer_as(3), Default::default());
+                            let sample = executor::management::capture_changer(
+                                &basic, &serial, &drives, 3, round,
+                            )
+                            .unwrap();
+                            catalog
+                                .record_changer_inventory_sample(
+                                    &serial,
+                                    route,
+                                    DeviceClaim { node: 3, round },
+                                    &sample.observation,
+                                    None,
+                                )
+                                .await
+                                .unwrap();
+                            catalog.assert_robot_return_capacity(&serial).await;
+                        }
                         assert!(
                             catalog
                                 .begin_drive_ha_release(&serial, route, Uuid::new_v4())
@@ -1231,6 +1251,9 @@ async fn gateway_scenario(robot_only: bool) {
         assert!(Instant::now() < deadline, "{pickup}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // Both exports were picked up. Reuse T001's former address before it returns.
+    sim.insert_cartridge(SimCartridge::blank("REUSEL8", 1 << 20), 0)
+        .unwrap();
     let deposit_path = format!("/libraries/{serial}/admin/ie-deposits?management_domain={domain}");
     // A complete but unexpected insert/remove pair leaves an unowned empty case.
     let transient = Uuid::new_v4();
@@ -1360,7 +1383,7 @@ async fn gateway_scenario(robot_only: bool) {
     );
     let (status, intake) = send("POST", &intake_path, intake_request.clone()).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{intake}");
-    assert_eq!(intake["target"], 1001);
+    assert_eq!(intake["target"], 1002);
     let intake_url = format!(
         "{}?management_domain={domain}",
         intake["status_url"].as_str().unwrap()
@@ -1467,7 +1490,7 @@ async fn gateway_scenario(robot_only: bool) {
     assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
     assert_eq!(
         receipt["target"], 1003,
-        "the out-of-library tape still owns 1002"
+        "the returned tape occupies its newly assigned slot"
     );
     let new_intake_url = format!(
         "{}?management_domain={domain}",
@@ -1518,6 +1541,23 @@ async fn gateway_scenario(robot_only: bool) {
     let (_, export) = send("GET", &out_url, Value::Null).await;
     assert_eq!(export["items"][0]["handoff"], "returned");
 
+    // The single-item endpoint must choose its target during admission, not wait for a batch dispatcher.
+    let (_, direct) = single_move("ieslot").await;
+    let path = format!("/libraries/{serial}/admin/tapes/T003L8/return?management_domain={domain}");
+    let body = json!({"request_id":Uuid::new_v4(),"logical_library":logical,
+        "handoff_generation":direct["items"][0]["handoff_generation"]});
+    let (status, accepted) = send("POST", &path, body.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    assert_eq!(accepted["target"], 1003);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let (_, receipt) = send("POST", &path, body.clone()).await;
+        if receipt["execution"]["phase"] == "succeeded" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{receipt}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let (_, replacement) = single_move("ieslot").await;
     let export = replacement["items"][0]["handoff_generation"].clone();
     let (status, pickup) = send(
@@ -1775,9 +1815,8 @@ async fn gateway_scenario(robot_only: bool) {
 
     let mut robot = crate::changer::commands::MediumChanger::new(&changer);
     let map = robot.load_address_map().unwrap().clone();
-    robot
-        .move_medium_once(map.storage_start, map.dt_start)
-        .unwrap();
+    let actual_home = map.storage_start + 1;
+    robot.move_medium_once(actual_home, map.dt_start).unwrap();
     let publish_drive_inventory = || async {
         let sample = executor::management::capture_changer(
             &changer,
@@ -1806,22 +1845,16 @@ async fn gateway_scenario(robot_only: bool) {
     assert_eq!(status, StatusCode::OK, "{prepared}");
     assert_eq!(prepared["items"][0]["state"], "prepared", "{prepared}");
     assert_eq!(prepared["items"][0]["source"], map.dt_start);
-    assert_eq!(prepared["items"][0]["target"], map.storage_start);
-    robot
-        .move_medium_once(map.dt_start, map.storage_start)
-        .unwrap();
-    robot
-        .move_medium_once(map.storage_start, map.dt_start)
-        .unwrap();
+    assert_eq!(prepared["items"][0]["target"], actual_home);
+    robot.move_medium_once(map.dt_start, actual_home).unwrap();
+    robot.move_medium_once(actual_home, map.dt_start).unwrap();
     publish_drive_inventory().await;
     drive_return["source_proofs"] = prepared["source_proofs"].clone();
     let (status, rejected) = send("POST", "/admin/move-batches", drive_return).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{rejected}");
     assert_eq!(rejected["items"][0]["reason"], "original_drive_mount_ended");
 
-    robot
-        .move_medium_once(map.dt_start, map.storage_start)
-        .unwrap();
+    robot.move_medium_once(map.dt_start, actual_home).unwrap();
     let (events, returned_events) = mpsc::channel();
     let medium = sim.clone();
     let (drive_actor, _) = crate::daemon::drive::spawn_drive_actor_with_shared_ie(
@@ -1943,7 +1976,7 @@ async fn gateway_scenario(robot_only: bool) {
         verified["items"][0]["item_id"]
     );
     assert_eq!(terminal["items"][0]["source"], map.dt_start);
-    assert_eq!(terminal["items"][0]["target"], map.storage_start);
+    assert_eq!(terminal["items"][0]["target"], actual_home);
     assert_eq!(
         send("POST", "/admin/move-batches", input).await,
         (StatusCode::ACCEPTED, terminal)
@@ -2002,7 +2035,7 @@ async fn gateway_scenario(robot_only: bool) {
     };
     let command = Uuid::new_v4();
     let address = map.ie_start;
-    let source = map.storage_start;
+    let source = actual_home;
     let plan = MovePlan {
         version: 1,
         barcode: "T001L8".into(),
@@ -2257,6 +2290,11 @@ async fn gateway_scenario(robot_only: bool) {
     // Lost lock after an inbound MOVE. A matching barcode alone must not settle it.
     let inbound_path =
         format!("/libraries/{serial}/admin/tapes/T004L8/intake?management_domain={domain}");
+    sim.insert_cartridge(SimCartridge::blank("REUSE2L8", 1 << 20), 1)
+        .unwrap();
+    // The inspected removal also retired T003's claim on 1003.
+    sim.insert_cartridge(SimCartridge::blank("REUSE3L8", 1 << 20), 2)
+        .unwrap();
     sim.insert_cartridge(SimCartridge::blank("BLOCKER", 1 << 20), 3)
         .unwrap();
     publish_replacement().await;
@@ -2314,6 +2352,7 @@ async fn gateway_scenario(robot_only: bool) {
         .unwrap();
     assert_eq!(task.request.request_id, inbound_id);
     let home = task.plan.destination.address;
+    assert_eq!(home, map.storage_start + 3);
     let token = device
         .acquire_ie_lock(address, inbound_id, claim.reservation())
         .unwrap();

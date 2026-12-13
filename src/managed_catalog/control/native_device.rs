@@ -120,7 +120,7 @@ fn home_prefix(ns: Uuid, serial: &str) -> Vec<u8> {
     append_component(&mut out, serial.as_bytes());
     out
 }
-fn home_key(ns: Uuid, serial: &str, barcode: &str) -> Vec<u8> {
+pub(super) fn home_key(ns: Uuid, serial: &str, barcode: &str) -> Vec<u8> {
     let mut out = home_prefix(ns, serial);
     append_component(&mut out, barcode.as_bytes());
     out

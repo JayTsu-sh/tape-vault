@@ -160,7 +160,7 @@ fn definition(record: &CreateLogicalLibrary, revision: u64) -> Value {
         "resources":record.resources})
 }
 
-async fn revision_at(tr: &Transaction, ns: Uuid, serial: &str, id: Uuid) -> Result<u64> {
+pub(super) async fn revision_at(tr: &Transaction, ns: Uuid, serial: &str, id: Uuid) -> Result<u64> {
     let raw = tr
         .get(&by_id(at(ns, serial, b'v'), id), false)
         .await?
@@ -422,6 +422,13 @@ pub(super) async fn require_mechanical_locations(
     use management::moves::MoveLocationKind;
     mechanical_resources_at(tr, ns, serial, request).await?;
     let expected = request.logical_library();
+    let storage: Vec<_> = locations
+        .iter()
+        .filter(|l| l.kind == MoveLocationKind::Storage)
+        .map(|l| l.address)
+        .chain(home)
+        .collect();
+    management::shared_ie::require_return_capacity(tr, ns, serial, expected, &storage).await?;
     let prefix = at(ns, serial, b'r');
     let mut keys = Vec::with_capacity(locations.len() + 1);
     let own = selected_pool::original_tape_at(tr, request).await?;
@@ -1287,7 +1294,8 @@ async fn resources_idle(
     inventory: &Inventory,
     resources: &LogicalLibraryResources,
 ) -> Result<bool> {
-    Ok(!inventory.has_occupied_resource(resources)
+    let released = management::shared_ie::released_sources_at(tr, ns, serial).await?;
+    Ok(!inventory.has_occupied_resource(resources, &released)
         && !management::shared_ie::history::uses_storage_at(tr, serial, &resources.storage_slots)
             .await?
         && native_device::home_claims_in(tr, ns, serial, &resources.storage_slots)
@@ -1338,7 +1346,11 @@ async fn require_resources_available(
 }
 
 impl Inventory {
-    fn has_occupied_resource(&self, removed: &LogicalLibraryResources) -> bool {
+    fn has_occupied_resource(
+        &self,
+        removed: &LogicalLibraryResources,
+        released: &BTreeSet<(u16, u16, String)>,
+    ) -> bool {
         let view = self.view(Some(removed));
         view["observation"]["volumes"]
             .as_array()
@@ -1349,6 +1361,15 @@ impl Inventory {
                     .into_iter()
                     .flatten()
                     .any(|volume| {
+                        if volume["element_type"] == 3
+                            && released.iter().any(|(ie, source, label)| {
+                                volume["address"] == *ie
+                                    && volume["source_address"] == *source
+                                    && volume["barcode"] == *label
+                            })
+                        {
+                            return false;
+                        }
                         // 磁带已在存储槽时，设备的来源地址只记录上一次移动。
                         volume["element_type"]
                             != crate::changer::element::ElementType::Storage as u8
@@ -1481,6 +1502,7 @@ impl ManagedCatalog {
                     for &slot in &added.ie_slots {
                         management::shared_ie::require_exclusive_ie_at(&tr, serial, slot).await?;
                     }
+                    management::shared_ie::require_return_capacity(&tr,ns,serial,Some(id),&removed.storage_slots).await?;
                     require_resources_available(&tr, ns, serial, id, &[&removed, &added]).await?;
                     if !resources_idle(&tr, ns, serial, &inventory, &removed).await? {
                         return Ok(Change::Conflict("待释放资源仍有介质占用或 home 引用"));
@@ -1551,16 +1573,20 @@ mod tests {
             resources: None,
             status: "current",
         };
-        assert!(!inventory.has_occupied_resource(&removed));
+        assert!(!inventory.has_occupied_resource(&removed, &BTreeSet::new()));
 
         let volume = &mut inventory.observation.as_mut().unwrap()["volumes"][0];
         volume["element_type"] = json!(3);
         volume["address"] = json!(102);
-        assert!(inventory.has_occupied_resource(&removed));
+        assert!(inventory.has_occupied_resource(&removed, &BTreeSet::new()));
+        let released = BTreeSet::from([(102, 1008, "L00284L8".to_string())]);
+        assert!(!inventory.has_occupied_resource(&removed, &released));
+        inventory.observation.as_mut().unwrap()["volumes"][0]["element_type"] = json!(4);
+        assert!(inventory.has_occupied_resource(&removed, &released));
 
         let volume = &mut inventory.observation.as_mut().unwrap()["volumes"][0];
         volume["element_type"] = json!(2);
         volume["address"] = json!(1008);
-        assert!(inventory.has_occupied_resource(&removed));
+        assert!(inventory.has_occupied_resource(&removed, &BTreeSet::new()));
     }
 }

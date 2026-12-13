@@ -13,7 +13,7 @@ section{padding:clamp(16px,3vw,36px);margin-bottom:22px;border:1px solid #d8e4e2
 @media(max-width:970px){main{display:block;padding-top:12px}nav{display:none}select{display:block;position:sticky;top:0;width:100%;background:white;padding:10px;border:1px solid #bfd3d0;border-radius:6px;margin-bottom:12px}html{scroll-padding-top:62px}.wrap{flex-wrap:wrap;padding:26px 0}svg{width:340px}body{font-size:15px}section{margin-bottom:14px}}
 @media print{nav,select,svg{display:none}main,.wrap{display:block;width:100%}header,header p,.brand{background:white;color:black}section{padding:0;border:0}body,table{font-size:10pt;background:white}.table,pre{overflow:visible;white-space:pre-wrap}table{min-width:0}th{color:black;background:#eee}tr,h2,h3{break-inside:avoid}h2,h3{break-after:avoid}}
 </style></head>
-<body id="top"><header><div class="wrap"><div><div class="brand">TAPE VAULT　 /　 PR #81　 /　 目标设计</div>
+<body id="top"><header><div class="wrap"><div><div class="brand">TAPE VAULT　 /　 PR #81　 /　 动态归槽设计</div>
 <h1>共享 I/E 搬带与动态归槽</h1><p>逻辑库归属保持不变，存储位置随实际搬运更新。</p></div>
 <svg viewBox="0 0 390 146" role="img" aria-label="T001 从共享 I/E 101 回到 A 库的 1002，原槽 1001 已被 T004 占用">
 <g fill="none" stroke="#699199"><rect x="171" y="2" width="217" height="142" rx="12"/><rect x="3" y="71" width="110" height="50" rx="7"/><rect x="191" y="36" width="177" height="38" rx="6"/></g>
@@ -40,7 +40,7 @@ section{padding:clamp(16px,3vw,36px);margin-bottom:22px;border:1px solid #d8e4e2
 <a href="#s14"><span>17</span>实现边界</a>
 <a href="#s15"><span>18</span>验收标准</a></nav>
 <article><select aria-label="跳转章节" onchange="location.hash=this.value"><option value="decision">1 · 决策与示例</option><option value="allocation">2 · 选槽、事务与升级</option><option value="s0">3 · 术语速查</option><option value="s1">4 · 路径总览</option><option value="s2">5 · 业务装带</option><option value="s3">6 · 存储槽出库</option><option value="s4">7 · 收回与重新入库</option><option value="s5">8 · 驱动器归槽</option><option value="s6">9 · 禁止驱动器直出</option><option value="pool-cases">10 · 池归属与权限</option><option value="s8">11 · 命令与重试</option><option value="s9">12 · 资源边界</option><option value="s10">13 · 任务与槽位生命周期</option><option value="s11">14 · 历史归属核对</option><option value="s12">15 · 故障与恢复</option><option value="s13">16 · CLI、SDK 与 HTTP</option><option value="s14">17 · 实现边界</option><option value="s15">18 · 验收标准</option></select>
-<p><strong>本次修订的边界。</strong> 这是 PR #81 的目标设计。代码基线 <code>2d28a23</code> 仍按原 home 预约和归槽。本文描述的提前释放、动态选槽和历史数据迁移尚未实现，不能据此手工清除现有预约。原生独占 I/E 路径不在本次变更范围内。</p>
+<p><strong>版本边界。</strong> PR #81 在共享 I/E 路由 v6 启用动态归槽。v5 继续保护原槽，统一升级各节点并在整库交还后重新发布布局才会切换。禁止手工清除预约。原生独占 I/E 和驱动器装载回程规则保持不变。</p>
 <p>一套管理系统的多个 HA 节点共用同一个 FDB 目录。共享发生在受管逻辑库之间。内置 Unix 入口以本机 root 代表集群管理员，首次启动自动生成管理域和管理员身份，后续节点复用。无需手动分配 UUID 或部署独立管理平台。外部网关模式保留逐用户授权和独立见证。两种模式都要验证原请求、介质和设备证据，缺少可信证据时停止相关操作。</p>
 <section id="decision"><h2>决策与示例</h2>
 <p><strong>磁带回原逻辑库，存储槽按需分配。</strong> 从共享 I/E 收回或重新入库时，优先选择仍符合条件的原槽。原槽被占、停用或已改划时，在同一逻辑库选其他合格空槽。已确认到达 I/E 的介质不再占用历史存储槽。驱动器装载期间仍保留归槽位置。</p>
@@ -170,9 +170,11 @@ section{padding:clamp(16px,3vw,36px);margin-bottom:22px;border:1px solid #d8e4e2
 </ol>
 <h3>纯机械模式的回程容量</h3>
 <p>按逻辑库计算可用回程容量。每次暂存确认后，在释放源地址预约的同一事务登记一份回程需求。分配空槽给其他用途时，扣除已预约、隔离及不可用的槽后，剩余合格空槽数须覆盖尚未选定目标的回程需求。收回选定目标时把该需求转换为具体预约，发令前取消时原子恢复需求。所有影响这一余量的分配和改划须在同一库的容量记录上冲突。若设备故障导致余量不足，优先恢复容量并暂停会进一步挤占空槽的操作。已取至库外的磁带不保留回程容量。</p>
+<p>实现使用现有交接记录和机械执行权。确认出库的交接保存源槽已释放标志。新分配在同一事务读取本库交接、库存及候选槽占用，按仍有效的交接计数。机械执行权记录包含选定的目标和原操作，独占整台机械手，在途操作期间阻止其他分配。取消发令前的计划时交接仍在，确认收回后才结清。无需单独维护容易漂移的计数器。</p>
 <h3>升级与回退</h3>
 <p>先冻结相关库的新搬运并排空在途任务。旧记录中的装载回程槽、未结清交接及未知命令继续受原规则保护。按物理库核对库存、介质历史与双向索引，逐批将已结束操作的旧 home 转为最近存储位置。仅对已证实无活动引用的槽解除历史排他索引，保留迁移进度和原证据。冲突项隔离，不能批量清锁。</p>
-<p>全部执行节点支持新语义后才能切换目录版本并恢复受理。旧节点拒绝新格式。回退前须停发新任务，确认动态分配后的实际位置能生成一致的旧映射。存在多个历史介质共用同一最近地址等无法还原的情形时，阻止直接回退。</p>
+<p>当前以一座物理库为升级单位。发布前由管理员确认全部执行节点均已升级，服务不会自动探测各节点的二进制版本。离线发布在同一个 FDB 事务内按每页 100 项核对条码和槽位两个方向的索引，原子提交布局、迁移结果、路由 v6 和原操作回执。中途冲突或超过事务预算时保留旧版本，排除原因后按原操作重试。上次成功的发布回执是恢复检查点，不保存部分页的迁移进度。</p>
+<p>全部执行节点支持新语义后才能切换目录版本并恢复受理。旧节点拒绝新格式。回退前须停发新任务，确认动态分配后的实际位置能生成一致的旧映射。存在多个历史介质共用同一最近地址等无法还原的情形时，阻止直接回退。恢复独占槽映射不会把 v6 目录降级到 v5，当前没有自动降级入口。</p>
 </section>
 <section id="s0"><h2>核心术语速查</h2>
 <div class="table" tabindex="0"><table>
@@ -285,7 +287,7 @@ section{padding:clamp(16px,3vw,36px);margin-bottom:22px;border:1px solid #d8e4e2
 </section>
 <section id="s3"><h2>② 存储槽 → I/E：从库内出库</h2>
 <p><strong>受控布局的出库凭证。</strong> 客户端在发送首次执行请求前持久保存服务端解析的原介质与在位凭证；服务端受理时复核凭证。单盘和批次均在受理时固定介质身份、原存储槽及本次在位代次；同盘离开后再回到同槽须产生新代次。断电、维护开仓、设备执行权失守或事件记录中断后，当前 owner 先冻结受影响的存储槽。无法证明连续在位时，持久作废旧代次；恢复盘点只能建立新代次。旧凭证及未发令的排队项按原路径已结束处理；已有发令意图的项保留原计划和占用，先核对原结果。排队只延后分配目标 I/E。发令前发现原代次已结束，原项终止并报告原路径已结束。回执不明先查原操作。若首次提交从未受理，仅在客户端持久保存的权威绑定仍可验证时恢复；缺少原绑定时提示重新确认，不自动按当前条码选带。</p>
-<p><strong>出库命令（目标设计）。</strong> 已配置服务地址时，只需执行 <code>ltfsctl tape move AA0013L8 -L ieslot</code>。首次提交指定条码和目的地；-L ieslot 表示物理出库，-L homeslot 表示按来源执行归槽。连接地址未配置时使用 <code>ltfsctl -e unix:/run/tape-rs/ie.sock tape move AA0013L8 -L ieslot</code>。目的地固定为物理库共享清单中获授权的可出库 I/E 槽；系统选择具体槽位。完成后磁带保留原池、卷和文件目录记录。</p>
+<p><strong>出库命令。</strong> 已配置服务地址时，只需执行 <code>ltfsctl tape move AA0013L8 -L ieslot</code>。首次提交指定条码和目的地；-L ieslot 表示物理出库，-L homeslot 表示按来源执行归槽。连接地址未配置时使用 <code>ltfsctl -e unix:/run/tape-rs/ie.sock tape move AA0013L8 -L ieslot</code>。目的地固定为物理库共享清单中获授权的可出库 I/E 槽；系统选择具体槽位。完成后磁带保留原池、卷和文件目录记录。</p>
 <p><strong>按条码定位。</strong> 服务端从 FDB 检索可操作范围内的介质，核对物理库、所属逻辑库（如已启用）、当前池或未分池状态、归属修订及可信库存。唯一且有权的匹配项才能进入规划。多个可操作物理库同码时返回歧义，可用小写 -l 限定物理库或逻辑库；同一物理库仍有重码则停止并要求核对实物。找不到可操作介质、历史与库存冲突，或依赖不可用导致无法判断唯一性时，均不得预约或发令。错误信息仅展示操作者有权限查看的范围。</p>
 <p><strong>固定原请求。</strong> 客户端首次提交前自动持久保存操作 UUID、条码、目的地 ieslot 及可选带库范围，并显示请求文件路径。服务端把操作 UUID 和解析结果持久绑定；同一 UUID 重试查回原结果，即使条码后来出现在另一物理库，也不能重新选择介质。分配目标时将其与受理时的源绑定及布局代次一起持久保存；发令前重新核验原介质、当前归属、离线状态和权限。回执显示任务 ID、物理库、逻辑库、池（或未分池）、条码、实际源位和已选目标。等槽期间目标显示待分配。</p>
 <p><strong>正常。</strong> 1001 有带，101 可出库且空闲。A 的原任务预约 101，核实到位后释放机械执行权和 1001 的临时预约。101 在纯机械布局显示 <code>at_ie</code>，在受控布局完成解锁后显示 <code>awaiting_pickup</code>。其他库必须等原交接结清才能使用 101。</p>
@@ -440,7 +442,7 @@ section{padding:clamp(16px,3vw,36px);margin-bottom:22px;border:1px solid #d8e4e2
 </table></div>
 </section>
 <section id="s6"><h2>驱动器 → I/E：拒绝直接出库</h2>
-<p><strong>准入。</strong> 收到出库请求时，执行器从可信库存确认磁带仍在驱动器，应提示“磁带位于驱动器，请先归槽后出库”。此规则适用于未分池带和已离线池成员，也适用于已经退带但仍在驱动元素内的磁带。当前分支 d563def 仍有驱动器直出实现，本节规定目标行为。</p>
+<p><strong>准入。</strong> 收到出库请求时，执行器从可信库存确认磁带仍在驱动器，应提示“磁带位于驱动器，请先归槽后出库”。此规则适用于未分池带和已离线池成员，也适用于已经退带但仍在驱动元素内的磁带。旧式直出仅允许按原任务核对结果。</p>
 <div class="table" tabindex="0"><table>
 <thead>
 <tr>
@@ -1003,7 +1005,7 @@ section{padding:clamp(16px,3vw,36px);margin-bottom:22px;border:1px solid #d8e4e2
 <li><strong>实带验收</strong>独立验证受管换带器视野、方向位、门开闭后的库存状态和实际物理取带。在同一受管视野内用两个软件逻辑库共享至少一个元素，先做无竞争和有竞争流程，再核对原有池、卷、目录及未受影响设备的可用性。模拟结果和实带结果分别报告。</li>
 </ul>
 </section>
-<footer>PR #81　·　基线 2d28a23　·　目标设计，待实现　　<a href="#top">返回顶部 ↑</a></footer>
+<footer>PR #81　·　共享 I/E 路由 v6　　<a href="#top">返回顶部 ↑</a></footer>
 </article></main>
 <script>
 const sections=[...document.querySelectorAll('section')],links=document.querySelectorAll('nav a'),sel=document.querySelector('select')

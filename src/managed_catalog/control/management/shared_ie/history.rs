@@ -18,6 +18,8 @@ struct MediaHistory {
     home: u16,
     map: ElementAddressMap,
     first_export: Uuid,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    outside: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -110,7 +112,8 @@ async fn existing(
 ) -> Result<Option<MediaHistory>> {
     let found = read::<MediaHistory>(tr, &barcode_key(serial, &export.plan.barcode)).await?;
     if let Some(saved) = &found
-        && (saved.namespace != export.namespace
+        && (saved.outside
+            || saved.namespace != export.namespace
             || saved.logical_library != export.logical_library
             || saved.barcode != export.plan.barcode
             || Some(saved.home) != export.plan.home_address
@@ -133,36 +136,213 @@ async fn existing(
     Ok(found)
 }
 
+async fn require_matching_claims(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+    home: u16,
+    map: &ElementAddressMap,
+) -> Result<()> {
+    let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
+    if moves::home_at(tr, ns, serial, barcode)
+        .await?
+        .is_some_and(|p| p.home_address != Some(home) || &p.map != map)
+        || tr
+            .get(&native_device::home_key(ns, serial, barcode), false)
+            .await?
+            .is_some()
+            && ManagedCatalog::native_device_home_at(tr, ns, serial, barcode, assignment.as_ref())
+                .await?
+                != Some(home)
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
+    Ok(())
+}
+
 pub(super) async fn require_home(
     tr: &Transaction,
     serial: &str,
     export: &SharedExport,
 ) -> Result<()> {
     existing(tr, serial, export).await?;
+    if routing::dynamic_storage_at(tr, serial).await? {
+        require_matching_claims(
+            tr,
+            export.namespace,
+            serial,
+            &export.plan.barcode,
+            export.plan.home_address.ok_or(CatalogError::Incomplete)?,
+            &export.plan.map,
+        )
+        .await?;
+    }
     Ok(())
 }
 
 pub(super) async fn record(tr: &Transaction, serial: &str, export: &SharedExport) -> Result<()> {
-    if existing(tr, serial, export).await?.is_some() {
-        return Ok(());
-    }
+    let previous = existing(tr, serial, export).await?;
     let home = export
         .plan
         .home_address
         .ok_or(CatalogError::Corrupt("共享出库无 home"))?;
-    save(
-        tr,
-        serial,
-        MediaHistory {
-            namespace: export.namespace,
-            logical_library: export.logical_library,
-            barcode: export.plan.barcode.clone(),
-            home,
-            map: export.plan.map.clone(),
-            first_export: export.operation,
-        },
-    )
-    .await
+    if previous.is_none() {
+        save(
+            tr,
+            serial,
+            MediaHistory {
+                namespace: export.namespace,
+                logical_library: export.logical_library,
+                barcode: export.plan.barcode.clone(),
+                home,
+                map: export.plan.map.clone(),
+                first_export: export.operation,
+                outside: false,
+            },
+        )
+        .await?;
+    }
+    if routing::dynamic_storage_at(tr, serial).await? {
+        let mut history = read::<MediaHistory>(tr, &barcode_key(serial, &export.plan.barcode))
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        release_home(tr, serial, &mut history).await?;
+    }
+    Ok(())
+}
+
+// A verified departure retires only this barcode's active storage references.
+async fn release_home(tr: &Transaction, serial: &str, history: &mut MediaHistory) -> Result<()> {
+    let ns = history.namespace;
+    let barcode = &history.barcode;
+    require_matching_claims(tr, ns, serial, barcode, history.home, &history.map).await?;
+    if read::<String>(tr, &home_key(serial, history.home))
+        .await?
+        .as_deref()
+        != Some(barcode.as_str())
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
+    moves::clear_home_at(tr, ns, serial, barcode);
+    native_device::clear_home_at(tr, ns, serial, barcode);
+    tr.clear(&home_key(serial, history.home));
+    history.outside = true;
+    write(tr, &barcode_key(serial, barcode), history)
+}
+
+pub(super) async fn arrive(
+    tr: &Transaction,
+    serial: &str,
+    ns: Uuid,
+    logical: Option<Uuid>,
+    barcode: &str,
+    address: u16,
+    map: &ElementAddressMap,
+) -> Result<()> {
+    let mut history = read::<MediaHistory>(tr, &barcode_key(serial, barcode))
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if history.namespace != ns
+        || history.logical_library != logical
+        || history.barcode != barcode
+        || !history.outside
+        || tr.get(&home_key(serial, address), false).await?.is_some()
+        || logical_libraries::storage_library_at(tr, ns, serial, address)
+            .await?
+            .map(|v| v.0)
+            != logical
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
+    history.home = address;
+    history.map = map.clone();
+    history.outside = false;
+    write(tr, &barcode_key(serial, barcode), &history)?;
+    write(tr, &home_key(serial, address), &history.barcode)
+}
+
+pub(super) async fn migrate(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    map: &ElementAddressMap,
+    elements: &[ElementStatus],
+) -> Result<()> {
+    if routing::dynamic_storage_at(tr, serial).await? {
+        return Ok(());
+    }
+    // Read both directions before retiring any legacy key. Neither a dangling
+    // home nor a missing reverse index may silently become allocatable.
+    let labels = physical_key(serial, b'H', &[]);
+    let mut cursor = None;
+    loop {
+        let page = read_page(tr, &labels, cursor.as_deref(), 100, false).await?;
+        for (key, raw) in page.items {
+            let row: MediaHistory = serde_json::from_slice(&raw)
+                .map_err(|_| CatalogError::Corrupt("原介质归属记录无效"))?;
+            if row.outside
+                || row.namespace != ns
+                || key != barcode_key(serial, &row.barcode)
+                || read::<String>(tr, &home_key(serial, row.home))
+                    .await?
+                    .as_deref()
+                    != Some(&row.barcode)
+            {
+                return Err(CatalogError::OwnerFenced);
+            }
+        }
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let prefix = physical_key(serial, b'K', &[]);
+    let mut after = None;
+    loop {
+        let page = read_page(tr, &prefix, after.as_deref(), 100, false).await?;
+        for (key, raw) in page.items {
+            let barcode: String = serde_json::from_slice(&raw)
+                .map_err(|_| CatalogError::Corrupt("原归槽索引无效"))?;
+            let mut history = read::<MediaHistory>(tr, &barcode_key(serial, &barcode))
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            if history.namespace != ns
+                || history.barcode != barcode
+                || history.map != *map
+                || key != home_key(serial, history.home)
+                || history.outside
+            {
+                return Err(CatalogError::OwnerFenced);
+            }
+            let row = elements
+                .iter()
+                .find(|e| e.address == history.home && e.element_type == ElementType::Storage)
+                .ok_or(CatalogError::Incomplete)?;
+            if row.full && row.volume_tag.as_deref() == Some(&barcode) {
+                continue;
+            }
+            if row.full
+                || row.accessible != Some(true)
+                || row.exception
+                || row.disabled
+                || elements.iter().any(|r| {
+                    r.full
+                        && (r.volume_tag.is_none()
+                            || r.volume_tag.as_deref() == Some(&barcode)
+                            || r.element_type == ElementType::DataTransfer)
+                })
+            {
+                return Err(CatalogError::Incomplete);
+            }
+            require_unreserved_storage_at(tr, serial, history.home).await?;
+            release_home(tr, serial, &mut history).await?;
+        }
+        after = page.next;
+        if after.is_none() {
+            return Ok(());
+        }
+    }
 }
 
 async fn save(tr: &Transaction, serial: &str, saved: MediaHistory) -> Result<()> {
@@ -180,7 +360,8 @@ async fn save(tr: &Transaction, serial: &str, saved: MediaHistory) -> Result<()>
     let current = read::<MediaHistory>(tr, &barcode_key(serial, &saved.barcode)).await?;
     let occupied = read::<String>(tr, &home_key(serial, saved.home)).await?;
     if let Some(current) = current {
-        if occupied.as_deref() != Some(saved.barcode.as_str())
+        if current.outside != saved.outside
+            || (!current.outside && occupied.as_deref() != Some(saved.barcode.as_str()))
             || current.home != saved.home
             || current.namespace != saved.namespace
             || current.logical_library != saved.logical_library
@@ -190,11 +371,13 @@ async fn save(tr: &Transaction, serial: &str, saved: MediaHistory) -> Result<()>
         }
         return Ok(());
     }
-    if occupied.is_some() {
+    if !saved.outside && occupied.is_some() {
         return Err(CatalogError::Invalid("历史清单的 home 已有介质绑定"));
     }
     write(tr, &barcode_key(serial, &saved.barcode), &saved)?;
-    write(tr, &home_key(serial, saved.home), &saved.barcode)?;
+    if !saved.outside {
+        write(tr, &home_key(serial, saved.home), &saved.barcode)?;
+    }
     if let Some(id) = saved.logical_library {
         tr.set(&library_key(serial, id), b"1");
     }
@@ -206,10 +389,10 @@ pub(super) fn normalize_manifest(entries: &mut [HistoryEntry]) -> Result<()> {
         return Err(CatalogError::Invalid("历史清单条目超过上限"));
     }
     entries.sort_unstable_by(|a, b| a.barcode.cmp(&b.barcode));
-    let mut homes = BTreeSet::new();
+
     for entry in entries.iter() {
         validate_barcode(&entry.barcode)?;
-        if entry.logical_library.is_some_and(|id| id.is_nil()) || !homes.insert(entry.home) {
+        if entry.logical_library.is_some_and(|id| id.is_nil()) {
             return Err(CatalogError::Invalid("历史清单的归属或 home 无效"));
         }
     }
@@ -269,13 +452,13 @@ pub(super) async fn publish_coverage(
         ));
     }
     for entry in entries {
-        if logical_libraries::storage_library_at(tr, ns, serial, entry.home)
-            .await?
-            .map(|(logical, _)| logical)
-            != entry.logical_library
+        if entry.home.wrapping_sub(map.storage_start) >= map.storage_count
             || entry.logical_library.is_some() != partitioned
         {
-            return Err(CatalogError::Invalid("历史清单的 home 不属于原逻辑带库"));
+            return Err(CatalogError::Invalid("历史清单的地址或原逻辑带库无效"));
+        }
+        if let Some(id) = entry.logical_library {
+            logical_libraries::require_library_at(tr, ns, serial, id).await?;
         }
         save(
             tr,
@@ -287,6 +470,7 @@ pub(super) async fn publish_coverage(
                 home: entry.home,
                 map: map.clone(),
                 first_export: operation,
+                outside: true,
             },
         )
         .await?;
@@ -312,6 +496,7 @@ pub(super) async fn publish_coverage(
                 home: element.address,
                 map: map.clone(),
                 first_export: operation,
+                outside: false,
             },
         )
         .await?;
@@ -356,6 +541,7 @@ pub(super) async fn record_first_intake(
             home: plan.destination.address,
             map: plan.map.clone(),
             first_export: operation,
+            outside: false,
         },
     )
     .await
@@ -392,16 +578,40 @@ pub(super) async fn verified_home(
     barcode: &str,
     logical: Option<Uuid>,
 ) -> Result<Option<(u16, ElementAddressMap)>> {
+    checked_home(tr, namespace, serial, barcode, logical, false).await
+}
+
+pub(super) async fn intake_home(
+    tr: &Transaction,
+    namespace: Uuid,
+    serial: &str,
+    barcode: &str,
+    logical: Option<Uuid>,
+) -> Result<Option<(u16, ElementAddressMap)>> {
+    let outside = routing::dynamic_storage_at(tr, serial).await?;
+    checked_home(tr, namespace, serial, barcode, logical, outside).await
+}
+
+async fn checked_home(
+    tr: &Transaction,
+    namespace: Uuid,
+    serial: &str,
+    barcode: &str,
+    logical: Option<Uuid>,
+    outside: bool,
+) -> Result<Option<(u16, ElementAddressMap)>> {
     let Some(saved) = read::<MediaHistory>(tr, &barcode_key(serial, barcode)).await? else {
         return Ok(None);
     };
-    if saved.barcode != barcode
+    if saved.outside != outside
+        || saved.barcode != barcode
         || saved.namespace != namespace
         || saved.logical_library != logical
-        || read::<String>(tr, &home_key(serial, saved.home))
-            .await?
-            .as_deref()
-            != Some(barcode)
+        || !saved.outside
+            && read::<String>(tr, &home_key(serial, saved.home))
+                .await?
+                .as_deref()
+                != Some(barcode)
     {
         return Err(CatalogError::Invalid(
             "入库目标与介质的原逻辑库和 home 不符",

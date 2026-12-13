@@ -35,6 +35,9 @@ pub(crate) enum IntakePhase {
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct IntakeTask {
+    // In a prepared batch the old address is a preference, never a reservation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) select_on_dispatch: bool,
     version: u8,
     pub(crate) request: IntakeRequest,
     pub(crate) scope: MoveBatchScope,
@@ -162,6 +165,11 @@ pub(in crate::managed_catalog::control) async fn intake_gate_at(
 pub(super) mod waiting;
 use waiting::{Admission, ClaimPhase, Waiting};
 
+pub(super) enum SourceRequest<'a> {
+    Direct(&'a IntakeRequest),
+    Batch(&'a IntakeRequest),
+}
+
 pub(super) async fn plan(
     tr: &Transaction,
     ns: Uuid,
@@ -169,7 +177,7 @@ pub(super) async fn plan(
     domain: Uuid,
     principal: Uuid,
     barcode: &str,
-    request: &IntakeRequest,
+    request: SourceRequest<'_>,
 ) -> Result<IntakeTask> {
     match candidate(tr, ns, serial, domain, principal, barcode, request).await? {
         Admission::Task(task) => Ok(*task),
@@ -184,8 +192,12 @@ async fn candidate(
     domain: Uuid,
     principal: Uuid,
     barcode: &str,
-    request: &IntakeRequest,
+    source_request: SourceRequest<'_>,
 ) -> Result<Admission> {
+    let (request, batch) = match source_request {
+        SourceRequest::Direct(request) => (request, false),
+        SourceRequest::Batch(request) => (request, true),
+    };
     handoff::drive::require_admitting(tr, ns, serial).await?;
     logical_libraries::require_business_scope_at(tr, ns, serial, request.logical_library).await?;
     let inventory = library_observations::current_ie_inventory_at(tr, ns, serial)
@@ -261,7 +273,7 @@ async fn candidate(
         prepare::require_original(tr, domain, principal, serial, barcode, request, source).await?;
     }
     let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
-    let known = history::verified_home(tr, ns, serial, barcode, request.logical_library).await?;
+    let known = history::intake_home(tr, ns, serial, barcode, request.logical_library).await?;
     let first_intake = known.is_none();
     if first_intake && request.handoff_generation.is_some() {
         return Err(CatalogError::Corrupt("共享收回缺少原 home 证明"));
@@ -270,65 +282,6 @@ async fn candidate(
         library_serial: serial.to_owned(),
         logical_library: request.logical_library,
     };
-    let (home, map) =
-        match known {
-            Some(known) => known,
-            None if assignment.is_some() => {
-                return Err(CatalogError::Invalid("已登记磁带缺少已核对的历史 home"));
-            }
-            None => {
-                let map = history::coverage_geometry(tr, ns, serial).await?.ok_or(
-                    CatalogError::Invalid("介质历史覆盖未验证，需要先核对原归属"),
-                )?;
-                let queued = waiting::current(tr, ns, serial, request.request_id)
-                    .await?
-                    .is_none()
-                    && task_at(tr, ns, serial, request.request_id).await?.is_none()
-                    && waiting::ordered(tr, ns, serial)
-                        .await?
-                        .iter()
-                        .any(|w| w.scope == scope);
-                let Some(address) = select_unclaimed_home(
-                    tr,
-                    ns,
-                    serial,
-                    request.logical_library,
-                    &map,
-                    &inventory.occupied_storage,
-                )
-                .await?
-                .filter(|_| !queued) else {
-                    return Ok(Admission::Claim(Box::new(Waiting {
-                        request: request.clone(),
-                        principal,
-                        domain,
-                        namespace: ns,
-                        scope,
-                        layout: layout.generation,
-                        source,
-                        generation,
-                        placement,
-                        identity,
-                        barcode: barcode.to_owned(),
-                        history_revision,
-                        order: None,
-                        deadline: 0,
-                        phase: ClaimPhase::WaitingResource,
-                    })));
-                };
-                (address, map)
-            }
-        };
-    if inventory.occupied_storage.contains(&home) {
-        return Err(CatalogError::PoolBusy);
-    }
-    if logical_libraries::storage_library_at(tr, ns, serial, home)
-        .await?
-        .map(|(logical, _)| logical)
-        != request.logical_library
-    {
-        return Err(CatalogError::Invalid("原 home 已不属于目标逻辑带库"));
-    }
     if let Some(assigned) = &assignment {
         if assigned.namespace != ns || assigned.online {
             return Err(CatalogError::Invalid("归库带的原归属或离线状态不符"));
@@ -342,6 +295,94 @@ async fn candidate(
         )
         .await?;
     }
+    let dynamic = routing::dynamic_storage_at(tr, serial).await?;
+    let saved = task_at(tr, ns, serial, request.request_id).await?;
+    let select_on_dispatch = dynamic && batch;
+    let (preferred, map) =
+        match known {
+            Some((last, old_map)) => {
+                if dynamic {
+                    let map = inventory.map.clone().ok_or(CatalogError::Incomplete)?;
+                    ((map == old_map).then_some(last), map)
+                } else {
+                    (Some(last), old_map)
+                }
+            }
+            None if assignment.is_some() => {
+                return Err(CatalogError::Invalid("已登记磁带缺少已核对的历史归属"));
+            }
+            None => {
+                let map = history::coverage_geometry(tr, ns, serial).await?.ok_or(
+                    CatalogError::Invalid("介质历史覆盖未验证，需要先核对原归属"),
+                )?;
+                if dynamic && inventory.map.as_ref() != Some(&map) {
+                    return Err(CatalogError::Incomplete);
+                }
+                (None, map)
+            }
+        };
+    let home = if select_on_dispatch {
+        preferred.ok_or(CatalogError::Incomplete)?
+    } else if !dynamic && !first_intake {
+        let address = preferred.ok_or(CatalogError::Incomplete)?;
+        if inventory.occupied_storage.contains(&address) {
+            return Err(CatalogError::PoolBusy);
+        }
+        if logical_libraries::storage_library_at(tr, ns, serial, address)
+            .await?
+            .map(|v| v.0)
+            != request.logical_library
+        {
+            return Err(CatalogError::Invalid("原 home 已不属于目标逻辑带库"));
+        }
+        address
+    } else {
+        let pinned = saved.as_ref().map(|t| t.plan.destination.address);
+        let in_progress = saved.is_none() && pending_at(tr, ns, serial).await?.is_some();
+        let queued = in_progress
+            || saved.is_none()
+                && waiting::current(tr, ns, serial, request.request_id)
+                    .await?
+                    .is_none()
+                && waiting::ordered(tr, ns, serial)
+                    .await?
+                    .iter()
+                    .any(|w| w.scope == scope);
+        let selected = select_home(
+            tr,
+            ns,
+            serial,
+            request.logical_library,
+            &map,
+            &inventory,
+            pinned.or(preferred),
+        )
+        .await?;
+        if pinned.is_some() && selected != pinned {
+            return Err(CatalogError::Incomplete);
+        }
+        let Some(address) = selected.filter(|_| !queued) else {
+            return Ok(Admission::Claim(Box::new(Waiting {
+                known: !first_intake,
+                request: request.clone(),
+                principal,
+                domain,
+                namespace: ns,
+                scope,
+                layout: layout.generation,
+                source,
+                generation,
+                placement,
+                identity,
+                barcode: barcode.to_owned(),
+                history_revision,
+                order: None,
+                deadline: 0,
+                phase: ClaimPhase::WaitingResource,
+            })));
+        };
+        address
+    };
     let move_plan = MovePlan {
         version: 1,
         barcode: barcode.to_owned(),
@@ -361,6 +402,7 @@ async fn candidate(
     };
     move_plan.validate()?;
     Ok(Admission::Task(Box::new(IntakeTask {
+        select_on_dispatch,
         version: 4,
         request: request.clone(),
         scope,
@@ -382,28 +424,52 @@ async fn candidate(
     })))
 }
 
-async fn select_unclaimed_home(
+pub(super) async fn select_home(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     logical: Option<Uuid>,
     map: &ElementAddressMap,
-    occupied: &BTreeSet<u16>,
+    inventory: &library_observations::IeInventory,
+    preferred: Option<u16>,
 ) -> Result<Option<u16>> {
+    Ok(eligible_homes(tr, ns, serial, logical, map, inventory)
+        .await?
+        .into_iter()
+        .min_by_key(|addr| (Some(*addr) != preferred, *addr)))
+}
+
+pub(super) async fn eligible_homes(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    logical: Option<Uuid>,
+    map: &ElementAddressMap,
+    inventory: &library_observations::IeInventory,
+) -> Result<Vec<u16>> {
     let mut candidates = Vec::new();
     for offset in 0..map.storage_count {
         let address = map
             .storage_start
             .checked_add(offset)
             .ok_or(CatalogError::Corrupt("原存储槽布局越界"))?;
-        if !occupied.contains(&address)
+        if !inventory.occupied_storage.contains(&address)
+            && !inventory.unavailable_storage.contains(&address)
+            && tr
+                .get(&physical_key(serial, b'h', &address.to_be_bytes()), false)
+                .await?
+                .is_none()
             && logical_libraries::storage_library_at(tr, ns, serial, address)
                 .await?
                 .map(|(owner, _)| owner)
                 == logical
             && !history::uses_storage_at(tr, serial, &[address]).await?
         {
-            candidates.push(address);
+            match selected_pool::require_home_available(tr, ns, serial, address, None).await {
+                Ok(()) => candidates.push(address),
+                Err(e) if matches!(e.domain(), CatalogError::PoolBusy) => continue,
+                Err(e) => return Err(e),
+            }
         }
     }
     let claims: BTreeSet<_> = native_device::home_claims_in(tr, ns, serial, &candidates)
@@ -414,7 +480,8 @@ async fn select_unclaimed_home(
         .collect();
     Ok(candidates
         .into_iter()
-        .find(|address| !claims.contains(address)))
+        .filter(|address| !claims.contains(address))
+        .collect())
 }
 
 impl ManagedCatalog {
@@ -466,7 +533,16 @@ impl ManagedCatalog {
         if request.deposit_generation.is_some() && request.version != Some(2) {
             return Err(CatalogError::Invalid("旧入库请求未受理，须重新核对并准备"));
         }
-        candidate(&tr, ns, serial, domain, principal, barcode, request).await
+        candidate(
+            &tr,
+            ns,
+            serial,
+            domain,
+            principal,
+            barcode,
+            SourceRequest::Direct(request),
+        )
+        .await
     }
 
     pub(crate) async fn request_ie_intake(
@@ -478,6 +554,7 @@ impl ManagedCatalog {
             Admission::Claim(wait) => return self.request_claim(route, wait).await,
             Admission::Task(task) => task.as_ref(),
         };
+        let deadline = chrono::Utc::now().timestamp() + 900;
         let serial = &task.scope.library_serial;
         self.db
             .run(|tr, _| async move {
@@ -497,23 +574,32 @@ impl ManagedCatalog {
                             }
                             return Ok(saved.receipt());
                         }
-                        if waiting::current(&tr, ns, serial, task.request.request_id)
-                            .await?
-                            .is_some()
+                        if let Some(wait) =
+                            waiting::current(&tr, ns, serial, task.request.request_id).await?
                         {
-                            return Err(CatalogError::IdempotencyMismatch);
+                            if !wait.matches_task(task) {
+                                return Err(CatalogError::IdempotencyMismatch);
+                            }
+                            return Ok(Admission::Claim(Box::new(wait)).receipt());
                         }
                         waiting::require_free(&tr, serial, task.plan.source.address).await?;
-                        let current = plan(
+                        let current = match candidate(
                             &tr,
                             ns,
                             serial,
                             task.domain,
                             task.principal,
                             &task.plan.barcode,
-                            &task.request,
+                            SourceRequest::Direct(&task.request),
                         )
-                        .await?;
+                        .await?
+                        {
+                            Admission::Task(current) => current,
+                            Admission::Claim(wait) if wait.matches_task(task) => {
+                                return waiting::enqueue(&tr, wait, deadline).await;
+                            }
+                            _ => return Err(CatalogError::OwnerFenced),
+                        };
                         if !task.same_bound_path(&current) {
                             return Err(CatalogError::OwnerFenced);
                         }
@@ -629,7 +715,7 @@ impl ManagedCatalog {
                             task.domain,
                             task.principal,
                             &task.plan.barcode,
-                            &task.request,
+                            SourceRequest::Direct(&task.request),
                         )
                         .await?;
                         if !task.same_bound_path(&current) {
@@ -741,7 +827,8 @@ impl ManagedCatalog {
                                 )?;
                                 library_observations::write_element_placements_at(
                                     &tr, ns, serial, inventory, storage,
-                                );
+                                )
+                                .await?;
                                 IntakePhase::Unlocking {
                                     lock,
                                     arrived: true,
@@ -802,6 +889,9 @@ pub(super) async fn cancel_locking(
 pub(super) fn save(tr: &Transaction, task: &IntakeTask) -> Result<()> {
     let serial = &task.scope.library_serial;
     let gate = native_device::library_gate(task.namespace, serial);
+    if task.select_on_dispatch {
+        return Err(CatalogError::Incomplete);
+    }
     if matches!(task.phase, IntakePhase::Succeeded | IntakePhase::Refused) {
         tr.clear(&gate);
     } else {
@@ -826,7 +916,8 @@ async fn commit_arrival(tr: &Transaction, ns: Uuid, serial: &str, task: &IntakeT
     .await?;
     let home = task.plan.destination.address;
     let logical = task.request.logical_library;
-    let known = history::verified_home(tr, ns, serial, &task.plan.barcode, logical).await?;
+    let known = history::intake_home(tr, ns, serial, &task.plan.barcode, logical).await?;
+    let dynamic = routing::dynamic_storage_at(tr, serial).await?;
     if logical_libraries::storage_library_at(tr, ns, serial, home)
         .await?
         .map(|(id, _)| id)
@@ -837,9 +928,21 @@ async fn commit_arrival(tr: &Transaction, ns: Uuid, serial: &str, task: &IntakeT
             .map(TapeAssignment::to_json)
             != task.assignment
         || known.is_none() != task.first_intake
-        || known.is_some_and(|(address, map)| address != home || map != task.plan.map)
+        || !dynamic && known.is_some_and(|(address, map)| address != home || map != task.plan.map)
     {
         return Err(CatalogError::OwnerFenced);
+    }
+    if dynamic && !task.first_intake {
+        history::arrive(
+            tr,
+            serial,
+            ns,
+            logical,
+            &task.plan.barcode,
+            home,
+            &task.plan.map,
+        )
+        .await?;
     }
     if task.first_intake {
         history::record_first_intake(
@@ -863,7 +966,7 @@ async fn commit_arrival(tr: &Transaction, ns: Uuid, serial: &str, task: &IntakeT
             return Err(CatalogError::OwnerFenced);
         }
         require_reservation(tr, serial, &record.binding).await?;
-        for key in reservation_keys(serial, &record.binding) {
+        for key in record.held_keys(serial) {
             tr.clear(&key);
         }
         record.phase = SharedExportPhase::Returned {

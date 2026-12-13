@@ -182,7 +182,16 @@ impl PrepareIntake {
             handoff_generation: None,
             deposit_generation: Some(generation),
         };
-        candidate(tr, ns, serial, domain, principal, &input.barcode, &request).await?;
+        candidate(
+            tr,
+            ns,
+            serial,
+            domain,
+            principal,
+            &input.barcode,
+            SourceRequest::Direct(&request),
+        )
+        .await?;
         let receipt = json!({"source":source,"source_proofs":{(input.barcode.clone()):proof},"management_domain":domain,"request_id":id,"physical_library":serial,"logical_library":scope.logical_library,"barcode":input.barcode,"deposit_generation":generation});
         write(tr, &key, &receipt)?;
         Ok(receipt)

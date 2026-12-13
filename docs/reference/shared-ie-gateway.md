@@ -1,6 +1,6 @@
 # 共享 I/E 认证网关对接契约
 
-> 本文记录 `2d28a23` 的现行接口。此版本出库仍保留原 home，收回和旧带入库仍要求原地址。修订后的目标行为在共享 I/E 到位后释放源地址，收回与旧带入库优先原槽、允许同库其他空槽。无槽时等待，选定后回执中的目标固定。历史清单的 home 在迁移后仅作为位置偏好，不能按此手工修改现有 FDB。 参见[动态归槽目标设计](../shared-ie-media-move.md)。
+> 共享 I/E 路由 v6 在介质确认到达 I/E 后释放存储源，保留条码和 I/E 交接。v5 仍要求原槽。统一升级各节点后，在整库交还窗口重新发布布局。新版发布回执含 `dynamic_storage: true`，重放旧发布请求只返回旧回执。参见[动态归槽设计](../shared-ie-media-move.md)。
 
 一套 HA 集群可直接使用 `ltfsd` 内置的本机管理入口。需要分用户授权或第三方证据核验的部署可选择外部网关。两种模式均须显式启用，普通 TCP 接口不接收共享管理权限。
 
@@ -62,7 +62,7 @@ ltfsctl -e unix:/run/tape-rs/ie.sock -l SERIAL library shared-ie
 
 若现场能在布局生效的整个期间禁止人工开门、换带和其他系统搬带，管理员可在下方布局申请顶层显式写入 `"robot_only": true`。发布回执和物理库状态返回 `robot_only`。旧申请省略该字段时仍要求受控取放能力。能力缺失不会切换模式。切换和撤销沿用离线布局申请及原代次核验。
 
-纯机械布局的共享槽只支持存储槽与共享 I/E 之间的原带往返。独立的驱动器归槽沿用原规则，仍禁止驱动器直出。使用 `tape move BARCODE -L ieslot` 暂存，再用 `tape move BARCODE -L homeslot` 收回。到位显示 `at_ie`，原槽、条码和 I/E 继续保留。归槽复核原交接、原 home、地址图、归属和空槽，归槽发令意图落库后原交接显示 `outcome_unconfirmed`，确认到位后释放。整库交还前须先收回所有暂存带。禁止取带、放带、人工入库及以门事件结清出库。
+纯机械布局的共享槽只支持存储槽与共享 I/E 之间的原带往返。独立的驱动器归槽沿用原规则，仍禁止驱动器直出。使用 `tape move BARCODE -L ieslot` 暂存，再用 `tape move BARCODE -L homeslot` 收回。到位显示 `at_ie`，条码和 I/E 继续保留，原库保留一份回程容量。归槽复核原交接、最近地址、地址图、归属和空槽，归槽发令意图落库后原交接显示 `outcome_unconfirmed`，确认到位后释放。整库交还前须先收回所有暂存带。禁止取带、放带、人工入库及以门事件结清出库。
 
 该模式依赖唯一条码、单一执行系统和现场隔离。缺少控制器代次时，系统核对当前执行者、布局、真实库存和上次归槽记录，无法识别两次盘点之间未经系统的同码替换。若无法保证隔离，请使用受控布局。发现异常须停用搬带并核对现场，禁止清预约后重试。
 
@@ -120,14 +120,14 @@ CLI 的 `--management-domain UUID` 选择认证批次接口，`-e` 使用部署�
 - `POST /libraries/{serial}/admin/ie-reconciliations/{case_id}/removals` 按原核对 ID 申请取空。取出和关门均须由设备记录。原介质身份存疑时，保留原槽占用和核对记录。
 - 门周期返回 `door_id` 和 `status_url`。查询使用 `GET /libraries/{serial}/admin/ie-door-operations/{door_id}`。以上路径携带 `?management_domain={uuid}`。开门授权包含实际锁域及其所有 I/E 地址。
 - `POST /admin/ie-intakes/prepare` 接收 `management_domain`、`request_id`、`library` 和 `barcode`。目标是唯一的逻辑库 UUID 或未划分物理库序列号。网关按实际范围检查 `intake`，返回物理库、逻辑库、原放入代次、源槽和按条码索引的 `source_proofs`，不认领槽位。已知物理库时也可向 `/libraries/{serial}/admin/tapes/{barcode}/intake/prepare?management_domain={uuid}` 发送同样的正文。SDK 用 `prepare_intake` 取得 `PreparedIntake`，保存后调用 `submit_intake`。同一主体重试沿用原代次。
-- `POST /libraries/{serial}/admin/tapes/{barcode}/intake` 接收 `version=2`、`operation`（准备时的 `request_id`）、`management_domain`、`source_proofs`、`logical_library` 和 `deposit_generation`。旧版 `request_id` 请求仅可重放已受理的操作，未受理时返回 409，须重新确认后以新 ID 准备。正常放入使用已确认 `pending_claim` 的 `door_id`，同槽换带使用核对回执中的新放入代次。缺少代次返回 400，代次失效返回 409，均不认领。已知旧带只回原逻辑库的可信 home。首次入库要求离线布局申请已提供 `history_manifest`，每项包含 `barcode`、`logical_library` 和 `home`。清单须覆盖库外已知归属，空数组表示经审核没有这类历史。服务同时登记盘点确认的库内介质。首次入库选用无既有 home 的空槽，保留未分池状态。
+- `POST /libraries/{serial}/admin/tapes/{barcode}/intake` 接收 `version=2`、`operation`（准备时的 `request_id`）、`management_domain`、`source_proofs`、`logical_library` 和 `deposit_generation`。旧版 `request_id` 请求仅可重放已受理的操作，未受理时返回 409，须重新确认后以新 ID 准备。正常放入使用已确认 `pending_claim` 的 `door_id`，同槽换带使用核对回执中的新放入代次。缺少代次返回 400，代次失效返回 409，均不认领。已知旧带只回原库。优先最近的合格存储槽，否则选本库地址最小的合格空槽。首次入库要求离线布局申请已提供 `history_manifest`，每项包含 `barcode`、`logical_library` 和 `home`。清单须覆盖库外已知归属，空数组表示经审核没有这类历史。服务同时登记盘点确认的库内介质。库外历史的 `home` 只表示最近地址，可重复。首次入库按地址升序选择无活动占用的合格空槽，保留未分池状态。
 - `POST /libraries/{serial}/admin/tapes/{barcode}/return` 按 `request_id`、`logical_library` 和 `handoff_generation` 收回仍在共享槽的原交接。入库与收回均可通过 `GET /libraries/{serial}/admin/ie-intakes/{operation}` 查询。
 
 未划分逻辑库的物理库在 intake 和 return 请求中用 `physical_library` 指定路径中的原序列号，省略 `logical_library`。已划分时只传 `logical_library`。获授权的 SDK 调用者在前一种情况下向 `request_intake` 或 `return_shared_move_home` 传 `None`，CLI 入库使用 `-l SERIAL --deposit-generation UUID`。
 
 CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape intake`，指定 `--management-domain`、认证网关和原 `--request FILE`。MOVE 与入库可省略文件名，默认使用 `move-<UUID>.json` 或 `intake-<UUID>.json`。自动准备前独占写入草稿 `FILE`，准备成功后原子替换同一文件并同步父目录才提交。恢复时使用 `--request FILE`。已划分逻辑库时也可手工指定 `-l UUID --physical-library SERIAL --deposit-generation UUID`。手工参数只用于核对准备结果。SDK 的 `request_intake` 仅用于重放旧请求。原文件缺少代次时须先查原操作，确认未受理并重新核实实物后才能创建新请求。已有共享槽交接可用 `tape move -L homeslot` 走批次，或附 `--handoff-generation` 固定单盘原交接。
 
-首次入库缺少可分配的存储槽时，返回 `waiting_resource` 和空目标，按放入槽独占认领。FDB 按受理先后分配 `queue_order`，依次检查并跳过资源未就绪的认领。升级前没有序号的认领排在最前，按原槽地址排序。每个物理库最多 256 个入库等待项，期限为 900 秒。执行者恢复时先检查期限，过期项标记为 `expired` 并释放认领，保留原放入记录。原认领不占机械手。用 `POST /libraries/{serial}/admin/ie-intakes/{operation}/cancel?management_domain={uuid}` 取消仍在等待的认领。原操作者须同时具有 `intake` 和 `cancel_intake`，两者均按原物理库和目标逻辑库授权。CLI 使用 `tape intake --request FILE --cancel`，SDK 使用 `cancel_ie_intake`。取消与选定目标在同一认领记录上互斥。已选择目标时返回 409，不释放在途资源。
+单盘收回、旧带重新入库或首次入库缺少可分配的存储槽时，返回 `waiting_resource` 和空目标，按放入槽独占认领。FDB 按受理先后分配 `queue_order`，依次检查并跳过资源未就绪的认领。升级前没有序号的认领排在最前，按原槽地址排序。每个物理库最多 256 个入库等待项，期限为 900 秒。执行者恢复时先检查期限，过期项标记为 `expired` 并释放认领，保留原放入记录。原认领不占机械手。用 `POST /libraries/{serial}/admin/ie-intakes/{operation}/cancel?management_domain={uuid}` 取消仍在等待的认领。原操作者须同时具有对应操作的权限（收回用 `move`，入库用 `intake`）和 `cancel_intake`，两者均按原物理库和目标逻辑库授权。CLI 使用 `tape intake --request FILE --cancel`，SDK 使用 `cancel_ie_intake`。取消与选定目标在同一认领记录上互斥。已选择目标时返回 409，不释放在途资源。
 
 首次入库还需要授权服务处理 `attest_new_ie_medium`。受理前和锁站后各查一次，唯一的 scope 包含 `library_serial`、`logical_library`、`request_id`、`barcode`、`deposit_generation` 和 `media_identity`。仅当独立的发放和交接记录能证明该实物的标签来源、发放范围内标签未复用、无其他历史归属或换标争议时才允许。FDB 记录实物 UUID 与物理库、条码的双向绑定。遇到冲突时停止，不自动改绑。授权服务必须先支持此动作。
 
@@ -139,7 +139,7 @@ CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape inta
 
 - `dispute` 冻结本次标签和实物的归属发布，允许在入库意图提交后登记。发令前发现争议时停止。意图已提交时保留原任务，待独立核验。
 - `confirm` 须引用原争议修订并使用新证据，确认原身份无误后解除冻结。仍需核对原 MOVE 的实际结果。
-- `backfill` 另传 `history`，结构同历史清单的一项。只允许在库存、原池和 home 校验通过时补录，不覆盖既有归属。
+- `backfill` 另传 `history`，结构同历史清单的一项。只允许在库存、原池、逻辑归属和历史地址范围校验通过时补录，不覆盖既有归属。
 - `relabel` 另传 `new_barcode`，仅允许无在途任务、无池和其他 home 绑定、原标签已离库的新旧码交接。旧码永久停用，保留原逻辑库、历史与 home。存在冲突先登记争议，禁止用换标改变归属。
 
 ## 人工结清

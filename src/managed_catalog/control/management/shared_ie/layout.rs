@@ -313,6 +313,7 @@ impl ManagedCatalog {
                 }
                 logical_libraries::transfer_ie_slots_to_shared(&tr, ns, serial, layout.slots.keys().copied()).await?;
                 logical_libraries::restore_exclusive_ie_slots(&tr, ns, serial, &intent.exclusive_restore).await?;
+                history::migrate(&tr,ns,serial,proof.map(),proof.elements()).await?;
                 if let Some(entries) = &intent.history_manifest {
                     history::publish_coverage(&tr, ns, serial, intent.operation, proof, entries).await?;
                 }
@@ -320,7 +321,7 @@ impl ManagedCatalog {
                 write(&tr, &physical_key(serial, b'l', &[]), &layout)?;
                 let receipt = json!({"version":1,"management_domain":domain,"library_serial":serial,
                     "namespace":ns,"operation":intent.operation,"release":intent.release,
-                    "layout_generation":layout.generation,"robot_only":layout.robot_only,"status":"applied"});
+                    "layout_generation":layout.generation,"robot_only":layout.robot_only,"dynamic_storage":true,"status":"applied"});
                 write(&tr, &key, &receipt)?;
                 Ok(receipt)
             }.await.map_err(notifications::atomic_error))

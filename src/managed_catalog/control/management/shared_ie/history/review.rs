@@ -116,26 +116,30 @@ impl HistoryReview {
         native_device::require_library_available(tr, ns, serial).await?;
         exclusion::require_available_at(tr, ns, serial).await?;
         require_unreserved_barcode_at(tr, serial, &entry.barcode).await?;
-        require_unreserved_storage_at(tr, serial, entry.home).await?;
+        let outside = routing::dynamic_storage_at(tr, serial).await?;
+        if !outside {
+            require_unreserved_storage_at(tr, serial, entry.home).await?;
+        }
         logical_libraries::require_business_scope_at(tr, ns, serial, entry.logical_library).await?;
         self.require_outside_or_deposited(tr, ns, serial, &entry.barcode)
             .await?;
         if entry.barcode != self.barcode
             || entry.home.wrapping_sub(map.storage_start) >= map.storage_count
-            || logical_libraries::storage_library_at(tr, ns, serial, entry.home)
-                .await?
-                .map(|(id, _)| id)
-                != entry.logical_library
             || moves::pending_at(tr, ns, serial).await?.is_some()
-            || !moves::home_claims_in(tr, ns, serial, &[entry.home])
-                .await?
-                .is_empty()
-            || !native_device::home_claims_in(tr, ns, serial, &[entry.home])
-                .await?
-                .is_empty()
-            || library_observations::current_ie_inventory_at(tr, ns, serial)
-                .await?
-                .is_none_or(|v| v.occupied_storage.contains(&entry.home))
+            || !outside
+                && (logical_libraries::storage_library_at(tr, ns, serial, entry.home)
+                    .await?
+                    .map(|(id, _)| id)
+                    != entry.logical_library
+                    || !moves::home_claims_in(tr, ns, serial, &[entry.home])
+                        .await?
+                        .is_empty()
+                    || !native_device::home_claims_in(tr, ns, serial, &[entry.home])
+                        .await?
+                        .is_empty()
+                    || library_observations::current_ie_inventory_at(tr, ns, serial)
+                        .await?
+                        .is_none_or(|v| v.occupied_storage.contains(&entry.home)))
         {
             return Err(CatalogError::Invalid("补录归属或 home 与当前记录冲突"));
         }
@@ -150,6 +154,7 @@ impl HistoryReview {
                 home: entry.home,
                 map,
                 first_export: self.request_id,
+                outside,
             },
         )
         .await
@@ -191,7 +196,15 @@ impl HistoryReview {
         let mut history = read::<MediaHistory>(tr, &barcode_key(serial, old))
             .await?
             .ok_or(CatalogError::Invalid("换标缺少历史归属"))?;
-        verified_home(tr, ns, serial, old, history.logical_library).await?;
+        checked_home(
+            tr,
+            ns,
+            serial,
+            old,
+            history.logical_library,
+            history.outside,
+        )
+        .await?;
         let new_label = physical_key(serial, 0x01, new.as_bytes());
         for key in [
             new_label.clone(),
@@ -202,15 +215,18 @@ impl HistoryReview {
                 return Err(CatalogError::Invalid("新条码已有历史"));
             }
         }
-        if logical_libraries::storage_library_at(tr, ns, serial, history.home)
-            .await?
-            .map(|(id, _)| id)
-            != history.logical_library
+        if !history.outside
+            && logical_libraries::storage_library_at(tr, ns, serial, history.home)
+                .await?
+                .map(|(id, _)| id)
+                != history.logical_library
         {
             return Err(CatalogError::Invalid("换标历史 home 归属不符"));
         }
         history.barcode = new.to_owned();
-        write(tr, &home_key(serial, history.home), &new)?;
+        if !history.outside {
+            write(tr, &home_key(serial, history.home), &new)?;
+        }
         write(tr, &barcode_key(serial, new), &history)?;
         write(tr, &new_label, &self.media_identity)?;
         write(tr, &identity_key(self.media_identity), &(serial, new))?;

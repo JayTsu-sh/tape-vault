@@ -177,6 +177,10 @@ fn home_key(ns: Uuid, serial: &str, barcode: &str) -> Vec<u8> {
     key
 }
 
+pub(super) fn clear_home_at(tr: &Transaction, ns: Uuid, serial: &str, barcode: &str) {
+    tr.clear(&home_key(ns, serial, barcode));
+}
+
 pub(in crate::managed_catalog::control) async fn home_claims_in(
     tr: &Transaction,
     ns: Uuid,
@@ -1245,7 +1249,7 @@ impl ManagedCatalog {
                                 .await?;
                                 library_observations::write_element_placements_at(
                                     &tr, ns, serial, value, placements,
-                                );
+                                ).await?;
                                 (result, value.clone())
                             }
                         };

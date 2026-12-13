@@ -82,6 +82,8 @@ pub(in crate::managed_catalog) enum SharedExportPhase {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ExportRecord {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    storage_released: bool,
     binding: SharedExport,
     station_continuity: Option<[u8; 24]>,
     source_placement: Option<[u8; 24]>,
@@ -379,6 +381,46 @@ pub(in crate::managed_catalog) async fn require_exclusive_ie_at(
     Ok(())
 }
 
+// Count live handoffs in the same transaction as the competing claim. No
+// counter to repair on cancellation, abort, or a lost commit response.
+pub(in crate::managed_catalog::control) async fn require_return_capacity(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    logical: Option<Uuid>,
+    consumed: &[u16],
+) -> Result<()> {
+    if consumed.is_empty() {
+        return Ok(());
+    }
+    let Some(layout) = layout_at(tr, serial).await?.filter(|l| l.robot_only) else {
+        return Ok(());
+    };
+    let mut demand = 0;
+    for address in layout.slots.keys() {
+        if let Some(record) = export_at_address(tr, serial, *address).await?
+            && record.storage_released
+            && record.binding.namespace == ns
+            && record.binding.logical_library == logical
+        {
+            demand += 1;
+        }
+    }
+    if demand == 0 {
+        return Ok(());
+    }
+    let inventory = library_observations::current_ie_inventory_at(tr, ns, serial)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let map = inventory.map.as_ref().ok_or(CatalogError::Incomplete)?;
+    let free = intake::eligible_homes(tr, ns, serial, logical, map, &inventory).await?;
+    let remaining = free.iter().filter(|addr| !consumed.contains(addr)).count();
+    if remaining < free.len() && remaining < demand {
+        return Err(CatalogError::PoolBusy);
+    }
+    Ok(())
+}
+
 async fn export_at_address(
     tr: &Transaction,
     serial: &str,
@@ -404,6 +446,31 @@ async fn export_at_address(
         })
         .ok_or(CatalogError::Corrupt("共享 I/E 预约与原操作不符"))?;
     Ok(Some(record))
+}
+
+pub(in crate::managed_catalog::control) async fn released_sources_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<BTreeSet<(u16, u16, String)>> {
+    let mut released = BTreeSet::new();
+    if let Some(layout) = layout_at(tr, serial).await? {
+        for address in layout.slots.keys() {
+            if let Some(record) = export_at_address(tr, serial, *address).await?
+                && record.binding.namespace == ns
+                && record.storage_released
+                && matches!(record.phase, SharedExportPhase::AwaitingPickup { .. })
+            {
+                require_reservation(tr, serial, &record.binding).await?;
+                released.insert((
+                    *address,
+                    record.binding.plan.source.address,
+                    record.binding.plan.barcode,
+                ));
+            }
+        }
+    }
+    Ok(released)
 }
 
 pub(in crate::managed_catalog) async fn observed_export_library_at(
@@ -596,6 +663,15 @@ fn reservation_keys(serial: &str, binding: &SharedExport) -> [Vec<u8>; 3] {
     ]
 }
 
+impl ExportRecord {
+    fn held_keys(&self, serial: &str) -> impl Iterator<Item = Vec<u8>> {
+        let [ie, storage, barcode] = reservation_keys(serial, &self.binding);
+        [ie, barcode]
+            .into_iter()
+            .chain((!self.storage_released).then_some(storage))
+    }
+}
+
 async fn require_reservation(
     tr: &Transaction,
     serial: &str,
@@ -604,7 +680,7 @@ async fn require_reservation(
     let record = find_export(tr, serial, binding)
         .await?
         .ok_or(CatalogError::Invalid("缺少原共享 I/E 操作"))?;
-    for key in reservation_keys(serial, binding) {
+    for key in record.held_keys(serial) {
         if tr.get(&key, false).await?.as_deref() != Some(binding.operation.as_bytes().as_slice()) {
             return Err(CatalogError::OwnerFenced);
         }
@@ -658,6 +734,7 @@ pub(in crate::managed_catalog) async fn reserve_export_at(
         tr,
         serial,
         &ExportRecord {
+            storage_released: false,
             binding: binding.clone(),
             station_continuity: observed.continuity,
             source_placement: observed.source_placement,
@@ -737,6 +814,15 @@ pub(in crate::managed_catalog) async fn confirm_export_at(
         || !observed.confirms(binding, true)
     {
         return Err(CatalogError::Incomplete);
+    }
+    if routing::dynamic_storage_at(tr, serial).await? {
+        // require_reservation read all three keys with conflicts in this transaction.
+        tr.clear(&physical_key(
+            serial,
+            b'h',
+            &binding.plan.source.address.to_be_bytes(),
+        ));
+        record.storage_released = true;
     }
     record.phase = SharedExportPhase::AwaitingPickup { command };
     record.target_placement = observed.target_placement;

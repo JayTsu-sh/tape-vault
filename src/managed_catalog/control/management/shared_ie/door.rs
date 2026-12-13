@@ -337,6 +337,7 @@ async fn plan(
             })
             .ok_or(CatalogError::Invalid("原共享出库交接未确认或已结束"))?;
         let address = record.binding.plan.destination.address;
+        intake::waiting::require_free(tr, serial, address).await?;
         let placement = record.target_placement.ok_or(CatalogError::Incomplete)?;
         require_reservation(tr, serial, &record.binding).await?;
         if inventory.slots.get(&address).and_then(Option::as_deref)
@@ -669,7 +670,7 @@ impl ManagedCatalog {
                                             return Err(CatalogError::OwnerFenced);
                                         }
                                         require_reservation(&tr, serial, &record.binding).await?;
-                                        for key in reservation_keys(serial, &record.binding) {
+                                        for key in record.held_keys(serial) {
                                             tr.clear(&key);
                                         }
                                         record.phase = SharedExportPhase::PickedUp {
@@ -756,7 +757,8 @@ impl ManagedCatalog {
                         .await?;
                         library_observations::write_element_placements_at(
                             &tr, ns, serial, inventory, storage,
-                        );
+                        )
+                        .await?;
                         write(&tr, &task_key(serial, task.request.request_id), &next)?;
                         tr.clear(&native_device::library_gate(ns, serial));
                         Ok(())
@@ -932,7 +934,7 @@ impl ManagedCatalog {
                                 return Err(CatalogError::Invalid("取空的实物与原出库交接不符"));
                             }
                             require_reservation(&tr, serial, &export.binding).await?;
-                            for key in reservation_keys(serial, &export.binding) {
+                            for key in export.held_keys(serial) {
                                 tr.clear(&key);
                             }
                             export.phase = SharedExportPhase::PickedUp {

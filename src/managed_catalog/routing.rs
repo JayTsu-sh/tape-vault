@@ -74,10 +74,22 @@ pub(super) fn active_key(serial: &str) -> Vec<u8> {
 pub(super) const HANDOFF_ROUTE_VERSION: u8 = 2;
 pub(super) const LOGICAL_ROUTE_VERSION: u8 = 3;
 pub(super) const DRIVE_ROUTE_VERSION: u8 = 4;
-pub(super) const SHARED_IE_ROUTE_VERSION: u8 = 5;
+const LEGACY_SHARED_IE_ROUTE_VERSION: u8 = 5;
+pub(super) const SHARED_IE_ROUTE_VERSION: u8 = 6;
+
+pub(super) async fn dynamic_storage_at(tr: &Transaction, serial: &str) -> Result<bool> {
+    let Some(raw) = tr.get(&active_key(serial), false).await? else {
+        return Ok(false);
+    };
+    decode_active(&raw)?;
+    Ok(raw[0] == SHARED_IE_ROUTE_VERSION)
+}
 
 pub(super) fn is_drive_route(version: u8) -> bool {
-    matches!(version, DRIVE_ROUTE_VERSION | SHARED_IE_ROUTE_VERSION)
+    matches!(
+        version,
+        DRIVE_ROUTE_VERSION | LEGACY_SHARED_IE_ROUTE_VERSION | SHARED_IE_ROUTE_VERSION
+    )
 }
 
 pub(super) fn supports_handoff(version: u8) -> bool {
@@ -1033,6 +1045,8 @@ mod tests {
         assert_eq!(decode_active(&protected).unwrap(), value);
         assert!(!matches!(protected[0], 1 | HANDOFF_ROUTE_VERSION));
         protected[0] = DRIVE_ROUTE_VERSION;
+        assert_eq!(decode_active(&protected).unwrap(), value);
+        protected[0] = LEGACY_SHARED_IE_ROUTE_VERSION;
         assert_eq!(decode_active(&protected).unwrap(), value);
         protected[0] = SHARED_IE_ROUTE_VERSION;
         assert_eq!(decode_active(&protected).unwrap(), value);

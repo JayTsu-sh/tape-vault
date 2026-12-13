@@ -76,6 +76,18 @@ pub(in crate::daemon) fn capture_changer(
         return Err(error("机械手库存缺少完整的槽位或驱动器证据"));
     }
     observation["move_map"] = json!(map);
+    // Empty elements have no volume row. Keep their accessibility with this sample.
+    let unavailable: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row.element_type == ElementType::Storage
+                && (row.disabled || row.exception || row.accessible != Some(true))
+        })
+        .map(|row| row.address)
+        .collect();
+    if !unavailable.is_empty() {
+        observation["unavailable_storage"] = json!(unavailable);
+    }
     let element_placements = inventory_revision.and_then(|inventory_revision| {
         let media = rows
             .iter()
