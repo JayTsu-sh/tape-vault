@@ -285,7 +285,14 @@ async fn read_drive_replica(
                 continue;
             }
         };
-        if let Some((drive, owner)) = loaded_target(s, &selection.serial, volume).await? {
+        let target = match loaded_target(s, &selection.serial, volume).await {
+            Ok(target) => target,
+            Err(error) => {
+                log::debug!("副本 {} 无法确认已装驱动器：{error:?}", selection.pool);
+                continue;
+            }
+        };
+        if let Some((drive, owner)) = target {
             if let Ok(response) = dispatch_drive_replica(
                 s,
                 request,
@@ -308,12 +315,41 @@ async fn read_drive_replica(
     if forwarded {
         return Err(unavailable("原副本驱动器不可用"));
     }
-    let Some((selection, volume)) = cold.first() else {
-        return Err(unavailable("没有可用的已验证副本驱动器"));
-    };
-    let (drive, owner) =
-        wait_for_recall(s, &selection.serial, selection.pool, *volume, None).await?;
-    dispatch_drive_replica(s, request, selection, drive, owner, &version, range, permit).await
+    let deadline = tokio::time::Instant::now() + s.gateway.wait_timeout;
+    for (selection, volume) in cold {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(unavailable("副本读取超时"));
+        }
+        let Ok((drive, owner)) = read_routing(s, &selection.serial)
+            .wait_for_recall(selection.pool, volume, None, remaining, s.drive_writes)
+            .await
+        else {
+            continue;
+        };
+        let result = tokio::time::timeout_at(
+            deadline,
+            dispatch_drive_replica(
+                s,
+                request,
+                selection,
+                drive,
+                owner,
+                &version,
+                range,
+                permit.clone(),
+            ),
+        )
+        .await;
+        match result {
+            Ok(Ok(response)) if matches!(response.status().as_u16(), 200 | 206) => {
+                return Ok(response);
+            }
+            Err(_) => return Err(unavailable("副本读取超时")),
+            _ => {}
+        }
+    }
+    Err(unavailable("没有可用的已验证副本驱动器"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -337,6 +373,31 @@ async fn dispatch_drive_replica(
         return Err(unavailable("转发期间副本驱动器 owner 已变化"));
     }
     if local == u64::from(owner.claim.node) {
+        use crate::daemon::media_read::range::{MAX_RANGE_BYTES, StreamReadRequest};
+        let stream = match range {
+            None => Some(StreamReadRequest::Whole {
+                object: None,
+                length: selection.size,
+            }),
+            Some(range) => download::parse_range(range, selection.size)
+                .and_then(Result::ok)
+                .filter(|(start, end)| end - start <= MAX_RANGE_BYTES)
+                .map(|(start, end)| StreamReadRequest::S3Range { start, end }),
+        };
+        if let Some(stream) = stream
+            && let Some(response) = crate::daemon::http::drive_download::stream_loaded_content(
+                &drive.context,
+                &owner,
+                crate::daemon::executor::LoadedRead::Replica(Box::new(selection.clone())),
+                stream,
+                None,
+                selection.size,
+                permit.clone(),
+            )
+            .await
+        {
+            return Ok(response);
+        }
         return Ok(crate::daemon::http::drive_download::read_loaded_content(
             drive.context.clone(),
             owner,

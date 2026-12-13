@@ -273,8 +273,16 @@ fn fence_inner(
         return Ok(FenceOutcome::Superseded { holder: newer });
     }
 
-    pr_out(dev, SA_OUT_REGISTER_IGNORE, 0, 0, key.0)?;
-    // 注册之后重新读：若持有者就是本发起方（同节点新一轮），预留已跟随新键，不需要也不能抢占自己。
+    let register = match target {
+        FenceTarget::Any => SA_OUT_REGISTER_IGNORE,
+        #[cfg(feature = "fdb")]
+        // RK=0 with REGISTER requires an unregistered I_T nexus. The target
+        // rejects a shared nexus atomically, preserving the original key.
+        FenceTarget::Known(_) => SA_OUT_REGISTER,
+    };
+    pr_out(dev, register, 0, 0, key.0)?;
+    // Standalone fencing can rekey the current nexus. Managed fencing must
+    // still see the original holder and abort its tasks before proceeding.
     let mid = read_status(dev)?;
     if !target.matches(&mid, Some(key)) {
         return Ok(FenceOutcome::Unconfirmed {
@@ -284,7 +292,7 @@ fn fence_inner(
     }
     if let Some(newer) = newer_round_holder(&mid, key) {
         // 两次读之间被更新的轮次抢先：撤回刚才的注册，不抢占
-        pr_out(dev, SA_OUT_REGISTER_IGNORE, 0, 0, 0)?;
+        pr_out(dev, SA_OUT_REGISTER, 0, key.0, 0)?;
         return Ok(FenceOutcome::Superseded { holder: newer });
     }
     match mid.holder {
@@ -354,15 +362,24 @@ pub(crate) struct ReadHolderCheck {
 
 #[cfg(feature = "fdb")]
 impl ReadHolderCheck {
-    pub(crate) fn verify(&self, dev: &dyn ScsiTransport, key: ReservationKey) -> Result<()> {
+    pub(crate) fn verify(
+        &self,
+        dev: &dyn ScsiTransport,
+        key: ReservationKey,
+        authorize: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        let observe = |action| {
+            authorize()?;
+            pr_in_once(dev, action)
+        };
         if !self.legacy.get() {
-            match pr_in_once(dev, SA_IN_READ_FULL_STATUS) {
+            match observe(SA_IN_READ_FULL_STATUS) {
                 Ok(raw) => return verify_reported_holder(dev, key, parse_full_status(&raw)?),
                 Err(error) if full_status_unsupported(&error) => self.legacy.set(true),
                 Err(error) => return Err(error),
             }
         }
-        verify_holder_without_ua_retry(dev, key)
+        verify_reported_holder(dev, key, read_status_with(observe)?)
     }
 }
 
@@ -619,16 +636,42 @@ mod bracketed_read_tests {
         fence(&drive, key).unwrap();
         let check = ReadHolderCheck::default();
         let start = drive.command_log().len();
-        check.verify(&drive, key).unwrap();
+        check.verify(&drive, key, || Ok(())).unwrap();
         assert_eq!(drive.command_log().len(), start + 3);
-        check.verify(&drive, key).unwrap();
+        check.verify(&drive, key, || Ok(())).unwrap();
         assert_eq!(
             drive.command_log()[start..],
             [cdb::opcode::PERSISTENT_RESERVE_IN; 5]
         );
         assert!(ownership_lost(
-            &check.verify(&drive, ReservationKey::new(1, 8)).unwrap_err()
+            &check
+                .verify(&drive, ReservationKey::new(1, 8), || Ok(()))
+                .unwrap_err()
         ));
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn legacy_read_holder_check_stops_if_authority_expires_between_commands() {
+        let drive = SimLibrary::new(1, 1, 1).drive(0);
+        let key = ReservationKey::new(1, 7);
+        fence(&drive, key).unwrap();
+        let check = ReadHolderCheck::default();
+        check.verify(&drive, key, || Ok(())).unwrap();
+
+        let before = drive.command_log().len();
+        let authorized = std::cell::Cell::new(true);
+        let result = check.verify(&drive, key, || {
+            if authorized.replace(false) {
+                Ok(())
+            } else {
+                Err(TapeError::NotReady(
+                    "测试读许可在第一条 PR IN 后到期".into(),
+                ))
+            }
+        });
+        assert!(matches!(result, Err(TapeError::NotReady(_))));
+        assert_eq!(drive.command_log().len(), before + 1);
     }
 
     #[cfg(feature = "fdb")]
@@ -638,7 +681,7 @@ mod bracketed_read_tests {
         let key = ReservationKey::new(1, 7);
         fence(&drive, key).unwrap();
         let check = ReadHolderCheck::default();
-        check.verify(&drive, key).unwrap();
+        check.verify(&drive, key, || Ok(())).unwrap();
 
         let before = drive.command_log().len();
         drive.inject(Fault {
@@ -652,7 +695,7 @@ mod bracketed_read_tests {
             remaining: 1,
         });
         assert!(matches!(
-            check.verify(&drive, key),
+            check.verify(&drive, key, || Ok(())),
             Err(TapeError::ScsiCommand {
                 sense_key: 6,
                 asc: 0x29,
@@ -723,6 +766,61 @@ mod bracketed_read_tests {
             Err(TapeError::ReservationConflict { .. })
         ));
         verify_holder(&foreign, key).unwrap();
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn expected_takeover_cannot_replace_the_holder_on_the_same_initiator() {
+        use crate::scsi::sim::SimCartridge;
+        use crate::tape::commands::TapeDrive;
+
+        let library = SimLibrary::new(1, 1, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("SAME01L8", 64 << 20), 0)
+            .unwrap();
+        library.load_into_drive("SAME01L8", 0).unwrap();
+
+        let original = library.drive_as(0, 7);
+        let successor = library.drive_as(0, 7);
+        let different_initiator = library.drive_as(0, 8);
+        let drive = TapeDrive::new(&original);
+        let old_key = ReservationKey::new(1, 10);
+        let new_key = ReservationKey::new(1, 11);
+        assert!(matches!(
+            fence(&original, old_key).unwrap(),
+            FenceOutcome::Fenced { .. }
+        ));
+        drive.write_block(b"first").unwrap();
+        drive.write_block(b"second").unwrap();
+        drive.rewind().unwrap();
+        verify_holder(&original, old_key).unwrap();
+
+        let mut data = [0; 32];
+        let count = drive.read_block(&mut data).unwrap();
+        assert_eq!(&data[..count], b"first");
+        let reservation = read_status(&original).unwrap();
+        assert!(matches!(
+            fence_expected(&successor, new_key, Some(old_key)),
+            Err(TapeError::ReservationConflict { .. })
+        ));
+        assert_eq!(read_status(&original).unwrap(), reservation);
+        verify_holder(&original, old_key).unwrap();
+        assert!(ownership_lost(
+            &TapeDrive::new(&different_initiator)
+                .read_block(&mut data)
+                .unwrap_err()
+        ));
+
+        assert!(matches!(
+            fence_expected(&different_initiator, new_key, Some(old_key)).unwrap(),
+            FenceOutcome::Fenced { .. }
+        ));
+        assert!(ownership_lost(&drive.read_block(&mut data).unwrap_err()));
+        // The refused takeover and the fenced old handle left the position alone.
+        let count = TapeDrive::new(&different_initiator)
+            .read_block(&mut data)
+            .unwrap();
+        assert_eq!(&data[..count], b"second");
     }
 
     #[test]

@@ -707,21 +707,32 @@ impl ManagedCatalog {
                                         .await?,
                                     )
                                 };
-                            let copy_rows = if let Some((id, copy)) = after_copy(&value)? {
-                                let target = copy_key(namespace, spec.source.inode, id);
+                            let projected = after_copy(&value)?;
+                            let copy_rows = if let Some(target_copy @ (id, copy)) = &projected {
+                                let target = copy_key(namespace, spec.source.inode, *id);
                                 let reverse = crate::managed_catalog::volume_key(
                                     copy.volume_id,
                                     copy.volume_scan_id,
                                     namespace,
                                     spec.source.inode,
-                                    id,
+                                    *id,
                                 );
                                 if tr.get(&target, false).await?.is_some()
                                     || tr.get(&reverse, false).await?.is_some()
                                 {
                                     return Err(invalid_attempt());
                                 }
-                                let raw = encode_physical_copy(&copy)?;
+                                let original =
+                                    value.before_copy.as_ref().ok_or_else(invalid_attempt)?;
+                                body_layouts::inherit_body_layout_at(
+                                    &tr,
+                                    namespace,
+                                    spec.source.inode,
+                                    original,
+                                    target_copy,
+                                )
+                                .await?;
+                                let raw = encode_physical_copy(copy)?;
                                 let mut volume_value = copy.version.to_be_bytes().to_vec();
                                 volume_value.extend_from_slice(&Sha256::digest(&raw));
                                 Some((
@@ -732,7 +743,7 @@ impl ManagedCatalog {
                                     encode_head(&FileHead {
                                         version: copy.version,
                                         size: copy.size,
-                                        copy_id: id,
+                                        copy_id: *id,
                                     }),
                                 ))
                             } else {

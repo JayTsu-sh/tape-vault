@@ -600,6 +600,83 @@ async fn namespace_cleanup_owns_layout_domain_and_rejects_orphan_reinitializatio
 }
 
 #[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；校验内存布局和已发布对象预取"]
+async fn inline_read_plan_verifies_fdb_and_prefetch_requires_current_head() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let namespace = Uuid::new_v4();
+    catalog.begin_import(namespace).await.unwrap();
+    let mut proof = verified(layout(1));
+    proof.receipt.namespace = namespace;
+    proof.receipt.copy_id = derive_copy_id(&proof.receipt);
+    let binding = catalog
+        .stage_test_body_layout(Uuid::new_v4(), &proof)
+        .await
+        .unwrap();
+    let maximum = u64::from(binding.manifest.len);
+    let ordinary = BindingLocation::Ordinary;
+    let plan = catalog
+        .prepare_inline_body_read_plan_at(&binding, &ordinary, maximum)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.binding(), &binding);
+    assert!(plan.matches_extents(proof.layout.extents()).unwrap());
+    assert!(matches!(
+        catalog
+            .prepare_inline_body_read_plan_at(&binding, &ordinary, maximum - 1)
+            .await,
+        Err(crate::error::TapeError::LocalCapacity { .. })
+    ));
+    let head = FileHead {
+        version: binding.version,
+        size: binding.length,
+        copy_id: binding.copy,
+    };
+    let tr = catalog.db.create_trx().unwrap();
+    store_upload_digests_at(&tr, &proof.receipt, &[[17; 32]])
+        .await
+        .unwrap();
+    let key = head_key(namespace, binding.file);
+    tr.set(&key, &encode_head(&head));
+    tr.commit().await.unwrap();
+    let (prefetched, checksums) = catalog
+        .prefetch_whole_checksums(namespace, binding.file, &head)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prefetched, binding);
+    assert_eq!(checksums.digests, [[17; 32]]);
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(
+        &key,
+        &encode_head(&FileHead {
+            version: head.version + 1,
+            ..head.clone()
+        }),
+    );
+    let object = chunk_key(namespace, binding.manifest, 0);
+    let mut bytes = proof.layout.chunk(binding.manifest, 0).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    tr.set(&object, &bytes);
+    tr.commit().await.unwrap();
+    assert!(
+        catalog
+            .prefetch_whole_checksums(namespace, binding.file, &head)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        catalog
+            .prepare_inline_body_read_plan_at(&binding, &ordinary, maximum)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；大于8MiB布局分页到匿名fd/末片/资源错误，不接触设备"]
 async fn paged_read_plan_validates_large_layout_before_sealing_and_bounds_scratch() {
     use crate::local_read_storage::{ReadStorageBudget, download_file};
@@ -730,6 +807,7 @@ fn lb2_codec_keeps_full_canonical_identity_and_strict_value_bounds() {
         binding.source = head.into();
         binding.path = format!("/{}", "x".repeat(u16::MAX as usize - 1));
         binding.provenance = LayoutProvenance::VerifiedCopySource {
+            import_scoped: false,
             copy_record_sha: copy_record_digest(b"exact original R bytes"),
             source_identity_sha: identity.fingerprint(),
             source_identity: identity.clone(),
@@ -760,6 +838,25 @@ fn lb2_codec_keeps_full_canonical_identity_and_strict_value_bounds() {
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert!(CopyLayoutBinding::decode(&trailing).is_err());
+        let original_storage = binding.storage();
+        let LayoutProvenance::VerifiedCopySource { import_scoped, .. } = &mut binding.provenance
+        else {
+            unreachable!()
+        };
+        *import_scoped = true;
+        let scoped = CopyLayoutBinding::decode(&binding.encode().unwrap()).unwrap();
+        assert_eq!(scoped, binding);
+        assert_eq!(
+            scoped.storage(),
+            LayoutStorage::Import {
+                namespace: binding.namespace,
+                scan: binding.scan,
+            }
+        );
+        assert_ne!(
+            chunk_key(scoped.storage(), binding.manifest, 0),
+            chunk_key(original_storage, binding.manifest, 0)
+        );
         binding.path.push('x');
         assert!(binding.encode().is_err());
     }

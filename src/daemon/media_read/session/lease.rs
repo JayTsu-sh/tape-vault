@@ -1,0 +1,148 @@
+//! A request-local view of the exact FDB read authority. The drive worker
+//! continues to own the durable device activity and hardware reservation.
+use crate::error::{Result, TapeError};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const VALID_FOR: Duration = Duration::from_secs(1);
+const REFRESH: Duration = Duration::from_millis(200);
+
+struct ReadDeadline(Mutex<Option<Instant>>);
+
+impl ReadDeadline {
+    fn new(started: Instant) -> Self {
+        Self(Mutex::new(Some(started + VALID_FOR)))
+    }
+
+    fn check(&self, now: Instant) -> Result<()> {
+        self.while_valid(|| now, || Ok(()))
+    }
+
+    fn while_valid<T>(
+        &self,
+        now: impl FnOnce() -> Instant,
+        action: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let mut deadline = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if deadline.is_some_and(|deadline| now() < deadline) {
+            return action();
+        }
+        *deadline = None;
+        Err(TapeError::NotReady("正文读取的 FDB 许可已失效".into()))
+    }
+
+    fn renew(&self, started: Instant, now: Instant) -> bool {
+        let mut deadline = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if deadline.is_some_and(|deadline| now < deadline) && now < started + VALID_FOR {
+            *deadline = Some(started + VALID_FOR);
+            return true;
+        }
+        *deadline = None;
+        false
+    }
+
+    fn close(&self) {
+        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    }
+}
+
+pub(in crate::daemon::media_read) struct ReadLease {
+    deadline: Arc<ReadDeadline>,
+    stop: Option<mpsc::Sender<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ReadLease {
+    pub(super) fn start(
+        mut authorize: impl FnMut() -> Result<()> + Send + 'static,
+        cancelled: impl FnOnce() + Send + 'static,
+    ) -> Result<Self> {
+        let started = Instant::now();
+        authorize()?;
+        let deadline = Arc::new(ReadDeadline::new(started));
+        deadline.check(Instant::now())?;
+        let (stop, stopped) = mpsc::channel();
+        let keep = deadline.clone();
+        let worker = thread::Builder::new()
+            .name("ltfsd-read-lease".into())
+            .spawn(move || {
+                let mut next = started + REFRESH;
+                while stopped.recv_timeout(next.saturating_duration_since(Instant::now()))
+                    == Err(mpsc::RecvTimeoutError::Timeout)
+                {
+                    let started = Instant::now();
+                    if keep.check(started).is_err() {
+                        cancelled();
+                        return;
+                    }
+                    if let Err(error) = authorize() {
+                        keep.close();
+                        log::warn!("正文读取 FDB 续期失败: {error}");
+                        cancelled();
+                        return;
+                    }
+                    if !keep.renew(started, Instant::now()) {
+                        cancelled();
+                        return;
+                    }
+                    next = started + REFRESH;
+                }
+            })?;
+        Ok(Self {
+            deadline,
+            stop: Some(stop),
+            worker: Some(worker),
+        })
+    }
+
+    pub(in crate::daemon::media_read) fn check(&self) -> Result<()> {
+        self.deadline.check(Instant::now())
+    }
+
+    /// The final frame must enter the HTTP channel before revocation can finish.
+    /// The action must be nonblocking and must never call FDB.
+    pub(super) fn publish_frame(&self, enqueue: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.deadline.while_valid(Instant::now, enqueue)
+    }
+}
+
+impl Drop for ReadLease {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        self.deadline.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_expired_or_revoked_read_cannot_be_renewed_by_a_late_reply() {
+        let start = Instant::now();
+        let lease = ReadDeadline::new(start);
+        assert!(lease.check(start).is_ok());
+        assert!(lease.renew(start + REFRESH, start + REFRESH));
+        let expired = start + REFRESH + VALID_FOR;
+        assert!(lease.check(expired).is_err());
+        assert!(!lease.renew(expired, expired));
+
+        let lease = ReadDeadline::new(start);
+        lease.close();
+        assert!(!lease.renew(start + REFRESH, start + REFRESH));
+        assert!(
+            lease
+                .while_valid(
+                    || start + REFRESH,
+                    || -> Result<()> {
+                        panic!("已撤销的读取许可不得发布终帧");
+                    }
+                )
+                .is_err()
+        );
+    }
+}

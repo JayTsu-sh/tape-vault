@@ -606,7 +606,7 @@ fn reject(request: ExecRequest, events: &Sender<ExecEvent>) {
             let _ = reply.send(Err(ReadError::Failed("控制面节点不能读带".into())));
         }
         #[cfg(feature = "fdb")]
-        ExecRequest::FdbReadRange { output, .. } => {
+        ExecRequest::FdbStreamLoaded { output, .. } => {
             output.complete(Err(ReadError::Failed("控制面节点不能读带".into())));
         }
         ExecRequest::AttachPermission { .. } | ExecRequest::Stop { .. } => {}

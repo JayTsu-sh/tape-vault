@@ -157,6 +157,7 @@ struct ActiveDrive {
     writer: Option<u64>,
     session: Option<VolumeSession>,
     read_session: Option<super::media_read::ReadSession>,
+    recalled_label: Option<super::media_read::MountedReadLabel>,
     yielded: Option<(u64, uuid::Uuid)>,
     recalled_at: Option<Instant>,
     move_command: Option<(uuid::Uuid, uuid::Uuid)>,
@@ -260,6 +261,7 @@ impl Worker {
             writer: None,
             session: None,
             read_session: None,
+            recalled_label: None,
             yielded: None,
             recalled_at: None,
             move_command: None,
@@ -369,6 +371,21 @@ impl Worker {
         TapeDrive::new(&active.device).restore_variable_blocks()?;
         reservation::verify_holder(&active.device, active.claim.reservation())?;
         let mask = self.densities(&active.device);
+        if let Some(operation) = control
+            .catalog
+            .recover_moved_read_recall(
+                &control.serial,
+                control.route,
+                &self.drive,
+                active.claim,
+                mask.as_ref().copied().unwrap_or_default(),
+            )
+            .await
+            .map_err(catalog)?
+        {
+            log::info!("驱动器 {} 接续已搬带的原召回 {operation}", self.drive);
+            return Ok(None);
+        }
         if control
             .catalog
             .recover_reclaim_drive(
@@ -510,13 +527,7 @@ impl Worker {
         self.recover_writer(active, permission, &owner).await?;
         let index = self
             .reader(active, permission)
-            .verify_loaded_drive(
-                &owner,
-                &placement.barcode,
-                &label,
-                self.files.spool_dir(),
-                false,
-            )
+            .verify_loaded_drive(&owner, &placement.barcode, &label, self.files.spool_dir())
             .await?;
         if let Some(epoch) = active.writer {
             control
@@ -733,7 +744,15 @@ impl Worker {
                             .map_err(catalog)?
                     {
                         reservation::verify_holder(&active.device, active.claim.reservation())?;
+                        let started = Instant::now();
                         drive.set_threaded_once(true)?;
+                        log::info!(
+                            "冷召回 LOAD 完成 operation={} drive={} barcode={} load_us={}",
+                            recall.id,
+                            self.drive,
+                            recall.barcode,
+                            started.elapsed().as_micros(),
+                        );
                     }
                     // A subsequent pass proves readiness and identity. If LOAD returned
                     // an error, the original threading intent is kept.
@@ -744,13 +763,7 @@ impl Worker {
                     return Err(unavailable("实际 LTFS 卷身份与原冷读不符"));
                 }
                 self.reader(active, permit)
-                    .verify_loaded_drive(
-                        &owner,
-                        &recall.barcode,
-                        &label,
-                        self.files.spool_dir(),
-                        true,
-                    )
+                    .check_recalled_volume(&owner, &recall.barcode, &label)
                     .await?;
                 if !permit.allows(active.claim.round, Phase::Serving) {
                     return Err(unavailable("装带核验后驱动器许可已失效"));
@@ -762,6 +775,8 @@ impl Worker {
                     .map_err(catalog)?;
                 active.owner = Some(owner);
                 active.recalled_at = Some(Instant::now());
+                active.recalled_label =
+                    super::media_read::MountedReadLabel::witnessed(label, &active.device);
             }
             _ => {}
         }
@@ -1116,11 +1131,11 @@ impl Worker {
                         self.event(ExecEvent::Lost { round, reason });
                     }
                 }
-                ExecRequest::FdbReadRange {
-                    path,
-                    pool,
+                ExecRequest::FdbStreamLoaded {
+                    target,
                     owner,
                     request,
+                    prepared,
                     output,
                 } => {
                     let result = (|| {
@@ -1139,43 +1154,41 @@ impl Worker {
                             .map_err(|e| ReadError::Busy(e.to_string()))?;
                         let expected = drive.owner.clone().expect("verified owner");
                         let mut saved = drive.read_session.take();
+                        let label = drive.recalled_label.take();
                         let result = runtime.block_on(async {
                             let tracked =
                                 super::executor::monitor::Tracked::new(&drive.device, "read");
                             let result = self
                                 .reader_on(&tracked, drive.claim, permit)
-                                .read_range_with_session(
-                                    path.as_bytes(),
-                                    pool,
-                                    Some(&expected),
+                                .stream_loaded_with_session(
+                                    &target,
+                                    &expected,
                                     self.files.spool_dir(),
-                                    (&mut saved, None),
+                                    (&mut saved, label),
                                     (request, &output),
+                                    prepared.map(|value| *value),
                                 )
                                 .await;
-                            let index = result
-                                .as_ref()
-                                .ok()
-                                .and_then(Option::as_ref)
-                                .map(|(index, _)| *index);
-                            self.note_tape_io(&expected, permit, &tracked, index).await;
+                            self.note_catalog_read(
+                                &expected,
+                                permit,
+                                &tracked,
+                                matches!(result, Ok(true)),
+                            )
+                            .await;
                             result
                         });
                         drive.read_session = saved;
-                        result
-                            .map(|value| value.map(|(_, bytes)| bytes))
-                            .map_err(|error| match error {
-                                TapeError::Io(ref e)
-                                    if e.kind() == std::io::ErrorKind::BrokenPipe =>
-                                {
-                                    ReadError::Failed(error.to_string())
-                                }
-                                TapeError::ReadIntegrity(_) => ReadError::Failed(error.to_string()),
-                                TapeError::LocalCapacity { .. } | TapeError::LocalSpace { .. } => {
-                                    ReadError::Busy(error.to_string())
-                                }
-                                _ => ReadError::Lost(error.to_string()),
-                            })
+                        result.map_err(|error| match error {
+                            TapeError::Io(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                                ReadError::Failed(error.to_string())
+                            }
+                            TapeError::ReadIntegrity(_) => ReadError::Failed(error.to_string()),
+                            TapeError::LocalCapacity { .. } | TapeError::LocalSpace { .. } => {
+                                ReadError::Busy(error.to_string())
+                            }
+                            _ => ReadError::Lost(error.to_string()),
+                        })
                     })();
                     if let Err(ReadError::Lost(reason)) = &result
                         && let Some(drive) = active.take()
@@ -1189,7 +1202,11 @@ impl Worker {
                             reason: reason.clone(),
                         });
                     }
-                    output.complete(result);
+                    match result {
+                        Ok(true) => {}
+                        Ok(false) => output.complete(Ok(None)),
+                        Err(error) => output.complete(Err(error)),
+                    }
                 }
                 ExecRequest::ReadLoadedDrive {
                     round,
@@ -1209,20 +1226,22 @@ impl Worker {
                             .begin_device_activity(round)
                             .map_err(|e| ReadError::Busy(e.to_string()))?;
                         let mut saved = drive.read_session.take();
+                        let label = drive.recalled_label.take();
                         let result = runtime.block_on(async {
                             let tracked =
                                 super::executor::monitor::Tracked::new(&drive.device, "read");
                             let reader = self.reader_on(&tracked, drive.claim, permit);
                             let spool = self.files.spool_dir();
                             let result = match &target {
-                                LoadedRead::File { path, pool } => {
+                                LoadedRead::File { path, pool, object } => {
                                     reader
                                         .read_loaded_with_session(
                                             &owner,
                                             path.as_bytes(),
                                             *pool,
                                             spool,
-                                            &mut saved,
+                                            (&mut saved, label),
+                                            *object,
                                         )
                                         .await
                                 }
@@ -1230,12 +1249,13 @@ impl Worker {
                                     reader.read_loaded_replica(&owner, selection, spool).await
                                 }
                             };
-                            let index = result
-                                .as_ref()
-                                .ok()
-                                .and_then(Option::as_ref)
-                                .map(|read| read.verified_head);
-                            self.note_tape_io(&owner, permit, &tracked, index).await;
+                            self.note_catalog_read(
+                                &owner,
+                                permit,
+                                &tracked,
+                                matches!(result, Ok(Some(_))),
+                            )
+                            .await;
                             result
                         });
                         drive.read_session = saved;
@@ -1247,7 +1267,6 @@ impl Worker {
                                 TapeError::ReadIntegrity(_) => ReadError::Failed(error.to_string()),
                                 error => ReadError::Lost(error.to_string()),
                             })?
-                            .map(|r| r.file)
                             .ok_or_else(|| ReadError::Failed("FDB 文件在读带前消失".into()))
                     })();
                     if let Err(ReadError::Lost(reason)) = &result {

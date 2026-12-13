@@ -3,7 +3,35 @@
 use super::*;
 use crate::ltfs::mam::{ATTR_MAXIMUM_CAPACITY, ATTR_REMAINING_CAPACITY, Mam};
 use crate::managed_catalog::{TapeCapacity, TapeMonitorError, TapeMonitorSample};
+use std::cell::Cell;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::daemon) struct BodyReadTiming {
+    locate_returned: Option<Instant>,
+    last_read_returned: Option<Instant>,
+    pr_since_read: Duration,
+    pub first_read_delay: Duration,
+    pub read_time: Duration,
+    pub read_gaps: Duration,
+    pub gap_pr_time: Duration,
+    pub calls: u64,
+    pub requested_bytes: u64,
+}
+
+impl BodyReadTiming {
+    pub fn elapsed(self) -> Duration {
+        self.last_read_returned
+            .zip(self.locate_returned)
+            .map_or(Duration::ZERO, |(end, start)| end - start)
+    }
+
+    pub fn since_last_read(self) -> Duration {
+        self.last_read_returned
+            .map_or(Duration::ZERO, |end| end.elapsed())
+    }
+}
 
 /// Captures the actual failing opcode, rather than guessing from an outer
 /// upload/read label (mount and commit also issue MAM and positioning CDBs).
@@ -11,6 +39,7 @@ pub(in crate::daemon) struct Tracked<'a> {
     device: &'a dyn ScsiTransport,
     operation: &'a str,
     error: Mutex<Option<TapeMonitorError>>,
+    body: Cell<Option<BodyReadTiming>>,
 }
 impl<'a> Tracked<'a> {
     pub fn new(device: &'a dyn ScsiTransport, operation: &'a str) -> Self {
@@ -18,7 +47,14 @@ impl<'a> Tracked<'a> {
             device,
             operation,
             error: Mutex::new(None),
+            body: Cell::new(None),
         }
+    }
+    pub fn time_body_from_locate(&self) {
+        self.body.set(Some(BodyReadTiming::default()));
+    }
+    pub fn body_read_timing(&self) -> BodyReadTiming {
+        self.body.get().unwrap_or_default()
     }
     fn returned(&self, cdb: &[u8], result: &Result<crate::scsi::device::ScsiResult>) {
         if let Err(error) = result {
@@ -72,6 +108,14 @@ impl<'a> Tracked<'a> {
 impl ScsiTransport for Tracked<'_> {
     fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<crate::scsi::device::ScsiResult> {
         let result = self.device.execute_no_data(cdb, timeout);
+        if cdb.first() == Some(&0x92)
+            && result.is_ok()
+            && let Some(mut body) = self.body.get()
+            && body.locate_returned.is_none()
+        {
+            body.locate_returned = Some(Instant::now());
+            self.body.set(Some(body));
+        }
         self.returned(cdb, &result);
         result
     }
@@ -81,7 +125,32 @@ impl ScsiTransport for Tracked<'_> {
         out: &mut [u8],
         timeout: u32,
     ) -> Result<crate::scsi::device::ScsiResult> {
+        let measured = self
+            .body
+            .get()
+            .filter(|body| body.locate_returned.is_some())
+            .filter(|_| matches!(cdb.first(), Some(0x08 | 0x5e)))
+            .map(|body| (body, Instant::now()));
         let result = self.device.execute_read(cdb, out, timeout);
+        if let Some((mut body, start)) = measured {
+            let end = Instant::now();
+            if cdb.first() == Some(&0x08) {
+                if let Some(previous) = body.last_read_returned {
+                    body.read_gaps += start - previous;
+                    body.gap_pr_time += body.pr_since_read;
+                } else if let Some(located) = body.locate_returned {
+                    body.first_read_delay = start - located;
+                }
+                body.calls += 1;
+                body.requested_bytes += out.len() as u64;
+                body.read_time += end - start;
+                body.last_read_returned = Some(end);
+                body.pr_since_read = Duration::ZERO;
+            } else {
+                body.pr_since_read += end - start;
+            }
+            self.body.set(Some(body));
+        }
         self.returned(cdb, &result);
         result
     }

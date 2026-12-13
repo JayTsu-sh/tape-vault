@@ -372,6 +372,7 @@ impl VerifiedExistingCopyLayout {
             content_digest: metadata.copy.content_digest,
             source: source.source,
             provenance: LayoutProvenance::VerifiedCopySource {
+                import_scoped: false,
                 copy_record_sha: copy_record_digest(snapshot.original_record()),
                 source_identity_sha: identity.fingerprint(),
                 source_identity: identity,
@@ -428,9 +429,9 @@ impl ManagedCatalog {
         proof: &VerifiedExistingCopyLayout,
     ) -> Result<CopyLayoutBinding> {
         let binding = &proof.binding;
-        let namespace = binding.namespace;
+        let storage = binding.storage();
         let manifest = binding.manifest;
-        let marker = progress_key(namespace, manifest);
+        let marker = progress_key(storage, manifest);
         let mut next = 0;
         while proof.original_binding.is_none() && next < manifest.chunks {
             let expected = next;
@@ -465,7 +466,7 @@ impl ManagedCatalog {
                                     (first + CHUNKS_PER_TRANSACTION as u32).min(manifest.chunks);
                                 for index in first..end {
                                     let bytes = proof.layout.chunk(manifest, index)?;
-                                    let key = chunk_key(namespace, manifest, index);
+                                    let key = chunk_key(storage, manifest, index);
                                     if let Some(old) = tr.get(&key, false).await? {
                                         if old.as_ref() != bytes {
                                             return Err(CatalogError::Corrupt("LB2 分片重试冲突"));
@@ -483,7 +484,7 @@ impl ManagedCatalog {
                 })
                 .await??;
         }
-        self.verify_body_layout_object_at(namespace, manifest, Some(proof.location.clone()))
+        self.verify_body_layout_object_at(storage, manifest, Some(proof.location.clone()))
             .await?;
         let raw = match &proof.original_binding {
             Some(original) => original.clone(),
@@ -491,7 +492,10 @@ impl ManagedCatalog {
         };
         let key = proof.location.key(binding);
         #[cfg(test)]
-        attach_test_fault::fire(namespace, attach_test_fault::AttachTestPoint::BeforeSubmit)?;
+        attach_test_fault::fire(
+            binding.namespace,
+            attach_test_fault::AttachTestPoint::BeforeSubmit,
+        )?;
         self.db
             .run(|tr, _| {
                 let raw = raw.clone();
@@ -511,7 +515,7 @@ impl ManagedCatalog {
                                 binding_at(&tr, binding.namespace, binding.file, binding.copy)
                                     .await?;
                             }
-                            require_complete(&tr, namespace, manifest).await?;
+                            require_complete(&tr, storage, manifest).await?;
                             if proof.location.retained() && proof.original_binding.is_none() {
                                 if let Some(old) = tr.get(&key, false).await? {
                                     if old.as_ref() != raw {
@@ -532,7 +536,7 @@ impl ManagedCatalog {
             .await??;
         #[cfg(test)]
         attach_test_fault::fire(
-            namespace,
+            binding.namespace,
             attach_test_fault::AttachTestPoint::AfterCommitted,
         )?;
         Ok(binding.clone())

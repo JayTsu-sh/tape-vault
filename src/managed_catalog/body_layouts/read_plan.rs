@@ -1,4 +1,4 @@
-//! A fully checked FDB layout backed by an anonymous, read-only plan file.
+//! Verified FDB layouts keep a single extent inline and page larger plans from a sealed file.
 
 use super::*;
 use crate::error::{Result as TapeResult, TapeError};
@@ -19,6 +19,22 @@ pub enum PhysicalPlanProvenance {
     FreshCapture,
 }
 
+#[derive(Clone)]
+enum PlanBacking {
+    Inline(Option<Extent>),
+    File(Arc<File>),
+}
+
+fn decode_extent(bytes: &[u8; EXTENT_BYTES]) -> Extent {
+    Extent {
+        partition: bytes[0] as char,
+        start_block: u64::from_be_bytes(bytes[1..9].try_into().expect("fixed record")),
+        byte_offset: u64::from_be_bytes(bytes[9..17].try_into().expect("fixed record")),
+        byte_count: u64::from_be_bytes(bytes[17..25].try_into().expect("fixed record")),
+        file_offset: u64::from_be_bytes(bytes[25..33].try_into().expect("fixed record")),
+    }
+}
+
 /// Minted only after every FDB chunk, layout field and the final binding pass.
 /// The writable descriptor is closed before this read-only descriptor escapes.
 pub struct VerifiedPhysicalPlan {
@@ -30,7 +46,7 @@ pub struct VerifiedPhysicalPlan {
     block_size: u32,
     partitions: [char; 2],
     extents: u32,
-    file: Arc<File>,
+    backing: PlanBacking,
 }
 
 impl VerifiedPhysicalPlan {
@@ -49,31 +65,6 @@ impl VerifiedPhysicalPlan {
         }
     }
 
-    pub(crate) fn scratch_bytes(&self) -> u64 {
-        u64::from(self.extents) * EXTENT_BYTES as u64
-    }
-
-    pub(crate) fn same_location(&self, other: &Self) -> TapeResult<bool> {
-        if self.path != other.path
-            || self.volume != other.volume
-            || self.uid != other.uid
-            || self.length != other.length
-            || self.block_size != other.block_size
-            || self.partitions != other.partitions
-        {
-            return Ok(false);
-        }
-        let mut left = self.extents();
-        let mut right = other.extents();
-        loop {
-            match (left.next().transpose()?, right.next().transpose()?) {
-                (None, None) => return Ok(true),
-                (Some(a), Some(b)) if a == b => {}
-                _ => return Ok(false),
-            }
-        }
-    }
-
     pub(crate) fn matches_extents(&self, expected: &[Extent]) -> TapeResult<bool> {
         let mut actual = self.extents();
         for extent in expected {
@@ -83,33 +74,6 @@ impl VerifiedPhysicalPlan {
             }
         }
         Ok(actual.next().transpose()?.is_none())
-    }
-
-    pub(crate) fn from_current_read(
-        source: &ActiveReadSource,
-        captured: &crate::ltfs::recovery::CapturedReadIndex,
-        label: &crate::ltfs::label::LtfsLabel,
-        directory: &std::path::Path,
-        budget: crate::local_read_storage::ReadStorageBudget,
-    ) -> TapeResult<Option<Self>> {
-        // Only this real capture can supply the decoded node; callers cannot
-        // mint a physical proof from a CachedFile or an arbitrary extent Vec.
-        let Some(entry) = captured.entry_by_uid(source.copy().ltfs_file_uid)? else {
-            return Ok(None);
-        };
-        let Some(plan) = source.plan_current_body(entry) else {
-            return Ok(None);
-        };
-        let crate::catalog::volume_extents::CachedFile {
-            path,
-            length,
-            extents,
-            symlink,
-        } = plan.physical;
-        if symlink.is_some() || length != source.copy().size {
-            return Err(TapeError::Catalog("顺序读实测正文类型或长度不同".into()));
-        }
-        Self::seal_extent_slice(source, path, &extents, label, directory, budget).map(Some)
     }
 
     pub(crate) fn from_recorded_capture(
@@ -190,7 +154,7 @@ impl VerifiedPhysicalPlan {
             block_size: label.blocksize,
             partitions,
             extents: count,
-            file: Arc::new(readonly),
+            backing: PlanBacking::File(Arc::new(readonly)),
         })
     }
 
@@ -220,11 +184,14 @@ impl VerifiedPhysicalPlan {
 
     pub fn extents(&self) -> PlanExtents {
         PlanExtents {
-            file: self.file.clone(),
+            backing: self.backing.clone(),
             remaining: self.extents,
             length: u64::from(self.extents) * EXTENT_BYTES as u64,
             file_offset: 0,
-            buffer: vec![0; CHUNK_BYTES].into_boxed_slice(),
+            buffer: match self.backing {
+                PlanBacking::Inline(_) => Box::new([]),
+                PlanBacking::File(_) => vec![0; CHUNK_BYTES].into_boxed_slice(),
+            },
             offset: 0,
             filled: 0,
         }
@@ -235,7 +202,7 @@ impl VerifiedPhysicalPlan {
 /// Cloning a cursor copies one fixed buffer; it never clones all extents.
 #[derive(Clone)]
 pub struct PlanExtents {
-    file: Arc<File>,
+    backing: PlanBacking,
     remaining: u32,
     length: u64,
     file_offset: u64,
@@ -246,6 +213,9 @@ pub struct PlanExtents {
 
 impl PlanExtents {
     fn record(&mut self) -> TapeResult<[u8; EXTENT_BYTES]> {
+        let PlanBacking::File(file) = &self.backing else {
+            unreachable!("inline plan uses its stored extent");
+        };
         let mut out = [0; EXTENT_BYTES];
         let mut at = 0;
         while at < out.len() {
@@ -254,8 +224,7 @@ impl PlanExtents {
                 if count == 0 {
                     return Err(TapeError::Catalog("正文临时读取计划截断".into()));
                 }
-                self.file
-                    .read_exact_at(&mut self.buffer[..count], self.file_offset)?;
+                file.read_exact_at(&mut self.buffer[..count], self.file_offset)?;
                 self.file_offset += count as u64;
                 self.offset = 0;
                 self.filled = count;
@@ -276,18 +245,14 @@ impl Iterator for PlanExtents {
         if self.remaining == 0 {
             return None;
         }
+        if let PlanBacking::Inline(extent) = &mut self.backing {
+            self.remaining = 0;
+            return extent.take().map(Ok);
+        }
         match self.record() {
             Ok(bytes) => {
                 self.remaining -= 1;
-                Some(Ok(Extent {
-                    partition: bytes[0] as char,
-                    start_block: u64::from_be_bytes(bytes[1..9].try_into().expect("fixed record")),
-                    byte_offset: u64::from_be_bytes(bytes[9..17].try_into().expect("fixed record")),
-                    byte_count: u64::from_be_bytes(bytes[17..25].try_into().expect("fixed record")),
-                    file_offset: u64::from_be_bytes(
-                        bytes[25..33].try_into().expect("fixed record"),
-                    ),
-                }))
+                Some(Ok(decode_extent(&bytes)))
             }
             Err(error) => {
                 self.remaining = 0;
@@ -305,7 +270,7 @@ impl ManagedCatalog {
     ) -> Result<()> {
         let tr = self.db.create_trx()?;
         require_namespace(&tr, binding.namespace).await?;
-        require_complete(&tr, binding.namespace, binding.manifest).await?;
+        require_complete(&tr, binding.storage(), binding.manifest).await?;
         location.require_at(&tr).await?;
         if location.selected_binding_at(&tr, binding).await?.as_ref() != Some(binding) {
             return Err(CatalogError::Corrupt("正文临时读取计划绑定改变"));
@@ -324,11 +289,36 @@ impl ManagedCatalog {
         self.prepare_body_read_plan_at(binding, &BindingLocation::Ordinary, file, maximum_bytes)
             .await
     }
+    pub(in crate::managed_catalog) async fn prepare_inline_body_read_plan_at(
+        &self,
+        binding: &CopyLayoutBinding,
+        location: &BindingLocation,
+        maximum_bytes: u64,
+    ) -> TapeResult<Option<VerifiedPhysicalPlan>> {
+        if binding.manifest.extents > 1 {
+            return Ok(None);
+        }
+        self.prepare_read_plan(binding, location, None, maximum_bytes)
+            .await
+            .map(Some)
+    }
+
     pub(in crate::managed_catalog) async fn prepare_body_read_plan_at(
         &self,
         binding: &CopyLayoutBinding,
         location: &BindingLocation,
-        mut file: File,
+        file: File,
+        maximum_bytes: u64,
+    ) -> TapeResult<VerifiedPhysicalPlan> {
+        self.prepare_read_plan(binding, location, Some(file), maximum_bytes)
+            .await
+    }
+
+    async fn prepare_read_plan(
+        &self,
+        binding: &CopyLayoutBinding,
+        location: &BindingLocation,
+        mut file: Option<File>,
         maximum_bytes: u64,
     ) -> TapeResult<VerifiedPhysicalPlan> {
         binding.validate().map_err(catalog_error)?;
@@ -343,12 +333,13 @@ impl ManagedCatalog {
                 reason: "FDB 正文布局超过本次临时读取计划磁盘预算".into(),
             });
         }
-        let metadata = file.metadata()?;
-        if !metadata.is_file()
-            || metadata.nlink() != 0
-            || metadata.mode() & 0o077 != 0
-            || metadata.len() != 0
-        {
+        let metadata = file.as_ref().map(File::metadata).transpose()?;
+        if metadata.as_ref().is_some_and(|metadata| {
+            !metadata.is_file()
+                || metadata.nlink() != 0
+                || metadata.mode() & 0o077 != 0
+                || metadata.len() != 0
+        }) {
             return Err(TapeError::Catalog(
                 "正文读取计划要求空的私有匿名文件".into(),
             ));
@@ -360,7 +351,7 @@ impl ManagedCatalog {
         hash.update(LAYOUT_DOMAIN);
         let mut reader = LayoutReader {
             catalog: self,
-            namespace: binding.namespace,
+            storage: binding.storage(),
             manifest,
             next: 0,
             chunk: Vec::new(),
@@ -395,47 +386,55 @@ impl ManagedCatalog {
             ));
         }
         let mut expected = 0;
-        let mut output = BufWriter::with_capacity(CHUNK_BYTES, &mut file);
+        let mut output = file
+            .as_mut()
+            .map(|file| BufWriter::with_capacity(CHUNK_BYTES, file));
+        let mut inline = None;
         for _ in 0..extents {
             let bytes = reader
                 .fixed::<EXTENT_BYTES>()
                 .await
                 .map_err(catalog_error)?;
-            let extent = Extent {
-                partition: bytes[0] as char,
-                start_block: u64::from_be_bytes(bytes[1..9].try_into().expect("fixed record")),
-                byte_offset: u64::from_be_bytes(bytes[9..17].try_into().expect("fixed record")),
-                byte_count: u64::from_be_bytes(bytes[17..25].try_into().expect("fixed record")),
-                file_offset: u64::from_be_bytes(bytes[25..33].try_into().expect("fixed record")),
-            };
+            let extent = decode_extent(&bytes);
             validate_layout_extent(&extent, block_size, partitions, &mut expected)
                 .map_err(catalog_error)?;
-            output.write_all(&bytes)?;
+            if let Some(output) = &mut output {
+                output.write_all(&bytes)?;
+            } else {
+                inline = Some(extent);
+            }
         }
         if expected != length {
             return Err(TapeError::Catalog("正文读取计划 extent 总长度不符".into()));
         }
-        output.flush()?;
+        if let Some(output) = &mut output {
+            output.flush()?;
+        }
         drop(output);
         reader.finish().map_err(catalog_error)?;
         self.require_read_plan_binding(binding, location)
             .await
             .map_err(catalog_error)?;
-        if file.metadata()?.len() != u64::from(extents) * EXTENT_BYTES as u64 {
-            return Err(TapeError::Catalog("正文临时读取计划文件长度不符".into()));
-        }
-        // Reopen our own unlinked inode read-only, then drop its only writer.
-        let readonly = OpenOptions::new()
-            .read(true)
-            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-        let reopened = readonly.metadata()?;
-        if reopened.dev() != metadata.dev()
-            || reopened.ino() != metadata.ino()
-            || reopened.nlink() != 0
-        {
-            return Err(TapeError::Catalog("正文临时读取计划 inode 改变".into()));
-        }
-        drop(file);
+        let backing = if let Some(file) = file {
+            if file.metadata()?.len() != u64::from(extents) * EXTENT_BYTES as u64 {
+                return Err(TapeError::Catalog("正文临时读取计划文件长度不符".into()));
+            }
+            // Drop the only writer after reopening the same unlinked inode read-only.
+            let readonly = OpenOptions::new()
+                .read(true)
+                .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+            let reopened = readonly.metadata()?;
+            let metadata = metadata.expect("file plan metadata");
+            if reopened.dev() != metadata.dev()
+                || reopened.ino() != metadata.ino()
+                || reopened.nlink() != 0
+            {
+                return Err(TapeError::Catalog("正文临时读取计划 inode 改变".into()));
+            }
+            PlanBacking::File(Arc::new(readonly))
+        } else {
+            PlanBacking::Inline(inline)
+        };
         Ok(VerifiedPhysicalPlan {
             binding: Some(binding.clone()),
             path,
@@ -445,7 +444,7 @@ impl ManagedCatalog {
             block_size,
             partitions,
             extents,
-            file: Arc::new(readonly),
+            backing,
         })
     }
 }

@@ -57,8 +57,8 @@ pub use source::{
 };
 #[cfg(feature = "fdb")]
 pub(crate) use source::{
-    CapturedReadIndex, capture_current_read_index, capture_dp_checkpoint_source,
-    capture_recorded_construct_source, verify_recorded_source_constructs,
+    capture_dp_checkpoint_source, capture_recorded_construct_source,
+    verify_recorded_source_constructs,
 };
 #[cfg(feature = "fdb")]
 mod identity;

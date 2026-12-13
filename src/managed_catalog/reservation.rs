@@ -961,8 +961,20 @@ impl ManagedCatalog {
     /// Upgrade a logical reservation after LTFS has appended data and supplied
     /// its exact fileuid and attributes. The reservation's permit is reused.
     pub async fn complete_active_file(&self, receipt: &CommitReceipt) -> Result<PublishOutcome> {
-        self.complete_active_file_in(receipt, control::reclaim::ReclaimProtocolContext::Single)
-            .await
+        self.complete_active_file_with_digests(receipt, &[]).await
+    }
+
+    pub(crate) async fn complete_active_file_with_digests(
+        &self,
+        receipt: &CommitReceipt,
+        digests: &[[u8; 32]],
+    ) -> Result<PublishOutcome> {
+        self.complete_active_file_in(
+            receipt,
+            control::reclaim::ReclaimProtocolContext::Single,
+            digests,
+        )
+        .await
     }
 
     pub(crate) async fn complete_reclaim_group_file(
@@ -973,6 +985,7 @@ impl ManagedCatalog {
         self.complete_active_file_in(
             receipt,
             control::reclaim::ReclaimProtocolContext::Group(scope),
+            &[],
         )
         .await
     }
@@ -981,6 +994,7 @@ impl ManagedCatalog {
         &self,
         receipt: &CommitReceipt,
         context: control::reclaim::ReclaimProtocolContext<'_>,
+        digests: &[[u8; 32]],
     ) -> Result<PublishOutcome> {
         validate_receipt(receipt)?;
         let receipt = receipt.clone();
@@ -1058,16 +1072,17 @@ impl ManagedCatalog {
                                 {
                                     return Err(CatalogError::Corrupt("活动升级收据卷倒排缺失"));
                                 }
-                                return Ok(
-                                    if requests::matching_permit(&old, &receipt)? == Some(permit) {
-                                        PublishOutcome::Registered
-                                    } else {
-                                        PublishOutcome::OperationConflict
-                                    },
-                                );
+                                if requests::matching_permit(&old, &receipt)? != Some(permit) {
+                                    return Ok(PublishOutcome::OperationConflict);
+                                }
+                            } else {
+                                tr.set(&key, &requests::encode_intent(&receipt, permit));
+                                tr.set(&reverse_key, &reverse_value);
                             }
-                            tr.set(&key, &requests::encode_intent(&receipt, permit));
-                            tr.set(&reverse_key, &reverse_value);
+                            if !digests.is_empty() {
+                                body_layouts::store_upload_digests_at(&tr, &receipt, digests)
+                                    .await?;
+                            }
                             Ok(PublishOutcome::Registered)
                         }
                         .await,

@@ -228,11 +228,11 @@ pub enum ExecRequest {
         reply: Sender<std::result::Result<std::fs::File, ReadError>>,
     },
     #[cfg(feature = "fdb")]
-    FdbReadRange {
-        path: String,
-        pool: uuid::Uuid,
+    FdbStreamLoaded {
+        target: LoadedRead,
         owner: (u64, uuid::Uuid),
-        request: super::media_read::range::RangeRequest,
+        request: super::media_read::range::StreamReadRequest,
+        prepared: Option<Box<super::media_read::range::PreparedWholeRead>>,
         output: super::media_read::range::RangeOutput,
     },
     /// 计划停机：落带、退带、释放预留，然后经 `done` 回执。见 `shut_down`。
@@ -242,7 +242,11 @@ pub enum ExecRequest {
 #[cfg(feature = "fdb")]
 #[derive(Debug)]
 pub enum LoadedRead {
-    File { path: String, pool: uuid::Uuid },
+    File {
+        path: String,
+        pool: uuid::Uuid,
+        object: Option<(uuid::Uuid, u64)>,
+    },
     Replica(Box<crate::managed_catalog::ReplicaRead>),
 }
 

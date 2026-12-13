@@ -46,7 +46,7 @@ pub(super) async fn read(
 
     file.copies
         .retain(|copy| member.is_none_or(|pool| pool == copy.pool));
-    let mut cold = None;
+    let mut cold = Vec::new();
     for selection in file.copies {
         if !drives.iter().any(|drive| drive.library == selection.serial) {
             continue;
@@ -85,7 +85,7 @@ pub(super) async fn read(
                     return response;
                 }
             }
-            Ok(None) if !forwarded && cold.is_none() => cold = Some((selection, volume, route)),
+            Ok(None) if !forwarded => cold.push((selection, volume, route)),
             Ok(None) => {}
             Err(error) => log::debug!("副本 {} 无可用驱动器：{error:?}", selection.pool),
         }
@@ -93,34 +93,48 @@ pub(super) async fn read(
     if forwarded {
         return unavailable("原副本驱动器不可用");
     }
-    let Some((selection, volume, route)) = cold else {
-        return unavailable("没有可用的已验证副本驱动器");
-    };
-    let Some(permit) = try_member_permit(ctx) else {
-        return unavailable("http_busy");
-    };
-    let routing = DriveRouting {
-        catalog: &ctx.catalog,
-        serial: &selection.serial,
-        route,
-        drives,
-    };
-    match routing
-        .wait_for_recall(
-            selection.pool,
-            volume,
-            None,
-            Duration::from_secs(600),
-            ctx.upload_budget.is_some(),
-        )
-        .await
-    {
-        Ok((drive, owner)) => request.dispatch(selection, drive, owner, permit).await,
-        Err(error) => {
-            log::debug!("副本 {} 召回失败：{error:?}", selection.pool);
-            unavailable("副本装载未确认")
+    let budget = Duration::from_secs(600);
+    let deadline = tokio::time::Instant::now() + budget;
+    for (selection, volume, route) in cold {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return unavailable("副本读取超时");
+        }
+        let Some(permit) = try_member_permit(ctx) else {
+            return unavailable("http_busy");
+        };
+        let routing = DriveRouting {
+            catalog: &ctx.catalog,
+            serial: &selection.serial,
+            route,
+            drives,
+        };
+        let (drive, owner) = match routing
+            .wait_for_recall(
+                selection.pool,
+                volume,
+                None,
+                remaining,
+                ctx.upload_budget.is_some(),
+            )
+            .await
+        {
+            Ok(target) => target,
+            Err(error) => {
+                log::debug!("副本 {} 召回失败：{error:?}", selection.pool);
+                continue;
+            }
+        };
+        let result =
+            tokio::time::timeout_at(deadline, request.dispatch(selection, drive, owner, permit))
+                .await;
+        match result {
+            Ok(response) if verified(&response, &request.version) => return response,
+            Err(_) => return unavailable("副本读取超时"),
+            _ => {}
         }
     }
+    unavailable("没有可用的已验证副本驱动器")
 }
 
 fn verified(response: &Response, version: &str) -> bool {
