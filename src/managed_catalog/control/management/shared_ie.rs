@@ -23,6 +23,7 @@ pub(crate) use door::{
 };
 pub(in crate::managed_catalog::control) use door::{blocking_deposits_at, door_gate_at};
 pub(in crate::managed_catalog) mod history;
+pub(crate) use history::HistoryReview;
 mod shared_handoff;
 pub(crate) use shared_handoff::SharedIeHandoffRequest;
 pub(in crate::managed_catalog::control) use shared_handoff::{
@@ -31,7 +32,7 @@ pub(in crate::managed_catalog::control) use shared_handoff::{
 mod intake;
 pub(in crate::managed_catalog::control) use intake::intake_gate_at;
 pub(crate) use intake::{
-    InboundPreview, InboundReconciliation, IntakePhase, IntakeProof, IntakeRequest,
+    InboundPreview, InboundReconciliation, IntakePhase, IntakeProof, IntakeRequest, PrepareIntake,
 };
 mod layout;
 pub(crate) use layout::SharedIeLayoutIntent;

@@ -2,6 +2,19 @@
 use super::*;
 use serde_json::json;
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedIntake {
+    pub physical_library: String,
+    pub logical_library: Option<Uuid>,
+    pub management_domain: Uuid,
+    pub request_id: Uuid,
+    pub barcode: String,
+    pub deposit_generation: Uuid,
+    pub source: u16,
+    pub source_proofs: std::collections::BTreeMap<String, Uuid>,
+}
+
 impl FdbClient {
     pub fn request_pickup(
         &self,
@@ -63,6 +76,95 @@ impl FdbClient {
             request,
             Some(json!({"request_id":request})),
         )
+    }
+
+    pub fn prepare_intake(
+        &self,
+        domain: Uuid,
+        library: &str,
+        barcode: &str,
+        request: Uuid,
+    ) -> Result<PreparedIntake> {
+        if domain.is_nil()
+            || request.is_nil()
+            || !valid_management_barcode(barcode)
+            || library.is_empty()
+            || library.len() > 64
+        {
+            return Err(invalid("入库准备参数无效"));
+        }
+        let body=json!({"management_domain":domain,"library":library,"request_id":request,"barcode":barcode}).to_string();
+        let reply = self.retry_request(
+            "POST",
+            "/admin/ie-intakes/prepare",
+            Some(body.as_bytes()),
+            &[("content-type", "application/json")],
+        )?;
+        if reply.status != 200 {
+            return Err(rejected(reply));
+        }
+        let receipt = reply.json();
+        let mismatch = || ClientError::Verification("入库准备回执与目标不符".into());
+        let serial = receipt["physical_library"].as_str().ok_or_else(mismatch)?;
+        let logical: Option<Uuid> =
+            serde_json::from_value(receipt.get("logical_library").ok_or_else(mismatch)?.clone())
+                .map_err(|_| mismatch())?;
+        let generation: Uuid = serde_json::from_value(receipt["deposit_generation"].clone())
+            .map_err(|_| mismatch())?;
+        if receipt["request_id"] != json!(request)
+            || receipt["management_domain"] != json!(domain)
+            || receipt["barcode"] != barcode
+            || generation.is_nil()
+            || logical.map_or_else(
+                || serial != library,
+                |id| id.is_nil() || id.to_string() != library,
+            )
+            || serial.is_empty()
+            || serial.len() > 64
+            || !serial
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(mismatch());
+        }
+        let prepared: PreparedIntake = serde_json::from_value(receipt).map_err(|_| mismatch())?;
+        if prepared.source_proofs.len() != 1
+            || !prepared
+                .source_proofs
+                .get(barcode)
+                .is_some_and(|id| !id.is_nil())
+        {
+            return Err(mismatch());
+        }
+        Ok(prepared)
+    }
+
+    pub fn submit_intake(&self, prepared: &PreparedIntake) -> Result<Value> {
+        let serial = &prepared.physical_library;
+        if !valid_management_barcode(&prepared.barcode) {
+            return Err(invalid("入库条码无效"));
+        }
+        let barcode = crate::client::encode_query(&prepared.barcode);
+        let body = json!({"version":2,"operation":prepared.request_id,"management_domain":prepared.management_domain,
+            "logical_library":prepared.logical_library,"physical_library":prepared.logical_library.is_none().then_some(serial),
+            "deposit_generation":prepared.deposit_generation,"source_proofs":prepared.source_proofs});
+        let receipt = self.shared_ie_request(
+            prepared.management_domain,
+            serial,
+            &format!("tapes/{barcode}/intake"),
+            prepared.request_id,
+            Some(body),
+            "operation",
+        )?;
+        if receipt["deposit_generation"] != json!(prepared.deposit_generation)
+            || receipt["barcode"] != prepared.barcode
+            || receipt["source"] != prepared.source
+            || receipt["physical_library"] != *serial
+            || receipt["logical_library"] != json!(prepared.logical_library)
+        {
+            return Err(ClientError::Verification("入库执行回执与原准备不符".into()));
+        }
+        Ok(receipt)
     }
 
     pub fn request_intake(
@@ -218,6 +320,31 @@ impl FdbClient {
 mod tests {
     use super::*;
     use crate::client::fdb::tests::{response, server};
+
+    #[test]
+    fn intake_preparation_checks_scope_before_returning_a_generation() {
+        let domain = Uuid::new_v4();
+        let request = Uuid::new_v4();
+        let logical = Uuid::new_v4();
+        let generation = Uuid::new_v4();
+        for id in [logical, Uuid::new_v4()] {
+            let receipt = json!({"source":101,"source_proofs":{"T001L8":Uuid::new_v4()},"management_domain":domain,"request_id":request,"barcode":"T001L8","physical_library":"SERIAL","logical_library":id,"deposit_generation":generation});
+            let (endpoint, listener) = server(response(200, &receipt.to_string()), Duration::ZERO);
+            let result = FdbClient::new([endpoint]).unwrap().prepare_intake(
+                domain,
+                &logical.to_string(),
+                "T001L8",
+                request,
+            );
+            let wire = String::from_utf8(listener.join().unwrap()).unwrap();
+            assert!(wire.starts_with("POST /admin/ie-intakes/prepare "));
+            if id == logical {
+                assert_eq!(result.unwrap().deposit_generation, generation)
+            } else {
+                assert!(matches!(result, Err(ClientError::Verification(_))))
+            }
+        }
+    }
 
     #[test]
     fn intake_retries_pin_the_deposit_and_verify_the_receipt() {

@@ -121,14 +121,22 @@ impl PreparedMoveBatch {
     pub fn save_new(&self, path: &Path) -> Result<()> {
         self.validate()?;
         let body = serde_json::to_vec(self).map_err(|_| invalid("MOVE 原回执无法编码"))?;
+        if body.len() as u64 > MAX_CHECKPOINT {
+            return Err(invalid("MOVE 原回执超过大小上限"));
+        }
+        let temp = path.with_file_name(format!(".move-{}.tmp", Uuid::new_v4()));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .custom_flags(nix::libc::O_NOFOLLOW)
-            .open(path)?;
-        file.write_all(&body)?;
-        file.sync_all()?;
+            .open(&temp)?;
+        let published = file
+            .write_all(&body)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| std::fs::hard_link(&temp, path));
+        let _ = std::fs::remove_file(&temp);
+        published?;
         File::open(
             path.parent()
                 .filter(|parent| !parent.as_os_str().is_empty())

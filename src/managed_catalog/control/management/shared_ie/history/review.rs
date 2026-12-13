@@ -1,0 +1,345 @@
+//! Operator evidence can freeze issuance immediately. Only a separate attested
+//! decision can dismiss a dispute or change the active label.
+use super::*;
+
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    Dispute,
+    Confirm,
+    Relabel,
+    Backfill,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HistoryReview {
+    request_id: Uuid,
+    evidence_id: Uuid,
+    media_identity: Uuid,
+    barcode: String,
+    action: Action,
+    expected_revision: Option<Uuid>,
+    new_barcode: Option<String>,
+    history: Option<HistoryEntry>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Revision {
+    revision: Uuid,
+    identity: Uuid,
+    disputed: bool,
+    retired: bool,
+}
+
+fn revision_key(serial: &str, barcode: &str) -> Vec<u8> {
+    physical_key(serial, 0x07, barcode.as_bytes())
+}
+
+fn dispute_key(identity: Uuid) -> Vec<u8> {
+    [PREFIX, b"shared-ie/dispute/1/", identity.as_bytes()].concat()
+}
+
+fn identity_revision(identity: Uuid) -> Vec<u8> {
+    [
+        PREFIX,
+        b"shared-ie/identity-revision/1/",
+        identity.as_bytes(),
+    ]
+    .concat()
+}
+
+pub(in super::super) async fn revision(
+    tr: &Transaction,
+    serial: &str,
+    barcode: &str,
+    identity: Uuid,
+) -> Result<Option<Uuid>> {
+    let saved = read::<Revision>(tr, &revision_key(serial, barcode)).await?;
+    if saved
+        .as_ref()
+        .is_some_and(|r| r.disputed || r.retired || r.identity != identity)
+        || tr.get(&dispute_key(identity), false).await?.is_some()
+    {
+        return Err(CatalogError::Invalid("介质身份待核对"));
+    }
+    read::<Uuid>(tr, &identity_revision(identity)).await
+}
+
+impl HistoryReview {
+    async fn require_outside_or_deposited(
+        &self,
+        tr: &Transaction,
+        ns: Uuid,
+        serial: &str,
+        barcode: &str,
+    ) -> Result<()> {
+        match library_observations::current_barcode_location_at(tr, ns, serial, barcode).await? {
+            Some(None) => Ok(()),
+            Some(Some((3, address))) => {
+                let deposit = door::deposit_at(tr, serial, address)
+                    .await?
+                    .ok_or(CatalogError::Incomplete)?;
+                if deposit.quarantined
+                    || deposit.barcode != barcode
+                    || deposit.media_identity != Some(self.media_identity)
+                    || library_observations::current_ie_generation_at(
+                        tr,
+                        ns,
+                        serial,
+                        address,
+                        Some(barcode),
+                    )
+                    .await?
+                        != Some(deposit.placement)
+                {
+                    return Err(CatalogError::OwnerFenced);
+                }
+                Ok(())
+            }
+            _ => Err(CatalogError::PoolBusy),
+        }
+    }
+    async fn backfill(&self, tr: &Transaction, ns: Uuid, serial: &str) -> Result<()> {
+        let entry = self.history.as_ref().ok_or(CatalogError::Incomplete)?;
+        let map = coverage_geometry(tr, ns, serial)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        native_device::require_library_available(tr, ns, serial).await?;
+        exclusion::require_available_at(tr, ns, serial).await?;
+        require_unreserved_barcode_at(tr, serial, &entry.barcode).await?;
+        require_unreserved_storage_at(tr, serial, entry.home).await?;
+        logical_libraries::require_business_scope_at(tr, ns, serial, entry.logical_library).await?;
+        self.require_outside_or_deposited(tr, ns, serial, &entry.barcode)
+            .await?;
+        if entry.barcode != self.barcode
+            || entry.home.wrapping_sub(map.storage_start) >= map.storage_count
+            || logical_libraries::storage_library_at(tr, ns, serial, entry.home)
+                .await?
+                .map(|(id, _)| id)
+                != entry.logical_library
+            || moves::pending_at(tr, ns, serial).await?.is_some()
+            || !moves::home_claims_in(tr, ns, serial, &[entry.home])
+                .await?
+                .is_empty()
+            || !native_device::home_claims_in(tr, ns, serial, &[entry.home])
+                .await?
+                .is_empty()
+            || library_observations::current_ie_inventory_at(tr, ns, serial)
+                .await?
+                .is_none_or(|v| v.occupied_storage.contains(&entry.home))
+        {
+            return Err(CatalogError::Invalid("补录归属或 home 与当前记录冲突"));
+        }
+        check_identity(tr, serial, &self.barcode, self.media_identity, true).await?;
+        save(
+            tr,
+            serial,
+            MediaHistory {
+                namespace: ns,
+                logical_library: entry.logical_library,
+                barcode: entry.barcode.clone(),
+                home: entry.home,
+                map,
+                first_export: self.request_id,
+            },
+        )
+        .await
+    }
+
+    async fn relabel(&self, tr: &Transaction, ns: Uuid, serial: &str, new: &str) -> Result<()> {
+        let old = &self.barcode;
+        validate_barcode(new)?;
+        native_device::require_library_available(tr, ns, serial).await?;
+        exclusion::require_available_at(tr, ns, serial).await?;
+        self.require_outside_or_deposited(tr, ns, serial, new)
+            .await?;
+        if moves::pending_at(tr, ns, serial).await?.is_some()
+            || library_observations::current_barcode_location_at(tr, ns, serial, old).await?
+                != Some(None)
+            || intake::waiting::ordered(tr, ns, serial)
+                .await?
+                .iter()
+                .any(|wait| wait.involves(old, new, self.media_identity))
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        for label in [old.as_str(), new] {
+            require_unreserved_barcode_at(tr, serial, label).await?;
+            if ManagedCatalog::verified_assignment(tr, serial, label)
+                .await?
+                .is_some()
+                || moves::home_at(tr, ns, serial, label).await?.is_some()
+                || ManagedCatalog::native_device_home_at(tr, ns, serial, label, None)
+                    .await?
+                    .is_some()
+            {
+                return Err(CatalogError::Invalid(
+                    "换标涉及池或其他 home 记录，须先核对",
+                ));
+            }
+        }
+        check_identity(tr, serial, old, self.media_identity, true).await?;
+        let mut history = read::<MediaHistory>(tr, &barcode_key(serial, old))
+            .await?
+            .ok_or(CatalogError::Invalid("换标缺少历史归属"))?;
+        verified_home(tr, ns, serial, old, history.logical_library).await?;
+        let new_label = physical_key(serial, 0x01, new.as_bytes());
+        for key in [
+            new_label.clone(),
+            revision_key(serial, new),
+            barcode_key(serial, new),
+        ] {
+            if tr.get(&key, false).await?.is_some() {
+                return Err(CatalogError::Invalid("新条码已有历史"));
+            }
+        }
+        if logical_libraries::storage_library_at(tr, ns, serial, history.home)
+            .await?
+            .map(|(id, _)| id)
+            != history.logical_library
+        {
+            return Err(CatalogError::Invalid("换标历史 home 归属不符"));
+        }
+        history.barcode = new.to_owned();
+        write(tr, &home_key(serial, history.home), &new)?;
+        write(tr, &barcode_key(serial, new), &history)?;
+        write(tr, &new_label, &self.media_identity)?;
+        write(tr, &identity_key(self.media_identity), &(serial, new))?;
+        write(
+            tr,
+            &revision_key(serial, new),
+            &Revision {
+                revision: self.request_id,
+                identity: self.media_identity,
+                disputed: false,
+                retired: false,
+            },
+        )
+    }
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn review_ie_history(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        domain: Uuid,
+        principal: Uuid,
+        input: &HistoryReview,
+    ) -> Result<Value> {
+        validate_barcode(&input.barcode)?;
+        if input.history.is_some() != (input.action == Action::Backfill)
+            || [
+                input.evidence_id,
+                input.request_id,
+                input.media_identity,
+                principal,
+            ]
+            .iter()
+            .any(Uuid::is_nil)
+            || input.new_barcode.is_some() != (input.action == Action::Relabel)
+        {
+            return Err(CatalogError::Invalid("身份核对请求无效"));
+        }
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    input
+                        .apply(&tr, serial, route, domain, principal)
+                        .await
+                        .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+}
+
+impl HistoryReview {
+    async fn apply(
+        &self,
+        tr: &Transaction,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        domain: Uuid,
+        principal: Uuid,
+    ) -> Result<Value> {
+        let input = self;
+        let label = &self.barcode;
+        let identity = self.media_identity;
+
+        require_management_domain(tr, domain).await?;
+        let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
+        let receipt_key = physical_key(serial, 0x08, input.request_id.as_bytes());
+        let receipt = json!({"revision":input.request_id,"request":input,"principal":principal,"domain":domain,"namespace":ns});
+        if let Some(saved) = read::<Value>(tr, &receipt_key).await? {
+            if saved != receipt {
+                return Err(CatalogError::IdempotencyMismatch);
+            }
+            return Ok(saved);
+        }
+        handoff::drive::require_admitting(tr, ns, serial).await?;
+        let consumed = physical_key(serial, b'E', input.evidence_id.as_bytes());
+        if tr.get(&consumed, false).await?.is_some() {
+            return Err(CatalogError::IdempotencyMismatch);
+        }
+        let key = revision_key(serial, label);
+        let current = read::<Revision>(tr, &key).await?;
+        if current.as_ref().map(|r| r.revision) != input.expected_revision
+            || current
+                .as_ref()
+                .is_some_and(|r| r.retired || r.identity != identity)
+        {
+            return Err(CatalogError::OwnerFenced);
+        }
+        let freeze = dispute_key(identity);
+        match input.action {
+            Action::Backfill => input.backfill(tr, ns, serial).await?,
+            Action::Dispute => {
+                // Conflicting evidence may refer to a previous label of this identity.
+                // Never install a mapping just to record or dismiss a dispute.
+                if tr.get(&freeze, false).await?.is_some() {
+                    return Err(CatalogError::PoolBusy);
+                }
+                write(tr, &freeze, &(serial, label, input.request_id))?;
+            }
+            Action::Confirm => {
+                let original = read::<(String, String, Uuid)>(tr, &freeze).await?;
+                if !current.as_ref().is_some_and(|r| {
+                    r.disputed && original == Some((serial.to_owned(), label.clone(), r.revision))
+                }) {
+                    return Err(CatalogError::OwnerFenced);
+                }
+                tr.clear(&freeze);
+            }
+            Action::Relabel => {
+                input
+                    .relabel(
+                        tr,
+                        ns,
+                        serial,
+                        input
+                            .new_barcode
+                            .as_deref()
+                            .ok_or(CatalogError::Incomplete)?,
+                    )
+                    .await?
+            }
+        }
+        write(
+            tr,
+            &key,
+            &Revision {
+                revision: input.request_id,
+                identity,
+                disputed: input.action == Action::Dispute,
+                retired: input.action == Action::Relabel,
+            },
+        )?;
+        write(tr, &identity_revision(identity), &input.request_id)?;
+        write(tr, &receipt_key, &receipt)?;
+        tr.set(&consumed, input.request_id.as_bytes());
+        Ok(receipt)
+    }
+}

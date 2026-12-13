@@ -26,6 +26,8 @@ struct ExportSource {
     layout: Uuid,
     logical_revision: Option<u64>,
     placement: StoragePlacementProof,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home_identity: Option<(Uuid, Option<Uuid>)>,
     assignment: Option<Value>,
 }
 
@@ -228,6 +230,45 @@ async fn resolve_storage(
             "no_authorized_shared_slot",
         )));
     };
+    let mut home_identity = None;
+    if requested.location == "homeslot" {
+        let Some((identity, current_map)) =
+            library_observations::storage_medium_at(tr, ns, serial, placement.address).await?
+        else {
+            return Ok(Some(ResolvedSource::rejection(scope, "home_unverified")));
+        };
+        match history::check_identity(tr, serial, barcode, identity, false).await {
+            Ok(revision) => home_identity = Some((identity, revision)),
+            Err(e) if matches!(e.domain(), CatalogError::Invalid(_)) => {
+                return Ok(Some(ResolvedSource::rejection(scope, "home_unverified")));
+            }
+            Err(e) => return Err(e),
+        }
+
+        let known = match history::verified_home(tr, ns, serial, barcode, logical).await {
+            Ok(value) => value,
+            Err(e) if matches!(e.domain(), CatalogError::Invalid(_)) => {
+                return Ok(Some(ResolvedSource::rejection(scope, "home_unverified")));
+            }
+            Err(e) => return Err(e),
+        };
+        let original = moves::home_at(tr, ns, serial, barcode).await?;
+        let native =
+            ManagedCatalog::native_device_home_at(tr, ns, serial, barcode, assignment.as_ref())
+                .await?;
+        let address = placement.address;
+        if (known.is_none() && original.is_none() && native.is_none())
+            || known
+                .as_ref()
+                .is_some_and(|(home, map)| *home != address || *map != current_map)
+            || original
+                .as_ref()
+                .is_some_and(|plan| plan.home_address != Some(address) || current_map != plan.map)
+            || native.is_some_and(|home| home != address)
+        {
+            return Ok(Some(ResolvedSource::rejection(scope, "home_unverified")));
+        }
+    }
     Ok(Some(ResolvedSource {
         scope,
         inbound: None,
@@ -237,6 +278,7 @@ async fn resolve_storage(
             layout: layout.generation,
             logical_revision,
             placement,
+            home_identity,
             assignment: assignment.as_ref().map(TapeAssignment::to_json),
         }),
         reason: None,
@@ -278,6 +320,9 @@ async fn resolve_return(
         )));
     }
     let original = intake::IntakeRequest {
+        version: None,
+        management_domain: None,
+        source_proofs: None,
         request_id: request.request_id,
         logical_library: logical,
         physical_library: logical.is_none().then(|| serial.to_owned()),
@@ -369,19 +414,16 @@ async fn resolve(
         let mut matches = Vec::new();
         let mut unknown = false;
         for (serial, ns) in &candidates {
-            let found = if request.location == "homeslot" {
-                match resolve_return(tr, *ns, serial, barcode, principal, request, logical_filter)
-                    .await?
-                {
-                    Some(original) => Some(original),
-                    None => {
-                        drive_return::resolve(tr, *ns, serial, barcode, request, logical_filter)
-                            .await?
-                    }
-                }
-            } else {
-                resolve_storage(tr, *ns, serial, barcode, request, logical_filter).await?
-            };
+            let mut found =
+                resolve_return(tr, *ns, serial, barcode, principal, request, logical_filter)
+                    .await?;
+            if found.is_none() && request.location == "homeslot" {
+                found = drive_return::resolve(tr, *ns, serial, barcode, request, logical_filter)
+                    .await?;
+            }
+            if found.is_none() {
+                found = resolve_storage(tr, *ns, serial, barcode, request, logical_filter).await?;
+            }
             if let Some(item) = found {
                 matches.push(item);
                 continue;
@@ -641,7 +683,10 @@ impl AcceptedBatch {
             if let Some(target) = result.target {
                 item["target"] = json!(target);
             }
-            if result.state == BatchItemState::Succeeded && original.resolution.source.is_some() {
+            if result.state == BatchItemState::Succeeded
+                && prepared.request.location == "ieslot"
+                && original.resolution.source.is_some()
+            {
                 let scope = original
                     .resolution
                     .scope
@@ -733,6 +778,31 @@ async fn queue_item(tr: &Transaction, serial: &str, item: &QueuedItem) -> Result
     Ok(Some(order))
 }
 
+async fn already_there(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    address: u16,
+    reason: &str,
+) -> Result<BatchItemResult> {
+    handoff::drive::require_admitting(tr, ns, serial).await?;
+    if tr
+        .get(&native_device::library_gate(ns, serial), false)
+        .await?
+        .is_some()
+        || moves::pending_at(tr, ns, serial).await?.is_some()
+        || exclusion::current_at(tr, ns, serial).await?.is_some()
+    {
+        return Ok(BatchItemResult::reject("source_busy"));
+    }
+    Ok(BatchItemResult {
+        state: BatchItemState::Succeeded,
+        reason: Some(reason.to_owned()),
+        queue_order: None,
+        target: Some(address),
+    })
+}
+
 async fn accept_item(
     tr: &Transaction,
     routes: &BTreeMap<String, ActiveLibraryRoute>,
@@ -762,6 +832,9 @@ async fn accept_item(
         let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
         if !inbound_still_bound(tr, ns, task).await? {
             return Ok(BatchItemResult::reject("original_handoff_ended"));
+        }
+        if prepared.request.location == "ieslot" {
+            return already_there(tr, ns, serial, task.plan.source.address, "already_at_ie").await;
         }
         let queued = QueuedItem {
             domain: prepared.request.management_domain,
@@ -846,6 +919,9 @@ async fn accept_item(
     .await?;
     if fresh.as_ref().and_then(|item| item.source.as_ref()) != Some(source) {
         return Ok(BatchItemResult::reject("source_proof_stale"));
+    }
+    if prepared.request.location == "homeslot" {
+        return already_there(tr, ns, serial, source.placement.address, "already_home").await;
     }
     let queued = QueuedItem {
         domain: prepared.request.management_domain,

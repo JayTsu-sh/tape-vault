@@ -215,6 +215,11 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
                 return crate::daemon::http::json_reply(StatusCode::OK,
                     json!({"version":1,"check_id":request["check_id"],"allow":behavior.load(Ordering::SeqCst)!=4}));
             }
+            if request["action"]=="attest_ie_history"{
+                let scope=&request["scopes"][0];
+                let allow=scope["library_serial"]==expected_serial && scope["request"]["barcode"]=="OLD004L8" && scope["request"]["media_identity"].is_string();
+                return crate::daemon::http::json_reply(StatusCode::OK,json!({"version":1,"check_id":request["check_id"],"allow":allow}));
+            }
             if request["action"] == "attest_shared_ie_export_pickup" {
                 let scope = &request["scopes"][0];
                 let allow = controller_attestation.lock().unwrap().as_ref().is_some_and(|facts| {
@@ -239,7 +244,7 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
                 return crate::daemon::http::json_reply(StatusCode::OK,
                     json!({"version":1,"check_id":request["check_id"],"allow":allow}));
             }
-            assert!(matches!(request["action"].as_str(), Some("inspect_shared_ie" | "configure_shared_ie" | "move" | "query_move" | "cancel_move" | "pickup" | "deposit" | "intake" | "cancel_intake" | "handoff_shared_ie" | "inspect_remove" | "reconcile_shared_ie")));
+            assert!(matches!(request["action"].as_str(), Some("review_ie_history" | "inspect_shared_ie" | "configure_shared_ie" | "move" | "query_move" | "cancel_move" | "pickup" | "deposit" | "intake" | "cancel_intake" | "handoff_shared_ie" | "inspect_remove" | "reconcile_shared_ie")));
             assert!(request["scopes"] == json!([{"library_serial":expected_serial}])
                 || request["scopes"] == json!([{"library_serial":expected_other}])
                 || request["scopes"] == json!([{"library_serial":expected_serial,"logical_library":logical}])
@@ -1110,6 +1115,16 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
         assert!(Instant::now() < deadline, "{operation}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let prepare_submission = |barcode: &'static str, id: Uuid| async move {
+        let (status, proof) = send(
+            "POST",
+            "/admin/ie-intakes/prepare",
+            json!({"management_domain":domain,"request_id":id,"library":logical,"barcode":barcode}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{proof}");
+        json!({"version":2,"management_domain":domain,"operation":id,"logical_library":logical,"deposit_generation":proof["deposit_generation"],"source_proofs":proof["source_proofs"]})
+    };
     let intake_path =
         format!("/libraries/{serial}/admin/tapes/T001L8/intake?management_domain={domain}");
     let (status, refused) = send(
@@ -1130,6 +1145,17 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
         StatusCode::CONFLICT
     );
     intake_request["deposit_generation"] = deposit["door_id"].clone();
+    assert_eq!(
+        send("POST", &intake_path, intake_request).await.0,
+        StatusCode::CONFLICT
+    );
+    let intake_request = prepare_submission("T001L8", Uuid::new_v4()).await;
+    let mut bad = intake_request.clone();
+    bad["source_proofs"]["T001L8"] = json!(Uuid::new_v4());
+    assert_eq!(
+        send("POST", &intake_path, bad).await.0,
+        StatusCode::CONFLICT
+    );
     let (status, intake) = send("POST", &intake_path, intake_request.clone()).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{intake}");
     assert_eq!(intake["target"], 1001);
@@ -1194,10 +1220,31 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{manifest}");
 
+    let prepare_path = "/admin/ie-intakes/prepare";
+    let preparation = json!({"management_domain":domain,"request_id":Uuid::new_v4(),"library":logical,"barcode":"T003L8"});
+    decision.store(1, Ordering::SeqCst);
+    assert_eq!(
+        send("POST", prepare_path, preparation.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    decision.store(0, Ordering::SeqCst);
+    let (status, proof) = send("POST", prepare_path, preparation.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{proof}");
+    assert_eq!(proof["physical_library"], serial);
+    assert_eq!(proof["deposit_generation"], deposit_new["door_id"]);
     let new_intake_path =
         format!("/libraries/{serial}/admin/tapes/T003L8/intake?management_domain={domain}");
     decision.store(4, Ordering::SeqCst);
-    let refused = send("POST",&new_intake_path,json!({"request_id":Uuid::new_v4(),"logical_library":logical,"deposit_generation":deposit_new["door_id"]})).await;
+    let refused = send(
+        "POST",
+        &new_intake_path,
+        prepare_submission(
+            "T003L8",
+            Uuid::parse_str(proof["request_id"].as_str().unwrap()).unwrap(),
+        )
+        .await,
+    )
+    .await;
     decision.store(0, Ordering::SeqCst);
     assert_eq!(
         refused.0,
@@ -1208,7 +1255,11 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
     let (status, receipt) = send(
         "POST",
         &new_intake_path,
-        json!({"request_id":Uuid::new_v4(),"logical_library":logical,"deposit_generation":deposit_new["door_id"]}),
+        prepare_submission(
+            "T003L8",
+            Uuid::parse_str(proof["request_id"].as_str().unwrap()).unwrap(),
+        )
+        .await,
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
@@ -1230,6 +1281,7 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
         assert!(Instant::now() < deadline, "{terminal}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert_eq!(send("POST", prepare_path, preparation).await.1, proof);
     let single_move = |location: &'static str| async move {
         let mut request = json!({"management_domain":domain,"request_id":Uuid::new_v4(),
             "barcodes":["T003L8"],"library":logical,"location":location});
@@ -1254,7 +1306,11 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
             tokio::time::sleep(Duration::from_millis(55)).await;
         }
     };
+    let (_, home) = single_move("homeslot").await;
+    assert_eq!(home["items"][0]["target"], 1003);
     let (out_url, _) = single_move("ieslot").await;
+    let (_, same) = single_move("ieslot").await;
+    assert_eq!(same["items"][0]["reason"], "already_at_ie");
     let (_, returned) = single_move("homeslot").await;
     assert_eq!(returned["items"][0]["target"], 1003);
     let (_, export) = send("GET", &out_url, Value::Null).await;
@@ -1364,6 +1420,9 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{manifest}");
     catalog
+        .verify_legacy_release_snapshot(namespace, &serial, managed_release, false)
+        .await;
+    catalog
         .begin_drive_ha_release(&serial, route, managed_release)
         .await
         .unwrap();
@@ -1382,6 +1441,9 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
     )
     .await
     .unwrap();
+    catalog
+        .verify_legacy_release_snapshot(namespace, &serial, managed_release, true)
+        .await;
     let managed_acquire = Uuid::new_v4();
     catalog
         .begin_library_acquire(&serial, route, managed_acquire, managed_release)
@@ -1995,13 +2057,18 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
     sim.insert_cartridge(SimCartridge::blank("BLOCKER", 1 << 20), 3)
         .unwrap();
     publish_replacement().await;
-    let waiting = json!({"request_id":Uuid::new_v4(),"logical_library":logical,"deposit_generation":receipt["deposit_generation"]});
+    let waiting = prepare_submission("T004L8", Uuid::new_v4()).await;
     let (status, queued) = send("POST", &inbound_path, waiting.clone()).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
     assert_eq!(queued["execution"]["phase"], "waiting_resource");
     assert!(queued["target"].is_null());
-    let mut competing = waiting.clone();
-    competing["request_id"] = json!(Uuid::new_v4());
+    assert!(queued["queue_order"].is_u64());
+    let frozen = json!({"release":Uuid::new_v4(),"layout_generation":reenable,"slots":{"101":receipt["deposit_generation"]}});
+    assert_eq!(
+        send("POST", &manifest_path, frozen.clone()).await.0,
+        StatusCode::ACCEPTED
+    );
+    let competing = prepare_submission("T004L8", Uuid::new_v4()).await;
     assert_eq!(
         send("POST", &inbound_path, competing.clone()).await.0,
         StatusCode::CONFLICT
@@ -2018,6 +2085,10 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
         StatusCode::ACCEPTED
     );
     assert_eq!(send("POST", &cancel, Value::Null).await.1, cancelled);
+    assert_eq!(
+        send("POST", &manifest_path, frozen).await.0,
+        StatusCode::CONFLICT
+    );
     assert!(
         catalog
             .ie_intake_work(route, &serial, claim)
@@ -2029,8 +2100,8 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
         .move_medium_once(map.storage_start + 3, map.dt_start)
         .unwrap();
     publish_replacement().await;
-    let inbound_id = Uuid::parse_str(competing["request_id"].as_str().unwrap()).unwrap();
-    let inbound = json!({"request_id":inbound_id,"logical_library":logical,"deposit_generation":receipt["deposit_generation"]});
+    let inbound_id = Uuid::parse_str(competing["operation"].as_str().unwrap()).unwrap();
+    let inbound = competing;
     let (status, started) = send("POST", &inbound_path, inbound.clone()).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{started}");
     let task = catalog
@@ -2060,7 +2131,7 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
     assert_eq!(status, StatusCode::OK, "{not_executed}");
     assert_eq!(not_executed["execution"]["phase"], "refused");
     let inbound_id = Uuid::new_v4();
-    let inbound = json!({"request_id":inbound_id,"logical_library":logical,"deposit_generation":receipt["deposit_generation"]});
+    let inbound = prepare_submission("T004L8", inbound_id).await;
     let (status, started) = send("POST", &inbound_path, inbound.clone()).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{started}");
     let task = catalog
@@ -2104,6 +2175,29 @@ async fn unix_gateway_requires_peer_identity_and_current_authorization() {
         StatusCode::FORBIDDEN
     );
     input["evidence_id"] = json!(operator);
+    let history_path =
+        format!("/libraries/{serial}/admin/shared-ie/media-history?management_domain={domain}");
+    let dispute = json!({"request_id":Uuid::new_v4(),"evidence_id":Uuid::new_v4(),"barcode":"OLD004L8","media_identity":inserted.media_identity.unwrap(),"action":"dispute"});
+    let (status, held) = send("POST", &history_path, dispute.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{held}");
+    assert_eq!(send("POST", &history_path, dispute.clone()).await.1, held);
+    assert_eq!(
+        send("POST", &reconciliation_path, input.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    let mut resolution = dispute;
+    resolution["action"] = json!("confirm");
+    resolution["request_id"] = json!(Uuid::new_v4());
+    resolution["evidence_id"] = json!(Uuid::new_v4());
+    assert_eq!(
+        send("POST", &history_path, resolution.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    resolution["expected_revision"] = held["revision"].clone();
+    assert_eq!(
+        send("POST", &history_path, resolution).await.0,
+        StatusCode::OK
+    );
     let (status, settled) = send("POST", &reconciliation_path, input.clone()).await;
     assert_eq!(status, StatusCode::OK, "{settled}");
     assert_eq!(settled["execution"]["phase"], "succeeded");

@@ -75,7 +75,12 @@ impl Worker {
                 {
                     Ok(true) => {}
                     Ok(false) => return Ok(true),
-                    Err(error) if matches!(error.domain(), CatalogError::Incomplete) => {
+                    Err(error)
+                        if matches!(
+                            error.domain(),
+                            CatalogError::Incomplete | CatalogError::Invalid(_)
+                        ) =>
+                    {
                         let lock = device.ie_lock_state(source, operation)?;
                         control
                             .catalog

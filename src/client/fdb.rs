@@ -9,6 +9,7 @@ use uuid::Uuid;
 mod conditions;
 pub use conditions::UploadCondition;
 mod ie_door;
+pub use ie_door::PreparedIntake;
 mod inventory;
 mod library_handoff;
 mod listing;

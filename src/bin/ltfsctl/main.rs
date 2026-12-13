@@ -17,7 +17,13 @@ mod tape_import;
 #[command(name = "ltfsctl", about = "ltfsd 客户端")]
 struct Args {
     /// 节点的客户端接口地址，重复给出
-    #[arg(short = 'e', long = "endpoint", required = true)]
+    #[arg(
+        short = 'e',
+        long = "endpoint",
+        env = "TAPE_RS_ENDPOINT",
+        hide_env = true,
+        required = true
+    )]
     endpoints: Vec<String>,
     /// 带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
     #[arg(short = 'l', long, global = true)]
@@ -26,7 +32,12 @@ struct Args {
     #[arg(short = 'p', long, global = true)]
     pool: Option<String>,
     /// 共享 MOVE 管理域；-e 使用部署环境的认证网关
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        env = "TAPE_RS_MANAGEMENT_DOMAIN",
+        hide_env = true
+    )]
     management_domain: Option<uuid::Uuid>,
     #[command(subcommand)]
     cmd: Cmd,
@@ -378,6 +389,9 @@ enum TapeCmd {
     /// 申请一次将新介质放入共享 I/E 槽
     Deposit(lifecycle::Deposit),
     /// 按原放入代次和介质历史归库
+    #[command(
+        after_help = "共享入库可用 TAPE_RS_ENDPOINT 和 TAPE_RS_MANAGEMENT_DOMAIN 配置认证网关与管理域。"
+    )]
     Intake(lifecycle::Intake),
     /// 申请受控取空待核对的共享 I/E 槽
     InspectRemove(lifecycle::InspectRemove),
@@ -399,6 +413,9 @@ enum TapeCmd {
     /// 异步证明无引用后解除池归属，不擦除介质
     Unassign(lifecycle::Targets),
     /// 移动介质到 homeslot 或 ieslot，默认等待任务结果
+    #[command(
+        after_help = "共享 MOVE 可用 TAPE_RS_ENDPOINT 和 TAPE_RS_MANAGEMENT_DOMAIN 配置认证网关与管理域。首次请求须指定 -L。"
+    )]
     Move(lifecycle::Move),
     /// 将已分配磁带设为离线；返回管理任务号
     Offline(lifecycle::Offline),
@@ -413,7 +430,28 @@ enum TapeCmd {
 }
 
 fn main() {
-    let args = Args::parse();
+    use clap::{CommandFactory, FromArgMatches, parser::ValueSource};
+    let matches = Args::command().get_matches();
+    let mut args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let shared = matches!(
+        &args.cmd,
+        Cmd::Tape {
+            cmd: TapeCmd::Intake(_) | TapeCmd::Move(_)
+        }
+    );
+    if !shared && matches.value_source("management_domain") == Some(ValueSource::EnvVariable) {
+        args.management_domain = None;
+    }
+    if matches.value_source("endpoints") == Some(ValueSource::EnvVariable)
+        && (!shared || args.management_domain.is_none())
+    {
+        Args::command()
+            .error(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "此命令须显式指定 -e",
+            )
+            .exit();
+    }
     let mut c = Client::new(args.endpoints.clone());
     let r: Result<(), Box<dyn std::error::Error>> = (|| {
         if args.pool.is_some() && matches!(&args.cmd, Cmd::Library { .. } | Cmd::Task { .. }) {

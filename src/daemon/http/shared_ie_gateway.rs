@@ -1,9 +1,9 @@
 //! Dedicated Unix ingress for authenticated physical I/E administration.
 
 use crate::managed_catalog::{
-    ActiveLibraryRoute, CatalogError, DoorRequest, DoorScope, IntakeRequest, ManagedCatalog,
-    MoveBatchScope, PrepareMoveBatch, RemovalReconciliation, SharedIeHandoffRequest,
-    SharedIeLayoutIntent,
+    ActiveLibraryRoute, CatalogError, DoorRequest, DoorScope, HistoryReview, IntakeRequest,
+    ManagedCatalog, MoveBatchScope, PrepareIntake, PrepareMoveBatch, RemovalReconciliation,
+    SharedIeHandoffRequest, SharedIeLayoutIntent,
 };
 use axum::body::Bytes;
 use axum::extract::{Path, Request, State};
@@ -241,6 +241,15 @@ fn router(ctx: Arc<Context>) -> Router {
             "/libraries/{serial}/admin/shared-ie/layout-intents",
             post(prepare_layout),
         )
+        .route(
+            "/libraries/{serial}/admin/shared-ie/media-history",
+            post(review_history),
+        )
+        .route("/admin/ie-intakes/prepare", post(prepare_intake))
+        .route(
+            "/libraries/{serial}/admin/tapes/{barcode}/intake/prepare",
+            post(prepare_scoped_intake),
+        )
         .route("/admin/move-batches/prepare", post(prepare_batch))
         .route("/admin/move-batches", post(submit_batch))
         .route("/admin/move-batches/{batch}", get(read_batch))
@@ -473,6 +482,59 @@ async fn prepare_layout(
                 "shared_ie_catalog_unavailable",
             )
         }
+    }
+}
+
+async fn review_history(
+    State(ctx): State<Arc<Context>>,
+    Path(serial): Path<String>,
+    request: Request,
+) -> Response {
+    let principal = match request_principal(&ctx, &serial, &request) {
+        Ok(principal) => principal,
+        Err((status, code)) => return error(status, code),
+    };
+    let Ok(_permit) = ctx.requests.try_acquire() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
+    };
+    let Some(&route) = ctx.routes.get(&serial) else {
+        return error(StatusCode::NOT_FOUND, "library_not_found");
+    };
+    if let Err((status, code)) =
+        authorize_action(&ctx.config, principal, &serial, "review_ie_history").await
+    {
+        return error(status, code);
+    }
+    let Ok(Ok(bytes)) = tokio::time::timeout(
+        AUTH_TIMEOUT,
+        axum::body::to_bytes(request.into_body(), 4096),
+    )
+    .await
+    else {
+        return error(StatusCode::BAD_REQUEST, "invalid_ie_history");
+    };
+    let Ok(input) = serde_json::from_slice::<HistoryReview>(&bytes) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_ie_history");
+    };
+    let evidence = json!({"library_serial":serial,"request":input});
+    if let Err((status, code)) =
+        authorize_scopes(&ctx.config, principal, "attest_ie_history", &[evidence]).await
+    {
+        return error(status, code);
+    }
+    match ctx
+        .catalog
+        .review_ie_history(
+            &serial,
+            route,
+            ctx.config.management_domain,
+            principal,
+            &input,
+        )
+        .await
+    {
+        Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
+        Err(failure) => door_error(failure),
     }
 }
 
@@ -957,14 +1019,29 @@ async fn request_ie_inbound(
     else {
         return error(StatusCode::BAD_REQUEST, "invalid_ie_intake");
     };
-    let Ok(input) = serde_json::from_slice::<IntakeRequest>(&bytes) else {
+    let Ok(mut input) = serde_json::from_slice::<IntakeRequest>(&bytes) else {
         return error(StatusCode::BAD_REQUEST, "invalid_ie_intake");
     };
-    if returning != input.handoff_generation.is_some()
+    let valid_version = match input.version {
+        None | Some(1) => input.management_domain.is_none() && input.source_proofs.is_none(),
+        Some(2) => {
+            !returning
+                && input.management_domain == Some(ctx.config.management_domain)
+                && input.source_proofs.as_ref().is_some_and(|proofs| {
+                    proofs.len() == 1 && proofs.get(&barcode).is_some_and(|id| !id.is_nil())
+                })
+        }
+        _ => false,
+    };
+    if !valid_version
+        || returning != input.handoff_generation.is_some()
         || returning == input.deposit_generation.is_some()
         || input.deposit_generation.is_some_and(|id| id.is_nil())
     {
         return error(StatusCode::BAD_REQUEST, "invalid_ie_intake");
+    }
+    if input.version == Some(1) {
+        input.version = None
     }
     let intake = match ctx
         .catalog
@@ -1074,6 +1151,76 @@ fn move_batch_error(failure: CatalogError) -> Response {
                 "shared_ie_catalog_unavailable",
             )
         }
+    }
+}
+
+async fn prepare_scoped_intake(
+    State(ctx): State<Arc<Context>>,
+    Path((serial, barcode)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    if let Err((status, code)) = request_principal(&ctx, &serial, &request) {
+        return error(status, code);
+    }
+    prepare_inbound(&ctx, request, Some((serial, barcode))).await
+}
+
+async fn prepare_intake(State(ctx): State<Arc<Context>>, request: Request) -> Response {
+    prepare_inbound(&ctx, request, None).await
+}
+
+async fn prepare_inbound(
+    ctx: &Context,
+    request: Request,
+    path: Option<(String, String)>,
+) -> Response {
+    let principal = match trusted_principal(ctx, &request) {
+        Ok(principal) => principal,
+        Err((status, code)) => return error(status, code),
+    };
+    let Ok(_permit) = ctx.requests.try_acquire() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
+    };
+    let Ok(Ok(body)) = tokio::time::timeout(
+        AUTH_TIMEOUT,
+        axum::body::to_bytes(request.into_body(), 4096),
+    )
+    .await
+    else {
+        return error(StatusCode::BAD_REQUEST, "invalid_ie_intake");
+    };
+    let Ok(request) = serde_json::from_slice::<PrepareIntake>(&body) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_ie_intake");
+    };
+    if request.management_domain != ctx.config.management_domain {
+        return error(StatusCode::BAD_REQUEST, "management_domain_mismatch");
+    }
+    let scope = match ctx.catalog.intake_scope(&ctx.routes, &request).await {
+        Ok(scope) => scope,
+        Err(e) => return door_error(e),
+    };
+    if path.is_some_and(|(serial, barcode)| {
+        scope.library_serial != serial || request.barcode != barcode
+    }) {
+        return error(StatusCode::BAD_REQUEST, "intake_scope_mismatch");
+    }
+    if let Err((status, code)) = authorize_scopes(
+        &ctx.config,
+        principal,
+        "intake",
+        std::slice::from_ref(&scope),
+    )
+    .await
+    {
+        return error(status, code);
+    }
+    match ctx
+        .catalog
+        .prepare_intake(&ctx.routes, principal, &request, &scope)
+        .await
+    {
+        Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
+        Err(e) => door_error(e),
     }
 }
 

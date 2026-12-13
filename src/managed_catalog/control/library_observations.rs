@@ -1209,6 +1209,28 @@ pub(super) async fn current_drive_mount_at(
     )))
 }
 
+pub(super) async fn storage_medium_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    address: u16,
+) -> Result<Option<(Uuid, crate::changer::element::ElementAddressMap)>> {
+    let Some((_, inventory)) = current_changer_inventory_at(tr, ns, serial).await? else {
+        return Ok(None);
+    };
+    let Some(sample) =
+        element_sample_at(tr, ns, serial, &inventory.observation.observed_at).await?
+    else {
+        return Ok(None);
+    };
+    Ok(sample
+        .storage_media
+        .get(&address)
+        .copied()
+        .filter(|id| !id.is_nil())
+        .map(|id| (id, sample.map)))
+}
+
 pub(super) async fn current_storage_placement_at(
     tr: &Transaction,
     ns: Uuid,

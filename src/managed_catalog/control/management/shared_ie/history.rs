@@ -1,6 +1,13 @@
 //! Retain the logical ownership and storage home of media that can leave the library.
 
 use super::*;
+mod review;
+pub(crate) use review::HistoryReview;
+pub(super) use review::revision;
+
+fn identity_key(identity: Uuid) -> Vec<u8> {
+    [PREFIX, b"shared-ie/identity/1/", identity.as_bytes()].concat()
+}
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -37,8 +44,9 @@ pub(super) async fn check_identity(
     barcode: &str,
     identity: Uuid,
     bind: bool,
-) -> Result<()> {
-    let by_identity = [PREFIX, b"shared-ie/identity/1/", identity.as_bytes()].concat();
+) -> Result<Option<Uuid>> {
+    let revision = revision(tr, serial, barcode, identity).await?;
+    let by_identity = identity_key(identity);
     let by_label = physical_key(serial, 0x01, barcode.as_bytes());
     let label = (serial.to_owned(), barcode.to_owned());
     match (
@@ -54,7 +62,8 @@ pub(super) async fn check_identity(
         _ => Err(CatalogError::Invalid(
             "介质实物身份与历史条码或物理库不符，须核对换标记录",
         )),
-    }
+    }?;
+    Ok(revision)
 }
 
 fn coverage_key(serial: &str) -> Vec<u8> {

@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tape_rs::client::{
     Client, ClientError,
-    fdb::{FdbClient, MoveBatchRequest, PreparedManagementRequest, PreparedMoveBatch},
+    fdb::{
+        FdbClient, MoveBatchRequest, PreparedIntake, PreparedManagementRequest, PreparedMoveBatch,
+    },
 };
 use tape_rs::management_task_id::ManagementTaskId;
 use uuid::Uuid;
@@ -91,9 +93,9 @@ pub struct Intake {
     /// 使用原请求文件取消尚在等槽的认领
     #[arg(long)]
     cancel: bool,
-    /// 保存或读取原入库请求
+    /// 保存或读取原入库请求，默认使用 intake-<UUID>.json
     #[arg(long)]
-    request: PathBuf,
+    request: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -591,38 +593,53 @@ pub fn move_batch(
         .map(str::to_owned)
         .or_else(|| targets.logical_library.map(|id| id.to_string()));
     let pool = pool.map(str::parse).transpose()?;
-    let prepared = if let Some(path) = targets.request.as_ref().filter(|path| path.is_file()) {
-        let saved = PreparedMoveBatch::load(path)?;
-        let original = saved.request();
+    let request_id = Uuid::new_v4();
+    let path = targets
+        .request
+        .unwrap_or_else(|| PathBuf::from(format!("move-{request_id}.json")));
+    let validate = |original: &MoveBatchRequest| -> Result<()> {
         if original.management_domain != domain
             || !targets.barcodes.is_empty()
-            || location
-                .as_ref()
-                .is_some_and(|value| value != &original.location)
+            || location.as_ref().is_some_and(|v| v != &original.location)
             || scope
                 .as_ref()
-                .is_some_and(|value| Some(value) != original.library.as_ref())
-            || pool.is_some_and(|value| Some(value) != original.pool)
+                .is_some_and(|v| Some(v) != original.library.as_ref())
+            || pool.is_some_and(|v| Some(v) != original.pool)
         {
             return Err("请沿用 MOVE 原请求文件的管理域和参数".into());
         }
-        saved
+        Ok(())
+    };
+    let draft = if path.try_exists()? {
+        if let Ok(saved) = read_shared_ie_checkpoint::<MoveBatchRequest>(&path) {
+            validate(&saved)?;
+            Some(saved)
+        } else {
+            None
+        }
     } else {
-        let request_id = Uuid::new_v4();
-        let path = targets
-            .request
-            .unwrap_or_else(|| PathBuf::from(format!("move-{request_id}.json")));
-        let prepared = client.prepare_move_batch(MoveBatchRequest {
+        let input = MoveBatchRequest {
             management_domain: domain,
             request_id,
-            barcodes: targets.barcodes,
-            location: location.unwrap_or_else(|| "ieslot".into()),
-            library: scope,
+            barcodes: targets.barcodes.clone(),
+            location: location.clone().ok_or("首次 MOVE 须用 -L 指定目标")?,
+            library: scope.clone(),
             pool,
-        })?;
-        prepared.save_new(&path)?;
-        eprintln!("MOVE 原请求已保存至 {}", path.display());
+        };
+        if input.barcodes.is_empty() {
+            return Err("首次 MOVE 须指定条码".into());
+        }
+        write_shared_ie_checkpoint(&path, &input)?;
+        Some(input)
+    };
+    let prepared = if let Some(input) = draft {
+        let prepared = client.prepare_move_batch(input.clone())?;
+        replace_draft(&path, &input, |temp| Ok(prepared.save_new(temp)?))?;
         prepared
+    } else {
+        let saved = PreparedMoveBatch::load(&path)?;
+        validate(saved.request())?;
+        saved
     };
     let batch = prepared.batch_id();
     let mut receipt = client.submit_move_batch(&prepared)?;
@@ -785,71 +802,176 @@ struct IntakeCheckpoint {
     barcode: String,
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct PendingIntake {
+    domain: Uuid,
+    request: Uuid,
+    barcode: String,
+    library: String,
+    physical_library: Option<String>,
+    deposit_generation: Option<Uuid>,
+}
+
+// Only replace the draft that initiated this prepare. A failed write leaves it intact.
+fn replace_draft(
+    path: &std::path::Path,
+    draft: &impl serde::Serialize,
+    save: impl FnOnce(&std::path::Path) -> Result<()>,
+) -> Result<()> {
+    let temp = path.with_file_name(format!(".ie-{}.tmp", Uuid::new_v4()));
+    save(&temp)?;
+    let result = (|| {
+        let saved: Value = read_shared_ie_checkpoint(path)?;
+        if saved != serde_json::to_value(draft)? {
+            return Err("准备期间原请求文件已变化".into());
+        }
+        std::fs::rename(&temp, path)?;
+        sync_parent(path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum IntakeFile {
+    Draft(PendingIntake),
+    Prepared(PreparedIntake),
+    Legacy(IntakeCheckpoint),
+}
+
 pub fn intake(
     client: &FdbClient,
     domain: Uuid,
     logical: Option<&str>,
     command: Intake,
 ) -> Result<()> {
-    let path = &command.request;
-    let original = if path.is_file() {
-        let saved: IntakeCheckpoint = read_shared_ie_checkpoint(path)?;
-        if domain != saved.domain
-            || command
-                .deposit_generation
-                .is_some_and(|id| id != saved.deposit_generation)
-            || logical.is_some_and(|target| {
-                saved
-                    .logical
-                    .map_or_else(|| target != saved.serial, |id| id.to_string() != target)
-            })
-            || command
-                .barcode
-                .as_ref()
-                .is_some_and(|barcode| barcode != &saved.barcode)
-            || command
-                .physical_library
-                .as_ref()
-                .is_some_and(|serial| serial != &saved.serial)
-        {
-            return Err("请沿用原入库请求的带库、条码、管理域和放入代次".into());
-        }
-        saved
+    let request = Uuid::new_v4();
+    let default_path = PathBuf::from(format!("intake-{request}.json"));
+    let path = command.request.as_ref().unwrap_or(&default_path);
+    let file = if path.try_exists()? {
+        read_shared_ie_checkpoint(path)?
     } else {
         if command.cancel {
             return Err("取消入库须提供原请求文件".into());
         }
-        let target = logical.ok_or("入库须用 -l 指定逻辑带库 UUID 或未划分物理库序列号")?;
-        let (serial, logical) = match command.physical_library {
-            Some(serial) => (serial, Some(target.parse::<Uuid>()?)),
-            None => (target.to_owned(), None),
-        };
-        let original = IntakeCheckpoint {
-            deposit_generation: command
-                .deposit_generation
-                .filter(|id| !id.is_nil())
-                .ok_or("入库须指定 --deposit-generation")?,
+        let draft = PendingIntake {
             domain,
-            logical,
-            serial,
-            request: Uuid::new_v4(),
-            barcode: command.barcode.ok_or("入库须指定条码")?,
+            request,
+            barcode: command.barcode.clone().ok_or("入库须指定条码")?,
+            library: logical
+                .ok_or("入库须用 -l 指定逻辑带库 UUID 或未划分物理库序列号")?
+                .to_owned(),
+            physical_library: command.physical_library.clone(),
+            deposit_generation: command.deposit_generation,
         };
-        write_shared_ie_checkpoint(path, &original)?;
-        original
+        write_shared_ie_checkpoint(path, &draft)?;
+        IntakeFile::Draft(draft)
     };
-    if command.cancel {
-        crate::print_json(client.cancel_ie_intake(domain, &original.serial, original.request)?);
-        return Ok(());
-    }
-    crate::print_json(client.request_intake(
+    let prepared = match file {
+        IntakeFile::Draft(draft) => {
+            if command.cancel
+                || domain != draft.domain
+                || logical.is_some_and(|v| v != draft.library)
+                || command
+                    .barcode
+                    .as_ref()
+                    .is_some_and(|v| v != &draft.barcode)
+                || command
+                    .physical_library
+                    .as_ref()
+                    .is_some_and(|v| Some(v) != draft.physical_library.as_ref())
+                || command
+                    .deposit_generation
+                    .is_some_and(|v| Some(v) != draft.deposit_generation)
+            {
+                return Err("请沿用原入库准备请求的带库、条码和管理域".into());
+            }
+            let prepared =
+                client.prepare_intake(domain, &draft.library, &draft.barcode, draft.request)?;
+            if draft
+                .physical_library
+                .as_ref()
+                .is_some_and(|v| v != &prepared.physical_library)
+                || draft
+                    .deposit_generation
+                    .is_some_and(|v| v != prepared.deposit_generation)
+            {
+                return Err("物理库或放入代次与入库准备回执不符".into());
+            }
+            replace_draft(path, &draft, |temp| write_checkpoint_file(temp, &prepared))?;
+            prepared
+        }
+        IntakeFile::Prepared(prepared) => prepared,
+        IntakeFile::Legacy(old) => {
+            validate_intake(&command, domain, logical, &old)?;
+            let receipt = if command.cancel {
+                client.cancel_ie_intake(domain, &old.serial, old.request)?
+            } else {
+                client.request_intake(
+                    domain,
+                    &old.serial,
+                    &old.barcode,
+                    old.logical,
+                    old.request,
+                    old.deposit_generation,
+                )?
+            };
+            crate::print_json(receipt);
+            return Ok(());
+        }
+    };
+    validate_intake(
+        &command,
         domain,
-        &original.serial,
-        &original.barcode,
-        original.logical,
-        original.request,
-        original.deposit_generation,
-    )?);
+        logical,
+        &IntakeCheckpoint {
+            domain: prepared.management_domain,
+            serial: prepared.physical_library.clone(),
+            request: prepared.request_id,
+            logical: prepared.logical_library,
+            barcode: prepared.barcode.clone(),
+            deposit_generation: prepared.deposit_generation,
+        },
+    )?;
+    let receipt = if command.cancel {
+        client.cancel_ie_intake(domain, &prepared.physical_library, prepared.request_id)?
+    } else {
+        client.submit_intake(&prepared)?
+    };
+    crate::print_json(receipt);
+    Ok(())
+}
+
+fn validate_intake(
+    command: &Intake,
+    domain: Uuid,
+    logical: Option<&str>,
+    saved: &IntakeCheckpoint,
+) -> Result<()> {
+    if domain != saved.domain
+        || command
+            .deposit_generation
+            .is_some_and(|id| id != saved.deposit_generation)
+        || logical.is_some_and(|target| {
+            saved
+                .logical
+                .map_or_else(|| target != saved.serial, |id| id.to_string() != target)
+        })
+        || command
+            .barcode
+            .as_ref()
+            .is_some_and(|v| v != &saved.barcode)
+        || command
+            .physical_library
+            .as_ref()
+            .is_some_and(|v| v != &saved.serial)
+    {
+        return Err("请沿用原入库请求的带库、条码、管理域和放入代次".into());
+    }
     Ok(())
 }
 
@@ -869,6 +991,21 @@ fn read_shared_ie_checkpoint<T: serde::de::DeserializeOwned>(path: &std::path::P
 }
 
 fn write_shared_ie_checkpoint(path: &std::path::Path, value: &impl serde::Serialize) -> Result<()> {
+    let temp = path.with_file_name(format!(".ie-{}.tmp", Uuid::new_v4()));
+    write_checkpoint_file(&temp, value)?;
+    let linked = std::fs::hard_link(&temp, path);
+    let _ = std::fs::remove_file(&temp);
+    linked?;
+    sync_parent(path)?;
+    eprintln!("共享 I/E 原请求已保存至 {}", path.display());
+    Ok(())
+}
+
+fn write_checkpoint_file(path: &std::path::Path, value: &impl serde::Serialize) -> Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    if bytes.len() > 4096 {
+        return Err("共享 I/E 请求文件过大".into());
+    }
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut file = std::fs::OpenOptions::new()
@@ -877,15 +1014,20 @@ fn write_shared_ie_checkpoint(path: &std::path::Path, value: &impl serde::Serial
         .mode(0o600)
         .custom_flags(nix::libc::O_NOFOLLOW)
         .open(path)?;
-    file.write_all(&serde_json::to_vec(value)?)?;
-    file.sync_all()?;
+    if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(path);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn sync_parent(path: &std::path::Path) -> Result<()> {
     std::fs::File::open(
         path.parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new(".")),
     )?
     .sync_all()?;
-    eprintln!("共享 I/E 原请求已保存至 {}", path.display());
     Ok(())
 }
 
@@ -1098,6 +1240,21 @@ pub fn rescan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_prepare_preserves_the_original_request() {
+        let path = std::env::temp_dir().join(format!("intake-{}.json", Uuid::new_v4()));
+        let draft = json!({"request":Uuid::new_v4()});
+        write_shared_ie_checkpoint(&path, &draft).unwrap();
+        assert!(write_shared_ie_checkpoint(&path, &json!({})).is_err());
+        assert!(replace_draft(&path, &draft, |_| Err("模拟写满".into())).is_err());
+        assert_eq!(read_shared_ie_checkpoint::<Value>(&path).unwrap(), draft);
+        let issued = json!({"source":101});
+        replace_draft(&path, &draft, |temp| write_checkpoint_file(temp, &issued)).unwrap();
+        assert!(replace_draft(&path, &draft, |temp| write_checkpoint_file(temp, &draft)).is_err());
+        assert_eq!(read_shared_ie_checkpoint::<Value>(&path).unwrap(), issued);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn move_wait_timeout_keeps_original_receipts() {

@@ -432,7 +432,7 @@ async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
     install_layout_at(&tr, &serial, &layout).await.unwrap();
     let mut history_plan = MovePlan {
         version: 1,
-        barcode: "DIRECTL8".into(),
+        barcode: "OLD001L8".into(),
         captured_at: crate::ltfs::label::ltfs_time_now(),
         map: map.clone(),
         source: MoveLocation {
@@ -486,6 +486,28 @@ async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
         )
         .await
         .unwrap();
+    let identity = device.element_media_identity(IE_START).unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    history::check_identity(&tr, &serial, "OLD001L8", identity, true)
+        .await
+        .unwrap();
+    tr.commit().await.unwrap();
+    let change:HistoryReview=serde_json::from_value(json!({"action":"relabel","request_id":Uuid::new_v4(),"evidence_id":Uuid::new_v4(),"media_identity":identity,"barcode":"OLD001L8","new_barcode":"DIRECTL8"})).unwrap();
+    catalog
+        .review_ie_history(&serial, route, domain, principal, &change)
+        .await
+        .unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(
+        history::check_identity(&tr, &serial, "OLD001L8", identity, false)
+            .await
+            .is_err()
+    );
+    assert!(
+        history::verified_home(&tr, ns, &serial, "DIRECTL8", Some(Uuid::new_v4()))
+            .await
+            .is_err()
+    );
     let mut request:IntakeRequest=serde_json::from_value(json!({"request_id":Uuid::new_v4(),"physical_library":"WRONG","deposit_generation":generation})).unwrap();
     assert!(
         catalog
@@ -494,12 +516,51 @@ async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
             .is_err()
     );
     request.physical_library = Some(serial.clone());
+    let routes = BTreeMap::from([(serial.clone(), route)]);
+    let input:PrepareIntake=serde_json::from_value(json!({"management_domain":domain,"request_id":request.request_id,"library":serial,"barcode":"DIRECTL8"})).unwrap();
+    let scope = catalog.intake_scope(&routes, &input).await.unwrap();
+    let issued = catalog
+        .prepare_intake(&routes, principal, &input, &scope)
+        .await
+        .unwrap();
+    request.version = Some(2);
+    request.management_domain = Some(domain);
+    request.source_proofs = Some(serde_json::from_value(issued["source_proofs"].clone()).unwrap());
     let intake = catalog
         .ie_intake_preview(&serial, route, domain, principal, "DIRECTL8", &request)
         .await
         .unwrap();
     assert_eq!(intake.scope().logical_library, None);
+    // A periodic observation between authorization and admission changes only its timestamp.
+    let mut refresh = sample.clone();
+    refresh["observed_at"] = json!(crate::ltfs::label::ltfs_time_now());
+    assert_ne!(refresh["observed_at"], sample["observed_at"]);
+    catalog
+        .record_changer_inventory_sample(
+            &serial,
+            route,
+            claim,
+            &refresh,
+            Some(&BTreeMap::from([(IE_START, placement)])),
+        )
+        .await
+        .unwrap();
     let receipt = catalog.request_ie_intake(route, &intake).await.unwrap();
     assert_eq!(receipt["target"], STORAGE_START);
     assert_eq!(receipt["physical_library"], serial);
+    let dispute: HistoryReview=serde_json::from_value(json!({"action":"dispute","request_id":Uuid::new_v4(),"evidence_id":Uuid::new_v4(),"media_identity":identity,"barcode":"OTHERL8"})).unwrap();
+    catalog
+        .review_ie_history(&serial, route, domain, principal, &dispute)
+        .await
+        .unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(
+        intake::plan(&tr, ns, &serial, domain, principal, "DIRECTL8", &request)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        catalog.request_ie_intake(route, &intake).await.unwrap(),
+        receipt
+    );
 }

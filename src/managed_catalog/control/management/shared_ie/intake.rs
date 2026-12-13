@@ -5,7 +5,14 @@ use crate::scsi::transport::IeLockState;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct IntakeRequest {
+    #[serde(alias = "operation")]
     pub(crate) request_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) version: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) management_domain: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_proofs: Option<BTreeMap<String, Uuid>>,
     pub(crate) logical_library: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) physical_library: Option<String>,
@@ -44,6 +51,8 @@ pub(crate) struct IntakeTask {
     first_intake: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     media_identity: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history_revision: Option<Uuid>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) cancel_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -150,7 +159,7 @@ pub(in crate::managed_catalog::control) async fn intake_gate_at(
             "barcode":task.plan.barcode,"pool":task.assignment.map(|value| value["pool"].clone())}}})))
 }
 
-mod waiting;
+pub(super) mod waiting;
 use waiting::{Admission, ClaimPhase, Waiting};
 
 pub(super) async fn plan(
@@ -244,7 +253,10 @@ async fn candidate(
     if !inventory.data_slots.contains(&source) {
         return Err(CatalogError::Invalid("入库介质类型待核对"));
     }
-    history::check_identity(tr, serial, barcode, identity, false).await?;
+    let history_revision = history::check_identity(tr, serial, barcode, identity, false).await?;
+    if request.version == Some(2) {
+        prepare::require_original(tr, domain, principal, serial, barcode, request, source).await?;
+    }
     let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
     let known = history::verified_home(tr, ns, serial, barcode, request.logical_library).await?;
     let first_intake = known.is_none();
@@ -265,6 +277,14 @@ async fn candidate(
                 let map = history::coverage_geometry(tr, ns, serial).await?.ok_or(
                     CatalogError::Invalid("介质历史覆盖未验证，需要先核对原归属"),
                 )?;
+                let queued = waiting::current(tr, ns, serial, request.request_id)
+                    .await?
+                    .is_none()
+                    && task_at(tr, ns, serial, request.request_id).await?.is_none()
+                    && waiting::ordered(tr, ns, serial)
+                        .await?
+                        .iter()
+                        .any(|w| w.scope == scope);
                 let Some(address) = select_unclaimed_home(
                     tr,
                     ns,
@@ -274,7 +294,7 @@ async fn candidate(
                     &inventory.occupied_storage,
                 )
                 .await?
-                else {
+                .filter(|_| !queued) else {
                     return Ok(Admission::Claim(Box::new(Waiting {
                         request: request.clone(),
                         principal,
@@ -287,6 +307,8 @@ async fn candidate(
                         placement,
                         identity,
                         barcode: barcode.to_owned(),
+                        history_revision,
+                        order: None,
                         deadline: 0,
                         phase: ClaimPhase::WaitingResource,
                     })));
@@ -351,6 +373,7 @@ async fn candidate(
         assignment: assignment.as_ref().map(TapeAssignment::to_json),
         first_intake,
         media_identity: Some(identity),
+        history_revision,
         cancel_requested: false,
         batch: None,
     })))
@@ -437,6 +460,9 @@ impl ManagedCatalog {
             }
             return Ok(Admission::Claim(Box::new(saved)));
         }
+        if request.deposit_generation.is_some() && request.version != Some(2) {
+            return Err(CatalogError::Invalid("旧入库请求未受理，须重新核对并准备"));
+        }
         candidate(&tr, ns, serial, domain, principal, barcode, request).await
     }
 
@@ -475,7 +501,7 @@ impl ManagedCatalog {
                             return Err(CatalogError::IdempotencyMismatch);
                         }
                         waiting::require_free(&tr, serial, task.plan.source.address).await?;
-                        if plan(
+                        let current = plan(
                             &tr,
                             ns,
                             serial,
@@ -484,9 +510,8 @@ impl ManagedCatalog {
                             &task.plan.barcode,
                             &task.request,
                         )
-                        .await?
-                            != *task
-                        {
+                        .await?;
+                        if !task.same_bound_path(&current) {
                             return Err(CatalogError::OwnerFenced);
                         }
                         exclusion::require_available_at(&tr, ns, serial).await?;
@@ -642,6 +667,12 @@ impl ManagedCatalog {
                     && task.started_by(claim)
                     && matches!(task.phase, IntakePhase::Moving { command: saved, .. } if saved == command) =>
             {
+                let identity = task.media_identity.ok_or(CatalogError::Incomplete)?;
+                if history::revision(&tr, serial, &task.plan.barcode, identity).await?
+                    != task.history_revision
+                {
+                    return Err(CatalogError::OwnerFenced);
+                }
                 Ok(())
             }
             _ => Err(CatalogError::OwnerFenced),
@@ -776,10 +807,20 @@ pub(super) fn save(tr: &Transaction, task: &IntakeTask) -> Result<()> {
     write(tr, &task_key(serial, task.request.request_id), task)
 }
 
+mod prepare;
+pub(crate) use prepare::PrepareIntake;
 mod reconciliation;
 pub(crate) use reconciliation::{InboundPreview, InboundReconciliation};
 
 async fn commit_arrival(tr: &Transaction, ns: Uuid, serial: &str, task: &IntakeTask) -> Result<()> {
+    history::check_identity(
+        tr,
+        serial,
+        &task.plan.barcode,
+        task.media_identity.ok_or(CatalogError::Incomplete)?,
+        false,
+    )
+    .await?;
     let home = task.plan.destination.address;
     let logical = task.request.logical_library;
     let known = history::verified_home(tr, ns, serial, &task.plan.barcode, logical).await?;

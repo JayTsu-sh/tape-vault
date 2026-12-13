@@ -15,6 +15,10 @@ pub(crate) struct Waiting {
     pub(super) placement: [u8; 24],
     pub(super) identity: Uuid,
     pub(super) barcode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) history_revision: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) order: Option<u64>,
     pub(super) deadline: i64,
     pub(super) phase: ClaimPhase,
 }
@@ -54,7 +58,7 @@ impl Admission {
                 let serial = &wait.scope.library_serial;
                 let id = wait.request.request_id;
                 json!({"operation":id,"deposit_generation":wait.generation,"source":wait.source,"target":null,"physical_library":serial,
-                    "barcode":wait.barcode,"logical_library":wait.request.logical_library,"queue_deadline":wait.deadline,
+                    "barcode":wait.barcode,"logical_library":wait.request.logical_library,"queue_order":wait.order,"queue_deadline":wait.deadline,
                     "execution":{"phase":wait.phase},"status_url":format!("/libraries/{serial}/admin/ie-intakes/{id}")})
             }
         }
@@ -109,6 +113,31 @@ fn finish(tr: &Transaction, wait: &mut Waiting, phase: ClaimPhase) -> Result<()>
     wait.phase = phase;
     tr.clear(&index(&serial, wait.source));
     write(tr, &key(&serial, wait.request.request_id), wait)
+}
+
+pub(in super::super) async fn ordered(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Vec<Waiting>> {
+    let mut queue = Vec::new();
+    for (k, raw) in read_page(tr, &physical_key(serial, 0x04, &[]), None, 256, false)
+        .await?
+        .items
+    {
+        let id = serde_json::from_slice::<Uuid>(&raw)
+            .map_err(|_| CatalogError::Corrupt("等槽索引无效"))?;
+        let wait = current(tr, ns, serial, id)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        if wait.phase != ClaimPhase::WaitingResource || index(serial, wait.source) != k {
+            return Err(CatalogError::Incomplete);
+        }
+        queue.push(wait);
+    }
+    // Stable ordering preserves address order for legacy claims without a ticket.
+    queue.sort_by_key(|wait| wait.order);
+    Ok(queue)
 }
 
 impl ManagedCatalog {
@@ -169,6 +198,14 @@ impl ManagedCatalog {
                         require_unreserved_barcode_at(&tr, serial, &wait.barcode).await?;
                         history::check_identity(&tr, serial, &wait.barcode, wait.identity, true)
                             .await?;
+                        let counter = physical_key(serial, 0x05, &[]);
+                        let order = read::<u64>(&tr, &counter)
+                            .await?
+                            .unwrap_or_default()
+                            .checked_add(1)
+                            .ok_or(CatalogError::Incomplete)?;
+                        write(&tr, &counter, &order)?;
+                        fresh.order = Some(order);
                         fresh.deadline = deadline;
                         write(&tr, &key(serial, id), &fresh)?;
                         write(&tr, &index(serial, wait.source), &id)?;
@@ -206,6 +243,7 @@ impl ManagedCatalog {
                             return Err(CatalogError::OwnerFenced);
                         }
                         if saved.phase == ClaimPhase::WaitingResource {
+                            handoff::drive::require_admitting(&tr, ns, serial).await?;
                             finish(&tr, &mut saved, ClaimPhase::Cancelled)?;
                         }
                         Ok(Admission::Claim(Box::new(saved)).receipt())
@@ -235,23 +273,15 @@ impl ManagedCatalog {
                         {
                             return Ok(None);
                         }
-                        let prefix = physical_key(serial, 0x04, &[]);
-                        let page = read_page(&tr, &prefix, None, 256, false).await?;
-                        if page.items.is_empty() {
+                        let queue = ordered(&tr, ns, serial).await?;
+                        if queue.is_empty() {
                             return Ok(None);
                         }
+                        handoff::drive::require_admitting(&tr, ns, serial).await?;
                         rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
-                        for (k, raw) in page.items {
-                            let id = serde_json::from_slice::<Uuid>(&raw)
-                                .map_err(|_| CatalogError::Corrupt("等槽索引无效"))?;
-                            let mut wait = current(&tr, ns, serial, id)
-                                .await?
-                                .ok_or(CatalogError::Incomplete)?;
-                            if wait.phase != ClaimPhase::WaitingResource
-                                || index(serial, wait.source) != k
-                            {
-                                return Err(CatalogError::Incomplete);
-                            }
+                        for mut wait in queue {
+                            let id = wait.request.request_id;
+                            let k = index(serial, wait.source);
                             require_management_domain(&tr, wait.domain).await?;
                             if chrono::Utc::now().timestamp() >= wait.deadline {
                                 finish(&tr, &mut wait, ClaimPhase::Expired)?;
@@ -271,6 +301,7 @@ impl ManagedCatalog {
                                 Ok(Admission::Claim(_)) => continue,
                                 Ok(Admission::Task(task))
                                     if task.first_intake
+                                        && task.history_revision == wait.history_revision
                                         && task.layout == wait.layout
                                         && task.placement == wait.placement
                                         && task.media_identity == Some(wait.identity)
@@ -325,4 +356,106 @@ impl ManagedCatalog {
             })
             .await?
     }
+}
+
+pub(in super::super) async fn snapshot(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    address: u16,
+) -> Result<Option<Waiting>> {
+    let Some(id) = read::<Uuid>(tr, &index(serial, address)).await? else {
+        return Ok(None);
+    };
+    let wait = current(tr, ns, serial, id)
+        .await?
+        .filter(|w| w.source == address && w.phase == ClaimPhase::WaitingResource)
+        .ok_or(CatalogError::Incomplete)?;
+    Ok(Some(wait))
+}
+
+pub(in super::super) async fn end_on_handoff(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    address: u16,
+    generation: Uuid,
+) -> Result<()> {
+    if let Some(mut wait) = snapshot(tr, ns, serial, address).await? {
+        if wait.generation != generation {
+            return Err(CatalogError::OwnerFenced);
+        }
+        finish(tr, &mut wait, ClaimPhase::ClaimEnded)?;
+    }
+    Ok(())
+}
+
+impl Waiting {
+    pub(in super::super) fn involves(&self, old: &str, new: &str, identity: Uuid) -> bool {
+        self.identity == identity || self.barcode == old || self.barcode == new
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER，仅构造等待索引"]
+async fn fifo_keeps_legacy_claims_and_ends_only_the_frozen_deposit() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    let ns = Uuid::new_v4();
+    let serial = "FIFO";
+    let generation = Uuid::new_v4();
+    for (source, order) in [(101, Some(2)), (102, Some(1)), (103, None)] {
+        let id = Uuid::new_v4();
+        let wait = Waiting {
+            request: IntakeRequest {
+                version: None,
+                management_domain: None,
+                source_proofs: None,
+                request_id: id,
+                logical_library: None,
+                physical_library: Some(serial.into()),
+                deposit_generation: Some(generation),
+                handoff_generation: None,
+            },
+            scope: MoveBatchScope {
+                library_serial: serial.into(),
+                logical_library: None,
+            },
+            namespace: ns,
+            source,
+            order,
+            generation,
+            principal: Uuid::new_v4(),
+            domain: Uuid::new_v4(),
+            layout: Uuid::new_v4(),
+            placement: [1; 24],
+            identity: Uuid::new_v4(),
+            barcode: format!("T{source}L8"),
+            history_revision: None,
+            deadline: 100,
+            phase: ClaimPhase::WaitingResource,
+        };
+        write(&tr, &key(serial, id), &wait).unwrap();
+        write(&tr, &index(serial, source), &id).unwrap();
+    }
+    let queue = ordered(&tr, ns, serial).await.unwrap();
+    assert_eq!(
+        queue.iter().map(|w| w.source).collect::<Vec<_>>(),
+        [103, 102, 101]
+    );
+    let id = queue[1].request.request_id;
+    assert!(
+        end_on_handoff(&tr, ns, serial, 102, Uuid::new_v4())
+            .await
+            .is_err()
+    );
+    assert!(require_free(&tr, serial, 102).await.is_err());
+    end_on_handoff(&tr, ns, serial, 102, generation)
+        .await
+        .unwrap();
+    require_free(&tr, serial, 102).await.unwrap();
+    assert!(current(&tr, ns, serial, id).await.unwrap().unwrap().phase == ClaimPhase::ClaimEnded);
+    assert_eq!(ordered(&tr, ns, serial).await.unwrap().len(), 2);
 }
