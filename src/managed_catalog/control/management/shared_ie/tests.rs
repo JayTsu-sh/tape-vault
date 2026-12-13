@@ -36,6 +36,7 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
     let a = Uuid::new_v4();
     let b = Uuid::new_v4();
     let layout = SharedIeLayout {
+        robot_only: false,
         generation: Uuid::new_v4(),
         slots: BTreeMap::from([
             (
@@ -106,6 +107,30 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
     let racing = catalog.db.create_trx().unwrap();
     let racing_source = catalog.db.create_trx().unwrap();
     let empty = SharedIeObservation::capture(&device, IE_START, STORAGE_START).unwrap();
+    let mut mechanical =
+        SharedIeObservation::capture_move(&device, IE_START, STORAGE_START, true).unwrap();
+    assert!(mechanical.confirms(&first, false));
+    mechanical
+        .elements
+        .iter_mut()
+        .find(|row| row.address == IE_START)
+        .unwrap()
+        .import_enabled = Some(false);
+    assert!(!mechanical.confirms(&first, false));
+
+    let identities = catalog.db.create_trx().unwrap();
+    let identity = Uuid::new_v4();
+    history::check_robot_identity(&identities, &serial, "TEST01L8", Some(identity), true)
+        .await
+        .unwrap();
+    for wrong in [None, Some(Uuid::new_v4())] {
+        assert!(
+            history::check_robot_identity(&identities, &serial, "TEST01L8", wrong, false)
+                .await
+                .is_err()
+        );
+    }
+    drop(identities);
     let rival_empty = SharedIeObservation::capture(&device, IE_START, STORAGE_START + 1).unwrap();
     let second_target = SharedIeObservation::capture(&device, IE_START + 1, STORAGE_START).unwrap();
     assert!(matches!(
@@ -419,6 +444,7 @@ async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
     let mut changer = MediumChanger::new(&device);
     let map = changer.load_address_map().unwrap().clone();
     let layout = SharedIeLayout {
+        robot_only: false,
         generation: Uuid::new_v4(),
         slots: BTreeMap::from([(
             IE_START,

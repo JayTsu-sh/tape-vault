@@ -5,6 +5,8 @@ use crate::daemon::executor::OfflineSharedIeInventory;
 #[serde(deny_unknown_fields)]
 pub(crate) struct SharedIeLayoutIntent {
     version: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    robot_only: bool,
     operation: Uuid,
     release: Uuid,
     expected_generation: Option<Uuid>,
@@ -38,6 +40,10 @@ pub(crate) struct SharedIeLayoutApplication {
 }
 
 impl SharedIeLayoutApplication {
+    pub(crate) fn robot_only(&self) -> bool {
+        self.original.request.robot_only
+    }
+
     pub(crate) fn principal(&self) -> Uuid {
         self.original.principal
     }
@@ -158,6 +164,7 @@ impl SharedIeLayoutIntent {
     fn layout(&self) -> SharedIeLayout {
         SharedIeLayout {
             generation: self.operation,
+            robot_only: self.robot_only,
             slots: self
                 .slots
                 .iter()
@@ -313,7 +320,7 @@ impl ManagedCatalog {
                 write(&tr, &physical_key(serial, b'l', &[]), &layout)?;
                 let receipt = json!({"version":1,"management_domain":domain,"library_serial":serial,
                     "namespace":ns,"operation":intent.operation,"release":intent.release,
-                    "layout_generation":layout.generation,"status":"applied"});
+                    "layout_generation":layout.generation,"robot_only":layout.robot_only,"status":"applied"});
                 write(&tr, &key, &receipt)?;
                 Ok(receipt)
             }.await.map_err(notifications::atomic_error))

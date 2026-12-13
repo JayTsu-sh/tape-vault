@@ -299,6 +299,9 @@ async fn plan(
     let layout = layout_at(tr, serial)
         .await?
         .ok_or(CatalogError::Invalid("物理库未启用共享 I/E 布局"))?;
+    if layout.robot_only {
+        return Err(CatalogError::Invalid("纯机械共享 I/E 禁止人工取放"));
+    }
     let inventory = library_observations::current_ie_inventory_at(tr, ns, serial)
         .await?
         .ok_or(CatalogError::Incomplete)?;

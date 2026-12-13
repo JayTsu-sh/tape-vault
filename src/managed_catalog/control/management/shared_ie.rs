@@ -49,6 +49,8 @@ pub(in crate::managed_catalog) struct SharedIeSlot {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::managed_catalog) struct SharedIeLayout {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    robot_only: bool,
     pub(in crate::managed_catalog) generation: Uuid,
     pub(in crate::managed_catalog) slots: BTreeMap<u16, SharedIeSlot>,
 }
@@ -70,6 +72,7 @@ pub(in crate::managed_catalog) enum SharedExportPhase {
     Reserved,
     Moving { command: Uuid },
     AwaitingPickup { command: Uuid },
+    Returning { command: Uuid },
     PickedUp { door: Uuid },
     Returned { operation: Uuid },
     NeedsReconciliation { door: Uuid },
@@ -80,8 +83,8 @@ pub(in crate::managed_catalog) enum SharedExportPhase {
 #[serde(deny_unknown_fields)]
 struct ExportRecord {
     binding: SharedExport,
-    station_continuity: [u8; 24],
-    source_placement: [u8; 24],
+    station_continuity: Option<[u8; 24]>,
+    source_placement: Option<[u8; 24]>,
     phase: SharedExportPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target_placement: Option<[u8; 24]>,
@@ -91,10 +94,11 @@ struct ExportRecord {
 
 pub(crate) struct SharedIeObservation<'a> {
     device: &'a dyn ScsiTransport,
-    inventory_revision: [u8; 24],
+    robot_only: bool,
+    inventory_revision: Option<[u8; 24]>,
     map: ElementAddressMap,
     address: u16,
-    continuity: [u8; 24],
+    continuity: Option<[u8; 24]>,
     source_address: u16,
     source_placement: Option<[u8; 24]>,
     target_placement: Option<[u8; 24]>,
@@ -109,11 +113,23 @@ impl<'a> SharedIeObservation<'a> {
         address: u16,
         source_address: u16,
     ) -> crate::error::Result<Self> {
+        Self::capture_move(device, address, source_address, false)
+    }
+
+    pub(crate) fn capture_move(
+        device: &'a dyn ScsiTransport,
+        address: u16,
+        source_address: u16,
+        robot_only: bool,
+    ) -> crate::error::Result<Self> {
         let unproven = || crate::error::TapeError::Refused {
             reason: "共享 I/E 站缺少连续性证明".into(),
         };
-        let before = device.ie_station_continuity(address).ok_or_else(unproven)?;
-        let inventory_revision = device.changer_inventory_revision().ok_or_else(unproven)?;
+        let before = device.ie_station_continuity(address);
+        let inventory_revision = device.changer_inventory_revision();
+        if !robot_only && (before.is_none() || inventory_revision.is_none()) {
+            return Err(unproven());
+        }
         let source_placement = device.storage_placement(source_address);
         let target_placement = device.ie_slot_generation(address);
         let source_identity = device.element_media_identity(source_address);
@@ -123,6 +139,7 @@ impl<'a> SharedIeObservation<'a> {
         let elements = changer.read_all_status()?;
         let observation = Self {
             device,
+            robot_only,
             inventory_revision,
             map,
             address,
@@ -141,13 +158,21 @@ impl<'a> SharedIeObservation<'a> {
     }
 
     fn is_current(&self) -> bool {
-        self.device.changer_inventory_revision() == Some(self.inventory_revision)
-            && self.device.ie_station_continuity(self.address) == Some(self.continuity)
+        self.device.changer_inventory_revision() == self.inventory_revision
+            && self.device.ie_station_continuity(self.address) == self.continuity
             && self.device.storage_placement(self.source_address) == self.source_placement
             && self.device.ie_slot_generation(self.address) == self.target_placement
             && self.device.element_media_identity(self.source_address) == self.source_identity
             && self.device.element_media_identity(self.address) == self.target_identity
-            && self.device.changer_inventory_revision() == Some(self.inventory_revision)
+            && self.device.changer_inventory_revision() == self.inventory_revision
+    }
+
+    pub(crate) fn matches_inventory(
+        &self,
+        map: &ElementAddressMap,
+        elements: &[ElementStatus],
+    ) -> bool {
+        &self.map == map && self.elements == elements
     }
 
     pub(crate) fn confirms(&self, export: &SharedExport, arrived: bool) -> bool {
@@ -170,6 +195,7 @@ impl<'a> SharedIeObservation<'a> {
             || !accessible(source)
             || !accessible(target)
             || target.export_enabled != Some(true)
+            || self.robot_only && target.import_enabled != Some(true)
             || target.operator_inserted != Some(false)
         {
             return false;
@@ -422,8 +448,10 @@ pub(in crate::managed_catalog) async fn logical_ie_status_at(
                 value["operation"] = json!(record.binding.operation);
                 value["barcode"] = json!(record.binding.plan.barcode);
                 value["state"] = json!(match record.phase {
+                    SharedExportPhase::AwaitingPickup { .. } if layout.robot_only => "at_ie",
                     SharedExportPhase::AwaitingPickup { .. } => "awaiting_pickup",
-                    SharedExportPhase::Moving { .. } => "outcome_unconfirmed",
+                    SharedExportPhase::Moving { .. } | SharedExportPhase::Returning { .. } =>
+                        "outcome_unconfirmed",
                     SharedExportPhase::NeedsReconciliation { .. } => "needs_reconciliation",
                     _ => "reserved",
                 });
@@ -529,6 +557,7 @@ async fn read_export(
         }
         match record.phase {
             SharedExportPhase::Moving { command, .. }
+            | SharedExportPhase::Returning { command, .. }
             | SharedExportPhase::AwaitingPickup { command, .. }
                 if command.is_nil() =>
             {
@@ -618,14 +647,20 @@ pub(in crate::managed_catalog) async fn reserve_export_at(
     if !observed.confirms(binding, false) {
         return Err(CatalogError::Incomplete);
     }
-    let source_placement = observed.source_placement.ok_or(CatalogError::Incomplete)?;
+    if !layout_at(tr, serial).await?.is_some_and(|l| l.robot_only)
+        && (observed.source_placement.is_none()
+            || observed.continuity.is_none()
+            || observed.inventory_revision.is_none())
+    {
+        return Err(CatalogError::Incomplete);
+    }
     save_export(
         tr,
         serial,
         &ExportRecord {
             binding: binding.clone(),
             station_continuity: observed.continuity,
-            source_placement,
+            source_placement: observed.source_placement,
             phase: SharedExportPhase::Reserved,
             target_placement: None,
             media_identity: observed.source_identity,
@@ -667,7 +702,7 @@ pub(in crate::managed_catalog) async fn begin_export_at(
     require_layout_slot(tr, serial, binding).await?;
     if command.is_nil()
         || record.station_continuity != observed.continuity
-        || Some(record.source_placement) != observed.source_placement
+        || record.source_placement != observed.source_placement
         || !observed.confirms(binding, false)
     {
         return Err(CatalogError::Incomplete);
@@ -709,7 +744,8 @@ pub(in crate::managed_catalog) async fn confirm_export_at(
     save_export(tr, serial, &record)
 }
 
-pub(in crate::managed_catalog) async fn cancel_export_at(
+#[cfg(test)]
+async fn cancel_export_at(
     tr: &Transaction,
     serial: &str,
     binding: &SharedExport,
@@ -724,7 +760,7 @@ pub(in crate::managed_catalog) async fn cancel_export_at(
     }
     require_layout_slot(tr, serial, binding).await?;
     if record.station_continuity != observed.continuity
-        || Some(record.source_placement) != observed.source_placement
+        || record.source_placement != observed.source_placement
         || !observed.confirms(binding, false)
     {
         return Err(CatalogError::Incomplete);
@@ -737,7 +773,8 @@ pub(in crate::managed_catalog) async fn cancel_export_at(
     Ok(())
 }
 
-pub(in crate::managed_catalog) async fn export_phase_at(
+#[cfg(test)]
+async fn export_phase_at(
     tr: &Transaction,
     serial: &str,
     binding: &SharedExport,
@@ -880,7 +917,9 @@ impl ManagedCatalog {
                     }
                     let state = match record.phase {
                         SharedExportPhase::Reserved => "reserved",
-                        SharedExportPhase::Moving { .. } => "outcome_unconfirmed",
+                        SharedExportPhase::Moving { .. } | SharedExportPhase::Returning { .. } => {
+                            "outcome_unconfirmed"
+                        }
                         SharedExportPhase::AwaitingPickup { .. }
                             if gate
                                 .as_ref()
@@ -888,6 +927,7 @@ impl ManagedCatalog {
                         {
                             "unlocking"
                         }
+                        SharedExportPhase::AwaitingPickup { .. } if layout.robot_only => "at_ie",
                         SharedExportPhase::AwaitingPickup { .. } => "awaiting_pickup",
                         SharedExportPhase::NeedsReconciliation { .. } => "needs_reconciliation",
                         SharedExportPhase::Cancelled
@@ -923,7 +963,7 @@ impl ManagedCatalog {
             .await?;
         Ok(
             json!({"version":1,"management_domain":domain,"library_serial":serial,"evidence":evidence,
-            "namespace":ns,"layout_generation":layout.map(|layout| layout.generation),"slots":slots}),
+            "namespace":ns,"robot_only":layout.as_ref().is_some_and(|l|l.robot_only),"layout_generation":layout.map(|layout| layout.generation),"slots":slots}),
         )
     }
 }

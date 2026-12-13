@@ -288,40 +288,44 @@ pub async fn apply_shared_ie_layout_offline(
         .authorize_layout_change(application.principal(), serial)
         .await?;
     check_quiet()?;
-    // Do not publish a layout which this controller cannot protect. This
-    // read-only check does not acquire a lock or consume a door permit.
-    use crate::scsi::transport::IeLockState;
-    for &address in &application.addresses {
-        if transport.ie_lock_state(address, operation)? != IeLockState::Available {
-            return Err(TapeError::NotReady(format!(
-                "共享 I/E 元素 {address} 站锁不可用或无法核验"
-            )));
+    if !application.robot_only() {
+        // Do not publish a layout which this controller cannot protect. This
+        // read-only check does not acquire a lock or consume a door permit.
+        use crate::scsi::transport::IeLockState;
+        for &address in &application.addresses {
+            if transport.ie_lock_state(address, operation)? != IeLockState::Available {
+                return Err(TapeError::NotReady(format!(
+                    "共享 I/E 元素 {address} 站锁不可用或无法核验"
+                )));
+            }
+            if transport.ie_slot_generation(address).is_none() {
+                return Err(TapeError::NotReady(format!(
+                    "共享 I/E 元素 {address} 缺少在位代次"
+                )));
+            }
         }
-        if transport.ie_slot_generation(address).is_none() {
-            return Err(TapeError::NotReady(format!(
-                "共享 I/E 元素 {address} 缺少在位代次"
-            )));
+        let mut scope = elements
+            .iter()
+            .filter(|row| row.element_type == ElementType::ImportExport)
+            .map(|row| row.address)
+            .collect::<Vec<_>>();
+        scope.sort_unstable();
+        if scope.len() != usize::from(map.ie_count)
+            || transport.ie_door_scope() != Some(scope)
+            || door.is_none()
+            || door != transport.ie_door_revision()
+        {
+            return Err(TapeError::NotReady(
+                "共享 I/E 站门范围或代次无法核验".into(),
+            ));
         }
-    }
-    let mut scope = elements
-        .iter()
-        .filter(|row| row.element_type == ElementType::ImportExport)
-        .map(|row| row.address)
-        .collect::<Vec<_>>();
-    scope.sort_unstable();
-    if scope.len() != usize::from(map.ie_count)
-        || transport.ie_door_scope() != Some(scope)
-        || door.is_none()
-        || door != transport.ie_door_revision()
-    {
-        return Err(TapeError::NotReady(
-            "共享 I/E 站门范围或代次无法核验".into(),
-        ));
-    }
-    if revision.is_none() || revision != transport.changer_inventory_revision() {
-        return Err(TapeError::NotReady(
-            "共享 I/E 库存代次缺失或核验期间发生变化".into(),
-        ));
+        if revision.is_none() || revision != transport.changer_inventory_revision() {
+            return Err(TapeError::NotReady(
+                "共享 I/E 库存代次缺失或核验期间发生变化".into(),
+            ));
+        }
+    } else if changer.load_address_map()? != &map || changer.read_all_status()? != elements {
+        return Err(TapeError::NotReady("共享 I/E 布局核验期间库存变化".into()));
     }
     let proof = OfflineSharedIeInventory {
         release,

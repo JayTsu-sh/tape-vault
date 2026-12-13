@@ -54,7 +54,15 @@ ltfsctl -e unix:/run/tape-rs/ie.sock -l SERIAL library shared-ie
 | `placement_sample` | 当前库存是否同时发布了至少一个元素的在位代次。为真时，仍须检查具体源和目的元素。 |
 | `storage_media_identities` | 设备证据中可独立识别的存储槽介质数。缺少同次样本时为 `null`。 |
 
-这些字段仅供诊断。即使库存有效也必须独立核对站锁、门周期和原请求。当前真实 SCSI 传输尚无已验证的站锁实现。
+这些字段仅供诊断。受控取放布局还须核对站锁、门周期和原请求。当前真实 SCSI 传输尚无已验证的站锁实现。
+
+## 选择布局的作业范围
+
+若现场能在布局生效的整个期间禁止人工开门、换带和其他系统搬带，管理员可在下方布局申请顶层显式写入 `"robot_only": true`。发布回执和物理库状态返回 `robot_only`。旧申请省略该字段时仍要求受控取放能力。能力缺失不会切换模式。切换和撤销沿用离线布局申请及原代次核验。
+
+纯机械布局的共享槽只支持存储槽与共享 I/E 之间的原带往返。独立的驱动器归槽沿用原规则，仍禁止驱动器直出。使用 `tape move BARCODE -L ieslot` 暂存，再用 `tape move BARCODE -L homeslot` 收回。到位显示 `at_ie`，原槽、条码和 I/E 继续保留。归槽复核原交接、原 home、地址图、归属和空槽，归槽发令意图落库后原交接显示 `outcome_unconfirmed`，确认到位后释放。整库交还前须先收回所有暂存带。禁止取带、放带、人工入库及以门事件结清出库。
+
+该模式依赖唯一条码、单一执行系统和现场隔离。缺少控制器代次时，系统核对当前执行者、布局、真实库存和上次归槽记录，无法识别两次盘点之间未经系统的同码替换。若无法保证隔离，请使用受控布局。发现异常须停用搬带并核对现场，禁止清预约后重试。
 
 ## 申请共享布局
 
@@ -82,7 +90,7 @@ ltfsctl -e unix:/run/tape-rs/ie.sock -l SERIAL library shared-ie
 
 已完成原整库交还并停止各 LTFS 服务和外部设备访问后，使用 `ltfsd --apply-shared-ie-layout-offline SERIAL`，同时传入 `--handoff-namespace`、`--shared-ie-layout-operation`、`--shared-ie-layout-authorization` 和 `--confirm-layout-commands-drained`。该模式沿用离线交还的进程锁、同伴离线检查、FDB 配置及多库设备配置。授权配置文件沿用本页的网关 JSON 格式。离线命令在盘点前和提交前核对原操作者的当前权限。仅外部模式需要授权服务。
 
-离线模式读取完整设备库存，核对原地址布局、受影响槽位及设备预留。当前只接受可访问、已清空、进出方向均已确认的 I/E 槽。还要核对每个受影响槽的站锁可用状态和在位代次、完整的开门范围以及贯穿盘点和再次授权的门代次与库存代次。若无法取得证明，保留原申请和原布局，不触发锁站、开门或移动。发布在同一 FDB 事务保存布局、移除旧独占声明、保存原回执并提升活动路由格式版本。旧二进制会拒绝该版本。回放已发布的原申请查询原回执，仍会核对当前权限。真实设备上的共享搬运还须通过独立的站锁、门事件及接管验收。
+离线模式读取完整设备库存，核对原地址布局、受影响槽位及设备预留。当前只接受可访问、已清空、进出方向均已确认的 I/E 槽。纯机械布局在重新授权后再读一次地址图和完整库存，要求两次一致。受控布局还要核对每个受影响槽的站锁可用状态和在位代次、完整的开门范围以及贯穿盘点和再次授权的门代次与库存代次。若无法取得证明，保留原申请和原布局，不触发锁站、开门或移动。发布在同一 FDB 事务保存布局、移除旧独占声明、保存原回执并提升活动路由格式版本。旧二进制会拒绝该版本。回放已发布的原申请查询原回执，仍会核对当前权限。真实设备上的受控取放还须通过独立的站锁、门事件及接管验收。
 
 ## 恢复独占 I/E 槽
 
@@ -97,7 +105,7 @@ ltfsctl -e unix:/run/tape-rs/ie.sock -l SERIAL library shared-ie
 - `GET /admin/move-batches/{batch_id}?management_domain={uuid}` 查询原批次。在路径追加 `/items/{item_id}` 查询单项。以 POST 调用相同路径的 `/cancel` 子路径取消仍在等待的项。取消和提交机械意图竞争同一 FDB 记录。锁站阶段接受取消后，状态仍为 `dispatching`，原因是 `cancel_requested`。原执行者不能再提交 MOVE。必要时先进入 `unlocking`，确认原锁已释放后才返回 `cancelled`。
 - 受理及发令用 `move`，查询用 `query_move`，取消同时要求 `query_move` 和 `cancel_move`。授权服务根据已经解析的物理库及逻辑库核权。批次状态显示等待、执行、结果未知和解锁。出库成功保留原共享槽占用。
 
-已在可信原槽的 `homeslot`、原交接仍在位的 `ieslot` 也须准备和提交。服务再次核对原在位代次及权限后返回 `succeeded`，原因分别为 `already_home` 和 `already_at_ie`。这两项不排队、不发机械命令、不创建新交接。
+已在可信原槽的 `homeslot`、原交接仍在位的 `ieslot` 也须准备和提交。服务按布局复核原路径凭证及权限后返回 `succeeded`，原因分别为 `already_home` 和 `already_at_ie`。这两项不排队、不发机械命令、不创建新交接。
 
 共享 MOVE 和 intake 可用 `TAPE_RS_ENDPOINT` 和 `TAPE_RS_MANAGEMENT_DOMAIN` 指定认证网关和管理域，显式参数优先。两项已配置时可直接用 `ltfsctl tape move BARCODE -L ieslot` 和 `ltfsctl tape intake BARCODE -l UUID`。显式指定 TCP 地址且未配置管理域时保留原来的 MOVE 模式。单个内置 Unix 地址自动发现管理域。认证调用失败不会降级。
 

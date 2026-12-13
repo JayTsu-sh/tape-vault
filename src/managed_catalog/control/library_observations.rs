@@ -24,7 +24,11 @@ const CHANGER_INVENTORY: u8 = 2;
 pub(crate) struct StoragePlacementProof {
     pub(crate) claim: DeviceClaim,
     pub(crate) address: u16,
-    pub(crate) generation: [u8; 24],
+    pub(crate) generation: Option<[u8; 24]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) robot_map: Option<crate::changer::element::ElementAddressMap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) identity: Option<Uuid>,
 }
 
 pub(crate) enum ChangerRescanSample {
@@ -1256,11 +1260,13 @@ pub(super) async fn storage_medium_at(
         .map(|id| (id, sample.map)))
 }
 
-pub(super) async fn current_storage_placement_at(
+pub(super) async fn current_move_source_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     barcode: &str,
+    robot_only: bool,
+    from_ie: bool,
 ) -> Result<Option<StoragePlacementProof>> {
     let Some((claim, inventory)) = current_changer_inventory_at(tr, ns, serial).await? else {
         return Ok(None);
@@ -1268,21 +1274,35 @@ pub(super) async fn current_storage_placement_at(
     let observed = &inventory.observation;
     let Some(volume) = observed.volumes.iter().find(|volume| {
         volume.barcode == barcode
-            && volume.element_type == 2
+            && volume.element_type == if from_ie { 3 } else { 2 }
             && matches!(volume.medium_type, Some(1 | 4))
     }) else {
         return Ok(None);
     };
     let address = volume.address;
-    let Some(generation) =
-        placement_generation_at(tr, ns, serial, address, &observed.observed_at).await?
-    else {
+    let generation =
+        placement_generation_at(tr, ns, serial, address, &observed.observed_at).await?;
+    let (robot_map, identity) = if robot_only {
+        let Some(sample) = element_sample_at(tr, ns, serial, &observed.observed_at).await? else {
+            return Ok(None);
+        };
+        let media = if from_ie {
+            sample.ie_media
+        } else {
+            sample.storage_media
+        };
+        (Some(sample.map), media.get(&address).copied())
+    } else if generation.is_some() && !from_ie {
+        (None, None)
+    } else {
         return Ok(None);
     };
     Ok(Some(StoragePlacementProof {
         claim,
         address,
         generation,
+        robot_map,
+        identity,
     }))
 }
 
@@ -1353,7 +1373,7 @@ impl ManagedCatalog {
         validate_barcode(barcode)?;
         let tr = self.db.create_trx()?;
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
-        current_storage_placement_at(&tr, ns, serial, barcode).await
+        current_move_source_at(&tr, ns, serial, barcode, false, false).await
     }
 
     /// Persist one complete observation from a current, externally guarded owner.

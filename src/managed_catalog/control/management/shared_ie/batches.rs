@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::managed_catalog::control::library_observations::{
-    StoragePlacementProof, current_barcode_location_at, current_storage_placement_at,
+    StoragePlacementProof, current_barcode_location_at, current_move_source_at,
 };
 
 pub(crate) use crate::client::fdb::MoveBatchRequest as PrepareMoveBatch;
@@ -26,6 +26,10 @@ struct ExportSource {
     layout: Uuid,
     logical_revision: Option<u64>,
     placement: StoragePlacementProof,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    returning: Option<(Uuid, u16)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_return: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     home_identity: Option<(Uuid, Option<Uuid>)>,
     assignment: Option<Value>,
@@ -108,6 +112,14 @@ impl PreparedBatch {
                     result["state"] = json!("prepared");
                     result["scope"] = json!(item.resolution.scope);
                     result["source"] = json!(source.placement.address);
+                    if let Some((id, home)) = source.returning {
+                        result["handoff_generation"] = json!(id);
+                        result["target"] = json!(if self.request.location == "homeslot" {
+                            home
+                        } else {
+                            source.placement.address
+                        });
+                    }
                 } else if let Some(task) = &item.resolution.inbound {
                     result["state"] = json!("prepared");
                     result["scope"] = json!(item.resolution.scope);
@@ -160,7 +172,12 @@ impl MoveBatchPreview {
     }
 }
 
-async fn resolve_storage(
+// A new roundtrip invalidates any old preparation for this same barcode and home.
+fn last_return_key(serial: &str, barcode: &str) -> Vec<u8> {
+    physical_key(serial, 0x19, barcode.as_bytes())
+}
+
+async fn resolve_move_source(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
@@ -168,10 +185,38 @@ async fn resolve_storage(
     requested: &PrepareMoveBatch,
     logical_filter: Option<Uuid>,
 ) -> Result<Option<ResolvedSource>> {
-    let Some(placement) = current_storage_placement_at(tr, ns, serial, barcode).await? else {
+    let layout = layout_at(tr, serial).await?;
+    let robot_only = layout.as_ref().is_some_and(|l| l.robot_only);
+    let original = if robot_only
+        && let Some(raw) = tr
+            .get(&physical_key(serial, b'b', barcode.as_bytes()), false)
+            .await?
+    {
+        let record = read_export(tr, serial, uuid_from(&raw)?)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        if record.binding.namespace != ns
+            || record.binding.plan.barcode != barcode
+            || !matches!(record.phase, SharedExportPhase::AwaitingPickup { .. })
+        {
+            return Ok(None);
+        }
+        require_reservation(tr, serial, &record.binding).await?;
+        require_layout_slot(tr, serial, &record.binding).await?;
+        Some(record)
+    } else {
+        None
+    };
+    let Some(placement) =
+        current_move_source_at(tr, ns, serial, barcode, robot_only, original.is_some()).await?
+    else {
         return Ok(None);
     };
-    let owner = logical_libraries::storage_library_at(tr, ns, serial, placement.address).await?;
+    let returning = original
+        .as_ref()
+        .map(|r| (r.binding.operation, r.binding.plan.source.address));
+    let home = returning.map_or(placement.address, |(_, home)| home);
+    let owner = logical_libraries::storage_library_at(tr, ns, serial, home).await?;
     let (logical, logical_revision) = owner.unzip();
     if owner.is_none() && logical_libraries::logical_business_enabled_at(tr, serial).await? {
         if logical_filter.is_some() {
@@ -221,17 +266,50 @@ async fn resolve_storage(
             };
         }
     }
-    let Some(layout) = layout_at(tr, serial)
-        .await?
-        .filter(|layout| layout.slots.values().any(|slot| slot.permits(logical)))
+    let Some(layout) =
+        layout.filter(|layout| layout.slots.values().any(|slot| slot.permits(logical)))
     else {
         return Ok(Some(ResolvedSource::rejection(
             scope,
             "no_authorized_shared_slot",
         )));
     };
+    if robot_only
+        && let Err(error) =
+            history::check_robot_identity(tr, serial, barcode, placement.identity, false).await
+    {
+        return match error.domain() {
+            CatalogError::Incomplete | CatalogError::Invalid(_) => Ok(Some(
+                ResolvedSource::rejection(scope, "identity_unverified"),
+            )),
+            _ => Err(error),
+        };
+    }
     let mut home_identity = None;
-    if requested.location == "homeslot" {
+    if let Some(record) = &original {
+        let plan = &record.binding.plan;
+        if record.binding.logical_library != logical
+            || plan.destination.address != placement.address
+            || placement.robot_map.as_ref() != Some(&plan.map)
+            || record.media_identity != placement.identity
+            || record.target_placement != placement.generation
+            || library_observations::current_ie_inventory_at(tr, ns, serial)
+                .await?
+                .is_none_or(|i| i.occupied_storage.contains(&home))
+        {
+            return Ok(Some(ResolvedSource::rejection(
+                scope,
+                "original_handoff_unavailable",
+            )));
+        }
+    } else if requested.location == "homeslot" && robot_only {
+        if history::verified_home(tr, ns, serial, barcode, logical)
+            .await?
+            .is_none_or(|(a, m)| a != home || Some(&m) != placement.robot_map.as_ref())
+        {
+            return Ok(Some(ResolvedSource::rejection(scope, "home_unverified")));
+        }
+    } else if requested.location == "homeslot" {
         let Some((identity, current_map)) =
             library_observations::storage_medium_at(tr, ns, serial, placement.address).await?
         else {
@@ -278,6 +356,12 @@ async fn resolve_storage(
             layout: layout.generation,
             logical_revision,
             placement,
+            returning,
+            last_return: if robot_only {
+                read(tr, &last_return_key(serial, barcode)).await?
+            } else {
+                None
+            },
             home_identity,
             assignment: assignment.as_ref().map(TapeAssignment::to_json),
         }),
@@ -318,6 +402,9 @@ async fn resolve_return(
             Some(scope),
             "original_handoff_unavailable",
         )));
+    }
+    if layout_at(tr, serial).await?.is_some_and(|l| l.robot_only) {
+        return resolve_move_source(tr, ns, serial, barcode, request, logical_filter).await;
     }
     let original = intake::IntakeRequest {
         version: None,
@@ -422,7 +509,8 @@ async fn resolve(
                     .await?;
             }
             if found.is_none() {
-                found = resolve_storage(tr, *ns, serial, barcode, request, logical_filter).await?;
+                found =
+                    resolve_move_source(tr, *ns, serial, barcode, request, logical_filter).await?;
             }
             if let Some(item) = found {
                 matches.push(item);
@@ -644,6 +732,9 @@ impl AcceptedBatch {
             if let Some(source) = &original.resolution.source {
                 item["scope"] = json!(original.resolution.scope);
                 item["source"] = json!(source.placement.address);
+                if let Some((id, _)) = source.returning {
+                    item["handoff_generation"] = json!(id);
+                }
                 item["queue_deadline"] = json!(self.queue_deadline);
             }
             if let Some(task) = &original.resolution.inbound {
@@ -685,7 +776,11 @@ impl AcceptedBatch {
             }
             if result.state == BatchItemState::Succeeded
                 && prepared.request.location == "ieslot"
-                && original.resolution.source.is_some()
+                && original
+                    .resolution
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| s.returning.is_none())
             {
                 let scope = original
                     .resolution
@@ -697,8 +792,16 @@ impl AcceptedBatch {
                     .ok_or(CatalogError::Corrupt("成功的共享出库缺少原交接记录"))?;
                 item["handoff_generation"] = json!(saved.binding.operation);
                 item["handoff"] = json!(match saved.phase {
+                    SharedExportPhase::AwaitingPickup { .. }
+                        if original
+                            .resolution
+                            .source
+                            .as_ref()
+                            .is_some_and(|s| s.placement.robot_map.is_some()) =>
+                        "at_ie",
                     SharedExportPhase::AwaitingPickup { .. } => "awaiting_pickup",
                     SharedExportPhase::PickedUp { .. } => "picked_up",
+                    SharedExportPhase::Returning { .. } => "outcome_unconfirmed",
                     SharedExportPhase::Returned { .. } => "returned",
                     SharedExportPhase::NeedsReconciliation { .. } => "needs_reconciliation",
                     _ => return Err(CatalogError::Corrupt("成功的共享出库与原交接阶段不符")),
@@ -908,7 +1011,7 @@ async fn accept_item(
         return Err(CatalogError::Incomplete);
     };
     let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
-    let fresh = resolve_storage(
+    let fresh = resolve_move_source(
         tr,
         ns,
         serial,
@@ -920,7 +1023,10 @@ async fn accept_item(
     if fresh.as_ref().and_then(|item| item.source.as_ref()) != Some(source) {
         return Ok(BatchItemResult::reject("source_proof_stale"));
     }
-    if prepared.request.location == "homeslot" {
+    if source.returning.is_some() && prepared.request.location == "ieslot" {
+        return already_there(tr, ns, serial, source.placement.address, "already_at_ie").await;
+    }
+    if source.returning.is_none() && prepared.request.location == "homeslot" {
         return already_there(tr, ns, serial, source.placement.address, "already_home").await;
     }
     let queued = QueuedItem {

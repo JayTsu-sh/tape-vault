@@ -40,7 +40,7 @@ pub struct ElementAddressMap {
 }
 
 /// 单个 Element 的状态
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ElementStatus {
     /// Element 地址
     pub address: u16,

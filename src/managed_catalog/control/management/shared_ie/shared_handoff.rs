@@ -69,6 +69,11 @@ async fn assets(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<Asset
         let deposit = door::deposit_at(tr, serial, address).await?;
         let case = door::quarantine_case_at(tr, serial, address).await?;
         let claim = intake::waiting::snapshot(tr, ns, serial, address).await?;
+        if layout.robot_only && export.is_some() {
+            return Err(CatalogError::Invalid(
+                "纯机械共享 I/E 须先收回全部原交接再交还整库",
+            ));
+        }
         if export.as_ref().is_some_and(|r| {
             matches!(
                 r.phase,

@@ -11,7 +11,9 @@ pub(crate) struct QueuedExport {
     pub(crate) scope: MoveBatchScope,
     pub(crate) barcode: String,
     pub(crate) source_address: u16,
-    pub(crate) source_generation: [u8; 24],
+    pub(crate) source_generation: Option<[u8; 24]>,
+    pub(crate) robot_only: bool,
+    pub(crate) return_home: Option<u16>,
     pub(crate) targets: Vec<u16>,
 }
 
@@ -73,6 +75,10 @@ pub(crate) struct ExportDispatch {
     pool: Option<Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) cancel_requested: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) robot_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) returning: Option<Uuid>,
 }
 
 impl ExportDispatch {
@@ -202,7 +208,7 @@ async fn source_still_valid(
     if scope.library_serial != serial || source.namespace != ns {
         return Err(CatalogError::OwnerFenced);
     }
-    let fresh = resolve_storage(
+    let fresh = resolve_move_source(
         tr,
         ns,
         serial,
@@ -285,6 +291,8 @@ impl ManagedCatalog {
                 barcode: barcode.to_owned(),
                 source_address: source.placement.address,
                 source_generation: source.placement.generation,
+                robot_only: source.placement.robot_map.is_some(),
+                return_home: source.returning.map(|(_, home)| home),
                 targets: targets
                     .iter()
                     .filter(|(_, slot)| slot.permits(scope.logical_library))
@@ -362,7 +370,18 @@ impl ManagedCatalog {
                         history::require_home(&tr, serial, &binding).await?;
                         require_layout_slot(&tr, serial, &binding).await?;
                         if barcode != plan.barcode
-                            || plan.source.address != source.placement.address
+                            || source
+                                .placement
+                                .robot_map
+                                .as_ref()
+                                .is_some_and(|map| map != &plan.map)
+                            || match source.returning {
+                                Some((_, home)) => {
+                                    plan.source.address != home
+                                        || plan.destination.address != source.placement.address
+                                }
+                                None => plan.source.address != source.placement.address,
+                            }
                             || source.placement.claim != claim
                         {
                             return Err(CatalogError::OwnerFenced);
@@ -381,7 +400,12 @@ impl ManagedCatalog {
                             return Err(CatalogError::PoolBusy);
                         }
                         for resource in reservation_keys(serial, &binding) {
-                            if tr.get(&resource, false).await?.is_some() {
+                            if tr.get(&resource, false).await?.as_deref()
+                                != source
+                                    .returning
+                                    .as_ref()
+                                    .map(|(op, _)| op.as_bytes().as_slice())
+                            {
                                 return Err(CatalogError::PoolBusy);
                             }
                         }
@@ -398,11 +422,17 @@ impl ManagedCatalog {
                             scope: scope.clone(),
                             pool,
                             cancel_requested: false,
+                            robot_only: source.placement.robot_map.is_some(),
+                            returning: source.returning.map(|(id, _)| id),
                         };
                         tr.clear(&queued_key);
                         saved.items[pos].state = BatchItemState::Dispatching;
                         saved.items[pos].queue_order = None;
-                        saved.items[pos].target = Some(plan.destination.address);
+                        saved.items[pos].target = Some(if gate.returning.is_some() {
+                            plan.source.address
+                        } else {
+                            plan.destination.address
+                        });
                         write(&tr, &key, &saved)?;
                         write(&tr, &native_device::library_gate(ns, serial), &gate)?;
                         Ok(Some(gate))
@@ -441,27 +471,54 @@ impl ManagedCatalog {
                         let (key, mut saved, pos) = indexed(&tr, &gate.index).await?;
                         let (_, source, _) = fields(&saved, pos)?;
                         if !source_still_valid(&tr, ns, serial, &saved, pos).await?
-                            || observation.source_placement != Some(source.placement.generation)
+                            || gate.robot_only != source.placement.robot_map.is_some()
+                            || gate.returning != source.returning.map(|(op, _)| op)
                         {
                             return Err(CatalogError::Incomplete);
                         }
-                        let identity = observation
-                            .source_identity
-                            .filter(|id| !id.is_nil())
-                            .ok_or(CatalogError::Incomplete)?;
-                        history::check_identity(
-                            &tr,
-                            serial,
-                            &gate.binding.plan.barcode,
-                            identity,
-                            true,
-                        )
-                        .await?;
-                        reserve_export_at(&tr, serial, &gate.binding, observation).await?;
-                        if !begin_export_at(&tr, serial, &gate.binding, command, observation)
-                            .await?
+                        let (generation, identity) = if gate.returning.is_some() {
+                            (observation.target_placement, observation.target_identity)
+                        } else {
+                            (observation.source_placement, observation.source_identity)
+                        };
+                        if generation != source.placement.generation
+                            || !observation.confirms(&gate.binding, gate.returning.is_some())
                         {
-                            return Ok(false);
+                            return Err(CatalogError::Incomplete);
+                        }
+                        let barcode = &gate.binding.plan.barcode;
+                        if gate.robot_only {
+                            if identity != source.placement.identity {
+                                return Err(CatalogError::Incomplete);
+                            }
+                            history::check_robot_identity(&tr, serial, barcode, identity, true)
+                                .await?;
+                        } else {
+                            history::check_identity(
+                                &tr,
+                                serial,
+                                barcode,
+                                identity
+                                    .filter(|id| !id.is_nil())
+                                    .ok_or(CatalogError::Incomplete)?,
+                                true,
+                            )
+                            .await?;
+                        }
+                        if let Some(original) = gate.returning {
+                            // source_still_valid checked the original reservation in this transaction.
+                            let mut record = read_export(&tr, serial, original)
+                                .await?
+                                .ok_or(CatalogError::Incomplete)?;
+                            record.phase = SharedExportPhase::Returning { command };
+                            save_export(&tr, serial, &record)?;
+                        } else {
+                            reserve_export_at(&tr, serial, &gate.binding, observation).await?;
+                            if !begin_export_at(&tr, serial, &gate.binding, command, observation)
+                                .await?
+                            {
+                                return Ok(false);
+                            }
                         }
                         let mut next = gate.clone();
                         next.phase = DispatchPhase::Moving { command };
@@ -528,8 +585,47 @@ impl ManagedCatalog {
                         if dispatch_at(&tr, ns, serial).await?.as_ref() != Some(gate) {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        confirm_export_at(&tr, serial, &gate.binding, command, observation).await?;
-                        history::record(&tr, serial, &gate.binding).await?;
+                        if let Some(original) = gate.returning {
+                            let mut record = read_export(&tr, serial, original)
+                                .await?
+                                .ok_or(CatalogError::Incomplete)?;
+                            let plan = &gate.binding.plan;
+                            require_reservation(&tr, serial, &record.binding).await?;
+                            require_layout_slot(&tr, serial, &record.binding).await?;
+                            if !gate.robot_only
+                                || record.phase != (SharedExportPhase::Returning { command })
+                                || record.binding.namespace != ns
+                                || record.binding.logical_library != gate.binding.logical_library
+                                || record.binding.plan.barcode != plan.barcode
+                                || record.binding.plan.source != plan.source
+                                || record.binding.plan.destination != plan.destination
+                                || record.binding.plan.map != plan.map
+                                || record.media_identity != observation.source_identity
+                                || !observation.confirms(&gate.binding, false)
+                            {
+                                return Err(CatalogError::Incomplete);
+                            }
+                            history::check_robot_identity(
+                                &tr,
+                                serial,
+                                &plan.barcode,
+                                observation.source_identity,
+                                false,
+                            )
+                            .await?;
+                            for resource in reservation_keys(serial, &record.binding) {
+                                tr.clear(&resource);
+                            }
+                            record.phase = SharedExportPhase::Returned {
+                                operation: gate.name(),
+                            };
+                            save_export(&tr, serial, &record)?;
+                            write(&tr, &last_return_key(serial, &plan.barcode), &gate.name())?;
+                        } else {
+                            confirm_export_at(&tr, serial, &gate.binding, command, observation)
+                                .await?;
+                            history::record(&tr, serial, &gate.binding).await?;
+                        }
                         library_observations::commit_changer_inventory_at(
                             &tr, ns, serial, claim, inventory,
                         )
@@ -537,10 +633,15 @@ impl ManagedCatalog {
                         library_observations::write_element_placements_at(
                             &tr, ns, serial, inventory, placements,
                         );
+                        if gate.robot_only {
+                            saved.items[pos].state = BatchItemState::Succeeded;
+                            tr.clear(&native_device::library_gate(ns, serial));
+                            return write(&tr, &key, &saved);
+                        }
                         saved.items[pos].state = BatchItemState::Unlocking;
                         let mut next = gate.clone();
                         next.phase = DispatchPhase::Unlocking {
-                            token: observation.continuity,
+                            token: observation.continuity.ok_or(CatalogError::Incomplete)?,
                         };
                         write(&tr, &key, &saved)?;
                         write(&tr, &native_device::library_gate(ns, serial), &next)
@@ -557,12 +658,13 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         claim: DeviceClaim,
         gate: &ExportDispatch,
-        lock: IeLockState,
+        lock: Option<IeLockState>,
         reason: CleanupReason,
     ) -> Result<()> {
         let token = match lock {
-            IeLockState::Available => None,
-            IeLockState::Locked(token) => Some(token),
+            None if gate.robot_only => None,
+            Some(IeLockState::Available) => None,
+            Some(IeLockState::Locked(token)) => Some(token),
             _ => return Err(CatalogError::Incomplete),
         };
         if gate.phase != DispatchPhase::Locking {
@@ -579,6 +681,17 @@ impl ManagedCatalog {
                             return Err(CatalogError::OwnerFenced);
                         }
                         let (key, mut saved, pos) = indexed(&tr, &gate.index).await?;
+                        if gate.robot_only {
+                            saved.items[pos].state = if gate.cancel_requested {
+                                BatchItemState::Cancelled
+                            } else {
+                                BatchItemState::Rejected
+                            };
+                            saved.items[pos].reason =
+                                (!gate.cancel_requested).then(|| reason.code().into());
+                            tr.clear(&native_device::library_gate(ns, serial));
+                            return write(&tr, &key, &saved);
+                        }
                         let mut next = gate.clone();
                         next.phase = DispatchPhase::Cleaning { token, reason };
                         saved.items[pos].state = BatchItemState::Unlocking;

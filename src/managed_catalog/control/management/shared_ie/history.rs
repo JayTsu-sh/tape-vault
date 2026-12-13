@@ -66,6 +66,27 @@ pub(super) async fn check_identity(
     Ok(revision)
 }
 
+pub(super) async fn check_robot_identity(
+    tr: &Transaction,
+    serial: &str,
+    barcode: &str,
+    identity: Option<Uuid>,
+    bind: bool,
+) -> Result<()> {
+    if let Some(id) = identity.filter(|id| !id.is_nil()) {
+        check_identity(tr, serial, barcode, id, bind).await?;
+    } else if identity.is_some()
+        || tr
+            .get(&physical_key(serial, 0x01, barcode.as_bytes()), false)
+            .await?
+            .is_some()
+        || review::has_revision(tr, serial, barcode).await?
+    {
+        return Err(CatalogError::Incomplete);
+    }
+    Ok(())
+}
+
 fn coverage_key(serial: &str) -> Vec<u8> {
     physical_key(serial, b'F', &[])
 }

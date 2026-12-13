@@ -37,6 +37,13 @@ fn revision_key(serial: &str, barcode: &str) -> Vec<u8> {
     physical_key(serial, 0x07, barcode.as_bytes())
 }
 
+pub(super) async fn has_revision(tr: &Transaction, serial: &str, barcode: &str) -> Result<bool> {
+    Ok(tr
+        .get(&revision_key(serial, barcode), false)
+        .await?
+        .is_some())
+}
+
 fn dispute_key(identity: Uuid) -> Vec<u8> {
     [PREFIX, b"shared-ie/dispute/1/", identity.as_bytes()].concat()
 }

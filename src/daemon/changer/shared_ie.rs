@@ -44,30 +44,53 @@ impl Worker {
         for job in jobs {
             let source = snapshot.barcode(&job.barcode).ok().filter(|row| {
                 row.address == job.source_address
-                    && row.element_type == ElementType::Storage
                     && row.is_data_medium()
                     && Snapshot::enabled(row, true).is_ok()
-                    && active.device.storage_placement(row.address) == Some(job.source_generation)
             });
-            let target = if source.is_some() {
-                let mut found = None;
-                for &address in &job.targets {
-                    let row = snapshot.at(address)?;
-                    if row.element_type == ElementType::ImportExport
-                        && !row.full
-                        && Snapshot::enabled(row, true).is_ok()
-                        && row.export_enabled == Some(true)
+            // The durable plan always describes the reserved home and I/E pair.
+            let (source, target) = if let Some(home) = job.return_home {
+                let ie = source.filter(|row| {
+                    row.element_type == ElementType::ImportExport
                         && row.operator_inserted == Some(false)
-                        && active.device.ie_lock_state(address, job.operation())?
-                            == IeLockState::Available
-                    {
-                        found = Some(row);
-                        break;
-                    }
-                }
-                found
+                        && row.import_enabled == Some(true)
+                });
+                let storage = snapshot.at(home)?;
+                (
+                    Some(storage).filter(|row| {
+                        row.element_type == ElementType::Storage
+                            && !row.full
+                            && Snapshot::enabled(row, true).is_ok()
+                    }),
+                    ie,
+                )
             } else {
-                None
+                let source = source.filter(|row| {
+                    row.element_type == ElementType::Storage
+                        && active.device.storage_placement(row.address) == job.source_generation
+                });
+                let target = if source.is_some() {
+                    let mut found = None;
+                    for &address in &job.targets {
+                        let row = snapshot.at(address)?;
+                        if row.element_type == ElementType::ImportExport
+                            && !row.full
+                            && Snapshot::enabled(row, true).is_ok()
+                            && row.export_enabled == Some(true)
+                            && (!job.robot_only || row.import_enabled == Some(true))
+                            && row.operator_inserted == Some(false)
+                            && (job.robot_only
+                                || active.device.ie_lock_state(address, job.operation())?
+                                    == IeLockState::Available)
+                        {
+                            found = Some(row);
+                            break;
+                        }
+                    }
+                    found
+                } else {
+                    None
+                };
+                (source, target)
             };
             let mut plan = source
                 .zip(target)
@@ -117,6 +140,8 @@ impl Worker {
         let plan = &gate.binding.plan;
         let (source, target) = (plan.source.address, plan.destination.address);
         let operation = gate.name();
+        let returning = gate.returning.is_some();
+        let capture = || SharedIeObservation::capture_move(device, target, source, gate.robot_only);
         let _activity = permit.begin_device_activity(claim.round)?;
         reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
         match gate.phase {
@@ -131,9 +156,11 @@ impl Worker {
                         .await;
                 }
                 reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
-                device.acquire_ie_lock(target, operation, claim.reservation())?;
-                let before = SharedIeObservation::capture(device, target, source)?;
-                if !before.confirms(&gate.binding, false) {
+                if !gate.robot_only {
+                    device.acquire_ie_lock(target, operation, claim.reservation())?;
+                }
+                let before = capture()?;
+                if !before.confirms(&gate.binding, returning) {
                     return self
                         .clean_shared_export(active, gate, CleanupReason::OriginalSourceChanged)
                         .await;
@@ -174,24 +201,33 @@ impl Worker {
                     .map_err(catalog)
                 });
                 let mut robot = MediumChanger::new(&checked);
-                if robot.load_address_map()? != &plan.map || !before.confirms(&gate.binding, false)
+                if robot.load_address_map()? != &plan.map
+                    || !before.confirms(&gate.binding, returning)
+                    || gate.robot_only && !capture()?.confirms(&gate.binding, returning)
                 {
                     return Err(unavailable("共享出库原源、目标或站锁已变化"));
                 }
-                log::info!("机械手执行共享出库 {operation}，条码 {}", plan.barcode);
-                robot.move_medium_once(source, target)?;
+                let (from, to) = if returning {
+                    (target, source)
+                } else {
+                    (source, target)
+                };
+                log::info!("共享搬带 {operation}，条码 {}，{from} → {to}", plan.barcode);
+                robot.move_medium_once(from, to)?;
                 active.pending_inventory = None;
                 active.inventory_due = Instant::now();
             }
             DispatchPhase::Moving { .. } => {
-                if !matches!(
-                    device.ie_lock_state(target, operation)?,
-                    IeLockState::Locked(_)
-                ) {
+                if !gate.robot_only
+                    && !matches!(
+                        device.ie_lock_state(target, operation)?,
+                        IeLockState::Locked(_)
+                    )
+                {
                     return Ok(());
                 }
-                let arrived = SharedIeObservation::capture(device, target, source)?;
-                if !arrived.confirms(&gate.binding, true) {
+                let arrived = capture()?;
+                if !arrived.confirms(&gate.binding, !returning) {
                     return Ok(());
                 }
                 let snapshot = crate::daemon::executor::management::capture_changer(
@@ -201,6 +237,9 @@ impl Worker {
                     claim.node,
                     claim.round,
                 )?;
+                if gate.robot_only && !arrived.matches_inventory(&snapshot.map, &snapshot.rows) {
+                    return Ok(());
+                }
                 reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
                 control
                     .catalog
@@ -258,7 +297,11 @@ impl Worker {
     ) -> Result<()> {
         let claim = active.claim;
         let target = gate.binding.plan.destination.address;
-        let lock = active.device.ie_lock_state(target, gate.name())?;
+        let lock = if gate.robot_only {
+            None
+        } else {
+            Some(active.device.ie_lock_state(target, gate.name())?)
+        };
         reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
         self.control
             .catalog

@@ -81,7 +81,8 @@ async fn evidence_at(
     let gate = dispatch_at(tr, ns, serial)
         .await?
         .filter(|gate| {
-            gate.domain() == domain
+            !gate.robot_only
+                && gate.domain() == domain
                 && gate.name() == input.original_generation
                 && gate.phase
                     == (DispatchPhase::Moving {

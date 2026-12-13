@@ -199,6 +199,9 @@ async fn candidate(
     let layout = layout_at(tr, serial)
         .await?
         .ok_or(CatalogError::Incomplete)?;
+    if layout.robot_only {
+        return Err(CatalogError::Invalid("纯机械共享 I/E 仅允许原交接归槽"));
+    }
     if !layout
         .slots
         .get(&source)
@@ -635,7 +638,7 @@ impl ManagedCatalog {
                         let mut next = task.clone();
                         next.phase = IntakePhase::Moving {
                             command,
-                            lock: observation.continuity,
+                            lock: observation.continuity.ok_or(CatalogError::Incomplete)?,
                         };
                         library_observations::invalidate_element_placements(&tr, ns, serial);
                         save(&tr, &next)?;
@@ -717,7 +720,7 @@ impl ManagedCatalog {
                                     storage,
                                 },
                             ) => {
-                                if lock != observed.continuity
+                                if Some(lock) != observed.continuity
                                     || task.media_identity.is_none()
                                     || observed.source_identity != task.media_identity
                                     || !observed.confirms_intake(
