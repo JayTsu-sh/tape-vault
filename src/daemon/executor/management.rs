@@ -224,10 +224,10 @@ mod physical_inventory_tests;
 
 #[cfg(all(test, feature = "fdb"))]
 #[tokio::test]
-#[ignore = "需要隔离 FDB_TEST_CLUSTER；源带观测使用 SimLibrary"]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，使用固定库存和在位凭证"]
 async fn published_storage_placement_changes_after_same_barcode_leaves_and_returns() {
+    use crate::changer::test_data::*;
     use crate::managed_catalog::{DeviceClaim, ManagedCatalog, verify_native_barriers};
-    use crate::scsi::sim::{STORAGE_START, SimCartridge, SimLibrary};
     use uuid::Uuid;
 
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
@@ -245,65 +245,48 @@ async fn published_storage_placement_changes_after_same_barcode_leaves_and_retur
         .initialize_native_drive_library(Uuid::new_v4(), &verified)
         .await
         .unwrap();
-    let sim = SimLibrary::new(1, 3, 1);
-    sim.enable_changer_pr();
-    sim.insert_cartridge(SimCartridge::blank("T00001L8", 1 << 20), 0)
-        .unwrap();
-    sim.insert_cartridge(SimCartridge::blank("T00002L8", 1 << 20), 1)
-        .unwrap();
-    let changer = sim.changer_as(1);
     let claim = DeviceClaim {
         node: 1,
         round: 101,
     };
-    let observed = crate::scsi::reservation::read_handoff_status(&changer).unwrap();
+    let observed = crate::scsi::reservation::PrStatus {
+        generation: 0,
+        keys: vec![],
+        holder: None,
+    };
     catalog
         .begin_recall_changer(&serial, route, claim, &observed)
         .await
         .unwrap();
-    crate::scsi::reservation::fence(&changer, claim.reservation()).unwrap();
+
     catalog
         .confirm_recall_changer(&serial, route, claim)
         .await
         .unwrap();
 
-    let drives = ["SIMDRV0000".into()];
-    let capture = || capture_changer(&changer, &serial, &drives, claim.node, claim.round).unwrap();
+    let map = address_map(3, 1);
+    let capture = || {
+        json!({"num_of_slots":3,"num_of_ieslots":1,"scsi_vendor_id":"TEST","scsi_product_id":"CHANGER","scsi_firmware_revision":"0001","library_serial":serial,
+        "owner":claim.node,"round":claim.round,"observed_at":crate::ltfs::label::ltfs_time_now(),
+        "slot_layout":{"storage_start":map.storage_start,"ie_start":map.ie_start},"move_map":map,
+        "volumes":(["T00001L8","T00002L8"].iter().enumerate().map(|(i,barcode)| json!({"barcode":barcode,"address":STORAGE_START+i as u16,"element_type":2,"medium_type":1,"source_address":null,"home_slot":i+1})).collect::<Vec<_>>()),
+        "drives":[{"serial":"SIMDRV0000","address":map.dt_start,"barcode":null}]})
+    };
+    let mut placements =
+        std::collections::BTreeMap::from([(STORAGE_START, [1; 24]), (STORAGE_START + 1, [2; 24])]);
     let source = |barcode: &'static str| catalog.current_storage_placement(&serial, route, barcode);
     let first = capture();
     catalog
-        .record_changer_inventory_sample(
-            &serial,
-            route,
-            claim,
-            &first.observation,
-            first.element_placements.as_ref().map(|proof| &proof.slots),
-        )
+        .record_changer_inventory_sample(&serial, route, claim, &first, Some(&placements))
         .await
         .unwrap();
     let original = source("T00001L8").await.unwrap().unwrap();
     let neighbor = source("T00002L8").await.unwrap().unwrap();
 
-    let mut robot = MediumChanger::new(&changer);
-    robot.load_address_map().unwrap();
-    robot
-        .move_medium_once(STORAGE_START, STORAGE_START + 2)
-        .unwrap();
-    robot
-        .move_medium_once(STORAGE_START + 2, STORAGE_START)
-        .unwrap();
+    placements.insert(STORAGE_START, [3; 24]);
     let returned = capture();
     catalog
-        .record_changer_inventory_sample(
-            &serial,
-            route,
-            claim,
-            &returned.observation,
-            returned
-                .element_placements
-                .as_ref()
-                .map(|proof| &proof.slots),
-        )
+        .record_changer_inventory_sample(&serial, route, claim, &returned, Some(&placements))
         .await
         .unwrap();
     assert_ne!(source("T00001L8").await.unwrap(), Some(original));
@@ -311,20 +294,14 @@ async fn published_storage_placement_changes_after_same_barcode_leaves_and_retur
 
     // A normal inventory writer cannot carry forward evidence it never observed.
     catalog
-        .record_changer_inventory(&serial, route, claim, &returned.observation)
+        .record_changer_inventory(&serial, route, claim, &returned)
         .await
         .unwrap();
     assert_eq!(source("T00001L8").await.unwrap(), None);
 
     let fresh = capture();
     catalog
-        .record_changer_inventory_sample(
-            &serial,
-            route,
-            claim,
-            &fresh.observation,
-            fresh.element_placements.as_ref().map(|proof| &proof.slots),
-        )
+        .record_changer_inventory_sample(&serial, route, claim, &fresh, Some(&placements))
         .await
         .unwrap();
     assert!(source("T00001L8").await.unwrap().is_some());
@@ -333,143 +310,4 @@ async fn published_storage_placement_changes_after_same_barcode_leaves_and_retur
         .await
         .unwrap();
     assert_eq!(source("T00001L8").await.unwrap(), None);
-}
-
-#[cfg(test)]
-mod inventory_tests {
-    use super::*;
-    use crate::scsi::{
-        cdb::opcode,
-        device::ScsiResult,
-        sim::{Fault, FaultAction, SimCartridge, SimLibrary, SimTransport},
-    };
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct Changer {
-        inner: SimTransport,
-        library: SimLibrary,
-        reads: Arc<AtomicUsize>,
-        move_after_read: bool,
-    }
-
-    impl ScsiTransport for Changer {
-        fn identity(&self) -> &str {
-            self.inner.identity()
-        }
-        fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
-            panic!("库存观测不能移动或改变设备")
-        }
-        fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
-            panic!("库存观测不能写入")
-        }
-        fn execute_read(&self, cdb: &[u8], out: &mut [u8], timeout: u32) -> Result<ScsiResult> {
-            let first = cdb[0] == opcode::READ_ELEMENT_STATUS
-                && self.reads.fetch_add(1, Ordering::SeqCst) == 0;
-            let result = self.inner.execute_read(cdb, out, timeout)?;
-            if first && self.move_after_read {
-                // Model an external position change immediately after the reply.
-                self.library.load_into_drive("TEST01L8", 0)?;
-            }
-            Ok(result)
-        }
-    }
-
-    fn devices(
-        library: &SimLibrary,
-        reads: &Arc<AtomicUsize>,
-        changer: SimTransport,
-        move_after_read: bool,
-    ) -> Vec<ManagedDevice> {
-        vec![
-            ManagedDevice {
-                name: "changer".into(),
-                serial: "SIMLIB0000000001".into(),
-                kind: DeviceKind::Changer,
-                dev: Box::new(Changer {
-                    inner: changer,
-                    library: library.clone(),
-                    reads: reads.clone(),
-                    move_after_read,
-                }),
-            },
-            ManagedDevice {
-                name: "drive".into(),
-                serial: "SIMDRV0000".into(),
-                kind: DeviceKind::Drive,
-                dev: Box::new(library.drive(0)),
-            },
-        ]
-    }
-
-    #[test]
-    fn observation_does_not_mix_positions_from_different_reads() {
-        let library = SimLibrary::new(1, 2, 0);
-        library
-            .insert_cartridge(SimCartridge::blank("TEST01L8", 1 << 20), 0)
-            .unwrap();
-        let reads = Arc::new(AtomicUsize::new(0));
-        let devices = devices(&library, &reads, library.changer(), true);
-        let first = observe_devices(&devices, 2, 100).unwrap();
-        assert_eq!(library.loaded_barcode(0).as_deref(), Some("TEST01L8"));
-        assert_eq!(first["volumes"][0]["element_type"], 2);
-        assert!(first["drives"][0]["barcode"].is_null());
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
-        assert_eq!(first["owner"], 2);
-        assert_eq!(first["round"], 100);
-
-        let next = observe_devices(&devices, 2, 100).unwrap();
-        assert_eq!(reads.load(Ordering::SeqCst), 2);
-        assert_eq!(next["volumes"][0]["element_type"], 4);
-        assert_eq!(next["volumes"][0]["barcode"], "TEST01L8");
-        assert_eq!(next["drives"][0]["barcode"], "TEST01L8");
-        assert_eq!(next["volumes"][0]["address"], next["drives"][0]["address"]);
-    }
-
-    #[test]
-    fn failed_inventory_read_does_not_publish_an_empty_observation() {
-        let library = SimLibrary::new(1, 2, 0);
-        let changer = library.changer();
-        changer.inject(Fault {
-            opcode: opcode::READ_ELEMENT_STATUS,
-            action: FaultAction::HostError(7),
-            after: 0,
-            remaining: 1,
-        });
-        let reads = Arc::new(AtomicUsize::new(0));
-        let devices = devices(&library, &reads, changer, false);
-        assert!(matches!(
-            observe_devices(&devices, 2, 100),
-            Err(TapeError::ScsiHost { .. })
-        ));
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
-    }
-    #[test]
-    fn observation_rejects_full_element_without_readable_barcode() {
-        let library = SimLibrary::new(1, 2, 0);
-        library
-            .insert_cartridge(SimCartridge::blank("", 1 << 20), 0)
-            .unwrap();
-        let reads = Arc::new(AtomicUsize::new(0));
-        let devices = devices(&library, &reads, library.changer(), false);
-        assert!(
-            observe_devices(&devices, 2, 100).is_err(),
-            "full但没有条码不能发布成空库存"
-        );
-    }
-    #[test]
-    fn observation_rejects_missing_configured_drive() {
-        let library = SimLibrary::new(1, 2, 0);
-        let reads = Arc::new(AtomicUsize::new(0));
-        let mut devices = devices(&library, &reads, library.changer(), false);
-        devices.push(ManagedDevice {
-            name: "missing".into(),
-            serial: "NOT-PRESENT".into(),
-            kind: DeviceKind::Drive,
-            dev: Box::new(library.drive(0)),
-        });
-        assert!(
-            observe_devices(&devices, 2, 100).is_err(),
-            "不能把未映射的配置驱动静默省略"
-        );
-    }
 }

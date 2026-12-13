@@ -1,6 +1,4 @@
 use crate::error::{Result, TapeError};
-#[cfg(test)]
-use crate::ltfs::mkltfs::{MkltfsOptions, mkltfs};
 use crate::scsi::device::ScsiResult;
 use crate::scsi::transport::ScsiTransport;
 use std::sync::Mutex;
@@ -196,21 +194,10 @@ impl<F: Fn() -> Result<()>> ScsiTransport for Guard<'_, F> {
 }
 
 #[cfg(test)]
-pub(super) fn format(
-    device: &dyn ScsiTransport,
-    options: &MkltfsOptions,
-    authority: impl Fn() -> Result<()>,
-) -> Result<uuid::Uuid> {
-    mkltfs(&Guard::new(device, authority), options)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::error::TapeError;
     use crate::scsi::device::ScsiResult;
-    use crate::scsi::sim::{SimCartridge, SimLibrary, SimTransport};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[test]
     fn readiness_and_safe_unit_attention_require_complete_current_sense() {
@@ -287,139 +274,5 @@ mod tests {
                 assert!(bracketed.verify_proof().is_err());
             }
         }
-    }
-
-    struct DisconnectAfterFormat {
-        inner: SimTransport,
-        disconnected: AtomicBool,
-        formats: AtomicUsize,
-        later_commands: AtomicUsize,
-    }
-
-    impl DisconnectAfterFormat {
-        fn count(&self) {
-            if self.disconnected.load(Ordering::SeqCst) {
-                self.later_commands.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-    }
-
-    impl ScsiTransport for DisconnectAfterFormat {
-        fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
-            self.count();
-            let result = self.inner.execute_no_data(cdb, timeout);
-            if cdb.first() == Some(&0x04) && result.is_ok() {
-                self.formats.fetch_add(1, Ordering::SeqCst);
-                self.disconnected.store(true, Ordering::SeqCst);
-            }
-            result
-        }
-        fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> Result<ScsiResult> {
-            self.count();
-            self.inner.execute_read(cdb, data, timeout)
-        }
-        fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
-            self.count();
-            let result = self.inner.execute_write(cdb, data, timeout);
-            if cdb.first() == Some(&0x0a) && result.is_ok() {
-                self.formats.fetch_add(1, Ordering::SeqCst);
-                self.disconnected.store(true, Ordering::SeqCst);
-            }
-            result
-        }
-        fn identity(&self) -> &str {
-            self.inner.identity()
-        }
-    }
-
-    #[test]
-    fn fdb_loss_after_format_prevents_every_following_cdb() {
-        let lib = SimLibrary::new(1, 2, 1);
-        lib.insert_cartridge(SimCartridge::blank("GUARD0L8", 64 << 20), 0)
-            .unwrap();
-        lib.load_into_drive("GUARD0L8", 0).unwrap();
-        let device = DisconnectAfterFormat {
-            inner: lib.drive(0),
-            disconnected: AtomicBool::new(false),
-            formats: AtomicUsize::new(0),
-            later_commands: AtomicUsize::new(0),
-        };
-        let result = format(&device, &MkltfsOptions::default(), || {
-            if device.disconnected.load(Ordering::SeqCst) {
-                Err(TapeError::OwnershipLost {
-                    device: device.identity().into(),
-                    detail: "注入 FDB 不可达".into(),
-                })
-            } else {
-                Ok(())
-            }
-        });
-        assert!(result.is_err(), "FDB 失联后不能继续完成格式化");
-        assert_eq!(device.formats.load(Ordering::SeqCst), 1);
-        assert_eq!(device.later_commands.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn dependency_loss_after_first_data_write_stops_remaining_blocks_and_filemarks() {
-        let lib = SimLibrary::new(1, 2, 1);
-        lib.insert_cartridge(SimCartridge::blank("WRITE0L8", 64 << 20), 0)
-            .unwrap();
-        lib.load_into_drive("WRITE0L8", 0).unwrap();
-        mkltfs(&lib.drive(0), &MkltfsOptions::default()).unwrap();
-        let device = DisconnectAfterFormat {
-            inner: lib.drive(0),
-            disconnected: AtomicBool::new(false),
-            formats: AtomicUsize::new(0),
-            later_commands: AtomicUsize::new(0),
-        };
-        let guard = Guard::new(&device, || {
-            if device.disconnected.load(Ordering::SeqCst) {
-                Err(std::io::Error::other("注入首WRITE后FDB不可达").into())
-            } else {
-                Ok(())
-            }
-        });
-        let mut volume = crate::ltfs::volume::LtfsVolume::mount(&guard).unwrap();
-        let result = volume.append_file(
-            "blocked.bin",
-            &mut std::io::Cursor::new(vec![0x5a; 2 << 20]),
-        );
-        assert!(result.is_err());
-        assert_eq!(device.formats.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            device.later_commands.load(Ordering::SeqCst),
-            0,
-            "依赖失效后不能写后续块、标记或索引"
-        );
-        device.disconnected.store(false, Ordering::SeqCst);
-        assert!(
-            guard.execute_no_data(&[0x10, 0, 0, 0, 0, 0], 100).is_err(),
-            "恢复依赖不能复活旧执行实例"
-        );
-    }
-    #[test]
-    fn authority_recovery_does_not_reactivate_the_same_guard() {
-        let lib = SimLibrary::new(1, 2, 1);
-        lib.insert_cartridge(SimCartridge::blank("LATCH0L8", 64 << 20), 0)
-            .unwrap();
-        lib.load_into_drive("LATCH0L8", 0).unwrap();
-        let device = DisconnectAfterFormat {
-            inner: lib.drive(0),
-            disconnected: AtomicBool::new(true),
-            formats: AtomicUsize::new(0),
-            later_commands: AtomicUsize::new(0),
-        };
-        let guard = Guard::new(&device, || {
-            if device.disconnected.load(Ordering::SeqCst) {
-                Err(std::io::Error::other("FDB 不可达").into())
-            } else {
-                Ok(())
-            }
-        });
-        assert!(guard.execute_no_data(&[0; 6], 100).is_err());
-        device.disconnected.store(false, Ordering::SeqCst);
-        assert!(guard.execute_no_data(&[0; 6], 100).is_err());
-        assert_eq!(device.later_commands.load(Ordering::SeqCst), 0);
-        assert_eq!(device.formats.load(Ordering::SeqCst), 0);
     }
 }

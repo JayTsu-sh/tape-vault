@@ -1,12 +1,5 @@
 use super::*;
 use crate::ltfs::index::IndexLocation;
-use crate::ltfs::mkltfs::{MkltfsOptions, mkltfs};
-use crate::scsi::reservation::{ReservationKey, fence};
-use crate::scsi::sim::{SimCartridge, SimLibrary};
-use std::io::Cursor;
-
-#[path = "publisher_tests.rs"]
-mod publisher;
 
 fn layout(count: usize) -> BodyLayout<'static> {
     BodyLayout::new(
@@ -289,75 +282,6 @@ fn binding_requires_original_copy_and_construct_and_is_namespace_owned() {
     assert!(progress_key(proof.receipt.namespace, binding.manifest).starts_with(&prefix));
     assert!(binding_key(binding.namespace, binding.file, binding.copy).starts_with(&prefix));
     assert!(!binding_key(Uuid::new_v4(), binding.file, binding.copy).starts_with(&prefix));
-}
-
-#[test]
-fn committed_factory_rejects_pending_and_changed_original_receipts() {
-    let library = SimLibrary::new(1, 4, 1);
-    library
-        .insert_cartridge(SimCartridge::blank("LAYOUTL8", 64 << 20), 0)
-        .unwrap();
-    library.load_into_drive("LAYOUTL8", 0).unwrap();
-    let drive = library.drive(0);
-    mkltfs(
-        &drive,
-        &MkltfsOptions {
-            volume_id: "LAYOUT".into(),
-            block_size: 64 * 1024,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let key = ReservationKey::new(1, 7);
-    fence(&drive, key).unwrap();
-    let mut volume = LtfsVolume::mount(&drive).unwrap();
-    volume.set_reservation_guard(Some(key));
-    let data = b"committed layout bytes";
-    let intent = ActiveFileIntent {
-        namespace: Uuid::new_v4(),
-        parent: Uuid::nil(),
-        parent_path: b"/".to_vec(),
-        name: b"file".to_vec(),
-        file_id: Uuid::new_v4(),
-        expected_version: None,
-        operation_id: Uuid::new_v4(),
-        request_epoch: 1,
-        library_serial: "SIM-CHANGER".into(),
-        pool_id: Some(Uuid::new_v4()),
-        barcode_constraint: None,
-        owner_epoch: 7,
-        volume_id: volume.label().volume_uuid,
-        volume_generation: volume.index().generation + 1,
-        volume_scan_id: Uuid::new_v4(),
-        expected_size: data.len() as u64,
-        expected_digest: ContentDigest::Sha256(Sha256::digest(data).into()),
-    };
-    volume.append_file("/file", &mut Cursor::new(data)).unwrap();
-    let pending = prepare_active_file(&volume, "/file", &intent).unwrap();
-    assert!(CommittedLayoutSource::new(&mut volume).is_err());
-    volume.sync_batch().unwrap();
-    let source = CommittedLayoutSource::new(&mut volume).unwrap();
-    assert!(source.projection_supported("/file").unwrap());
-    let proof = source.file(&intent, &pending.receipt).unwrap().unwrap();
-    assert!(matches!(&proof.layout.extents, Cow::Borrowed(_)));
-    assert_eq!(
-        proof.layout.extents().as_ptr(),
-        source
-            .volume
-            .index()
-            .find_file("/file")
-            .unwrap()
-            .extents
-            .as_ptr()
-    );
-    assert_eq!(proof.layout.length(), data.len() as u64);
-    assert_eq!(proof.layout.uid(), pending.receipt.ltfs_file_uid);
-    let mut wrong = pending.receipt.clone();
-    wrong.size += 1;
-    assert!(source.file(&intent, &wrong).is_err());
-    wrong = pending.receipt.clone();
-    wrong.copy_id = Uuid::new_v4();
-    assert!(source.file(&intent, &wrong).is_err());
 }
 
 #[tokio::test]

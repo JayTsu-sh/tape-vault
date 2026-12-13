@@ -222,24 +222,20 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::changer::commands::MediumChanger;
-    use crate::scsi::sim::{SimCartridge, SimLibrary};
+    use crate::changer::test_data::*;
     use serde_json::json;
     use uuid::Uuid;
 
-    #[test]
-    fn move_planning_rejects_duplicate_media_and_unproven_ie_directions() {
-        let library = SimLibrary::new(1, 2, 2);
-        library
-            .insert_cartridge(SimCartridge::blank("TEST01L8", 1 << 20), 0)
-            .unwrap();
-        let device = library.changer();
-        let mut changer = MediumChanger::new(&device);
-        let map = changer.load_address_map().unwrap().clone();
-        let mut snapshot = Snapshot {
+    fn export_inputs() -> (Snapshot, ManagementRequest) {
+        let map = address_map(2, 2);
+        let snapshot = Snapshot {
             element_placements: None,
             map,
-            rows: changer.read_all_status().unwrap(),
+            rows: vec![
+                element(ElementType::Storage, STORAGE_START, Some("TEST01L8")),
+                element(ElementType::ImportExport, IE_START, None),
+                element(ElementType::ImportExport, IE_START + 1, None),
+            ],
             observation: json!({"observed_at":crate::ltfs::label::ltfs_time_now()}),
         };
         let request = ManagementRequest::parse(json!({"version":1,"library":"SIMLIB",
@@ -247,6 +243,41 @@ mod tests {
                 "kind":"media-move","barcode":"TEST01L8","destination":"ieslot", "pool":null,
                 "volume":null,"revision":null}}))
         .unwrap();
+        (snapshot, request)
+    }
+
+    #[test]
+    fn drive_export_requires_home_and_native_moves_cannot_take_shared_slots() {
+        let (mut inventory, request) = export_inputs();
+        assert!(
+            inventory
+                .plan(&request, None, None, &[IE_START, IE_START + 1])
+                .is_err()
+        );
+        inventory.rows[0] = element(ElementType::DataTransfer, 1, Some("TEST01L8"));
+        inventory.rows[0].source_address = Some(STORAGE_START);
+        let err = inventory.plan(&request, None, None, &[]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(crate::library::DRIVE_EXPORT_REQUIRES_HOME)
+        );
+    }
+
+    #[test]
+    fn reconciliation_keeps_original_target_on_busy_or_changed_inventory() {
+        let (mut inventory, request) = export_inputs();
+        let plan = inventory.plan(&request, None, None, &[]).unwrap();
+        assert!(!inventory.reconcile(&plan).unwrap());
+        inventory.rows[1] = element(ElementType::ImportExport, IE_START, Some("OTHERL8"));
+        assert!(inventory.reconcile(&plan).is_err());
+        inventory.rows[1] = element(ElementType::ImportExport, IE_START, None);
+        inventory.map.ie_start += 1;
+        assert!(inventory.reconcile(&plan).is_err());
+    }
+
+    #[test]
+    fn move_planning_rejects_duplicate_media_and_unproven_ie_directions() {
+        let (mut snapshot, request) = export_inputs();
         let plan = snapshot.plan(&request, None, None, &[]).unwrap();
         let other_ie = plan.destination.address + 1;
         let other = snapshot
@@ -280,10 +311,12 @@ mod tests {
         );
         assert!(snapshot.require_move_capabilities(&plan).is_err());
 
-        changer
-            .move_medium(plan.source.address, plan.destination.address)
-            .unwrap();
-        snapshot.rows = changer.read_all_status().unwrap();
+        snapshot.rows = vec![
+            element(ElementType::Storage, STORAGE_START, None),
+            element(ElementType::ImportExport, IE_START, Some("TEST01L8")),
+            element(ElementType::ImportExport, IE_START + 1, None),
+        ];
+        assert!(snapshot.reconcile(&plan).unwrap());
         let mut return_request = request.value().clone();
         return_request["change"]["destination"] = json!("homeslot");
         let return_request = ManagementRequest::parse(return_request).unwrap();

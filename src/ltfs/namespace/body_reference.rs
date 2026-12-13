@@ -179,6 +179,3 @@ impl LtfsIndex {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests;

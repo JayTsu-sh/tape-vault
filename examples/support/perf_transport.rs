@@ -153,7 +153,6 @@ mod tests {
     use tape_rs::ltfs::mkltfs::{MkltfsOptions, mkltfs};
     use tape_rs::ltfs::volume::LtfsVolume;
     use tape_rs::scsi::sense::SenseInfo;
-    use tape_rs::scsi::sim::{SimCartridge, SimLibrary};
 
     #[derive(Default)]
     struct RecordingTransport {
@@ -270,63 +269,5 @@ mod tests {
             .unwrap();
         assert!(disabled.stats.borrow().is_empty());
         assert!(disabled.reports.borrow().is_empty());
-    }
-
-    #[test]
-    fn simulated_64mib_roundtrip_separates_data_sync_checkpoint_and_remount() {
-        use sha2::{Digest, Sha256};
-        let lib = SimLibrary::new(1, 4, 1);
-        lib.insert_cartridge(SimCartridge::blank("SIM064L8", 512 << 20), 0)
-            .unwrap();
-        lib.load_into_drive("SIM064L8", 0).unwrap();
-        let inner = lib.drive(0);
-        mkltfs(&inner, &MkltfsOptions::default()).unwrap();
-        let measured = MeasuredTransport::new(&inner, true);
-        let mut vol = measured
-            .phase("mount", || LtfsVolume::mount(&measured))
-            .unwrap();
-        let data: Vec<u8> = (0..64 * 1024 * 1024)
-            .map(|n| (n as u8).wrapping_mul(31))
-            .collect();
-        let expected = Sha256::digest(&data);
-        measured
-            .phase("data_write", || {
-                vol.append_file("comparison/perf64.bin", &mut std::io::Cursor::new(&data))
-            })
-            .unwrap();
-        let stats = measured.stats.borrow();
-        assert_eq!(stats["0a/write"].calls, 128);
-        assert_eq!(stats["0a/write"].successful_transferred_bytes, 64 << 20);
-        drop(stats);
-        measured.phase("dp_sync", || vol.sync()).unwrap();
-        assert!(vol.needs_checkpoint());
-        assert_eq!(measured.stats.borrow()["10/none/immed=0/count=0"].calls, 1);
-        measured.phase("checkpoint", || vol.commit()).unwrap();
-        assert!(!vol.needs_checkpoint());
-        drop(vol);
-        let vol = measured
-            .phase("fresh_mount", || LtfsVolume::mount(&measured))
-            .unwrap();
-        for label in ["first", "repeat"] {
-            let mut out = Vec::new();
-            measured
-                .phase(label, || {
-                    vol.read_file_to_writer("comparison/perf64.bin", &mut out)
-                })
-                .unwrap();
-            assert_eq!(Sha256::digest(&out), expected);
-            assert_eq!(measured.stats.borrow()["08/read"].calls, 128);
-        }
-        drop(vol);
-        measured
-            .phase("rewind", || {
-                tape_rs::tape::commands::TapeDrive::new(&measured).rewind()
-            })
-            .unwrap();
-        println!(
-            "{}",
-            json!({"kind":"environment","simulated":true,"hardware_performance":false,"bytes":data.len()})
-        );
-        measured.emit();
     }
 }

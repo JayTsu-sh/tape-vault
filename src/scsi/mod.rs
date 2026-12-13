@@ -5,5 +5,4 @@ pub mod inquiry;
 pub mod reservation;
 pub mod sense;
 pub mod sg_io;
-pub mod sim;
 pub mod transport;

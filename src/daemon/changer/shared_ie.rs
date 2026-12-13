@@ -72,12 +72,7 @@ impl Worker {
                     let mut found = None;
                     for &address in &job.targets {
                         let row = snapshot.at(address)?;
-                        if row.element_type == ElementType::ImportExport
-                            && !row.full
-                            && Snapshot::enabled(row, true).is_ok()
-                            && row.export_enabled == Some(true)
-                            && (!job.robot_only || row.import_enabled == Some(true))
-                            && row.operator_inserted == Some(false)
+                        if export_candidate(row, job.robot_only)
                             && (job.robot_only
                                 || active.device.ie_lock_state(address, job.operation())?
                                     == IeLockState::Available)
@@ -308,5 +303,53 @@ impl Worker {
             .begin_shared_export_cleanup(self.control.route, claim, gate, lock, reason)
             .await
             .map_err(catalog)
+    }
+}
+
+fn export_candidate(row: &ElementStatus, robot_only: bool) -> bool {
+    row.element_type == ElementType::ImportExport
+        && !row.full
+        && Snapshot::enabled(row, true).is_ok()
+        && row.export_enabled == Some(true)
+        && (!robot_only || row.import_enabled == Some(true))
+        && row.operator_inserted == Some(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::changer::test_data::{IE_START, element};
+    #[test]
+    fn mechanical_export_must_also_allow_return() {
+        let mut slot = element(ElementType::ImportExport, IE_START, None);
+        assert!(export_candidate(&slot, true));
+        for direction in [None, Some(false)] {
+            slot.import_enabled = direction;
+            assert!(export_candidate(&slot, false));
+            assert!(!export_candidate(&slot, true));
+        }
+    }
+
+    #[test]
+    fn export_rejects_occupied_disabled_and_unverified_slots() {
+        let invalid: [fn(&mut ElementStatus); 10] = [
+            |e| e.full = true,
+            |e| e.disabled = true,
+            |e| e.exception = true,
+            |e| e.accessible = None,
+            |e| e.accessible = Some(false),
+            |e| e.export_enabled = None,
+            |e| e.export_enabled = Some(false),
+            |e| e.operator_inserted = None,
+            |e| e.operator_inserted = Some(true),
+            |e| e.element_type = ElementType::Storage,
+        ];
+        for change in invalid {
+            let mut slot = element(ElementType::ImportExport, IE_START, None);
+            change(&mut slot);
+            for robot_only in [true, false] {
+                assert!(!export_candidate(&slot, robot_only), "{slot:?}");
+            }
+        }
     }
 }

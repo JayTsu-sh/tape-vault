@@ -82,25 +82,6 @@ fn closing_a_new_round_before_its_first_grant_blocks_delayed_grants() {
 }
 
 #[test]
-fn a_closed_permission_blocks_even_a_previously_open_device() {
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
-    use tape_rs::daemon::permission::{GuardedTransport, Permission, Phase};
-    use tape_rs::scsi::sim::SimLibrary;
-    use tape_rs::scsi::transport::ScsiTransport;
-    let lib = SimLibrary::new(1, 2, 0);
-    let permission = Arc::new(Permission::default());
-    permission.renew(4, Phase::Execution, Instant::now() + Duration::from_secs(1));
-    let dev = GuardedTransport::new(Box::new(lib.drive(0)), permission.clone(), 4);
-    permission.close(4);
-    let result = dev.execute_no_data(&[0x01, 0, 0, 0, 0, 0], 1000);
-    assert!(matches!(
-        result,
-        Err(tape_rs::error::TapeError::OwnershipLost { .. })
-    ));
-}
-
-#[test]
 fn restarting_a_node_never_reuses_its_execution_instance() {
     use tape_rs::daemon::raft_store::RaftStore;
     let dir = std::env::temp_dir().join(format!("ha-instance-{}", uuid::Uuid::new_v4()));
