@@ -5,13 +5,13 @@
 ```bash
 ltfsctl -e NODE:7411 --library SERIAL tape move BARCODE -L homeslot --request move-home.json
 ltfsctl -e NODE:7411 --library SERIAL tape move BARCODE -L ieslot --async --request move-ie.json
-ltfsctl -e NODE:7411 --library SERIAL task show --request move-home.json
-ltfsctl -e NODE:7411 --library SERIAL task cancel --request move-home.json
+ltfsctl -e NODE:7411 --library SERIAL task show TASK_ID
+ltfsctl -e NODE:7411 --library SERIAL task cancel TASK_ID
 ```
 
 可选全局 `--pool NAME_OR_UUID` 校验磁带当前归属。未分配磁带不能指定池。首次提交前查询当前归属，将池 UUID、卷 UUID 和修订号固定在原请求；尚未绑定卷身份的已分配带不接受准备。使用 `tape move --request FILE` 重试原任务。请求文件以独占创建、0600、文件和父目录 fsync 持久保存，任务状态保存在 FDB。
 
-CLI 默认等待终态，所有任务成功才返回 0。`--async` 在持久受理后返回各任务号。等待最多 15 分钟，超时输出 `wait_timeout`、最后取得的回执及原请求文件，可继续用 `task show` 查询。等待超时不会取消任务。
+CLI 默认等待终态，所有任务成功才返回 0。`--async` 在持久受理后返回各任务号。等待最多 15 分钟，超时输出 `wait_timeout`、最后取得的回执及原请求文件，用回执中的完整 `task_id` 替换 `TASK_ID`，即可用 `task show` 查询。等待超时不会取消任务。
 
 出库从存储槽发起，已分池磁带须先离线。磁带仍在驱动器时，先单独执行 `homeslot` 并确认成功，再提交 `ieslot`。已受理的旧式驱动器直出沿用原任务核对结果。设备报告的 I/E 方向位用于选槽和发令前复核。共享 I/E 槽的交接互锁及显式入库见[目标设计](shared-ie-media-move.md)。
 
