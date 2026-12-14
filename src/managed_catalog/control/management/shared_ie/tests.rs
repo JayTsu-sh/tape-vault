@@ -581,7 +581,7 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
     let sample = || {
         let rows = changer.read_all_status().unwrap();
         let volumes: Vec<_> = rows.iter().filter(|row| row.full).map(|row| json!({
-            "barcode":row.volume_tag,"address":row.address,"element_type":row.element_type as u8,
+            "barcode":row.volume_tag,"address":row.address,"element_type":row.element_type as u8,"media_identity":device.element_media_identity(row.address),
             "medium_type":row.medium_type,"source_address":row.source_address,"home_slot":null,
         })).collect();
         json!({"num_of_slots":2,"num_of_ieslots":2,"scsi_vendor_id":"SIM",
@@ -601,6 +601,23 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
             .is_err()
     );
     let placements = BTreeMap::from([(IE_START, device.ie_slot_generation(IE_START).unwrap())]);
+    let mut changed = sample();
+    changed["volumes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["address"] == IE_START)
+        .unwrap()["media_identity"] = json!(Uuid::new_v4());
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &changed, Some(&placements))
+        .await
+        .unwrap();
+    assert!(
+        catalog
+            .restore_ie_pickup(domain, &serial, route, first.principal, case, &restored)
+            .await
+            .is_err()
+    );
     catalog
         .record_changer_inventory_sample(&serial, route, claim, &sample(), Some(&placements))
         .await
@@ -675,10 +692,19 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
     let empty = device.ie_slot_generation(IE_START).unwrap();
     // All variants start from the very same issued pickup and are rolled
     // back. Only the exact, complete event sequence is committed below.
-    for fault in ["identity", "barcode", "incomplete", "multiple"] {
+    for fault in [
+        "identity",
+        "barcode",
+        "incomplete",
+        "multiple",
+        "missing_identity",
+        "missing_generation",
+    ] {
         let mut changed = cycle.clone();
         let mut task = issued.clone();
         match fault {
+            "missing_identity" => changed.changes[0].media_identity = None,
+            "missing_generation" => (),
             "identity" => changed.changes[0].media_identity = Some(Uuid::new_v4()),
             "barcode" => changed.changes[0].barcode = "OTHER1L8".into(),
             "incomplete" => changed.evidence_complete = false,
@@ -690,7 +716,7 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
             &mut task,
             &changed,
             &[IE_START + 1],
-            Some((empty, None)),
+            (fault != "missing_generation").then_some((empty, None, None)),
         )
         .await
         .unwrap();
@@ -718,7 +744,7 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
             &issued,
             &cycle,
             &[IE_START + 1],
-            Some((empty, None)),
+            Some((empty, None, None)),
         )
         .await
         .unwrap();
@@ -859,7 +885,7 @@ async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
     let sample = json!({"num_of_slots":1,"num_of_ieslots":1,"scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001","library_serial":serial,
             "owner":claim.node,"round":claim.round,"observed_at":history_plan.captured_at,
             "slot_layout":{"storage_start":STORAGE_START,"ie_start":IE_START},"move_map":map,
-            "volumes":[{"barcode":"DIRECTL8","address":IE_START,"element_type":3,"medium_type":1,"source_address":null,"home_slot":null}],"drives":[{"serial":"SIMDRV0000","address":map.dt_start,"barcode":null}]});
+            "volumes":[{"barcode":"DIRECTL8","media_identity":device.element_media_identity(IE_START),"address":IE_START,"element_type":3,"medium_type":1,"source_address":null,"home_slot":null}],"drives":[{"serial":"SIMDRV0000","address":map.dt_start,"barcode":null}]});
     catalog
         .record_changer_inventory_sample(
             &serial,
@@ -1367,7 +1393,7 @@ async fn automatic_ie_discovery_is_atomic_and_skips_ineligible_deposit_slots() {
             &issued,
             &cycle,
             &[IE_START],
-            Some(([3; 24], None)),
+            Some(([3; 24], None, None)),
         )
         .await
         .unwrap();
@@ -1590,6 +1616,12 @@ impl ManagedCatalog {
 }
 
 impl ManagedCatalog {
+    pub(crate) async fn invalidate_shared_sample_fixture(&self, ns: Uuid, serial: &str) {
+        let tr = self.db.create_trx().unwrap();
+        library_observations::invalidate_element_placements(&tr, ns, serial);
+        tr.commit().await.unwrap();
+    }
+
     pub(crate) async fn two_slot_pickup_fixture(
         &self,
         sim: &SimLibrary,

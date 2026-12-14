@@ -509,7 +509,7 @@ pub(super) async fn isolate_cycle(
     task: &mut DoorTask,
     cycle: &IeDoorCycle,
     conflicts: &[u16],
-    target: Option<([u8; 24], Option<&str>)>,
+    target: Option<([u8; 24], Option<&str>, Option<Uuid>)>,
 ) -> Result<&'static str> {
     let serial = &task.scope.library_serial;
     let mut result = if conflicts.is_empty() {
@@ -562,9 +562,15 @@ pub(super) async fn isolate_cycle(
             {
                 task.conflicting_removal_identity = Some(actual);
                 result = "pickup_identity_mismatch";
-            } else if let Some((placement, current)) = target {
+            } else if let Some((placement, current, observed)) = target {
                 match (changes.next(), current) {
-                    (None, None) => {
+                    (None, None)
+                        if observed.is_none()
+                            && (export.is_none() && deposit.is_none()
+                                || expected.is_some_and(|id| {
+                                    !id.is_nil() && change.media_identity == Some(id)
+                                })) =>
+                    {
                         record.removal = Some(task.request.request_id);
                         record.inspected_empty = Some(placement);
                         record.removal_proof =
@@ -583,9 +589,9 @@ pub(super) async fn isolate_cycle(
                             && let Some(removed) = change
                                 .media_identity
                                 .filter(|id| !id.is_nil() && Some(*id) == expected)
-                            && let Some(inserted) = insert
-                                .media_identity
-                                .filter(|id| !id.is_nil() && *id != removed) =>
+                            && let Some(inserted) = insert.media_identity.filter(|id| {
+                                !id.is_nil() && *id != removed && observed == Some(*id)
+                            }) =>
                     {
                         record.removal = Some(task.request.request_id);
                         record.removal_proof = Some(RemovalProof {
@@ -847,7 +853,7 @@ impl ManagedCatalog {
         task: &DoorTask,
         cycle: &IeDoorCycle,
         conflicts: &[u16],
-        target: Option<([u8; 24], Option<&str>)>,
+        target: Option<([u8; 24], Option<&str>, Option<Uuid>)>,
     ) -> Result<()> {
         let serial = &task.scope.library_serial;
         if cycle.open
@@ -930,6 +936,12 @@ impl ManagedCatalog {
                         let current = volumes
                             .iter()
                             .find(|volume| volume["address"] == task.target);
+                        let identity = current
+                            .and_then(|row| row["media_identity"].as_str()?.parse::<Uuid>().ok())
+                            .filter(|id| !id.is_nil());
+                        let target = placement.map(|p| {
+                            (p, current.and_then(|row| row["barcode"].as_str()), identity)
+                        });
                         next.result = Some(
                             match cycle.changes.as_slice() {
                                 [] if cycle.evidence_complete
@@ -965,33 +977,9 @@ impl ManagedCatalog {
                                             || task.barcode.as_deref()
                                                 == Some(change.barcode.as_str())) =>
                                 {
-                                    if let Some(case) = task.request.case {
-                                        let key = quarantine_key(serial, task.target);
-                                        let mut record = read::<Quarantine>(&tr, &key)
-                                            .await?
-                                            .filter(|record| {
-                                                record.case == case && record.removal.is_none()
-                                            })
-                                            .ok_or(CatalogError::OwnerFenced)?;
-                                        record.removal = Some(task.request.request_id);
-                                        if task.inspect_anomaly {
-                                            record.inspected_empty = placement;
-                                        }
-                                        record.removal_proof =
-                                            change.media_identity.zip(placement).map(
-                                                |(media_identity, empty_generation)| RemovalProof {
-                                                    media_identity,
-                                                    placement: empty_generation,
-                                                    replacement: None,
-                                                },
-                                            );
-                                        write(&tr, &key, &record)?;
-                                        next.phase = DoorPhase::NeedsReconciliation;
-                                        "removed_pending_verification"
-                                    } else {
-                                        let export =
-                                            task.request.export.ok_or(CatalogError::Incomplete)?;
-                                        let mut record = read_export(&tr, serial, export)
+                                    let mut pickup = None;
+                                    if let Some(export) = task.request.export {
+                                        let record = read_export(&tr, serial, export)
                                             .await?
                                             .ok_or(CatalogError::Incomplete)?;
                                         if !matches!(
@@ -1001,41 +989,35 @@ impl ManagedCatalog {
                                             return Err(CatalogError::OwnerFenced);
                                         }
                                         require_reservation(&tr, serial, &record.binding).await?;
-                                        if let Some((expected, actual)) =
-                                            record.media_identity.zip(change.media_identity)
-                                            && expected != actual
+                                        if placement.is_some()
+                                            && record.media_identity.is_some_and(|id| {
+                                                !id.is_nil() && change.media_identity == Some(id)
+                                            })
                                         {
-                                            let case =
-                                                isolate(&tr, serial, task.target, task.layout)
-                                                    .await?;
-                                            isolate_door_export(
-                                                &tr,
-                                                serial,
-                                                task.target,
-                                                case,
-                                                false,
-                                                record,
-                                            )
-                                            .await?;
-                                            next.phase = DoorPhase::NeedsReconciliation;
-                                            next.conflicting_removal_identity = Some(actual);
-                                            "pickup_identity_mismatch"
-                                        } else {
-                                            for key in record.held_keys(serial) {
-                                                tr.clear(&key);
-                                            }
-                                            record.phase = SharedExportPhase::PickedUp {
-                                                door: task.request.request_id,
-                                            };
-                                            save_export(&tr, serial, &record)?;
-                                            "picked_up"
+                                            pickup = Some(record);
                                         }
+                                    }
+                                    if let Some(mut record) = pickup {
+                                        for key in record.held_keys(serial) {
+                                            tr.clear(&key);
+                                        }
+                                        record.phase = SharedExportPhase::PickedUp {
+                                            door: task.request.request_id,
+                                        };
+                                        save_export(&tr, serial, &record)?;
+                                        "picked_up"
+                                    } else {
+                                        next.phase = DoorPhase::NeedsReconciliation;
+                                        isolate_cycle(&tr, &mut next, cycle, &[], target).await?
                                     }
                                 }
                                 [change]
                                     if cycle.evidence_complete
                                         && change.address == task.target
                                         && change.inserted
+                                        && identity.is_some()
+                                        && identity == change.media_identity
+                                        && placement.is_some()
                                         && task.request.export.is_none()
                                         && task.request.case.is_none()
                                         && current.and_then(|row| row["barcode"].as_str())
@@ -1061,9 +1043,6 @@ impl ManagedCatalog {
                                 }
                                 _ => {
                                     next.phase = DoorPhase::NeedsReconciliation;
-                                    let target = placement.map(|p| {
-                                        (p, current.and_then(|row| row["barcode"].as_str()))
-                                    });
                                     isolate_cycle(&tr, &mut next, cycle, &[], target).await?
                                 }
                             }
@@ -1261,6 +1240,17 @@ impl ManagedCatalog {
                             return Err(CatalogError::Invalid(
                                 "原门周期后的在位代次未由当前机械手确认",
                             ));
+                        }
+                        if let Some(deposit) = replacement {
+                            let current =
+                                library_observations::current_ie_inventory_at(&tr, ns, serial)
+                                    .await?
+                                    .ok_or(CatalogError::Incomplete)?;
+                            if !deposit.media_identity.is_some_and(|id| {
+                                !id.is_nil() && current.ie_media.get(&address) == Some(&id)
+                            }) {
+                                return Err(CatalogError::Invalid("新放入介质实物与门周期不符"));
+                            }
                         }
                         let export = export_at_address(&tr, serial, address).await?;
                         if removal.request.export.is_some() && export.is_none() {
@@ -1474,6 +1464,11 @@ impl ManagedCatalog {
                             library_observations::current_ie_inventory_at(&tr, ns, serial)
                                 .await?
                                 .ok_or(CatalogError::Incomplete)?;
+                        if !export.media_identity.is_some_and(|id| {
+                            !id.is_nil() && inventory.ie_media.get(&address) == Some(&id)
+                        }) {
+                            return Err(CatalogError::Invalid("当前盘点未证明原交接实物"));
+                        }
                         export.phase = SharedExportPhase::AwaitingPickup { command };
                         save_export(&tr, serial, &export)?;
                         tr.clear(&key);

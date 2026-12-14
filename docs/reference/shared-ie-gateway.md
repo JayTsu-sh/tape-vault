@@ -125,7 +125,7 @@ CLI 的 `--management-domain UUID` 选择认证批次接口，`-e` 使用部署�
 
 未划分逻辑库的物理库在 intake 和 return 请求中用 `physical_library` 指定路径中的原序列号，省略 `logical_library`。已划分时只传 `logical_library`。获授权的 SDK 调用者在前一种情况下向 `request_intake` 或 `return_shared_move_home` 传 `None`，CLI 入库使用 `-l SERIAL --deposit-generation UUID`。
 
-CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape intake`，指定 `--management-domain`、认证网关和原 `--request FILE`。MOVE 与入库可省略文件名，默认使用 `move-<UUID>.json` 或 `intake-<UUID>.json`。自动准备前独占写入草稿 `FILE`，准备成功后原子替换同一文件并同步父目录才提交。恢复时使用 `--request FILE`。已划分逻辑库时也可手工指定 `-l UUID --physical-library SERIAL --deposit-generation UUID`。手工参数只用于核对准备结果。SDK 的 `request_intake` 仅用于重放旧请求。原文件缺少代次时须先查原操作，确认未受理并重新核实实物后才能创建新请求。已有共享槽交接可用 `tape move -L homeslot` 走批次，或用 `-l SERIAL --handoff-generation UUID` 固定单盘原交接。服务端按物理库、条码和交接代次恢复原逻辑库并核权。单盘收回接口不接受池断言，CLI 明确拒绝同时指定 `--handoff-generation` 和 `--pool`。需要显式校验池时使用带 `--pool` 的批次归槽。
+CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape intake`，指定 `--management-domain`、认证网关和原 `--request FILE`。MOVE 与入库可省略文件名，默认使用 `move-<UUID>.json` 或 `intake-<UUID>.json`。自动准备前独占写入草稿 `FILE`，准备成功后原子替换同一文件并同步父目录才提交。恢复时使用 `--request FILE`。已划分逻辑库时也可手工指定 `-l UUID --physical-library SERIAL --deposit-generation UUID`。手工参数只用于核对准备结果。SDK 的 `request_intake` 仅用于重放旧请求。原文件缺少代次时须先查原操作，确认未受理并重新核实实物后才能创建新请求。已有共享槽交接可用 `tape move -L homeslot` 走批次，或用 `-l SERIAL --handoff-generation UUID` 固定单盘原交接。单盘 POST 回执丢失时，在原网关和管理域执行 `tape move --request FILE`，沿用原操作号、条码、物理库和交接代次。显式参数须与文件一致，不能附加池断言。服务端按物理库、条码和交接代次恢复原逻辑库并核权。单盘收回接口不接受池断言，CLI 明确拒绝同时指定 `--handoff-generation` 和 `--pool`。需要显式校验池时使用带 `--pool` 的批次归槽。
 
 单盘收回的提交或查询返回 `expired`、`claim_ended`、`cancelled` 或 `refused` 时，CLI 打印原回执并以非零状态退出，停止轮询。
 
@@ -165,7 +165,7 @@ CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape inta
 
 完整关门日志按目标槽的事件先后顺序核对。其他槽同时变化或报告异常时，保留各自隔离。正常开门请求若在发许可前发现异常样本，返回 `door_preconditions_not_met` 并释放本次占用，原案件可继续申请受控取空。
 
-普通取带已核实取出原实物、但因其他槽的异常进入隔离时，原门回执为 `removed_pending_verification`。直接使用原 pickup 的 `door_id` 作为 `removal_id`。实物 UUID 冲突时返回 `pickup_identity_mismatch`，不能凭空槽释放原交接。
+普通取带已核实取出原实物、但因其他槽的异常进入隔离时，原门回执为 `removed_pending_verification`。直接使用原 pickup 的 `door_id` 作为 `removal_id`。实物 UUID 冲突时返回 `pickup_identity_mismatch`，不能凭空槽释放原交接。缺少取出 UUID 或空槽代次时也保留原预约并转待核对。放入或换带的事件 UUID 与关门盘点不符时隔离目标槽，禁止认领。核对更换时再次检查同一在位代次的 UUID，证据冲突时不结清。
 
 普通取带或对已隔离的交接、放入执行受控取空时，若同槽先取出原实物再放入另一实物，只有完整的两条事件、不同的实物 UUID 和最终在位证据吻合，才记录 `replacement_pending_verification`。使用相同的核对接口和发生更换的原门周期 `door_id`。当前机械手确认新条码和代次后，原交接或原放入结束和新放入登记在同一事务完成。响应为 `picked_up_and_deposited`，返回 `barcode`、`deposit_generation`，同码异物另返回 `deposit_case_id` 并保留隔离。该流程不授予新带入库权限。
 

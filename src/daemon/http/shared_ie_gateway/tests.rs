@@ -468,7 +468,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             }
             if request["action"]=="attest_ie_history"{
                 let scope=&request["scopes"][0];
-                let allow=scope["library_serial"]==expected_serial && (scope["request"]["barcode"]=="OLD004L8" || (scope["request"]["barcode"]=="DRV001L8" && scope["request"]["drive_return_operation"].is_string())) && scope["request"]["media_identity"].is_string();
+                let allow=scope["library_serial"]==expected_serial && (scope["request"]["barcode"]=="OLD004L8" || (scope["request"]["barcode"]=="T001L8" && scope["request"]["drive_return_operation"].is_string())) && scope["request"]["media_identity"].is_string();
                 return crate::daemon::http::json_reply(StatusCode::OK,json!({"version":1,"check_id":request["check_id"],"allow":allow}));
             }
             if request["action"] == "attest_shared_ie_export_pickup" {
@@ -2173,7 +2173,16 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             id.as_str().unwrap()
         )
     };
-    catalog.reserve_return_homes_fixture(&serial, true).await;
+    // A released station token still names its operation across slots.
+    let mut collision = body.clone();
+    collision["request_id"] = operation.clone();
+    for busy in [false, true] {
+        if busy {
+            catalog.reserve_return_homes_fixture(&serial, true).await;
+        }
+        let (status, receipt) = send("POST", &path, collision.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{receipt}");
+    }
     let (_, waiting) = send("POST", &path, body.clone()).await;
     assert_eq!(
         waiting["execution"]["phase"], "waiting_resource",
@@ -2547,12 +2556,73 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     let (_, proof) = send("POST", "/admin/move-batches/prepare", protected.clone()).await;
     protected["source_proofs"] = proof["source_proofs"].clone();
     let (_, batch) = send("POST", "/admin/move-batches", protected).await;
+    let mut duplicate = drive_return.clone();
+    duplicate["request_id"] = json!(Uuid::new_v4());
+    let (_, proof) = send("POST", "/admin/move-batches/prepare", duplicate.clone()).await;
+    duplicate["source_proofs"] = proof["source_proofs"].clone();
+    let (_, queued) = send("POST", "/admin/move-batches", duplicate).await;
+    assert_eq!(queued["items"][0]["state"], "waiting_resource", "{queued}");
+    let ExportWork::Waiting(ready) = catalog
+        .shared_export_work(&serial, route, reacquired_changer, domain)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let crate::managed_catalog::QueuedMove::Drive { order, operation } = ready[0] else {
+        panic!()
+    };
+    let mut incomplete = executor::management::capture_changer(
+        &changer,
+        &serial,
+        &drives,
+        reacquired_changer.node,
+        reacquired_changer.round,
+    )
+    .unwrap();
+    let row = incomplete.observation["volumes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|v| v["address"] == map.dt_start)
+        .unwrap();
+    assert!(
+        row.as_object_mut()
+            .unwrap()
+            .remove("media_identity")
+            .is_some()
+    );
+    catalog
+        .record_changer_inventory_sample(
+            &serial,
+            route,
+            reacquired_changer,
+            &incomplete.observation,
+            incomplete.element_placements.as_ref().map(|p| &p.slots),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !catalog
+            .try_queue_drive_return(route, &serial, reacquired_changer, order, operation)
+            .await
+            .unwrap()
+    );
+    publish_drive_inventory().await;
     assert!(
         catalog
-            .try_queue_drive_return(route, &serial, reacquired_changer)
+            .try_queue_drive_return(route, &serial, reacquired_changer, order, operation)
             .await
             .unwrap(),
         "{batch}"
+    );
+    catalog
+        .assert_busy_drive_yields(namespace, &serial, "SIMDRV0000")
+        .await;
+    // Simulate loss of the enqueue reply. On the next poll the child
+    // must keep its turn until it acquires the gate or is cancelled.
+    assert!(
+        matches!(catalog.shared_export_work(&serial,route,reacquired_changer,domain).await.unwrap(),ExportWork::Waiting(ref jobs) if jobs.is_empty())
     );
     let child = Uuid::parse_str(batch["items"][0]["item_id"].as_str().unwrap()).unwrap();
     let epoch = catalog
@@ -2599,7 +2669,39 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         .await
         .unwrap();
     assert!(events["events"].as_array().unwrap().is_empty(), "{events}");
+    // A duplicate can still be waiting when the original mount ends.
+    // Its own cartridge now occupies the home. That is not a temporary block.
+    let ExportWork::Waiting(ready) = catalog
+        .shared_export_work(&serial, route, reacquired_changer, domain)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let crate::managed_catalog::QueuedMove::Drive { order, operation } = ready[0] else {
+        panic!()
+    };
     robot.move_medium_once(map.dt_start, actual_home).unwrap();
+    publish_drive_inventory().await;
+    assert!(
+        !catalog
+            .try_queue_drive_return(route, &serial, reacquired_changer, order, operation)
+            .await
+            .unwrap()
+    );
+    let (_, ended) = send(
+        "GET",
+        &format!(
+            "{}?management_domain={domain}",
+            queued["status_url"].as_str().unwrap()
+        ),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        ended["items"][0]["reason"], "original_drive_mount_ended",
+        "{ended}"
+    );
     robot.move_medium_once(actual_home, map.dt_start).unwrap();
     publish_drive_inventory().await;
     drive_return["source_proofs"] = prepared["source_proofs"].clone();
@@ -2762,6 +2864,9 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         .changer_as(4)
         .element_media_identity(map.dt_start)
         .unwrap();
+    catalog
+        .unbound_mount_fixture(&serial, "T001L8", media)
+        .await;
     let revise = async |action: &str, expected: Option<Value>| {
         let input=serde_json::from_value(json!({"request_id":Uuid::new_v4(),"evidence_id":Uuid::new_v4(),"barcode":"DRV001L8","media_identity":media,"action":action,"expected_revision":expected})).unwrap();
         catalog
@@ -2820,9 +2925,23 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     assert_eq!(checkpoint["execution"]["unload"]["unissued"], true);
     assert_eq!(checkpoint["execution"]["unload"]["settled"], false);
     let (_, disputed) = frozen.lock().unwrap().take().unwrap();
+    let confirmed = revise("confirm", Some(disputed)).await;
+    // A conflicting cartridge must not acquire the original label while
+    // UNLOAD is pending, even for a native home with no prior IE history.
+    let mut disputed = Value::Null;
+    let other = Uuid::new_v4();
+    for action in ["dispute", "confirm"] {
+        let input=serde_json::from_value(json!({"request_id":Uuid::new_v4(),"evidence_id":Uuid::new_v4(),"barcode":"T001L8","media_identity":other,"action":action,"expected_revision":disputed})).unwrap();
+        disputed = catalog
+            .review_ie_history(&serial, route, domain, operator, &input)
+            .await
+            .unwrap()["revision"]
+            .clone();
+    }
+    assert_ne!(disputed, confirmed);
     let history_path =
         format!("/libraries/{serial}/admin/shared-ie/media-history?management_domain={domain}");
-    let mut confirmation = json!({"request_id":Uuid::new_v4(),"evidence_id":Uuid::new_v4(),"barcode":"DRV001L8","media_identity":media,"action":"confirm","expected_revision":disputed,"drive_return_operation":Uuid::new_v4()});
+    let mut confirmation = json!({"request_id":Uuid::new_v4(),"evidence_id":Uuid::new_v4(),"barcode":"T001L8","media_identity":media,"action":"confirm","expected_revision":disputed,"drive_return_operation":Uuid::new_v4()});
     let (status, value) = send("POST", &history_path, confirmation.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{value}");
     assert_eq!(counts(), initial);
@@ -2946,6 +3065,9 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     else {
         panic!("expected queued export")
     };
+    let crate::managed_catalog::QueuedMove::Export(job) = &jobs[0] else {
+        panic!()
+    };
     let command = Uuid::new_v4();
     let address = map.ie_start;
     let source = actual_home;
@@ -2985,7 +3107,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         .await;
     assert!(
         catalog
-            .arm_shared_export(route, claim, &jobs[0], Ok(&plan))
+            .arm_shared_export(route, claim, job, Ok(&plan))
             .await
             .unwrap()
             .is_none()
@@ -3010,7 +3132,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     }
     // Cancel after the interlock is acquired, before the MOVE intent commits.
     let gate = catalog
-        .arm_shared_export(route, claim, &jobs[0], Ok(&plan))
+        .arm_shared_export(route, claim, job, Ok(&plan))
         .await
         .unwrap()
         .unwrap();
@@ -3092,8 +3214,11 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         else {
             panic!("expected queued export")
         };
+        let crate::managed_catalog::QueuedMove::Export(job) = &jobs[0] else {
+            panic!()
+        };
         let gate = catalog
-            .arm_shared_export(route, claim, &jobs[0], Ok(&plan))
+            .arm_shared_export(route, claim, job, Ok(&plan))
             .await
             .unwrap()
             .unwrap();
@@ -3171,8 +3296,10 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             batch["status_url"].as_str().unwrap(),
             batch["items"][0]["item_id"].as_str().unwrap()
         );
+        let ExportWork::Waiting(ready)=catalog.shared_export_work(&serial,route,claim,domain).await.unwrap() else {panic!()};
+        let crate::managed_catalog::QueuedMove::Intake{order,operation}=ready[0] else {panic!()};
         let task = catalog
-            .try_arm_queued_return(route, &serial, claim)
+            .try_arm_queued_return(route, &serial, claim,order,operation)
             .await
             .unwrap()
             .unwrap();

@@ -116,6 +116,9 @@ impl HistoryReview {
                 if deposit.quarantined
                     || deposit.barcode != barcode
                     || deposit.media_identity != Some(self.media_identity)
+                    || library_observations::current_ie_inventory_at(tr, ns, serial)
+                        .await?
+                        .is_none_or(|inv| inv.ie_media.get(&address) != Some(&self.media_identity))
                     || library_observations::current_ie_generation_at(
                         tr,
                         ns,

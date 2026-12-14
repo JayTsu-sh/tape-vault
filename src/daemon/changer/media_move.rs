@@ -74,12 +74,6 @@ impl Worker {
             return Ok(false);
         }
         active.moves.due = Some(Instant::now() + Duration::from_secs(1));
-        if self.shared_ie.is_some() {
-            catalog
-                .try_queue_drive_return(route, serial, claim)
-                .await
-                .map_err(super::catalog)?;
-        }
         let Some(job) = catalog
             .next_changer_move(serial, route, claim)
             .await

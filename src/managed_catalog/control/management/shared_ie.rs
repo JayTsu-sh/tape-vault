@@ -13,11 +13,12 @@ mod door;
 pub(in crate::managed_catalog::control) use batches::dispatch::shared_export_gate_at;
 pub(crate) use batches::dispatch::{
     CleanupReason, DispatchPhase, ExportDispatch, ExportPickupPreview, ExportPickupReconciliation,
-    ExportPositionReview, ExportWork,
+    ExportPositionReview, ExportWork, QueuedMove,
 };
 pub(crate) use batches::drive_return::DriveReturnBinding;
 pub(in crate::managed_catalog::control) use batches::drive_return::binding_at as drive_return_binding_at;
 pub(in crate::managed_catalog::control) use batches::drive_return::is_drive_return;
+pub(super) use batches::drive_return::queued_child_at;
 pub(crate) use batches::{MoveBatchScope, PrepareMoveBatch};
 pub(crate) use door::{
     DoorDecision, DoorPhase, DoorRequest, DoorScope, RemovalReconciliation,

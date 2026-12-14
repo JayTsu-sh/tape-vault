@@ -2,7 +2,8 @@
 use super::*;
 use crate::daemon::executor::operation_guard::Guard;
 use crate::managed_catalog::{
-    CleanupReason, DispatchPhase, ExportDispatch, ExportWork, MovePlan, SharedIeObservation,
+    CleanupReason, DispatchPhase, ExportDispatch, ExportWork, MovePlan, QueuedMove,
+    SharedIeObservation,
 };
 use crate::scsi::transport::IeLockState;
 use uuid::Uuid;
@@ -209,23 +210,62 @@ impl Worker {
                 return Ok(true);
             }
         };
-        // Expiry must not depend on the authorization service being reachable.
-        let now = chrono::Utc::now().timestamp();
-        let (expired, mut jobs): (Vec<_>, Vec<_>) =
-            jobs.into_iter().partition(|job| job.queue_deadline <= now);
-        for job in expired {
-            catalog_db
-                .arm_shared_export(control.route, claim, &job, Err("queue_deadline_exceeded"))
-                .await
-                .map_err(catalog)?;
-        }
-        // Keep FIFO among eligible jobs, including an older source that
-        // became accessible while a later job was awaiting authorization.
-        filter_deferred(&mut jobs, &mut active.deferred_exports, |job| {
-            job.operation()
-        });
+        // All batch types share one physical FIFO. Recheck each selected
+        // index in its own admission transaction after any device reads.
+        let mut jobs = jobs;
+        filter_deferred(
+            &mut jobs,
+            &mut active.deferred_exports,
+            QueuedMove::operation,
+        );
         let mut inventory = None;
-        for job in jobs {
+        for candidate in jobs {
+            let job = match candidate {
+                QueuedMove::Intake { order, operation } => {
+                    if catalog_db
+                        .try_arm_queued_return(
+                            control.route,
+                            &control.serial,
+                            claim,
+                            order,
+                            operation,
+                        )
+                        .await
+                        .map_err(catalog)?
+                        .is_some()
+                    {
+                        active.deferred_exports.clear();
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                QueuedMove::Drive { order, operation } => {
+                    if catalog_db
+                        .try_queue_drive_return(
+                            control.route,
+                            &control.serial,
+                            claim,
+                            order,
+                            operation,
+                        )
+                        .await
+                        .map_err(catalog)?
+                    {
+                        active.deferred_exports.clear();
+                        // Let the ordinary MOVE actor pick up the child now.
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                QueuedMove::Export(job) => job,
+            };
+            if job.queue_deadline <= chrono::Utc::now().timestamp() {
+                catalog_db
+                    .arm_shared_export(control.route, claim, &job, Err("queue_deadline_exceeded"))
+                    .await
+                    .map_err(catalog)?;
+                continue;
+            }
             let mut wait = "source_unavailable";
             let mut plan = if job.return_home.is_none() && job.targets.is_empty() {
                 wait = if job.returning {
@@ -350,7 +390,7 @@ impl Worker {
                 Err(error) if matches!(error.domain(), CatalogError::PoolBusy) => continue,
                 Err(error) => return Err(catalog(error)),
             }
-            if attempted {
+            if attempted && plan.is_none() {
                 active.shared_export_due = Instant::now() + Duration::from_secs(1);
                 return Ok(false);
             }

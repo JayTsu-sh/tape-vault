@@ -438,6 +438,21 @@ impl SimLibrary {
         cycle.changes[0].media_identity = Some(identity);
     }
 
+    #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn lose_empty_ie_generation(&self, slot: usize) {
+        let mut state = lock(&self.state);
+        assert!(state.ie[slot].is_none());
+        state.ie_placements[slot] = None;
+    }
+
+    #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn change_last_event_identity(&self, identity: Option<uuid::Uuid>) {
+        let mut state = lock(&self.state);
+        let cycle = state.ie_door_cycle.as_mut().unwrap();
+        assert!(cycle.open);
+        cycle.changes.last_mut().unwrap().media_identity = identity;
+    }
+
     /// Override the source address reported for a simulated drive element.
     #[cfg(all(test, feature = "fdb"))]
     pub(crate) fn set_drive_source_address(&self, drive: usize, source: Option<u16>) {

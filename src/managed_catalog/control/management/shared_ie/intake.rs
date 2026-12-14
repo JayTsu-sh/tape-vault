@@ -145,6 +145,20 @@ pub(super) async fn operation_exists(tr: &Transaction, serial: &str, id: Uuid) -
         || tr.get(&waiting::key(serial, id), false).await?.is_some())
 }
 
+// Only new direct requests compete with batch operation IDs. A batch
+// already holding the gate also uses a pinned destination at issuance.
+async fn require_direct_id(tr: &Transaction, serial: &str, id: Uuid) -> Result<()> {
+    if tr
+        .get(&batches::batch_operation_key(serial, id), false)
+        .await?
+        .is_some()
+        || read_export(tr, serial, id).await?.is_some()
+    {
+        return Err(CatalogError::IdempotencyMismatch);
+    }
+    Ok(())
+}
+
 async fn task_at(
     tr: &Transaction,
     ns: Uuid,
@@ -301,14 +315,28 @@ async fn candidate(
             deposit.media_identity,
         )
     };
-    if library_observations::current_ie_generation_at(tr, ns, serial, source, Some(barcode)).await?
-        != Some(placement)
-    {
-        return Err(CatalogError::Invalid("原 I/E 在位代次已变化或不可验证"));
+    let current = library_observations::placement_generation_at(
+        tr,
+        ns,
+        serial,
+        source,
+        &inventory.observed_at,
+    )
+    .await?
+    .ok_or(CatalogError::Incomplete)?;
+    if current != placement {
+        return Err(CatalogError::Invalid("原 I/E 在位代次已变化"));
     }
-    let identity = identity
+    let observed = inventory
+        .ie_media
+        .get(&source)
+        .copied()
         .filter(|id| !id.is_nil())
         .ok_or(CatalogError::Incomplete)?;
+    if identity != Some(observed) {
+        return Err(CatalogError::Invalid("原 I/E 实物身份已变化"));
+    }
+    let identity = observed;
     if !inventory.data_slots.contains(&source) {
         return Err(CatalogError::Invalid("入库介质类型待核对"));
     }
@@ -610,6 +638,7 @@ impl ManagedCatalog {
             }
             return Ok(Admission::Claim(Box::new(saved)));
         }
+        require_direct_id(&tr, serial, request.request_id).await?;
         if request.deposit_generation.is_some() && request.version != Some(2) {
             return Err(CatalogError::Invalid("旧入库请求未受理，须重新核对并准备"));
         }
@@ -663,6 +692,7 @@ impl ManagedCatalog {
                             }
                             return Ok(Admission::Claim(Box::new(wait)).receipt());
                         }
+                        require_direct_id(&tr, serial, task.request.request_id).await?;
                         waiting::require_free(&tr, serial, task.plan.source.address).await?;
                         let current = match candidate(
                             &tr,
@@ -753,7 +783,7 @@ impl ManagedCatalog {
             {
                 return Ok(Some(task));
             }
-            return self.try_arm_queued_return(route, serial, claim).await;
+            return Ok(None);
         };
         require_management_domain(&tr, task.domain).await?;
         rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;

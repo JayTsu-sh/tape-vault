@@ -1089,6 +1089,7 @@ pub(super) struct IeInventory {
     pub(super) slots: BTreeMap<u16, Option<String>>,
     pub(super) occupied_storage: BTreeSet<u16>,
     pub(super) data_slots: BTreeSet<u16>,
+    pub(super) ie_media: BTreeMap<u16, Uuid>,
 }
 
 pub(super) async fn current_ie_inventory_at(
@@ -1120,6 +1121,10 @@ pub(super) async fn current_ie_inventory_at(
         deposit_slots: sample
             .as_ref()
             .map(|v| v.deposit_slots.clone())
+            .unwrap_or_default(),
+        ie_media: sample
+            .as_ref()
+            .map(|v| v.ie_media.clone())
             .unwrap_or_default(),
         unavailable_storage: sample.map(|v| v.unavailable_storage).unwrap_or_default(),
         data_slots: observation
@@ -1176,7 +1181,7 @@ pub(super) async fn current_ie_generation_at(
     placement_generation_at(tr, ns, serial, address, &inventory.observed_at).await
 }
 
-async fn placement_generation_at(
+pub(super) async fn placement_generation_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
@@ -1311,6 +1316,39 @@ pub(super) async fn storage_medium_at(
         .copied()
         .filter(|id| !id.is_nil())
         .map(|id| (id, sample.map)))
+}
+
+// A missing sample says nothing about a queued source. A fresh observation
+// placing the barcode elsewhere is evidence for the normal stale-path check.
+pub(super) async fn waiting_for_source_sample(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+    address: u16,
+    requires_generation: bool,
+) -> Result<bool> {
+    let Some((_, inventory)) = current_changer_inventory_at(tr, ns, serial).await? else {
+        return Ok(true);
+    };
+    let observed = inventory.observation;
+    let Some(volume) = observed
+        .volumes
+        .iter()
+        .find(|v| v.address == address && v.barcode == barcode)
+    else {
+        return Ok(false);
+    };
+    let Some(sample) = element_sample_at(tr, ns, serial, &observed.observed_at).await? else {
+        return Ok(true);
+    };
+    Ok(
+        (volume.element_type == 4 && sample.drive_media.get(&address).is_none_or(Uuid::is_nil))
+            || (requires_generation
+                && placement_generation_at(tr, ns, serial, address, &observed.observed_at)
+                    .await?
+                    .is_none()),
+    )
 }
 
 pub(super) async fn current_move_source_at(

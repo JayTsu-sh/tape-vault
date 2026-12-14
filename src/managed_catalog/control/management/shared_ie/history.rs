@@ -9,6 +9,17 @@ fn identity_key(identity: Uuid) -> Vec<u8> {
     [PREFIX, b"shared-ie/identity/1/", identity.as_bytes()].concat()
 }
 
+#[cfg(test)]
+impl ManagedCatalog {
+    pub(crate) async fn unbound_mount_fixture(&self, serial: &str, label: &str, id: Uuid) {
+        let tr = self.db.create_trx().unwrap();
+        check_identity(&tr, serial, label, id, false).await.unwrap();
+        tr.clear(&identity_key(id));
+        tr.clear(&physical_key(serial, 0x01, label.as_bytes()));
+        tr.commit().await.unwrap();
+    }
+}
+
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct MediaHistory {

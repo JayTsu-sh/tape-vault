@@ -590,8 +590,48 @@ pub fn move_batch(
     if command.targets.logical_library.is_some() {
         return Err("共享 MOVE 只使用 -l 指定物理库序列号或逻辑库 UUID".into());
     }
-    if command.handoff_generation.is_some() {
-        return return_shared_move(client, domain, library, command);
+    let default_path = command
+        .handoff_generation
+        .map(|id| PathBuf::from(format!("move-return-{id}.json")));
+    let return_path = command
+        .targets
+        .request
+        .as_deref()
+        .or(default_path.as_deref());
+    if let Some(saved) =
+        return_path.and_then(|path| read_shared_ie_checkpoint::<ReturnCheckpoint>(path).ok())
+    {
+        if pool.is_some()
+            || saved.domain != domain
+            || saved.request.is_nil()
+            || saved.generation.is_nil()
+            || command
+                .handoff_generation
+                .is_some_and(|id| id != saved.generation)
+            || command.location.as_deref().is_some_and(|v| v != "homeslot")
+            || library.is_some_and(|v| v != saved.serial)
+            || (!command.targets.barcodes.is_empty()
+                && command.targets.barcodes.as_slice() != std::slice::from_ref(&saved.barcode))
+        {
+            return Err("请沿用共享收回的原请求参数".into());
+        }
+        return return_shared_move(client, saved, command.asynchronous);
+    }
+    if let Some(generation) = command.handoff_generation {
+        if command.location.as_deref() != Some("homeslot") || command.targets.barcodes.len() != 1 {
+            return Err("共享 I/E 收回须指定一盘磁带和 -L homeslot".into());
+        }
+        let path = return_path.expect("handoff has a default checkpoint");
+        let original = ReturnCheckpoint {
+            domain,
+            generation,
+            serial: library.ok_or("收回须用 -l 指定物理带库")?.to_owned(),
+            logical: None,
+            request: Uuid::new_v4(),
+            barcode: command.targets.barcodes[0].clone(),
+        };
+        write_shared_ie_checkpoint(path, &original)?;
+        return return_shared_move(client, original, command.asynchronous);
     }
     let Move {
         targets,
@@ -1050,49 +1090,10 @@ fn sync_parent(path: &std::path::Path) -> Result<()> {
 
 fn return_shared_move(
     client: &FdbClient,
-    domain: Uuid,
-    serial: Option<&str>,
-    command: Move,
+    original: ReturnCheckpoint,
+    asynchronous: bool,
 ) -> Result<()> {
-    if command.location.as_deref() != Some("homeslot") {
-        return Err("共享 I/E 收回只允许 -L homeslot".into());
-    }
-    let generation = command
-        .handoff_generation
-        .expect("selected original handoff");
-    let mut barcodes = command.targets.barcodes.into_iter();
-    let barcode = barcodes.next();
-    if barcodes.next().is_some() {
-        return Err("原交接代次仅绑定一盘磁带".into());
-    }
-    let path = command
-        .targets
-        .request
-        .unwrap_or_else(|| PathBuf::from(format!("move-return-{generation}.json")));
-    let original = if path.is_file() {
-        let saved: ReturnCheckpoint = read_shared_ie_checkpoint(&path)?;
-        if saved.domain != domain
-            || saved.generation != generation
-            || serial.is_some_and(|serial| saved.serial != serial)
-            || barcode
-                .as_ref()
-                .is_some_and(|barcode| &saved.barcode != barcode)
-        {
-            return Err("请沿用共享收回的原请求参数".into());
-        }
-        saved
-    } else {
-        let saved = ReturnCheckpoint {
-            domain,
-            generation,
-            serial: serial.ok_or("收回须用 -l 指定物理带库")?.to_owned(),
-            logical: None,
-            request: Uuid::new_v4(),
-            barcode: barcode.ok_or("收回须指定条码")?,
-        };
-        write_shared_ie_checkpoint(&path, &saved)?;
-        saved
-    };
+    let domain = original.domain;
     let receipt = client.return_shared_move_home(
         domain,
         &original.serial,
@@ -1119,7 +1120,7 @@ fn return_shared_move(
                 crate::print_json(current);
                 return Err(reason.into());
             }
-            _ if command.asynchronous => {
+            _ if asynchronous => {
                 crate::print_json(current);
                 return Ok(());
             }
@@ -1281,6 +1282,106 @@ pub fn rescan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_return_after_lost_post_uses_only_the_original_file() {
+        use std::io::{BufRead, Read, Write};
+        use std::os::unix::net::UnixListener;
+        let path = std::env::temp_dir().join(format!("return-{}.json", Uuid::new_v4()));
+        let socket = path.with_extension("sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut posts = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("POST /libraries/LIB/admin/tapes/T001L8/return?"));
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let post: Value = serde_json::from_slice(&body).unwrap();
+                posts.push(post.clone());
+                if posts.len() == 2 {
+                    let reply =
+                        json!({"operation":post["request_id"],"execution":{"phase":"succeeded"}})
+                            .to_string();
+                    write!(stream,"HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",reply.len(),reply).unwrap();
+                }
+            }
+            posts
+        });
+        let client = FdbClient::new([format!("unix:{}", socket.display())])
+            .unwrap()
+            .with_timeouts(Duration::ZERO, Duration::from_secs(3));
+        let domain = Uuid::new_v4();
+        let generation = Uuid::new_v4();
+        let replay = || Move {
+            targets: Targets {
+                logical_library: None,
+                barcodes: vec![],
+                request: Some(path.clone()),
+            },
+            location: None,
+            asynchronous: false,
+            handoff_generation: None,
+        };
+        let mut first = replay();
+        first.location = Some("homeslot".into());
+        first.handoff_generation = Some(generation);
+        first.targets.barcodes.push("T001L8".into());
+        assert!(move_batch(&client, domain, Some("LIB"), None, first).is_err());
+        let saved: ReturnCheckpoint = read_shared_ie_checkpoint(&path).unwrap();
+        move_batch(&client, domain, None, None, replay()).unwrap();
+        let posts = server.join().unwrap();
+        assert_eq!(posts[0], posts[1]);
+        assert_eq!(
+            posts[0],
+            json!({"request_id":saved.request,"handoff_generation":generation,"physical_library":"LIB"})
+        );
+        for conflict in [
+            "pool",
+            "generation",
+            "barcode",
+            "target",
+            "library",
+            "domain",
+        ] {
+            let mut command = replay();
+            match conflict {
+                "generation" => command.handoff_generation = Some(Uuid::new_v4()),
+                "barcode" => command.targets.barcodes.push("OTHERL8".into()),
+                "target" => command.location = Some("ieslot".into()),
+                _ => (),
+            }
+            let error = move_batch(
+                &client,
+                if conflict == "domain" {
+                    Uuid::new_v4()
+                } else {
+                    domain
+                },
+                (conflict == "library").then_some("OTHER"),
+                (conflict == "pool").then_some("POOL"),
+                command,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("原请求参数"), "{error}");
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(socket).unwrap();
+    }
 
     #[test]
     fn intake_recognizes_original_return_checkpoint() {

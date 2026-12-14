@@ -153,6 +153,7 @@ impl PrepareIntake {
             verify(&saved, serial, scope.logical_library, &input.barcode, None)?;
             return Ok(saved);
         }
+        require_direct_id(tr, serial, id).await?;
         if task_at(tr, ns, serial, id).await?.is_some()
             || waiting::current(tr, ns, serial, id).await?.is_some()
         {

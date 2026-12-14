@@ -243,6 +243,7 @@ impl ManagedCatalog {
                         if task_at(&tr, ns, serial, id).await?.is_some() {
                             return Err(CatalogError::IdempotencyMismatch);
                         }
+                        require_direct_id(&tr, serial, id).await?;
                         require_free(&tr, serial, wait.source).await?;
                         let Admission::Claim(fresh) = candidate(
                             &tr,
@@ -720,7 +721,7 @@ async fn mismatched_claim_ends_and_next_inbound_stays_visible_until_unlock() {
         let mut robot = MediumChanger::new(&device);
         robot.load_address_map().unwrap();
         let volumes:Vec<_>=robot.read_all_status().unwrap().into_iter().filter(|row|row.full).map(|row|json!({
-            "barcode":row.volume_tag,"address":row.address,"element_type":row.element_type as u8,
+            "barcode":row.volume_tag,"address":row.address,"element_type":row.element_type as u8,"media_identity":device.element_media_identity(row.address),
             "medium_type":row.medium_type,"source_address":row.source_address,"home_slot":null
         })).collect();
         json!({"num_of_slots":3,"num_of_ieslots":3,"scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001","library_serial":serial,
@@ -728,6 +729,27 @@ async fn mismatched_claim_ends_and_next_inbound_stays_visible_until_unlock() {
             "slot_layout":{"storage_start":map.storage_start,"ie_start":map.ie_start},"move_map":map,
             "volumes":volumes,"drives":[{"serial":"SIMDRV0000","address":map.dt_start,"barcode":null}]})
     };
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &sample(), Some(&placements))
+        .await
+        .unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    library_observations::invalidate_element_placements(&tr, ns, &serial);
+    tr.commit().await.unwrap();
+    assert!(
+        catalog
+            .ie_intake_work(route, &serial, claim)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let tr = catalog.db.create_trx().unwrap();
+    for &(id, _) in &ids[1..] {
+        assert!(matches!(
+            current(&tr, ns, &serial, id).await.unwrap().unwrap().phase,
+            ClaimPhase::WaitingResource
+        ));
+    }
     catalog
         .record_changer_inventory_sample(&serial, route, claim, &sample(), Some(&placements))
         .await

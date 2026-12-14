@@ -220,9 +220,24 @@ pub(super) async fn cancel_locking(
     write(tr, &native_device::library_gate(ns, serial), &gate)
 }
 
+pub(crate) enum QueuedMove {
+    Export(QueuedExport),
+    Intake { order: u64, operation: Uuid },
+    Drive { order: u64, operation: Uuid },
+}
+
+impl QueuedMove {
+    pub(crate) fn operation(&self) -> Uuid {
+        match self {
+            Self::Export(job) => job.operation(),
+            Self::Drive { operation, .. } | Self::Intake { operation, .. } => *operation,
+        }
+    }
+}
+
 pub(crate) enum ExportWork {
     Pending(Box<ExportDispatch>),
-    Waiting(Vec<QueuedExport>),
+    Waiting(Vec<QueuedMove>),
 }
 
 pub(super) async fn indexed(
@@ -349,6 +364,12 @@ async fn return_target(
 // Distinguish a library-wide conflict from a busy tape or slot. Only the
 // latter allows trying another candidate before the existing owner runs.
 async fn library_available(tr: &Transaction, ns: Uuid, serial: &str) -> Result<bool> {
+    if drive_return::queued_child_at(tr, ns, serial)
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
     let result = async {
         exclusion::require_available_at(tr, ns, serial).await?;
         native_device::require_library_available(tr, ns, serial).await
@@ -410,9 +431,7 @@ impl ManagedCatalog {
             };
         }
         rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
-        let Some(layout) = layout_at(&tr, serial).await? else {
-            return Ok(ExportWork::Waiting(Vec::new()));
-        };
+        let layout = layout_at(&tr, serial).await?;
         let mut export_targets = None;
         let prefix = physical_key(serial, b'q', &[]);
         let page = read_page(&tr, &prefix, None, MAX_WAITING_ITEMS, false).await?;
@@ -424,22 +443,37 @@ impl ManagedCatalog {
                 .map_err(|_| CatalogError::Corrupt("共享出库队列编码无效"))?;
             let (_, batch, pos) = indexed(&tr, &index).await?;
             let resolution = &batch.prepared.items[pos].resolution;
-            if resolution.inbound.is_some() || resolution.drive.is_some() {
-                continue;
-            }
-            let (scope, source, barcode) = fields(&batch, pos)?;
+            let order = batch.items[pos]
+                .queue_order
+                .ok_or(CatalogError::Corrupt("共享 MOVE 缺少排队顺序"))?;
             if index.domain != domain
-                || scope.library_serial != serial
-                || source.namespace != ns
+                || resolution
+                    .scope
+                    .as_ref()
+                    .is_none_or(|scope| scope.library_serial != serial)
                 || batch.items[pos].state != BatchItemState::WaitingResource
-                || batch.items[pos]
-                    .queue_order
-                    .is_none_or(|order| queue_key(serial, order) != key)
+                || queue_key(serial, order) != key
             {
-                return Err(CatalogError::Corrupt("共享出库队列与原请求不符"));
+                return Err(CatalogError::Corrupt("共享 MOVE 队列与原请求不符"));
             }
             if !available && batch.queue_deadline > now {
                 continue;
+            }
+            let operation = index.item;
+            if resolution.drive.is_some() {
+                jobs.push(QueuedMove::Drive { order, operation });
+                continue;
+            }
+            let Some(layout) = &layout else {
+                continue;
+            };
+            if resolution.inbound.is_some() {
+                jobs.push(QueuedMove::Intake { order, operation });
+                continue;
+            }
+            let (scope, source, barcode) = fields(&batch, pos)?;
+            if source.namespace != ns {
+                return Err(CatalogError::OwnerFenced);
             }
             // Intake, drive jobs and returns never need a free export slot.
             if source.returning.is_none() && export_targets.is_none() {
@@ -459,7 +493,7 @@ impl ManagedCatalog {
                 }
                 export_targets = Some(targets);
             }
-            jobs.push(QueuedExport {
+            jobs.push(QueuedMove::Export(QueuedExport {
                 queue_deadline: batch.queue_deadline,
                 index,
                 scope: scope.clone(),
@@ -477,7 +511,7 @@ impl ManagedCatalog {
                 } else {
                     export_targets.clone().unwrap_or_default()
                 },
-            });
+            }));
         }
         Ok(ExportWork::Waiting(jobs))
     }
@@ -504,6 +538,17 @@ impl ManagedCatalog {
                         }
                         let reason = if chrono::Utc::now().timestamp() >= saved.queue_deadline {
                             Some("queue_deadline_exceeded")
+                        } else if library_observations::waiting_for_source_sample(
+                            &tr,
+                            ns,
+                            serial,
+                            &queued.barcode,
+                            queued.source_address,
+                            queued.source_generation.is_some(),
+                        )
+                        .await?
+                        {
+                            return Ok(None);
                         } else if !source_still_valid(&tr, ns, serial, &saved, pos).await? {
                             Some("source_proof_stale")
                         } else {

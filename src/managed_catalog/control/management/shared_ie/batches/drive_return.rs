@@ -20,6 +20,59 @@ pub(super) struct DriveReturn {
 }
 
 impl DriveReturn {
+    // Repeat the ordinary MOVE check both at admission and when deciding
+    // whether this queued child can take precedence over a later batch.
+    async fn drive_busy(
+        &self,
+        tr: &Transaction,
+        serial: &str,
+        child: &ManagementRequest,
+    ) -> Result<bool> {
+        match moves::require_prepare_at(tr, self.namespace, serial, child, &self.plan).await {
+            Ok(()) => Ok(false),
+            Err(e)
+                if matches!(
+                    e.domain(),
+                    CatalogError::PoolBusy | CatalogError::Incomplete | CatalogError::OwnerFenced
+                ) =>
+            {
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn waiting_for_home(&self, tr: &Transaction, ns: Uuid, serial: &str) -> Result<bool> {
+        let Some(inventory) = current_ie_inventory_at(tr, ns, serial).await? else {
+            return Ok(true);
+        };
+        let home = self.plan.destination.address;
+        if !inventory.occupied_storage.contains(&home)
+            && !inventory.unavailable_storage.contains(&home)
+        {
+            return Ok(false);
+        }
+        let barcode = &self.plan.barcode;
+        let volume = ManagedCatalog::verified_assignment(tr, serial, barcode)
+            .await?
+            .and_then(|a| a.volume_id);
+        Ok(current_drive_mount_at(tr, ns, serial, barcode, volume)
+            .await?
+            .is_some_and(|(mount, _)| mount == self.mount))
+    }
+
+    pub(super) async fn bind_mount(&self, tr: &Transaction, serial: &str) -> Result<()> {
+        history::check_identity(
+            tr,
+            serial,
+            &self.plan.barcode,
+            self.mount.media_identity,
+            true,
+        )
+        .await?;
+        Ok(())
+    }
+
     pub(super) fn same_path(&self, other: &Self) -> bool {
         let mut other = other.clone();
         other.plan.captured_at.clone_from(&self.plan.captured_at);
@@ -44,6 +97,7 @@ pub(crate) struct DriveReturnBinding {
     pub(crate) principal: Uuid,
     pub(crate) scope: MoveBatchScope,
     epoch: u64,
+    queue_order: u64,
     queue_deadline: i64,
     path: DriveReturn,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,6 +176,50 @@ pub(in crate::managed_catalog::control) async fn is_drive_return(
             .await?
             .is_some_and(|binding| binding.epoch == epoch),
     )
+}
+
+// A drive child can be queued without holding the mechanical gate yet.
+// Consult the same bounded index that the ordinary MOVE actor consumes.
+pub(in crate::managed_catalog::control::management) async fn queued_child_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<ManagementRequest>> {
+    let mut selected = None;
+    let mut earliest = None;
+    let prefix = library_prefix(ns, serial, b'q');
+    let page = read_page(tr, &prefix, None, MAX_QUEUED, false).await?;
+    if page.next.is_some() {
+        return Err(CatalogError::Corrupt("管理队列超过上限"));
+    }
+    for (key, raw) in page.items {
+        if key.len() != prefix.len() + 24 || !raw.is_empty() {
+            return Err(CatalogError::Corrupt("管理队列索引编码"));
+        }
+        let (epoch, operation) = key[prefix.len()..].split_at(8);
+        let operation = uuid_from(operation)?;
+        if let Some(binding) = read::<DriveReturnBinding>(tr, &binding_key(serial, operation))
+            .await?
+            .filter(|b| b.epoch == read_u64(epoch) && b.path.namespace == ns)
+        {
+            if earliest.is_some_and(|order| order <= binding.queue_order) {
+                continue;
+            }
+            let (child, _) = task_for_identity(tr, serial, ns, binding.epoch, operation).await?;
+            if !binding.queue_expired() {
+                match binding.path.drive_busy(tr, serial, &child).await {
+                    Ok(true) => continue,
+                    Ok(false) => (),
+                    // The ordinary actor must finish obsolete tasks.
+                    Err(e) if matches!(e.domain(), CatalogError::Invalid(_)) => (),
+                    Err(e) => return Err(e),
+                }
+            }
+            earliest = Some(binding.queue_order);
+            selected = Some(child);
+        }
+    }
+    Ok(selected)
 }
 
 pub(in crate::managed_catalog::control) async fn binding_at(
@@ -395,139 +493,155 @@ pub(super) async fn cancel(
 }
 
 impl ManagedCatalog {
+    #[cfg(test)]
+    pub(crate) async fn assert_busy_drive_yields(&self, ns: Uuid, serial: &str, drive: &str) {
+        let tr = self.db.create_trx().unwrap();
+        let first = queued_child_at(&tr, ns, serial).await.unwrap().unwrap();
+        // Reverse UUID order within one epoch. The original FIFO order wins.
+        let mut later = binding_at(&tr, serial, &first).await.unwrap().unwrap();
+        later.queue_order += 1;
+        let operation = Uuid::from_u128(1);
+        let duplicate = later.path.request(serial, later.epoch, operation).unwrap();
+        enqueue_at(&tr, serial, &duplicate).await.unwrap();
+        write(&tr, &binding_key(serial, operation), &later).unwrap();
+        assert_eq!(
+            queued_child_at(&tr, ns, serial)
+                .await
+                .unwrap()
+                .unwrap()
+                .operation(),
+            first.operation()
+        );
+        // Simulate a busy drive without publishing a change of ownership.
+        tr.clear(&crate::managed_catalog::drive_ownership::owner_key(
+            ns, serial, drive,
+        ));
+        assert!(queued_child_at(&tr, ns, serial).await.unwrap().is_none());
+    }
+
     pub(crate) async fn try_queue_drive_return(
         &self,
         route: ActiveLibraryRoute,
         serial: &str,
         claim: DeviceClaim,
+        order: u64,
+        operation: Uuid,
     ) -> Result<bool> {
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
                         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
-                        let prefix = physical_key(serial, b'q', &[]);
-                        if !requests::prefix_has_rows(&tr, &prefix).await? {
+                        let Some((queue, idx)) =
+                            queued_return_at(&tr, ns, serial, claim, order, operation).await?
+                        else {
                             return Ok(false);
-                        }
+                        };
                         match handoff::drive::require_admitting(&tr, ns, serial).await {
                             Err(error) if matches!(error.domain(), CatalogError::OwnerFenced) => {
                                 return Ok(false);
                             }
                             other => other?,
                         }
-                        rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
-                        let page = read_page(&tr, &prefix, None, MAX_WAITING_ITEMS, false).await?;
-                        for (queue, raw) in page.items {
-                            let idx: QueuedItem = serde_json::from_slice(&raw)
-                                .map_err(|_| CatalogError::Corrupt("归槽队列索引无效"))?;
-                            let key = accepted_key(idx.domain, idx.principal, idx.batch);
-                            let mut saved = read::<AcceptedBatch>(&tr, &key)
+                        let (key, mut saved, pos) = dispatch::indexed(&tr, &idx).await?;
+                        let original = &saved.prepared.items[pos].resolution;
+                        let Some(path) = &original.drive else {
+                            return Ok(false);
+                        };
+                        let scope = original
+                            .scope
+                            .as_ref()
+                            .filter(|scope| scope.library_serial == serial)
+                            .ok_or(CatalogError::Corrupt("归槽队列缺少原授权范围"))?;
+                        if saved.items[pos].state != BatchItemState::WaitingResource
+                            || saved.items[pos]
+                                .queue_order
+                                .is_none_or(|order| queue_key(serial, order) != queue)
+                            || idx.domain != saved.prepared.request.management_domain
+                            || idx.principal != saved.prepared.principal
+                        {
+                            return Err(CatalogError::Corrupt("归槽队列与原范围不符"));
+                        }
+                        let reason = if chrono::Utc::now().timestamp() >= saved.queue_deadline {
+                            Some("queue_deadline_exceeded")
+                        } else if library_observations::waiting_for_source_sample(
+                            &tr,
+                            ns,
+                            serial,
+                            &path.plan.barcode,
+                            path.plan.source.address,
+                            true,
+                        )
+                        .await?
+                            || path.waiting_for_home(&tr, ns, serial).await?
+                        {
+                            return Ok(false);
+                        } else if !still_bound(&tr, ns, serial, &saved.prepared.request, path)
+                            .await?
+                        {
+                            Some("original_drive_mount_ended")
+                        } else {
+                            None
+                        };
+                        if let Some(reason) = reason {
+                            saved.items[pos] = BatchItemResult::reject(reason);
+                            write(&tr, &key, &saved)?;
+                            tr.clear(&queue);
+                            return Ok(false);
+                        }
+                        if pending(&tr, ns, serial).await?.is_some()
+                            || exclusion::current_at(&tr, ns, serial).await?.is_some()
+                        {
+                            return Ok(false);
+                        }
+                        match native_device::require_library_available(&tr, ns, serial).await {
+                            Err(error) if matches!(error.domain(), CatalogError::PoolBusy) => {
+                                return Ok(false);
+                            }
+                            other => other?,
+                        }
+                        let epoch = window(&tr, ns).await?.accepting;
+                        let child = path.request(serial, epoch, idx.item)?;
+                        let binding = DriveReturnBinding {
+                            domain: idx.domain,
+                            principal: idx.principal,
+                            scope: scope.clone(),
+                            path: path.clone(),
+                            confirmed_revision: None,
+                            epoch,
+                            queue_order: order,
+                            queue_deadline: saved.queue_deadline,
+                        };
+                        let binding_key = binding_key(serial, idx.item);
+                        if tr.get(&binding_key, false).await?.is_some()
+                            || read_task_at(&tr, ns, serial, epoch, idx.item)
                                 .await?
-                                .ok_or(CatalogError::Incomplete)?;
-                            let pos = saved
-                                .prepared
-                                .items
-                                .iter()
-                                .position(|item| item.item_id == idx.item)
-                                .ok_or(CatalogError::Corrupt("归槽队列缺少原项目"))?;
-                            let original = &saved.prepared.items[pos].resolution;
-                            let Some(path) = &original.drive else {
-                                continue;
-                            };
-                            let scope = original
-                                .scope
-                                .as_ref()
-                                .filter(|scope| scope.library_serial == serial)
-                                .ok_or(CatalogError::Corrupt("归槽队列缺少原授权范围"))?;
-                            if saved.items[pos].state != BatchItemState::WaitingResource
-                                || saved.items[pos]
-                                    .queue_order
-                                    .is_none_or(|order| queue_key(serial, order) != queue)
-                                || idx.domain != saved.prepared.request.management_domain
-                                || idx.principal != saved.prepared.principal
-                            {
-                                return Err(CatalogError::Corrupt("归槽队列与原范围不符"));
-                            }
-                            let reason = if chrono::Utc::now().timestamp() >= saved.queue_deadline {
-                                Some("queue_deadline_exceeded")
-                            } else if !still_bound(&tr, ns, serial, &saved.prepared.request, path)
-                                .await?
-                            {
-                                Some("original_drive_mount_ended")
-                            } else {
-                                None
-                            };
-                            if let Some(reason) = reason {
-                                saved.items[pos] = BatchItemResult::reject(reason);
-                                write(&tr, &key, &saved)?;
-                                tr.clear(&queue);
-                                continue;
-                            }
-                            if current_ie_inventory_at(&tr, ns, serial).await?.is_none_or(
-                                |inventory| {
-                                    inventory
-                                        .occupied_storage
-                                        .contains(&path.plan.destination.address)
-                                },
-                            ) {
-                                continue;
-                            }
-                            require_management_domain(&tr, idx.domain).await?;
-                            if pending(&tr, ns, serial).await?.is_some()
-                                || exclusion::current_at(&tr, ns, serial).await?.is_some()
+                                .is_some()
+                        {
+                            saved.items[pos] = BatchItemResult::reject("operation_id_conflict");
+                            write(&tr, &key, &saved)?;
+                            tr.clear(&queue);
+                            return Ok(false);
+                        }
+                        if path.drive_busy(&tr, serial, &child).await? {
+                            return Ok(false);
+                        }
+                        match enqueue_at(&tr, serial, &child).await {
+                            Err(error)
+                                if matches!(error.domain(), CatalogError::ManagementQueueFull) =>
                             {
                                 return Ok(false);
                             }
-                            match native_device::require_library_available(&tr, ns, serial).await {
-                                Err(error) if matches!(error.domain(), CatalogError::PoolBusy) => {
-                                    return Ok(false);
-                                }
-                                other => other?,
+                            other => {
+                                other?;
                             }
-                            let epoch = window(&tr, ns).await?.accepting;
-                            let child = path.request(serial, epoch, idx.item)?;
-                            let binding = DriveReturnBinding {
-                                domain: idx.domain,
-                                principal: idx.principal,
-                                scope: scope.clone(),
-                                path: path.clone(),
-                                confirmed_revision: None,
-                                epoch,
-                                queue_deadline: saved.queue_deadline,
-                            };
-                            let binding_key = binding_key(serial, idx.item);
-                            if tr.get(&binding_key, false).await?.is_some()
-                                || read_task_at(&tr, ns, serial, epoch, idx.item)
-                                    .await?
-                                    .is_some()
-                            {
-                                saved.items[pos] = BatchItemResult::reject("operation_id_conflict");
-                                write(&tr, &key, &saved)?;
-                                tr.clear(&queue);
-                                continue;
-                            }
-                            match enqueue_at(&tr, serial, &child).await {
-                                Err(error)
-                                    if matches!(
-                                        error.domain(),
-                                        CatalogError::ManagementQueueFull
-                                    ) =>
-                                {
-                                    return Ok(false);
-                                }
-                                other => {
-                                    other?;
-                                }
-                            }
-                            write(&tr, &binding_key, &binding)?;
-                            saved.items[pos].state = BatchItemState::Dispatching;
-                            saved.items[pos].queue_order = None;
-                            write(&tr, &key, &saved)?;
-                            tr.clear(&queue);
-                            return Ok(true);
                         }
-                        Ok(false)
+                        write(&tr, &binding_key, &binding)?;
+                        saved.items[pos].state = BatchItemState::Dispatching;
+                        saved.items[pos].queue_order = None;
+                        write(&tr, &key, &saved)?;
+                        tr.clear(&queue);
+                        Ok(true)
                     }
                     .await
                     .map_err(notifications::atomic_error),

@@ -7,6 +7,7 @@ mod legacy_reconciliation;
 pub(crate) use legacy_reconciliation::LegacyMoveReconciliation;
 mod plan;
 pub(in crate::managed_catalog) use drive::require_move_drive_record;
+pub(super) use drive::require_prepare_at;
 pub use plan::{MoveExecution, MoveLocation, MoveLocationKind, MovePhase, MovePlan};
 
 pub(super) fn validate_execution(task: &Value, request: &ManagementRequest) -> Result<()> {
@@ -640,6 +641,18 @@ impl ManagedCatalog {
             return Ok(None);
         };
         rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
+        // Management keys are ordered by epoch and UUID. When the next
+        // entry is a drive child, use the same eligible batch order that
+        // prevented later exports from taking the gate.
+        let request =
+            if shared_ie::is_drive_return(&tr, serial, request.epoch(), request.operation()).await?
+            {
+                shared_ie::queued_child_at(&tr, ns, serial)
+                    .await?
+                    .unwrap_or(request)
+            } else {
+                request
+            };
         let barcode = request.value()["change"]["barcode"]
             .as_str()
             .expect("barcode");

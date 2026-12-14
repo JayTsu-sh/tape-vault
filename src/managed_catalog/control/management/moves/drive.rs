@@ -93,7 +93,7 @@ async fn writer_epoch(
     }
 }
 
-pub(super) async fn require_prepare_at(
+pub(in crate::managed_catalog::control::management) async fn require_prepare_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,

@@ -1232,12 +1232,57 @@ fn queue_key(serial: &str, order: u64) -> Vec<u8> {
     physical_key(serial, b'q', &order.to_be_bytes())
 }
 
-async fn queue_item(tr: &Transaction, serial: &str, item: &QueuedItem) -> Result<Option<u64>> {
+async fn queued_return_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    claim: DeviceClaim,
+    order: u64,
+    operation: Uuid,
+) -> Result<Option<(Vec<u8>, QueuedItem)>> {
+    let key = queue_key(serial, order);
+    let Some(idx) = read::<QueuedItem>(tr, &key).await? else {
+        return Ok(None);
+    };
+    if idx.item != operation {
+        return Err(CatalogError::OwnerFenced);
+    }
+    require_management_domain(tr, idx.domain).await?;
+    rescan::require_changer_inflight_at(tr, ns, serial, claim).await?;
+    if drive_return::queued_child_at(tr, ns, serial)
+        .await?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    Ok(Some((key, idx)))
+}
+
+// The station remembers a released operation across slots. Keep the
+// batch ID reserved even if cancellation precedes the first MOVE record.
+pub(super) fn batch_operation_key(serial: &str, operation: Uuid) -> Vec<u8> {
+    physical_key(serial, 0x1b, operation.as_bytes())
+}
+
+async fn queue_item(
+    tr: &Transaction,
+    serial: &str,
+    item: &QueuedItem,
+    target: Option<u16>,
+) -> Result<BatchItemResult> {
     let prefix = physical_key(serial, b'q', &[]);
     let current = read_page(tr, &prefix, None, MAX_WAITING_ITEMS, false).await?;
     if current.items.len() >= MAX_WAITING_ITEMS {
-        return Ok(None);
+        return Ok(BatchItemResult::reject("waiting_queue_full"));
     }
+    let operation = batch_operation_key(serial, item.item);
+    if tr.get(&operation, false).await?.is_some()
+        || intake::operation_exists(tr, serial, item.item).await?
+        || read_export(tr, serial, item.item).await?.is_some()
+    {
+        return Ok(BatchItemResult::reject("operation_id_conflict"));
+    }
+    tr.set(&operation, item.batch.as_bytes());
     let sequence = physical_key(serial, b'n', &[]);
     let previous = match tr.get(&sequence, false).await? {
         None => 0,
@@ -1249,7 +1294,12 @@ async fn queue_item(tr: &Transaction, serial: &str, item: &QueuedItem) -> Result
         .ok_or(CatalogError::Corrupt("共享出库等槽顺序超限"))?;
     tr.set(&sequence, &order.to_be_bytes());
     write(tr, &queue_key(serial, order), item)?;
-    Ok(Some(order))
+    Ok(BatchItemResult {
+        state: BatchItemState::WaitingResource,
+        reason: None,
+        queue_order: Some(order),
+        target,
+    })
 }
 
 async fn already_there(
@@ -1316,15 +1366,13 @@ async fn accept_item(
             batch: prepared.batch_id,
             item: original.item_id,
         };
-        let Some(order) = queue_item(tr, serial, &queued).await? else {
-            return Ok(BatchItemResult::reject("waiting_queue_full"));
-        };
-        return Ok(BatchItemResult {
-            state: BatchItemState::WaitingResource,
-            reason: None,
-            queue_order: Some(order),
-            target: (!task.select_on_dispatch).then_some(task.plan.destination.address),
-        });
+        return queue_item(
+            tr,
+            serial,
+            &queued,
+            (!task.select_on_dispatch).then_some(task.plan.destination.address),
+        )
+        .await;
     }
     if let Some(path) = &original.resolution.drive {
         if prepared.expires_at <= now {
@@ -1350,15 +1398,11 @@ async fn accept_item(
             batch: prepared.batch_id,
             item: original.item_id,
         };
-        let Some(order) = queue_item(tr, serial, &queued).await? else {
-            return Ok(BatchItemResult::reject("waiting_queue_full"));
-        };
-        return Ok(BatchItemResult {
-            state: BatchItemState::WaitingResource,
-            reason: None,
-            queue_order: Some(order),
-            target: Some(path.plan.destination.address),
-        });
+        let result = queue_item(tr, serial, &queued, Some(path.plan.destination.address)).await?;
+        if result.state == BatchItemState::WaitingResource {
+            path.bind_mount(tr, serial).await?;
+        }
+        return Ok(result);
     }
     let Some(source) = &original.resolution.source else {
         return Ok(BatchItemResult::reject(
@@ -1406,15 +1450,7 @@ async fn accept_item(
         batch: prepared.batch_id,
         item: original.item_id,
     };
-    let Some(order) = queue_item(tr, serial, &queued).await? else {
-        return Ok(BatchItemResult::reject("waiting_queue_full"));
-    };
-    Ok(BatchItemResult {
-        state: BatchItemState::WaitingResource,
-        reason: None,
-        queue_order: Some(order),
-        target: None,
-    })
+    queue_item(tr, serial, &queued, None).await
 }
 
 impl ManagedCatalog {
@@ -1657,10 +1693,7 @@ async fn inbound_still_bound(
         Err(error)
             if matches!(
                 error.domain(),
-                CatalogError::Invalid(_)
-                    | CatalogError::IntakeLibraryMismatch
-                    | CatalogError::Incomplete
-                    | CatalogError::OwnerFenced
+                CatalogError::Invalid(_) | CatalogError::IntakeLibraryMismatch
             ) =>
         {
             Ok(false)
@@ -1790,6 +1823,8 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         serial: &str,
         claim: DeviceClaim,
+        order: u64,
+        operation: Uuid,
     ) -> Result<Option<intake::IntakeTask>> {
         self.db
             .run(|tr, _| async move {
@@ -1797,10 +1832,13 @@ impl ManagedCatalog {
                     async {
                         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
                         let gate = native_device::library_gate(ns, serial);
-                        let prefix = physical_key(serial, b'q', &[]);
+                        let Some((queue, idx)) =
+                            queued_return_at(&tr, ns, serial, claim, order, operation).await?
+                        else {
+                            return Ok(None);
+                        };
                         if tr.get(&gate, false).await?.is_some()
                             || layout_at(&tr, serial).await?.is_none()
-                            || !requests::prefix_has_rows(&tr, &prefix).await?
                         {
                             return Ok(None);
                         }
@@ -1812,108 +1850,105 @@ impl ManagedCatalog {
                                 Err(error)
                             };
                         }
-                        let page = read_page(&tr, &prefix, None, MAX_WAITING_ITEMS, false).await?;
-                        for (queue, raw) in page.items {
-                            let idx: QueuedItem = serde_json::from_slice(&raw)
-                                .map_err(|_| CatalogError::Corrupt("归槽队列索引无效"))?;
-                            let key = accepted_key(idx.domain, idx.principal, idx.batch);
-                            let mut saved = read::<AcceptedBatch>(&tr, &key)
-                                .await?
-                                .ok_or(CatalogError::Incomplete)?;
-                            let pos = saved
-                                .prepared
-                                .items
-                                .iter()
-                                .position(|item| item.item_id == idx.item)
-                                .ok_or(CatalogError::Corrupt("归槽队列缺少原项目"))?;
-                            let Some(task) = saved.prepared.items[pos].resolution.inbound.as_ref()
-                            else {
-                                continue;
-                            };
-                            if task.scope.library_serial != serial
-                                || idx.domain != task.domain
-                                || idx.principal != task.principal
-                                || saved.items[pos].state != BatchItemState::WaitingResource
-                                || saved.items[pos]
-                                    .queue_order
-                                    .is_none_or(|order| queue_key(serial, order) != queue)
-                            {
-                                return Err(CatalogError::Corrupt("归槽队列与原范围不符"));
+                        let (key, mut saved, pos) = dispatch::indexed(&tr, &idx).await?;
+                        let Some(task) = saved.prepared.items[pos].resolution.inbound.as_ref()
+                        else {
+                            return Ok(None);
+                        };
+                        if task.scope.library_serial != serial
+                            || idx.domain != task.domain
+                            || idx.principal != task.principal
+                            || saved.items[pos].state != BatchItemState::WaitingResource
+                            || saved.items[pos]
+                                .queue_order
+                                .is_none_or(|order| queue_key(serial, order) != queue)
+                        {
+                            return Err(CatalogError::Corrupt("归槽队列与原范围不符"));
+                        }
+                        let expired = chrono::Utc::now().timestamp() >= saved.queue_deadline;
+                        if !expired {
+                            match inbound_still_bound(&tr, ns, task).await {
+                                Ok(true) => (),
+                                Ok(false) => {
+                                    saved.items[pos] =
+                                        BatchItemResult::reject("original_handoff_ended");
+                                    write(&tr, &key, &saved)?;
+                                    tr.clear(&queue);
+                                    return Ok(None);
+                                }
+                                Err(e)
+                                    if matches!(
+                                        e.domain(),
+                                        CatalogError::Incomplete
+                                            | CatalogError::PoolBusy
+                                            | CatalogError::OwnerFenced
+                                    ) =>
+                                {
+                                    return Ok(None);
+                                }
+                                Err(e) => return Err(e),
                             }
-                            if chrono::Utc::now().timestamp() >= saved.queue_deadline
-                                || !inbound_still_bound(&tr, ns, task).await?
-                            {
-                                let expired =
-                                    chrono::Utc::now().timestamp() >= saved.queue_deadline;
-                                saved.items[pos] = BatchItemResult::reject(if expired {
-                                    "queue_deadline_exceeded"
-                                } else {
-                                    "original_handoff_ended"
-                                });
-                                write(&tr, &key, &saved)?;
-                                tr.clear(&queue);
-                                continue;
-                            }
-                            if intake::operation_exists(&tr, serial, idx.item).await? {
-                                saved.items[pos] = BatchItemResult::reject("operation_id_conflict");
-                                write(&tr, &key, &saved)?;
-                                tr.clear(&queue);
-                                continue;
-                            }
-                            require_management_domain(&tr, task.domain).await?;
-                            rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
-                            let available =
-                                native_device::require_library_available(&tr, ns, serial).await;
-                            if available.as_ref().is_err_and(|error| {
-                                matches!(error.domain(), CatalogError::PoolBusy)
-                            }) || exclusion::current_at(&tr, ns, serial).await?.is_some()
-                            {
-                                return Ok(None);
-                            }
-                            available?;
-                            let mut task = task.clone();
-                            if task.select_on_dispatch {
-                                let inv =
-                                    library_observations::current_ie_inventory_at(&tr, ns, serial)
-                                        .await?
-                                        .ok_or(CatalogError::Incomplete)?;
-                                let Some(target) = intake::select_home(
-                                    &tr,
-                                    ns,
-                                    serial,
-                                    task.scope.logical_library,
-                                    &task.plan.map,
-                                    &inv,
-                                    task.plan.home_address,
-                                )
-                                .await?
-                                else {
-                                    if saved.items[pos].reason.as_deref()
-                                        != Some("storage_unavailable")
-                                    {
-                                        saved.items[pos].reason =
-                                            Some("storage_unavailable".into());
-                                        write(&tr, &key, &saved)?;
-                                    }
-                                    continue;
-                                };
-                                task.plan.destination.address = target;
-                                task.plan.home_address = Some(target);
-                                task.plan.validate()?;
-                                task.select_on_dispatch = false;
-                                saved.items[pos].target = Some(target);
-                            }
-                            task.request.request_id = idx.item;
-                            task.batch = Some(idx.batch);
-                            saved.items[pos].reason = None;
-                            saved.items[pos].state = BatchItemState::Dispatching;
-                            saved.items[pos].queue_order = None;
+                        } else {
+                            saved.items[pos] = BatchItemResult::reject("queue_deadline_exceeded");
                             write(&tr, &key, &saved)?;
                             tr.clear(&queue);
-                            intake::save(&tr, &task)?;
-                            return Ok(Some(task));
+                            return Ok(None);
                         }
-                        Ok(None)
+                        if intake::operation_exists(&tr, serial, idx.item).await? {
+                            saved.items[pos] = BatchItemResult::reject("operation_id_conflict");
+                            write(&tr, &key, &saved)?;
+                            tr.clear(&queue);
+                            return Ok(None);
+                        }
+                        let available =
+                            native_device::require_library_available(&tr, ns, serial).await;
+                        if available
+                            .as_ref()
+                            .is_err_and(|error| matches!(error.domain(), CatalogError::PoolBusy))
+                            || exclusion::current_at(&tr, ns, serial).await?.is_some()
+                        {
+                            return Ok(None);
+                        }
+                        available?;
+                        let mut task = task.clone();
+                        if task.select_on_dispatch {
+                            let inv =
+                                library_observations::current_ie_inventory_at(&tr, ns, serial)
+                                    .await?
+                                    .ok_or(CatalogError::Incomplete)?;
+                            let Some(target) = intake::select_home(
+                                &tr,
+                                ns,
+                                serial,
+                                task.scope.logical_library,
+                                &task.plan.map,
+                                &inv,
+                                task.plan.home_address,
+                            )
+                            .await?
+                            else {
+                                if saved.items[pos].reason.as_deref() != Some("storage_unavailable")
+                                {
+                                    saved.items[pos].reason = Some("storage_unavailable".into());
+                                    write(&tr, &key, &saved)?;
+                                }
+                                return Ok(None);
+                            };
+                            task.plan.destination.address = target;
+                            task.plan.home_address = Some(target);
+                            task.plan.validate()?;
+                            task.select_on_dispatch = false;
+                            saved.items[pos].target = Some(target);
+                        }
+                        task.request.request_id = idx.item;
+                        task.batch = Some(idx.batch);
+                        saved.items[pos].reason = None;
+                        saved.items[pos].state = BatchItemState::Dispatching;
+                        saved.items[pos].queue_order = None;
+                        write(&tr, &key, &saved)?;
+                        tr.clear(&queue);
+                        intake::save(&tr, &task)?;
+                        Ok(Some(task))
                     }
                     .await
                     .map_err(notifications::atomic_error),
