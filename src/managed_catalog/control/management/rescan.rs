@@ -177,6 +177,8 @@ impl ManagedCatalog {
                         if !routing::drive_mode_at(&tr, serial).await? {
                             return Err(CatalogError::OwnerFenced);
                         }
+                        require_ordinary_task(&tr, serial, request.epoch(), request.operation())
+                            .await?;
                         if let Some(saved) =
                             read_task_at(&tr, ns, serial, request.epoch(), request.operation())
                                 .await?
@@ -220,6 +222,7 @@ impl ManagedCatalog {
                         if !routing::drive_mode_at(&tr, serial).await? {
                             return Err(CatalogError::OwnerFenced);
                         }
+                        require_ordinary_task(&tr, serial, epoch, operation).await?;
                         let (request, task) =
                             task_for_identity(&tr, serial, ns, epoch, operation).await?;
                         let kind = request.value()["change"]["kind"].as_str();

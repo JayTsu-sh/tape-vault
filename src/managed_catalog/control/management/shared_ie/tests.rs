@@ -6,6 +6,23 @@ use crate::scsi::sim::{IE_START, STORAGE_START, SimCartridge, SimLibrary};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[test]
+fn robot_rejects_same_barcode_on_a_different_cartridge() {
+    let library = SimLibrary::new(1, 2, 1);
+    library
+        .insert_cartridge(SimCartridge::blank("TEST01L8", 1 << 20), 0)
+        .unwrap();
+    let device = library.changer_as(1);
+    let capture =
+        || SharedIeObservation::capture_move(&device, IE_START, STORAGE_START, true).unwrap();
+    let before = capture();
+    assert!(library.with_cartridge_mut("TEST01L8", |t| *t =
+        SimCartridge::blank("TEST01L8", 1 << 20)));
+    let after = capture();
+    assert_ne!(before.source_identity, after.source_identity);
+    assert!(!before.same_move_evidence(&after));
+}
+
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，机械手及 I/E 站均为 SimLibrary"]
 async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_continuity() {
@@ -95,6 +112,14 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
     let mut mechanical =
         SharedIeObservation::capture_move(&device, IE_START, STORAGE_START, true).unwrap();
     assert!(mechanical.confirms(&first, false));
+    let mut changed =
+        SharedIeObservation::capture_move(&device, IE_START, STORAGE_START, true).unwrap();
+    assert!(mechanical.same_move_evidence(&changed));
+    changed.source_identity = None;
+    assert!(!mechanical.same_move_evidence(&changed));
+    changed.source_identity = mechanical.source_identity;
+    changed.source_placement = Some([0x55; 24]);
+    assert!(!mechanical.same_move_evidence(&changed));
     mechanical
         .elements
         .iter_mut()
@@ -684,6 +709,27 @@ async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
     let receipt = catalog.request_ie_intake(route, &intake).await.unwrap();
     assert_eq!(receipt["target"], STORAGE_START);
     assert_eq!(receipt["physical_library"], serial);
+    let _lock = library.lock_ie_station().unwrap();
+    let task = catalog
+        .ie_intake_work(route, &serial, claim)
+        .await
+        .unwrap()
+        .unwrap();
+    let before = SharedIeObservation::capture(&device, IE_START, STORAGE_START).unwrap();
+    let command = Uuid::new_v4();
+    assert!(
+        catalog
+            .begin_ie_intake_move(route, claim, &task, &before, command)
+            .await
+            .unwrap()
+    );
+    let operation = task.request.request_id;
+    assert!(
+        catalog
+            .ie_intake_move_allowed(route, claim, &serial, operation, command)
+            .await
+            .unwrap()
+    );
     let dispute: HistoryReview=serde_json::from_value(json!({"action":"dispute","request_id":Uuid::new_v4(),"evidence_id":Uuid::new_v4(),"media_identity":identity,"barcode":"OTHERL8"})).unwrap();
     catalog
         .review_ie_history(&serial, route, domain, principal, &dispute)
@@ -703,10 +749,32 @@ async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
         .await
         .is_err()
     );
-    assert_eq!(
-        catalog.request_ie_intake(route, &intake).await.unwrap(),
-        receipt
+    assert!(
+        !catalog
+            .ie_intake_move_allowed(route, claim, &serial, operation, command)
+            .await
+            .unwrap()
     );
+    let mut stale = claim;
+    stale.round += 1;
+    assert!(
+        catalog
+            .ie_intake_move_allowed(route, stale, &serial, operation, command)
+            .await
+            .is_err()
+    );
+    let moving = catalog
+        .ie_intake_work(route, &serial, claim)
+        .await
+        .unwrap()
+        .unwrap();
+    catalog
+        .update_ie_intake(route, claim, &moving, IntakeProof::NotIssued)
+        .await
+        .unwrap();
+    let replay = catalog.request_ie_intake(route, &intake).await.unwrap();
+    assert_eq!(replay["execution"]["phase"], "not_issued");
+    assert_eq!(replay["execution"]["command"], json!(command));
 }
 
 #[tokio::test]
@@ -1019,6 +1087,22 @@ impl ManagedCatalog {
 impl ManagedCatalog {
     // The gateway fixture pauses the actor while this competing MOVE owns
     // the library gate. Remove only the exact record installed by the test.
+    pub(crate) async fn reserve_return_homes_fixture(&self, serial: &str, reserve: bool) {
+        let tr = self.db.create_trx().unwrap();
+        for address in [STORAGE_START + 2, STORAGE_START + 3] {
+            let key = physical_key(serial, b'h', &address.to_be_bytes());
+            let value = tr.get(&key, false).await.unwrap();
+            if reserve {
+                assert!(value.is_none());
+                tr.set(&key, b"test reservation");
+            } else {
+                assert_eq!(&value.unwrap()[..], b"test reservation");
+                tr.clear(&key);
+            }
+        }
+        tr.commit().await.unwrap();
+    }
+
     pub(crate) async fn ordinary_move_fixture(
         &self,
         ns: Uuid,

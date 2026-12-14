@@ -24,6 +24,19 @@ pub(super) async fn retained(
     require_retained(window, request.epoch(), request.operation())?;
     Ok(window)
 }
+// The gateway owns shared children. Keep internal executor reads unrestricted.
+async fn require_ordinary_task(
+    tr: &Transaction,
+    serial: &str,
+    epoch: u64,
+    operation: Uuid,
+) -> Result<()> {
+    if shared_ie::is_drive_return(tr, serial, epoch, operation).await? {
+        return Err(CatalogError::Invalid("管理请求不存在"));
+    }
+    Ok(())
+}
+
 pub(super) async fn task_for_identity(
     tr: &Transaction,
     serial: &str,
@@ -607,6 +620,8 @@ impl ManagedCatalog {
                         routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
                         let ns = request.namespace();
                         let w = window(&tr, ns).await?;
+                        require_ordinary_task(&tr, serial, request.epoch(), request.operation())
+                            .await?;
                         if let Some(saved) =
                             read_task_at(&tr, ns, serial, request.epoch(), request.operation())
                                 .await?
@@ -685,6 +700,7 @@ impl ManagedCatalog {
                     async {
                         routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
                         let ns = route.route.namespace;
+                        require_ordinary_task(&tr, serial, epoch, operation).await?;
                         let value = read_task_at(&tr, ns, serial, epoch, operation)
                             .await?
                             .ok_or(CatalogError::Invalid("管理请求不存在"))?;
@@ -741,6 +757,9 @@ impl ManagedCatalog {
     ) -> Result<Option<Value>> {
         let tr = self.db.create_trx()?;
         let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        if shared_ie::is_drive_return(&tr, serial, epoch, operation).await? {
+            return Ok(None);
+        }
         let mut value = read_task_at(&tr, ns, serial, epoch, operation).await?;
         if let Some(value) = value.as_mut() {
             project_progress(&tr, value).await?;
@@ -764,34 +783,47 @@ impl ManagedCatalog {
         if after.is_some_and(|key| !key.starts_with(&prefix) || key.len() != prefix.len() + 24) {
             return Err(CatalogError::Invalid("管理分页游标无效"));
         }
-        let rows = read_page(&tr, &prefix, after, limit, false).await?;
-        let mut items = Vec::new();
-        for (key, raw) in rows.items {
-            if key.len() != prefix.len() + 24 {
-                return Err(CatalogError::Corrupt("管理请求键编码"));
+        // A raw next cursor embeds the child's operation UUID. Only expose a
+        // visible task key, and keep scanning past pages of private children.
+        let mut cursor = after.map(<[u8]>::to_vec);
+        loop {
+            let rows = read_page(&tr, &prefix, cursor.as_deref(), limit, false).await?;
+            let mut items = Vec::new();
+            let mut last_visible = None;
+            for (key, raw) in rows.items {
+                if key.len() != prefix.len() + 24 {
+                    return Err(CatalogError::Corrupt("管理请求键编码"));
+                }
+                let epoch = read_u64(&key[prefix.len()..prefix.len() + 8]);
+                let operation = uuid_from(&key[prefix.len() + 8..])?;
+                require_retained(w, epoch, operation)
+                    .map_err(|_| CatalogError::Corrupt("管理记录代次无效"))?;
+                if shared_ie::is_drive_return(&tr, serial, epoch, operation).await? {
+                    continue;
+                }
+                let mut value = task(&raw, serial, ns, epoch, operation)?;
+                require_queue(&tr, ns, serial, epoch, operation, &value).await?;
+                notifications::require_changed_at(
+                    &tr,
+                    ns,
+                    serial,
+                    &task_entity(epoch, operation),
+                    "task.status.changed",
+                    Some(&task_event_view(&value)),
+                )
+                .await?;
+                project_progress(&tr, &mut value).await?;
+                items.push(value);
+                last_visible = Some(key);
             }
-            let epoch = read_u64(&key[prefix.len()..prefix.len() + 8]);
-            let operation = uuid_from(&key[prefix.len() + 8..])?;
-            require_retained(w, epoch, operation)
-                .map_err(|_| CatalogError::Corrupt("管理记录代次无效"))?;
-            let mut value = task(&raw, serial, ns, epoch, operation)?;
-            require_queue(&tr, ns, serial, epoch, operation, &value).await?;
-            notifications::require_changed_at(
-                &tr,
-                ns,
-                serial,
-                &task_entity(epoch, operation),
-                "task.status.changed",
-                Some(&task_event_view(&value)),
-            )
-            .await?;
-            project_progress(&tr, &mut value).await?;
-            items.push(value);
+            if rows.next.is_none() || !items.is_empty() {
+                return Ok(Page {
+                    items,
+                    next: rows.next.and(last_visible),
+                });
+            }
+            cursor = rows.next;
         }
-        Ok(Page {
-            items,
-            next: rows.next,
-        })
     }
     pub async fn next_management(
         &self,
@@ -873,21 +905,24 @@ mod tests {
             json!({"kind":"media-move","pool":null,
             "volume":null,"revision":null,"barcode":"TEST01L8","destination":"ieslot"}),
         );
+        // ADR 0004 permits direct physical ownership until logical activation.
+        // A logical scope must still be rejected, even for the same operation.
+        let mut scoped = intent.value().clone();
+        scoped["change"]["logical_library"] = json!(Uuid::new_v4());
+        let scoped = ManagementRequest::parse(scoped).unwrap();
         assert!(
             catalog
-                .admit_management(&serial, route, owner, &intent)
+                .admit_management(&serial, route, owner, &scoped)
                 .await
                 .is_err()
         );
 
-        let previous = json!({"version":1,"library_serial":serial,"namespace":ns,
-            "operation":operation,"epoch":1,"request":intent.value(),"fingerprint":intent.fingerprint(),
-            "status":"queued","created_at_millis":now(),"completed_at_millis":null,
-            "owner_epoch":0,"result":null,"execution":null});
-        let tr = catalog.db.create_trx().unwrap();
-        write_task(&tr, &intent, &previous).await.unwrap();
-        tr.set(&identity_key(ns, &serial, b'q', 1, operation), b"");
-        tr.commit().await.unwrap();
+        let previous = catalog
+            .admit_management(&serial, route, owner, &intent)
+            .await
+            .unwrap();
+        assert_eq!(previous["status"], "queued");
+        assert_eq!(previous["operation"], json!(operation));
         assert_eq!(
             catalog
                 .admit_management(&serial, route, owner, &intent)

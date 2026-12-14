@@ -117,6 +117,7 @@ struct Active {
     deferred_exports: std::collections::BTreeSet<uuid::Uuid>,
     // A cancelled or failed FDB write cannot make this round retry a
     // rejected authorization. Only the catalog may complete cleanup.
+    stopped_door: Option<(uuid::Uuid, crate::managed_catalog::DoorDecision)>,
     stopped_export: Option<(
         uuid::Uuid,
         Option<crate::scsi::transport::IeLockState>,
@@ -188,6 +189,7 @@ impl Worker {
             moves: media_move::MoveProgress::default(),
             shared_export_due: Instant::now(),
             deferred_exports: Default::default(),
+            stopped_door: None,
             stopped_export: None,
             stopped_intake: None,
             intake_retry: Instant::now(),
@@ -429,12 +431,12 @@ impl Worker {
             return Ok(());
         }
         if self.shared_ie.is_some()
-            && tokio::time::timeout_at(
-                self.inventory_deadline(permit, active.claim.round)?,
+            && shared_ie_door::within_permit(
+                permit,
+                active.claim.round,
                 self.poll_ie_door(active, permit),
             )
-            .await
-            .map_err(|_| unavailable("共享 I/E 门周期回执超时"))??
+            .await?
         {
             active.inventory_due = Instant::now();
             return Ok(());

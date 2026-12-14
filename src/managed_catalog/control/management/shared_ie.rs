@@ -17,9 +17,11 @@ pub(crate) use batches::dispatch::{
 };
 pub(crate) use batches::drive_return::DriveReturnBinding;
 pub(in crate::managed_catalog::control) use batches::drive_return::binding_at as drive_return_binding_at;
+pub(in crate::managed_catalog::control) use batches::drive_return::is_drive_return;
 pub(crate) use batches::{MoveBatchScope, PrepareMoveBatch};
 pub(crate) use door::{
-    DoorPhase, DoorRequest, DoorScope, RemovalReconciliation, RestorePickupReconciliation,
+    DoorDecision, DoorPhase, DoorRequest, DoorScope, RemovalReconciliation,
+    RestorePickupReconciliation,
 };
 pub(in crate::managed_catalog::control) use door::{blocking_deposits_at, door_gate_at};
 pub(in crate::managed_catalog) mod history;
@@ -178,6 +180,16 @@ impl<'a> SharedIeObservation<'a> {
         elements: &[ElementStatus],
     ) -> bool {
         &self.map == map && self.elements == elements
+    }
+
+    // Two internally stable inventories can describe different cartridges.
+    pub(crate) fn same_move_evidence(&self, other: &Self) -> bool {
+        self.inventory_revision == other.inventory_revision
+            && self.continuity == other.continuity
+            && self.source_placement == other.source_placement
+            && self.target_placement == other.target_placement
+            && self.source_identity == other.source_identity
+            && self.target_identity == other.target_identity
     }
 
     pub(crate) fn confirms(&self, export: &SharedExport, arrived: bool) -> bool {

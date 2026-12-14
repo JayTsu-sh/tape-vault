@@ -89,6 +89,19 @@ fn binding_key(serial: &str, operation: Uuid) -> Vec<u8> {
     physical_key(serial, b'V', operation.as_bytes())
 }
 
+pub(in crate::managed_catalog::control) async fn is_drive_return(
+    tr: &Transaction,
+    serial: &str,
+    epoch: u64,
+    operation: Uuid,
+) -> Result<bool> {
+    Ok(
+        read::<DriveReturnBinding>(tr, &binding_key(serial, operation))
+            .await?
+            .is_some_and(|binding| binding.epoch == epoch),
+    )
+}
+
 pub(in crate::managed_catalog::control) async fn binding_at(
     tr: &Transaction,
     serial: &str,
@@ -409,7 +422,10 @@ impl ManagedCatalog {
                                     .await?
                                     .is_some()
                             {
-                                return Err(CatalogError::Corrupt("驱动器归槽操作标识重复"));
+                                saved.items[pos] = BatchItemResult::reject("operation_id_conflict");
+                                write(&tr, &key, &saved)?;
+                                tr.clear(&queue);
+                                continue;
                             }
                             match enqueue_at(&tr, serial, &child).await {
                                 Err(error)

@@ -68,7 +68,7 @@ pub(crate) use control::management::handoff::drive::{
 };
 pub(crate) use control::management::moves::LegacyMoveReconciliation;
 pub(crate) use control::management::shared_ie::{
-    CleanupReason, DispatchPhase, DoorPhase, DoorRequest, DoorScope, ExportDispatch,
+    CleanupReason, DispatchPhase, DoorDecision, DoorPhase, DoorRequest, DoorScope, ExportDispatch,
     ExportPickupPreview, ExportPickupReconciliation, ExportPositionReview, ExportWork,
     HistoryReview, InboundPreview, InboundReconciliation, IntakePhase, IntakeProof, IntakeRequest,
     MoveBatchScope, PrepareIntake, PrepareMoveBatch, RemovalReconciliation,

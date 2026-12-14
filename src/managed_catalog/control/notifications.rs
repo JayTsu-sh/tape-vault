@@ -840,6 +840,16 @@ impl ManagedCatalog {
                 let mut events = Vec::new();
                 for event in scanned {
                     if filter.matches(&event) {
+                        // Keep the immutable journal and ACK positions intact, but
+                        // apply the ordinary task API's visibility on every delivery.
+                        if event["event_type"]=="task.status.changed" && event["injected"]==false
+                            && let Some(raw)=event["data"]["current"]["task_id"].as_str() {
+                            let id=raw.parse::<crate::management_task_id::ManagementTaskId>()
+                                .map_err(CatalogError::Corrupt)?;
+                            if management::shared_ie::is_drive_return(&tr,serial,id.epoch,id.operation).await? {
+                                continue;
+                            }
+                        }
                         let kind = event["event_type"].as_str().expect("validated event type");
                         let start = consumer["type_starts"][kind].as_u64().expect("validated type start");
                         if event["sequence"].as_u64().unwrap() > start { events.push(event); }

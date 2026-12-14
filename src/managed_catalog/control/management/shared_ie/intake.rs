@@ -111,6 +111,12 @@ fn task_key(serial: &str, operation: Uuid) -> Vec<u8> {
     physical_key(serial, b'I', operation.as_bytes())
 }
 
+// Both single-tape receipts and waiting claims reserve their operation ID.
+pub(super) async fn operation_exists(tr: &Transaction, serial: &str, id: Uuid) -> Result<bool> {
+    Ok(tr.get(&task_key(serial, id), false).await?.is_some()
+        || tr.get(&waiting::key(serial, id), false).await?.is_some())
+}
+
 async fn task_at(
     tr: &Transaction,
     ns: Uuid,
@@ -531,7 +537,8 @@ impl ManagedCatalog {
         require_management_domain(&tr, domain).await?;
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
         if let Some(task) = task_at(&tr, ns, serial, request.request_id).await? {
-            if task.principal != principal
+            if task.batch.is_some()
+                || task.principal != principal
                 || task.domain != domain
                 || task.request != *request
                 || task.plan.barcode != barcode
@@ -585,7 +592,8 @@ impl ManagedCatalog {
                         if let Some(saved) =
                             task_at(&tr, ns, serial, task.request.request_id).await?
                         {
-                            if saved.principal != task.principal
+                            if saved.batch.is_some()
+                                || saved.principal != task.principal
                                 || saved.domain != task.domain
                                 || saved.request != task.request
                                 || saved.plan.barcode != task.plan.barcode
@@ -664,7 +672,9 @@ impl ManagedCatalog {
         require_management_domain(&tr, domain).await?;
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
         if let Some(task) = task_at(&tr, ns, serial, operation).await? {
-            return Ok((task.principal == principal && task.domain == domain)
+            return Ok((task.batch.is_none()
+                && task.principal == principal
+                && task.domain == domain)
                 .then(|| Admission::Task(Box::new(task))));
         }
         Ok(waiting::current(&tr, ns, serial, operation)
@@ -758,14 +768,14 @@ impl ManagedCatalog {
             .await?
     }
 
-    pub(crate) async fn require_ie_intake_move(
+    pub(crate) async fn ie_intake_move_allowed(
         &self,
         route: ActiveLibraryRoute,
         claim: DeviceClaim,
         serial: &str,
         operation: Uuid,
         command: Uuid,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let tr = self.db.create_trx()?;
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
         handoff::drive::require_admitting(&tr, ns, serial).await?;
@@ -777,12 +787,20 @@ impl ManagedCatalog {
                     && matches!(task.phase, IntakePhase::Moving { command: saved, .. } if saved == command) =>
             {
                 let identity = task.media_identity.ok_or(CatalogError::Incomplete)?;
-                if history::revision(&tr, serial, &task.plan.barcode, identity).await?
-                    != task.history_revision
+                match history::check_identity(&tr, serial, &task.plan.barcode, identity, false)
+                    .await
                 {
-                    return Err(CatalogError::OwnerFenced);
+                    Ok(revision) => Ok(revision == task.history_revision),
+                    Err(error)
+                        if matches!(
+                            error.domain(),
+                            CatalogError::Invalid(_) | CatalogError::Incomplete
+                        ) =>
+                    {
+                        Ok(false)
+                    }
+                    Err(error) => Err(error),
                 }
-                Ok(())
             }
             _ => Err(CatalogError::OwnerFenced),
         }

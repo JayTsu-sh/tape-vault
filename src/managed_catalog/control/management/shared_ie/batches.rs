@@ -112,6 +112,26 @@ struct PreparedBatch {
     items: Vec<PreparedItem>,
 }
 
+#[cfg(test)]
+impl ManagedCatalog {
+    // Deterministically collide the generated ID with a completed single-tape request.
+    pub(crate) async fn collide_return_fixture(
+        &self,
+        domain: Uuid,
+        principal: Uuid,
+        request: Uuid,
+        existing: Uuid,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        let key = prepare_key(domain, principal, request);
+        let mut prepared = read::<PreparedBatch>(&tr, &key).await.unwrap().unwrap();
+        assert!(prepared.items[0].resolution.inbound.is_some());
+        prepared.items[0].item_id = existing;
+        write(&tr, &key, &prepared).unwrap();
+        tr.commit().await.unwrap();
+    }
+}
+
 impl PreparedBatch {
     fn matches_resolution(expected: &[ResolvedSource], fresh: &[ResolvedSource]) -> bool {
         expected.len() == fresh.len()
@@ -1182,7 +1202,7 @@ impl ManagedCatalog {
         request: &PrepareMoveBatch,
         preview: &MoveBatchPreview,
         proofs: &BTreeMap<String, Uuid>,
-    ) -> Result<Value> {
+    ) -> Result<(Value, bool)> {
         if proofs
             .keys()
             .any(|barcode| !request.barcodes.contains(barcode))
@@ -1212,7 +1232,7 @@ impl ManagedCatalog {
                                 if batch.supplied_proofs != *proofs {
                                     return Err(CatalogError::IdempotencyMismatch);
                                 }
-                                return batch.receipt(&tr, None).await;
+                                return Ok((batch.receipt(&tr, None).await?, true));
                             }
                             let now = chrono::Utc::now().timestamp();
                             let mut items = Vec::with_capacity(prepared.items.len());
@@ -1228,7 +1248,7 @@ impl ManagedCatalog {
                                 items,
                             };
                             write(&tr, &index, &batch)?;
-                            batch.receipt(&tr, None).await
+                            Ok((batch.receipt(&tr, None).await?, false))
                         }
                         .await
                         .map_err(notifications::atomic_error),
@@ -1537,6 +1557,12 @@ impl ManagedCatalog {
                                 tr.clear(&queue);
                                 continue;
                             }
+                            if intake::operation_exists(&tr, serial, idx.item).await? {
+                                saved.items[pos] = BatchItemResult::reject("operation_id_conflict");
+                                write(&tr, &key, &saved)?;
+                                tr.clear(&queue);
+                                continue;
+                            }
                             require_management_domain(&tr, task.domain).await?;
                             rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
                             let available =
@@ -1565,6 +1591,13 @@ impl ManagedCatalog {
                                 )
                                 .await?
                                 else {
+                                    if saved.items[pos].reason.as_deref()
+                                        != Some("storage_unavailable")
+                                    {
+                                        saved.items[pos].reason =
+                                            Some("storage_unavailable".into());
+                                        write(&tr, &key, &saved)?;
+                                    }
                                     continue;
                                 };
                                 task.plan.destination.address = target;
@@ -1575,6 +1608,7 @@ impl ManagedCatalog {
                             }
                             task.request.request_id = idx.item;
                             task.batch = Some(idx.batch);
+                            saved.items[pos].reason = None;
                             saved.items[pos].state = BatchItemState::Dispatching;
                             saved.items[pos].queue_order = None;
                             write(&tr, &key, &saved)?;

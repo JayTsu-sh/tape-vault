@@ -269,6 +269,10 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     const TIMEOUT_TRIGGER: usize = 10;
     const BEFORE_LOCK: usize = TIMEOUT_TRIGGER + 3;
     const AFTER_LOCK: usize = TIMEOUT_TRIGGER + 4;
+    const DOOR_ADMIT: usize = 16;
+    const DOOR_DOWN: usize = 17;
+    const SLOW_DOOR: usize = 18;
+    const QUERY_REVOKED: usize = 15;
     const ISSUANCE_DOWN: usize = 8;
     const INTAKE_AUTH_DOWN: usize = 9;
     let counter = requests.clone();
@@ -299,11 +303,18 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         async move {
             let bytes = axum::body::to_bytes(request.into_body(), 4096).await.unwrap();
             let request: Value = serde_json::from_slice(&bytes).unwrap();
+            if request["action"]=="pickup" && behavior.compare_exchange(DOOR_ADMIT,DOOR_DOWN,Ordering::SeqCst,Ordering::SeqCst).is_err()
+                && behavior.load(Ordering::SeqCst)==DOOR_DOWN {
+                return crate::daemon::http::json_reply(StatusCode::SERVICE_UNAVAILABLE,json!({"error":"pickup unavailable"}));
+            }
+            if behavior.load(Ordering::SeqCst)==SLOW_DOOR && matches!(request["action"].as_str(),Some("inspect_remove"|"pickup")){
+                tokio::time::sleep(Duration::from_millis(2600)).await;
+            }
             if behavior.load(Ordering::SeqCst)==5 && matches!(request["action"].as_str(),Some("intake"|"attest_new_ie_medium")) {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
             // Count prepare, submit and selection before the two lock checks.
-            if request["action"]=="move" && behavior.load(Ordering::SeqCst)>=TIMEOUT_TRIGGER
+            if request["action"]=="move" && (TIMEOUT_TRIGGER..=AFTER_LOCK).contains(&behavior.load(Ordering::SeqCst))
                 && behavior.fetch_sub(1,Ordering::SeqCst)==TIMEOUT_TRIGGER {
                 if station.managed_station_locked(){station.fail_next_lock_status();}
                 tokio::time::sleep(Duration::from_secs(4)).await;
@@ -386,7 +397,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
                 || request["scopes"] == json!([{"library_serial":expected_serial,"logical_library":logical}])
                 || request["scopes"] == json!([{"library_serial":expected_serial,"lock_domain":"physical_station","ie_slots":[101]}]));
             let mode = behavior.load(Ordering::SeqCst);
-            let allow = !(mode==6 && request["scopes"][0]["library_serial"] == expected_other) && mode != 1 && (mode != 3 || request["action"] == "inspect_shared_ie");
+            let allow = !(mode==QUERY_REVOKED && request["action"]=="query_move") && !(mode==6 && request["scopes"][0]["library_serial"] == expected_other) && mode != 1 && (mode != 3 || request["action"] == "inspect_shared_ie");
             crate::daemon::http::json_reply(StatusCode::OK, json!({"version":1,"check_id":if mode==2 {json!(Uuid::new_v4())} else {request["check_id"].clone()},"allow":allow}))
         }
     }));
@@ -599,7 +610,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         let (_, after_intent) = query_gateway(&listener, &serial, domain, &[operator]).await;
         assert_eq!(after_intent["layout_generation"], Value::Null);
         assert_eq!(after_intent["slots"], json!([]));
-        assert_eq!(requests.load(Ordering::SeqCst), 16);
+        assert_eq!(requests.load(Ordering::SeqCst), 17); // Replay also checks query_move.
     }
     sim.enable_changer_pr();
     let provider = OfflineDevices {
@@ -1050,6 +1061,16 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         assert_eq!(status, StatusCode::OK, "{read}");
         assert_eq!(read["status"], "mixed");
         assert_eq!(read["items"][1]["state"], "cancelled");
+        decision.store(QUERY_REVOKED, Ordering::SeqCst);
+        assert_eq!(
+            send("GET", &read_url, Value::Null).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send("POST", "/admin/move-batches", body.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        decision.store(0, Ordering::SeqCst);
         assert_eq!(send("POST", "/admin/move-batches", body).await.1, read);
     }
     // Crash after the door intent commits but before controller submission.
@@ -1067,7 +1088,13 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             .unwrap();
         assert!(
             catalog
-                .issue_ie_door(route, changer_claim, &door_task, true, None)
+                .issue_ie_door(
+                    route,
+                    changer_claim,
+                    &door_task,
+                    crate::managed_catalog::DoorDecision::Approved,
+                    None
+                )
                 .await
                 .is_err()
         );
@@ -1077,7 +1104,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
                     route,
                     changer_claim,
                     &door_task,
-                    true,
+                    crate::managed_catalog::DoorDecision::Approved,
                     changer.ie_door_revision()
                 )
                 .await
@@ -1200,10 +1227,11 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
                         .await
                         .unwrap();
                     let proofs = serde_json::from_value(prepared["source_proofs"].clone()).unwrap();
-                    let queued = catalog
+                    let (queued, replay) = catalog
                         .submit_move_batch(&routes, revoked, &request, &preview, &proofs)
                         .await
                         .unwrap();
+                    assert!(!replay);
                     assert_eq!(queued["items"][0]["state"], "waiting_resource", "{queued}");
                     denied.push(
                         Uuid::parse_str(
@@ -1566,7 +1594,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
     let station = &sim.changer_as(3);
     let wait_for_open = |id| async move {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if station
                 .ie_door_cycle(id)
@@ -1596,10 +1624,33 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     let inspect = format!(
         "/libraries/{serial}/admin/ie-reconciliations/{orphan}/removals?management_domain={domain}"
     );
+    // Admission succeeds. Only the actor's second permission is unavailable.
+    grant(Phase::Serving);
+    decision.store(DOOR_ADMIT, Ordering::SeqCst);
+    let blocked = Uuid::new_v4();
+    let (status, receipt) = send("POST", &inspect, json!({"request_id":blocked})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+    let url = format!(
+        "{}?management_domain={domain}",
+        receipt["status_url"].as_str().unwrap()
+    );
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let (_, result) = send("GET", &url, Value::Null).await;
+        if result["state"] == "refused" {
+            assert_eq!(result["result"], "authorization_unavailable");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{result}");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(station.ie_door_cycle(blocked).unwrap().is_none());
+    decision.store(SLOW_DOOR, Ordering::SeqCst);
     let inspection = Uuid::new_v4();
     let (status, receipt) = send("POST", &inspect, json!({"request_id":inspection})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
     wait_for_open(inspection).await;
+    decision.store(0, Ordering::SeqCst);
     sim.set_ie_station_open(false).unwrap();
     let receipt_url = format!(
         "{}?management_domain={domain}",
@@ -1890,6 +1941,70 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     decision.store(0, Ordering::SeqCst);
     let (_, same) = single_move("ieslot", None).await;
     assert_eq!(same["items"][0]["reason"], "already_at_ie");
+    // A batch item ID shares the receipt namespace with direct operations.
+    let original = send("GET", &intake_url, Value::Null).await;
+    assert_eq!(original.1["execution"]["phase"], "succeeded");
+    for conflict in [true, false] {
+        let request_id = Uuid::new_v4();
+        let mut body = json!({"management_domain":domain,"request_id":request_id,"barcodes":["T003L8"],"library":logical,"location":"homeslot"});
+        let (_, prepared) = send("POST", "/admin/move-batches/prepare", body.clone()).await;
+        body["source_proofs"] = prepared["source_proofs"].clone();
+        if conflict {
+            catalog
+                .collide_return_fixture(
+                    domain,
+                    operator,
+                    request_id,
+                    serde_json::from_value(intake["operation"].clone()).unwrap(),
+                )
+                .await;
+        } else {
+            catalog.reserve_return_homes_fixture(&serial, true).await;
+        }
+        let (_, accepted) = send("POST", "/admin/move-batches", body).await;
+        let base = accepted["status_url"].as_str().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(7);
+        loop {
+            let (_, batch) = send(
+                "GET",
+                &format!("{base}?management_domain={domain}"),
+                Value::Null,
+            )
+            .await;
+            if batch["items"][0]["reason"]
+                == if conflict {
+                    "operation_id_conflict"
+                } else {
+                    "storage_unavailable"
+                }
+            {
+                assert_eq!(
+                    batch["items"][0]["state"],
+                    if conflict {
+                        "rejected"
+                    } else {
+                        "waiting_resource"
+                    }
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "{batch}");
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        if conflict {
+            assert_eq!(send("GET", &intake_url, Value::Null).await, original);
+        } else {
+            let (_, cancelled) = send(
+                "POST",
+                &format!("{base}/cancel?management_domain={domain}"),
+                Value::Null,
+            )
+            .await;
+            assert_eq!(cancelled["items"][0]["state"], "cancelled");
+            assert!(cancelled["items"][0].get("reason").is_none());
+            catalog.reserve_return_homes_fixture(&serial, false).await;
+        }
+    }
     sim.fail_second_locked_map_read();
     let (_, failed) = single_move("homeslot", Some("move_not_issued")).await;
     assert_eq!(failed["items"][0]["state"], "rejected");
@@ -2205,6 +2320,78 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     assert_eq!(prepared["items"][0]["state"], "prepared", "{prepared}");
     assert_eq!(prepared["items"][0]["source"], map.dt_start);
     assert_eq!(prepared["items"][0]["target"], actual_home);
+    // Queue a genuine child while the actors are paused. The gateway can
+    // cancel it, but ordinary management APIs must neither see nor mutate it.
+    let consumer = catalog
+        .create_notify_consumer(
+            &serial,
+            route,
+            "ordinary-tasks",
+            &crate::managed_catalog::NotifyFilter {
+                event_types: vec!["task.status.changed".into()],
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    let mut protected = drive_return.clone();
+    protected["request_id"] = json!(Uuid::new_v4());
+    let (_, proof) = send("POST", "/admin/move-batches/prepare", protected.clone()).await;
+    protected["source_proofs"] = proof["source_proofs"].clone();
+    let (_, batch) = send("POST", "/admin/move-batches", protected).await;
+    assert!(
+        catalog
+            .try_queue_drive_return(route, &serial, reacquired_changer)
+            .await
+            .unwrap(),
+        "{batch}"
+    );
+    let child = Uuid::parse_str(batch["items"][0]["item_id"].as_str().unwrap()).unwrap();
+    let epoch = catalog
+        .active_management_window(&serial, route)
+        .await
+        .unwrap()
+        .accepting;
+    assert!(
+        catalog
+            .management_task(&serial, route, epoch, child)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let page = catalog
+        .list_management_tasks(&serial, route, None, 100)
+        .await
+        .unwrap();
+    assert!(
+        !page
+            .items
+            .iter()
+            .any(|task| task["operation"] == json!(child))
+    );
+    assert!(
+        catalog
+            .cancel_drive_management(&serial, route, epoch, child)
+            .await
+            .is_err()
+    );
+    let url = format!(
+        "{}/cancel?management_domain={domain}",
+        batch["status_url"].as_str().unwrap()
+    );
+    let (_, cancelled) = send("POST", &url, Value::Null).await;
+    assert_eq!(cancelled["items"][0]["state"], "cancelled", "{cancelled}");
+    let events = catalog
+        .notify_batch(
+            &serial,
+            route,
+            "ordinary-tasks",
+            serde_json::from_value(consumer["generation"].clone()).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(events["events"].as_array().unwrap().is_empty(), "{events}");
     robot.move_medium_once(map.dt_start, actual_home).unwrap();
     robot.move_medium_once(actual_home, map.dt_start).unwrap();
     publish_drive_inventory().await;

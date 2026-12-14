@@ -68,9 +68,12 @@ impl Worker {
                     {
                         refusal = Some(CleanupReason::OriginalSourceChanged);
                     } else {
-                        refusal = match config
-                            .verify_issuance(task.principal, task.issuance_scope())
-                            .await
+                        refusal = match shared_ie::authorize_or_stop(
+                            &mut active.stopped_intake,
+                            (operation, lock, CleanupReason::IssuanceUnavailable),
+                            config.verify_issuance(task.principal, task.issuance_scope()),
+                        )
+                        .await
                         {
                             Ok(true) => None,
                             Ok(false) => Some(CleanupReason::IssuanceRevoked),
@@ -82,9 +85,12 @@ impl Worker {
                     }
                 }
                 if refusal.is_none() {
-                    refusal = match config
-                        .authorize_media(task.action(), task.principal, &task.scope)
-                        .await
+                    refusal = match shared_ie::authorize_or_stop(
+                        &mut active.stopped_intake,
+                        (operation, lock, CleanupReason::AuthorizationUnavailable),
+                        config.authorize_media(task.action(), task.principal, &task.scope),
+                    )
+                    .await
                     {
                         Ok(true) => None,
                         Ok(false) => Some(CleanupReason::AuthorizationRevoked),
@@ -148,24 +154,22 @@ impl Worker {
                     }
                     Err(error) => return Err(catalog(error)),
                 }
-                let submitted = std::cell::Cell::new(false);
-                let mark_move = |cdb: &[u8]| {
-                    if cdb.first() == Some(&crate::scsi::cdb::opcode::MOVE_MEDIUM) {
-                        submitted.set(true);
-                    }
-                    Ok(())
-                };
+                let submission = shared_ie::MovePreflight::default();
+                let mark_move = |cdb: &[u8]| submission.check(cdb);
                 let issue = || -> Result<()> {
                     let guarded = Guard::new(device, || {
                         reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
-                        futures_executor::block_on(control.catalog.require_ie_intake_move(
-                            control.route,
-                            claim,
-                            serial,
-                            operation,
-                            command,
-                        ))
-                        .map_err(catalog)
+                        let allowed =
+                            futures_executor::block_on(control.catalog.ie_intake_move_allowed(
+                                control.route,
+                                claim,
+                                serial,
+                                operation,
+                                command,
+                            ))
+                            .map_err(catalog)?;
+                        submission.record_policy(allowed);
+                        Ok(())
                     })
                     .with_preflight(&mark_move);
                     let mut robot = MediumChanger::new(&guarded);
@@ -177,10 +181,10 @@ impl Worker {
                     robot.move_medium_once(source, target)
                 };
                 if let Err(error) = issue() {
-                    if !submitted.get()
-                        && !reservation::ownership_lost(&error)
+                    if submission.unissued(&error)
                         && let IeLockState::Locked(original) = lock
                     {
+                        reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
                         let mut moving = task.clone();
                         moving.phase = IntakePhase::Moving {
                             command,

@@ -7,15 +7,33 @@ use crate::managed_catalog::{
 use crate::scsi::transport::IeLockState;
 use uuid::Uuid;
 
-// No MOVE intent exists yet. On timeout, clean up this operation's
-// interlock through the same durable path as explicit revocation.
+// An outer lease deadline can drop the future without returning an error.
+// Preserve the refusal in this execution round until an explicit grant.
+pub(super) async fn authorize_or_stop<T>(
+    stopped: &mut Option<T>,
+    refusal: T,
+    check: impl Future<Output = Result<bool>>,
+) -> Result<bool> {
+    *stopped = Some(refusal);
+    let approved = check.await?;
+    if approved {
+        *stopped = None;
+    }
+    Ok(approved)
+}
+
 async fn lock_authorization_failure(
     config: &SharedIeGatewayConfig,
     gate: &ExportDispatch,
+    stopped: &mut Option<(Uuid, Option<IeLockState>, CleanupReason)>,
+    lock: Option<IeLockState>,
 ) -> Option<CleanupReason> {
-    match config
-        .authorize_move(gate.binding.principal, &gate.scope)
-        .await
+    match authorize_or_stop(
+        stopped,
+        (gate.name(), lock, CleanupReason::AuthorizationUnavailable),
+        config.authorize_move(gate.binding.principal, &gate.scope),
+    )
+    .await
     {
         Ok(true) => None,
         Ok(false) => Some(CleanupReason::AuthorizationRevoked),
@@ -90,6 +108,32 @@ async fn authorize_candidate(
         deferred.remove(&operation);
     }
     Ok(allowed)
+}
+
+#[tokio::test]
+async fn renewal_does_not_reauthorize_a_cancelled_lock_check() {
+    let permit = Permission::default();
+    let end = Instant::now() + Duration::from_millis(50);
+    assert!(permit.renew(1, Phase::Serving, end));
+    let deadline = permit.deadline(1, Phase::Serving).unwrap();
+    let mut stopped = None;
+    let token = IeLockState::Locked([9; 24]);
+    let operation = Uuid::new_v4();
+    let refusal = (operation, token, CleanupReason::AuthorizationUnavailable);
+    let check = async {
+        assert!(permit.renew(1, Phase::Serving, end + Duration::from_secs(10)));
+        std::future::pending().await
+    };
+    assert!(
+        tokio::time::timeout_at(
+            deadline.into(),
+            authorize_or_stop(&mut stopped, refusal, check)
+        )
+        .await
+        .is_err()
+    );
+    assert!(permit.allows(1, Phase::Serving));
+    assert!(stopped == Some(refusal));
 }
 
 #[tokio::test]
@@ -349,7 +393,9 @@ impl Worker {
                 } else {
                     Some(device.ie_lock_state(target, operation)?)
                 };
-                if let Some(reason) = lock_authorization_failure(config, gate).await {
+                if let Some(reason) =
+                    lock_authorization_failure(config, gate, &mut active.stopped_export, lock).await
+                {
                     return self.stop_export(active, gate, lock, reason).await;
                 }
                 reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
@@ -366,7 +412,9 @@ impl Worker {
                         .stop_export(active, gate, lock, CleanupReason::OriginalSourceChanged)
                         .await;
                 }
-                if let Some(reason) = lock_authorization_failure(config, gate).await {
+                if let Some(reason) =
+                    lock_authorization_failure(config, gate, &mut active.stopped_export, lock).await
+                {
                     return self.stop_export(active, gate, lock, reason).await;
                 }
                 let command = Uuid::new_v4();
@@ -552,6 +600,50 @@ fn wait_reason_tracks_export_slot_evidence() {
     assert_eq!(export_blocker(&row, false), None);
 }
 
+// A policy rejection is not ownership loss. Latch it separately so Guard
+// still checks the holder but never forwards another command.
+#[derive(Default)]
+pub(super) struct MovePreflight {
+    policy_denied: std::cell::Cell<bool>,
+    submitted: std::cell::Cell<bool>,
+}
+
+impl MovePreflight {
+    pub(super) fn record_policy(&self, allowed: bool) {
+        if !allowed {
+            self.policy_denied.set(true);
+        }
+    }
+    pub(super) fn check(&self, cdb: &[u8]) -> Result<()> {
+        if self.policy_denied.get() {
+            return Err(unavailable("共享搬带实物身份或争议修订已变化"));
+        }
+        if cdb.first() == Some(&crate::scsi::cdb::opcode::MOVE_MEDIUM) {
+            self.submitted.set(true);
+        }
+        Ok(())
+    }
+    pub(super) fn unissued(&self, error: &crate::error::TapeError) -> bool {
+        !self.submitted.get() && !reservation::ownership_lost(error)
+    }
+}
+
+#[test]
+fn policy_denial_stops_submission_without_fencing_the_holder() {
+    let check = MovePreflight::default();
+    check.record_policy(false);
+    check.record_policy(true);
+    let error = check
+        .check(&[crate::scsi::cdb::opcode::MOVE_MEDIUM])
+        .unwrap_err();
+    assert!(check.unissued(&error));
+    let fresh = MovePreflight::default();
+    fresh
+        .check(&[crate::scsi::cdb::opcode::MOVE_MEDIUM])
+        .unwrap();
+    assert!(!fresh.unissued(&error));
+}
+
 pub(in crate::daemon) async fn issue_shared_export(
     control: &DeviceCatalog,
     claim: DeviceClaim,
@@ -564,17 +656,8 @@ pub(in crate::daemon) async fn issue_shared_export(
     let plan = &gate.binding.plan;
     let (source, target) = (plan.source.address, plan.destination.address);
     let returning = gate.returning.is_some();
-    let policy_denied = std::cell::Cell::new(false);
-    let submitted = std::cell::Cell::new(false);
-    let mark_move = |cdb: &[u8]| {
-        if policy_denied.get() {
-            return Err(unavailable("共享出库实物身份或争议修订已变化"));
-        }
-        if cdb.first() == Some(&crate::scsi::cdb::opcode::MOVE_MEDIUM) {
-            submitted.set(true);
-        }
-        Ok(())
-    };
+    let submission = MovePreflight::default();
+    let mark_move = |cdb: &[u8]| submission.check(cdb);
     let issue = || -> Result<()> {
         let checked = Guard::new(device, || {
             reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
@@ -587,18 +670,17 @@ pub(in crate::daemon) async fn issue_shared_export(
                     command,
                 ))
                 .map_err(catalog)?;
-            if !allowed {
-                policy_denied.set(true);
-            }
+            submission.record_policy(allowed);
             Ok(())
         })
         .with_preflight(&mark_move);
         let mut robot = MediumChanger::new(&checked);
         if robot.load_address_map()? != &plan.map
             || !before.confirms(&gate.binding, returning)
-            || gate.robot_only
-                && !SharedIeObservation::capture_move(device, target, source, true)?
-                    .confirms(&gate.binding, returning)
+            || gate.robot_only && {
+                let current = SharedIeObservation::capture_move(device, target, source, true)?;
+                !before.same_move_evidence(&current) || !current.confirms(&gate.binding, returning)
+            }
         {
             return Err(unavailable("共享出库原源、目标或站锁已变化"));
         }
@@ -613,10 +695,10 @@ pub(in crate::daemon) async fn issue_shared_export(
     if let Err(error) = issue() {
         // Return loss to the actor synchronously. A fenced issuer
         // cannot attest non-submission, even if FDB is reachable.
-        if submitted.get() || reservation::ownership_lost(&error) {
+        if !submission.unissued(&error) {
             return Err(error);
         }
-        if policy_denied.get() {
+        if submission.policy_denied.get() {
             reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
         }
         if let Err(write_error) = control

@@ -69,6 +69,14 @@ pub(crate) struct DoorTask {
     result: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DoorDecision {
+    Approved,
+    PreconditionsChanged,
+    Revoked,
+    Unavailable,
+}
+
 impl DoorTask {
     pub(crate) fn action(&self) -> &'static str {
         if self.request.case.is_some() {
@@ -495,7 +503,7 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         claim: DeviceClaim,
         task: &DoorTask,
-        approved: bool,
+        decision: DoorDecision,
         revision: Option<[u8; 24]>,
     ) -> Result<bool> {
         let serial = &task.scope.library_serial;
@@ -511,6 +519,7 @@ impl ManagedCatalog {
                             return Ok(false);
                         }
                         let mut next = task.clone();
+                        let approved = decision == DoorDecision::Approved;
                         if approved {
                             handoff::drive::require_admitting(&tr, ns, serial).await?;
                             if !task.started_by(claim) {
@@ -522,7 +531,14 @@ impl ManagedCatalog {
                             write(&tr, &native_device::library_gate(ns, serial), &next)?;
                         } else {
                             next.phase = DoorPhase::Refused;
-                            next.result = Some("door_preconditions_not_met".into());
+                            next.result = Some(
+                                match decision {
+                                    DoorDecision::Revoked => "authorization_revoked",
+                                    DoorDecision::Unavailable => "authorization_unavailable",
+                                    _ => "door_preconditions_not_met",
+                                }
+                                .into(),
+                            );
                             tr.clear(&native_device::library_gate(ns, serial));
                         }
                         write(&tr, &task_key(serial, task.request.request_id), &next)?;

@@ -1,9 +1,57 @@
 //! Consume only the original durable permit, then observe the device's door cycle.
 use super::*;
-use crate::managed_catalog::DoorPhase;
+use crate::managed_catalog::{DoorDecision, DoorPhase};
+
+// Recheck the same serving round at each lease boundary. Keep the same
+// authorization future and the original total budget across renewals.
+pub(super) async fn within_permit(
+    permit: &Permission,
+    round: u64,
+    work: impl Future<Output = Result<bool>>,
+) -> Result<bool> {
+    let end = Instant::now()
+        + INVENTORY_RPC_BUDGET
+        + 2 * super::super::http::shared_ie_gateway::AUTH_TIMEOUT;
+    tokio::pin!(work);
+    loop {
+        let lease = permit.deadline(round, Phase::Serving).ok_or_else(|| {
+            crate::error::TapeError::OwnershipLost {
+                device: "共享 I/E 站门".into(),
+                detail: "站门执行许可已失效".into(),
+            }
+        })?;
+        match tokio::time::timeout_at(end.min(lease).into(), &mut work).await {
+            Ok(result) => return result,
+            Err(_) if Instant::now() >= end => return Err(unavailable("共享 I/E 门周期回执超时")),
+            Err(_) => continue,
+        }
+    }
+}
+
+#[tokio::test]
+async fn door_check_survives_same_round_renewal_only() {
+    let permit = Permission::default();
+    assert!(permit.renew(
+        1,
+        Phase::Serving,
+        Instant::now() + Duration::from_millis(70)
+    ));
+    let work = async {
+        assert!(permit.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(6)));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        Ok(true)
+    };
+    assert!(within_permit(&permit, 1, work).await.unwrap());
+    permit.close(1);
+    assert!(within_permit(&permit, 1, async { Ok(true) }).await.is_err());
+}
 
 impl Worker {
-    pub(super) async fn poll_ie_door(&self, active: &Active, permit: &Permission) -> Result<bool> {
+    pub(super) async fn poll_ie_door(
+        &self,
+        active: &mut Active,
+        permit: &Permission,
+    ) -> Result<bool> {
         let Some(config) = self.shared_ie.as_ref() else {
             return Ok(false);
         };
@@ -24,7 +72,13 @@ impl Worker {
             DoorPhase::Pending => {
                 let revision = device.ie_door_revision();
                 let mut approved = false;
-                if revision.is_some()
+                let operation = task.request.request_id;
+                let mut decision = active
+                    .stopped_door
+                    .filter(|(id, _)| *id == operation)
+                    .map(|(_, reason)| reason);
+                if decision.is_none()
+                    && revision.is_some()
                     && task.started_by(claim)
                     && device.ie_door_scope().as_ref() == Some(&task.scope.ie_slots)
                 {
@@ -49,26 +103,51 @@ impl Worker {
                                 && device.ie_slot_generation(task.target) == Some(generation)
                         } else {
                             target.import_enabled == Some(true) && !target.full
-                        }
-                        && config
-                            .authorize_door(task.principal, task.action(), &task.scope)
-                            .await?;
+                        };
                 }
-                if approved && task.request.case.is_some() {
-                    approved = config
-                        .authorize_door(task.principal, "pickup", &task.scope)
-                        .await?;
+                if approved {
+                    let check = async {
+                        if !config
+                            .authorize_door(task.principal, task.action(), &task.scope)
+                            .await?
+                        {
+                            return Ok(false);
+                        }
+                        if task.request.case.is_some() {
+                            return config
+                                .authorize_door(task.principal, "pickup", &task.scope)
+                                .await;
+                        }
+                        Ok(true)
+                    };
+                    decision = Some(
+                        match shared_ie::authorize_or_stop(
+                            &mut active.stopped_door,
+                            (operation, DoorDecision::Unavailable),
+                            check,
+                        )
+                        .await
+                        {
+                            Ok(true) => DoorDecision::Approved,
+                            Ok(false) => DoorDecision::Revoked,
+                            Err(error) => {
+                                log::warn!("共享站门 {operation} 授权失败：{error}");
+                                DoorDecision::Unavailable
+                            }
+                        },
+                    );
+                }
+                let mut decision = decision.unwrap_or(DoorDecision::PreconditionsChanged);
+                if decision == DoorDecision::Approved && device.ie_door_revision() != revision {
+                    decision = DoorDecision::PreconditionsChanged;
+                }
+                if decision != DoorDecision::Approved {
+                    active.stopped_door = Some((operation, decision));
                 }
                 reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
                 if control
                     .catalog
-                    .issue_ie_door(
-                        control.route,
-                        claim,
-                        &task,
-                        approved && device.ie_door_revision() == revision,
-                        revision,
-                    )
+                    .issue_ie_door(control.route, claim, &task, decision, revision)
                     .await
                     .map_err(catalog)?
                 {
@@ -78,6 +157,7 @@ impl Worker {
                         claim.reservation(),
                     )?;
                 }
+                active.stopped_door = None;
             }
             DoorPhase::Issued => {
                 let Some(cycle) = device.ie_door_cycle(task.request.request_id)? else {

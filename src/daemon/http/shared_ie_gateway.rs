@@ -1526,7 +1526,17 @@ async fn submit_batch(State(ctx): State<Arc<Context>>, request: Request) -> Resp
         )
         .await
     {
-        Ok(receipt) => super::json_reply(StatusCode::ACCEPTED, receipt),
+        Ok((receipt, replay)) => {
+            // The committing attempt may have retried after another submit won.
+            if replay
+                && !scopes.is_empty()
+                && let Err((status, code)) =
+                    authorize_scopes(&ctx.config, principal, "query_move", &scopes).await
+            {
+                return error(status, code);
+            }
+            super::json_reply(StatusCode::ACCEPTED, receipt)
+        }
         Err(failure) => move_batch_error(failure),
     }
 }
