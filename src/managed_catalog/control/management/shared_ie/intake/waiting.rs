@@ -6,28 +6,27 @@ use super::*;
 pub(crate) struct Waiting {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) known: bool,
-    pub(super) request: IntakeRequest,
+    pub(in super::super) request: IntakeRequest,
     pub(super) principal: Uuid,
-    pub(super) domain: Uuid,
+    pub(in super::super) domain: Uuid,
     pub(super) namespace: Uuid,
     pub(super) scope: MoveBatchScope,
     pub(super) layout: Uuid,
     pub(super) source: u16,
-    pub(super) generation: Uuid,
+    pub(in super::super) generation: Uuid,
     pub(super) placement: [u8; 24],
     pub(super) identity: Uuid,
     pub(super) barcode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) history_revision: Option<Uuid>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) order: Option<u64>,
-    pub(super) deadline: i64,
+    pub(super) order: u64,
+    pub(in super::super) deadline: i64,
     pub(super) phase: ClaimPhase,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum ClaimPhase {
+pub(in super::super) enum ClaimPhase {
     WaitingResource,
     Cancelled,
     Expired,
@@ -115,7 +114,11 @@ pub(in super::super) async fn require_free(
     Ok(())
 }
 
-fn finish(tr: &Transaction, wait: &mut Waiting, phase: ClaimPhase) -> Result<()> {
+pub(in super::super) fn finish(
+    tr: &Transaction,
+    wait: &mut Waiting,
+    phase: ClaimPhase,
+) -> Result<()> {
     let serial = wait.scope.library_serial.clone();
     wait.phase = phase;
     tr.clear(&index(&serial, wait.source));
@@ -137,12 +140,14 @@ pub(in super::super) async fn ordered(
         let wait = current(tr, ns, serial, id)
             .await?
             .ok_or(CatalogError::Incomplete)?;
-        if wait.phase != ClaimPhase::WaitingResource || index(serial, wait.source) != k {
+        if wait.order == 0
+            || wait.phase != ClaimPhase::WaitingResource
+            || index(serial, wait.source) != k
+        {
             return Err(CatalogError::Incomplete);
         }
         queue.push(wait);
     }
-    // Stable ordering preserves address order for legacy claims without a ticket.
     queue.sort_by_key(|wait| wait.order);
     Ok(queue)
 }
@@ -184,7 +189,11 @@ pub(super) async fn enqueue(
     {
         return Err(CatalogError::PoolBusy);
     }
-    if pending_at(tr, ns, serial).await?.is_none() {
+    if let Some(active) = pending_at(tr, ns, serial).await? {
+        if active.plan.source.address == source || active.deposit == wait.generation {
+            return Err(CatalogError::PoolBusy);
+        }
+    } else {
         native_device::require_library_available(tr, ns, serial).await?;
     }
     exclusion::require_available_at(tr, ns, serial).await?;
@@ -199,7 +208,7 @@ pub(super) async fn enqueue(
         .checked_add(1)
         .ok_or(CatalogError::Incomplete)?;
     write(tr, &counter, &order)?;
-    fresh.order = Some(order);
+    fresh.order = order;
     fresh.deadline = deadline;
     write(tr, &key(serial, id), &fresh)?;
     write(tr, &index(serial, source), &id)?;
@@ -490,9 +499,20 @@ impl Waiting {
     }
 }
 
+#[cfg(test)]
+impl ManagedCatalog {
+    pub(crate) async fn expire_claim_fixture(&self, ns: Uuid, serial: &str, address: u16) {
+        let tr = self.db.create_trx().unwrap();
+        let mut wait = snapshot(&tr, ns, serial, address).await.unwrap().unwrap();
+        wait.deadline = chrono::Utc::now().timestamp() - 1;
+        write(&tr, &key(serial, wait.request.request_id), &wait).unwrap();
+        tr.commit().await.unwrap();
+    }
+}
+
 #[tokio::test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER，仅构造等待索引"]
-async fn fifo_keeps_legacy_claims_and_ends_only_the_frozen_deposit() {
+async fn fifo_uses_durable_order_and_ends_only_the_frozen_deposit() {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
@@ -500,7 +520,7 @@ async fn fifo_keeps_legacy_claims_and_ends_only_the_frozen_deposit() {
     let ns = Uuid::new_v4();
     let serial = "FIFO";
     let generation = Uuid::new_v4();
-    for (source, order) in [(101, Some(2)), (102, Some(1)), (103, None)] {
+    for (source, order) in [(101, 3), (102, 2), (103, 1)] {
         let id = Uuid::new_v4();
         let wait = Waiting {
             known: false,

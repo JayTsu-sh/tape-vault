@@ -52,7 +52,7 @@ pub(crate) struct IntakeTask {
     pub(super) domain: Uuid,
     namespace: Uuid,
     layout: Uuid,
-    deposit: Uuid,
+    pub(super) deposit: Uuid,
     pub(super) assignment: Option<Value>,
     first_intake: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,7 +163,11 @@ async fn task_at(
     Ok(saved)
 }
 
-async fn pending_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<IntakeTask>> {
+pub(super) async fn pending_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<IntakeTask>> {
     let key = native_device::library_gate(ns, serial);
     let Some(raw) = tr.get(&key, false).await? else {
         return Ok(None);
@@ -397,7 +401,7 @@ async fn candidate(
                 identity,
                 barcode: barcode.to_owned(),
                 history_revision,
-                order: None,
+                order: 0,
                 deadline: 0,
                 phase: ClaimPhase::WaitingResource,
             })));

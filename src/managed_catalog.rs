@@ -54,6 +54,7 @@ pub(crate) use control::reclaim::{
     RetainedLedgerAuthority,
 };
 use control::tape_monitor;
+pub(crate) use control::validate_barcode;
 pub(crate) use control::validate_physical_serial;
 pub use tape_monitor::{
     TapeCapacity, TapeMediaFault, TapeMonitorError, TapeMonitorRecord, TapeMonitorSample,

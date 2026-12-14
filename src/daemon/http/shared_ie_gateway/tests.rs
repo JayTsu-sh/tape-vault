@@ -243,29 +243,36 @@ async fn exchange(
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，网关和授权服务仅使用本机 Unix socket"]
 fn unix_gateway_requires_peer_identity_and_current_authorization() {
-    // This scenario keeps the gateway, actors and both recovery paths live
-    // together. Give its debug-build future space outside the test harness.
+    run_gateway_scenario(false, false);
+}
+
+#[test]
+#[ignore = "单独进程运行，需要全新隔离 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn robot_only_roundtrip_without_controller_extensions() {
+    run_gateway_scenario(true, false);
+}
+
+#[test]
+#[ignore = "需要全新隔离 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn pickup_identity_conflict_preserves_the_original_reservation() {
+    run_gateway_scenario(false, true);
+}
+
+fn run_gateway_scenario(robot_only: bool, identity_conflict: bool) {
+    // All paths instantiate the same large debug-build future, even when
+    // the scenario returns early. Construct it on the dedicated test thread.
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Runtime::new()
                 .unwrap()
-                .block_on(gateway_scenario(false, false));
+                .block_on(gateway_scenario(robot_only, identity_conflict));
         })
         .unwrap()
         .join()
         .unwrap();
 }
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "单独进程运行，需要全新隔离 FDB_TEST_CLUSTER 和 SimLibrary"]
-async fn robot_only_roundtrip_without_controller_extensions() {
-    gateway_scenario(true, false).await
-}
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "需要全新隔离 FDB_TEST_CLUSTER 和 SimLibrary"]
-async fn pickup_identity_conflict_preserves_the_original_reservation() {
-    gateway_scenario(false, true).await
-}
+
 async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
@@ -452,6 +459,11 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             if request["action"]=="verify_export"{
                 let scope=&request["scopes"][0];
                 let allow=scope["library_serial"]==expected_serial && scope["request"]["barcode"]=="T001L8" && scope["request"]["command"].is_string();
+                return crate::daemon::http::json_reply(StatusCode::OK,json!({"version":1,"check_id":request["check_id"],"allow":allow}));
+            }
+            if request["action"]=="attest_ie_history_manifest" {
+                let scope=&request["scopes"][0];
+                let allow=scope["library_serial"]==expected_serial && scope["request"]["history_manifest"]==json!([]);
                 return crate::daemon::http::json_reply(StatusCode::OK,json!({"version":1,"check_id":request["check_id"],"allow":allow}));
             }
             if request["action"]=="attest_ie_history"{
@@ -856,6 +868,9 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             json!([])
         );
         assert_eq!(default["logical_library"]["revision"], 2);
+        catalog
+            .empty_manifest_fixture(namespace, &serial, domain, operator, release, operation)
+            .await;
         let layout_request = |operation: Uuid, expected: Uuid| {
             let intent = json!({"version":1,"operation":operation,"release":release,
         "expected_generation":expected,"history_manifest":[]});
@@ -1004,6 +1019,17 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         let listener = &listener;
         async move { exchange(UnixStream::connect(listener).await.unwrap(), request).await }
     };
+    decision.store(1, Ordering::SeqCst);
+    for (id, barcode) in [
+        (logical, "T001L8"),
+        (logical, "ABSENTL8"),
+        (Uuid::new_v4(), "ABSENTL8"),
+    ] {
+        let (status,value)=send("POST","/admin/move-batches/prepare",json!({"management_domain":domain,"request_id":Uuid::new_v4(),"library":id,"barcodes":[barcode],"location":"ieslot"})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+        assert_eq!(value["error"], "shared_ie_forbidden");
+    }
+    decision.store(0, Ordering::SeqCst);
     let check_foreign_pool = async |location: &str| {
         let pool = Uuid::new_v4();
         let foreign = Uuid::new_v4();
@@ -2306,9 +2332,6 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{manifest}");
     catalog
-        .verify_legacy_release_snapshot(namespace, &serial, managed_release, false)
-        .await;
-    catalog
         .begin_drive_ha_release(&serial, route, managed_release)
         .await
         .unwrap();
@@ -2327,9 +2350,6 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     )
     .await
     .unwrap();
-    catalog
-        .verify_legacy_release_snapshot(namespace, &serial, managed_release, true)
-        .await;
     let managed_acquire = Uuid::new_v4();
     catalog
         .begin_library_acquire(&serial, route, managed_acquire, managed_release)
@@ -2482,6 +2502,23 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             .unwrap();
     };
     publish_drive_inventory().await;
+    robot
+        .move_medium_once(map.storage_start, actual_home)
+        .unwrap();
+    publish_drive_inventory().await;
+    let mut occupied = json!({"management_domain":domain,"request_id":Uuid::new_v4(),"barcodes":["T001L8"],"library":logical,"location":"homeslot"});
+    let (_, unavailable) = send("POST", "/admin/move-batches/prepare", occupied.clone()).await;
+    assert_eq!(
+        unavailable["items"][0]["reason"], "home_unavailable",
+        "{unavailable}"
+    );
+    robot
+        .move_medium_once(actual_home, map.storage_start)
+        .unwrap();
+    publish_drive_inventory().await;
+    occupied["source_proofs"] = unavailable["source_proofs"].clone();
+    let (_, blocked) = send("POST", "/admin/move-batches", occupied).await;
+    assert_eq!(blocked["items"][0]["state"], "rejected", "{blocked}");
     let mut drive_return = json!({"management_domain":domain,"request_id":Uuid::new_v4(),
         "barcodes":["T001L8"],"library":logical,"location":"homeslot"});
     let (status, prepared) =
@@ -2779,6 +2816,9 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
     assert_eq!(counts(), initial);
+    let checkpoint = catalog.interrupted_unload_fixture(namespace, &serial).await;
+    assert_eq!(checkpoint["execution"]["unload"]["unissued"], true);
+    assert_eq!(checkpoint["execution"]["unload"]["settled"], false);
     let (_, disputed) = frozen.lock().unwrap().take().unwrap();
     let history_path =
         format!("/libraries/{serial}/admin/shared-ie/media-history?management_domain={domain}");
@@ -3158,6 +3198,11 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         assert_eq!(item["execution"]["phase"], "moving", "{item}");
         assert_eq!(item["operation"], item["item_id"]);
         assert!(item["execution"].get("lock").is_none());
+        let (_,view)=query_gateway(&listener,&serial,domain,&[operator]).await;
+        let row=&view["slots"][0]["reservation"];
+        assert_eq!(row["state"],"outcome_unconfirmed","{view}");
+        assert_eq!(row["move_operation"],item["operation"]);
+        assert_eq!(row["command"],item["execution"]["command"]);
         let reconcile = json!({"request_id":Uuid::new_v4(),"operation":item["operation"],"original_generation":item["handoff_generation"],
             "command":item["execution"]["command"],"evidence_id":domain,"outcome":"inbound_arrived"});
         let (status, settled) = send("POST", &reconciliation_path, reconcile).await;
@@ -3188,12 +3233,29 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             .count()
     };
     let initial = count_moves();
-    let error = crate::daemon::changer::shared_ie::issue_shared_export(
-        &control, claim, &gate, command, &before,
+    let mut proof = None;
+    {
+        let mut pending = std::pin::pin!(crate::daemon::changer::shared_ie::issue_shared_export(
+            &control, claim, &gate, command, &before, &mut proof
+        ));
+        assert!(
+            std::future::Future::poll(
+                pending.as_mut(),
+                &mut std::task::Context::from_waker(std::task::Waker::noop())
+            )
+            .is_pending()
+        );
+    }
+    assert_eq!(proof, Some((gate.name(), command)));
+    let pending = pending_export().await;
+    assert!(matches!(
+        pending.phase,
+        crate::managed_catalog::DispatchPhase::Moving { .. }
+    ));
+    crate::daemon::changer::shared_ie::recover_export_fixture(
+        &control, claim, &drives, &sim, &pending, proof,
     )
-    .await
-    .unwrap_err();
-    assert!(!reservation::ownership_lost(&error), "{error}");
+    .await;
     assert_eq!(initial, count_moves());
     assert!(
         matches!(pending_export().await.phase,crate::managed_catalog::DispatchPhase::NotIssued{command:id} if id==command)
@@ -3315,7 +3377,11 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     sim.insert_into_ie(SimCartridge::blank("T004L8", 1 << 20), 0)
         .unwrap();
     sim.set_ie_station_open(false).unwrap();
-    publish_replacement().await;
+    let pending = pending_export().await;
+    crate::daemon::changer::shared_ie::recover_export_fixture(
+        &control, claim, &drives, &sim, &pending, None,
+    )
+    .await;
     assert_eq!(
         send("POST", &reconciliation_path, reconcile.clone())
             .await
@@ -3445,6 +3511,27 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     sim.insert_cartridge(SimCartridge::blank("BLOCKER", 1 << 20), 3)
         .unwrap();
     publish_replacement().await;
+    let expiring = prepare_submission("T004L8", Uuid::new_v4()).await;
+    let (status, queued) = send("POST", &inbound_path, expiring.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    let (_, view) = query_gateway(&listener, &serial, domain, &[operator]).await;
+    assert_eq!(view["slots"][0]["reservation"]["state"], "waiting_resource");
+    let blocker = Uuid::new_v4();
+    catalog
+        .ordinary_move_fixture(namespace, &serial, blocker, true)
+        .await;
+    catalog
+        .expire_claim_fixture(namespace, &serial, address)
+        .await;
+    catalog
+        .expire_ie_waiters(route, &serial, claim)
+        .await
+        .unwrap();
+    catalog
+        .ordinary_move_fixture(namespace, &serial, blocker, false)
+        .await;
+    let (_, expired) = send("POST", &inbound_path, expiring).await;
+    assert_eq!(expired["execution"]["phase"], "expired", "{expired}");
     let waiting = prepare_submission("T004L8", Uuid::new_v4()).await;
     let (status, queued) = send("POST", &inbound_path, waiting.clone()).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
@@ -3456,6 +3543,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         send("POST", &manifest_path, frozen.clone()).await.0,
         StatusCode::ACCEPTED
     );
+    let late = prepare_submission("T004L8", Uuid::new_v4()).await;
     let competing = prepare_submission("T004L8", Uuid::new_v4()).await;
     assert_eq!(
         send("POST", &inbound_path, competing.clone()).await.0,
@@ -3498,6 +3586,10 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         .unwrap()
         .unwrap();
     assert_eq!(task.request.request_id, inbound_id);
+    let (status, value) = send("POST", &inbound_path, late).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    let (_, view) = query_gateway(&listener, &serial, domain, &[operator]).await;
+    assert_eq!(view["slots"][0]["reservation"]["state"], "dispatching");
     let home = task.plan.destination.address;
     assert_eq!(home, map.storage_start + 3);
     let token = device
@@ -3714,6 +3806,20 @@ async fn local_cluster_reuses_identity_and_rejects_impersonation() {
             .is_err()
     );
     let (serial, route, _, _) = native_route(&catalog).await;
+    let mut intent = json!({"version":1,"operation":Uuid::new_v4(),"release":Uuid::new_v4()});
+    let plain = serde_json::from_value(intent.clone()).unwrap();
+    config
+        .authorize_layout_change(operator, &serial, &plain)
+        .await
+        .unwrap();
+    intent["history_manifest"] = json!([]);
+    let history = serde_json::from_value(intent).unwrap();
+    assert!(
+        config
+            .authorize_layout_change(operator, &serial, &history)
+            .await
+            .is_err()
+    );
     let second = path.with_extension("peer");
     let other = SharedIeGatewayConfig::local(second.clone(), domain, operator).unwrap();
     let routes = BTreeMap::from([(serial.clone(), route)]);

@@ -212,6 +212,22 @@ impl Worker {
             return Ok(true);
         }
         if plan.is_direct_drive_export() {
+            if Instant::now() >= active.inventory_due {
+                reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+                catalog
+                    .publish_changer_inventory(
+                        serial,
+                        route,
+                        claim,
+                        &snapshot.observation,
+                        snapshot.element_placements.as_ref().map(|p| &p.slots),
+                        None,
+                    )
+                    .await
+                    .map_err(super::catalog)?;
+                active.pending_inventory = None;
+                active.inventory_due = Instant::now() + INVENTORY_INTERVAL;
+            }
             let error = match snapshot.reconcile(&plan) {
                 Ok(true) => unavailable("旧版直出已观察到目标条码，缺少原交接的连续性证明"),
                 Ok(false) => unavailable("旧版直出待核对，保留原检查点和占用"),

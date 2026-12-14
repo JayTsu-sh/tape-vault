@@ -272,6 +272,12 @@ pub(super) async fn resolve(
     {
         return Ok(Some(reject("home_unverified")));
     }
+    if current_ie_inventory_at(tr, ns, serial)
+        .await?
+        .is_none_or(|inventory| inventory.occupied_storage.contains(&home))
+    {
+        return Ok(Some(reject("home_unavailable")));
+    }
     let plan = MovePlan {
         version: 1,
         barcode: barcode.to_owned(),

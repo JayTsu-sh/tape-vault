@@ -225,7 +225,10 @@ pub(crate) enum ExportWork {
     Waiting(Vec<QueuedExport>),
 }
 
-async fn indexed(tr: &Transaction, index: &QueuedItem) -> Result<(Vec<u8>, AcceptedBatch, usize)> {
+pub(super) async fn indexed(
+    tr: &Transaction,
+    index: &QueuedItem,
+) -> Result<(Vec<u8>, AcceptedBatch, usize)> {
     let key = accepted_key(index.domain, index.principal, index.batch);
     let saved = read::<AcceptedBatch>(tr, &key)
         .await?

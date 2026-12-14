@@ -113,7 +113,9 @@ struct Active {
     rescan_due: Instant,
     pending_rescan: Option<(ManagementRequest, ChangerRescanSample)>,
     moves: media_move::MoveProgress,
+    unissued_export: Option<(uuid::Uuid, uuid::Uuid)>,
     shared_export_due: Instant,
+    expiry_due: Instant,
     deferred_exports: std::collections::BTreeSet<uuid::Uuid>,
     // A cancelled or failed FDB write cannot make this round retry a
     // rejected authorization. Only the catalog may complete cleanup.
@@ -136,6 +138,37 @@ struct Active {
     reclaim_cleanup_after: Option<Vec<u8>>,
     device_command: Option<(uuid::Uuid, uuid::Uuid)>,
     assign_command: Option<(uuid::Uuid, uuid::Uuid)>,
+}
+
+impl Active {
+    fn new(claim: DeviceClaim, reload: Option<uuid::Uuid>, device: GuardedTransport) -> Self {
+        Self {
+            claim,
+            reload,
+            device,
+            observed_recall: None,
+            inventory_due: Instant::now(),
+            pending_inventory: None,
+            rescan_due: Instant::now(),
+            pending_rescan: None,
+            moves: media_move::MoveProgress::default(),
+            unissued_export: None,
+            shared_export_due: Instant::now(),
+            expiry_due: Instant::now(),
+            deferred_exports: Default::default(),
+            stopped_door: None,
+            stopped_export: None,
+            stopped_intake: None,
+            intake_retry: Instant::now(),
+            import_due: Instant::now(),
+            assign_due: Instant::now(),
+            device_due: Instant::now(),
+            reclaim_due: Instant::now(),
+            reclaim_cleanup_after: None,
+            device_command: None,
+            assign_command: None,
+        }
+    }
 }
 
 impl Worker {
@@ -177,30 +210,7 @@ impl Worker {
                 _ => return Err(unavailable("机械手持久预留未确认")),
             }
         }
-        Ok(Active {
-            claim,
-            reload,
-            device,
-            observed_recall: None,
-            inventory_due: Instant::now(),
-            pending_inventory: None,
-            rescan_due: Instant::now(),
-            pending_rescan: None,
-            moves: media_move::MoveProgress::default(),
-            shared_export_due: Instant::now(),
-            deferred_exports: Default::default(),
-            stopped_door: None,
-            stopped_export: None,
-            stopped_intake: None,
-            intake_retry: Instant::now(),
-            import_due: Instant::now(),
-            assign_due: Instant::now(),
-            device_due: Instant::now(),
-            reclaim_due: Instant::now(),
-            reclaim_cleanup_after: None,
-            device_command: None,
-            assign_command: None,
-        })
+        Ok(Active::new(claim, reload, device))
     }
 
     async fn recover(&self, active: &mut Active, permit: &Permission) -> Result<()> {
@@ -426,6 +436,22 @@ impl Worker {
     }
 
     async fn tick(&self, active: &mut Active, permit: &Permission) -> Result<()> {
+        if self.shared_ie.is_some() && Instant::now() >= active.expiry_due {
+            active.expiry_due = Instant::now() + Duration::from_secs(1);
+            let control = &self.control;
+            if let Err(error) = tokio::time::timeout(
+                INVENTORY_RPC_BUDGET,
+                control
+                    .catalog
+                    .expire_ie_waiters(control.route, &control.serial, active.claim),
+            )
+            .await
+            .map_err(|_| unavailable("共享 I/E 等待期限检查超时"))
+            .and_then(|r| r.map_err(catalog))
+            {
+                log::warn!("共享 I/E 等待期限检查失败，保留在途任务：{error}");
+            }
+        }
         if active.pending_rescan.is_some() {
             self.poll_rescan(active, permit).await?;
             return Ok(());

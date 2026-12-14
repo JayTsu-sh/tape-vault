@@ -1053,6 +1053,7 @@ impl ManagedCatalog {
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
         let layout = layout_at(&tr, serial).await?;
         let gate = shared_export_gate_at(&tr, ns, serial).await?;
+        let inbound = intake::pending_at(&tr, ns, serial).await?;
         let mut slots = Vec::new();
         if let Some(layout) = &layout {
             for &address in &layout.slots {
@@ -1110,14 +1111,43 @@ impl ManagedCatalog {
                 } else {
                     None
                 };
-                let reservation = if reservation.is_none() {
+                let mut reservation = if reservation.is_none() {
                     door::deposit_at(&tr, serial, address).await?.map(|deposit| {
-                        json!({"state":"pending_claim","generation":deposit.generation,"barcode":deposit.barcode})
+                        json!({"state":if deposit.quarantined {"needs_reconciliation"} else {"pending_claim"},"generation":deposit.generation,"barcode":deposit.barcode})
                     })
                 } else {
                     reservation
                 };
                 let case = door::quarantine_case_at(&tr, serial, address).await?;
+                if let Some(row) = reservation.as_mut() {
+                    let generation = row
+                        .get("handoff_generation")
+                        .unwrap_or(&row["generation"])
+                        .clone();
+                    if case.is_some() {
+                        row["state"] = json!("needs_reconciliation");
+                    } else if let Some(task) = inbound.as_ref().filter(|t| {
+                        t.plan.source.address == address && generation == json!(t.deposit)
+                    }) {
+                        row["move_operation"] = json!(task.request.request_id);
+                        row["state"] = json!(match task.phase {
+                            intake::IntakePhase::Locking => "dispatching",
+                            intake::IntakePhase::Moving { command, .. } => {
+                                row["command"] = json!(command);
+                                "outcome_unconfirmed"
+                            }
+                            intake::IntakePhase::NotIssued { .. }
+                            | intake::IntakePhase::Unlocking { .. } => "unlocking",
+                            _ => return Err(CatalogError::Incomplete),
+                        });
+                    } else if let Some(wait) =
+                        intake::waiting::snapshot(&tr, ns, serial, address).await?
+                        && generation == json!(wait.generation)
+                    {
+                        row["state"] = json!("waiting_resource");
+                        row["move_operation"] = json!(wait.request.request_id);
+                    }
+                }
                 slots.push(json!({"address":address,"shared":true,"reservation":reservation,"case_id":case}));
             }
         }

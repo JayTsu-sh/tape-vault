@@ -60,6 +60,8 @@ pub(crate) struct DoorTask {
     pub(crate) target: u16,
     layout: Uuid,
     pub(crate) barcode: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) inspect_anomaly: bool,
     pub(crate) target_generation: Option<[u8; 24]>,
     pub(crate) phase: DoorPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -189,6 +191,8 @@ pub(super) struct Quarantine {
     removal_proof: Option<RemovalProof>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pickup_command: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    anomalous: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inspected_empty: Option<[u8; 24]>,
 }
@@ -265,6 +269,7 @@ pub(super) async fn isolate(
             removal: None,
             removal_proof: None,
             pickup_command: None,
+            anomalous: false,
             inspected_empty: None,
         },
     )?;
@@ -338,6 +343,42 @@ async fn plan(
         .ok_or(CatalogError::Invalid("物理库未启用共享 I/E 布局"))?;
     if layout.robot_only {
         return Err(CatalogError::Invalid("纯机械共享 I/E 禁止人工取放"));
+    }
+    // A malformed door sample cannot become a normal inventory. Authorize
+    // inspection from the durable case and the entire original lock domain.
+    if let Some(case) = request.case
+        && let Some(address) = read::<u16>(tr, &case_key(serial, case)).await?
+        && quarantine_at(tr, serial, address).await?.is_some_and(|q| {
+            q.anomalous && q.case == case && q.layout == layout.generation && q.removal.is_none()
+        })
+        && layout.slots.contains(&address)
+    {
+        let claim =
+            crate::managed_catalog::drive_ownership::recall::inventory_changer_at(tr, ns, serial)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+        return Ok(DoorTask {
+            version: 3,
+            request: request.clone(),
+            domain,
+            namespace: ns,
+            principal,
+            scope: DoorScope {
+                library_serial: serial.to_owned(),
+                lock_domain: "physical_station".into(),
+                ie_slots: layout.slots.iter().copied().collect(),
+            },
+            claim,
+            target: address,
+            layout: layout.generation,
+            barcode: None,
+            inspect_anomaly: true,
+            target_generation: None,
+            phase: DoorPhase::Pending,
+            issue_revision: None,
+            conflicting_removal_identity: None,
+            result: None,
+        });
     }
     let inventory = library_observations::current_ie_inventory_at(tr, ns, serial)
         .await?
@@ -414,6 +455,7 @@ async fn plan(
         target,
         layout: layout.generation,
         barcode,
+        inspect_anomaly: false,
         target_generation,
         phase: DoorPhase::Pending,
         issue_revision: None,
@@ -612,6 +654,103 @@ impl ManagedCatalog {
             .await?
     }
 
+    pub(crate) async fn isolate_closed_door(
+        &self,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        task: &DoorTask,
+        cycle: &IeDoorCycle,
+        conflicts: &[u16],
+        empty_target: Option<[u8; 24]>,
+    ) -> Result<()> {
+        let serial = &task.scope.library_serial;
+        if cycle.open
+            || cycle.operation != task.request.request_id
+            || conflicts.is_empty()
+            || conflicts
+                .iter()
+                .any(|address| !task.scope.ie_slots.contains(address))
+        {
+            return Err(CatalogError::Incomplete);
+        }
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
+                        if task.phase != DoorPhase::Issued
+                            || pending_at(&tr, ns, serial).await?.as_ref() != Some(task)
+                            || layout_at(&tr, serial).await?.map(|l| l.generation)
+                                != Some(task.layout)
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        let mut removed = false;
+                        for &address in &task.scope.ie_slots {
+                            if address != task.target
+                                && !conflicts.contains(&address)
+                                && cycle.evidence_complete
+                                && !cycle.changes.iter().any(|change| change.address == address)
+                            {
+                                continue;
+                            }
+                            let case = isolate(&tr, serial, address, task.layout).await?;
+                            let mut record = quarantine_at(&tr, serial, address)
+                                .await?
+                                .ok_or(CatalogError::Incomplete)?;
+                            if address == task.target
+                                && task.request.case == Some(case)
+                                && let Some(empty_generation) = empty_target
+                                && cycle.evidence_complete
+                                && let [change] = cycle.changes.as_slice()
+                                && !change.inserted
+                                && change.address == address
+                                && record.removal.is_none()
+                            {
+                                record.removal = Some(task.request.request_id);
+                                record.inspected_empty = Some(empty_generation);
+                                record.removal_proof =
+                                    change.media_identity.map(|media_identity| RemovalProof {
+                                        media_identity,
+                                        empty_generation,
+                                    });
+                                removed = true;
+                            }
+                            record.anomalous = true;
+                            record.pickup_command = None;
+                            write(&tr, &quarantine_key(serial, address), &record)?;
+                            if let Some(deposit) = deposit_at(&tr, serial, address).await? {
+                                quarantine_deposit_at(&tr, serial, address, deposit.generation)
+                                    .await?;
+                            }
+                            if let Some(export) = export_at_address(&tr, serial, address).await? {
+                                isolate_door_export(&tr, serial, address, case, false, export)
+                                    .await?;
+                            }
+                        }
+                        let mut next = task.clone();
+                        next.phase = DoorPhase::NeedsReconciliation;
+                        next.result = Some(
+                            if removed {
+                                "removed_pending_verification"
+                            } else {
+                                "door_inventory_conflict"
+                            }
+                            .into(),
+                        );
+                        logical_libraries::note_mechanical_observation_stale(&tr, ns, serial);
+                        write(&tr, &task_key(serial, task.request.request_id), &next)?;
+                        tr.clear(&native_device::library_gate(ns, serial));
+                        Ok(())
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn settle_ie_door(
         &self,
@@ -682,8 +821,9 @@ impl ManagedCatalog {
                                         && change.address == task.target
                                         && !change.inserted
                                         && current.is_none()
-                                        && task.barcode.as_deref()
-                                            == Some(change.barcode.as_str()) =>
+                                        && (task.inspect_anomaly
+                                            || task.barcode.as_deref()
+                                                == Some(change.barcode.as_str())) =>
                                 {
                                     if let Some(case) = task.request.case {
                                         let key = quarantine_key(serial, task.target);
@@ -694,6 +834,9 @@ impl ManagedCatalog {
                                             })
                                             .ok_or(CatalogError::OwnerFenced)?;
                                         record.removal = Some(task.request.request_id);
+                                        if task.inspect_anomaly {
+                                            record.inspected_empty = placement;
+                                        }
                                         record.removal_proof =
                                             change.media_identity.zip(placement).map(
                                                 |(media_identity, empty_generation)| RemovalProof {

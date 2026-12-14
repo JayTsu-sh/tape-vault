@@ -34,7 +34,7 @@ impl Worker {
             .map_or_else(Uuid::new_v4, |(_, id)| id);
         let owns_prepared_intent = active.move_command == Some((operation, command));
         let _activity = permit.begin_device_activity(claim.round)?;
-        reservation::verify_holder(&active.device, claim.reservation())?;
+        reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
         let tape = TapeDrive::new(&active.device);
 
         let mount = || {
@@ -55,6 +55,24 @@ impl Worker {
             None => Ok(None),
         };
         if work.phase == MovePhase::Unloading && !owns_prepared_intent {
+            if let (Some(command), Some(binding)) = (work.unissued, &work.drive_return) {
+                reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+                if verify_original() {
+                    control
+                        .catalog
+                        .reject_unissued_unload(
+                            serial,
+                            route,
+                            (&self.drive, claim),
+                            (operation, command),
+                            binding.generation(),
+                            false,
+                        )
+                        .await
+                        .map_err(catalog)?;
+                }
+                return Ok(true);
+            }
             if observed_media_unthreaded(&tape)? {
                 control
                     .catalog
@@ -171,18 +189,24 @@ impl Worker {
                         log::warn!(
                             "保留原归槽意图，任务 {operation}，未下发 UNLOAD {command}，{error}"
                         );
-                        control
-                            .catalog
-                            .record_drive_unload(
-                                serial,
-                                route,
-                                &self.drive,
-                                claim,
-                                operation,
-                                Err("identity_unverified"),
-                            )
-                            .await
-                            .map_err(catalog)?;
+                        reservation::verify_holder_without_ua_retry(
+                            &active.device,
+                            claim.reservation(),
+                        )?;
+                        if verify_original() {
+                            control
+                                .catalog
+                                .reject_unissued_unload(
+                                    serial,
+                                    route,
+                                    (&self.drive, claim),
+                                    (operation, command),
+                                    binding.generation(),
+                                    true,
+                                )
+                                .await
+                                .map_err(catalog)?;
+                        }
                         return Ok(true);
                     }
                     Err(error) => return Err(catalog(error)),
@@ -200,6 +224,7 @@ impl Worker {
                             (&self.drive, claim),
                             (operation, command),
                             binding.generation(),
+                            false,
                         )
                         .await
                         .map_err(catalog)?;
@@ -217,7 +242,7 @@ impl Worker {
         active.read_session = None;
         active.recalled_at = None;
         active.yielded = active.writer.take().zip(work.volume);
-        reservation::verify_holder(&active.device, claim.reservation())?;
+        reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
         active.move_command = None;
         if !already_unthreaded {
             log::info!("驱动器 {} 执行原搬带任务 {} 的卸载", self.drive, operation);

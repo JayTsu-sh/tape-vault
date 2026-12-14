@@ -111,7 +111,7 @@ pub(in crate::daemon) fn capture_arrival(
 }
 
 #[cfg(feature = "fdb")]
-fn build_snapshot(
+pub(in crate::daemon) fn build_snapshot(
     changer: &dyn ScsiTransport,
     serial: &str,
     drives: &[String],

@@ -189,11 +189,35 @@ impl SharedIeGatewayConfig {
         }
     }
 
+    async fn attest_layout_history(
+        &self,
+        principal: Uuid,
+        serial: &str,
+        intent: &SharedIeLayoutIntent,
+    ) -> Result<(), Rejection> {
+        if !intent.has_history_manifest() {
+            return Ok(());
+        }
+        authorize_scopes(
+            self,
+            principal,
+            "attest_ie_history_manifest",
+            &[json!({"library_serial":serial,"request":intent})],
+        )
+        .await
+    }
+
     pub(crate) async fn authorize_layout_change(
         &self,
         principal: Uuid,
         serial: &str,
+        intent: &SharedIeLayoutIntent,
     ) -> crate::error::Result<()> {
+        self.attest_layout_history(principal, serial, intent)
+            .await
+            .map_err(|(_, code)| crate::error::TapeError::Refused {
+                reason: format!("未取得共享 I/E 历史清单见证（{code}）"),
+            })?;
         authorize_action(self, principal, serial, "configure_shared_ie")
             .await
             .map_err(|(_, code)| crate::error::TapeError::Refused {
@@ -589,6 +613,13 @@ async fn prepare_layout(
     };
     if intent.normalize().is_err() {
         return error(StatusCode::BAD_REQUEST, "invalid_layout_intent");
+    }
+    if let Err((status, code)) = ctx
+        .config
+        .attest_layout_history(principal, &serial, &intent)
+        .await
+    {
+        return error(status, code);
     }
     match ctx
         .catalog
@@ -1425,7 +1456,14 @@ async fn prepare_batch(State(ctx): State<Arc<Context>>, request: Request) -> Res
     };
     let mut denied = BTreeSet::new();
     let scopes = preview.scopes().into_iter().collect::<Vec<_>>();
-    if preview.replay {
+    let explicit_logical = request
+        .library
+        .as_ref()
+        .is_some_and(|name| !ctx.routes.contains_key(name));
+    if explicit_logical && scopes.is_empty() {
+        return error(StatusCode::FORBIDDEN, "shared_ie_forbidden");
+    }
+    if preview.replay || explicit_logical {
         if !scopes.is_empty()
             && let Err((status, code)) =
                 authorize_scopes(&ctx.config, principal, "move", &scopes).await

@@ -886,10 +886,19 @@ async fn resolve(
         }
         if matches.is_empty() {
             matches.push(ResolvedSource::rejection(
-                explicit_serial.map(|serial| MoveBatchScope {
-                    library_serial: serial.to_owned(),
-                    logical_library: None,
-                }),
+                explicit_serial
+                    .map(|serial| MoveBatchScope {
+                        library_serial: serial.to_owned(),
+                        logical_library: None,
+                    })
+                    .or_else(|| {
+                        logical_filter
+                            .zip(candidates.first())
+                            .map(|(id, (serial, _))| MoveBatchScope {
+                                library_serial: (*serial).clone(),
+                                logical_library: Some(id),
+                            })
+                    }),
                 "source_unverified",
             ));
         }
@@ -1702,6 +1711,77 @@ pub(super) async fn project_inbound_phase(
 }
 
 impl ManagedCatalog {
+    // No admission or gate transfer here. A stuck device command must not
+    // extend a waiting claim or cause a queued return to start.
+    pub(crate) async fn expire_ie_waiters(
+        &self,
+        route: ActiveLibraryRoute,
+        serial: &str,
+        claim: DeviceClaim,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        let prefix = physical_key(serial, b'q', &[]);
+                        let mut waiting = intake::waiting::ordered(&tr, ns, serial).await?;
+                        let page = read_page(&tr, &prefix, None, MAX_WAITING_ITEMS, false).await?;
+                        if waiting.is_empty() && page.items.is_empty() {
+                            return Ok(());
+                        }
+                        if let Err(error) = handoff::drive::require_admitting(&tr, ns, serial).await
+                        {
+                            return if matches!(error.domain(), CatalogError::OwnerFenced) {
+                                Ok(())
+                            } else {
+                                Err(error)
+                            };
+                        }
+                        rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
+                        for wait in waiting.iter_mut().filter(|w| now >= w.deadline) {
+                            require_management_domain(&tr, wait.domain).await?;
+                            intake::waiting::finish(
+                                &tr,
+                                wait,
+                                intake::waiting::ClaimPhase::Expired,
+                            )?;
+                        }
+                        for (queue, raw) in page.items {
+                            let idx: QueuedItem = serde_json::from_slice(&raw)
+                                .map_err(|_| CatalogError::Corrupt("归槽队列索引无效"))?;
+                            let (key, mut batch, pos) = dispatch::indexed(&tr, &idx).await?;
+                            if now < batch.queue_deadline {
+                                continue;
+                            }
+                            let item = &mut batch.items[pos];
+                            if item.state != BatchItemState::WaitingResource
+                                || item
+                                    .queue_order
+                                    .is_none_or(|n| queue_key(serial, n) != queue)
+                                || batch.prepared.items[pos]
+                                    .resolution
+                                    .scope
+                                    .as_ref()
+                                    .is_none_or(|s| s.library_serial != serial)
+                            {
+                                return Err(CatalogError::Corrupt("过期队列与原任务不符"));
+                            }
+                            require_management_domain(&tr, idx.domain).await?;
+                            *item = BatchItemResult::reject("queue_deadline_exceeded");
+                            write(&tr, &key, &batch)?;
+                            tr.clear(&queue);
+                        }
+                        Ok(())
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
     pub(crate) async fn try_arm_queued_return(
         &self,
         route: ActiveLibraryRoute,

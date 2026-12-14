@@ -16,10 +16,10 @@ struct HandoffManifest {
     domain: Uuid,
     namespace: Uuid,
     request: SharedIeHandoffRequest,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    detailed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acquired: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied_layout: Option<Uuid>,
 }
 
 fn manifest_key(serial: &str, release: Uuid) -> Vec<u8> {
@@ -28,7 +28,6 @@ fn manifest_key(serial: &str, release: Uuid) -> Vec<u8> {
 
 // Store each slot separately to keep a full 256-slot manifest below FDB value limits.
 struct Assets {
-    namespace: Uuid,
     layout: Uuid,
     slots: BTreeMap<u16, Uuid>,
     facts: BTreeMap<u16, Value>,
@@ -71,16 +70,9 @@ impl Assets {
                 write(tr, &key, fact)?;
                 continue;
             }
-            let mut saved = read::<Value>(tr, &key)
+            let saved = read::<Value>(tr, &key)
                 .await?
                 .ok_or(CatalogError::OwnerFenced)?;
-            if saved["case"].is_string() && saved["case"] == fact["case"]["case"] {
-                // UUID-only snapshots are valid only inside a committed handoff.
-                if !already_released(tr, self.namespace, serial, release).await? {
-                    return Err(CatalogError::OwnerFenced);
-                }
-                saved["case"] = fact["case"].clone();
-            }
             if saved != *fact {
                 return Err(CatalogError::OwnerFenced);
             }
@@ -131,11 +123,34 @@ async fn assets(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<Asset
         }
     }
     Ok(Some(Assets {
-        namespace: ns,
         layout: layout.generation,
         slots,
         facts,
     }))
+}
+
+// Called only after the original release and its full manifest were verified
+// drained, in the transaction that installs the offline layout.
+pub(super) async fn transition_empty_layout(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    release: Uuid,
+    generation: Uuid,
+) -> Result<()> {
+    let key = manifest_key(serial, release);
+    if let Some(mut saved) = read::<HandoffManifest>(tr, &key).await? {
+        if saved.namespace != ns
+            || saved.request.release != release
+            || !saved.request.slots.is_empty()
+            || saved.acquired.is_some()
+        {
+            return Err(CatalogError::OwnerFenced);
+        }
+        saved.applied_layout = Some(generation);
+        write(tr, &key, &saved)?;
+    }
+    Ok(())
 }
 
 pub(in crate::managed_catalog::control) async fn require_handoff_manifest_at(
@@ -154,38 +169,31 @@ pub(in crate::managed_catalog::control) async fn require_handoff_manifest_at(
     if let Some(saved) = saved
         && saved.namespace == ns
         && saved.request.release == release
-        && saved.request.layout_generation == current.layout
+        && (saved.request.layout_generation == current.layout
+            || (saved.applied_layout == Some(current.layout)
+                && saved.request.slots.is_empty()
+                && already_released(tr, ns, serial, release).await?))
         && saved.request.slots == current.slots
         && !saved.principal.is_nil()
     {
         require_management_domain(tr, saved.domain).await?;
-        if saved.detailed {
-            if let Some(acquisition) = saved.acquired {
-                let row = handoff::read_at(tr, ns, serial, None)
-                    .await?
-                    .ok_or(CatalogError::OwnerFenced)?;
-                if row.release != Some(release)
-                    || row.operation != acquisition
-                    || !matches!(
-                        row.phase,
-                        handoff::LibraryHandoffPhase::Acquiring
-                            | handoff::LibraryHandoffPhase::Blocked
-                    )
-                {
-                    return Err(CatalogError::OwnerFenced);
-                }
-            }
-            current
-                .snapshot(tr, serial, release, false, saved.acquired)
-                .await?;
-        } else {
-            // An upgrade may encounter a release already committed with a compact manifest.
-            // Never authorize a new release using a legacy snapshot.
-            let active = already_released(tr, ns, serial, release).await?;
-            if !active {
+        if let Some(acquisition) = saved.acquired {
+            let row = handoff::read_at(tr, ns, serial, None)
+                .await?
+                .ok_or(CatalogError::OwnerFenced)?;
+            if row.release != Some(release)
+                || row.operation != acquisition
+                || !matches!(
+                    row.phase,
+                    handoff::LibraryHandoffPhase::Acquiring | handoff::LibraryHandoffPhase::Blocked
+                )
+            {
                 return Err(CatalogError::OwnerFenced);
             }
         }
+        current
+            .snapshot(tr, serial, release, false, saved.acquired)
+            .await?;
         return Ok(());
     }
     Err(CatalogError::LibraryHandoffBusy(
@@ -228,7 +236,6 @@ pub(in crate::managed_catalog::control) async fn reconcile_handoff_manifest_at(
         .await?
         .ok_or(CatalogError::OwnerFenced)?;
     saved.acquired = Some(acquisition);
-    saved.detailed = true;
     after
         .snapshot(tr, serial, release, true, Some(acquisition))
         .await?;
@@ -274,7 +281,7 @@ impl ManagedCatalog {
                         return Err(CatalogError::OwnerFenced);
                     }
                     items.snapshot(&tr,serial,request.release,true,None).await?;
-                    let manifest=HandoffManifest {acquired:None,detailed:true,principal,domain,namespace:ns,request:request.clone()};
+                    let manifest=HandoffManifest {applied_layout:None,acquired:None,principal,domain,namespace:ns,request:request.clone()};
                     write(&tr, &key, &manifest)?;
                 }
                 Ok(json!({"release":request.release,"layout_generation":request.layout_generation,
@@ -286,42 +293,41 @@ impl ManagedCatalog {
 
 #[cfg(test)]
 impl ManagedCatalog {
-    pub(crate) async fn verify_legacy_release_snapshot(
+    // The fixture already released the devices before installing G1.
+    // Recreate the exact empty manifest persisted by an online G1 release.
+    pub(crate) async fn empty_manifest_fixture(
         &self,
-        ns: Uuid,
+        namespace: Uuid,
         serial: &str,
+        domain: Uuid,
+        principal: Uuid,
         release: Uuid,
-        active: bool,
+        layout_generation: Uuid,
     ) {
-        // Keep the simulated downgrade transaction-local so normal acquire still tests detailed evidence.
         let tr = self.db.create_trx().unwrap();
         let key = manifest_key(serial, release);
-        let mut manifest = read::<HandoffManifest>(&tr, &key).await.unwrap().unwrap();
-        // A detailed snapshot from before full quarantine evidence stored
-        // only the case UUID. Test it without altering the committed manifest.
-        let address = *manifest.request.slots.keys().next().unwrap();
-        let slot_key = physical_key(
-            serial,
-            0x06,
-            &[release.as_bytes().as_slice(), &address.to_be_bytes()].concat(),
-        );
-        let mut old = read::<Value>(&tr, &slot_key).await.unwrap().unwrap();
-        assert!(old["case"]["case"].is_string());
-        old["case"] = old["case"]["case"].clone();
-        write(&tr, &slot_key, &old).unwrap();
-        assert_eq!(
-            require_handoff_manifest_at(&tr, ns, serial, release)
-                .await
-                .is_ok(),
-            active
-        );
-        manifest.detailed = false;
-        write(&tr, &key, &manifest).unwrap();
-        assert_eq!(
-            require_handoff_manifest_at(&tr, ns, serial, release)
-                .await
-                .is_ok(),
-            active
-        );
+        assert!(tr.get(&key, false).await.unwrap().is_none());
+        let request = SharedIeHandoffRequest {
+            release,
+            layout_generation,
+            slots: BTreeMap::new(),
+        };
+        write(
+            &tr,
+            &key,
+            &HandoffManifest {
+                applied_layout: None,
+                acquired: None,
+                principal,
+                domain,
+                namespace,
+                request,
+            },
+        )
+        .unwrap();
+        require_handoff_manifest_at(&tr, namespace, serial, release)
+            .await
+            .unwrap();
+        tr.commit().await.unwrap();
     }
 }

@@ -213,7 +213,7 @@ pub async fn apply_shared_ie_layout_offline(
         .await
         .map_err(catalog_error)?;
     authorization
-        .authorize_layout_change(application.principal(), serial)
+        .authorize_layout_change(application.principal(), serial, application.intent())
         .await?;
     if let Some(receipt) = application.receipt {
         return Ok(receipt);
@@ -288,7 +288,7 @@ pub async fn apply_shared_ie_layout_offline(
     let geometry = serde_json::json!({"slot_layout":{"storage_start":map.storage_start,"ie_start":map.ie_start},
         "num_of_slots":map.storage_count,"num_of_ieslots":map.ie_count,"drives":drives});
     authorization
-        .authorize_layout_change(application.principal(), serial)
+        .authorize_layout_change(application.principal(), serial, application.intent())
         .await?;
     check_quiet()?;
     if !application.robot_only() {

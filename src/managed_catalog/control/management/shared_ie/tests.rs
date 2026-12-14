@@ -1065,6 +1065,100 @@ async fn automatic_ie_discovery_is_atomic_and_skips_ineligible_deposit_slots() {
         .unwrap();
     assert_eq!(task.target, IE_START + 1);
     assert_eq!(task.scope.ie_slots, vec![IE_START, IE_START + 1]);
+    catalog.request_ie_door(route, &task).await.unwrap();
+    assert!(
+        catalog
+            .issue_ie_door(route, claim, &task, DoorDecision::Approved, Some([1; 24]))
+            .await
+            .unwrap()
+    );
+    let task = catalog
+        .ie_door_work(route, &serial, claim)
+        .await
+        .unwrap()
+        .unwrap();
+    let cycle = crate::scsi::transport::IeDoorCycle {
+        operation: task.request.request_id,
+        open: false,
+        changes: vec![],
+        evidence_complete: false,
+    };
+    catalog
+        .isolate_closed_door(route, claim, &task, &cycle, &[task.target], None)
+        .await
+        .unwrap();
+    assert!(
+        catalog
+            .ie_door_work(route, &serial, claim)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let view = catalog
+        .shared_ie_physical_view(&serial, route, domain)
+        .await
+        .unwrap();
+    let case: Uuid = serde_json::from_value(view["slots"][1]["case_id"].clone()).unwrap();
+    let inspect = catalog
+        .door_request_preview(
+            domain,
+            &serial,
+            route,
+            owner,
+            &DoorRequest {
+                request_id: Uuid::new_v4(),
+                case: Some(case),
+                export: None,
+                handoff_generation: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(inspect.inspect_anomaly);
+    assert_eq!(inspect.target, task.target);
+    catalog.request_ie_door(route, &inspect).await.unwrap();
+    assert!(
+        catalog
+            .issue_ie_door(
+                route,
+                claim,
+                &inspect,
+                DoorDecision::Approved,
+                Some([2; 24])
+            )
+            .await
+            .unwrap()
+    );
+    let issued = catalog
+        .ie_door_work(route, &serial, claim)
+        .await
+        .unwrap()
+        .unwrap();
+    let media = Uuid::new_v4();
+    let cycle = crate::scsi::transport::IeDoorCycle {
+        operation: issued.request.request_id,
+        open: false,
+        changes: vec![crate::scsi::transport::IeDoorChange {
+            address: task.target,
+            barcode: "DUP".into(),
+            inserted: false,
+            media_identity: Some(media),
+        }],
+        evidence_complete: true,
+    };
+    catalog
+        .isolate_closed_door(route, claim, &issued, &cycle, &[IE_START], Some([3; 24]))
+        .await
+        .unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    let saved = json!(
+        door::quarantine_at(&tr, &serial, task.target)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(saved["removal_proof"]["media_identity"], json!(media));
+    assert_eq!(saved["removal"], json!(issued.request.request_id));
 }
 
 #[test]

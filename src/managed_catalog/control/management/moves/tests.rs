@@ -362,6 +362,7 @@ async fn legacy_drive_export_closes_only_without_a_command_intent() {
             unissued_move: None,
             command: (phase == MovePhase::Moving).then(Uuid::new_v4),
             unload: (phase != MovePhase::Prepared).then(|| super::plan::DriveUnload {
+                unissued: false,
                 claim: drive_claim,
                 command: Uuid::new_v4(),
                 volume: None,

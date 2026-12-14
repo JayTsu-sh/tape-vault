@@ -876,6 +876,16 @@ impl Worker {
                         && permit.allows(drive.claim.round, Phase::Serving)
                         && let Err(error) = runtime.block_on(self.recall(drive, permit))
                     {
+                        if reservation::ownership_lost(&error) {
+                            let round = drive.claim.round;
+                            permit.close(round);
+                            active = None;
+                            self.event(ExecEvent::Lost {
+                                round,
+                                reason: error.to_string(),
+                            });
+                            continue;
+                        }
                         log::debug!("驱动器 {} 冷读检查未完成：{error}", self.drive);
                     }
                     if self.writable && last_spool_sweep.elapsed() >= Duration::from_secs(1) {

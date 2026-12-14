@@ -32,6 +32,10 @@ impl SharedIeLayoutApplication {
         self.original.request.robot_only
     }
 
+    pub(crate) fn intent(&self) -> &SharedIeLayoutIntent {
+        &self.original.request
+    }
+
     pub(crate) fn principal(&self) -> Uuid {
         self.original.principal
     }
@@ -89,6 +93,10 @@ async fn layout_for_application(
 }
 
 impl SharedIeLayoutIntent {
+    pub(crate) fn has_history_manifest(&self) -> bool {
+        self.history_manifest.is_some()
+    }
+
     pub(crate) fn normalize(&mut self) -> Result<()> {
         if self.version != 1
             || self.operation.is_nil()
@@ -161,6 +169,20 @@ pub(in crate::managed_catalog) async fn discover_at(
             CatalogError::PoolBusy => Ok(()),
             _ => Err(error),
         };
+    }
+    for volume in geometry["volumes"]
+        .as_array()
+        .ok_or(CatalogError::Incomplete)?
+    {
+        if volume["element_type"] == 3 {
+            let barcode = volume["barcode"].as_str().ok_or(CatalogError::Incomplete)?;
+            if moves::home_at(tr, ns, serial, barcode).await?.is_some() {
+                log::warn!(
+                    "带库 {serial} 自动共享暂缓，请先用原生 homeslot 将独占 I/E 中的 {barcode} 归槽"
+                );
+                return Ok(());
+            }
+        }
     }
     install(
         tr,
@@ -285,6 +307,7 @@ impl ManagedCatalog {
                     return Err(CatalogError::PoolBusy);
                 }
                 let layout = SharedIeLayout{generation:intent.operation, robot_only:intent.robot_only, slots:proof.addresses().clone()};
+                shared_handoff::transition_empty_layout(&tr,ns,serial,intent.release,layout.generation).await?;
                 install(&tr,ns,serial,proof.geometry(),&layout).await?;
                 if let Some(entries) = &intent.history_manifest {
                     history::publish_coverage(&tr, ns, serial, intent.operation, proof, entries).await?;

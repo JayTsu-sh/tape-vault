@@ -44,6 +44,8 @@ pub(super) struct DriveUnload {
     pub(super) volume: Option<Uuid>,
     pub(super) writer_epoch: Option<u64>,
     pub(super) settled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) unissued: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) generation: Option<crate::scsi::transport::DriveMountGeneration>,
 }
@@ -195,7 +197,8 @@ impl MoveExecution {
             let original_volume = request.value()["change"]["volume"]
                 .as_str()
                 .and_then(|value| Uuid::parse_str(value).ok());
-            if step.claim.validate().is_err()
+            if step.unissued && (step.settled || execution.phase != MovePhase::Unloading)
+                || step.claim.validate().is_err()
                 || step.command.is_nil()
                 || step.volume != original_volume
                 || step.writer_epoch.is_some_and(|epoch| {

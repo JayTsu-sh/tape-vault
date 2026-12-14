@@ -12,6 +12,7 @@ pub(crate) struct DriveUnloadWork {
     pub(crate) writer_epoch: Option<u64>,
     pub(crate) phase: MovePhase,
     pub(crate) settled: bool,
+    pub(crate) unissued: Option<Uuid>,
 }
 
 fn volume_for(request: &ManagementRequest) -> Option<Uuid> {
@@ -225,6 +226,10 @@ impl ManagedCatalog {
             volume,
             writer_epoch,
             phase: execution.phase,
+            unissued: execution
+                .unload
+                .filter(|step| step.unissued)
+                .map(|step| step.command),
             settled: execution.unload.is_some_and(|step| step.settled),
         }))
     }
@@ -272,13 +277,24 @@ impl ManagedCatalog {
                             let same = execution.unload.is_some_and(|step| {
                                 step.claim == claim && step.command == command && !step.settled
                             });
-                            return Ok(same
+                            let allowed = same
                                 && current(&tr, &owner_key(ns, serial, drive))
                                     .await?
                                     .is_some_and(|record| {
                                         record.claim == claim
                                             && record.phase == drained_phase(volume_for(&request))
-                                    }));
+                                    });
+                            if allowed
+                                && let Some(step) = execution.unload.as_mut()
+                                && step.unissued
+                            {
+                                // Independent confirmation and a fresh grant have revalidated
+                                // the original mount. Consume the proof before device I/O.
+                                step.unissued = false;
+                                execution.error = None;
+                                save(&tr, &request, &mut task, &execution).await?;
+                            }
+                            return Ok(allowed);
                         }
                         if execution.phase != MovePhase::Prepared {
                             return Ok(false);
@@ -307,6 +323,7 @@ impl ManagedCatalog {
                             command,
                             volume,
                             writer_epoch,
+                            unissued: false,
                             settled: false,
                             generation: None,
                         });
@@ -339,6 +356,7 @@ impl ManagedCatalog {
         owner: (&str, DeviceClaim),
         identity: (Uuid, Uuid),
         generation: DriveMountGeneration,
+        disputed: bool,
     ) -> Result<()> {
         let (drive, claim) = owner;
         let (operation, command) = identity;
@@ -347,7 +365,7 @@ impl ManagedCatalog {
                 requests::retry_result(
                     async {
                         let ns = namespace(&tr, serial, route).await?;
-                        let Some((request, mut task, execution)) =
+                        let Some((request, mut task, mut execution)) =
                             drive_job(&tr, ns, serial, drive)
                                 .await?
                                 .filter(|(request, _, _)| request.operation() == operation)
@@ -357,7 +375,6 @@ impl ManagedCatalog {
                         let binding = shared_ie::drive_return_binding_at(&tr, serial, &request)
                             .await?
                             .ok_or(CatalogError::OwnerFenced)?;
-                        binding.require_drive(claim)?;
                         let step = execution
                             .unload
                             .filter(|step| {
@@ -375,6 +392,21 @@ impl ManagedCatalog {
                             .await?
                             .filter(|r| r.claim == claim && r.phase == drained_phase(step.volume))
                             .ok_or(CatalogError::OwnerFenced)?;
+                        if disputed {
+                            binding.require_drive(claim)?;
+                            if !step.unissued {
+                                execution.unload.as_mut().unwrap().unissued = true;
+                                execution.error = Some("identity_unverified".into());
+                                save(&tr, &request, &mut task, &execution).await?;
+                            }
+                            return Ok(());
+                        }
+                        if step.unissued {
+                            // A successor may close the proven non-command, never send it.
+                            binding.require_identity(&tr).await?;
+                        } else {
+                            binding.require_drive(claim)?;
+                        }
                         store(
                             &tr,
                             &key,
@@ -388,7 +420,11 @@ impl ManagedCatalog {
                             serial,
                             &request,
                             &mut task,
-                            "原 MOVE 授权已拒绝，未发出卸载命令",
+                            if step.unissued {
+                                "原卸载因身份争议未发令，已核实原介质并结束原任务"
+                            } else {
+                                "原 MOVE 授权已拒绝，未发出卸载命令"
+                            },
                             Some(command),
                         )
                         .await
@@ -436,6 +472,9 @@ impl ManagedCatalog {
                                 record.claim == claim && record.phase == drained_phase(step.volume)
                             })
                         {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        if step.unissued {
                             return Err(CatalogError::OwnerFenced);
                         }
                         if step.settled {
@@ -556,6 +595,30 @@ impl ManagedCatalog {
                         if !matches!(record.phase, Phase::Fencing { .. }) {
                             return Err(CatalogError::OwnerFenced);
                         }
+                        // A pooled cartridge still needs normal label, reader and
+                        // writer recovery under the successor's own fencing claim.
+                        if let Some(step) = execution
+                            .unload
+                            .filter(|step| step.unissued && step.volume.is_some())
+                        {
+                            let binding = binding.as_ref().ok_or(CatalogError::OwnerFenced)?;
+                            if no_medium
+                                || recovered != Some((binding.address(), binding.generation()))
+                            {
+                                return Err(CatalogError::OwnerFenced);
+                            }
+                            binding.require_identity(&tr).await?;
+                            fail_unissued_at(
+                                &tr,
+                                serial,
+                                &request,
+                                &mut task,
+                                "原卸载因身份争议未发令，接管时重新核验已装卷",
+                                Some(step.command),
+                            )
+                            .await?;
+                            return Ok(false);
+                        }
                         if execution.unload.is_some() {
                             recover_unload(
                                 &mut execution,
@@ -596,6 +659,9 @@ fn recover_unload(
     let step = execution.unload.as_mut().expect("pending unload");
     let taken_over = step.claim != claim;
     step.claim = claim;
+    if step.unissued {
+        return;
+    }
     if let Some(binding) = binding {
         if let Some((address, token)) = recovered
             && no_medium

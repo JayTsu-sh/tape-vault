@@ -437,15 +437,35 @@ impl Worker {
                     }
                     Err(error) => return Err(catalog(error)),
                 }
-                issue_shared_export(control, claim, gate, command, &before).await?;
+                issue_shared_export(
+                    control,
+                    claim,
+                    gate,
+                    command,
+                    &before,
+                    &mut active.unissued_export,
+                )
+                .await?;
                 active.pending_inventory = None;
                 active.inventory_due = Instant::now();
             }
             DispatchPhase::NotIssued { .. } => {
+                active.unissued_export = None;
                 self.clean_shared_export(active, gate, CleanupReason::NotIssued)
                     .await?;
                 active.pending_inventory = None;
                 active.inventory_due = Instant::now();
+            }
+            DispatchPhase::Moving { command }
+                if active.unissued_export == Some((operation, command)) =>
+            {
+                // Only this still-fenced actor observed the preflight rejection.
+                control
+                    .catalog
+                    .record_unissued_export(control.route, claim, gate, command)
+                    .await
+                    .map_err(catalog)?;
+                active.unissued_export = None;
             }
             DispatchPhase::Moving { .. } | DispatchPhase::VerifiedArrival { .. } => {
                 if !gate.robot_only
@@ -454,7 +474,8 @@ impl Worker {
                         IeLockState::Locked(_)
                     )
                 {
-                    return Ok(());
+                    drop(_activity);
+                    return self.refresh_inventory(active, permit).await;
                 }
                 let arrived = capture()?;
                 if !arrived.confirms(&gate.binding, !returning) {
@@ -655,6 +676,7 @@ pub(in crate::daemon) async fn issue_shared_export(
     gate: &ExportDispatch,
     command: Uuid,
     before: &SharedIeObservation<'_>,
+    unissued: &mut Option<(Uuid, Uuid)>,
 ) -> Result<()> {
     let device = before.device();
     let operation = gate.name();
@@ -703,9 +725,10 @@ pub(in crate::daemon) async fn issue_shared_export(
         if !submission.unissued(&error) {
             return Err(error);
         }
-        if submission.policy_denied.get() {
-            reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
-        }
+        *unissued = Some((operation, command));
+        #[cfg(test)]
+        tokio::task::yield_now().await;
+        reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
         if let Err(write_error) = control
             .catalog
             .record_unissued_export(control.route, claim, gate, command)
@@ -714,8 +737,47 @@ pub(in crate::daemon) async fn issue_shared_export(
             log::warn!(
                 "共享出库 {operation} 命令 {command} 未发令（{error}），未能记录证明：{write_error}"
             );
+        } else {
+            *unissued = None;
         }
         return Err(error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(in crate::daemon) async fn recover_export_fixture(
+    control: &DeviceCatalog,
+    claim: DeviceClaim,
+    drives: &[String],
+    sim: &crate::scsi::sim::SimLibrary,
+    gate: &ExportDispatch,
+    proof: Option<(Uuid, Uuid)>,
+) {
+    let permit = Arc::new(Permission::default());
+    assert!(permit.renew(
+        claim.round,
+        Phase::Serving,
+        Instant::now() + Duration::from_secs(30)
+    ));
+    let dev = GuardedTransport::new(
+        Box::new(sim.changer_as(u32::from(claim.node))),
+        permit.clone(),
+        claim.round,
+    );
+    let mut active = Active::new(claim, None, dev);
+    active.unissued_export = proof;
+    let worker = Worker {
+        control: control.clone(),
+        drives: drives.to_vec(),
+        node: claim.node,
+        events: mpsc::channel().0,
+        writable: true,
+        shared_ie: None,
+    };
+    worker
+        .step_shared_export(&mut active, &permit, gate)
+        .await
+        .unwrap();
+    assert!(active.unissued_export.is_none());
 }
