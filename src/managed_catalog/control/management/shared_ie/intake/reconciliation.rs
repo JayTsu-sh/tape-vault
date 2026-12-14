@@ -83,8 +83,14 @@ async fn evidence_at(
     let task = pending_at(tr, ns, serial)
         .await?
         .ok_or(CatalogError::Incomplete)?;
-    let IntakePhase::Moving { command, lock } = task.phase else {
-        return Err(CatalogError::Incomplete);
+    let (command, lock) = match task.phase {
+        IntakePhase::Moving { command, lock } => (command, lock),
+        IntakePhase::NotIssued { command, lock }
+            if input.outcome == Outcome::InboundNotExecuted =>
+        {
+            (command, lock)
+        }
+        _ => return Err(CatalogError::Incomplete),
     };
     if task.domain != domain
         || task.request.request_id != input.operation
@@ -104,29 +110,7 @@ async fn evidence_at(
     }
     rescan::require_changer_inflight_at(tr, ns, serial, changer).await?;
     history::check_identity(tr, serial, &plan.barcode, identity, false).await?;
-    if let Some(export) = task.request.handoff_generation {
-        let saved = export_at_address(tr, serial, plan.source.address)
-            .await?
-            .filter(|r| {
-                r.binding.operation == export
-                    && r.media_identity == Some(identity)
-                    && matches!(r.phase, SharedExportPhase::AwaitingPickup { .. })
-            })
-            .ok_or(CatalogError::OwnerFenced)?;
-        require_reservation(tr, serial, &saved.binding).await?;
-    } else {
-        door::deposit_at(tr, serial, plan.source.address)
-            .await?
-            .filter(|d| {
-                d.generation == task.deposit
-                    && d.layout == task.layout
-                    && d.media_identity == Some(identity)
-                    && d.placement == task.placement
-                    && !d.quarantined
-                    && d.barcode == plan.barcode
-            })
-            .ok_or(CatalogError::OwnerFenced)?;
-    }
+    require_intake_source(tr, serial, &task, identity).await?;
     let evidence = InboundEvidence {
         request: input.clone(),
         library_serial: serial.into(),

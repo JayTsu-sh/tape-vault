@@ -443,7 +443,13 @@ impl Worker {
         }
         if self.shared_ie.is_some()
             && tokio::time::timeout_at(
-                self.inventory_deadline(permit, active.claim.round)?,
+                // A new plan can require authorization at selection, before
+                // interlocking and after interlocking. Never outlive the lease.
+                self.operation_deadline(
+                    permit,
+                    active.claim.round,
+                    INVENTORY_RPC_BUDGET + 3 * super::http::shared_ie_gateway::AUTH_TIMEOUT,
+                )?,
                 self.poll_shared_export(active, permit),
             )
             .await

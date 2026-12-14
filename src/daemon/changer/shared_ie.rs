@@ -193,7 +193,12 @@ impl Worker {
                         .await;
                 }
                 reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
-                if !gate.robot_only {
+                if !gate.robot_only
+                    && !matches!(
+                        device.ie_lock_state(target, operation)?,
+                        IeLockState::Locked(_)
+                    )
+                {
                     device.acquire_ie_lock(target, operation, claim.reservation())?;
                 }
                 let before = capture()?;
@@ -262,12 +267,18 @@ impl Worker {
                     robot.move_medium_once(from, to)
                 };
                 if let Err(error) = issue() {
-                    if !submitted.get() {
-                        control
+                    // Return loss to the actor synchronously. A fenced issuer
+                    // cannot attest non-submission, even if FDB is reachable.
+                    if !submitted.get()
+                        && !reservation::ownership_lost(&error)
+                        && let Err(write_error) = control
                             .catalog
                             .record_unissued_export(control.route, claim, gate, command)
                             .await
-                            .map_err(catalog)?;
+                    {
+                        log::warn!(
+                            "共享出库 {operation} 命令 {command} 未发令（{error}），未能记录证明：{write_error}"
+                        );
                     }
                     return Err(error);
                 }

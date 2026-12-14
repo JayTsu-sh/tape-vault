@@ -87,6 +87,14 @@ impl crate::scsi::transport::ScsiTransport for BasicChanger {
                 == Some(opcode::READ_ELEMENT_STATUS)
             && self.2.swap(false, Ordering::SeqCst)
         {
+            if self.1.load(Ordering::SeqCst) == 4 {
+                if let Some(pid) = isolated_fdb_pid(&std::env::var("FDB_TEST_CLUSTER").unwrap()) {
+                    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGSTOP).unwrap();
+                }
+                return Err(crate::error::TapeError::ReservationConflict {
+                    device: "lost-before-move".into(),
+                });
+            }
             return Err(crate::error::TapeError::NotReady(
                 "模拟发令前 MODE SENSE 失败".into(),
             ));
@@ -272,6 +280,9 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             let request: Value = serde_json::from_slice(&bytes).unwrap();
             if behavior.load(Ordering::SeqCst)==5 && matches!(request["action"].as_str(),Some("intake"|"attest_new_ie_medium")) {
                 tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            if behavior.load(Ordering::SeqCst)==7 && request["action"]=="move" {
+                tokio::time::sleep(Duration::from_millis(2600)).await;
             }
             let check=counter.fetch_add(1, Ordering::SeqCst)+1;
             if request["action"]=="configure_shared_ie" && check_number.load(Ordering::SeqCst)==check {
@@ -893,6 +904,20 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             )
             .await
             .unwrap();
+        let mut mismatch = json!({"management_domain":domain,"request_id":Uuid::new_v4(),"barcodes":["T001L8"],"library":logical,"location":"ieslot","pool":Uuid::new_v4()});
+        let (_, rejected) = send("POST", "/admin/move-batches/prepare", mismatch.clone()).await;
+        assert_eq!(
+            rejected["items"][0]["reason"], "pool_scope_mismatch",
+            "{rejected}"
+        );
+        assert_eq!(rejected["items"][0].get("pool"), Some(&Value::Null));
+        mismatch["source_proofs"] = rejected["source_proofs"].clone();
+        let (_, receipt) = send("POST", "/admin/move-batches", mismatch.clone()).await;
+        assert_eq!(receipt["items"][0].get("pool"), Some(&Value::Null));
+        assert_eq!(
+            send("POST", "/admin/move-batches", mismatch).await.1,
+            receipt
+        );
         for mode in [6, 0, 2] {
             decision.store(mode, Ordering::SeqCst);
             let body = json!({"management_domain":domain,"request_id":Uuid::new_v4(),"barcodes":["T001L8"],"location":"ieslot"});
@@ -1178,6 +1203,35 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             4,
             "丢失回执和重放不得重复发令"
         );
+        // Loss of the reservation and loss of FDB happen together. The actor
+        // must stop serving before it can wait for a catalog write.
+        let mut request = json!({"management_domain":domain,"request_id":Uuid::new_v4(),"barcodes":["T001L8"],"library":logical,"location":"ieslot"});
+        let (_, preparation) = send("POST", "/admin/move-batches/prepare", request.clone()).await;
+        request["source_proofs"] = preparation["source_proofs"].clone();
+        let resume = fdb_pid.map(ResumeMatrixFdb);
+        fail_map.store(true, Ordering::SeqCst);
+        let (_, pending) = send("POST", "/admin/move-batches", request).await;
+        assert_eq!(
+            pending["items"][0]["state"], "waiting_resource",
+            "{pending}"
+        );
+        let event = next_event();
+        assert!(
+            matches!(event,ExecEvent::Lost{round:r,ref reason} if r==round && reason.contains("lost-before-move")),
+            "{event:?}"
+        );
+        assert!(!permission.allows(round, Phase::Serving));
+        drop(resume);
+        let url = format!(
+            "{}?management_domain={domain}",
+            pending["status_url"].as_str().unwrap()
+        );
+        let (_, uncertain) = send("GET", &url, Value::Null).await;
+        assert_eq!(
+            uncertain["items"][0]["state"], "outcome_unconfirmed",
+            "{uncertain}"
+        );
+        assert_eq!(moves.load(Ordering::SeqCst), 4);
         let (done, ack) = mpsc::channel();
         actor
             .exec
@@ -1626,7 +1680,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     }
     decision.store(0, Ordering::SeqCst);
     assert_eq!(send("POST", prepare_path, preparation).await.1, proof);
-    let single_move = |location: &'static str| async move {
+    let single_move = |location: &'static str, expect_refused: bool| async move {
         let mut request = json!({"management_domain":domain,"request_id":Uuid::new_v4(),
             "barcodes":["T003L8"],"library":logical,"location":location});
         let (status, prepared) = send("POST", "/admin/move-batches/prepare", request.clone()).await;
@@ -1639,9 +1693,13 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             "{}?management_domain={domain}",
             accepted["status_url"].as_str().unwrap()
         );
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(18);
         loop {
             let (status, batch) = send("GET", &url, Value::Null).await;
+            if expect_refused && batch["items"][0]["state"] == "rejected" {
+                assert_eq!(batch["items"][0]["reason"], "move_not_issued");
+                return (url, batch);
+            }
             assert_eq!(status, StatusCode::OK, "{batch}");
             if batch["status"] == "succeeded" {
                 return (url, batch);
@@ -1650,18 +1708,26 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             tokio::time::sleep(Duration::from_millis(55)).await;
         }
     };
-    let (_, home) = single_move("homeslot").await;
+    let (_, home) = single_move("homeslot", false).await;
     assert_eq!(home["items"][0]["target"], 1003);
-    let (out_url, _) = single_move("ieslot").await;
-    let (_, same) = single_move("ieslot").await;
+    grant(Phase::Serving);
+    decision.store(7, Ordering::SeqCst);
+    let (out_url, _) = single_move("ieslot", false).await;
+    decision.store(0, Ordering::SeqCst);
+    let (_, same) = single_move("ieslot", false).await;
     assert_eq!(same["items"][0]["reason"], "already_at_ie");
-    let (_, returned) = single_move("homeslot").await;
+    sim.fail_second_locked_map_read();
+    let (_, failed) = single_move("homeslot", true).await;
+    assert_eq!(failed["items"][0]["state"], "rejected");
+    let (_, unchanged) = send("GET", &out_url, Value::Null).await;
+    assert_eq!(unchanged["items"][0]["handoff"], "awaiting_pickup");
+    let (_, returned) = single_move("homeslot", false).await;
     assert_eq!(returned["items"][0]["target"], 1003);
     let (_, export) = send("GET", &out_url, Value::Null).await;
     assert_eq!(export["items"][0]["handoff"], "returned");
 
     // The single-item endpoint must choose its target during admission, not wait for a batch dispatcher.
-    let (_, direct) = single_move("ieslot").await;
+    let (_, direct) = single_move("ieslot", false).await;
     let path = format!("/libraries/{serial}/admin/tapes/T003L8/return?management_domain={domain}");
     let body = json!({"request_id":Uuid::new_v4(),"logical_library":logical,
         "handoff_generation":direct["items"][0]["handoff_generation"]});
@@ -1677,7 +1743,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         assert!(Instant::now() < deadline, "{receipt}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let (_, replacement) = single_move("ieslot").await;
+    let (_, replacement) = single_move("ieslot", false).await;
     let export = replacement["items"][0]["handoff_generation"].clone();
     let (status, pickup) = send(
         "POST",

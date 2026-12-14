@@ -27,6 +27,7 @@ pub(crate) struct IntakeRequest {
 pub(crate) enum IntakePhase {
     Locking,
     Moving { command: Uuid, lock: [u8; 24] },
+    NotIssued { command: Uuid, lock: [u8; 24] },
     Unlocking { lock: [u8; 24], arrived: bool },
     Succeeded,
     Refused,
@@ -140,7 +141,10 @@ async fn pending_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<I
         .ok_or(CatalogError::Incomplete)?;
     if !matches!(
         task.phase,
-        IntakePhase::Locking | IntakePhase::Moving { .. } | IntakePhase::Unlocking { .. }
+        IntakePhase::Locking
+            | IntakePhase::Moving { .. }
+            | IntakePhase::NotIssued { .. }
+            | IntakePhase::Unlocking { .. }
     ) || task_at(tr, ns, serial, task.request.request_id)
         .await?
         .as_ref()
@@ -807,26 +811,47 @@ impl ManagedCatalog {
                                 lock,
                                 arrived: false,
                             },
+                            (IntakePhase::Moving { command, lock }, IntakeProof::NotIssued)
+                                if task.started_by(claim) =>
+                            {
+                                IntakePhase::NotIssued { command, lock }
+                            }
                             (
-                                IntakePhase::Moving { lock, .. },
-                                IntakeProof::Arrived {
+                                IntakePhase::Moving { lock, .. }
+                                | IntakePhase::NotIssued { lock, .. },
+                                IntakeProof::Position {
                                     observed,
                                     inventory,
                                     storage,
                                 },
                             ) => {
+                                let arrived = matches!(task.phase, IntakePhase::Moving { .. });
+                                let identity =
+                                    task.media_identity.ok_or(CatalogError::Incomplete)?;
                                 if Some(lock) != observed.continuity
-                                    || task.media_identity.is_none()
-                                    || observed.source_identity != task.media_identity
                                     || !observed.confirms_intake(
                                         &task.plan,
-                                        true,
+                                        arrived,
                                         !task.is_return(),
                                     )
                                 {
                                     return Err(CatalogError::Incomplete);
                                 }
-                                commit_arrival(&tr, ns, serial, task).await?;
+                                if arrived {
+                                    if observed.source_identity != Some(identity) {
+                                        return Err(CatalogError::Incomplete);
+                                    }
+                                    commit_arrival(&tr, ns, serial, task).await?;
+                                } else {
+                                    if observed.target_identity != Some(identity)
+                                        || observed.target_placement != Some(task.placement)
+                                        || layout_at(&tr, serial).await?.map(|l| l.generation)
+                                            != Some(task.layout)
+                                    {
+                                        return Err(CatalogError::Incomplete);
+                                    }
+                                    require_intake_source(&tr, serial, task, identity).await?;
+                                }
                                 library_observations::commit_changer_inventory_at(
                                     &tr, ns, serial, claim, inventory,
                                 )
@@ -837,10 +862,7 @@ impl ManagedCatalog {
                                 library_observations::write_element_placements_at(
                                     &tr, ns, serial, inventory, storage,
                                 );
-                                IntakePhase::Unlocking {
-                                    lock,
-                                    arrived: true,
-                                }
+                                IntakePhase::Unlocking { lock, arrived }
                             }
                             (
                                 IntakePhase::Unlocking { lock, arrived },
@@ -868,7 +890,8 @@ impl ManagedCatalog {
 #[derive(Clone, Copy)]
 pub(crate) enum IntakeProof<'a> {
     Abandon(IeLockState),
-    Arrived {
+    NotIssued,
+    Position {
         observed: &'a SharedIeObservation<'a>,
         inventory: &'a Value,
         storage: Option<&'a BTreeMap<u16, [u8; 24]>>,
@@ -912,6 +935,39 @@ mod prepare;
 pub(crate) use prepare::PrepareIntake;
 mod reconciliation;
 pub(crate) use reconciliation::{InboundPreview, InboundReconciliation};
+
+async fn require_intake_source(
+    tr: &Transaction,
+    serial: &str,
+    task: &IntakeTask,
+    identity: Uuid,
+) -> Result<()> {
+    let plan = &task.plan;
+    if let Some(export) = task.request.handoff_generation {
+        let saved = export_at_address(tr, serial, plan.source.address)
+            .await?
+            .filter(|r| {
+                r.binding.operation == export
+                    && r.media_identity == Some(identity)
+                    && matches!(r.phase, SharedExportPhase::AwaitingPickup { .. })
+            })
+            .ok_or(CatalogError::OwnerFenced)?;
+        require_reservation(tr, serial, &saved.binding).await?;
+    } else {
+        door::deposit_at(tr, serial, plan.source.address)
+            .await?
+            .filter(|d| {
+                d.generation == task.deposit
+                    && d.layout == task.layout
+                    && d.media_identity == Some(identity)
+                    && d.placement == task.placement
+                    && !d.quarantined
+                    && d.barcode == plan.barcode
+            })
+            .ok_or(CatalogError::OwnerFenced)?;
+    }
+    Ok(())
+}
 
 async fn commit_arrival(tr: &Transaction, ns: Uuid, serial: &str, task: &IntakeTask) -> Result<()> {
     history::check_identity(

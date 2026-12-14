@@ -570,6 +570,15 @@ pub fn move_tape(
     )
 }
 
+impl Move {
+    pub(super) fn check_return_pool(&self, pool: Option<&str>) -> Result<()> {
+        if self.handoff_generation.is_some() && pool.is_some() {
+            return Err("--handoff-generation 与 --pool 不能同时使用；校验池请使用批次归槽".into());
+        }
+        Ok(())
+    }
+}
+
 pub fn move_batch(
     client: &FdbClient,
     domain: Uuid,
@@ -577,6 +586,7 @@ pub fn move_batch(
     pool: Option<&str>,
     command: Move,
 ) -> Result<()> {
+    command.check_return_pool(pool)?;
     if command.handoff_generation.is_some() {
         return return_shared_move(client, domain, library, command);
     }
@@ -1088,10 +1098,6 @@ fn return_shared_move(
         original.request,
         original.generation,
     )?;
-    if command.asynchronous {
-        crate::print_json(receipt);
-        return Ok(());
-    }
     let deadline = Instant::now() + Duration::from_secs(900);
     let mut current = receipt;
     loop {
@@ -1100,9 +1106,19 @@ fn return_shared_move(
                 crate::print_json(current);
                 return Ok(());
             }
-            Some("refused") => {
+            Some(phase @ ("refused" | "expired" | "cancelled" | "claim_ended")) => {
+                let reason = match phase {
+                    "expired" => "共享收回排队已过期",
+                    "cancelled" => "共享收回已取消",
+                    "claim_ended" => "共享收回原认领已结束",
+                    _ => "共享收回未发令并已结清",
+                };
                 crate::print_json(current);
-                return Err("共享收回未发令并已结清".into());
+                return Err(reason.into());
+            }
+            _ if command.asynchronous => {
+                crate::print_json(current);
+                return Ok(());
             }
             _ => {}
         }

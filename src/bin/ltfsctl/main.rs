@@ -460,6 +460,12 @@ fn main() {
     }
     let mut c = Client::new(args.endpoints.clone());
     let r: Result<(), Box<dyn std::error::Error>> = (|| {
+        if let Cmd::Tape {
+            cmd: TapeCmd::Move(command),
+        } = &args.cmd
+        {
+            command.check_return_pool(args.pool.as_deref())?;
+        }
         if let [endpoint] = args.endpoints.as_slice()
             && endpoint.starts_with("unix:/")
             && args.management_domain.is_none()

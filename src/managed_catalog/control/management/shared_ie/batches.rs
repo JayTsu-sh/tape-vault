@@ -38,6 +38,8 @@ struct ExportSource {
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ResolvedSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rejected_pool: Option<VerifiedPool>,
     scope: Option<MoveBatchScope>,
     source: Option<ExportSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,8 +49,25 @@ struct ResolvedSource {
     reason: Option<String>,
 }
 
+// Missing evidence and a verified unassigned tape have distinct wire receipts.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+struct VerifiedPool {
+    pool: Option<Uuid>,
+}
+
 impl ResolvedSource {
+    fn rejected_with_pool(scope: Option<MoveBatchScope>, reason: &str, pool: Option<Uuid>) -> Self {
+        Self {
+            rejected_pool: Some(VerifiedPool { pool }),
+            ..Self::rejection(scope, reason)
+        }
+    }
+
     fn add_pool_to(&self, item: &mut Value) {
+        if let Some(verified) = &self.rejected_pool {
+            item["pool"] = json!(verified.pool);
+            return;
+        }
         let assignment = if let Some(source) = &self.source {
             &source.assignment
         } else if let Some(task) = &self.inbound {
@@ -65,6 +84,7 @@ impl ResolvedSource {
 
     fn rejection(scope: Option<MoveBatchScope>, reason: &str) -> Self {
         Self {
+            rejected_pool: None,
             scope,
             source: None,
             inbound: None,
@@ -310,48 +330,49 @@ async fn resolve_move_source(
         logical_library: logical,
     });
     let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
+    if assignment.as_ref().is_some_and(|a| a.namespace != ns) {
+        return Err(CatalogError::Corrupt("搬带介质归属与活动 namespace 不符"));
+    }
+    let reject = |reason: &str| {
+        ResolvedSource::rejected_with_pool(
+            scope.clone(),
+            reason,
+            assignment.as_ref().map(|a| a.pool_id),
+        )
+    };
     if requested
         .pool
         .is_some_and(|pool| assignment.as_ref().map(|a| a.pool_id) != Some(pool))
     {
-        return Ok(Some(ResolvedSource::rejection(
-            scope,
-            "pool_scope_mismatch",
-        )));
+        return Ok(Some(reject("pool_scope_mismatch")));
     }
     if let Some(assignment) = &assignment {
-        if assignment.namespace != ns {
-            return Err(CatalogError::Corrupt("出库介质归属与活动 namespace 不符"));
-        }
         if assignment.online {
-            return Ok(Some(ResolvedSource::rejection(scope, "tape_online")));
+            return Ok(Some(reject("tape_online")));
         }
         if let Err(error) =
             logical_libraries::require_pool_scope_at(tr, ns, serial, assignment.pool_id, logical)
                 .await
         {
             return match error.domain() {
-                CatalogError::Invalid(_) | CatalogError::LogicalInventoryBlocked(_) => Ok(Some(
-                    ResolvedSource::rejection(scope, "logical_inventory_blocked"),
-                )),
+                CatalogError::Invalid(_) | CatalogError::LogicalInventoryBlocked(_) => {
+                    Ok(Some(reject("logical_inventory_blocked")))
+                }
                 _ => Err(error),
             };
         }
     }
     let Some(layout) = layout else {
-        return Ok(Some(ResolvedSource::rejection(
-            scope,
-            "no_authorized_shared_slot",
-        )));
+        return Ok(Some(reject("no_authorized_shared_slot")));
     };
     if robot_only
         && let Err(error) =
             history::check_robot_identity(tr, serial, barcode, placement.identity, false).await
     {
         return match error.domain() {
-            CatalogError::Incomplete | CatalogError::Invalid(_) => Ok(Some(
-                ResolvedSource::rejection(scope, "identity_unverified"),
-            )),
+            CatalogError::Incomplete | CatalogError::Invalid(_) => {
+                Ok(Some(reject("identity_unverified")))
+            }
             _ => Err(error),
         };
     }
@@ -367,28 +388,25 @@ async fn resolve_move_source(
                 .await?
                 .is_none_or(|(address, map)| address != home || map != plan.map)
         {
-            return Ok(Some(ResolvedSource::rejection(
-                scope,
-                "original_handoff_unavailable",
-            )));
+            return Ok(Some(reject("original_handoff_unavailable")));
         }
     } else if requested.location == "homeslot" && robot_only {
         if history::verified_home(tr, ns, serial, barcode, logical)
             .await?
             .is_none_or(|(a, m)| a != home || Some(&m) != placement.robot_map.as_ref())
         {
-            return Ok(Some(ResolvedSource::rejection(scope, "home_unverified")));
+            return Ok(Some(reject("home_unverified")));
         }
     } else if requested.location == "homeslot" {
         let Some((identity, current_map)) =
             library_observations::storage_medium_at(tr, ns, serial, placement.address).await?
         else {
-            return Ok(Some(ResolvedSource::rejection(scope, "home_unverified")));
+            return Ok(Some(reject("home_unverified")));
         };
         match history::check_identity(tr, serial, barcode, identity, false).await {
             Ok(revision) => home_identity = Some((identity, revision)),
             Err(e) if matches!(e.domain(), CatalogError::Invalid(_)) => {
-                return Ok(Some(ResolvedSource::rejection(scope, "home_unverified")));
+                return Ok(Some(reject("home_unverified")));
             }
             Err(e) => return Err(e),
         }
@@ -396,7 +414,7 @@ async fn resolve_move_source(
         let known = match history::verified_home(tr, ns, serial, barcode, logical).await {
             Ok(value) => value,
             Err(e) if matches!(e.domain(), CatalogError::Invalid(_)) => {
-                return Ok(Some(ResolvedSource::rejection(scope, "home_unverified")));
+                return Ok(Some(reject("home_unverified")));
             }
             Err(e) => return Err(e),
         };
@@ -414,10 +432,11 @@ async fn resolve_move_source(
                 .is_some_and(|plan| plan.home_address != Some(address) || current_map != plan.map)
             || native.is_some_and(|home| home != address)
         {
-            return Ok(Some(ResolvedSource::rejection(scope, "home_unverified")));
+            return Ok(Some(reject("home_unverified")));
         }
     }
     Ok(Some(ResolvedSource {
+        rejected_pool: None,
         scope,
         inbound: None,
         drive: None,
@@ -476,7 +495,16 @@ async fn resolve_return(
     if layout_at(tr, serial).await?.is_some_and(|l| l.robot_only) {
         return resolve_move_source(tr, ns, serial, barcode, request, logical_filter).await;
     }
-    intake::waiting::require_free(tr, serial, record.binding.plan.destination.address).await?;
+    if let Err(error) =
+        intake::waiting::require_free(tr, serial, record.binding.plan.destination.address).await
+    {
+        return match error.domain() {
+            CatalogError::PoolBusy => {
+                Ok(Some(ResolvedSource::rejection(Some(scope), "source_busy")))
+            }
+            _ => Err(error),
+        };
+    }
     let original = intake::IntakeRequest {
         version: None,
         management_domain: None,
@@ -502,7 +530,10 @@ async fn resolve_return(
         Err(error)
             if matches!(
                 error.domain(),
-                CatalogError::Invalid(_) | CatalogError::Incomplete | CatalogError::OwnerFenced
+                CatalogError::Invalid(_)
+                    | CatalogError::Incomplete
+                    | CatalogError::OwnerFenced
+                    | CatalogError::PoolBusy
             ) =>
         {
             return Ok(Some(ResolvedSource::rejection(
@@ -517,12 +548,22 @@ async fn resolve_return(
             .as_ref()
             .is_none_or(|assignment| assignment["pool"] != json!(pool))
     }) {
-        return Ok(Some(ResolvedSource::rejection(
+        let pool = task
+            .assignment
+            .as_ref()
+            .map(|a| {
+                serde_json::from_value(a["pool"].clone())
+                    .map_err(|_| CatalogError::Corrupt("收回介质的池身份无效"))
+            })
+            .transpose()?;
+        return Ok(Some(ResolvedSource::rejected_with_pool(
             Some(scope),
             "pool_scope_mismatch",
+            pool,
         )));
     }
     Ok(Some(ResolvedSource {
+        rejected_pool: None,
         scope: Some(scope),
         source: None,
         inbound: Some(task),
@@ -1376,6 +1417,10 @@ pub(super) async fn project_inbound_phase(
     result.state = match task.phase {
         intake::IntakePhase::Locking => BatchItemState::Dispatching,
         intake::IntakePhase::Moving { .. } => BatchItemState::OutcomeUnconfirmed,
+        intake::IntakePhase::NotIssued { .. } => {
+            result.reason = Some("move_not_issued".into());
+            BatchItemState::OutcomeUnconfirmed
+        }
         intake::IntakePhase::Unlocking { .. } => BatchItemState::Unlocking,
         intake::IntakePhase::Succeeded => BatchItemState::Succeeded,
         intake::IntakePhase::Refused if task.cancel_requested => {
@@ -1383,7 +1428,9 @@ pub(super) async fn project_inbound_phase(
             BatchItemState::Cancelled
         }
         intake::IntakePhase::Refused => {
-            result.reason = Some("original_handoff_ended_or_refused".into());
+            result
+                .reason
+                .get_or_insert_with(|| "original_handoff_ended_or_refused".into());
             BatchItemState::Rejected
         }
     };

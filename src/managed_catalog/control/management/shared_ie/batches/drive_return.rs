@@ -139,23 +139,28 @@ pub(super) async fn resolve(
         library_serial: serial.to_owned(),
         logical_library: logical,
     });
-    if assignment
-        .as_ref()
-        .is_some_and(|a| a.namespace != ns || a.volume_id.is_none())
+    if assignment.as_ref().is_some_and(|a| a.namespace != ns) {
+        return Err(CatalogError::Corrupt("搬带介质归属与活动 namespace 不符"));
+    }
+    let reject = |reason: &str| {
+        ResolvedSource::rejected_with_pool(
+            scope.clone(),
+            reason,
+            assignment.as_ref().map(|a| a.pool_id),
+        )
+    };
+    if assignment.as_ref().is_some_and(|a| a.volume_id.is_none())
         || request
             .pool
             .is_some_and(|pool| assignment.as_ref().is_none_or(|a| a.pool_id != pool))
     {
-        return Ok(Some(ResolvedSource::rejection(
-            scope,
-            "pool_scope_mismatch",
-        )));
+        return Ok(Some(reject("pool_scope_mismatch")));
     }
     let shared = history::verified_home(tr, ns, serial, barcode, logical).await;
     let shared = match shared {
         Ok(home) => home,
         Err(error) if matches!(error.domain(), CatalogError::Invalid(_)) => {
-            return Ok(Some(ResolvedSource::rejection(scope, "home_unverified")));
+            return Ok(Some(reject("home_unverified")));
         }
         Err(error) => return Err(error),
     };
@@ -168,7 +173,7 @@ pub(super) async fn resolve(
         .or_else(|| original.as_ref().and_then(|plan| plan.home_address))
         .or(native);
     let Some(home) = home else {
-        return Ok(Some(ResolvedSource::rejection(scope, "home_unverified")));
+        return Ok(Some(reject("home_unverified")));
     };
     if shared
         .as_ref()
@@ -179,7 +184,7 @@ pub(super) async fn resolve(
         || native.is_some_and(|address| address != home)
         || logical_libraries::storage_library_at(tr, ns, serial, home).await? != owner
     {
-        return Ok(Some(ResolvedSource::rejection(scope, "home_unverified")));
+        return Ok(Some(reject("home_unverified")));
     }
     let plan = MovePlan {
         version: 1,
@@ -225,11 +230,12 @@ pub(super) async fn resolve(
                 CatalogError::Invalid(_) | CatalogError::PoolBusy | CatalogError::Incomplete
             ) =>
         {
-            return Ok(Some(ResolvedSource::rejection(scope, "home_unavailable")));
+            return Ok(Some(reject("home_unavailable")));
         }
         Err(error) => return Err(error),
     }
     Ok(Some(ResolvedSource {
+        rejected_pool: None,
         scope,
         source: None,
         inbound: None,

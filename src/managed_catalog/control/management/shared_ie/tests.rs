@@ -192,6 +192,35 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
         .unwrap();
     require_reservation(&finish, &serial, &first).await.unwrap();
     finish.commit().await.unwrap();
+    // The waiting index on one candidate must not abort the batch before authorization.
+    let waiting = physical_key(&serial, 0x04, &IE_START.to_be_bytes());
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&waiting, Uuid::new_v4().as_bytes());
+    tr.commit().await.unwrap();
+    let request = PrepareMoveBatch {
+        management_domain: domain,
+        request_id: Uuid::new_v4(),
+        barcodes: vec!["TEST01L8".into()],
+        location: "homeslot".into(),
+        library: None,
+        pool: None,
+    };
+    let routes = BTreeMap::from([(serial.clone(), route)]);
+    let preview = catalog
+        .preview_move_batch(&routes, first.principal, &request)
+        .await
+        .unwrap();
+    let denied = preview.scopes();
+    assert_eq!(denied.len(), 1);
+    let receipt = catalog
+        .prepare_move_batch(&routes, first.principal, &request, &preview, &denied)
+        .await
+        .unwrap();
+    assert_eq!(receipt["items"][0]["reason"], "shared_ie_forbidden");
+    assert!(receipt["items"][0].get("pool").is_none());
+    let tr = catalog.db.create_trx().unwrap();
+    tr.clear(&waiting);
+    tr.commit().await.unwrap();
     let inspect = catalog.db.create_trx().unwrap();
     assert!(matches!(
         export_phase_at(&inspect, &serial, &first).await.unwrap(),

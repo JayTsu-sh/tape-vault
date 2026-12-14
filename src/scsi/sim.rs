@@ -202,6 +202,8 @@ struct LibState {
     revoked_doors: BTreeMap<uuid::Uuid, [u8; 24]>,
     ie_station_open: bool,
     ie_station_locked: bool,
+    #[cfg(all(test, feature = "fdb"))]
+    fail_locked_map: Option<u8>,
     ie_lock_operation: Option<uuid::Uuid>,
     ie_lock_release: Option<(uuid::Uuid, [u8; 24])>,
     ie_station_revision: Option<u64>,
@@ -404,6 +406,11 @@ fn lock(m: &Mutex<LibState>) -> MutexGuard<'_, LibState> {
 
 impl SimLibrary {
     #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn fail_second_locked_map_read(&self) {
+        lock(&self.state).fail_locked_map = Some(1);
+    }
+
+    #[cfg(all(test, feature = "fdb"))]
     pub(crate) fn change_removal_identity(&self, identity: uuid::Uuid) {
         let mut state = lock(&self.state);
         let cycle = state.ie_door_cycle.as_mut().unwrap();
@@ -467,6 +474,8 @@ impl SimLibrary {
                 revoked_doors: BTreeMap::new(),
                 ie_station_open: false,
                 ie_station_locked: false,
+                #[cfg(all(test, feature = "fdb"))]
+                fail_locked_map: None,
                 ie_lock_operation: None,
                 ie_lock_release: None,
                 ie_station_revision: Some(0),
@@ -845,6 +854,20 @@ impl SimTransport {
             actual: 0,
         })?;
         self.log.lock().unwrap_or_else(|e| e.into_inner()).push(op);
+        #[cfg(all(test, feature = "fdb"))]
+        if op == opcode::MODE_SENSE_10 && matches!(self.target, Target::Changer) {
+            let mut state = lock(&self.lib);
+            if state.ie_station_locked
+                && let Some(left) = state.fail_locked_map
+            {
+                state.fail_locked_map = left.checked_sub(1);
+                if left == 0 {
+                    return Err(TapeError::NotReady(
+                        "模拟锁站后发令前 MODE SENSE 失败".into(),
+                    ));
+                }
+            }
+        }
         if let Some(action) = self.take_fault(op) {
             if changes_content(cdb, data_in)
                 || matches!(

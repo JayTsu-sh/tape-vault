@@ -101,28 +101,64 @@ impl Worker {
                     }
                     Err(error) => return Err(catalog(error)),
                 }
-                let guarded = Guard::new(device, || {
-                    reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
-                    futures_executor::block_on(control.catalog.require_ie_intake_move(
-                        control.route,
-                        claim,
-                        serial,
-                        operation,
-                        command,
-                    ))
-                    .map_err(catalog)
-                });
-                let mut robot = MediumChanger::new(&guarded);
-                if robot.load_address_map()? != &plan.map
-                    || !observed.confirms_intake(plan, false, !task.is_return())
-                {
-                    return Err(unavailable("intake 原 I/E、归槽位置或安全锁已变化"));
+                let submitted = std::cell::Cell::new(false);
+                let mark_move = |cdb: &[u8]| {
+                    if cdb.first() == Some(&crate::scsi::cdb::opcode::MOVE_MEDIUM) {
+                        submitted.set(true);
+                    }
+                    Ok(())
+                };
+                let issue = || -> Result<()> {
+                    let guarded = Guard::new(device, || {
+                        reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
+                        futures_executor::block_on(control.catalog.require_ie_intake_move(
+                            control.route,
+                            claim,
+                            serial,
+                            operation,
+                            command,
+                        ))
+                        .map_err(catalog)
+                    })
+                    .with_preflight(&mark_move);
+                    let mut robot = MediumChanger::new(&guarded);
+                    if robot.load_address_map()? != &plan.map
+                        || !observed.confirms_intake(plan, false, !task.is_return())
+                    {
+                        return Err(unavailable("intake 原 I/E、归槽位置或安全锁已变化"));
+                    }
+                    robot.move_medium_once(source, target)
+                };
+                if let Err(error) = issue() {
+                    if !submitted.get()
+                        && !reservation::ownership_lost(&error)
+                        && let IeLockState::Locked(original) = lock
+                    {
+                        let mut moving = task.clone();
+                        moving.phase = IntakePhase::Moving {
+                            command,
+                            lock: original,
+                        };
+                        if let Err(write_error) = control
+                            .catalog
+                            .update_ie_intake(control.route, claim, &moving, IntakeProof::NotIssued)
+                            .await
+                        {
+                            log::warn!(
+                                "共享入库 {operation} 命令 {command} 未发令（{error}），未能记录证明：{write_error}"
+                            );
+                        }
+                    }
+                    return Err(error);
                 }
-                robot.move_medium_once(source, target)?;
             }
-            IntakePhase::Moving { lock: original, .. } if lock == IeLockState::Locked(original) => {
+            IntakePhase::Moving { lock: original, .. }
+            | IntakePhase::NotIssued { lock: original, .. }
+                if lock == IeLockState::Locked(original) =>
+            {
                 let observed = SharedIeObservation::capture(device, source, target)?;
-                if observed.confirms_intake(plan, true, !task.is_return()) {
+                let arrived = matches!(task.phase, IntakePhase::Moving { .. });
+                if observed.confirms_intake(plan, arrived, !task.is_return()) {
                     let inventory = crate::daemon::executor::management::capture_arrival(
                         &observed,
                         serial,
@@ -137,7 +173,7 @@ impl Worker {
                             control.route,
                             claim,
                             &task,
-                            IntakeProof::Arrived {
+                            IntakeProof::Position {
                                 observed: &observed,
                                 inventory: &inventory.observation,
                                 storage: inventory
@@ -169,7 +205,7 @@ impl Worker {
                         .map_err(catalog)?;
                 }
             }
-            IntakePhase::Moving { .. } => {
+            IntakePhase::Moving { .. } | IntakePhase::NotIssued { .. } => {
                 // No reliable lock continuity. Only refresh evidence for reconciliation.
                 self.refresh_inventory(active, permit).await?;
             }
