@@ -160,6 +160,11 @@ impl PreparedMoveBatch {
         let saved: Self =
             serde_json::from_slice(&body).map_err(|_| invalid("MOVE 原回执无法读取"))?;
         saved.validate()?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::File::open(parent)?.sync_all()?;
         Ok(saved)
     }
 }

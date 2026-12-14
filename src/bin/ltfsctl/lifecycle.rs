@@ -1001,7 +1001,10 @@ fn read_shared_ie_checkpoint<T: serde::de::DeserializeOwned>(path: &std::path::P
     if bytes.len() > 4096 {
         return Err("共享 I/E 请求文件过大".into());
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    let saved = serde_json::from_slice(&bytes)?;
+    // A previous link or rename can be visible despite a failed directory sync.
+    sync_parent(path)?;
+    Ok(saved)
 }
 
 fn write_shared_ie_checkpoint(path: &std::path::Path, value: &impl serde::Serialize) -> Result<()> {
