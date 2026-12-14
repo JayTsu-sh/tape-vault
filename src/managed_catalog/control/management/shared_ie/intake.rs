@@ -828,7 +828,16 @@ impl ManagedCatalog {
                                 let arrived = matches!(task.phase, IntakePhase::Moving { .. });
                                 let identity =
                                     task.media_identity.ok_or(CatalogError::Incomplete)?;
-                                if Some(lock) != observed.continuity
+                                if history::check_identity(
+                                    &tr,
+                                    serial,
+                                    &task.plan.barcode,
+                                    identity,
+                                    false,
+                                )
+                                .await?
+                                    != task.history_revision
+                                    || Some(lock) != observed.continuity
                                     || !observed.confirms_intake(
                                         &task.plan,
                                         arrived,

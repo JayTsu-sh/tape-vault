@@ -13,7 +13,7 @@ mod door;
 pub(in crate::managed_catalog::control) use batches::dispatch::shared_export_gate_at;
 pub(crate) use batches::dispatch::{
     CleanupReason, DispatchPhase, ExportDispatch, ExportPickupPreview, ExportPickupReconciliation,
-    ExportWork,
+    ExportPositionReview, ExportWork,
 };
 pub(crate) use batches::drive_return::DriveReturnBinding;
 pub(in crate::managed_catalog::control) use batches::drive_return::binding_at as drive_return_binding_at;
@@ -998,11 +998,17 @@ impl ManagedCatalog {
                             unreachable!("checked occupancy")
                         }
                     };
-                    Some(
-                        json!({"operation":operation,"handoff_generation":operation,"namespace":record.binding.namespace,
+                    let mut reservation = json!({"operation":operation,"handoff_generation":operation,"namespace":record.binding.namespace,
                         "logical_library":record.binding.logical_library,"barcode":record.binding.plan.barcode,
-                        "source":record.binding.plan.source.address,"state":state}),
-                    )
+                        "source":record.binding.plan.source.address,"state":state});
+                    if let SharedExportPhase::Moving { command }
+                    | SharedExportPhase::Returning { command } = record.phase
+                        && let Some(active) = &gate
+                    {
+                        reservation["command"] = json!(command);
+                        reservation["move_operation"] = active["operation"].clone();
+                    }
+                    Some(reservation)
                 } else {
                     None
                 };

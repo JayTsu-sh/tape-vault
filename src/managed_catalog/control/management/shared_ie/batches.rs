@@ -258,6 +258,45 @@ fn last_return_key(serial: &str, barcode: &str) -> Vec<u8> {
     physical_key(serial, 0x19, barcode.as_bytes())
 }
 
+// Only a pool verified against the location's logical library may appear
+// in a rejection, including early policy and home-location failures.
+async fn pool_scope_rejection(
+    tr: &Transaction,
+    ns: Uuid,
+    scope: &MoveBatchScope,
+    assignment: Option<&crate::managed_catalog::control::TapeAssignment>,
+) -> Result<Option<ResolvedSource>> {
+    let Some(assignment) = assignment else {
+        return Ok(None);
+    };
+    if assignment.namespace != ns {
+        return Err(CatalogError::Corrupt("搬带介质归属与活动 namespace 不符"));
+    }
+    match logical_libraries::require_pool_scope_at(
+        tr,
+        ns,
+        &scope.library_serial,
+        assignment.pool_id,
+        scope.logical_library,
+    )
+    .await
+    {
+        Ok(()) => Ok(None),
+        Err(error)
+            if matches!(
+                error.domain(),
+                CatalogError::Invalid(_) | CatalogError::LogicalInventoryBlocked(_)
+            ) =>
+        {
+            Ok(Some(ResolvedSource::rejection(
+                Some(scope.clone()),
+                "logical_inventory_blocked",
+            )))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 async fn resolve_move_source(
     tr: &Transaction,
     ns: Uuid,
@@ -325,14 +364,15 @@ async fn resolve_move_source(
     if logical_filter.is_some_and(|filter| Some(filter) != logical) {
         return Ok(None);
     }
-    let scope = Some(MoveBatchScope {
+    let scope = MoveBatchScope {
         library_serial: serial.to_owned(),
         logical_library: logical,
-    });
+    };
     let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
-    if assignment.as_ref().is_some_and(|a| a.namespace != ns) {
-        return Err(CatalogError::Corrupt("搬带介质归属与活动 namespace 不符"));
+    if let Some(rejection) = pool_scope_rejection(tr, ns, &scope, assignment.as_ref()).await? {
+        return Ok(Some(rejection));
     }
+    let scope = Some(scope);
     let reject = |reason: &str| {
         ResolvedSource::rejected_with_pool(
             scope.clone(),
@@ -346,21 +386,8 @@ async fn resolve_move_source(
     {
         return Ok(Some(reject("pool_scope_mismatch")));
     }
-    if let Some(assignment) = &assignment {
-        if assignment.online {
-            return Ok(Some(reject("tape_online")));
-        }
-        if let Err(error) =
-            logical_libraries::require_pool_scope_at(tr, ns, serial, assignment.pool_id, logical)
-                .await
-        {
-            return match error.domain() {
-                CatalogError::Invalid(_) | CatalogError::LogicalInventoryBlocked(_) => {
-                    Ok(Some(reject("logical_inventory_blocked")))
-                }
-                _ => Err(error),
-            };
-        }
+    if assignment.as_ref().is_some_and(|a| a.online) {
+        return Ok(Some(reject("tape_online")));
     }
     let Some(layout) = layout else {
         return Ok(Some(reject("no_authorized_shared_slot")));

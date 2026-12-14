@@ -143,15 +143,23 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
             && (!confirmed_response(cdb, error)
                 || self.latch_unit_attention
                     && matches!(error, TapeError::ScsiCommand { sense_key: 6, .. }))
-            && let Ok(mut lost) = self.lost.lock()
         {
-            *lost = Some(format!("原设备命令结果未确认: {error}"));
+            if let Ok(mut lost) = self.lost.lock() {
+                *lost = Some(format!("原设备命令结果未确认: {error}"));
+            }
+            return result;
         }
-        let checked = self.check();
-        // 保留设备本身返回的诊断；权限失效仍已锁定，后续重试不能发出 CDB。
-        match result {
-            Err(error) => Err(error),
-            Ok(value) => {
+        // A confirmed rejection can coincide with loss of authority. Surface
+        // both before the caller drops this guard or waits on a catalog write.
+        match (result, self.check()) {
+            (Err(error), Err(TapeError::OwnershipLost { device, detail })) => {
+                Err(TapeError::OwnershipLost {
+                    device,
+                    detail: format!("{detail}；设备命令同时失败：{error}"),
+                })
+            }
+            (Err(error), _) => Err(error),
+            (Ok(value), checked) => {
                 checked?;
                 Ok(value)
             }

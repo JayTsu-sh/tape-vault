@@ -96,9 +96,9 @@ ltfsctl -e unix:/run/tape-rs/ie.sock -l SERIAL library shared-ie
 - `POST /admin/move-batches` 携带原请求及 `source_proofs` 受理。HTTP 202 返回持久批次及各盘独立状态。等槽期限为 900 秒，每个物理库最多保留 100 个等待项。相同请求重放查询原批次，改参或改凭证返回 409。
 - `GET /admin/move-batches/{batch_id}?management_domain={uuid}` 查询原批次。在路径追加 `/items/{item_id}` 查询单项。以 POST 调用相同路径的 `/cancel` 子路径取消仍在等待的项。取消和提交机械意图竞争同一 FDB 记录。锁站阶段接受取消后，状态仍为 `dispatching`，原因是 `cancel_requested`。原执行者不能再提交 MOVE。必要时先进入 `unlocking`，确认原锁已释放后才返回 `cancelled`。
 - 受理及发令用 `move`，查询用 `query_move`，取消同时要求 `query_move` 和 `cancel_move`。授权服务根据已经解析的物理库及逻辑库核权。批次状态显示等待、执行、结果未知和解锁。出库成功保留原共享槽占用。
-- 对同一条码先逐个授权候选范围，再判断是否重码。候选库已有单盘等槽认领时，保留该库的范围和 `source_busy` 原因。只有授权成功的匹配参与选择。授权服务不可用时不提交新准备。准备、批次与逐项回执的 `pool` 固定为当时解析出的普通池 UUID，已确认未分池时为 `null`。已核实归属的拒绝项也保留该快照，重放原请求不重新取池。未解析或未授权的项目不披露归属。
-- 等待出库时，调度器在检查后更新 `reason`。所有候选已满为 `ie_full`，预约、交接或隔离占用为 `ie_reserved`，访问受限为 `ie_inaccessible`，方向能力未证实为 `ie_direction_unverified`。源暂不可用为 `source_unavailable`，收回时没有合格目标为 `storage_unavailable`。开始调度或取消后清除等待原因。
-- 原执行者确认 MOVE 未交给传输层时，按原命令写入 `not_issued`。受控收回须在原站锁下复核 I/E 实物身份、在位代次、原交接和目标空闲，再释放原锁，保留待取交接。清理完成后批次项以 `move_not_issued` 拒绝，单盘收回返回 `refused`。失权时立即停止原轮并上报，禁止等待 FDB 写入未发令证明。已经提交给设备或无法持久化未发令证明时，保留原意图等待核验，禁止重发。
+- 对同一条码先逐个授权候选范围，再判断是否重码。候选库已有单盘等槽认领时，保留该库的范围和 `source_busy` 原因。只有授权成功的匹配参与选择。授权服务不可用时不提交新准备。准备、批次与逐项回执的 `pool` 固定为当时解析出的普通池 UUID，已确认未分池时为 `null`。已核实归属的拒绝项也保留该快照，重放原请求不重新取池。未解析或未授权的项目不披露归属。槽位或驱动器内的磁带归属其他逻辑库时，返回 `logical_inventory_blocked` 并省略 `pool`。
+- 等待出库时，调度器先处理已过期项，每轮最多选择一个候选项授权。授权被拒绝时记录 `authorization_revoked`，授权服务故障时记录 `authorization_unavailable`，退避后从下一项继续。调度器在检查后更新 `reason`。所有候选已满为 `ie_full`，预约、交接或隔离占用为 `ie_reserved`，访问受限为 `ie_inaccessible`，方向能力未证实为 `ie_direction_unverified`。源暂不可用为 `source_unavailable`，收回时没有合格目标为 `storage_unavailable`。开始调度或取消后清除等待原因。
+- 原执行者确认 MOVE 未交给传输层时，按原命令写入 `not_issued`。受控收回须在原站锁下复核 I/E 实物身份、在位代次、原交接和目标空闲，再释放原锁，保留待取交接。清理完成后批次项以 `move_not_issued` 拒绝，单盘收回返回 `refused`。命令后校验发现失权时，即使设备同时返回确定错误，也保留两份诊断。失权时立即停止原轮并上报，禁止等待 FDB 写入未发令证明。已经提交给设备或无法持久化未发令证明时，保留原意图等待核验，禁止重发。
 - 开门要求两次取得同一有效门代次。取走介质的实物身份与交接冲突时，保留预约及事件证据，返回 `pickup_identity_mismatch` 并转入隔离。已授权的入库目标与历史逻辑库不一致时返回 HTTP 409 `intake_library_mismatch`。
 
 已在可信原槽的 `homeslot`、原交接仍在位的 `ieslot` 也须准备和提交。服务按布局复核原路径凭证及权限后返回 `succeeded`，原因分别为 `already_home` 和 `already_at_ie`。这两项不排队、不发机械命令、不创建新交接。
@@ -133,7 +133,7 @@ CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape inta
 
 `POST /libraries/{serial}/admin/shared-ie/media-history?management_domain={uuid}` 先核验物理库的 `review_ie_history`，再以包含 `library_serial` 和完整 `request` 的单个 scope 核验 `attest_ie_history`。授权方须核对实物、发放及归属证据，确认涉及的新旧标签及逻辑库均获授权。请求包含 `request_id`、一次性 `evidence_id`、`media_identity`、`barcode`、`action`。首次核对省略 `expected_revision`，以后传入上次回执的 `revision`。原请求可重放。
 
-- `dispute` 冻结本次标签和实物的归属发布，允许在入库意图提交后登记。发令前发现争议时停止。意图已提交时保留原任务，待独立核验。
+- `dispute` 冻结本次标签和实物的归属发布，允许在出入库意图提交后登记。最终发令检查和自动结清（含 `not_issued`）均核对原身份及争议修订。发现争议或修订变化时停止，保留原任务与预约，待独立核验。
 - `confirm` 须引用原争议修订并使用新证据，确认原身份无误后解除冻结。仍需核对原 MOVE 的实际结果。
 - `backfill` 另传 `history`，结构同历史清单的一项。只允许在库存、原池、逻辑归属和历史地址范围校验通过时补录，不覆盖既有归属。
 - `relabel` 另传 `new_barcode`，仅允许无在途任务、无池和其他 home 绑定、原标签已离库的新旧码交接。旧码永久停用，保留原逻辑库、历史与 home。存在冲突先登记争议，禁止用换标改变归属。
@@ -156,6 +156,19 @@ CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape inta
 无交接、无放入记录的隔离槽也可申请受控取空。空槽须完成一次无变化的受控门周期，再用 `case_id` 作为 `original_generation` 提交核对。当前空槽代次匹配时返回 `unclaimed_slot_empty`。该入口不能解除已有交接或放入预约。
 
 相邻槽开门导致原交接隔离时，使用 `POST /libraries/{serial}/admin/ie-reconciliations/{case_id}/restore-pickup?management_domain={uuid}`，正文包含 `request_id` 和 `original_generation`。只有当前设备的逐槽代次仍能证明介质在原槽连续在位时才恢复 `awaiting_pickup`。整库交还造成的隔离及已开始受控取空的案件继续保留原隔离。
+
+### 争议解除后的出库或机械收回
+
+使用 `POST /libraries/{serial}/admin/ie-reconciliations?management_domain={uuid}`，先检查物理库的 `reconcile_shared_ie` 权限，再用 `verify_export` 核验独立证据。授权范围包含 `library_serial` 和完整 `request`。授权方必须核实原执行者已停止、原命令终止、原条码和实物身份一致、位置结论可靠。证据不全时拒绝。
+
+正文包括新 `request_id`、一次性 `evidence_id`、`barcode`、`media_identity`、解除争议时返回的 `expected_revision`（取 `confirm` 回执的 `revision`）、`original_generation`、`command` 和 `outcome`。从物理库槽位的 `reservation.move_operation` 和 `reservation.command` 取得原操作和命令，收回时原操作与交接代次不同。
+
+- `export_not_issued` 要求 FDB 已保存原执行者的未发令证明。未知结果不能按未发令处理。
+- `export_arrived` 要求独立证据确认实物到达原目标，进入只核对到位的阶段，原命令不得再次发出。
+
+纯机械设备缺少原实物 UUID 时，必须先对原条码本身完成争议确认，再由独立证据核实该命令涉及的实物 UUID。旧标签的确认不能替代原条码确认。此证据仅用于结清原任务，不能作为新发令的凭证。
+
+回执 `position_check_pending` 表示已允许复查，重放返回原回执。执行者仍须核实原预约、实物位置和站锁等证据后才结清。通过原批次查询最终结果。若再次发生争议，须重新核验。
 
 ### 到位回执前的原交接取放
 

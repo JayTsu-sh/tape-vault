@@ -3,7 +3,7 @@
 use super::*;
 mod review;
 pub(crate) use review::HistoryReview;
-pub(super) use review::revision;
+pub(super) use review::{confirmed_label_identity, revision};
 
 fn identity_key(identity: Uuid) -> Vec<u8> {
     [PREFIX, b"shared-ie/identity/1/", identity.as_bytes()].concat()
@@ -74,9 +74,9 @@ pub(super) async fn check_robot_identity(
     barcode: &str,
     identity: Option<Uuid>,
     bind: bool,
-) -> Result<()> {
+) -> Result<Option<Uuid>> {
     if let Some(id) = identity.filter(|id| !id.is_nil()) {
-        check_identity(tr, serial, barcode, id, bind).await?;
+        return check_identity(tr, serial, barcode, id, bind).await;
     } else if identity.is_some()
         || tr
             .get(&physical_key(serial, 0x01, barcode.as_bytes()), false)
@@ -86,7 +86,7 @@ pub(super) async fn check_robot_identity(
     {
         return Err(CatalogError::Incomplete);
     }
-    Ok(())
+    Ok(None)
 }
 
 fn coverage_key(serial: &str) -> Vec<u8> {

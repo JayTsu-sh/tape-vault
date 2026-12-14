@@ -116,6 +116,39 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
         );
     }
     drop(identities);
+    let review = async |action: &str, expected: Option<Uuid>| {
+        let id = Uuid::new_v4();
+        let input=serde_json::from_value(json!({"request_id":id,"evidence_id":Uuid::new_v4(),"media_identity":identity,"barcode":"LABEL01L8","action":action,"expected_revision":expected})).unwrap();
+        catalog
+            .review_ie_history(&serial, route, domain, a, &input)
+            .await
+            .unwrap();
+        id
+    };
+    let dispute = review("dispute", None).await;
+    let confirmed = review("confirm", Some(dispute)).await;
+    let tr = catalog.db.create_trx().unwrap();
+    assert!(
+        history::confirmed_label_identity(&tr, &serial, "LABEL01L8", dispute)
+            .await
+            .is_err()
+    );
+    assert!(
+        history::confirmed_label_identity(&tr, &serial, "OTHER01L8", confirmed)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        history::confirmed_label_identity(&tr, &serial, "LABEL01L8", confirmed)
+            .await
+            .unwrap(),
+        identity
+    );
+    assert!(
+        history::check_robot_identity(&tr, &serial, "LABEL01L8", None, false)
+            .await
+            .is_err()
+    );
     let rival_empty = SharedIeObservation::capture(&device, IE_START, STORAGE_START + 1).unwrap();
     let second_target = SharedIeObservation::capture(&device, IE_START + 1, STORAGE_START).unwrap();
     assert!(matches!(
@@ -860,5 +893,57 @@ fn maintenance_does_not_accept_manual_ie_assignments() {
             json!([])
         };
         assert!(serde_json::from_value::<SharedIeLayoutIntent>(manual).is_err());
+    }
+}
+
+impl ManagedCatalog {
+    // Simulate a tape physically present in a different logical library.
+    pub(crate) async fn foreign_pool_fixture(
+        &self,
+        ns: Uuid,
+        serial: &str,
+        barcode: &str,
+        pool: Uuid,
+        foreign: Uuid,
+        install: bool,
+    ) {
+        use crate::managed_catalog::control::*;
+        let tr = self.db.create_trx().unwrap();
+        let record = PoolRecord {
+            id: pool,
+            library_serial: serial.into(),
+            name: "foreign".into(),
+            file_limit: 1,
+            created_at_millis: 1,
+            policy: PoolPolicy::default(),
+            revision: 1,
+        };
+        for (key, value) in [
+            (pool_key(ns, pool), encode_pool(&record)),
+            (
+                logical_libraries::pool_binding_key(ns, serial, pool),
+                foreign.as_bytes().to_vec(),
+            ),
+            (
+                logical_libraries::pool_membership_key(ns, serial, foreign, pool),
+                vec![],
+            ),
+            (
+                assignment_key(serial, barcode),
+                encode_assignment(ns, pool, None),
+            ),
+            (
+                namespace_assignment_key(ns, pool, serial, barcode),
+                encode_namespace_assignment(serial, barcode),
+            ),
+        ] {
+            if install {
+                assert!(tr.get(&key, false).await.unwrap().is_none());
+                tr.set(&key, &value);
+            } else {
+                tr.clear(&key);
+            }
+        }
+        tr.commit().await.unwrap();
     }
 }

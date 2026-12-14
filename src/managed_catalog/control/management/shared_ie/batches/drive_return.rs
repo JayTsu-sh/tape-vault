@@ -135,13 +135,14 @@ pub(super) async fn resolve(
     if logical_filter.is_some_and(|expected| Some(expected) != logical) {
         return Ok(None);
     }
-    let scope = Some(MoveBatchScope {
+    let scope = MoveBatchScope {
         library_serial: serial.to_owned(),
         logical_library: logical,
-    });
-    if assignment.as_ref().is_some_and(|a| a.namespace != ns) {
-        return Err(CatalogError::Corrupt("搬带介质归属与活动 namespace 不符"));
+    };
+    if let Some(rejection) = pool_scope_rejection(tr, ns, &scope, assignment.as_ref()).await? {
+        return Ok(Some(rejection));
     }
+    let scope = Some(scope);
     let reject = |reason: &str| {
         ResolvedSource::rejected_with_pool(
             scope.clone(),

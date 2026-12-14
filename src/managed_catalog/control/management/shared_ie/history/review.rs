@@ -44,6 +44,24 @@ pub(super) async fn has_revision(tr: &Transaction, serial: &str, barcode: &str) 
         .is_some())
 }
 
+// A barcode-only robot cannot establish an identity. For settlement only,
+// require confirmation of this exact label, plus the separate command proof.
+pub(in super::super) async fn confirmed_label_identity(
+    tr: &Transaction,
+    serial: &str,
+    barcode: &str,
+    expected: Uuid,
+) -> Result<Uuid> {
+    let saved = read::<Revision>(tr, &revision_key(serial, barcode))
+        .await?
+        .filter(|r| !r.disputed && !r.retired && r.revision == expected)
+        .ok_or(CatalogError::OwnerFenced)?;
+    if check_identity(tr, serial, barcode, saved.identity, false).await? != Some(expected) {
+        return Err(CatalogError::OwnerFenced);
+    }
+    Ok(saved.identity)
+}
+
 fn dispute_key(identity: Uuid) -> Vec<u8> {
     [PREFIX, b"shared-ie/dispute/1/", identity.as_bytes()].concat()
 }

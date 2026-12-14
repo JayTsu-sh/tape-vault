@@ -48,13 +48,23 @@ impl Worker {
             .await
             .map_err(catalog)?;
         let jobs = match work {
-            ExportWork::Waiting(jobs) if jobs.is_empty() => return Ok(false),
             ExportWork::Waiting(jobs) => jobs,
             ExportWork::Pending(job) => {
                 self.step_shared_export(active, permit, &job).await?;
                 return Ok(true);
             }
         };
+        // Expiry must not depend on the authorization service being reachable.
+        let now = chrono::Utc::now().timestamp();
+        let (expired, mut jobs): (Vec<_>, Vec<_>) =
+            jobs.into_iter().partition(|job| job.queue_deadline <= now);
+        for job in expired {
+            catalog_db
+                .arm_shared_export(control.route, claim, &job, Err("queue_deadline_exceeded"))
+                .await
+                .map_err(catalog)?;
+        }
+        resume_queue(&mut jobs, active.last_export_attempt, |job| job.operation());
         let mut inventory = None;
         for job in jobs {
             let mut wait = "source_unavailable";
@@ -145,9 +155,23 @@ impl Worker {
                     })
                     .transpose()?
             };
-            if plan.is_some() && !config.authorize_move(job.principal(), &job.scope).await? {
-                wait = "authorization_revoked";
-                plan = None;
+            // One authorization candidate per poll. Advance before awaiting so
+            // an outer timeout cannot restart the next poll at the same head.
+            let attempted = plan.is_some();
+            if attempted {
+                active.last_export_attempt = Some(job.operation());
+                match config.authorize_move(job.principal(), &job.scope).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        wait = "authorization_revoked";
+                        plan = None;
+                    }
+                    Err(error) => {
+                        log::warn!("共享出库 {} 授权暂不可用：{error}", job.operation());
+                        wait = "authorization_unavailable";
+                        plan = None;
+                    }
+                }
             }
             match catalog_db
                 .arm_shared_export(control.route, claim, &job, plan.as_ref().ok_or(wait))
@@ -158,10 +182,15 @@ impl Worker {
                     return Ok(true);
                 }
                 Ok(None) => {}
-                Err(error) if matches!(error.domain(), CatalogError::PoolBusy) => continue,
+                Err(error) if matches!(error.domain(), CatalogError::PoolBusy) => {}
                 Err(error) => return Err(catalog(error)),
             }
+            if attempted {
+                active.shared_export_due = Instant::now() + Duration::from_secs(1);
+                return Ok(false);
+            }
         }
+        active.last_export_attempt = None;
         Ok(false)
     }
 
@@ -291,7 +320,7 @@ impl Worker {
                 active.pending_inventory = None;
                 active.inventory_due = Instant::now();
             }
-            DispatchPhase::Moving { .. } => {
+            DispatchPhase::Moving { .. } | DispatchPhase::VerifiedArrival { .. } => {
                 if !gate.robot_only
                     && !matches!(
                         device.ie_lock_state(target, operation)?,
@@ -428,4 +457,27 @@ fn wait_reason_tracks_export_slot_evidence() {
     row.import_enabled = None;
     assert_eq!(export_blocker(&row, true), Some("ie_direction_unverified"));
     assert_eq!(export_blocker(&row, false), None);
+}
+
+fn resume_queue<T>(jobs: &mut [T], last: Option<Uuid>, id: impl Fn(&T) -> Uuid) {
+    if let Some(previous) = last
+        && let Some(index) = jobs.iter().position(|j| id(j) == previous)
+    {
+        jobs.rotate_left(index + 1);
+    }
+}
+
+#[test]
+fn slow_denials_do_not_restart_each_poll_at_the_head() {
+    let queue: Vec<_> = (1..=7).map(Uuid::from_u128).collect();
+    let mut last = None;
+    for expected in &queue {
+        let mut snapshot = queue.clone();
+        resume_queue(&mut snapshot, last, |id| *id);
+        assert_eq!(snapshot[0], *expected);
+        last = Some(snapshot[0]);
+    }
+    let mut remaining = queue[..6].to_vec();
+    resume_queue(&mut remaining, last, |id| *id);
+    assert_eq!(remaining, queue[..6]);
 }

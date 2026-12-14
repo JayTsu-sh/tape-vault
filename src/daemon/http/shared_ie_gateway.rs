@@ -869,13 +869,15 @@ async fn reconcile_removal(
         return error(StatusCode::BAD_REQUEST, "invalid_ie_reconciliation");
     };
     use crate::managed_catalog::{
-        ExportPickupPreview, ExportPickupReconciliation, InboundPreview, InboundReconciliation,
+        ExportPickupPreview, ExportPickupReconciliation, ExportPositionReview, InboundPreview,
+        InboundReconciliation,
     };
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Reconciliation {
         Removal(RemovalReconciliation),
         UnconfirmedExport(ExportPickupReconciliation),
+        VerifyExport(ExportPositionReview),
         Inbound(InboundReconciliation),
     }
     let Ok(input) = serde_json::from_slice::<Reconciliation>(&bytes) else {
@@ -909,6 +911,22 @@ async fn reconcile_removal(
             return match ctx
                 .catalog
                 .settle_inbound_reconciliation(domain, principal, route, &evidence)
+                .await
+            {
+                Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
+                Err(failure) => door_error(failure),
+            };
+        }
+        Reconciliation::VerifyExport(input) => {
+            let evidence = json!({"library_serial":serial,"request":input});
+            if let Err((status, code)) =
+                authorize_scopes(&ctx.config, principal, "verify_export", &[evidence]).await
+            {
+                return error(status, code);
+            }
+            return match ctx
+                .catalog
+                .verify_export_position(domain, principal, &serial, route, &input)
                 .await
             {
                 Ok(receipt) => super::json_reply(StatusCode::OK, receipt),

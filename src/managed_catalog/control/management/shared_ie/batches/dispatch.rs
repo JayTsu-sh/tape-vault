@@ -3,11 +3,14 @@ use super::*;
 use crate::scsi::transport::IeLockState;
 
 mod reconciliation;
-pub(crate) use reconciliation::{ExportPickupPreview, ExportPickupReconciliation};
+pub(crate) use reconciliation::{
+    ExportPickupPreview, ExportPickupReconciliation, ExportPositionReview,
+};
 
 #[derive(Clone)]
 pub(crate) struct QueuedExport {
     index: QueuedItem,
+    pub(crate) queue_deadline: i64,
     pub(crate) scope: MoveBatchScope,
     pub(crate) barcode: String,
     pub(crate) source_address: u16,
@@ -35,6 +38,9 @@ impl QueuedExport {
 pub(crate) enum DispatchPhase {
     Locking,
     Moving {
+        command: Uuid,
+    },
+    VerifiedArrival {
         command: Uuid,
     },
     NotIssued {
@@ -87,6 +93,69 @@ pub(crate) struct ExportDispatch {
     pub(crate) returning: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pickup_command: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history_revision: Option<Uuid>,
+}
+
+// Re-read the original reservation and identity in the same transaction as
+// the final command check or automatic settlement. A cleared dispute also
+// changes the revision and requires independent reconciliation.
+async fn require_command_identity(
+    tr: &Transaction,
+    serial: &str,
+    gate: &ExportDispatch,
+) -> Result<(ExportRecord, Option<Uuid>)> {
+    let command = match gate.phase {
+        DispatchPhase::Moving { command }
+        | DispatchPhase::VerifiedArrival { command }
+        | DispatchPhase::NotIssued { command } => command,
+        _ => return Err(CatalogError::OwnerFenced),
+    };
+    let record = if let Some(original) = gate.returning {
+        let record = read_export(tr, serial, original)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        require_reservation(tr, serial, &record.binding).await?
+    } else {
+        require_reservation(tr, serial, &gate.binding).await?
+    };
+    let expected = if gate.returning.is_some() {
+        SharedExportPhase::Returning { command }
+    } else {
+        SharedExportPhase::Moving { command }
+    };
+    if record.phase != expected
+        || record.binding.namespace != gate.binding.namespace
+        || record.binding.logical_library != gate.binding.logical_library
+        || record.binding.plan.barcode != gate.binding.plan.barcode
+        || (!gate.robot_only && record.media_identity.is_none())
+    {
+        return Err(CatalogError::Incomplete);
+    }
+    if gate.robot_only
+        && record.media_identity.is_none()
+        && !matches!(gate.phase, DispatchPhase::Moving { .. })
+        && let Some(expected) = gate.history_revision
+    {
+        let identity =
+            history::confirmed_label_identity(tr, serial, &gate.binding.plan.barcode, expected)
+                .await?;
+        return Ok((record, Some(identity)));
+    }
+    if history::check_robot_identity(
+        tr,
+        serial,
+        &gate.binding.plan.barcode,
+        record.media_identity,
+        false,
+    )
+    .await?
+        != gate.history_revision
+    {
+        return Err(CatalogError::Incomplete);
+    }
+    let identity = record.media_identity;
+    Ok((record, identity))
 }
 
 impl ExportDispatch {
@@ -190,9 +259,9 @@ pub(in crate::managed_catalog::control) async fn shared_export_gate_at(
     let (_, saved, pos) = indexed(tr, &gate.index).await?;
     let expected = match gate.phase {
         DispatchPhase::Locking => BatchItemState::Dispatching,
-        DispatchPhase::Moving { .. } | DispatchPhase::NotIssued { .. } => {
-            BatchItemState::OutcomeUnconfirmed
-        }
+        DispatchPhase::Moving { .. }
+        | DispatchPhase::VerifiedArrival { .. }
+        | DispatchPhase::NotIssued { .. } => BatchItemState::OutcomeUnconfirmed,
         DispatchPhase::Unlocking { .. } | DispatchPhase::Cleaning { .. } => {
             BatchItemState::Unlocking
         }
@@ -333,6 +402,7 @@ impl ManagedCatalog {
                 export_targets = Some(targets);
             }
             jobs.push(QueuedExport {
+                queue_deadline: batch.queue_deadline,
                 index,
                 scope: scope.clone(),
                 barcode: barcode.to_owned(),
@@ -484,6 +554,7 @@ impl ManagedCatalog {
                             cancel_requested: false,
                             robot_only: source.placement.robot_map.is_some(),
                             pickup_command: None,
+                            history_revision: None,
                             returning: source.returning.map(|(id, _)| id),
                         };
                         tr.clear(&queued_key);
@@ -562,12 +633,12 @@ impl ManagedCatalog {
                             return Err(CatalogError::Incomplete);
                         }
                         let barcode = &gate.binding.plan.barcode;
-                        if gate.robot_only {
+                        let history_revision = if gate.robot_only {
                             if identity != source.placement.identity {
                                 return Err(CatalogError::Incomplete);
                             }
                             history::check_robot_identity(&tr, serial, barcode, identity, true)
-                                .await?;
+                                .await?
                         } else {
                             history::check_identity(
                                 &tr,
@@ -578,9 +649,10 @@ impl ManagedCatalog {
                                     .ok_or(CatalogError::Incomplete)?,
                                 true,
                             )
-                            .await?;
-                        }
+                            .await?
+                        };
                         let mut next = gate.clone();
+                        next.history_revision = history_revision;
                         if let Some(original) = gate.returning {
                             // source_still_valid checked the original reservation in this transaction.
                             let mut record = read_export(&tr, serial, original)
@@ -664,15 +736,17 @@ impl ManagedCatalog {
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
         handoff::drive::require_admitting(&tr, ns, serial).await?;
         rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
-        if dispatch_at(&tr, ns, serial).await?.is_some_and(|gate| {
-            gate.name() == operation
-                && gate.started_by(claim)
-                && gate.phase == (DispatchPhase::Moving { command })
-        }) {
-            Ok(())
-        } else {
-            Err(CatalogError::OwnerFenced)
-        }
+        let gate = dispatch_at(&tr, ns, serial)
+            .await?
+            .filter(|gate| {
+                gate.name() == operation
+                    && gate.started_by(claim)
+                    && gate.phase == (DispatchPhase::Moving { command })
+            })
+            .ok_or(CatalogError::OwnerFenced)?;
+        require_command_identity(&tr, serial, &gate)
+            .await
+            .map(|_| ())
     }
 
     pub(crate) async fn confirm_shared_export_command(
@@ -686,7 +760,9 @@ impl ManagedCatalog {
     ) -> Result<()> {
         let serial = &gate.scope.library_serial;
         library_observations::validate_element_placements(serial, claim, inventory, placements)?;
-        let DispatchPhase::Moving { command } = gate.phase else {
+        let (DispatchPhase::Moving { command } | DispatchPhase::VerifiedArrival { command }) =
+            gate.phase
+        else {
             return Err(CatalogError::OwnerFenced);
         };
         self.db
@@ -702,12 +778,9 @@ impl ManagedCatalog {
                         if dispatch_at(&tr, ns, serial).await?.as_ref() != Some(gate) {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        if let Some(original) = gate.returning {
-                            let mut record = read_export(&tr, serial, original)
-                                .await?
-                                .ok_or(CatalogError::Incomplete)?;
+                        let (mut record, _) = require_command_identity(&tr, serial, gate).await?;
+                        if gate.returning.is_some() {
                             let plan = &gate.binding.plan;
-                            require_reservation(&tr, serial, &record.binding).await?;
                             require_layout_slot(&tr, serial, &record.binding).await?;
                             if !gate.robot_only
                                 || record.phase != (SharedExportPhase::Returning { command })
@@ -721,14 +794,6 @@ impl ManagedCatalog {
                             {
                                 return Err(CatalogError::Incomplete);
                             }
-                            history::check_robot_identity(
-                                &tr,
-                                serial,
-                                &plan.barcode,
-                                observation.source_identity,
-                                false,
-                            )
-                            .await?;
                             history::arrive(
                                 &tr,
                                 serial,
@@ -824,12 +889,9 @@ impl ManagedCatalog {
                         if let (DispatchPhase::NotIssued { command }, Some(observed)) =
                             (gate.phase, unissued)
                         {
+                            let (mut record, _) =
+                                require_command_identity(&tr, serial, gate).await?;
                             let returning = gate.returning.is_some();
-                            let original = gate.returning.unwrap_or(gate.name());
-                            let mut record = read_export(&tr, serial, original)
-                                .await?
-                                .ok_or(CatalogError::Incomplete)?;
-                            require_reservation(&tr, serial, &record.binding).await?;
                             require_layout_slot(&tr, serial, &record.binding).await?;
                             if !observed.confirms(&gate.binding, returning)
                                 || record.binding.namespace != ns

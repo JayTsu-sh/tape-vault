@@ -84,10 +84,7 @@ async fn evidence_at(
             !gate.robot_only
                 && gate.domain() == domain
                 && gate.name() == input.original_generation
-                && gate.phase
-                    == (DispatchPhase::Moving {
-                        command: input.command,
-                    })
+                && matches!(gate.phase,DispatchPhase::Moving{command}|DispatchPhase::VerifiedArrival{command} if command==input.command)
                 && gate.binding.plan.destination.address == input.address
         })
         .ok_or(CatalogError::OwnerFenced)?;
@@ -111,6 +108,16 @@ async fn evidence_at(
     let original_media_identity = record
         .media_identity
         .ok_or(CatalogError::Invalid("原出库缺少独立的实物身份"))?;
+    // Independent evidence may settle an older revision after confirmation,
+    // but must never publish history while the identity is still disputed.
+    history::check_identity(
+        tr,
+        serial,
+        &binding.plan.barcode,
+        original_media_identity,
+        false,
+    )
+    .await?;
     let inventory = export_pickup_inventory_at(tr, ns, serial, &binding.plan).await?;
     if inventory
         .medium
@@ -240,6 +247,113 @@ impl ManagedCatalog {
                             &Receipt { domain, principal, evidence: fresh, response: response.clone() },
                         )?;
                         Ok(response)
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ExportPosition {
+    ExportArrived,
+    ExportNotIssued,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExportPositionReview {
+    request_id: Uuid,
+    evidence_id: Uuid,
+    original_generation: Uuid,
+    command: Uuid,
+    barcode: String,
+    media_identity: Uuid,
+    expected_revision: Uuid,
+    outcome: ExportPosition,
+}
+
+impl ManagedCatalog {
+    // Independent evidence only authorizes another position check. The actor
+    // still needs the original reservation, live inventory and station proof.
+    pub(crate) async fn verify_export_position(
+        &self,
+        domain: Uuid,
+        principal: Uuid,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        input: &ExportPositionReview,
+    ) -> Result<Value> {
+        if [
+            input.request_id,
+            input.evidence_id,
+            input.original_generation,
+            input.command,
+            input.media_identity,
+            input.expected_revision,
+        ]
+        .iter()
+        .any(Uuid::is_nil)
+        {
+            return Err(CatalogError::Invalid("出库位置核验标识无效"));
+        }
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        require_management_domain(&tr, domain).await?;
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        let key = physical_key(serial, 0x1a, input.request_id.as_bytes());
+                        let receipt = json!({
+                            "domain":domain, "namespace":ns, "principal":principal,
+                            "request":input, "status":"position_check_pending"
+                        });
+                        if let Some(saved) = read::<Value>(&tr, &key).await? {
+                            if saved != receipt {
+                                return Err(CatalogError::IdempotencyMismatch);
+                            }
+                            return Ok(saved);
+                        }
+                        let consumed = physical_key(serial, b'E', input.evidence_id.as_bytes());
+                        if tr.get(&consumed, false).await?.is_some() {
+                            return Err(CatalogError::IdempotencyMismatch);
+                        }
+                        let mut gate = dispatch_at(&tr, ns, serial)
+                            .await?
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        if gate.domain() != domain
+                            || gate.name() != input.original_generation
+                            || gate.binding.plan.barcode != input.barcode
+                            || gate.history_revision == Some(input.expected_revision)
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        gate.phase = match (gate.phase, input.outcome) {
+                            (
+                                DispatchPhase::Moving { command }
+                                | DispatchPhase::VerifiedArrival { command },
+                                ExportPosition::ExportArrived,
+                            ) if command == input.command => {
+                                DispatchPhase::VerifiedArrival { command }
+                            }
+                            (
+                                DispatchPhase::NotIssued { command },
+                                ExportPosition::ExportNotIssued,
+                            ) if command == input.command => gate.phase,
+                            _ => return Err(CatalogError::OwnerFenced),
+                        };
+                        gate.history_revision = Some(input.expected_revision);
+                        let (_, identity) = require_command_identity(&tr, serial, &gate).await?;
+                        if identity != Some(input.media_identity) {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        write(&tr, &native_device::library_gate(ns, serial), &gate)?;
+                        tr.set(&consumed, input.request_id.as_bytes());
+                        write(&tr, &key, &receipt)?;
+                        Ok(receipt)
                     }
                     .await
                     .map_err(notifications::atomic_error),
