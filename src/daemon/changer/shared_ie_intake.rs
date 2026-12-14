@@ -40,6 +40,37 @@ impl Worker {
             Some((_, previous, _)) => shared_ie::cleanup_lock(previous, read)?,
             None => read()?,
         };
+        let record_unissued = async |command, original| {
+            reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
+            if read()? != IeLockState::Locked(original) {
+                return Err(unavailable("共享入库未发令证明的原站锁已变化"));
+            }
+            let mut moving = task.clone();
+            moving.phase = IntakePhase::Moving {
+                command,
+                lock: original,
+            };
+            control
+                .catalog
+                .update_ie_intake(control.route, claim, &moving, IntakeProof::NotIssued)
+                .await
+                .map_err(catalog)
+        };
+        if let Some(proof) = active.unissued_intake {
+            if proof != (operation, task.phase) {
+                active.unissued_intake = None;
+            } else if let IntakePhase::Moving {
+                command,
+                lock: original,
+            } = task.phase
+                && task.started_by(claim)
+                && lock == IeLockState::Locked(original)
+            {
+                record_unissued(command, original).await?;
+                active.unissued_intake = None;
+                return Ok(true);
+            }
+        }
         match task.phase {
             IntakePhase::Locking => {
                 if task.cancel_requested || !task.started_by(claim) {
@@ -131,7 +162,9 @@ impl Worker {
                     Err(error)
                         if matches!(
                             error.domain(),
-                            CatalogError::Incomplete | CatalogError::Invalid(_)
+                            CatalogError::Incomplete
+                                | CatalogError::Invalid(_)
+                                | CatalogError::IntakeLibraryMismatch
                         ) =>
                     {
                         active.stopped_intake =
@@ -184,20 +217,24 @@ impl Worker {
                     if submission.unissued(&error)
                         && let IeLockState::Locked(original) = lock
                     {
-                        reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
-                        let mut moving = task.clone();
-                        moving.phase = IntakePhase::Moving {
-                            command,
-                            lock: original,
-                        };
-                        if let Err(write_error) = control
-                            .catalog
-                            .update_ie_intake(control.route, claim, &moving, IntakeProof::NotIssued)
-                            .await
-                        {
+                        active.unissued_intake = Some((
+                            operation,
+                            IntakePhase::Moving {
+                                command,
+                                lock: original,
+                            },
+                        ));
+                        #[cfg(test)]
+                        tokio::task::yield_now().await;
+                        if let Err(write_error) = record_unissued(command, original).await {
                             log::warn!(
                                 "共享入库 {operation} 命令 {command} 未发令（{error}），未能记录证明：{write_error}"
                             );
+                            if reservation::ownership_lost(&write_error) {
+                                return Err(write_error);
+                            }
+                        } else {
+                            active.unissued_intake = None;
                         }
                     }
                     return Err(error);

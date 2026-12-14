@@ -370,7 +370,13 @@ impl ManagedCatalog {
                                 {
                                     continue;
                                 }
-                                Err(err) if !matches!(err.domain(), CatalogError::Invalid(_)) => {
+                                Err(err)
+                                    if !matches!(
+                                        err.domain(),
+                                        CatalogError::Invalid(_)
+                                            | CatalogError::IntakeLibraryMismatch
+                                    ) =>
+                                {
                                     return Err(err);
                                 }
                                 _ => {
@@ -573,4 +579,232 @@ async fn fifo_uses_durable_order_and_ends_only_the_frozen_deposit() {
     require_free(&tr, serial, 102).await.unwrap();
     assert!(current(&tr, ns, serial, id).await.unwrap().unwrap().phase == ClaimPhase::ClaimEnded);
     assert_eq!(ordered(&tr, ns, serial).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+async fn mismatched_claim_ends_and_next_inbound_stays_visible_until_unlock() {
+    use crate::changer::commands::MediumChanger;
+    use crate::managed_catalog::MoveLocation;
+    use crate::scsi::sim::{SimCartridge, SimLibrary};
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, domain, ns, route, claim) =
+        super::super::tests::new_physical_library(&catalog).await;
+    let principal = Uuid::new_v4();
+    let library = SimLibrary::new(1, 3, 3);
+    let device = library.changer_as(1);
+    let mut changer = MediumChanger::new(&device);
+    let map = changer.load_address_map().unwrap().clone();
+    let layout = SharedIeLayout {
+        robot_only: false,
+        generation: Uuid::new_v4(),
+        slots: (map.ie_start..map.ie_start + 3).collect(),
+    };
+    let tr = catalog.db.create_trx().unwrap();
+    install_layout_at(&tr, &serial, &layout).await.unwrap();
+    let mut ids = Vec::new();
+    let mut placements = BTreeMap::new();
+    library.set_ie_station_open(true).unwrap();
+    // The first deposit was queued before its home library became known.
+    for n in 0..3u16 {
+        let source = map.ie_start + n;
+        let home = map.storage_start + n;
+        let barcode = format!("FIFO0{n}L8");
+        let cartridge = SimCartridge::blank(&barcode, 1 << 20);
+        if n == 2 {
+            library.set_ie_station_open(false).unwrap();
+            library.insert_cartridge(cartridge, usize::from(n)).unwrap();
+            changer.move_medium_once(home, source).unwrap();
+        } else {
+            library.insert_into_ie(cartridge, usize::from(n)).unwrap();
+        }
+        let generation = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        ids.push((id, generation));
+        let placement = device.ie_slot_generation(source).unwrap();
+        let identity = device.element_media_identity(source).unwrap();
+        placements.insert(source, placement);
+        let export = SharedExport {
+            namespace: ns,
+            operation: generation,
+            principal,
+            logical_library: (n == 0).then(Uuid::new_v4),
+            layout: layout.generation,
+            plan: MovePlan {
+                version: 1,
+                barcode: barcode.clone(),
+                captured_at: crate::ltfs::label::ltfs_time_now(),
+                map: map.clone(),
+                source: MoveLocation {
+                    address: home,
+                    kind: MoveLocationKind::Storage,
+                    drive_serial: None,
+                },
+                destination: MoveLocation {
+                    address: source,
+                    kind: MoveLocationKind::ImportExport,
+                    drive_serial: None,
+                },
+                home_address: Some(home),
+            },
+        };
+        history::record(&tr, &serial, &export).await.unwrap();
+        let returning = n == 2;
+        if returning {
+            let record = ExportRecord {
+                binding: export,
+                phase: SharedExportPhase::AwaitingPickup {
+                    command: Uuid::new_v4(),
+                },
+                station_continuity: None,
+                source_placement: None,
+                target_placement: Some(placement),
+                media_identity: Some(identity),
+            };
+            for k in record.held_keys(&serial) {
+                tr.set(&k, generation.as_bytes());
+            }
+            save_export(&tr, &serial, &record).unwrap();
+        } else {
+            write(
+                &tr,
+                &door::deposit_key(&serial, source),
+                &door::Deposit {
+                    generation,
+                    layout: layout.generation,
+                    barcode: barcode.clone(),
+                    placement,
+                    quarantined: false,
+                    media_identity: Some(identity),
+                },
+            )
+            .unwrap();
+        }
+        let wait = Waiting {
+            known: n != 0,
+            request: IntakeRequest {
+                version: None,
+                management_domain: None,
+                source_proofs: None,
+                request_id: id,
+                logical_library: None,
+                physical_library: Some(serial.clone()),
+                deposit_generation: (!returning).then_some(generation),
+                handoff_generation: returning.then_some(generation),
+            },
+            scope: MoveBatchScope {
+                library_serial: serial.clone(),
+                logical_library: None,
+            },
+            namespace: ns,
+            source,
+            order: u64::from(n) + 1,
+            generation,
+            principal,
+            domain,
+            layout: layout.generation,
+            placement,
+            identity,
+            barcode,
+            history_revision: None,
+            deadline: chrono::Utc::now().timestamp() + 900,
+            phase: ClaimPhase::WaitingResource,
+        };
+        write(&tr, &key(&serial, id), &wait).unwrap();
+        write(&tr, &index(&serial, source), &id).unwrap();
+    }
+    tr.commit().await.unwrap();
+    let sample = || {
+        let mut robot = MediumChanger::new(&device);
+        robot.load_address_map().unwrap();
+        let volumes:Vec<_>=robot.read_all_status().unwrap().into_iter().filter(|row|row.full).map(|row|json!({
+            "barcode":row.volume_tag,"address":row.address,"element_type":row.element_type as u8,
+            "medium_type":row.medium_type,"source_address":row.source_address,"home_slot":null
+        })).collect();
+        json!({"num_of_slots":3,"num_of_ieslots":3,"scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001","library_serial":serial,
+            "owner":claim.node,"round":claim.round,"observed_at":crate::ltfs::label::ltfs_time_now(),
+            "slot_layout":{"storage_start":map.storage_start,"ie_start":map.ie_start},"move_map":map,
+            "volumes":volumes,"drives":[{"serial":"SIMDRV0000","address":map.dt_start,"barcode":null}]})
+    };
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &sample(), Some(&placements))
+        .await
+        .unwrap();
+    for (n, &(operation, generation)) in ids.iter().enumerate().skip(1) {
+        let work = async || {
+            catalog
+                .ie_intake_work(route, &serial, claim)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let task = work().await;
+        assert_eq!(task.request.request_id, operation);
+        let tr = catalog.db.create_trx().unwrap();
+        assert!(
+            current(&tr, ns, &serial, ids[0].0)
+                .await
+                .unwrap()
+                .unwrap()
+                .phase
+                == ClaimPhase::ClaimEnded
+        );
+        require_free(&tr, &serial, map.ie_start).await.unwrap();
+        let source = task.plan.source.address;
+        let home = task.plan.destination.address;
+        let station = library.lock_ie_station().unwrap();
+        let before = SharedIeObservation::capture(&device, source, home).unwrap();
+        assert!(
+            catalog
+                .begin_ie_intake_move(route, claim, &task, &before, Uuid::new_v4())
+                .await
+                .unwrap()
+        );
+        changer.move_medium_once(source, home).unwrap();
+        let observed = SharedIeObservation::capture(&device, source, home).unwrap();
+        catalog
+            .update_ie_intake(
+                route,
+                claim,
+                &work().await,
+                IntakeProof::Position {
+                    observed: &observed,
+                    inventory: &sample(),
+                    storage: Some(&placements),
+                },
+            )
+            .await
+            .unwrap();
+        let view = async || {
+            catalog
+                .shared_ie_physical_view(&serial, route, domain)
+                .await
+                .unwrap()["slots"][n]["reservation"]
+                .clone()
+        };
+        let row = view().await;
+        assert_eq!(row["state"], "unlocking");
+        assert_eq!(row["move_operation"], json!(operation));
+        assert_eq!(
+            row[if n == 2 {
+                "handoff_generation"
+            } else {
+                "generation"
+            }],
+            json!(generation)
+        );
+        drop(station);
+        catalog
+            .update_ie_intake(
+                route,
+                claim,
+                &work().await,
+                IntakeProof::Released(IeLockState::Released(observed.continuity.unwrap())),
+            )
+            .await
+            .unwrap();
+        assert!(view().await.is_null());
+    }
 }

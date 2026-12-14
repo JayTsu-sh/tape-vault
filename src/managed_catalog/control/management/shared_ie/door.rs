@@ -68,6 +68,9 @@ pub(crate) struct DoorTask {
     pub(crate) issue_revision: Option<[u8; 24]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     conflicting_removal_identity: Option<Uuid>,
+    // Preserve superseded evidence with the request that replaced it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_inspection: Option<Box<Quarantine>>,
     result: Option<String>,
 }
 
@@ -80,6 +83,12 @@ pub(crate) enum DoorDecision {
 }
 
 impl DoorTask {
+    pub(crate) fn permits_inspection(&self, generation: Option<[u8; 24]>) -> bool {
+        self.previous_inspection
+            .as_ref()
+            .is_none_or(|old| generation.is_some_and(|now| old.empty_generation() != Some(now)))
+    }
+
     pub(crate) fn action(&self) -> &'static str {
         if self.request.case.is_some() {
             "inspect_remove"
@@ -167,7 +176,7 @@ pub(in crate::managed_catalog::control) async fn door_gate_at(
     }))
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Deposit {
     pub(super) generation: Uuid,
@@ -180,7 +189,7 @@ pub(super) struct Deposit {
     pub(super) media_identity: Option<Uuid>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Quarantine {
     pub(super) case: Uuid,
@@ -197,11 +206,22 @@ pub(super) struct Quarantine {
     inspected_empty: Option<[u8; 24]>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RemovalProof {
     media_identity: Uuid,
-    empty_generation: [u8; 24],
+    placement: [u8; 24],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replacement: Option<Deposit>,
+}
+
+impl Quarantine {
+    fn empty_generation(&self) -> Option<[u8; 24]> {
+        self.removal_proof
+            .as_ref()
+            .map(|p| p.placement)
+            .or(self.inspected_empty)
+    }
 }
 
 fn quarantine_key(serial: &str, address: u16) -> Vec<u8> {
@@ -344,55 +364,72 @@ async fn plan(
     if layout.robot_only {
         return Err(CatalogError::Invalid("纯机械共享 I/E 禁止人工取放"));
     }
-    // A malformed door sample cannot become a normal inventory. Authorize
-    // inspection from the durable case and the entire original lock domain.
-    if let Some(case) = request.case
-        && let Some(address) = read::<u16>(tr, &case_key(serial, case)).await?
-        && quarantine_at(tr, serial, address).await?.is_some_and(|q| {
-            q.anomalous && q.case == case && q.layout == layout.generation && q.removal.is_none()
-        })
-        && layout.slots.contains(&address)
-    {
-        let claim =
-            crate::managed_catalog::drive_ownership::recall::inventory_changer_at(tr, ns, serial)
-                .await?
-                .ok_or(CatalogError::Incomplete)?;
-        return Ok(DoorTask {
-            version: 3,
-            request: request.clone(),
-            domain,
-            namespace: ns,
-            principal,
-            scope: DoorScope {
-                library_serial: serial.to_owned(),
-                lock_domain: "physical_station".into(),
-                ie_slots: layout.slots.iter().copied().collect(),
-            },
-            claim,
-            target: address,
-            layout: layout.generation,
-            barcode: None,
-            inspect_anomaly: true,
-            target_generation: None,
-            phase: DoorPhase::Pending,
-            issue_revision: None,
-            conflicting_removal_identity: None,
-            result: None,
-        });
-    }
-    let inventory = library_observations::current_ie_inventory_at(tr, ns, serial)
-        .await?
-        .ok_or(CatalogError::Incomplete)?;
-    let (target, barcode, target_generation) = if let Some(case) = request.case {
+    let mut previous_inspection = None;
+    let inspection = if let Some(case) = request.case {
         let address = read::<u16>(tr, &case_key(serial, case))
             .await?
             .ok_or(CatalogError::Invalid("共享 I/E 原核对记录不存在"))?;
-        let known = read::<Quarantine>(tr, &quarantine_key(serial, address))
+        let known = quarantine_at(tr, serial, address)
             .await?
-            .filter(|known| {
-                known.case == case && known.layout == layout.generation && known.removal.is_none()
+            .filter(|q| {
+                q.case == case
+                    && q.address == address
+                    && q.layout == layout.generation
+                    && layout.slots.contains(&address)
             })
             .ok_or(CatalogError::Invalid("共享 I/E 原核对记录已改变"))?;
+        if known.removal.is_some() {
+            if known.pickup_command.is_some()
+                || export_at_address(tr, serial, address).await?.is_some()
+                || deposit_at(tr, serial, address).await?.is_some()
+                || library_observations::current_ie_generation_at(tr, ns, serial, address, None)
+                    .await?
+                    .is_some_and(|now| Some(now) == known.empty_generation())
+            {
+                return Err(CatalogError::Invalid("原取空证明尚未失效或仍有交接占用"));
+            }
+            previous_inspection = Some(Box::new(known.clone()));
+        }
+        // A malformed door sample cannot become a normal inventory. Authorize
+        // inspection from the durable case and the entire original lock domain.
+        if known.anomalous || previous_inspection.is_some() {
+            let claim = crate::managed_catalog::drive_ownership::recall::inventory_changer_at(
+                tr, ns, serial,
+            )
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+            return Ok(DoorTask {
+                version: 3,
+                request: request.clone(),
+                domain,
+                namespace: ns,
+                principal,
+                scope: DoorScope {
+                    library_serial: serial.to_owned(),
+                    lock_domain: "physical_station".into(),
+                    ie_slots: layout.slots.iter().copied().collect(),
+                },
+                claim,
+                target: address,
+                layout: layout.generation,
+                barcode: None,
+                inspect_anomaly: true,
+                previous_inspection,
+                target_generation: None,
+                phase: DoorPhase::Pending,
+                issue_revision: None,
+                conflicting_removal_identity: None,
+                result: None,
+            });
+        }
+        Some(address)
+    } else {
+        None
+    };
+    let inventory = library_observations::current_ie_inventory_at(tr, ns, serial)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let (target, barcode, target_generation) = if let Some(address) = inspection {
         let barcode = inventory
             .slots
             .get(&address)
@@ -404,7 +441,7 @@ async fn plan(
         {
             return Err(CatalogError::Invalid("已有交接或放入的空槽缺少原取走证明"));
         }
-        (known.address, barcode, None)
+        (address, barcode, None)
     } else if let Some(export) = request.export {
         let record = read_export(tr, serial, export)
             .await?
@@ -456,12 +493,146 @@ async fn plan(
         layout: layout.generation,
         barcode,
         inspect_anomaly: false,
+        previous_inspection,
         target_generation,
         phase: DoorPhase::Pending,
         issue_revision: None,
         conflicting_removal_identity: None,
         result: None,
     })
+}
+
+// Another slot's events can require isolation without invalidating a
+// complete, unambiguous removal at the authorized target.
+pub(super) async fn isolate_cycle(
+    tr: &Transaction,
+    task: &mut DoorTask,
+    cycle: &IeDoorCycle,
+    conflicts: &[u16],
+    target: Option<([u8; 24], Option<&str>)>,
+) -> Result<&'static str> {
+    let serial = &task.scope.library_serial;
+    let mut result = if conflicts.is_empty() {
+        "door_inventory_changed"
+    } else {
+        "door_inventory_conflict"
+    };
+    for &address in &task.scope.ie_slots {
+        let mut changes = cycle.changes.iter().filter(|c| c.address == address);
+        let first = changes.next();
+        if address != task.target
+            && !conflicts.contains(&address)
+            && cycle.evidence_complete
+            && first.is_none()
+        {
+            continue;
+        }
+        let case = isolate(tr, serial, address, task.layout).await?;
+        let mut record = quarantine_at(tr, serial, address)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let export = export_at_address(tr, serial, address).await?;
+        let deposit = deposit_at(tr, serial, address).await?;
+        if export.is_some() && deposit.is_some() {
+            return Err(CatalogError::OwnerFenced);
+        }
+        let pickup = task.request.export.is_some_and(|id| {
+            export.as_ref().is_some_and(|e| {
+                e.binding.operation == id
+                    && task.request.handoff_generation == Some(id)
+                    && e.target_placement == task.target_generation
+                    && matches!(e.phase, SharedExportPhase::AwaitingPickup { .. })
+            })
+        });
+        if address == task.target
+            && cycle.evidence_complete
+            && record.removal.is_none()
+            && (task.request.case == Some(case) || pickup)
+            && let Some(change) = first
+            && !change.inserted
+            && (task.inspect_anomaly || task.barcode.as_deref() == Some(change.barcode.as_str()))
+        {
+            let expected = export
+                .as_ref()
+                .and_then(|e| e.media_identity)
+                .or_else(|| deposit.as_ref().and_then(|d| d.media_identity));
+            if pickup
+                && let Some((wanted, actual)) = expected.zip(change.media_identity)
+                && wanted != actual
+            {
+                task.conflicting_removal_identity = Some(actual);
+                result = "pickup_identity_mismatch";
+            } else if let Some((placement, current)) = target {
+                match (changes.next(), current) {
+                    (None, None) => {
+                        record.removal = Some(task.request.request_id);
+                        record.inspected_empty = Some(placement);
+                        record.removal_proof =
+                            change.media_identity.map(|media_identity| RemovalProof {
+                                media_identity,
+                                placement,
+                                replacement: None,
+                            });
+                        result = "removed_pending_verification";
+                    }
+                    (Some(insert), Some(label))
+                        if insert.inserted
+                            && changes.next().is_none()
+                            && insert.barcode == label
+                            && !conflicts.contains(&address)
+                            && let Some(removed) = change
+                                .media_identity
+                                .filter(|id| !id.is_nil() && Some(*id) == expected)
+                            && let Some(inserted) = insert
+                                .media_identity
+                                .filter(|id| !id.is_nil() && *id != removed) =>
+                    {
+                        record.removal = Some(task.request.request_id);
+                        record.removal_proof = Some(RemovalProof {
+                            media_identity: removed,
+                            placement,
+                            replacement: Some(Deposit {
+                                generation: task.request.request_id,
+                                layout: task.layout,
+                                placement,
+                                barcode: insert.barcode.clone(),
+                                media_identity: Some(inserted),
+                                quarantined: change.barcode == insert.barcode
+                                    || export
+                                        .as_ref()
+                                        .is_some_and(|e| e.binding.plan.barcode == insert.barcode)
+                                    || deposit
+                                        .as_ref()
+                                        .is_some_and(|d| d.barcode == insert.barcode),
+                            }),
+                        });
+                        result = "replacement_pending_verification";
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !conflicts.is_empty() {
+            record.anomalous = true;
+            record.pickup_command = None;
+        }
+        write(tr, &quarantine_key(serial, address), &record)?;
+        if let Some(deposit) = deposit {
+            quarantine_deposit_at(tr, serial, address, deposit.generation).await?;
+        }
+        if let Some(export) = export {
+            isolate_door_export(
+                tr,
+                serial,
+                address,
+                case,
+                conflicts.is_empty() && address != task.target,
+                export,
+            )
+            .await?;
+        }
+    }
+    Ok(result)
 }
 
 impl ManagedCatalog {
@@ -594,6 +765,21 @@ impl ManagedCatalog {
                             if !task.started_by(claim) {
                                 return Err(CatalogError::OwnerFenced);
                             }
+                            if let Some(previous) = &task.previous_inspection {
+                                let address = task.target;
+                                if quarantine_at(&tr, serial, address).await?.as_ref()
+                                    != Some(previous.as_ref())
+                                    || export_at_address(&tr, serial, address).await?.is_some()
+                                    || deposit_at(&tr, serial, address).await?.is_some()
+                                {
+                                    return Err(CatalogError::OwnerFenced);
+                                }
+                                let mut reopened = previous.as_ref().clone();
+                                reopened.removal = None;
+                                reopened.inspected_empty = None;
+                                reopened.removal_proof = None;
+                                write(&tr, &quarantine_key(serial, address), &reopened)?;
+                            }
                             next.phase = DoorPhase::Issued;
                             next.issue_revision = Some(revision.ok_or(CatalogError::Incomplete)?);
                             library_observations::invalidate_element_placements(&tr, ns, serial);
@@ -661,7 +847,7 @@ impl ManagedCatalog {
         task: &DoorTask,
         cycle: &IeDoorCycle,
         conflicts: &[u16],
-        empty_target: Option<[u8; 24]>,
+        target: Option<([u8; 24], Option<&str>)>,
     ) -> Result<()> {
         let serial = &task.scope.library_serial;
         if cycle.open
@@ -686,58 +872,12 @@ impl ManagedCatalog {
                         {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        let mut removed = false;
-                        for &address in &task.scope.ie_slots {
-                            if address != task.target
-                                && !conflicts.contains(&address)
-                                && cycle.evidence_complete
-                                && !cycle.changes.iter().any(|change| change.address == address)
-                            {
-                                continue;
-                            }
-                            let case = isolate(&tr, serial, address, task.layout).await?;
-                            let mut record = quarantine_at(&tr, serial, address)
-                                .await?
-                                .ok_or(CatalogError::Incomplete)?;
-                            if address == task.target
-                                && task.request.case == Some(case)
-                                && let Some(empty_generation) = empty_target
-                                && cycle.evidence_complete
-                                && let [change] = cycle.changes.as_slice()
-                                && !change.inserted
-                                && change.address == address
-                                && record.removal.is_none()
-                            {
-                                record.removal = Some(task.request.request_id);
-                                record.inspected_empty = Some(empty_generation);
-                                record.removal_proof =
-                                    change.media_identity.map(|media_identity| RemovalProof {
-                                        media_identity,
-                                        empty_generation,
-                                    });
-                                removed = true;
-                            }
-                            record.anomalous = true;
-                            record.pickup_command = None;
-                            write(&tr, &quarantine_key(serial, address), &record)?;
-                            if let Some(deposit) = deposit_at(&tr, serial, address).await? {
-                                quarantine_deposit_at(&tr, serial, address, deposit.generation)
-                                    .await?;
-                            }
-                            if let Some(export) = export_at_address(&tr, serial, address).await? {
-                                isolate_door_export(&tr, serial, address, case, false, export)
-                                    .await?;
-                            }
-                        }
                         let mut next = task.clone();
                         next.phase = DoorPhase::NeedsReconciliation;
                         next.result = Some(
-                            if removed {
-                                "removed_pending_verification"
-                            } else {
-                                "door_inventory_conflict"
-                            }
-                            .into(),
+                            isolate_cycle(&tr, &mut next, cycle, conflicts, target)
+                                .await?
+                                .into(),
                         );
                         logical_libraries::note_mechanical_observation_stale(&tr, ns, serial);
                         write(&tr, &task_key(serial, task.request.request_id), &next)?;
@@ -841,7 +981,8 @@ impl ManagedCatalog {
                                             change.media_identity.zip(placement).map(
                                                 |(media_identity, empty_generation)| RemovalProof {
                                                     media_identity,
-                                                    empty_generation,
+                                                    placement: empty_generation,
+                                                    replacement: None,
                                                 },
                                             );
                                         write(&tr, &key, &record)?;
@@ -920,44 +1061,10 @@ impl ManagedCatalog {
                                 }
                                 _ => {
                                     next.phase = DoorPhase::NeedsReconciliation;
-                                    for &address in &task.scope.ie_slots {
-                                        if cycle.evidence_complete
-                                            && address != task.target
-                                            && !cycle
-                                                .changes
-                                                .iter()
-                                                .any(|change| change.address == address)
-                                        {
-                                            continue;
-                                        }
-                                        let case =
-                                            isolate(&tr, serial, address, task.layout).await?;
-                                        if let Some(deposit) =
-                                            deposit_at(&tr, serial, address).await?
-                                        {
-                                            quarantine_deposit_at(
-                                                &tr,
-                                                serial,
-                                                address,
-                                                deposit.generation,
-                                            )
-                                            .await?;
-                                        }
-                                        if let Some(export) =
-                                            export_at_address(&tr, serial, address).await?
-                                        {
-                                            isolate_door_export(
-                                                &tr,
-                                                serial,
-                                                address,
-                                                case,
-                                                address != task.target,
-                                                export,
-                                            )
-                                            .await?;
-                                        }
-                                    }
-                                    "door_inventory_changed"
+                                    let target = placement.map(|p| {
+                                        (p, current.and_then(|row| row["barcode"].as_str()))
+                                    });
+                                    isolate_cycle(&tr, &mut next, cycle, &[], target).await?
                                 }
                             }
                             .into(),
@@ -1032,13 +1139,21 @@ struct RemovalReceipt {
     principal: Uuid,
     request: RemovalReconciliation,
     status: String,
+    replacement: Option<Deposit>,
+    new_case: Option<Uuid>,
 }
 
 impl RemovalReceipt {
     fn response(&self) -> Value {
-        json!({"reconciliation_id":self.request.request_id,"case_id":self.request.case_id,
+        let mut response = json!({"reconciliation_id":self.request.request_id,"case_id":self.request.case_id,
             "original_generation":self.request.original_generation,"removal_id":self.request.removal_id,
-            "address":self.request.address,"status":self.status})
+            "address":self.request.address,"status":self.status});
+        if let Some(deposit) = &self.replacement {
+            response["deposit_generation"] = json!(deposit.generation);
+            response["barcode"] = json!(deposit.barcode);
+            response["deposit_case_id"] = json!(self.new_case);
+        }
+        response
     }
 }
 
@@ -1097,12 +1212,20 @@ impl ManagedCatalog {
                         let removal = original(&tr, domain, ns, serial, request.removal_id)
                             .await?
                             .filter(|task| {
-                                task.request.case == Some(request.case_id)
+                                (task.request.case == Some(request.case_id)
+                                    || (task.request.export == Some(request.original_generation)
+                                        && task.request.handoff_generation
+                                            == Some(request.original_generation)))
                                     && task.target == address
                                     && task.layout == quarantine.layout
                                     && task.phase == DoorPhase::NeedsReconciliation
-                                    && task.result.as_deref()
-                                        == Some("removed_pending_verification")
+                                    && matches!(
+                                        task.result.as_deref(),
+                                        Some(
+                                            "removed_pending_verification"
+                                                | "replacement_pending_verification"
+                                        )
+                                    )
                             })
                             .ok_or(CatalogError::Invalid("原门周期缺少受控取空回执"))?;
                         if layout_at(&tr, serial)
@@ -1113,25 +1236,38 @@ impl ManagedCatalog {
                             return Err(CatalogError::OwnerFenced);
                         }
                         let proof = quarantine.removal_proof;
-                        let empty_generation = proof
+                        let replacement = proof.as_ref().and_then(|p| p.replacement.as_ref());
+                        if replacement.is_some()
+                            != (removal.result.as_deref()
+                                == Some("replacement_pending_verification"))
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        let generation = proof
                             .as_ref()
-                            .map(|p| p.empty_generation)
+                            .map(|p| p.placement)
                             .or(quarantine.inspected_empty)
                             .ok_or(CatalogError::Invalid("原门周期没有空槽代次证明"))?;
                         if library_observations::current_ie_generation_at(
-                            &tr, ns, serial, address, None,
+                            &tr,
+                            ns,
+                            serial,
+                            address,
+                            replacement.map(|r| r.barcode.as_str()),
                         )
                         .await?
-                            != Some(empty_generation)
+                            != Some(generation)
                         {
                             return Err(CatalogError::Invalid(
-                                "原取空后的在位代次未由当前机械手确认",
+                                "原门周期后的在位代次未由当前机械手确认",
                             ));
                         }
-                        let status = if let Some(mut export) =
-                            export_at_address(&tr, serial, address).await?
-                        {
-                            let proof = proof.ok_or(CatalogError::Incomplete)?;
+                        let export = export_at_address(&tr, serial, address).await?;
+                        if removal.request.export.is_some() && export.is_none() {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        let status = if let Some(mut export) = export {
+                            let proof = proof.as_ref().ok_or(CatalogError::Incomplete)?;
                             if export.binding.namespace != ns
                                 || export.binding.operation != request.original_generation
                                 || export.binding.layout != quarantine.layout
@@ -1151,9 +1287,13 @@ impl ManagedCatalog {
                                 door: request.removal_id,
                             };
                             save_export(&tr, serial, &export)?;
-                            "picked_up"
+                            if replacement.is_some() {
+                                "picked_up_and_deposited"
+                            } else {
+                                "picked_up"
+                            }
                         } else if let Some(deposit) = deposit_at(&tr, serial, address).await? {
-                            let proof = proof.ok_or(CatalogError::Incomplete)?;
+                            let proof = proof.as_ref().ok_or(CatalogError::Incomplete)?;
                             let deposit = Some(deposit)
                                 .filter(|deposit| {
                                     deposit.quarantined
@@ -1170,7 +1310,11 @@ impl ManagedCatalog {
                                 &deposit.barcode,
                             )
                             .await?;
-                            "deposit_removed"
+                            if replacement.is_some() {
+                                "picked_up_and_deposited"
+                            } else {
+                                "deposit_removed"
+                            }
                         } else if request.original_generation == request.case_id
                             && quarantine.pickup_command.is_none()
                         {
@@ -1180,7 +1324,25 @@ impl ManagedCatalog {
                         };
                         tr.clear(&key);
                         tr.clear(&case_key(serial, request.case_id));
+                        let mut new_case = None;
+                        if let Some(deposit) = replacement {
+                            if deposit_at(&tr, serial, address).await?.is_some()
+                                || deposit.generation != request.removal_id
+                                || deposit.layout != removal.layout
+                                || deposit.placement != generation
+                            {
+                                return Err(CatalogError::OwnerFenced);
+                            }
+                            require_unreserved_barcode_at(&tr, serial, &deposit.barcode).await?;
+                            if deposit.quarantined {
+                                new_case =
+                                    Some(isolate(&tr, serial, address, removal.layout).await?);
+                            }
+                            write(&tr, &deposit_key(serial, address), deposit)?;
+                        }
                         let saved = RemovalReceipt {
+                            replacement: replacement.cloned(),
+                            new_case,
                             domain,
                             namespace: ns,
                             principal,

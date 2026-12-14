@@ -129,28 +129,35 @@ impl Worker {
                     && task.started_by(claim)
                     && device.ie_door_scope().as_ref() == Some(&task.scope.ie_slots)
                 {
+                    let inventory_revision = device.changer_inventory_revision();
+                    let mut changer = MediumChanger::new(device);
+                    let map = changer.load_address_map()?.clone();
+                    let rows = changer.read_all_status()?;
                     if task.inspect_anomaly && task.request.case.is_some() {
-                        let mut changer = MediumChanger::new(device);
-                        let map = changer.load_address_map()?.clone();
-                        let rows = changer.read_all_status()?;
-                        approved = map.shared_ie_addresses().is_some_and(|slots| {
-                            slots
-                                .iter()
-                                .copied()
-                                .eq(task.scope.ie_slots.iter().copied())
-                        }) && rows.iter().any(|row| {
-                            row.address == task.target
-                                && row.element_type == ElementType::ImportExport
-                                && Snapshot::enabled(row, true).is_ok()
-                                && row.export_enabled == Some(true)
-                        });
-                    } else {
-                        let sample = crate::daemon::executor::management::capture_changer(
+                        approved = task.permits_inspection(device.ie_slot_generation(task.target))
+                            && map.shared_ie_addresses().is_some_and(|slots| {
+                                slots
+                                    .iter()
+                                    .copied()
+                                    .eq(task.scope.ie_slots.iter().copied())
+                            })
+                            && rows.iter().any(|row| {
+                                row.address == task.target
+                                    && row.element_type == ElementType::ImportExport
+                                    && Snapshot::enabled(row, true).is_ok()
+                                    && row.export_enabled == Some(true)
+                            });
+                    } else if station_conflicts(&rows).is_empty() {
+                        // Reject a conflicting sample before strict normalization.
+                        // A Pending request has not received an open permit yet.
+                        let sample = crate::daemon::executor::management::build_snapshot(
                             device,
                             &control.serial,
                             &self.drives,
                             claim.node,
                             claim.round,
+                            inventory_revision,
+                            (map, rows),
                         )?;
                         let target = sample.at(task.target)?;
                         let current = target.volume_tag.as_deref().filter(|_| target.full);
@@ -263,15 +270,19 @@ impl Worker {
                     {
                         return Ok(true);
                     }
-                    let empty_target = rows
+                    let target = rows
                         .iter()
                         .find(|row| {
                             row.address == task.target
                                 && row.element_type == ElementType::ImportExport
-                                && !row.full
+                                && (!row.full || row.volume_tag.is_some())
                                 && Snapshot::enabled(row, true).is_ok()
                         })
-                        .and_then(|_| device.ie_slot_generation(task.target));
+                        .and_then(|row| {
+                            device.ie_slot_generation(task.target).map(|generation| {
+                                (generation, row.volume_tag.as_deref().filter(|_| row.full))
+                            })
+                        });
                     if device.ie_door_cycle(task.request.request_id)?.as_ref() != Some(&cycle) {
                         return Ok(true);
                     }
@@ -284,7 +295,7 @@ impl Worker {
                             &task,
                             &cycle,
                             &conflicts,
-                            empty_target,
+                            target,
                         )
                         .await
                         .map_err(catalog)?;
@@ -323,4 +334,199 @@ impl Worker {
         }
         Ok(true)
     }
+}
+
+#[tokio::test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+async fn malformed_neighbor_refuses_pickup_then_inspection_and_replacement_settle() {
+    use crate::managed_catalog::{DoorRequest, ManagedCatalog, RemovalReconciliation};
+    use crate::scsi::sim::{IE_START, SimCartridge, SimLibrary};
+    use uuid::Uuid;
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+    let sim = SimLibrary::new(1, 2, 2);
+    let operator = Uuid::new_v4();
+    let export = Uuid::new_v4();
+    let (serial, domain, route, claim) = catalog
+        .two_slot_pickup_fixture(&sim, operator, export)
+        .await;
+    let permit = Arc::new(Permission::default());
+    assert!(permit.renew(
+        claim.round,
+        Phase::Serving,
+        Instant::now() + Duration::from_secs(60)
+    ));
+    let dev = sim.changer_as(u32::from(claim.node));
+    let drives = vec!["SIMDRV0000".to_owned()];
+    let sample = crate::daemon::executor::management::capture_changer(
+        &dev,
+        &serial,
+        &drives,
+        claim.node,
+        claim.round,
+    )
+    .unwrap();
+    catalog
+        .record_changer_inventory_sample(
+            &serial,
+            route,
+            claim,
+            &sample.observation,
+            sample.element_placements.as_ref().map(|p| &p.slots),
+        )
+        .await
+        .unwrap();
+    let mut active = Active::new(
+        claim,
+        None,
+        GuardedTransport::new(Box::new(dev), permit.clone(), claim.round),
+    );
+    let worker = Worker {
+        control: DeviceCatalog {
+            catalog: catalog.clone(),
+            serial: serial.clone(),
+            route,
+            storage: Default::default(),
+        },
+        drives,
+        node: claim.node,
+        events: mpsc::channel().0,
+        writable: true,
+        shared_ie: Some(SharedIeGatewayConfig::test_admin(domain, operator)),
+    };
+    let request = async |export: Option<Uuid>, case: Option<Uuid>| {
+        let request_id = Uuid::new_v4();
+        let task = catalog
+            .door_request_preview(
+                domain,
+                &serial,
+                route,
+                operator,
+                &DoorRequest {
+                    request_id,
+                    export,
+                    case,
+                    handoff_generation: export,
+                },
+            )
+            .await
+            .unwrap();
+        catalog.request_ie_door(route, &task).await.unwrap();
+        request_id
+    };
+    let status = async |id| {
+        catalog
+            .ie_door_status(domain, &serial, route, operator, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .receipt()
+    };
+    let view = async || {
+        catalog
+            .shared_ie_physical_view(&serial, route, domain)
+            .await
+            .unwrap()
+    };
+    let deposit = request(None, None).await;
+    assert!(worker.poll_ie_door(&mut active, &permit).await.unwrap());
+    sim.insert_into_ie(SimCartridge::blank("A/B", 1 << 20), 1)
+        .unwrap();
+    sim.set_ie_station_open(false).unwrap();
+    assert!(worker.poll_ie_door(&mut active, &permit).await.unwrap());
+    assert_eq!(status(deposit).await["result"], "door_inventory_conflict");
+    let case = serde_json::from_value(view().await["slots"][1]["case_id"].clone()).unwrap();
+    let refused = request(Some(export), None).await;
+    assert!(worker.poll_ie_door(&mut active, &permit).await.unwrap());
+    assert_eq!(
+        status(refused).await["result"],
+        "door_preconditions_not_met"
+    );
+    assert!(active.device.ie_door_cycle(refused).unwrap().is_none());
+    let inspection = request(None, Some(case)).await;
+    assert!(worker.poll_ie_door(&mut active, &permit).await.unwrap());
+    sim.remove_from_ie(1).unwrap();
+    sim.set_ie_station_open(false).unwrap();
+    assert!(worker.poll_ie_door(&mut active, &permit).await.unwrap());
+    let reconcile = async |request: &RemovalReconciliation| {
+        catalog
+            .reconcile_ie_removal(domain, &serial, route, operator, request)
+            .await
+            .unwrap()
+    };
+    let removed = RemovalReconciliation {
+        request_id: Uuid::new_v4(),
+        case_id: case,
+        address: IE_START + 1,
+        original_generation: case,
+        removal_id: inspection,
+    };
+    assert_eq!(reconcile(&removed).await["status"], "unclaimed_slot_empty");
+    let pickup = request(Some(export), None).await;
+    assert!(worker.poll_ie_door(&mut active, &permit).await.unwrap());
+    sim.remove_from_ie(0).unwrap();
+    sim.insert_into_ie(SimCartridge::blank("OTHER2L8", 1 << 20), 0)
+        .unwrap();
+    sim.set_ie_station_open(false).unwrap();
+    assert!(worker.poll_ie_door(&mut active, &permit).await.unwrap());
+    assert_eq!(
+        status(pickup).await["result"],
+        "replacement_pending_verification"
+    );
+    let case = serde_json::from_value(view().await["slots"][0]["case_id"].clone()).unwrap();
+    let swap = RemovalReconciliation {
+        request_id: Uuid::new_v4(),
+        case_id: case,
+        address: IE_START,
+        original_generation: export,
+        removal_id: pickup,
+    };
+    let settled = reconcile(&swap).await;
+    assert_eq!(settled["status"], "picked_up_and_deposited");
+    assert_eq!(reconcile(&swap).await, settled);
+    let slot = &view().await["slots"][0]["reservation"];
+    assert_eq!(slot["state"], "pending_claim");
+    assert_eq!(slot["barcode"], "OTHER2L8");
+    assert_eq!(slot["generation"], settled["deposit_generation"]);
+
+    // An unexpected removal and reinsertion during a neighboring door
+    // isolates the deposit. Inspection must preserve its replacement too.
+    request(None, None).await;
+    assert!(worker.poll_ie_door(&mut active, &permit).await.unwrap());
+    let mut tape = sim.remove_from_ie(0).unwrap();
+    tape.barcode = "A/B".into();
+    sim.insert_into_ie(tape, 0).unwrap();
+    sim.set_ie_station_open(false).unwrap();
+    assert!(worker.poll_ie_door(&mut active, &permit).await.unwrap());
+    let case = serde_json::from_value(view().await["slots"][0]["case_id"].clone()).unwrap();
+    let inspect = request(None, Some(case)).await;
+    assert!(worker.poll_ie_door(&mut active, &permit).await.unwrap());
+    sim.remove_from_ie(0).unwrap();
+    sim.insert_into_ie(SimCartridge::blank("OTHER2L8", 1 << 20), 0)
+        .unwrap();
+    sim.set_ie_station_open(false).unwrap();
+    assert!(worker.poll_ie_door(&mut active, &permit).await.unwrap());
+    assert_eq!(
+        status(inspect).await["result"],
+        "replacement_pending_verification"
+    );
+    let next = RemovalReconciliation {
+        request_id: Uuid::new_v4(),
+        case_id: case,
+        address: IE_START,
+        original_generation: pickup,
+        removal_id: inspect,
+    };
+    let next = reconcile(&next).await;
+    assert_eq!(next["status"], "picked_up_and_deposited");
+    assert!(next["deposit_case_id"].is_string());
+    assert_eq!(reconcile(&swap).await, settled);
+    let slot = &view().await["slots"][0];
+    assert_eq!(
+        slot["reservation"]["generation"],
+        serde_json::json!(inspect)
+    );
+    assert_eq!(slot["reservation"]["state"], "needs_reconciliation");
+    assert_eq!(slot["case_id"], next["deposit_case_id"]);
 }

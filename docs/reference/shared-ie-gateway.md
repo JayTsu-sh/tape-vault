@@ -38,7 +38,7 @@
 
 ## 通用查询入口
 
-网关使用 `GET /libraries/{serial}/admin/shared-ie?management_domain={uuid}` 查询一个物理库。授权请求的 `action` 为 `inspect_shared_ie`，`scopes` 只包含该 `library_serial`。响应返回当前 namespace、布局代次和物理槽预约。尚未写入共享布局时，`layout_generation` 为 `null`，`slots` 为空。预约的 `outcome_unconfirmed` 表示曾提交命令意图但结果仍未确认。入向任务按原槽和代次覆盖待认领或待取状态。等槽时显示 `waiting_resource`，锁站显示 `dispatching`，已提交 MOVE 意图时显示 `outcome_unconfirmed` 及 `move_operation` 和 `command`，清理期间显示 `unlocking`。已隔离的占用显示 `needs_reconciliation`。
+网关使用 `GET /libraries/{serial}/admin/shared-ie?management_domain={uuid}` 查询一个物理库。授权请求的 `action` 为 `inspect_shared_ie`，`scopes` 只包含该 `library_serial`。响应返回当前 namespace、布局代次和物理槽预约。尚未写入共享布局时，`layout_generation` 为 `null`，`slots` 为空。预约的 `outcome_unconfirmed` 表示曾提交命令意图但结果仍未确认。入向任务按原槽和代次覆盖待认领或待取状态。等槽时显示 `waiting_resource`，锁站显示 `dispatching`，已提交 MOVE 意图时显示 `outcome_unconfirmed` 及 `move_operation` 和 `command`，清理期间显示 `unlocking`。入库或收回已到位、原预约已消费时，仍按入向任务保留源槽的 `generation` 或 `handoff_generation` 和 `move_operation`，核实原站锁释放后才清除此显示。已隔离的占用显示 `needs_reconciliation`。
 
 状态查询只读 FDB，无须停服、交还或打开站门。SDK 使用 `FdbClient::shared_ie_status(domain, serial)`。在内置模式下可直接执行以下查询。
 
@@ -142,14 +142,15 @@ CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape inta
 `POST /libraries/{serial}/admin/shared-ie/media-history?management_domain={uuid}` 先核验物理库的 `review_ie_history`，再以包含 `library_serial` 和完整 `request` 的单个 scope 核验 `attest_ie_history`。授权方须核对实物、发放及归属证据，确认涉及的新旧标签及逻辑库均获授权。请求包含 `request_id`、一次性 `evidence_id`、`media_identity`、`barcode`、`action`。首次核对省略 `expected_revision`，以后传入上次回执的 `revision`。修订由服务端独立生成，不能用 `request_id` 推算。原请求重放时返回同一修订。
 
 - `dispute` 冻结本次标签和实物的归属发布，允许在出入库意图提交后登记。最终发令检查和自动结清（含 `not_issued`）均核对原身份及争议修订。发现争议或修订变化时停止，保留原任务与预约，待独立核验。出库发令前因身份策略被拒绝时，原执行者仅在确认仍有执行权且命令尚未提交给传输层时记录未发令证明。
-- `confirm` 须引用原争议修订并使用新证据，确认原身份无误后解除冻结。仍需核对原 MOVE 的实际结果。若要让已提交 UNLOAD 或 MOVE 意图的驱动器归槽使用此次核验结果，须在 `confirm` 中同时传入 `drive_return_operation`（原批次 `item_id`）。授权方须见证该任务与该实物的对应关系。服务核对当前占用、管理域、命名空间、原请求和实物 UUID，在同一事务为该任务登记新修订。省略此字段不会更新旧任务。核验保留原命令和目标，不能作为已退带或已到位的证据。
+- 标签已绑定其他实物时，解除争议不改变原双向绑定。举例来说，A 已绑定 U1，针对 U2 的争议解除后，U2 的证明不能用于结清 U1 的归槽。需要核验 U1 时，用 U1、解除争议返回的修订号及新的独立证据再次提交 `confirm`，如涉及归槽须带原操作号。
+- 通常 `confirm` 须引用原争议修订并使用新证据，确认原身份无误后解除冻结。仍需核对原 MOVE 的实际结果。若要让已提交 UNLOAD 或 MOVE 意图的驱动器归槽使用此次核验结果，须在 `confirm` 中同时传入 `drive_return_operation`（原批次 `item_id`）。授权方须见证该任务与该实物的对应关系。服务核对当前占用、管理域、命名空间、原请求和实物 UUID，在同一事务为该任务登记新修订。省略此字段不会更新旧任务。核验保留原命令和目标，不能作为已退带或已到位的证据。
 - `backfill` 另传 `history`，结构同历史清单的一项。只允许在库存、原池、逻辑归属和历史地址范围校验通过时补录，不覆盖既有归属。
 - `relabel` 另传 `new_barcode`，仅允许无在途任务、无池和其他 home 绑定、原标签已离库的新旧码交接。旧码永久停用，保留原逻辑库、历史与 home。存在冲突先登记争议，禁止用换标改变归属。
 
 ## 人工结清
 
 - 关门后槽内条码缺失、非法或重复时，保留异常槽及门周期涉及的占用，生成隔离案件，回执为 `door_inventory_conflict`。异常样本不能发布为正常库存。按原案件使用受控取空，仍须复核物理站范围、执行权和门周期。其他槽仍有异常时，已证实的取空证据保留在原案件内。
-- 出库预检失败时，原执行轮在证明写入超时后只重试原证明。站锁丢失且可能已取走磁带时，机械手在保留原占用期间限频刷新只读库存，供独立核验。旧直出待核对期间也刷新库存。
+- 出库、入库和受控收回在预检失败后由原执行轮保存未发令证明。写入超时只重试证明。入向任务要求原操作、命令、执行权和原站锁仍匹配。换主后不得从源槽仍在位推断命令未发出。站锁丢失且可能已取走磁带时，机械手在保留原占用期间限频刷新只读库存，供独立核验。旧直出待核对期间也刷新库存。
 
 入库、受控收回和出库取走的人工结清在见证前后比较实物身份修订。即使见证期间的争议已经解除，旧证明仍失效，须重新核验。
 
@@ -160,13 +161,19 @@ CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape inta
 管理员须有 `reconcile_shared_ie` 权限。服务另以 `attest_ie_inbound` 查询独立控制器证据。单个 scope 包含 `request`、`library_serial`、`namespace`、`layout`、`logical_library`、`original_owner`、`changer`、`observed_at`、`media_identity`、`placement`、`plan` 和 `lock`。只有确认原发令者已隔离、原命令终止、原站锁已安全释放且无迟到副作用，才允许结清。到位要求原实物在原目标且源空。未执行要求独立未执行证明、原槽实物连续在位且目标空。服务提交前再次比较完整证据，按原任务保存成功或拒绝回执，不补发 MOVE。证据不可用时保持原任务待核对。
 
 
-### 受控取空后的原交接
+### 受控取空和同槽更换后的原交接
+
+完整关门日志按目标槽的事件先后顺序核对。其他槽同时变化或报告异常时，保留各自隔离。正常开门请求若在发许可前发现异常样本，返回 `door_preconditions_not_met` 并释放本次占用，原案件可继续申请受控取空。
+
+普通取带已核实取出原实物、但因其他槽的异常进入隔离时，原门回执为 `removed_pending_verification`。直接使用原 pickup 的 `door_id` 作为 `removal_id`。实物 UUID 冲突时返回 `pickup_identity_mismatch`，不能凭空槽释放原交接。
+
+普通取带或对已隔离的交接、放入执行受控取空时，若同槽先取出原实物再放入另一实物，只有完整的两条事件、不同的实物 UUID 和最终在位证据吻合，才记录 `replacement_pending_verification`。使用相同的核对接口和发生更换的原门周期 `door_id`。当前机械手确认新条码和代次后，原交接或原放入结束和新放入登记在同一事务完成。响应为 `picked_up_and_deposited`，返回 `barcode`、`deposit_generation`，同码异物另返回 `deposit_case_id` 并保留隔离。该流程不授予新带入库权限。
 
 调用 `POST /libraries/{serial}/admin/ie-reconciliations?management_domain={uuid}`。正文包含 `request_id`、`case_id`、`address`、`original_generation` 和 `removal_id`。其中 `removal_id` 是受控取空返回的 `door_id`。授权动作是 `reconcile_shared_ie`，范围是整个物理库。
 
-仅当原门日志证明取出的是原交接或放入的实物，且当前机械手盘点确认同一空槽代次时，服务才结清并释放原预约。响应中的 `status` 为 `picked_up` 或 `deposit_removed`。同一操作者携带相同原参数重放可取得原回执。设备证据缺失、同码换带、重放改参或空槽代次改变时保留原占用。
+对于取空，仅当原门日志证明取出的是原交接或放入的实物，且当前机械手盘点确认同一空槽代次时，服务才结清并释放原预约。响应中的 `status` 为 `picked_up` 或 `deposit_removed`。同一操作者携带相同原参数重放可取得原回执。设备证据缺失、同码换带、重放改参或空槽代次改变时保留原占用。
 
-无交接、无放入记录的隔离槽也可申请受控取空。空槽须完成一次无变化的受控门周期，再用 `case_id` 作为 `original_generation` 提交核对。当前空槽代次匹配时返回 `unclaimed_slot_empty`。该入口不能解除已有交接或放入预约。
+无交接、无放入记录的隔离槽也可申请受控取空。空槽须完成一次无变化的受控门周期，再用 `case_id` 作为 `original_generation` 提交核对。当前空槽代次匹配时返回 `unclaimed_slot_empty`。该入口不能解除已有交接或放入预约。无主槽原检查后代次变化，可按同一案件重新申请检查。开门前由机械手确认新代次，原检查证据随新请求留存。旧回执不能结清本次占用。
 
 相邻槽开门导致原交接隔离时，使用 `POST /libraries/{serial}/admin/ie-reconciliations/{case_id}/restore-pickup?management_domain={uuid}`，正文包含 `request_id` 和 `original_generation`。只有当前设备的逐槽代次仍能证明介质在原槽连续在位时才恢复 `awaiting_pickup`。整库交还造成的隔离及已开始受控取空的案件继续保留原隔离。
 

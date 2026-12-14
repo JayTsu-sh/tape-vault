@@ -3592,6 +3592,23 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     assert_eq!(view["slots"][0]["reservation"]["state"], "dispatching");
     let home = task.plan.destination.address;
     assert_eq!(home, map.storage_start + 3);
+    // Drop the first proof write after the preflight failed. The same
+    // executor must finish the original request without submitting MOVE.
+    Box::pin(crate::daemon::changer::interrupt_intake_fixture(
+        &control, claim, &config, &drives, &sim,
+    ))
+    .await;
+    let (_, refused) = send("POST", &inbound_path, inbound).await;
+    assert_eq!(refused["execution"]["phase"], "refused", "{refused}");
+    let inbound_id = Uuid::new_v4();
+    let inbound = prepare_submission("T004L8", inbound_id).await;
+    let (status, started) = send("POST", &inbound_path, inbound.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let task = catalog
+        .ie_intake_work(route, &serial, claim)
+        .await
+        .unwrap()
+        .unwrap();
     let token = device
         .acquire_ie_lock(address, inbound_id, claim.reservation())
         .unwrap();
@@ -3911,4 +3928,10 @@ async fn native_route(catalog: &ManagedCatalog) -> (String, ActiveLibraryRoute, 
         .await
         .unwrap();
     (serial, route, challenge, barriers)
+}
+
+impl SharedIeGatewayConfig {
+    pub(in crate::daemon) fn test_admin(domain: Uuid, operator: Uuid) -> Self {
+        Self::local("/tmp/unused-ie-test.sock".into(), domain, operator).unwrap()
+    }
 }

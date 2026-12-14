@@ -32,6 +32,9 @@ struct Revision {
     revision: Uuid,
     identity: Uuid,
     disputed: bool,
+    // A conflict with a different cartridge was dismissed. Its witness
+    // did not attest the identity bound to this label.
+    needs_identity_witness: bool,
     retired: bool,
 }
 
@@ -56,7 +59,9 @@ pub(in super::super) async fn confirmed_label_identity(
 ) -> Result<Uuid> {
     let saved = read::<Revision>(tr, &revision_key(serial, barcode))
         .await?
-        .filter(|r| !r.disputed && !r.retired && r.revision == expected)
+        .filter(|r| {
+            !r.disputed && !r.retired && !r.needs_identity_witness && r.revision == expected
+        })
         .ok_or(CatalogError::OwnerFenced)?;
     if check_identity(tr, serial, barcode, saved.identity, false).await? != Some(expected) {
         return Err(CatalogError::OwnerFenced);
@@ -246,6 +251,7 @@ impl HistoryReview {
                 revision,
                 identity: self.media_identity,
                 disputed: false,
+                needs_identity_witness: false,
                 retired: false,
             },
         )
@@ -329,22 +335,46 @@ impl HistoryReview {
         let key = revision_key(serial, label);
         let current = read::<Revision>(tr, &key).await?;
         if current.as_ref().map(|r| r.revision) != input.expected_revision
-            || current
-                .as_ref()
-                .is_some_and(|r| r.retired || r.identity != identity)
+            || current.as_ref().is_some_and(|r| {
+                r.retired
+                    || match input.action {
+                        Action::Dispute => r.disputed,
+                        _ => r.identity != identity,
+                    }
+            })
         {
             return Err(CatalogError::OwnerFenced);
         }
         let freeze = dispute_key(identity);
+        let mut label_identity = identity;
         match input.action {
             Action::Backfill => input.backfill(tr, ns, serial).await?,
             Action::Dispute => {
                 // Conflicting evidence may refer to a previous label of this identity.
                 // Never install a mapping just to record or dismiss a dispute.
+                if let Some(prior) = &current
+                    && prior.identity != identity
+                    && read::<Uuid>(tr, &physical_key(serial, 0x01, label.as_bytes())).await?
+                        != Some(prior.identity)
+                {
+                    return Err(CatalogError::OwnerFenced);
+                }
                 if tr.get(&freeze, false).await?.is_some() {
                     return Err(CatalogError::PoolBusy);
                 }
                 write(tr, &freeze, &(serial, label, revision))?;
+            }
+            Action::Confirm if current.as_ref().is_some_and(|r| r.needs_identity_witness) => {
+                // Only new, independently authorized evidence for the original
+                // cartridge can renew its in-flight operation.
+                // expected_revision pins this label. A review under a different
+                // label may have independently advanced the cartridge revision.
+                check_identity(tr, serial, label, identity, false).await?;
+                if read::<Uuid>(tr, &physical_key(serial, 0x01, label.as_bytes())).await?
+                    != Some(identity)
+                {
+                    return Err(CatalogError::OwnerFenced);
+                }
             }
             Action::Confirm => {
                 let original = read::<(String, String, Uuid)>(tr, &freeze).await?;
@@ -352,6 +382,18 @@ impl HistoryReview {
                     r.disputed && original == Some((serial.to_owned(), label.clone(), r.revision))
                 }) {
                     return Err(CatalogError::OwnerFenced);
+                }
+                // Dismissing evidence about another cartridge must not transfer
+                // an already bound label to the subject of the dispute.
+                if let Some(bound) =
+                    read::<Uuid>(tr, &physical_key(serial, 0x01, label.as_bytes())).await?
+                {
+                    if read::<(String, String)>(tr, &identity_key(bound)).await?
+                        != Some((serial.to_owned(), label.clone()))
+                    {
+                        return Err(CatalogError::OwnerFenced);
+                    }
+                    label_identity = bound;
                 }
                 tr.clear(&freeze);
             }
@@ -375,11 +417,15 @@ impl HistoryReview {
             &key,
             &Revision {
                 revision,
-                identity,
+                identity: label_identity,
                 disputed: input.action == Action::Dispute,
+                needs_identity_witness: label_identity != identity,
                 retired: input.action == Action::Relabel,
             },
         )?;
+        if label_identity != identity {
+            write(tr, &identity_revision(label_identity), &revision)?;
+        }
         write(tr, &identity_revision(identity), &revision)?;
         if let Some(operation) = input.drive_return_operation {
             batches::drive_return::confirm_operation(

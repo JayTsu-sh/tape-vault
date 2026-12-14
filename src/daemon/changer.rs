@@ -114,6 +114,8 @@ struct Active {
     pending_rescan: Option<(ManagementRequest, ChangerRescanSample)>,
     moves: media_move::MoveProgress,
     unissued_export: Option<(uuid::Uuid, uuid::Uuid)>,
+    // The Moving phase binds both command and original station lock.
+    unissued_intake: Option<(uuid::Uuid, crate::managed_catalog::IntakePhase)>,
     shared_export_due: Instant,
     expiry_due: Instant,
     deferred_exports: std::collections::BTreeSet<uuid::Uuid>,
@@ -153,6 +155,7 @@ impl Active {
             pending_rescan: None,
             moves: media_move::MoveProgress::default(),
             unissued_export: None,
+            unissued_intake: None,
             shared_export_due: Instant::now(),
             expiry_due: Instant::now(),
             deferred_exports: Default::default(),
@@ -169,6 +172,85 @@ impl Active {
             assign_command: None,
         }
     }
+}
+
+#[cfg(test)]
+pub(super) async fn interrupt_intake_fixture(
+    control: &DeviceCatalog,
+    claim: DeviceClaim,
+    config: &SharedIeGatewayConfig,
+    drives: &[String],
+    sim: &crate::scsi::sim::SimLibrary,
+) {
+    use crate::managed_catalog::IntakePhase;
+    use crate::scsi::cdb::opcode;
+    let permit = Arc::new(Permission::default());
+    assert!(permit.renew(
+        claim.round,
+        Phase::Serving,
+        Instant::now() + Duration::from_secs(30)
+    ));
+    let mut device = sim.changer_as(u32::from(claim.node));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    device.share_command_log(log.clone());
+    let mut active = Active::new(
+        claim,
+        None,
+        GuardedTransport::new(Box::new(device), permit.clone(), claim.round),
+    );
+    let worker = Worker {
+        control: control.clone(),
+        drives: drives.to_vec(),
+        node: claim.node,
+        events: mpsc::channel().0,
+        writable: true,
+        shared_ie: Some(config.clone()),
+    };
+    let work = async || {
+        control
+            .catalog
+            .ie_intake_work(control.route, &control.serial, claim)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert!(worker.poll_ie_intake(&mut active, &permit).await.unwrap());
+    log.lock().unwrap().clear();
+    sim.fail_second_locked_map_read();
+    {
+        let mut pending = std::pin::pin!(worker.poll_ie_intake(&mut active, &permit));
+        std::future::poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            if log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&op| op == opcode::MODE_SENSE_10)
+                .count()
+                >= 2
+            {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+    }
+    let IntakePhase::Moving { command, lock } = work().await.phase else {
+        panic!("缺少已提交的 MOVE 意图")
+    };
+    assert!(worker.poll_ie_intake(&mut active, &permit).await.unwrap());
+    assert_eq!(work().await.phase, IntakePhase::NotIssued { command, lock });
+    assert!(worker.poll_ie_intake(&mut active, &permit).await.unwrap());
+    assert_eq!(
+        work().await.phase,
+        IntakePhase::Unlocking {
+            lock,
+            arrived: false
+        }
+    );
+    assert!(worker.poll_ie_intake(&mut active, &permit).await.unwrap());
+    assert!(!log.lock().unwrap().contains(&opcode::MOVE_MEDIUM));
 }
 
 impl Worker {

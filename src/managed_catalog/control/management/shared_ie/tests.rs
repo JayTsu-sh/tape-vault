@@ -140,7 +140,84 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
                 .is_err()
         );
     }
+    let bound = Uuid::new_v4();
     drop(identities);
+    let tr = catalog.db.create_trx().unwrap();
+    history::check_identity(&tr, &serial, "BOUND1L8", bound, true)
+        .await
+        .unwrap();
+    tr.commit().await.unwrap();
+    let other = Uuid::new_v4();
+    let mut expected = Value::Null;
+    for action in ["dispute", "confirm"] {
+        let input=serde_json::from_value(json!({"request_id":Uuid::new_v4(),"evidence_id":Uuid::new_v4(),"media_identity":other,"barcode":"BOUND1L8","action":action,"expected_revision":expected})).unwrap();
+        expected = catalog
+            .review_ie_history(&serial, route, domain, a, &input)
+            .await
+            .unwrap()["revision"]
+            .clone();
+        let tr = catalog.db.create_trx().unwrap();
+        assert!(
+            history::check_identity(&tr, &serial, "BOUND1L8", other, false)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            history::check_identity(&tr, &serial, "BOUND1L8", bound, false)
+                .await
+                .is_ok(),
+            action == "confirm"
+        );
+    }
+    let tr = catalog.db.create_trx().unwrap();
+    let dismissed = serde_json::from_value(expected.clone()).unwrap();
+    assert!(
+        history::confirmed_label_identity(&tr, &serial, "BOUND1L8", dismissed)
+            .await
+            .is_err()
+    );
+    let mut alias_revision = Value::Null;
+    for action in ["dispute", "confirm"] {
+        let input=serde_json::from_value(json!({"request_id":Uuid::new_v4(),"evidence_id":Uuid::new_v4(),"media_identity":bound,"barcode":"ALIAS1L8","action":action,"expected_revision":alias_revision})).unwrap();
+        alias_revision = catalog
+            .review_ie_history(&serial, route, domain, a, &input)
+            .await
+            .unwrap()["revision"]
+            .clone();
+    }
+    let confirm=serde_json::from_value(json!({"request_id":Uuid::new_v4(),"evidence_id":Uuid::new_v4(),"media_identity":bound,"barcode":"BOUND1L8","action":"confirm","expected_revision":expected})).unwrap();
+    let witnessed = catalog
+        .review_ie_history(&serial, route, domain, a, &confirm)
+        .await
+        .unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    assert_eq!(
+        history::confirmed_label_identity(
+            &tr,
+            &serial,
+            "BOUND1L8",
+            serde_json::from_value(witnessed["revision"].clone()).unwrap()
+        )
+        .await
+        .unwrap(),
+        bound
+    );
+    let mut revision = witnessed["revision"].clone();
+    for action in ["dispute", "confirm"] {
+        let input=serde_json::from_value(json!({"request_id":Uuid::new_v4(),"evidence_id":Uuid::new_v4(),"media_identity":other,"barcode":"BOUND1L8","action":action,"expected_revision":revision})).unwrap();
+        revision = catalog
+            .review_ie_history(&serial, route, domain, a, &input)
+            .await
+            .unwrap()["revision"]
+            .clone();
+        let tr = catalog.db.create_trx().unwrap();
+        assert_eq!(
+            history::check_identity(&tr, &serial, "BOUND1L8", bound, false)
+                .await
+                .is_ok(),
+            action == "confirm"
+        );
+    }
     let review = async |action: &str, expected: Option<Uuid>| {
         let id = Uuid::new_v4();
         let input=serde_json::from_value(json!({"request_id":id,"evidence_id":Uuid::new_v4(),"media_identity":identity,"barcode":"LABEL01L8","action":action,"expected_revision":expected})).unwrap();
@@ -551,6 +628,135 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
             .unwrap()
             .is_none()
     );
+
+    // A good pickup and a malformed neighbor share one station cycle.
+    let pickup = catalog
+        .door_request_preview(
+            domain,
+            &serial,
+            route,
+            first.principal,
+            &DoorRequest {
+                request_id: Uuid::new_v4(),
+                case: None,
+                export: Some(first.operation),
+                handoff_generation: Some(first.operation),
+            },
+        )
+        .await
+        .unwrap();
+    catalog.request_ie_door(route, &pickup).await.unwrap();
+    assert!(
+        catalog
+            .issue_ie_door(route, claim, &pickup, DoorDecision::Approved, Some([2; 24]))
+            .await
+            .unwrap()
+    );
+    let issued = catalog
+        .ie_door_work(route, &serial, claim)
+        .await
+        .unwrap()
+        .unwrap();
+    let identity = device.element_media_identity(IE_START).unwrap();
+    library.set_ie_station_open(true).unwrap();
+    let tape = library.remove_from_ie(0).unwrap();
+    library.set_ie_station_open(false).unwrap();
+    let cycle = crate::scsi::transport::IeDoorCycle {
+        operation: issued.request.request_id,
+        open: false,
+        evidence_complete: true,
+        changes: vec![crate::scsi::transport::IeDoorChange {
+            address: IE_START,
+            inserted: false,
+            barcode: tape.barcode,
+            media_identity: Some(identity),
+        }],
+    };
+    let empty = device.ie_slot_generation(IE_START).unwrap();
+    // All variants start from the very same issued pickup and are rolled
+    // back. Only the exact, complete event sequence is committed below.
+    for fault in ["identity", "barcode", "incomplete", "multiple"] {
+        let mut changed = cycle.clone();
+        let mut task = issued.clone();
+        match fault {
+            "identity" => changed.changes[0].media_identity = Some(Uuid::new_v4()),
+            "barcode" => changed.changes[0].barcode = "OTHER1L8".into(),
+            "incomplete" => changed.evidence_complete = false,
+            _ => changed.changes.push(changed.changes[0].clone()),
+        }
+        let tr = catalog.db.create_trx().unwrap();
+        let result = door::isolate_cycle(
+            &tr,
+            &mut task,
+            &changed,
+            &[IE_START + 1],
+            Some((empty, None)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result,
+            if fault == "identity" {
+                "pickup_identity_mismatch"
+            } else {
+                "door_inventory_conflict"
+            }
+        );
+        let saved = json!(
+            door::quarantine_at(&tr, &serial, IE_START)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        assert!(saved["removal"].is_null());
+        require_reservation(&tr, &serial, &first).await.unwrap();
+    }
+    catalog
+        .isolate_closed_door(
+            route,
+            claim,
+            &issued,
+            &cycle,
+            &[IE_START + 1],
+            Some((empty, None)),
+        )
+        .await
+        .unwrap();
+    let view = catalog
+        .shared_ie_physical_view(&serial, route, domain)
+        .await
+        .unwrap();
+    let case = serde_json::from_value(view["slots"][0]["case_id"].clone()).unwrap();
+    catalog
+        .record_changer_inventory_sample(
+            &serial,
+            route,
+            claim,
+            &sample(),
+            Some(&BTreeMap::from([(IE_START, empty)])),
+        )
+        .await
+        .unwrap();
+    let removal = door::RemovalReconciliation {
+        request_id: Uuid::new_v4(),
+        case_id: case,
+        address: IE_START,
+        original_generation: first.operation,
+        removal_id: issued.request.request_id,
+    };
+    assert_eq!(
+        catalog
+            .reconcile_ie_removal(domain, &serial, route, first.principal, &removal)
+            .await
+            .unwrap()["status"],
+        "picked_up"
+    );
+    let view = catalog
+        .shared_ie_physical_view(&serial, route, domain)
+        .await
+        .unwrap();
+    assert!(view["slots"][0]["reservation"].is_null());
+    assert!(view["slots"][1]["case_id"].is_string());
 }
 
 #[tokio::test]
@@ -877,7 +1083,7 @@ impl ManagedCatalog {
     }
 }
 
-async fn new_physical_library(
+pub(super) async fn new_physical_library(
     catalog: &ManagedCatalog,
 ) -> (String, Uuid, Uuid, ActiveLibraryRoute, DeviceClaim) {
     let serial = format!("DIRECT-{}", Uuid::new_v4());
@@ -1138,16 +1344,31 @@ async fn automatic_ie_discovery_is_atomic_and_skips_ineligible_deposit_slots() {
     let cycle = crate::scsi::transport::IeDoorCycle {
         operation: issued.request.request_id,
         open: false,
-        changes: vec![crate::scsi::transport::IeDoorChange {
-            address: task.target,
-            barcode: "DUP".into(),
-            inserted: false,
-            media_identity: Some(media),
-        }],
+        changes: vec![
+            crate::scsi::transport::IeDoorChange {
+                address: IE_START,
+                barcode: "DUP".into(),
+                inserted: true,
+                media_identity: Some(Uuid::new_v4()),
+            },
+            crate::scsi::transport::IeDoorChange {
+                address: task.target,
+                barcode: "DUP".into(),
+                inserted: false,
+                media_identity: Some(media),
+            },
+        ],
         evidence_complete: true,
     };
     catalog
-        .isolate_closed_door(route, claim, &issued, &cycle, &[IE_START], Some([3; 24]))
+        .isolate_closed_door(
+            route,
+            claim,
+            &issued,
+            &cycle,
+            &[IE_START],
+            Some(([3; 24], None)),
+        )
         .await
         .unwrap();
     let tr = catalog.db.create_trx().unwrap();
@@ -1159,6 +1380,101 @@ async fn automatic_ie_discovery_is_atomic_and_skips_ineligible_deposit_slots() {
     );
     assert_eq!(saved["removal_proof"]["media_identity"], json!(media));
     assert_eq!(saved["removal"], json!(issued.request.request_id));
+    // The unclaimed slot stayed empty across takeover, but the controller
+    // reports a new generation. Only a fresh inspection can now settle it.
+    let address = task.target;
+    door::isolate_after_handoff(
+        &tr,
+        &serial,
+        address,
+        layout_at(&tr, &serial).await.unwrap().unwrap().generation,
+    )
+    .await
+    .unwrap();
+    tr.commit().await.unwrap();
+    let mut fresh = sample.clone();
+    fresh["observed_at"] = json!(crate::ltfs::label::ltfs_time_now());
+    let placements = BTreeMap::from([(address, [4; 24])]);
+    catalog
+        .record_changer_inventory_sample(&serial, route, claim, &fresh, Some(&placements))
+        .await
+        .unwrap();
+    let mut reconcile = door::RemovalReconciliation {
+        request_id: Uuid::new_v4(),
+        case_id: case,
+        original_generation: case,
+        address,
+        removal_id: issued.request.request_id,
+    };
+    assert!(
+        catalog
+            .reconcile_ie_removal(domain, &serial, route, owner, &reconcile)
+            .await
+            .is_err()
+    );
+    let retry = catalog
+        .door_request_preview(
+            domain,
+            &serial,
+            route,
+            owner,
+            &DoorRequest {
+                request_id: Uuid::new_v4(),
+                case: Some(case),
+                export: None,
+                handoff_generation: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!retry.permits_inspection(None));
+    assert!(!retry.permits_inspection(Some([3; 24])));
+    assert!(retry.permits_inspection(Some([4; 24])));
+    catalog.request_ie_door(route, &retry).await.unwrap();
+    assert!(
+        catalog
+            .issue_ie_door(route, claim, &retry, DoorDecision::Approved, Some([5; 24]))
+            .await
+            .unwrap()
+    );
+    let current = catalog
+        .ie_door_work(route, &serial, claim)
+        .await
+        .unwrap()
+        .unwrap();
+    let cycle = crate::scsi::transport::IeDoorCycle {
+        operation: current.request.request_id,
+        open: false,
+        changes: vec![],
+        evidence_complete: true,
+    };
+    fresh["observed_at"] = json!(crate::ltfs::label::ltfs_time_now());
+    catalog
+        .settle_ie_door(
+            route,
+            claim,
+            &current,
+            &cycle,
+            &fresh,
+            Some([4; 24]),
+            Some(&placements),
+        )
+        .await
+        .unwrap();
+    assert!(
+        catalog
+            .reconcile_ie_removal(domain, &serial, route, owner, &reconcile)
+            .await
+            .is_err()
+    );
+    reconcile.removal_id = current.request.request_id;
+    assert_eq!(
+        catalog
+            .reconcile_ie_removal(domain, &serial, route, owner, &reconcile)
+            .await
+            .unwrap()["status"],
+        "unclaimed_slot_empty"
+    );
 }
 
 #[test]
@@ -1270,5 +1586,78 @@ impl ManagedCatalog {
             tr.clear(&key);
         }
         tr.commit().await.unwrap();
+    }
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn two_slot_pickup_fixture(
+        &self,
+        sim: &SimLibrary,
+        principal: Uuid,
+        operation: Uuid,
+    ) -> (String, Uuid, ActiveLibraryRoute, DeviceClaim) {
+        let (serial, domain, ns, route, claim) = new_physical_library(self).await;
+        sim.enable_changer_pr();
+        sim.insert_cartridge(SimCartridge::blank("TAKE01L8", 1 << 20), 0)
+            .unwrap();
+        let device = sim.changer_as(u32::from(claim.node));
+        crate::scsi::reservation::fence(&device, claim.reservation()).unwrap();
+        let mut robot = MediumChanger::new(&device);
+        let map = robot.load_address_map().unwrap().clone();
+        let layout = SharedIeLayout {
+            robot_only: false,
+            generation: Uuid::new_v4(),
+            slots: BTreeSet::from([IE_START, IE_START + 1]),
+        };
+        let tr = self.db.create_trx().unwrap();
+        install_layout_at(&tr, &serial, &layout).await.unwrap();
+        let export = SharedExport {
+            namespace: ns,
+            operation,
+            principal,
+            logical_library: None,
+            layout: layout.generation,
+            plan: MovePlan {
+                version: 1,
+                barcode: "TAKE01L8".into(),
+                captured_at: crate::ltfs::label::ltfs_time_now(),
+                map,
+                source: MoveLocation {
+                    address: STORAGE_START,
+                    kind: MoveLocationKind::Storage,
+                    drive_serial: None,
+                },
+                destination: MoveLocation {
+                    address: IE_START,
+                    kind: MoveLocationKind::ImportExport,
+                    drive_serial: None,
+                },
+                home_address: Some(STORAGE_START),
+            },
+        };
+        let _lock = sim.lock_ie_station().unwrap();
+        let before = SharedIeObservation::capture(&device, IE_START, STORAGE_START).unwrap();
+        reserve_export_at(&tr, &serial, &export, &before)
+            .await
+            .unwrap();
+        let command = Uuid::new_v4();
+        begin_export_at(&tr, &serial, &export, command, &before)
+            .await
+            .unwrap();
+        robot.move_medium_once(STORAGE_START, IE_START).unwrap();
+        let after = SharedIeObservation::capture(&device, IE_START, STORAGE_START).unwrap();
+        confirm_export_at(
+            &tr,
+            &serial,
+            &export,
+            command,
+            after.target_identity,
+            &after,
+        )
+        .await
+        .unwrap();
+        history::record(&tr, &serial, &export).await.unwrap();
+        tr.commit().await.unwrap();
+        (serial, domain, route, claim)
     }
 }

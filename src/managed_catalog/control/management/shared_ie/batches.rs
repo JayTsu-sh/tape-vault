@@ -1657,7 +1657,10 @@ async fn inbound_still_bound(
         Err(error)
             if matches!(
                 error.domain(),
-                CatalogError::Invalid(_) | CatalogError::Incomplete | CatalogError::OwnerFenced
+                CatalogError::Invalid(_)
+                    | CatalogError::IntakeLibraryMismatch
+                    | CatalogError::Incomplete
+                    | CatalogError::OwnerFenced
             ) =>
         {
             Ok(false)

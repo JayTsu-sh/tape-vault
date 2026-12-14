@@ -1118,6 +1118,24 @@ impl ManagedCatalog {
                 } else {
                     reservation
                 };
+                // Arrival consumes the deposit or export reservation before the
+                // station releases its lock. Keep the original source visible.
+                if reservation.is_none()
+                    && let Some(task) = inbound.as_ref().filter(|t| {
+                        t.plan.source.address == address
+                            && matches!(t.phase, IntakePhase::Unlocking { arrived: true, .. })
+                    })
+                {
+                    let mut row = json!({"barcode":task.plan.barcode,"logical_library":task.scope.logical_library});
+                    if task.is_return() {
+                        row["operation"] = json!(task.deposit);
+                        row["handoff_generation"] = json!(task.deposit);
+                        row["namespace"] = json!(ns);
+                    } else {
+                        row["generation"] = json!(task.deposit);
+                    }
+                    reservation = Some(row);
+                }
                 let case = door::quarantine_case_at(&tr, serial, address).await?;
                 if let Some(row) = reservation.as_mut() {
                     let generation = row
