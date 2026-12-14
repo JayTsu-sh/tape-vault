@@ -466,6 +466,14 @@ fn main() {
         {
             command.check_return_pool(args.pool.as_deref())?;
         }
+        if args.library.is_some()
+            && let Cmd::Task {
+                cmd: TaskCmd::Show { id, .. } | TaskCmd::Cancel { id, .. },
+            } = &args.cmd
+            && id.starts_with("batch-")
+        {
+            return Err("批次任务不接受 -l，限定单项请使用 --item".into());
+        }
         if let [endpoint] = args.endpoints.as_slice()
             && endpoint.starts_with("unix:/")
             && args.management_domain.is_none()

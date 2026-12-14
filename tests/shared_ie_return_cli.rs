@@ -134,3 +134,45 @@ fn terminal_return_receipts_stop_post_and_poll() {
         run(None, &["waiting_resource", phase]);
     }
 }
+
+#[test]
+fn scoped_batch_queries_and_cancellations_never_contact_gateway() {
+    let dir = std::env::temp_dir().join(format!("scope-cli-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let socket = dir.join("gateway");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    for action in ["show", "cancel"] {
+        for selected in [true, false] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ltfsctl"));
+            command.args([
+                "-e",
+                &format!("unix:{}", socket.display()),
+                "--management-domain",
+                &Uuid::new_v4().to_string(),
+                "task",
+                action,
+                &format!("batch-{}", Uuid::new_v4()),
+                "-l",
+                "LIB",
+            ]);
+            if selected {
+                command.args(["--item", &Uuid::new_v4().to_string()]);
+            }
+            let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while child.try_wait().unwrap().is_none() {
+                if listener.accept().is_ok() || Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("批次 {action} 未在本地拒绝 -l");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let output = child.wait_with_output().unwrap();
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("批次任务不接受 -l"));
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
