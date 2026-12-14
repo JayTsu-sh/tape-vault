@@ -92,15 +92,15 @@ ltfsctl -e unix:/run/tape-rs/ie.sock -l SERIAL library shared-ie
 
 网关转发以下路径至专用 Unix 入口。调用方的连接认证沿用部署环境。网关校验操作者后注入本页约定的身份头。
 
-- `POST /admin/move-batches/prepare` 接收 `management_domain`、`request_id`、`barcodes`、`location`、可选 `library` 和可选 `pool`。`library` 仅传一个物理库序列号或逻辑库 UUID。共享 MOVE 的 CLI 仅使用 `-l` 传入该范围。支持从存储槽准备 `ieslot` 出库，也支持 `homeslot` 从驱动器归槽或从共享槽收回原交接。驱动器归槽凭证绑定原装载代次、驱动器和可信 home。介质离开后重新装载，即使条码相同，旧凭证也会以 `original_drive_mount_ended` 结清。每批最多 32 项。响应包含稳定的 `batch_id`、按原顺序返回的 `item_id` 和 `source_proofs`。客户端在提交前保存这些字段与原请求。凭证有效期为 300 秒。
+- `POST /admin/move-batches/prepare` 接收 `management_domain`、`request_id`、`barcodes`、`location`、可选 `library` 和可选 `pool`。`library` 仅传一个物理库序列号或逻辑库 UUID。共享 MOVE 的 CLI 仅使用 `-l` 传入该范围。支持从存储槽准备 `ieslot` 出库，也支持 `homeslot` 从驱动器归槽或从共享槽收回原交接。驱动器归槽凭证绑定原装载代次、驱动器、实物 UUID、身份修订和可信 home。缺少装载或在位证明时，已知归属的候选仍按原范围核权。可见的同码候选超过一个时返回 `source_ambiguous`，唯一候选缺证返回 `source_unverified`。介质离开后重新装载，即使条码相同，旧凭证也会以 `original_drive_mount_ended` 结清。每批最多 32 项。响应包含稳定的 `batch_id`、按原顺序返回的 `item_id` 和 `source_proofs`。客户端在提交前保存这些字段与原请求。凭证有效期为 300 秒。
 - `POST /admin/move-batches` 携带原请求及 `source_proofs` 受理。HTTP 202 返回持久批次及各盘独立状态。等槽期限为 900 秒，每个物理库最多保留 100 个等待项。相同请求重放查询原批次，除 `move` 外还须取得原范围的 `query_move` 授权。并发提交时按最终提交事务区分首次受理和重放。改参或改凭证返回 409。
-- `GET /admin/move-batches/{batch_id}?management_domain={uuid}` 查询原批次。在路径追加 `/items/{item_id}` 查询单项。以 POST 调用相同路径的 `/cancel` 子路径取消仍在等待的项。取消和提交机械意图竞争同一 FDB 记录。锁站阶段接受取消后，状态仍为 `dispatching`，原因是 `cancel_requested`。原执行者不能再提交 MOVE。必要时先进入 `unlocking`，确认原锁已释放后才返回 `cancelled`。
+- `GET /admin/move-batches/{batch_id}?management_domain={uuid}` 查询原批次。在路径追加 `/items/{item_id}` 查询单项。批次 `task show` 和 `task cancel` 拒绝显式 `-l`，用 `--item ITEM_ID` 限定单项。以 POST 调用相同路径的 `/cancel` 子路径取消仍在等待的项。取消和提交机械意图竞争同一 FDB 记录。锁站阶段接受取消后，状态仍为 `dispatching`，原因是 `cancel_requested`。原执行者不能再提交 MOVE。必要时先进入 `unlocking`，确认原锁已释放后才返回 `cancelled`。
 - 受理及发令用 `move`，查询用 `query_move`，取消同时要求 `query_move` 和 `cancel_move`。授权服务根据已经解析的物理库及逻辑库核权。批次状态显示等待、执行、结果未知和解锁。出库成功保留原共享槽占用。
 - 准备记录和受理记录按各自的批次键保存。超过 64 KiB 时，同一事务保存分块数量和最多四个 64 KiB 数据块。查询和重放在同一事务读取并校验完整记录。缺块时拒绝继续派发。
 - 已装入驱动器的介质出库前按驱动器实际归属核权。授权范围匹配时返回 `source_in_drive`，须先归槽。受控出库准备时核对可用的实物身份，锁站后发现冲突且尚未写入 MOVE 意图时，按原锁凭证解除占用，保留身份争议。
-- 驱动器归槽只允许原执行者在持有执行权且原装载代次一致时证明未发令。UNLOAD 未发出且授权被拒绝时，保存原命令号，恢复驱动器状态并释放整库占用。已完成 UNLOAD 后撤权时，保留原装载、退带检查点和整库占用，回执显示 `dispatching` 和 `authorization_revoked`。已暂存的 MOVE 另存未发令的命令号。授权恢复后复核介质和空目标再发 MOVE。无法证明未发令时保留原意图等待核验。
+- 驱动器归槽只允许原执行者在持有执行权且原装载代次一致时证明未发令。UNLOAD 未发出且授权被拒绝时，保存原命令号，恢复驱动器状态并释放整库占用。已完成 UNLOAD 后撤权时，保留原装载、退带检查点和整库占用，回执显示 `dispatching` 和 `authorization_revoked`。已暂存的 MOVE 另存未发令的命令号。授权恢复后复核介质和空目标再发 MOVE。最后一次代次检查失败且命令未交给传输层时，原执行者复核执行权和退带代次后记录 `move_not_issued`，恢复时跳过已完成的 UNLOAD。无法证明未发令时保留原意图等待核验。接管者未能确认原 UNLOAD 结果时显示 `outcome_unconfirmed`，仅允许观察原命令结果。
 - 驱动器归槽子任务仅通过所属批次查询或取消。普通管理任务列表、分页游标、详情、通知和请求重放都不提供该子任务信息。普通取消接口无权取消子任务。
-- 驱动器归槽在派发时检查同号管理任务及绑定。受控收回在派发事务中按最终 `item_id` 检查单盘任务和等槽认领。已有同号记录时保留原回执，仅拒绝冲突项，原因是 `operation_id_conflict`。批次收回不能使用单盘接口查询。
+- 驱动器归槽在派发时检查同号管理任务及绑定。受控收回在派发事务中按最终 `item_id` 检查单盘任务和等槽认领。已有同号记录时保留原回执，仅拒绝冲突项，原因是 `operation_id_conflict`。批次收回通过批次接口查询。在途受控收回项返回实际子任务的 `operation`、`execution.phase` 和已有的 `execution.command`，不输出锁凭证。人工结清时将该项的 `handoff_generation` 填入 `original_generation`。
 - 对同一条码先逐个授权候选范围，再判断是否重码。候选库已有单盘等槽认领时，保留该库的范围和 `source_busy` 原因。只有授权成功的匹配参与选择。授权服务不可用时不提交新准备。准备、批次与逐项回执的 `pool` 固定为当时解析出的普通池 UUID，已确认未分池时为 `null`。已核实归属的拒绝项也保留该快照，重放原请求不重新取池。未解析或未授权的项目不披露归属。槽位或驱动器内的磁带归属其他逻辑库时，返回 `logical_inventory_blocked` 并省略 `pool`。
 - 等待出库时，调度器先处理已过期项，依受理顺序检查可用候选项。普通 MOVE 等操作占用整库时，只处理过期项，跳过候选授权，让原任务继续。授权后复查整库占用，单项冲突仍可检查后续候选。下轮仍保留原顺序。授权被拒绝时记录 `authorization_revoked`，授权服务故障时记录 `authorization_unavailable`，本轮只暂缓该项，其余任务仍按受理顺序选槽。已取得机械 gate、尚未提交 MOVE 意图时，锁站前后任一次授权超时均停止该项。使用授权前已取得的锁状态或原锁凭证将清理决定写入 FDB，然后按原操作核实并清理站锁。读锁失败只重试清理，禁止恢复发令。清理完成后，以 `authorization_unavailable` 拒绝该项。不能确认锁归属或释放结果时保留原任务。调度器在检查后更新 `reason`。所有候选已满为 `ie_full`，预约、交接或隔离占用为 `ie_reserved`，访问受限为 `ie_inaccessible`，方向能力未证实为 `ie_direction_unverified`。源暂不可用为 `source_unavailable`，收回时没有合格目标为 `storage_unavailable`。开始调度或取消后清除等待原因。
 - 发令前，纯机械路径的第二次盘点须与原快照的实物 UUID、存储槽及共享槽在位代次、库存和站锁证据一致。原先读不到的 UUID 此时首次出现也视为证据变化。入库及出库在锁站阶段等待授权被外层超时取消时，只能按原任务清理，续租或授权恢复不允许重新发令。
@@ -142,11 +142,13 @@ CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape inta
 `POST /libraries/{serial}/admin/shared-ie/media-history?management_domain={uuid}` 先核验物理库的 `review_ie_history`，再以包含 `library_serial` 和完整 `request` 的单个 scope 核验 `attest_ie_history`。授权方须核对实物、发放及归属证据，确认涉及的新旧标签及逻辑库均获授权。请求包含 `request_id`、一次性 `evidence_id`、`media_identity`、`barcode`、`action`。首次核对省略 `expected_revision`，以后传入上次回执的 `revision`。修订由服务端独立生成，不能用 `request_id` 推算。原请求重放时返回同一修订。
 
 - `dispute` 冻结本次标签和实物的归属发布，允许在出入库意图提交后登记。最终发令检查和自动结清（含 `not_issued`）均核对原身份及争议修订。发现争议或修订变化时停止，保留原任务与预约，待独立核验。出库发令前因身份策略被拒绝时，原执行者仅在确认仍有执行权且命令尚未提交给传输层时记录未发令证明。
-- `confirm` 须引用原争议修订并使用新证据，确认原身份无误后解除冻结。仍需核对原 MOVE 的实际结果。
+- `confirm` 须引用原争议修订并使用新证据，确认原身份无误后解除冻结。仍需核对原 MOVE 的实际结果。若要让已提交 UNLOAD 或 MOVE 意图的驱动器归槽使用此次核验结果，须在 `confirm` 中同时传入 `drive_return_operation`（原批次 `item_id`）。授权方须见证该任务与该实物的对应关系。服务核对当前占用、管理域、命名空间、原请求和实物 UUID，在同一事务为该任务登记新修订。省略此字段不会更新旧任务。核验保留原命令和目标，不能作为已退带或已到位的证据。
 - `backfill` 另传 `history`，结构同历史清单的一项。只允许在库存、原池、逻辑归属和历史地址范围校验通过时补录，不覆盖既有归属。
 - `relabel` 另传 `new_barcode`，仅允许无在途任务、无池和其他 home 绑定、原标签已离库的新旧码交接。旧码永久停用，保留原逻辑库、历史与 home。存在冲突先登记争议，禁止用换标改变归属。
 
 ## 人工结清
+
+入库、受控收回和出库取走的人工结清在见证前后比较实物身份修订。即使见证期间的争议已经解除，旧证明仍失效，须重新核验。
 
 ### 入库或共享收回的 MOVE 回执丢失
 
@@ -197,7 +199,7 @@ CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape inta
 
 ## 整库交还清单
 
-`POST /libraries/{serial}/admin/shared-ie/handoff-manifests?management_domain={uuid}` 接收 `release`、`layout_generation` 和 `slots`。其中 `slots` 映射物理地址到原交接或放入代次。用 `handoff_shared_ie` 校验物理库管理权限。服务逐槽冻结原交接、放入实物、隔离记录和等槽认领。清单重放和交还均比较完整快照，即使同代次取消后重新认领也要重新准备。升级前已提交交还的旧清单仅可在原交还或接管期间沿用，未交还时须以新 release 重新准备。重新接管时原认领标记为 `claim_ended`。设备命令或门周期仍在途时保留原执行权。重新取得后隔离清单内的原占用，当前库存中的同槽同码不会恢复外部控制前的连续性。
+`POST /libraries/{serial}/admin/shared-ie/handoff-manifests?management_domain={uuid}` 接收 `release`、`layout_generation` 和 `slots`。其中 `slots` 映射物理地址到原交接或放入代次。用 `handoff_shared_ie` 校验物理库管理权限。服务逐槽冻结原交接、放入实物、隔离记录和等槽认领。单盘收回的等槽认领必须与原交接、布局、槽位、实物和在位代次一致。隔离记录包括取空和验空证据，同一案件的证据变化也使旧清单失效。清单重放和交还均比较完整快照，即使同代次取消后重新认领也要重新准备。升级前已提交交还的旧清单仅可在原交还或接管期间沿用，未交还时须以新 release 重新准备。重新接管时原认领标记为 `claim_ended`，清除交还前的待取恢复凭证。设备命令或门周期仍在途时保留原执行权。重新取得后隔离清单内的原占用，当前库存中的同槽同码不会恢复外部控制前的连续性。
 
 ## 外部网关的连接和操作者身份
 

@@ -28,9 +28,24 @@ fn manifest_key(serial: &str, release: Uuid) -> Vec<u8> {
 
 // Store each slot separately to keep a full 256-slot manifest below FDB value limits.
 struct Assets {
+    namespace: Uuid,
     layout: Uuid,
     slots: BTreeMap<u16, Uuid>,
     facts: BTreeMap<u16, Value>,
+}
+
+async fn already_released(tr: &Transaction, ns: Uuid, serial: &str, release: Uuid) -> Result<bool> {
+    Ok(handoff::read_at(tr, ns, serial, None)
+        .await?
+        .is_some_and(|row| match row.phase {
+            handoff::LibraryHandoffPhase::Releasing | handoff::LibraryHandoffPhase::Released => {
+                row.operation == release
+            }
+            handoff::LibraryHandoffPhase::Acquiring | handoff::LibraryHandoffPhase::Blocked => {
+                row.release == Some(release)
+            }
+            _ => false,
+        }))
 }
 
 impl Assets {
@@ -40,17 +55,33 @@ impl Assets {
         serial: &str,
         release: Uuid,
         create: bool,
-        acquired: bool,
+        acquisition: Option<Uuid>,
     ) -> Result<()> {
         for (&address, fact) in &self.facts {
             let key = physical_key(
                 serial,
-                if acquired { 0x09 } else { 0x06 },
-                &[release.as_bytes().as_slice(), &address.to_be_bytes()].concat(),
+                if acquisition.is_some() { 0x09 } else { 0x06 },
+                &[
+                    acquisition.unwrap_or(release).as_bytes().as_slice(),
+                    &address.to_be_bytes(),
+                ]
+                .concat(),
             );
             if create {
                 write(tr, &key, fact)?;
-            } else if read::<Value>(tr, &key).await?.as_ref() != Some(fact) {
+                continue;
+            }
+            let mut saved = read::<Value>(tr, &key)
+                .await?
+                .ok_or(CatalogError::OwnerFenced)?;
+            if saved["case"].is_string() && saved["case"] == fact["case"]["case"] {
+                // UUID-only snapshots are valid only inside a committed handoff.
+                if !already_released(tr, self.namespace, serial, release).await? {
+                    return Err(CatalogError::OwnerFenced);
+                }
+                saved["case"] = fact["case"].clone();
+            }
+            if saved != *fact {
                 return Err(CatalogError::OwnerFenced);
             }
         }
@@ -67,7 +98,7 @@ async fn assets(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<Asset
     for &address in &layout.slots {
         let export = export_at_address(tr, serial, address).await?;
         let deposit = door::deposit_at(tr, serial, address).await?;
-        let case = door::quarantine_case_at(tr, serial, address).await?;
+        let case = door::quarantine_at(tr, serial, address).await?;
         let claim = intake::waiting::snapshot(tr, ns, serial, address).await?;
         if layout.robot_only && export.is_some() {
             return Err(CatalogError::Invalid(
@@ -80,7 +111,9 @@ async fn assets(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<Asset
                 SharedExportPhase::Reserved | SharedExportPhase::Moving { .. }
             )
         }) || (export.is_some() && deposit.is_some())
-            || (claim.is_some() && deposit.is_none())
+            || claim.as_ref().is_some_and(|wait| {
+                !wait.matches_handoff(layout.generation, export.as_ref(), deposit.as_ref())
+            })
         {
             return Err(CatalogError::PoolBusy);
         }
@@ -88,7 +121,7 @@ async fn assets(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<Asset
             .as_ref()
             .map(|r| r.binding.operation)
             .or_else(|| deposit.as_ref().map(|d| d.generation))
-            .or(case)
+            .or_else(|| case.as_ref().map(|record| record.case))
         {
             slots.insert(address, id);
             facts.insert(
@@ -98,6 +131,7 @@ async fn assets(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<Asset
         }
     }
     Ok(Some(Assets {
+        namespace: ns,
         layout: layout.generation,
         slots,
         facts,
@@ -142,26 +176,12 @@ pub(in crate::managed_catalog::control) async fn require_handoff_manifest_at(
                 }
             }
             current
-                .snapshot(
-                    tr,
-                    serial,
-                    saved.acquired.unwrap_or(release),
-                    false,
-                    saved.acquired.is_some(),
-                )
+                .snapshot(tr, serial, release, false, saved.acquired)
                 .await?;
         } else {
             // An upgrade may encounter a release already committed with a compact manifest.
             // Never authorize a new release using a legacy snapshot.
-            let active = handoff::read_at(tr, ns, serial, None)
-                .await?
-                .is_some_and(|row| match row.phase {
-                    handoff::LibraryHandoffPhase::Releasing
-                    | handoff::LibraryHandoffPhase::Released => row.operation == release,
-                    handoff::LibraryHandoffPhase::Acquiring
-                    | handoff::LibraryHandoffPhase::Blocked => row.release == Some(release),
-                    _ => false,
-                });
+            let active = already_released(tr, ns, serial, release).await?;
             if !active {
                 return Err(CatalogError::OwnerFenced);
             }
@@ -188,17 +208,18 @@ pub(in crate::managed_catalog::control) async fn reconcile_handoff_manifest_at(
         return Ok(());
     }
     for (&address, &generation) in &saved.request.slots {
+        intake::waiting::end_on_handoff(tr, ns, serial, address, generation).await?;
+        let case =
+            door::isolate_after_handoff(tr, serial, address, saved.request.layout_generation)
+                .await?;
         if let Some(mut record) = export_at_address(tr, serial, address).await? {
             if record.binding.operation != generation || record.binding.namespace != ns {
                 return Err(CatalogError::OwnerFenced);
             }
-            let case = door::isolate(tr, serial, address, saved.request.layout_generation).await?;
             record.phase = SharedExportPhase::NeedsReconciliation { door: case };
             save_export(tr, serial, &record)?;
         } else if door::deposit_at(tr, serial, address).await?.is_some() {
-            intake::waiting::end_on_handoff(tr, ns, serial, address, generation).await?;
             door::quarantine_deposit_at(tr, serial, address, generation).await?;
-            door::isolate(tr, serial, address, saved.request.layout_generation).await?;
         }
     }
     // Later device acquisition steps must see the quarantined state, while the
@@ -208,7 +229,9 @@ pub(in crate::managed_catalog::control) async fn reconcile_handoff_manifest_at(
         .ok_or(CatalogError::OwnerFenced)?;
     saved.acquired = Some(acquisition);
     saved.detailed = true;
-    after.snapshot(tr, serial, acquisition, true, true).await?;
+    after
+        .snapshot(tr, serial, release, true, Some(acquisition))
+        .await?;
     write(tr, &manifest_key(serial, release), &saved)
 }
 
@@ -250,7 +273,7 @@ impl ManagedCatalog {
                     if items.layout != request.layout_generation || items.slots != request.slots {
                         return Err(CatalogError::OwnerFenced);
                     }
-                    items.snapshot(&tr,serial,request.release,true,false).await?;
+                    items.snapshot(&tr,serial,request.release,true,None).await?;
                     let manifest=HandoffManifest {acquired:None,detailed:true,principal,domain,namespace:ns,request:request.clone()};
                     write(&tr, &key, &manifest)?;
                 }
@@ -274,6 +297,24 @@ impl ManagedCatalog {
         let tr = self.db.create_trx().unwrap();
         let key = manifest_key(serial, release);
         let mut manifest = read::<HandoffManifest>(&tr, &key).await.unwrap().unwrap();
+        // A detailed snapshot from before full quarantine evidence stored
+        // only the case UUID. Test it without altering the committed manifest.
+        let address = *manifest.request.slots.keys().next().unwrap();
+        let slot_key = physical_key(
+            serial,
+            0x06,
+            &[release.as_bytes().as_slice(), &address.to_be_bytes()].concat(),
+        );
+        let mut old = read::<Value>(&tr, &slot_key).await.unwrap().unwrap();
+        assert!(old["case"]["case"].is_string());
+        old["case"] = old["case"]["case"].clone();
+        write(&tr, &slot_key, &old).unwrap();
+        assert_eq!(
+            require_handoff_manifest_at(&tr, ns, serial, release)
+                .await
+                .is_ok(),
+            active
+        );
         manifest.detailed = false;
         write(&tr, &key, &manifest).unwrap();
         assert_eq!(

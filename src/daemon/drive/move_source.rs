@@ -112,18 +112,21 @@ impl Worker {
             }
         }
         active.move_command = Some((operation, command));
-        if !control
-            .catalog
-            .start_drive_unload(
-                serial,
-                route,
-                (&self.drive, claim),
-                (operation, command),
-                index,
-                mount(),
-            )
-            .await
-            .map_err(catalog)?
+        if !(work.phase == MovePhase::Unloading
+            && owns_prepared_intent
+            && work.drive_return.is_some())
+            && !control
+                .catalog
+                .start_drive_unload(
+                    serial,
+                    route,
+                    (&self.drive, claim),
+                    (operation, command),
+                    index,
+                    mount(),
+                )
+                .await
+                .map_err(catalog)?
         {
             active.move_command = None;
             return Ok(true);
@@ -139,6 +142,52 @@ impl Worker {
                     }
                     _ => true,
                 };
+            // Authorization can wait on an external service. Revalidate the
+            // staged intent and identity after it, before unthreading.
+            if !verify_original() {
+                return Ok(true);
+            }
+            if !refused {
+                match control
+                    .catalog
+                    .start_drive_unload(
+                        serial,
+                        route,
+                        (&self.drive, claim),
+                        (operation, command),
+                        None,
+                        mount(),
+                    )
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(true),
+                    Err(error)
+                        if matches!(
+                            error.domain(),
+                            crate::managed_catalog::CatalogError::Invalid(_)
+                        ) =>
+                    {
+                        log::warn!(
+                            "保留原归槽意图，任务 {operation}，未下发 UNLOAD {command}，{error}"
+                        );
+                        control
+                            .catalog
+                            .record_drive_unload(
+                                serial,
+                                route,
+                                &self.drive,
+                                claim,
+                                operation,
+                                Err("identity_unverified"),
+                            )
+                            .await
+                            .map_err(catalog)?;
+                        return Ok(true);
+                    }
+                    Err(error) => return Err(catalog(error)),
+                }
+            }
             if refused {
                 active.refused_unload = Some((operation, command));
                 reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;

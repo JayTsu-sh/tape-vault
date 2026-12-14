@@ -114,6 +114,70 @@ struct PreparedBatch {
 
 #[cfg(test)]
 impl ManagedCatalog {
+    pub(crate) async fn assert_interrupted_unload(&self, ns: Uuid, serial: &str) {
+        let task = self.interrupted_unload_fixture(ns, serial).await;
+        let mut item = json!({});
+        project_drive_return(&mut item, &task);
+        assert_eq!(item["state"], "outcome_unconfirmed", "{task}");
+    }
+
+    pub(crate) async fn assert_unverified_scope(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        logical: Uuid,
+        domain: Uuid,
+        principal: Uuid,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        library_observations::invalidate_element_placements(&tr, route.route.namespace, serial);
+        let request = PrepareMoveBatch {
+            request_id: Uuid::new_v4(),
+            management_domain: domain,
+            barcodes: vec!["T001L8".into()],
+            library: None,
+            location: "homeslot".into(),
+            pool: None,
+        };
+        let mut preview = resolve(
+            &tr,
+            &BTreeMap::from([(serial.to_owned(), route)]),
+            &request,
+            principal,
+        )
+        .await
+        .unwrap();
+        let candidate = &mut preview.candidates[0];
+        let scope = MoveBatchScope {
+            library_serial: serial.to_owned(),
+            logical_library: Some(logical),
+        };
+        assert!(candidate.matches[0].scope.as_ref() == Some(&scope));
+        assert_eq!(
+            candidate.matches[0].reason.as_deref(),
+            Some("source_unverified")
+        );
+        let other = MoveBatchScope {
+            library_serial: "OTHER".into(),
+            logical_library: Some(Uuid::new_v4()),
+        };
+        candidate.matches.push(ResolvedSource::rejection(
+            Some(other.clone()),
+            "source_busy",
+        ));
+        assert_eq!(
+            candidate.authorized(&BTreeSet::new()).reason.as_deref(),
+            Some("source_ambiguous")
+        );
+        assert_eq!(
+            candidate
+                .authorized(&BTreeSet::from([other]))
+                .reason
+                .as_deref(),
+            Some("source_unverified")
+        );
+    }
+
     // Exercise the persistence boundary with 32 distinct copies of a real
     // controlled return. Only the original cartridge exists on the simulator.
     pub(crate) async fn assert_full_return_batch_storage(
@@ -465,15 +529,24 @@ async fn resolve_move_source(
     } else {
         None
     };
-    let Some(placement) =
-        current_move_source_at(tr, ns, serial, barcode, robot_only, original.is_some()).await?
-    else {
-        return Ok(None);
-    };
+    let placement =
+        current_move_source_at(tr, ns, serial, barcode, robot_only, original.is_some()).await?;
     let returning = original
         .as_ref()
         .map(|r| (r.binding.operation, r.binding.plan.source.address));
-    let home = returning.map_or(placement.address, |(_, home)| home);
+    // Authorization and duplicate checks use the observed owner even if
+    // this cartridge lacks the stronger evidence required for motion.
+    let home = if let Some((_, home)) = returning {
+        home
+    } else if let Some(proof) = &placement {
+        proof.address
+    } else if let Some(Some((2, address))) =
+        current_barcode_location_at(tr, ns, serial, barcode).await?
+    {
+        address
+    } else {
+        return Ok(None);
+    };
     let owner = if let Some(record) = &original {
         if let Some(logical) = record.binding.logical_library {
             Some((
@@ -517,6 +590,9 @@ async fn resolve_move_source(
             reason,
             assignment.as_ref().map(|a| a.pool_id),
         )
+    };
+    let Some(placement) = placement else {
+        return Ok(Some(reject("source_unverified")));
     };
     if requested
         .pool
@@ -969,6 +1045,30 @@ struct AcceptedBatch {
     items: Vec<BatchItemResult>,
 }
 
+fn project_drive_return(item: &mut Value, task: &Value) {
+    item["state"] = json!(match task["status"].as_str() {
+        Some("succeeded") => BatchItemState::Succeeded,
+        Some("failed") => {
+            item["reason"] = json!("drive_return_refused");
+            BatchItemState::Rejected
+        }
+        Some("cancelled") => BatchItemState::Cancelled,
+        Some("running")
+            if matches!(
+                task["execution"]["error"].as_str(),
+                Some("authorization_revoked" | "move_not_issued")
+            ) =>
+        {
+            item["reason"] = task["execution"]["error"].clone();
+            BatchItemState::Dispatching
+        }
+        Some("running")
+            if task["execution"]["error"].is_string() || task["execution"]["phase"] == "moving" =>
+            BatchItemState::OutcomeUnconfirmed,
+        _ => BatchItemState::Dispatching,
+    });
+}
+
 impl AcceptedBatch {
     async fn receipt(&self, tr: &Transaction, selected: Option<Uuid>) -> Result<Value> {
         let prepared = &self.prepared;
@@ -1003,6 +1103,18 @@ impl AcceptedBatch {
                 item["scope"] = json!(original.resolution.scope);
                 item["source"] = json!(task.plan.source.address);
                 item["handoff_generation"] = json!(task.request.handoff_generation);
+                if matches!(
+                    result.state,
+                    BatchItemState::Dispatching
+                        | BatchItemState::OutcomeUnconfirmed
+                        | BatchItemState::Unlocking
+                ) {
+                    item["operation"] = json!(original.item_id);
+                    item["execution"] = task
+                        .batch_execution(tr, prepared.batch_id, original.item_id)
+                        .await?
+                        .ok_or(CatalogError::Corrupt("批次收回缺少原执行记录"))?;
+                }
             }
             if let Some(path) = &original.resolution.drive {
                 let scope = original
@@ -1018,25 +1130,7 @@ impl AcceptedBatch {
                         drive_return::receipt(tr, &scope.library_serial, path, original.item_id)
                             .await?
                 {
-                    item["state"] = json!(match task["status"].as_str() {
-                        Some("succeeded") => BatchItemState::Succeeded,
-                        Some("failed") => {
-                            item["reason"] = json!("drive_return_refused");
-                            BatchItemState::Rejected
-                        }
-                        Some("cancelled") => BatchItemState::Cancelled,
-                        Some("running")
-                            if task["execution"]["error"] == "authorization_revoked" =>
-                        {
-                            item["reason"] = json!("authorization_revoked");
-                            BatchItemState::Dispatching
-                        }
-                        Some("running")
-                            if task["execution"]["error"].is_string()
-                                || task["execution"]["phase"] == "moving" =>
-                            BatchItemState::OutcomeUnconfirmed,
-                        _ => BatchItemState::Dispatching,
-                    });
+                    project_drive_return(&mut item, &task);
                 }
             }
             if let Some(target) = result.target {

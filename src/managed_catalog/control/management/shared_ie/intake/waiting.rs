@@ -436,6 +436,55 @@ pub(in super::super) async fn end_on_handoff(
 }
 
 impl Waiting {
+    #[cfg(test)]
+    pub(crate) async fn assert_return_handoff_inner(&self, tr: &Transaction, serial: &str) {
+        let saved = current(tr, self.namespace, serial, self.request.request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(saved.phase == ClaimPhase::ClaimEnded);
+        assert!(
+            snapshot(tr, self.namespace, serial, self.source)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    pub(in super::super) fn matches_handoff(
+        &self,
+        layout: Uuid,
+        export: Option<&ExportRecord>,
+        deposit: Option<&door::Deposit>,
+    ) -> bool {
+        if self.layout != layout {
+            return false;
+        }
+        match (export, deposit) {
+            (Some(record), None) => {
+                matches!(record.phase, SharedExportPhase::AwaitingPickup { .. })
+                    && record.binding.operation == self.generation
+                    && self.request.handoff_generation == Some(self.generation)
+                    && record.binding.namespace == self.namespace
+                    && record.binding.layout == layout
+                    && record.binding.logical_library == self.scope.logical_library
+                    && record.binding.plan.barcode == self.barcode
+                    && record.binding.plan.destination.address == self.source
+                    && record.target_placement == Some(self.placement)
+                    && record.media_identity == Some(self.identity)
+            }
+            (None, Some(record)) => {
+                self.request.handoff_generation.is_none()
+                    && record.generation == self.generation
+                    && record.layout == layout
+                    && record.barcode == self.barcode
+                    && record.placement == self.placement
+                    && record.media_identity == Some(self.identity)
+            }
+            _ => false,
+        }
+    }
+
     pub(in super::super) fn involves(&self, old: &str, new: &str, identity: Uuid) -> bool {
         self.identity == identity || self.barcode == old || self.barcode == new
     }

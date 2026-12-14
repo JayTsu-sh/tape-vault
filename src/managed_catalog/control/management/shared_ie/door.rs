@@ -180,8 +180,8 @@ pub(super) struct Deposit {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Quarantine {
-    case: Uuid,
+pub(super) struct Quarantine {
+    pub(super) case: Uuid,
     layout: Uuid,
     address: u16,
     removal: Option<Uuid>,
@@ -208,12 +208,39 @@ fn case_key(serial: &str, case: Uuid) -> Vec<u8> {
     physical_key(serial, b'Y', case.as_bytes())
 }
 
+pub(super) async fn quarantine_at(
+    tr: &Transaction,
+    serial: &str,
+    address: u16,
+) -> Result<Option<Quarantine>> {
+    read(tr, &quarantine_key(serial, address)).await
+}
+
+pub(super) async fn isolate_after_handoff(
+    tr: &Transaction,
+    serial: &str,
+    address: u16,
+    layout: Uuid,
+) -> Result<Uuid> {
+    let Some(mut record) = quarantine_at(tr, serial, address).await? else {
+        return isolate(tr, serial, address, layout).await;
+    };
+    if record.layout != layout || record.address != address {
+        return Err(CatalogError::OwnerFenced);
+    }
+    // Keep inspection evidence but a pre-release pickup permit cannot resume.
+    if record.pickup_command.take().is_some() {
+        write(tr, &quarantine_key(serial, address), &record)?;
+    }
+    Ok(record.case)
+}
+
 pub(super) async fn quarantine_case_at(
     tr: &Transaction,
     serial: &str,
     address: u16,
 ) -> Result<Option<Uuid>> {
-    Ok(read::<Quarantine>(tr, &quarantine_key(serial, address))
+    Ok(quarantine_at(tr, serial, address)
         .await?
         .map(|record| record.case))
 }

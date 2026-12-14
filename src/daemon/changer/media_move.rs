@@ -11,7 +11,7 @@ pub(super) struct MoveProgress {
     // Matches the intent of this process. Clear before entering the device call.
     // A successor can confirm placement but cannot inherit permission to send.
     command: Option<(Uuid, Uuid)>,
-    refused: Option<(Uuid, Uuid)>,
+    refused: Option<(Uuid, Uuid, &'static str)>,
     completion: Option<MoveCompletion>,
 }
 
@@ -300,13 +300,13 @@ impl Worker {
                     .await?;
                 return Ok(true);
             }
-            if let Some((id, command)) = active.moves.refused
+            if let Some((id, command, reason)) = active.moves.refused
                 && id == operation
             {
                 self.refuse_drive_move(
                     active,
                     request,
-                    Some(command),
+                    (Some(command), reason),
                     binding.address(),
                     unloaded_generation,
                 )
@@ -324,7 +324,7 @@ impl Worker {
                 self.refuse_drive_move(
                     active,
                     request,
-                    None,
+                    (None, "authorization_revoked"),
                     binding.address(),
                     unloaded_generation,
                 )
@@ -360,6 +360,14 @@ impl Worker {
                 return Ok(true);
             }
             Err(error) if matches!(error.domain(), CatalogError::PoolBusy) => return Ok(true),
+            Err(error)
+                if job.drive_return.is_some()
+                    && matches!(error.domain(), CatalogError::Invalid(_)) =>
+            {
+                self.note_move_failure(active, request, true, super::catalog(error))
+                    .await?;
+                return Ok(true);
+            }
             Err(error) => return Err(super::catalog(error)),
         }
 
@@ -413,13 +421,14 @@ impl Worker {
             self.refuse_drive_move(
                 active,
                 request,
-                Some(command),
+                (Some(command), "authorization_revoked"),
                 binding.address(),
                 unloaded_generation,
             )
             .await?;
             return Ok(true);
         }
+        let submission = super::shared_ie::MovePreflight::default();
         let verify_source = |cdb: &[u8]| {
             if cdb.first() == Some(&crate::scsi::cdb::opcode::MOVE_MEDIUM)
                 && let Some(binding) = &job.drive_return
@@ -427,34 +436,60 @@ impl Worker {
             {
                 return Err(unavailable("原卸载介质已经离开驱动器"));
             }
-            Ok(())
+            submission.check(cdb)
         };
-        let checked = super::super::executor::operation_guard::Guard::new(&active.device, || {
-            reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
-            futures_executor::block_on(
-                catalog.require_changer_move_command(serial, route, claim, request, command),
-            )
-            .map_err(super::catalog)
-        })
-        .with_preflight(&verify_source);
-        let mut robot = MediumChanger::new(&checked);
-        if robot.load_address_map()? != &plan.map {
-            self.note_move_failure(
-                active,
-                request,
-                true,
-                unavailable("MOVE 前地址 map 已改变，保留原搬带计划"),
-            )
-            .await?;
-            return Ok(true);
-        }
-        active.moves.command = None;
-        log::info!("机械手执行搬带任务 {operation}，条码 {}", plan.barcode);
-        if let Err(error) = robot.move_medium_once(plan.source.address, plan.destination.address) {
-            if reservation::ownership_lost(&error) {
-                return Err(error);
+        let issue = || -> Result<()> {
+            let checked =
+                super::super::executor::operation_guard::Guard::new(&active.device, || {
+                    reservation::verify_holder_without_ua_retry(
+                        &active.device,
+                        claim.reservation(),
+                    )?;
+                    match futures_executor::block_on(
+                        catalog
+                            .require_changer_move_command(serial, route, claim, request, command),
+                    ) {
+                        Err(error)
+                            if job.drive_return.is_some()
+                                && matches!(error.domain(), CatalogError::Invalid(_)) =>
+                        {
+                            submission.record_policy(false);
+                            Ok(())
+                        }
+                        result => result.map_err(super::catalog),
+                    }
+                })
+                .with_preflight(&verify_source);
+            let mut robot = MediumChanger::new(&checked);
+            if robot.load_address_map()? != &plan.map {
+                return Err(unavailable("MOVE 前地址 map 已改变，保留原搬带计划"));
             }
-            self.note_move_failure(active, request, true, error).await?;
+            log::info!("机械手执行搬带任务 {operation}，条码 {}", plan.barcode);
+            robot.move_medium_once(plan.source.address, plan.destination.address)
+        };
+        match issue() {
+            Err(error) if submission.unissued(&error) && job.drive_return.is_some() => {
+                log::warn!("驱动器归槽未下发 MOVE，任务 {operation}，命令 {command}，{error}");
+                let binding = job.drive_return.as_ref().expect("checked above");
+                self.refuse_drive_move(
+                    active,
+                    request,
+                    (Some(command), "move_not_issued"),
+                    binding.address(),
+                    unloaded_generation,
+                )
+                .await?;
+            }
+            Err(error) => {
+                if !submission.unissued(&error) {
+                    active.moves.command = None;
+                }
+                if reservation::ownership_lost(&error) {
+                    return Err(error);
+                }
+                self.note_move_failure(active, request, true, error).await?;
+            }
+            Ok(()) => active.moves.command = None,
         }
         Ok(true)
     }
@@ -463,12 +498,12 @@ impl Worker {
         &self,
         active: &mut Active,
         request: &ManagementRequest,
-        command: Option<Uuid>,
+        refusal: (Option<Uuid>, &'static str),
         address: u16,
         expected: Option<crate::scsi::transport::DriveMountGeneration>,
     ) -> Result<()> {
         // If the commit times out, retry only this proof, never the device call.
-        active.moves.refused = command.map(|id| (request.operation(), id));
+        active.moves.refused = refusal.0.map(|id| (request.operation(), id, refusal.1));
         let claim = active.claim;
         reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
         let generation = active
@@ -483,7 +518,7 @@ impl Worker {
                 self.control.route,
                 claim,
                 request,
-                command,
+                refusal,
                 generation,
             )
             .await

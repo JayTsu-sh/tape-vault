@@ -31,6 +31,8 @@ pub(crate) struct InboundEvidence {
     changer: DeviceClaim,
     observed_at: String,
     media_identity: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history_revision: Option<Uuid>,
     placement: [u8; 24],
     plan: MovePlan,
     lock: [u8; 24],
@@ -109,7 +111,8 @@ async fn evidence_at(
         return Err(CatalogError::Invalid("未执行证明与原在位代次不符"));
     }
     rescan::require_changer_inflight_at(tr, ns, serial, changer).await?;
-    history::check_identity(tr, serial, &plan.barcode, identity, false).await?;
+    let history_revision =
+        history::check_identity(tr, serial, &plan.barcode, identity, false).await?;
     require_intake_source(tr, serial, &task, identity).await?;
     let evidence = InboundEvidence {
         request: input.clone(),
@@ -117,6 +120,7 @@ async fn evidence_at(
         namespace: ns,
         layout: task.layout,
         logical_library: task.request.logical_library,
+        history_revision,
         original_owner: task.claim,
         changer,
         observed_at,

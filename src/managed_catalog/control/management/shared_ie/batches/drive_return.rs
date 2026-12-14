@@ -13,6 +13,8 @@ pub(super) struct DriveReturn {
     logical_library: Option<Uuid>,
     logical_revision: Option<u64>,
     mount: DriveMountProof,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history_revision: Option<Uuid>,
     pub(super) plan: MovePlan,
     pub(super) assignment: Option<Value>,
 }
@@ -44,9 +46,29 @@ pub(crate) struct DriveReturnBinding {
     epoch: u64,
     queue_deadline: i64,
     path: DriveReturn,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed_revision: Option<Uuid>,
 }
 
 impl DriveReturnBinding {
+    pub(in crate::managed_catalog::control) async fn require_identity(
+        &self,
+        tr: &Transaction,
+    ) -> Result<()> {
+        let current = history::check_identity(
+            tr,
+            &self.scope.library_serial,
+            &self.path.plan.barcode,
+            self.media_identity(),
+            false,
+        )
+        .await?;
+        if current != self.confirmed_revision.or(self.path.history_revision) {
+            return Err(CatalogError::Invalid("驱动器归槽介质的身份修订已变化"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn address(&self) -> u16 {
         self.path.mount.address
     }
@@ -125,6 +147,41 @@ pub(in crate::managed_catalog::control) async fn binding_at(
     Ok(Some(binding))
 }
 
+// Explicit operator evidence may revalidate this one pending operation.
+// Never change the original source proof, command, mount or destination.
+pub(in super::super) async fn confirm_operation(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    domain: Uuid,
+    operation: Uuid,
+    identity: Uuid,
+    revision: Uuid,
+) -> Result<()> {
+    let task = moves::pending_at(tr, ns, serial)
+        .await?
+        .filter(|task| {
+            task["request"]["operation"] == json!(operation)
+                && matches!(
+                    task["execution"]["phase"].as_str(),
+                    Some("unloading" | "moving")
+                )
+        })
+        .ok_or(CatalogError::OwnerFenced)?;
+    let request = ManagementRequest::parse(task["request"].clone())?;
+    let mut binding = binding_at(tr, serial, &request)
+        .await?
+        .filter(|binding| {
+            binding.domain == domain
+                && binding.path.namespace == ns
+                && binding.media_identity() == identity
+        })
+        .ok_or(CatalogError::OwnerFenced)?;
+    binding.confirmed_revision = Some(revision);
+    binding.require_identity(tr).await?;
+    write(tr, &binding_key(serial, operation), &binding)
+}
+
 pub(super) async fn resolve(
     tr: &Transaction,
     ns: Uuid,
@@ -175,8 +232,16 @@ pub(super) async fn resolve(
     let Some((mount, observed_at)) =
         current_drive_mount_at(tr, ns, serial, barcode, volume).await?
     else {
-        return Ok(None);
+        return Ok(Some(reject("source_unverified")));
     };
+    let history_revision =
+        match history::check_identity(tr, serial, barcode, mount.media_identity, false).await {
+            Ok(revision) => revision,
+            Err(error) if matches!(error.domain(), CatalogError::Invalid(_)) => {
+                return Ok(Some(reject("identity_unverified")));
+            }
+            Err(error) => return Err(error),
+        };
     let shared = history::verified_home(tr, ns, serial, barcode, logical).await;
     let shared = match shared {
         Ok(home) => home,
@@ -229,6 +294,7 @@ pub(super) async fn resolve(
         namespace: ns,
         logical_library: logical,
         logical_revision: revision,
+        history_revision,
         mount,
         plan,
         assignment: assignment.as_ref().map(TapeAssignment::to_json),
@@ -420,6 +486,7 @@ impl ManagedCatalog {
                                 principal: idx.principal,
                                 scope: scope.clone(),
                                 path: path.clone(),
+                                confirmed_revision: None,
                                 epoch,
                                 queue_deadline: saved.queue_deadline,
                             };

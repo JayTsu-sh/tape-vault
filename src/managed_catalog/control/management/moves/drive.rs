@@ -556,21 +556,14 @@ impl ManagedCatalog {
                         if !matches!(record.phase, Phase::Fencing { .. }) {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        if let Some(step) = &mut execution.unload {
-                            step.claim = claim;
-                            if let Some(binding) = binding {
-                                if let Some((address, token)) = recovered
-                                    && no_medium
-                                    && address == binding.address()
-                                    && token.after_unload(binding.generation())
-                                    && step.generation.is_none_or(|settled| settled == token)
-                                {
-                                    step.generation = Some(token);
-                                    step.settled = true;
-                                }
-                            } else {
-                                step.settled |= no_medium;
-                            }
+                        if execution.unload.is_some() {
+                            recover_unload(
+                                &mut execution,
+                                binding.as_ref(),
+                                claim,
+                                no_medium,
+                                recovered,
+                            );
                             save(&tr, &request, &mut task, &execution).await?;
                         }
                         store(
@@ -590,5 +583,68 @@ impl ManagedCatalog {
                 )
             })
             .await?
+    }
+}
+
+fn recover_unload(
+    execution: &mut MoveExecution,
+    binding: Option<&shared_ie::DriveReturnBinding>,
+    claim: DeviceClaim,
+    no_medium: bool,
+    recovered: Option<(u16, DriveMountGeneration)>,
+) {
+    let step = execution.unload.as_mut().expect("pending unload");
+    let taken_over = step.claim != claim;
+    step.claim = claim;
+    if let Some(binding) = binding {
+        if let Some((address, token)) = recovered
+            && no_medium
+            && address == binding.address()
+            && token.after_unload(binding.generation())
+            && step.generation.is_none_or(|settled| settled == token)
+        {
+            step.generation = Some(token);
+            if !step.settled {
+                execution.error = None;
+            }
+            step.settled = true;
+        } else if taken_over && !step.settled && execution.error.is_none() {
+            execution.error = Some("接管后无法确认原 UNLOAD 结果，禁止重发".into());
+        }
+    } else {
+        step.settled |= no_medium;
+    }
+}
+
+#[cfg(test)]
+impl ManagedCatalog {
+    pub(crate) async fn interrupted_unload_fixture(&self, ns: Uuid, serial: &str) -> Value {
+        let tr = self.db.create_trx().unwrap();
+        let mut task = pending_at(&tr, ns, serial).await.unwrap().unwrap();
+        let request = ManagementRequest::parse(task["request"].clone()).unwrap();
+        let mut execution = MoveExecution::parse(task["execution"].clone(), &request).unwrap();
+        let binding = shared_ie::drive_return_binding_at(&tr, serial, &request)
+            .await
+            .unwrap()
+            .unwrap();
+        let original = execution.unload.unwrap();
+        let next = DeviceClaim {
+            round: original.claim.round + 1,
+            ..original.claim
+        };
+        recover_unload(
+            &mut execution,
+            Some(&binding),
+            next,
+            false,
+            Some((binding.address(), binding.generation())),
+        );
+        let step = execution.unload.unwrap();
+        assert_eq!(step.command, original.command);
+        assert_eq!(step.claim, next);
+        assert!(!step.settled);
+        // Leave the real owner intact so the live actor can finish the refusal.
+        save(&tr, &request, &mut task, &execution).await.unwrap();
+        pending_at(&tr, ns, serial).await.unwrap().unwrap()
     }
 }

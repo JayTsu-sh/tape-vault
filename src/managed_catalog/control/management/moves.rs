@@ -284,6 +284,13 @@ async fn assignment_at(
 ) -> Result<Option<TapeAssignment>> {
     let change = &request.value()["change"];
     let barcode = change["barcode"].as_str().expect("validated barcode");
+    // Preparation, command guards and the arrival commit must see the same
+    // original identity, including disputes opened under another label.
+    if change["destination"] == "homeslot"
+        && let Some(binding) = shared_ie::drive_return_binding_at(tr, serial, request).await?
+    {
+        binding.require_identity(tr).await?;
+    }
     let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
     match assignment {
         None if change["pool"].is_null() => Ok(None),
@@ -670,7 +677,7 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         claim: DeviceClaim,
         request: &ManagementRequest,
-        command: Option<Uuid>,
+        refusal: (Option<Uuid>, &'static str),
         generation: crate::scsi::transport::DriveMountGeneration,
     ) -> Result<()> {
         require_request(serial, route, request)?;
@@ -697,6 +704,7 @@ impl ManagedCatalog {
                             return Err(CatalogError::OwnerFenced);
                         }
                         drive::require_unloaded_at(&tr, ns, serial, &execution).await?;
+                        let (command, reason) = refusal;
                         if let Some(command) = command {
                             if execution.unissued_move == Some(command) {
                                 return Ok(());
@@ -710,10 +718,10 @@ impl ManagedCatalog {
                             execution.unissued_move = execution.command.take();
                         } else if execution.phase != MovePhase::Unloading {
                             return Err(CatalogError::OwnerFenced);
-                        } else if execution.error.as_deref() == Some("authorization_revoked") {
+                        } else if execution.error.as_deref() == Some(reason) {
                             return Ok(());
                         }
-                        execution.error = Some("authorization_revoked".into());
+                        execution.error = Some(reason.into());
                         save(&tr, request, &mut task, &execution).await
                     }
                     .await

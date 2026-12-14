@@ -480,6 +480,23 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
         .await
         .unwrap();
     tr.commit().await.unwrap();
+    {
+        let tr = catalog.db.create_trx().unwrap();
+        let state = async || {
+            json!(
+                door::quarantine_at(&tr, &serial, IE_START)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            )
+        };
+        assert_eq!(state().await["pickup_command"], json!(command));
+        door::isolate_after_handoff(&tr, &serial, IE_START, layout.generation)
+            .await
+            .unwrap();
+        assert!(state().await["pickup_command"].is_null());
+        // Drop this transaction to test normal restoration below.
+    }
     let restored = RestorePickupReconciliation {
         request_id: Uuid::new_v4(),
         original_generation: first.operation,
@@ -799,6 +816,34 @@ async fn local_and_external_gateway_cannot_both_claim_a_catalog() {
 }
 
 impl ManagedCatalog {
+    // Exercise the real acquisition transaction, then discard it so the HTTP
+    // scenario can also test cancellation of the same waiting return.
+    pub(crate) async fn assert_return_handoff(
+        &self,
+        ns: Uuid,
+        serial: &str,
+        release: Uuid,
+        address: u16,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        let wait = intake::waiting::snapshot(&tr, ns, serial, address)
+            .await
+            .unwrap()
+            .unwrap();
+        reconcile_handoff_manifest_at(&tr, ns, serial, release, Uuid::new_v4())
+            .await
+            .unwrap();
+        wait.assert_return_handoff_inner(&tr, serial).await;
+        let export = export_at_address(&tr, serial, address)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            export.phase,
+            SharedExportPhase::NeedsReconciliation { .. }
+        ));
+    }
+
     pub(crate) async fn pending_move_execution_fixture(&self, ns: Uuid, serial: &str) -> Value {
         let tr = self.db.create_trx().unwrap();
         moves::pending_at(&tr, ns, serial)

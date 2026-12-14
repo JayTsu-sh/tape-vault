@@ -73,6 +73,34 @@ impl IntakeTask {
         &fresh == self
     }
 
+    pub(super) async fn batch_execution(
+        &self,
+        tr: &Transaction,
+        batch: Uuid,
+        item: Uuid,
+    ) -> Result<Option<Value>> {
+        let Some(task) = task_at(tr, self.namespace, &self.scope.library_serial, item).await?
+        else {
+            return Ok(None);
+        };
+        if task.batch != Some(batch)
+            || task.domain != self.domain
+            || task.principal != self.principal
+            || task.scope != self.scope
+            || task.request.handoff_generation != self.request.handoff_generation
+            || task.plan.barcode != self.plan.barcode
+            || task.plan.source != self.plan.source
+        {
+            return Err(CatalogError::Corrupt("批次收回执行记录与原批次不符"));
+        }
+        let mut execution = json!(task.phase);
+        execution
+            .as_object_mut()
+            .expect("tagged intake phase")
+            .remove("lock");
+        Ok(Some(execution))
+    }
+
     pub(crate) fn is_return(&self) -> bool {
         self.request.handoff_generation.is_some()
     }

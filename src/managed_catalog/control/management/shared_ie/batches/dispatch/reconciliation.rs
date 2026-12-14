@@ -31,6 +31,8 @@ pub(crate) struct ExportPickupEvidence {
     original_owner: DeviceClaim,
     plan: MovePlan,
     original_media_identity: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history_revision: Option<Uuid>,
     inventory: ExportPickupInventory,
 }
 
@@ -110,7 +112,7 @@ async fn evidence_at(
         .ok_or(CatalogError::Invalid("原出库缺少独立的实物身份"))?;
     // Independent evidence may settle an older revision after confirmation,
     // but must never publish history while the identity is still disputed.
-    history::check_identity(
+    let history_revision = history::check_identity(
         tr,
         serial,
         &binding.plan.barcode,
@@ -132,6 +134,7 @@ async fn evidence_at(
         namespace: ns,
         logical_library: binding.logical_library,
         layout: binding.layout,
+        history_revision,
         original_owner: gate.claim,
         plan: binding.plan.clone(),
         original_media_identity,

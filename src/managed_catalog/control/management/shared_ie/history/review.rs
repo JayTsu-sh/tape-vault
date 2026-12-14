@@ -20,6 +20,8 @@ pub(crate) struct HistoryReview {
     barcode: String,
     action: Action,
     expected_revision: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drive_return_operation: Option<Uuid>,
     new_barcode: Option<String>,
     history: Option<HistoryEntry>,
 }
@@ -269,6 +271,9 @@ impl ManagedCatalog {
             ]
             .iter()
             .any(Uuid::is_nil)
+            || input
+                .drive_return_operation
+                .is_some_and(|id| id.is_nil() || input.action != Action::Confirm)
             || input.new_barcode.is_some() != (input.action == Action::Relabel)
         {
             return Err(CatalogError::Invalid("身份核对请求无效"));
@@ -376,6 +381,12 @@ impl HistoryReview {
             },
         )?;
         write(tr, &identity_revision(identity), &revision)?;
+        if let Some(operation) = input.drive_return_operation {
+            batches::drive_return::confirm_operation(
+                tr, ns, serial, domain, operation, identity, revision,
+            )
+            .await?;
+        }
         write(tr, &receipt_key, &receipt)?;
         tr.set(&consumed, input.request_id.as_bytes());
         Ok(receipt)

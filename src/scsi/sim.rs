@@ -206,6 +206,8 @@ struct LibState {
     fail_locked_map: Option<u8>,
     #[cfg(all(test, feature = "fdb"))]
     fail_lock_status: bool,
+    #[cfg(all(test, feature = "fdb"))]
+    fail_mount_sample: bool,
     ie_lock_operation: Option<uuid::Uuid>,
     ie_lock_release: Option<(uuid::Uuid, [u8; 24])>,
     ie_station_revision: Option<u64>,
@@ -413,6 +415,10 @@ impl SimLibrary {
     }
 
     #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn fail_next_changer_mount_sample(&self) {
+        lock(&self.state).fail_mount_sample = true;
+    }
+    #[cfg(all(test, feature = "fdb"))]
     pub(crate) fn fail_next_lock_status(&self) {
         let mut state = lock(&self.state);
         assert!(state.ie_station_locked);
@@ -492,6 +498,8 @@ impl SimLibrary {
                 fail_locked_map: None,
                 #[cfg(all(test, feature = "fdb"))]
                 fail_lock_status: false,
+                #[cfg(all(test, feature = "fdb"))]
+                fail_mount_sample: false,
                 ie_lock_operation: None,
                 ie_lock_release: None,
                 ie_station_revision: Some(0),
@@ -1068,6 +1076,12 @@ impl ScsiTransport for SimTransport {
         &self,
         address: u16,
     ) -> Option<super::transport::DriveMountGeneration> {
+        #[cfg(all(test, feature = "fdb"))]
+        if matches!(self.target, Target::Changer)
+            && std::mem::take(&mut lock(&self.lib).fail_mount_sample)
+        {
+            return None;
+        }
         let state = lock(&self.lib);
         let Some(ElemRef::Drive(slot)) = state.resolve(address) else {
             return None;
