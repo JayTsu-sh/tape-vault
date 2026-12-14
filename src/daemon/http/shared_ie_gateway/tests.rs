@@ -353,6 +353,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     const FAIL_PREFLIGHT: usize = 22;
     const CHANGE_DURING_ATTEST: usize = 23;
     const DISPUTE_UNLOAD: usize = 24;
+    const SWAP_BEFORE_MOVE: usize = 25;
     let frozen = Arc::new(Mutex::new(None));
     let freeze = frozen.clone();
     const QUERY_REVOKED: usize = 15;
@@ -423,7 +424,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
                 }
                 behavior.store(0,Ordering::SeqCst);
             }
-            if matches!(mode,FAIL_PREFLIGHT|DENY_UNLOAD|DENY_STAGED_MOVE|DISPUTE_UNLOAD) && request["action"]=="move" {
+            if matches!(mode,SWAP_BEFORE_MOVE|FAIL_PREFLIGHT|DENY_UNLOAD|DENY_STAGED_MOVE|DISPUTE_UNLOAD) && request["action"]=="move" {
                 let execution=attestation_catalog.pending_move_execution_fixture(route.route.namespace,&expected_serial).await;
                 if mode==DISPUTE_UNLOAD && execution["phase"]=="unloading" && execution["unload"]["settled"]==false && behavior.compare_exchange(mode,0,Ordering::SeqCst,Ordering::SeqCst).is_ok(){
                     let (identity,expected)=freeze.lock().unwrap().take().unwrap();
@@ -431,12 +432,17 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
                     let result=attestation_catalog.review_ie_history(&expected_serial,route,domain,operator,&input).await.unwrap();
                     *freeze.lock().unwrap()=Some((identity,result["revision"].clone()));
                 }
+                if mode==SWAP_BEFORE_MOVE && execution["phase"]=="moving" {
+                    station.change_cartridge_identity("T001L8", Uuid::new_v4());
+                    behavior.store(0,Ordering::SeqCst);
+                }
                 if mode==FAIL_PREFLIGHT && execution["phase"]=="moving" {
                     station.fail_next_changer_mount_sample();
                     behavior.store(0,Ordering::SeqCst);
                 }
                 if mode==DENY_UNLOAD && execution["phase"]=="unloading" && execution["unload"]["settled"]==false {
                     attestation_catalog.assert_interrupted_unload(route.route.namespace,&expected_serial).await;
+                    station.change_cartridge_identity("T001L8", Uuid::new_v4());
                 }
                 if (mode==DENY_UNLOAD && execution["phase"]=="unloading" && execution["unload"]["settled"]==false)
                     || (mode==DENY_STAGED_MOVE && (execution["phase"]=="moving" || execution["unissued_move"].is_string())) {
@@ -1461,6 +1467,13 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
                     );
                     if location == "ieslot" {
                         assert_eq!(batch["items"][0]["handoff"], "at_ie");
+                        let (_, view) =
+                            query_gateway(&listener, &serial, domain, &[operator]).await;
+                        assert!(
+                            view["slots"][0]["reservation"]
+                                .get("awaiting_pickup_since_millis")
+                                .is_none()
+                        );
                         if moves.load(Ordering::SeqCst) == 1 {
                             sim.insert_cartridge(SimCartridge::blank("REUSEL8", 1 << 20), 0)
                                 .unwrap();
@@ -2222,6 +2235,21 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         waiting["execution"]["phase"], "waiting_resource",
         "{waiting}"
     );
+    let (_, view) = query_gateway(&listener, &serial, domain, &[operator]).await;
+    assert_eq!(view["slots"][0]["reservation"]["state"], "waiting_resource");
+    assert!(
+        view["slots"][0]["reservation"]
+            .get("awaiting_pickup_since_millis")
+            .is_none()
+    );
+    let library = catalog
+        .logical_library_view(&serial, route, Some("default"))
+        .await
+        .unwrap()
+        .unwrap();
+    let slot = &library["shared_ie"]["slots"][0];
+    assert_eq!(slot["state"], "waiting_resource", "{slot}");
+    assert!(slot.get("awaiting_pickup_since_millis").is_none());
     let release = Uuid::new_v4();
     let frozen_return = json!({"release":release,"layout_generation":reenable,"slots":{"101":body["handoff_generation"]}});
     let (status, manifest) = send("POST", &manifest_path, frozen_return.clone()).await;
@@ -2685,6 +2713,10 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         )
         .await
         .unwrap();
+    catalog
+        .expire_ie_waiters(route, &serial, reacquired_changer)
+        .await
+        .unwrap();
     assert!(selected().await.is_none());
     let status = async || {
         send(
@@ -2832,6 +2864,71 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     );
     robot.move_medium_once(actual_home, map.dt_start).unwrap();
     publish_drive_inventory().await;
+    // A pooled child has already been handed off when a competing
+    // return empties the drive. Idle must not mask the confirmed arrival.
+    Box::pin(async {
+        let pool = Uuid::new_v4();
+        let volume = Uuid::new_v4();
+        catalog
+            .pooled_drive_fixture(namespace, &serial, logical, pool, volume, true)
+            .await;
+        let mut pending = drive_return.clone();
+        pending["request_id"] = json!(Uuid::new_v4());
+        let (_, proof) = send("POST", "/admin/move-batches/prepare", pending.clone()).await;
+        assert_eq!(proof["items"][0]["state"], "prepared", "{proof}");
+        pending["source_proofs"] = proof["source_proofs"].clone();
+        let (_, batch) = send("POST", "/admin/move-batches", pending.clone()).await;
+        let ExportWork::Waiting(ready) = catalog
+            .shared_export_work(&serial, route, reacquired_changer, domain)
+            .await
+            .unwrap()
+        else {
+            panic!("{batch}")
+        };
+        let crate::managed_catalog::QueuedMove::Drive { order, operation } = ready[0] else {
+            panic!()
+        };
+        assert!(
+            catalog
+                .try_queue_drive_return(route, &serial, reacquired_changer, order, operation)
+                .await
+                .unwrap()
+        );
+        let job = selected().await.unwrap();
+        catalog
+            .defer_drive_return(
+                &serial,
+                route,
+                reacquired_changer,
+                &job.request,
+                "authorization_unavailable",
+            )
+            .await
+            .unwrap();
+        robot.move_medium_once(map.dt_start, actual_home).unwrap();
+        publish_drive_inventory().await;
+        catalog.idle_drive_fixture(namespace, &serial).await;
+        catalog
+            .expire_ie_waiters(route, &serial, reacquired_changer)
+            .await
+            .unwrap();
+        let (_, ended) = send("POST", "/admin/move-batches", pending).await;
+        assert_eq!(
+            ended["items"][0]["reason"], "original_drive_mount_ended",
+            "{ended}"
+        );
+        assert_eq!(ended["items"][0]["state"], "rejected");
+        assert!(selected().await.is_none());
+        catalog
+            .assert_drive_queue_released(&serial, order, &job.request)
+            .await;
+        catalog
+            .pooled_drive_fixture(namespace, &serial, logical, pool, volume, false)
+            .await;
+        robot.move_medium_once(actual_home, map.dt_start).unwrap();
+        publish_drive_inventory().await;
+    })
+    .await;
     let mut expiring = drive_return.clone();
     expiring["request_id"] = json!(Uuid::new_v4());
     let (_, proof) = send("POST", "/admin/move-batches/prepare", expiring.clone()).await;
@@ -2953,7 +3050,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     let start_actor = |actor: &crate::daemon::multilib::LibraryRuntime, round| {
         let permission = Arc::new(Permission::default());
         let grant = |phase| {
-            assert!(permission.renew(round, phase, Instant::now() + Duration::from_secs(60)))
+            assert!(permission.renew(round, phase, Instant::now() + Duration::from_secs(90)))
         };
         actor
             .exec
@@ -3083,6 +3180,10 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     }
     let initial = counts();
     denied["source_proofs"] = prepared["source_proofs"].clone();
+    let original_uuid = sim
+        .changer_as(4)
+        .element_media_identity(map.dt_start)
+        .unwrap();
     decision.store(DENY_UNLOAD, Ordering::SeqCst);
     let (_, receipt) = send("POST", "/admin/move-batches", denied).await;
     let url = format!(
@@ -3091,7 +3192,21 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     );
     loop {
         let (_, status) = send("GET", &url, Value::Null).await;
+        if status["items"][0]["reason"] == "identity_unverified"
+            && decision.load(Ordering::SeqCst) == DENY_UNLOAD
+        {
+            assert_eq!(status["items"][0]["state"], "dispatching");
+            let current = catalog
+                .pending_move_execution_fixture(namespace, &serial)
+                .await;
+            assert_eq!(current["unload"]["unissued"], true);
+            assert_eq!(counts(), initial);
+            // Even a new grant cannot undo the original refusal.
+            decision.store(0, Ordering::SeqCst);
+            sim.change_cartridge_identity("T001L8", original_uuid);
+        }
         if status["items"][0]["reason"] == "drive_return_refused" {
+            assert_eq!(decision.load(Ordering::SeqCst), 0);
             break;
         }
         assert!(Instant::now() < deadline, "{status}");
@@ -3174,10 +3289,11 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         "{}?management_domain={domain}",
         accepted["status_url"].as_str().unwrap()
     );
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let (_, receipt) = send("GET", &status_url, Value::Null).await;
-        if receipt["items"][0]["state"] == "outcome_unconfirmed" {
+        if receipt["items"][0]["reason"] == "identity_unverified" {
+            assert_eq!(receipt["items"][0]["state"], "dispatching");
             break;
         }
         assert!(Instant::now() < deadline, "{receipt}");
@@ -3232,6 +3348,51 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
     assert_eq!(counts(), (initial.0 + 1, initial.1));
+    // Same label and post-UNLOAD generation. A different UUID must
+    // prevent staging, even when authorization becomes available again.
+    let original = catalog
+        .pending_move_execution_fixture(namespace, &serial)
+        .await;
+    assert!(original["unissued_move"].is_string(), "{original}");
+    catalog
+        .assert_unload_recovery_identity(namespace, &serial)
+        .await;
+    sim.change_cartridge_identity("T001L8", Uuid::new_v4());
+    decision.store(SWAP_BEFORE_MOVE, Ordering::SeqCst);
+    loop {
+        let (_, held) = send("GET", &status_url, Value::Null).await;
+        assert_eq!(counts(), (initial.0 + 1, initial.1));
+        if held["items"][0]["reason"] == "identity_unverified" {
+            assert_eq!(held["items"][0]["state"], "dispatching");
+            let current = catalog
+                .pending_move_execution_fixture(namespace, &serial)
+                .await;
+            assert_eq!(current["unissued_move"], original["unissued_move"]);
+            assert_eq!(current["unload"], original["unload"]);
+            break;
+        }
+        assert!(Instant::now() < deadline, "{held}");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert_eq!(decision.load(Ordering::SeqCst), SWAP_BEFORE_MOVE);
+    sim.change_cartridge_identity("T001L8", media);
+    // Now change only the UUID after staging, in the last authorization.
+    loop {
+        let current = catalog
+            .pending_move_execution_fixture(namespace, &serial)
+            .await;
+        if current["unissued_move"].is_string()
+            && current["unissued_move"] != original["unissued_move"]
+        {
+            assert_eq!(current["unload"], original["unload"]);
+            break;
+        }
+        assert_eq!(counts(), (initial.0 + 1, initial.1));
+        assert!(Instant::now() < deadline, "{current}");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert_eq!(counts(), (initial.0 + 1, initial.1));
+    sim.change_cartridge_identity("T001L8", media);
     decision.store(7, Ordering::SeqCst);
     let terminal = loop {
         let (status, receipt) = send("GET", &status_url, Value::Null).await;
@@ -3543,21 +3704,24 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             let physical = catalog.shared_ie_physical_view(&serial,route,domain).await.unwrap();
             assert_eq!(physical["slots"][0]["reservation"]["state"],state);
             assert_eq!(logical["shared_ie"]["slots"][0]["state"],state);
+            let since = &physical["slots"][0]["reservation"]["awaiting_pickup_since_millis"];
+            assert_eq!(since, &logical["shared_ie"]["slots"][0]["awaiting_pickup_since_millis"]);
+            assert_eq!(since.is_i64(), state == "awaiting_pickup");
+            since.clone()
         };
         check_views("unlocking").await;
         device
             .release_ie_lock(address, gate.name(), lock, claim.reservation())
             .unwrap();
-        catalog
-            .finish_shared_export(
-                route,
-                claim,
-                pending_export().await.as_ref(),
-                device.ie_lock_state(address, gate.name()).unwrap(),
-            )
-            .await
-            .unwrap();
-        check_views("awaiting_pickup").await;
+        let unlocking = pending_export().await;
+        let released = device.ie_lock_state(address, gate.name()).unwrap();
+        let before = chrono::Utc::now().timestamp_millis();
+        catalog.finish_shared_export(route, claim, &unlocking, released).await.unwrap();
+        let since = check_views("awaiting_pickup").await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(since.as_i64().unwrap() >= before);
+        catalog.finish_shared_export(route, claim, &unlocking, released).await.unwrap();
+        assert_eq!(check_views("awaiting_pickup").await, since);
         publish_replacement().await;
         let mut body = json!({"management_domain":domain,"request_id":Uuid::new_v4(),"library":logical,"location":"homeslot","barcodes":["T001L8"]});
         let (_, prepared) = send("POST", "/admin/move-batches/prepare", body.clone()).await;

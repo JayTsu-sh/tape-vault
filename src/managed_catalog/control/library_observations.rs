@@ -1318,6 +1318,13 @@ pub(super) async fn storage_medium_at(
         .map(|id| (id, sample.map)))
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum SourceEvidence {
+    Missing,
+    Changed,
+    Current,
+}
+
 // A missing sample says nothing about a queued source. A fresh observation
 // placing the barcode elsewhere is evidence for the normal stale-path check.
 pub(super) async fn waiting_for_source_sample(
@@ -1329,8 +1336,23 @@ pub(super) async fn waiting_for_source_sample(
     generation: Option<[u8; 24]>,
     identity: Option<Uuid>,
 ) -> Result<bool> {
+    Ok(
+        source_evidence_at(tr, ns, serial, barcode, address, generation, identity).await?
+            == SourceEvidence::Missing,
+    )
+}
+
+pub(super) async fn source_evidence_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+    address: u16,
+    generation: Option<[u8; 24]>,
+    identity: Option<Uuid>,
+) -> Result<SourceEvidence> {
     let Some((_, inventory)) = current_changer_inventory_at(tr, ns, serial).await? else {
-        return Ok(true);
+        return Ok(SourceEvidence::Missing);
     };
     let observed = inventory.observation;
     let Some(volume) = observed
@@ -1338,22 +1360,22 @@ pub(super) async fn waiting_for_source_sample(
         .iter()
         .find(|v| v.address == address && v.barcode == barcode)
     else {
-        return Ok(false);
+        return Ok(SourceEvidence::Changed);
     };
     let Some(sample) = element_sample_at(tr, ns, serial, &observed.observed_at).await? else {
-        return Ok(true);
+        return Ok(SourceEvidence::Missing);
     };
     let observed_identity = match volume.element_type {
         2 => sample.storage_media.get(&address),
         3 => sample.ie_media.get(&address),
         4 => sample.drive_media.get(&address),
-        _ => return Ok(false),
+        _ => return Ok(SourceEvidence::Changed),
     }
     .copied()
     .filter(|id| !id.is_nil());
     let observed_generation =
         placement_generation_at(tr, ns, serial, address, &observed.observed_at).await?;
-    Ok(source_evidence_missing(
+    Ok(source_evidence(
         generation,
         identity,
         observed_generation,
@@ -1369,15 +1391,30 @@ pub(super) fn source_evidence_missing(
     observed_generation: Option<[u8; 24]>,
     observed_identity: Option<Uuid>,
 ) -> bool {
+    source_evidence(generation, identity, observed_generation, observed_identity)
+        == SourceEvidence::Missing
+}
+
+fn source_evidence(
+    generation: Option<[u8; 24]>,
+    identity: Option<Uuid>,
+    observed_generation: Option<[u8; 24]>,
+    observed_identity: Option<Uuid>,
+) -> SourceEvidence {
     if identity.zip(observed_identity).is_some_and(|(a, b)| a != b)
         || generation
             .zip(observed_generation)
             .is_some_and(|(a, b)| a != b)
     {
-        return false;
+        return SourceEvidence::Changed;
     }
-    (identity.is_some() && observed_identity.is_none())
+    if (identity.is_some() && observed_identity.is_none())
         || (generation.is_some() && observed_generation.is_none())
+    {
+        SourceEvidence::Missing
+    } else {
+        SourceEvidence::Current
+    }
 }
 
 pub(super) async fn current_move_source_at(

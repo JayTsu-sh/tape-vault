@@ -469,7 +469,12 @@ impl Worker {
                 active
                     .device
                     .drive_mount_generation(address)
-                    .map(|token| (address, token))
+                    .and_then(|token| {
+                        active
+                            .device
+                            .element_media_identity(address)
+                            .map(|identity| (address, token, identity))
+                    })
             });
         if control
             .catalog

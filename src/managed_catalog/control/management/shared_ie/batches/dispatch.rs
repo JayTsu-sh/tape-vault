@@ -1144,6 +1144,7 @@ impl ManagedCatalog {
             ),
             _ => return Err(CatalogError::OwnerFenced),
         };
+        let since = chrono::Utc::now().timestamp_millis();
         if released != proof {
             return Err(CatalogError::Incomplete);
         }
@@ -1164,6 +1165,12 @@ impl ManagedCatalog {
                             }
                             if dispatch_at(&tr, ns, serial).await?.as_ref() != Some(gate) {
                                 return Err(CatalogError::OwnerFenced);
+                            }
+                            if result == BatchItemState::Succeeded
+                                && gate.returning.is_none()
+                                && !gate.robot_only
+                            {
+                                begin_pickup_wait(&tr, serial, &gate.binding, since).await?;
                             }
                             saved.items[pos].state = result;
                             saved.items[pos].reason = reason.clone();

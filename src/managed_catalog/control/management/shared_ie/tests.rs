@@ -1532,6 +1532,82 @@ fn maintenance_does_not_accept_manual_ie_assignments() {
 
 impl ManagedCatalog {
     // Simulate a tape physically present in a different logical library.
+    pub(crate) async fn idle_drive_fixture(&self, ns: Uuid, serial: &str) {
+        use crate::managed_catalog::drive_ownership::{self, Phase};
+        let tr = self.db.create_trx().unwrap();
+        let key = drive_ownership::owner_key(ns, serial, "SIMDRV0000");
+        let mut owner = drive_ownership::current(&tr, &key).await.unwrap().unwrap();
+        assert!(matches!(owner.phase, Phase::Reading { .. }));
+        owner.phase = Phase::Idle;
+        drive_ownership::store(&tr, &key, owner).unwrap();
+        tr.commit().await.unwrap();
+    }
+
+    pub(crate) async fn pooled_drive_fixture(
+        &self,
+        ns: Uuid,
+        serial: &str,
+        logical: Uuid,
+        pool: Uuid,
+        volume: Uuid,
+        mounted: bool,
+    ) {
+        use crate::managed_catalog::{
+            control::*,
+            drive_ownership::{self, Phase},
+        };
+        let barcode = "T001L8";
+        let record = PoolRecord {
+            id: pool,
+            library_serial: serial.into(),
+            name: "return-test".into(),
+            file_limit: 1,
+            created_at_millis: 1,
+            policy: PoolPolicy::default(),
+            revision: 1,
+        };
+        let member = namespace_assignment_key(ns, pool, serial, barcode);
+        let tr = self.db.create_trx().unwrap();
+        let key = drive_ownership::owner_key(ns, serial, "SIMDRV0000");
+        let mut owner = drive_ownership::current(&tr, &key).await.unwrap().unwrap();
+        if mounted {
+            assert!(matches!(
+                active_pools::create_pool_at(&tr, ns, Some(logical), false, false, &record)
+                    .await
+                    .unwrap(),
+                ActivePoolCreation::Created(_)
+            ));
+            tr.set(&member, &encode_namespace_assignment(serial, barcode));
+            tr.set(
+                &assignment_key(serial, barcode),
+                &encode_assignment(ns, pool, Some(volume)),
+            );
+            tr.set(&barcode_key(serial, barcode), volume.as_bytes());
+            tr.set(
+                &placement_key(volume),
+                &encode_placement(&VolumePlacement {
+                    namespace: ns,
+                    pool_id: pool,
+                    volume_id: volume,
+                    library_serial: serial.into(),
+                    barcode: barcode.into(),
+                }),
+            );
+            owner.phase = Phase::Reading { volume };
+        } else {
+            tr.clear(&barcode_key(serial, barcode));
+            tr.clear(&placement_key(volume));
+            tr.clear(&assignment_key(serial, barcode));
+            tr.clear(&member);
+            active_pools::discard_empty_selection_at(&tr, ns, Some(logical), &record)
+                .await
+                .unwrap();
+            assert!(matches!(owner.phase, Phase::Idle));
+        }
+        drive_ownership::store(&tr, &key, owner).unwrap();
+        tr.commit().await.unwrap();
+    }
+
     pub(crate) async fn foreign_pool_fixture(
         &self,
         ns: Uuid,
@@ -1698,6 +1774,11 @@ impl ManagedCatalog {
         )
         .await
         .unwrap();
+        if !robot_only {
+            begin_pickup_wait(&tr, &serial, &export, 123456)
+                .await
+                .unwrap();
+        }
         history::record(&tr, &serial, &export).await.unwrap();
         tr.commit().await.unwrap();
         (serial, domain, route, claim)

@@ -1091,7 +1091,9 @@ fn project_drive_return(item: &mut Value, task: &Value) {
             if matches!(
                 task["execution"]["error"].as_str(),
                 Some("authorization_revoked" | "move_not_issued")
-            ) =>
+            ) || ((task["execution"]["unload"]["settled"] == true
+                || task["execution"]["unload"]["unissued"] == true)
+                && task["execution"]["error"] == "identity_unverified") =>
         {
             item["reason"] = task["execution"]["error"].clone();
             BatchItemState::Dispatching
@@ -1123,6 +1125,8 @@ impl AcceptedBatch {
         let batch = batch_name(prepared.batch_id);
         let status_url = format!("/admin/move-batches/{batch}");
         let mut items = Vec::new();
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut timeouts = BTreeMap::new();
         for ((barcode, original), result) in prepared
             .request
             .barcodes
@@ -1183,7 +1187,9 @@ impl AcceptedBatch {
                             .await?
                 {
                     if task["status"] == "queued"
-                        && let Some(reason) = binding.wait_reason(tr, &scope.library_serial).await?
+                        && let Some(reason) = binding
+                            .wait_reason(tr, &scope.library_serial, now, &mut timeouts)
+                            .await?
                     {
                         item["reason"] = json!(reason);
                         item["state"] = json!(BatchItemState::WaitingResource);
@@ -1858,10 +1864,22 @@ impl ManagedCatalog {
                             let idx: QueuedItem = serde_json::from_slice(&raw)
                                 .map_err(|_| CatalogError::Corrupt("归槽队列索引无效"))?;
                             let (key, mut batch, pos) = dispatch::indexed(&tr, &idx).await?;
-                            if now < batch.queue_deadline {
-                                continue;
-                            }
                             let item = &mut batch.items[pos];
+                            // A second return may have finished this mount while
+                            // the first child was backing off. The physical index
+                            // exists only until the child acquires the gate.
+                            let reason = if now >= batch.queue_deadline {
+                                "queue_deadline_exceeded"
+                            } else if item.state == BatchItemState::Dispatching
+                                && let Some(path) = &batch.prepared.items[pos].resolution.drive
+                                && path.namespace == ns
+                                && path.source_evidence(&tr, serial).await?
+                                    == library_observations::SourceEvidence::Changed
+                            {
+                                "original_drive_mount_ended"
+                            } else {
+                                continue;
+                            };
                             if item
                                 .queue_order
                                 .is_none_or(|n| queue_key(serial, n) != queue)
@@ -1888,7 +1906,7 @@ impl ManagedCatalog {
                             } else if item.state != BatchItemState::WaitingResource {
                                 return Err(CatalogError::Corrupt("过期队列与原任务状态不符"));
                             }
-                            *item = BatchItemResult::reject("queue_deadline_exceeded");
+                            *item = BatchItemResult::reject(reason);
                             write(&tr, &key, &batch)?;
                             tr.clear(&queue);
                         }

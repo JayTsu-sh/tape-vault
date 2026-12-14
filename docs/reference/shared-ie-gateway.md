@@ -98,7 +98,8 @@ ltfsctl -e unix:/run/tape-rs/ie.sock -l SERIAL library shared-ie
 - 受理及发令用 `move`，查询用 `query_move`，取消同时要求 `query_move` 和 `cancel_move`。授权服务根据已经解析的物理库及逻辑库核权。批次状态显示等待、执行、结果未知和解锁。出库成功保留原共享槽占用。
 - 准备记录和受理记录按各自的批次键保存。超过 64 KiB 时，同一事务保存分块数量和最多四个 64 KiB 数据块。查询和重放在同一事务读取并校验完整记录。缺块时拒绝继续派发。
 - 已装入驱动器的介质出库前按驱动器实际归属核权。授权范围匹配时返回 `source_in_drive`，须先归槽。受控出库准备时核对可用的实物身份，锁站后发现冲突且尚未写入 MOVE 意图时，按原锁凭证解除占用，保留身份争议。
-- 驱动器归槽只允许原执行者在持有执行权且原装载代次一致时证明未发令。UNLOAD 未发出且授权被拒绝时，保存原命令号，恢复驱动器状态并释放整库占用。已完成 UNLOAD 后撤权时，保留原装载、退带检查点和整库占用，回执显示 `dispatching` 和 `authorization_revoked`。已暂存的 MOVE 另存未发令的命令号。授权恢复后复核介质和空目标再发 MOVE。最后一次代次检查失败且命令未交给传输层时，原执行者复核执行权和退带代次后记录 `move_not_issued`，恢复时跳过已完成的 UNLOAD。无法证明未发令时保留原意图等待核验。身份争议在最终检查拦截 UNLOAD 时，原执行者复核执行权、命令和装载代次后保存未发令证明。独立确认原任务后，原执行者重新核权并在发令前消费该证明。换主后仅允许按证明结束原任务，已分池的卷仍须恢复读写会话。接管者未能确认原 UNLOAD 结果时显示 `outcome_unconfirmed`，仅允许观察原命令结果。
+- 归槽授权超时后，调度与查询都考虑本项退避和同库最近授权超时后的 5 秒让行期，额外让行最多持续到本项失败后 400 秒。期间返回 `waiting_resource` 和 `authorization_unavailable`。让行结束后若仍缺原证据，显示 `source_unavailable`。移交普通 MOVE 后，若当前库存已证实原装载结束，仍在排队的子任务和等待名额一起结清，批次项为 `rejected` 和 `original_drive_mount_ended`。
+- 驱动器归槽只允许原执行者在持有执行权且原装载代次一致时证明未发令。UNLOAD 未发出且授权被拒绝时，保存原命令号，恢复驱动器状态并释放整库占用。已完成 UNLOAD 后撤权时，保留原装载、退带检查点和整库占用，回执显示 `dispatching` 和 `authorization_revoked`。已暂存的 MOVE 另存未发令的命令号。授权恢复后复核介质和空目标再发 MOVE。驱动器在退带前后、接管时均须核对实物 UUID 和装载代次。已退带且源 UUID 缺失或冲突时停止归槽，复盘回执显示 `dispatching` 和 `identity_unverified`，保留既有未发令证明。最后一次代次或 UUID 检查失败且命令未交给传输层时，原执行者复核执行权和退带代次后记录 `move_not_issued`，恢复时跳过已完成的 UNLOAD。无法证明未发令时保留原意图等待核验。身份争议在最终检查拦截 UNLOAD 时，原执行者复核执行权、命令和装载代次后保存未发令证明。独立确认原任务后，原执行者重新核权并在发令前消费该证明。换主后仅允许按证明结束原任务，已分池的卷仍须恢复读写会话。接管者未能确认原 UNLOAD 结果时显示 `outcome_unconfirmed`，仅允许观察原命令结果。
 - 驱动器归槽子任务仅通过所属批次查询或取消。普通管理任务列表、分页游标、详情、通知和请求重放都不提供该子任务信息。普通取消接口无权取消子任务。
 - 驱动器归槽在派发时检查同号管理任务及绑定。受控收回在派发事务中按最终 `item_id` 检查单盘任务和等槽认领。已有同号记录时保留原回执，仅拒绝冲突项，原因是 `operation_id_conflict`。批次收回通过批次接口查询。在途受控收回项返回实际子任务的 `operation`、`execution.phase` 和已有的 `execution.command`，不输出锁凭证。人工结清时将该项的 `handoff_generation` 填入 `original_generation`。
 - 对同一条码先逐个授权候选范围，再判断是否重码。候选库已有单盘等槽认领时，保留该库的范围和 `source_busy` 原因。只有授权成功的匹配参与选择。授权服务不可用时不提交新准备。准备、批次与逐项回执的 `pool` 固定为当时解析出的普通池 UUID，已确认未分池时为 `null`。已核实归属的拒绝项也保留该快照，重放原请求不重新取池。未解析或未授权的项目不披露归属。槽位或驱动器内的磁带归属其他逻辑库时，返回 `logical_inventory_blocked` 并省略 `pool`。
@@ -175,6 +176,8 @@ CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape inta
 对于取空，仅当原门日志证明取出的是原交接或放入的实物，且当前机械手盘点确认同一空槽代次时，服务才结清并释放原预约。响应中的 `status` 为 `picked_up` 或 `deposit_removed`。同一操作者携带相同原参数重放可取得原回执。设备证据缺失、同码换带、重放改参或空槽代次改变时保留原占用。
 
 无交接、无放入记录的隔离槽也可申请受控取空。空槽须完成一次无变化的受控门周期，再用 `case_id` 作为 `original_generation` 提交核对。当前空槽代次匹配时返回 `unclaimed_slot_empty`。该入口不能解除已有交接或放入预约。无主槽原检查后代次变化，可按同一案件重新申请检查。开门前由机械手确认新代次，原检查证据随新请求留存。旧回执不能结清本次占用。
+
+受控出库第一次确认解锁后，物理槽的 `reservation.awaiting_pickup_since_millis` 和所属逻辑库的 `shared_ie.slots[].awaiting_pickup_since_millis` 返回同一个 Unix 毫秒时间戳。仅在最终状态为 `awaiting_pickup` 时显示。排队、解锁、纯机械 `at_ie`、收回及其他逻辑库的视图均不显示。原交接恢复后沿用首次时间。
 
 相邻槽开门导致原交接隔离时，使用 `POST /libraries/{serial}/admin/ie-reconciliations/{case_id}/restore-pickup?management_domain={uuid}`，正文包含 `request_id` 和 `original_generation`。只有当前设备的逐槽代次仍能证明介质在原槽连续在位时才恢复 `awaiting_pickup`。整库交还造成的隔离及已开始受控取空的案件继续保留原隔离。检查实际开门后即使原带未动，关门结清时也会撤销原恢复凭证。只有设备证实许可未被消费且已阻止延迟开门时，才能在重新盘点后沿用原恢复凭证。
 

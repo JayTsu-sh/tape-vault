@@ -42,14 +42,22 @@ impl Worker {
                 .as_ref()
                 .and_then(|binding| active.device.drive_mount_generation(binding.address()))
         };
+        let identity_matches = || {
+            work.drive_return.as_ref().is_none_or(|binding| {
+                active.device.element_media_identity(binding.address())
+                    == Some(binding.media_identity())
+            })
+        };
         let verify_original = || {
-            work.drive_return
-                .as_ref()
-                .is_none_or(|binding| mount() == Some(binding.generation()))
+            identity_matches() && {
+                work.drive_return
+                    .as_ref()
+                    .is_none_or(|binding| mount() == Some(binding.generation()))
+            }
         };
         let verify_after = || match &work.drive_return {
             Some(binding) => mount()
-                .filter(|token| token.after_unload(binding.generation()))
+                .filter(|token| identity_matches() && token.after_unload(binding.generation()))
                 .map(Some)
                 .ok_or("卸载后无法证明原装载连续性"),
             None => Ok(None),
@@ -160,9 +168,32 @@ impl Worker {
                     }
                     _ => true,
                 };
+            if refused {
+                // Keep the refusal even if a missing UUID delays cleanup.
+                active.refused_unload = Some((operation, command));
+            }
             // Authorization can wait on an external service. Revalidate the
             // staged intent and identity after it, before unthreading.
+            let hold_unissued = async || -> Result<()> {
+                reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+                if mount() == Some(binding.generation()) {
+                    control
+                        .catalog
+                        .reject_unissued_unload(
+                            serial,
+                            route,
+                            (&self.drive, claim),
+                            (operation, command),
+                            binding.generation(),
+                            true,
+                        )
+                        .await
+                        .map_err(catalog)?;
+                }
+                Ok(())
+            };
             if !verify_original() {
+                hold_unissued().await?;
                 return Ok(true);
             }
             if !refused {
@@ -189,31 +220,13 @@ impl Worker {
                         log::warn!(
                             "保留原归槽意图，任务 {operation}，未下发 UNLOAD {command}，{error}"
                         );
-                        reservation::verify_holder_without_ua_retry(
-                            &active.device,
-                            claim.reservation(),
-                        )?;
-                        if verify_original() {
-                            control
-                                .catalog
-                                .reject_unissued_unload(
-                                    serial,
-                                    route,
-                                    (&self.drive, claim),
-                                    (operation, command),
-                                    binding.generation(),
-                                    true,
-                                )
-                                .await
-                                .map_err(catalog)?;
-                        }
+                        hold_unissued().await?;
                         return Ok(true);
                     }
                     Err(error) => return Err(catalog(error)),
                 }
             }
             if refused {
-                active.refused_unload = Some((operation, command));
                 reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
                 if verify_original() {
                     control
@@ -233,16 +246,19 @@ impl Worker {
                 }
                 return Ok(true);
             }
+            reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
             if !verify_original() {
+                hold_unissued().await?;
                 return Ok(true);
             }
+        } else {
+            reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
         }
         active.owner = None;
         active.session = None;
         active.read_session = None;
         active.recalled_at = None;
         active.yielded = active.writer.take().zip(work.volume);
-        reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
         active.move_command = None;
         if !already_unthreaded {
             log::info!("驱动器 {} 执行原搬带任务 {} 的卸载", self.drive, operation);

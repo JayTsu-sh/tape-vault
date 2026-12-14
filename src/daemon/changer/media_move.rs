@@ -201,6 +201,10 @@ impl Worker {
                     .await?
                 || active.device.drive_mount_generation(binding.address())
                     != Some(binding.generation())
+                || active
+                    .device
+                    .element_media_identity(binding.address())
+                    .is_some_and(|id| id != binding.media_identity())
                 || !catalog
                     .bound_drive_can_unload(serial, route, request, &plan)
                     .await
@@ -336,6 +340,40 @@ impl Worker {
                 .await?;
                 return Ok(true);
             }
+            // A settled UNLOAD proves continuity of threading, not the
+            // identity of the cartridge currently reported by the changer.
+            if active.device.element_media_identity(binding.address())
+                != Some(binding.media_identity())
+            {
+                if let Some((id, command)) = active.moves.command
+                    && id == operation
+                    && job
+                        .execution
+                        .as_ref()
+                        .is_some_and(|e| e.phase == MovePhase::Moving)
+                {
+                    // Only this process can attest that its staged command
+                    // never reached the transport. A successor cannot.
+                    self.refuse_drive_move(
+                        active,
+                        request,
+                        (Some(command), "move_not_issued"),
+                        binding.address(),
+                        unloaded_generation,
+                    )
+                    .await?;
+                } else {
+                    self.refuse_drive_move(
+                        active,
+                        request,
+                        (None, "identity_unverified"),
+                        binding.address(),
+                        unloaded_generation,
+                    )
+                    .await?;
+                }
+                return Ok(true);
+            }
             if job
                 .execution
                 .as_ref()
@@ -455,9 +493,11 @@ impl Worker {
         let verify_source = |cdb: &[u8]| {
             if cdb.first() == Some(&crate::scsi::cdb::opcode::MOVE_MEDIUM)
                 && let Some(binding) = &job.drive_return
-                && active.device.drive_mount_generation(binding.address()) != unloaded_generation
+                && (active.device.drive_mount_generation(binding.address()) != unloaded_generation
+                    || active.device.element_media_identity(binding.address())
+                        != Some(binding.media_identity()))
             {
-                return Err(unavailable("原卸载介质已经离开驱动器"));
+                return Err(unavailable("MOVE 前无法确认原卸载介质的代次和身份"));
             }
             submission.check(cdb)
         };

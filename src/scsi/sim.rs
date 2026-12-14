@@ -454,6 +454,15 @@ impl SimLibrary {
     }
 
     #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn change_cartridge_identity(&self, barcode: &str, identity: uuid::Uuid) {
+        lock(&self.state)
+            .cartridges
+            .get_mut(barcode)
+            .unwrap()
+            .media_identity = identity;
+    }
+
+    #[cfg(all(test, feature = "fdb"))]
     pub(crate) fn change_removal_identity(&self, identity: uuid::Uuid) {
         let mut state = lock(&self.state);
         let cycle = state.ie_door_cycle.as_mut().unwrap();
@@ -1145,10 +1154,12 @@ impl ScsiTransport for SimTransport {
     }
 
     fn element_media_identity(&self, address: u16) -> Option<uuid::Uuid> {
-        if !matches!(self.target, Target::Changer) {
+        let state = lock(&self.lib);
+        if let Target::Drive(own) = self.target
+            && !matches!(state.resolve(address), Some(ElemRef::Drive(slot)) if slot == own)
+        {
             return None;
         }
-        let state = lock(&self.lib);
         #[cfg(all(test, feature = "fdb"))]
         if state.missing_identity.is_some_and(|(slot, locked_only)| {
             slot == address && (!locked_only || state.ie_station_locked)

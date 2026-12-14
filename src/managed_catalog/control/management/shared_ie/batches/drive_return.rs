@@ -1,7 +1,8 @@
 //! Pin a drive return to its original mount and run it through the managed MOVE task.
 use super::*;
 use crate::managed_catalog::control::library_observations::{
-    DriveMountProof, current_drive_mount_at, current_ie_inventory_at, observed_barcode_drive_at,
+    DriveMountProof, SourceEvidence, current_drive_mount_at, current_ie_inventory_at,
+    observed_barcode_drive_at,
 };
 use crate::managed_catalog::drive_ownership::recall::pending;
 use crate::scsi::transport::DriveMountGeneration;
@@ -9,7 +10,7 @@ use crate::scsi::transport::DriveMountGeneration;
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DriveReturn {
-    namespace: Uuid,
+    pub(super) namespace: Uuid,
     logical_library: Option<Uuid>,
     logical_revision: Option<u64>,
     mount: DriveMountProof,
@@ -20,6 +21,23 @@ pub(super) struct DriveReturn {
 }
 
 impl DriveReturn {
+    pub(super) async fn source_evidence(
+        &self,
+        tr: &Transaction,
+        serial: &str,
+    ) -> Result<SourceEvidence> {
+        library_observations::source_evidence_at(
+            tr,
+            self.namespace,
+            serial,
+            &self.plan.barcode,
+            self.mount.address,
+            Some(self.mount.generation.0),
+            Some(self.mount.media_identity),
+        )
+        .await
+    }
+
     // Repeat the ordinary MOVE check both at admission and when deciding
     // whether this queued child can take precedence over a later batch.
     async fn drive_busy(
@@ -117,10 +135,11 @@ struct DriveRetry {
 impl DriveRetry {
     // Allow one round of other authorization checks (3s timeout plus
     // polling). A stream of new failures cannot extend this indefinitely.
-    fn yield_to_round(&self, now: i64, last_timeout: i64) -> bool {
-        self.reason == "authorization_unavailable"
-            && now.saturating_sub(last_timeout) < 5000
-            && now.saturating_sub(self.failed_at_millis) < MAX_QUEUED as i64 * 4000
+    fn deferred_at(&self, now: i64, last_timeout: i64) -> bool {
+        now < self.after_millis
+            || (self.reason == "authorization_unavailable"
+                && now.saturating_sub(last_timeout) < 5000
+                && now.saturating_sub(self.failed_at_millis) < MAX_QUEUED as i64 * 4000)
     }
 }
 
@@ -161,29 +180,43 @@ impl DriveReturnBinding {
             .is_some_and(|r| chrono::Utc::now().timestamp_millis() < r.after_millis)
     }
 
+    pub(in crate::managed_catalog::control) async fn source_evidence(
+        &self,
+        tr: &Transaction,
+        serial: &str,
+    ) -> Result<SourceEvidence> {
+        self.path.source_evidence(tr, serial).await
+    }
+
     pub(super) async fn wait_reason(
         &self,
         tr: &Transaction,
         serial: &str,
+        now: i64,
+        timeouts: &mut BTreeMap<(Uuid, String), i64>,
     ) -> Result<Option<String>> {
-        if library_observations::waiting_for_source_sample(
-            tr,
-            self.path.namespace,
-            serial,
-            &self.path.plan.barcode,
-            self.address(),
-            Some(self.generation().0),
-            Some(self.media_identity()),
-        )
-        .await?
-        {
-            return Ok(Some("source_unavailable".into()));
+        if let Some(retry) = &self.retry {
+            let mut last_timeout = i64::MIN;
+            if retry.reason == "authorization_unavailable" && now >= retry.after_millis {
+                // One bounded queue read per library for the entire receipt.
+                let ns = self.path.namespace;
+                let key = (ns, serial.to_owned());
+                last_timeout = if let Some(&last) = timeouts.get(&key) {
+                    last
+                } else {
+                    let (_, last) = queued_bindings_at(tr, ns, serial, now).await?;
+                    timeouts.insert(key, last);
+                    last
+                };
+            }
+            if retry.deferred_at(now, last_timeout) {
+                return Ok(Some(retry.reason.clone()));
+            }
         }
-        Ok(self
-            .retry
-            .as_ref()
-            .filter(|_| self.deferred())
-            .map(|r| r.reason.clone()))
+        Ok(
+            (self.source_evidence(tr, serial).await? == SourceEvidence::Missing)
+                .then(|| "source_unavailable".into()),
+        )
     }
 
     pub(crate) fn media_identity(&self) -> Uuid {
@@ -261,13 +294,12 @@ pub(in crate::managed_catalog::control::management) async fn leave_drive_queue(
     Ok(())
 }
 
-// A drive child can be queued without holding the mechanical gate yet.
-// Consult the same bounded index that the ordinary MOVE actor consumes.
-pub(in crate::managed_catalog::control::management) async fn queued_child_at(
+async fn queued_bindings_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
-) -> Result<Option<ManagementRequest>> {
+    now: i64,
+) -> Result<(Vec<(Uuid, DriveReturnBinding)>, i64)> {
     let mut pending = Vec::new();
     let mut last_timeout = i64::MIN;
     let prefix = library_prefix(ns, serial, b'q');
@@ -285,7 +317,7 @@ pub(in crate::managed_catalog::control::management) async fn queued_child_at(
             .await?
             .filter(|b| b.epoch == read_u64(epoch) && b.path.namespace == ns)
         {
-            if !binding.queue_expired()
+            if now / 1000 < binding.queue_deadline
                 && let Some(retry) = &binding.retry
                 && retry.reason == "authorization_unavailable"
             {
@@ -294,18 +326,28 @@ pub(in crate::managed_catalog::control::management) async fn queued_child_at(
             pending.push((operation, binding));
         }
     }
+    Ok((pending, last_timeout))
+}
+
+// A drive child can be queued without holding the mechanical gate yet.
+pub(in crate::managed_catalog::control::management) async fn queued_child_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<ManagementRequest>> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let (mut pending, last_timeout) = queued_bindings_at(tr, ns, serial, now).await?;
     // Use the same bounded snapshot for the whole round. Only previously
     // timed-out checks yield. Ready children retain their original order.
     pending.sort_unstable_by_key(|(_, binding)| binding.queue_order);
-    let now = chrono::Utc::now().timestamp_millis();
     for (operation, binding) in pending {
         // Only the independent expiry transaction may reject a timed-out
         // waiter. It settles both the queued child and the parent receipt.
-        if binding.queue_expired()
+        if now / 1000 >= binding.queue_deadline
             || binding
                 .retry
                 .as_ref()
-                .is_some_and(|r| now < r.after_millis || r.yield_to_round(now, last_timeout))
+                .is_some_and(|r| r.deferred_at(now, last_timeout))
         {
             continue;
         }
@@ -580,6 +622,32 @@ pub(super) async fn cancel(
 
 impl ManagedCatalog {
     #[cfg(test)]
+    pub(crate) async fn assert_drive_queue_released(
+        &self,
+        serial: &str,
+        order: u64,
+        request: &ManagementRequest,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        assert_eq!(
+            read_task(&tr, serial, request).await.unwrap()["status"],
+            "cancelled"
+        );
+        for key in [
+            queue_key(serial, order),
+            identity_key(
+                request.namespace(),
+                serial,
+                b'q',
+                request.epoch(),
+                request.operation(),
+            ),
+        ] {
+            assert!(tr.get(&key, false).await.unwrap().is_none());
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) async fn assert_busy_drive_yields(&self, ns: Uuid, serial: &str, drive: &str) {
         let tr = self.db.create_trx().unwrap();
         let first = queued_child_at(&tr, ns, serial).await.unwrap().unwrap();
@@ -655,6 +723,15 @@ impl ManagedCatalog {
         write(&tr, &binding_key(serial, first.operation()), &recovered).unwrap();
         write(&tr, &binding_key(serial, operation), &later).unwrap();
         assert!(queued_child_at(&tr, ns, serial).await.unwrap().is_none());
+        let idx = read::<QueuedItem>(&tr, &queue_key(serial, binding.queue_order))
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, batch, _) = dispatch::indexed(&tr, &idx).await.unwrap();
+        let receipt = async || batch.receipt(&tr, Some(first.operation())).await.unwrap();
+        let held = receipt().await;
+        assert_eq!(held["state"], "waiting_resource", "{held}");
+        assert_eq!(held["reason"], "authorization_unavailable");
         // A continuous stream of newer timeouts cannot starve a retry.
         recovered.retry = timeout(now - MAX_QUEUED as i64 * 4000);
         write(&tr, &binding_key(serial, first.operation()), &recovered).unwrap();
@@ -666,8 +743,12 @@ impl ManagedCatalog {
                 .operation(),
             first.operation()
         );
+        assert_eq!(receipt().await["state"], "dispatching");
         recovered.retry = timeout(now - 2000);
         write(&tr, &binding_key(serial, first.operation()), &recovered).unwrap();
+        later.retry = timeout(now + 1900);
+        write(&tr, &binding_key(serial, operation), &later).unwrap();
+        assert_eq!(receipt().await["state"], "dispatching");
         later.retry = None;
         write(&tr, &binding_key(serial, operation), &later).unwrap();
         assert_eq!(
@@ -683,6 +764,13 @@ impl ManagedCatalog {
             ns, serial, drive,
         ));
         assert!(queued_child_at(&tr, ns, serial).await.unwrap().is_none());
+        library_observations::invalidate_element_placements(&tr, ns, serial);
+        later.retry = timeout(now + 7000);
+        write(&tr, &binding_key(serial, operation), &later).unwrap();
+        assert_eq!(receipt().await["reason"], "authorization_unavailable");
+        later.retry = None;
+        write(&tr, &binding_key(serial, operation), &later).unwrap();
+        assert_eq!(receipt().await["reason"], "source_unavailable");
     }
 
     // A slow scope cannot monopolize the physical queue. Freeze the
@@ -785,16 +873,8 @@ impl ManagedCatalog {
                         }
                         let reason = if chrono::Utc::now().timestamp() >= saved.queue_deadline {
                             Some("queue_deadline_exceeded")
-                        } else if library_observations::waiting_for_source_sample(
-                            &tr,
-                            ns,
-                            serial,
-                            &path.plan.barcode,
-                            path.plan.source.address,
-                            Some(path.mount.generation.0),
-                            Some(path.mount.media_identity),
-                        )
-                        .await?
+                        } else if path.source_evidence(&tr, serial).await?
+                            == SourceEvidence::Missing
                         {
                             saved.wait_reason(&tr, &key, pos, "source_unavailable")?;
                             return Ok(false);

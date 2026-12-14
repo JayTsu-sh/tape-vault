@@ -656,6 +656,7 @@ async fn mismatched_claim_ends_and_next_inbound_stays_visible_until_unlock() {
         if returning {
             let record = ExportRecord {
                 binding: export,
+                awaiting_pickup_since_millis: None,
                 phase: SharedExportPhase::AwaitingPickup {
                     command: Uuid::new_v4(),
                 },

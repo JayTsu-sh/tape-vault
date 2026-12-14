@@ -104,30 +104,27 @@ pub(in crate::managed_catalog::control::management) async fn require_prepare_at(
         return Ok(());
     };
     let volume = volume_for(request);
-    let record = current(tr, &owner_key(ns, serial, drive))
-        .await?
-        .filter(|record| record.phase == loaded_phase(volume))
-        .ok_or(CatalogError::PoolBusy)?;
-    if let Some(binding) = shared_ie::drive_return_binding_at(tr, serial, request).await? {
+    let binding = shared_ie::drive_return_binding_at(tr, serial, request).await?;
+    if let Some(binding) = &binding {
         if binding.queue_expired() {
             // Leave the original index for expire_ie_waiters, including
             // authorization that returned after the deadline.
             return Err(CatalogError::PoolBusy);
         }
+        // Leave both missing and obsolete sources to the queue sweep.
+        // Only positive evidence of a change ends the original mount.
         if binding.deferred()
-            || library_observations::waiting_for_source_sample(
-                tr,
-                ns,
-                serial,
-                &plan.barcode,
-                binding.address(),
-                Some(binding.generation().0),
-                Some(binding.media_identity()),
-            )
-            .await?
+            || binding.source_evidence(tr, serial).await?
+                != library_observations::SourceEvidence::Current
         {
             return Err(CatalogError::PoolBusy);
         }
+    }
+    let record = current(tr, &owner_key(ns, serial, drive))
+        .await?
+        .filter(|record| record.phase == loaded_phase(volume))
+        .ok_or(CatalogError::PoolBusy)?;
+    if let Some(binding) = binding {
         let mount =
             library_observations::current_drive_mount_at(tr, ns, serial, &plan.barcode, volume)
                 .await?;
@@ -571,7 +568,7 @@ impl ManagedCatalog {
         owner: (&str, DeviceClaim),
         no_medium: bool,
         densities: (u16, u16),
-        recovered: Option<(u16, DriveMountGeneration)>,
+        recovered: Option<(u16, DriveMountGeneration, Uuid)>,
     ) -> Result<bool> {
         let (drive, claim) = owner;
         self.db
@@ -619,7 +616,12 @@ impl ManagedCatalog {
                         {
                             let binding = binding.as_ref().ok_or(CatalogError::OwnerFenced)?;
                             if no_medium
-                                || recovered != Some((binding.address(), binding.generation()))
+                                || recovered
+                                    != Some((
+                                        binding.address(),
+                                        binding.generation(),
+                                        binding.media_identity(),
+                                    ))
                             {
                                 return Err(CatalogError::OwnerFenced);
                             }
@@ -670,7 +672,7 @@ fn recover_unload(
     binding: Option<&shared_ie::DriveReturnBinding>,
     claim: DeviceClaim,
     no_medium: bool,
-    recovered: Option<(u16, DriveMountGeneration)>,
+    recovered: Option<(u16, DriveMountGeneration, Uuid)>,
 ) {
     let step = execution.unload.as_mut().expect("pending unload");
     let taken_over = step.claim != claim;
@@ -679,7 +681,8 @@ fn recover_unload(
         return;
     }
     if let Some(binding) = binding {
-        if let Some((address, token)) = recovered
+        if let Some((address, token, identity)) = recovered
+            && identity == binding.media_identity()
             && no_medium
             && address == binding.address()
             && token.after_unload(binding.generation())
@@ -700,6 +703,41 @@ fn recover_unload(
 
 #[cfg(test)]
 impl ManagedCatalog {
+    pub(crate) async fn assert_unload_recovery_identity(&self, ns: Uuid, serial: &str) {
+        let tr = self.db.create_trx().unwrap();
+        let task = pending_at(&tr, ns, serial).await.unwrap().unwrap();
+        let request = ManagementRequest::parse(task["request"].clone()).unwrap();
+        let mut execution = MoveExecution::parse(task["execution"].clone(), &request).unwrap();
+        let binding = shared_ie::drive_return_binding_at(&tr, serial, &request)
+            .await
+            .unwrap()
+            .unwrap();
+        // Replay the observed post-UNLOAD generation against a lost receipt.
+        let step = execution.unload.as_mut().unwrap();
+        let generation = step.generation.take().unwrap();
+        let next = DeviceClaim {
+            round: step.claim.round + 1,
+            ..step.claim
+        };
+        assert!(step.settled && !step.unissued);
+        step.settled = false;
+        execution.unissued_move = None;
+        execution.error = None;
+        for identity in [Uuid::new_v4(), binding.media_identity()] {
+            recover_unload(
+                &mut execution,
+                Some(&binding),
+                next,
+                true,
+                Some((binding.address(), generation, identity)),
+            );
+            assert_eq!(
+                execution.unload_settled(),
+                identity == binding.media_identity()
+            );
+        }
+    }
+
     pub(crate) async fn interrupted_unload_fixture(&self, ns: Uuid, serial: &str) -> Value {
         let tr = self.db.create_trx().unwrap();
         let mut task = pending_at(&tr, ns, serial).await.unwrap().unwrap();
@@ -719,7 +757,11 @@ impl ManagedCatalog {
             Some(&binding),
             next,
             false,
-            Some((binding.address(), binding.generation())),
+            Some((
+                binding.address(),
+                binding.generation(),
+                binding.media_identity(),
+            )),
         );
         let step = execution.unload.unwrap();
         assert_eq!(step.command, original.command);

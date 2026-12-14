@@ -83,6 +83,8 @@ struct ExportRecord {
     station_continuity: Option<[u8; 24]>,
     source_placement: Option<[u8; 24]>,
     phase: SharedExportPhase,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    awaiting_pickup_since_millis: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target_placement: Option<[u8; 24]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -572,6 +574,14 @@ fn reservation_state(
     }
 }
 
+fn show_pickup_time(row: &mut Value, since: Option<i64>) {
+    if row["state"] == "awaiting_pickup"
+        && let Some(since) = since
+    {
+        row["awaiting_pickup_since_millis"] = json!(since);
+    }
+}
+
 fn show_inbound(row: &mut Value, task: &intake::IntakeTask) -> Result<()> {
     row["move_operation"] = json!(task.request.request_id);
     row["state"] = json!(match task.phase {
@@ -601,13 +611,22 @@ pub(in crate::managed_catalog) async fn logical_ie_status_at(
     let mut slots = Vec::new();
     for address in layout.slots {
         let mut value = json!({"address":address,"state":"unverified"});
+        let mut pickup_since = None;
         if let Some(record) = export_at_address(tr, serial, address).await? {
             value["state"] = json!("reserved");
             if record.binding.namespace == ns && record.binding.logical_library == Some(logical) {
                 value["operation"] = json!(record.binding.operation);
                 value["barcode"] = json!(record.binding.plan.barcode);
-                value["state"] =
-                    json!(reservation_state(&record, layout.robot_only, gate.as_ref()));
+                let state = reservation_state(&record, layout.robot_only, gate.as_ref());
+                value["state"] = json!(state);
+                pickup_since = record.awaiting_pickup_since_millis;
+                if state == "awaiting_pickup"
+                    && let Some(wait) = intake::waiting::snapshot(tr, ns, serial, address).await?
+                    && wait.generation == record.binding.operation
+                {
+                    value["state"] = json!("waiting_resource");
+                    value["move_operation"] = json!(wait.request.request_id);
+                }
             }
         } else if inventory["status"] == "current"
             && let Some(volumes) = inventory["observation"]["volumes"].as_array()
@@ -631,6 +650,7 @@ pub(in crate::managed_catalog) async fn logical_ie_status_at(
                 value = json!({"address":address,"state":"reserved"});
             }
         }
+        show_pickup_time(&mut value, pickup_since);
         slots.push(value);
     }
     Ok(Some(
@@ -798,6 +818,22 @@ impl ExportRecord {
     }
 }
 
+// Publish the first pickup time with gate release. Keep it on the
+// reservation across a failed return, inspection or ownership change.
+async fn begin_pickup_wait(
+    tr: &Transaction,
+    serial: &str,
+    binding: &SharedExport,
+    since: i64,
+) -> Result<()> {
+    let mut record = require_reservation(tr, serial, binding).await?;
+    if !matches!(record.phase, SharedExportPhase::AwaitingPickup { .. }) {
+        return Err(CatalogError::OwnerFenced);
+    }
+    record.awaiting_pickup_since_millis.get_or_insert(since);
+    save_export(tr, serial, &record)
+}
+
 async fn require_reservation(
     tr: &Transaction,
     serial: &str,
@@ -864,6 +900,7 @@ pub(in crate::managed_catalog) async fn reserve_export_at(
             station_continuity: observed.continuity,
             source_placement: observed.source_placement,
             phase: SharedExportPhase::Reserved,
+            awaiting_pickup_since_millis: None,
             target_placement: None,
             media_identity: observed.source_identity,
         },
@@ -1103,6 +1140,7 @@ impl ManagedCatalog {
         let mut slots = Vec::new();
         if let Some(layout) = &layout {
             for &address in &layout.slots {
+                let mut pickup_since = None;
                 let reservation = if let Some(raw) = tr
                     .get(&physical_key(serial, b's', &address.to_be_bytes()), false)
                     .await?
@@ -1126,6 +1164,7 @@ impl ManagedCatalog {
                     let mut reservation = json!({"operation":operation,"handoff_generation":operation,"namespace":record.binding.namespace,
                         "logical_library":record.binding.logical_library,"barcode":record.binding.plan.barcode,
                         "source":record.binding.plan.source.address,"state":state});
+                    pickup_since = record.awaiting_pickup_since_millis;
                     if let SharedExportPhase::Moving { command }
                     | SharedExportPhase::Returning { command } = record.phase
                         && let Some(active) = &gate
@@ -1181,6 +1220,7 @@ impl ManagedCatalog {
                         row["state"] = json!("waiting_resource");
                         row["move_operation"] = json!(wait.request.request_id);
                     }
+                    show_pickup_time(row, pickup_since);
                 }
                 slots.push(json!({"address":address,"shared":true,"reservation":reservation,"case_id":case}));
             }

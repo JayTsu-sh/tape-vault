@@ -1045,6 +1045,7 @@ async fn station_scenario(fault: Scenario) {
         );
         return;
     }
+    let since = view().await["slots"][0]["reservation"]["awaiting_pickup_since_millis"].clone();
     let deposit = request(None, None).await;
     assert!(worker.poll_ie_door(&mut active, &permit).await.unwrap());
     if matches!(fault, Scenario::Inspected | Scenario::UnusedInspection) {
@@ -1100,6 +1101,11 @@ async fn station_scenario(fault: Scenario) {
                 .await
                 .unwrap();
             assert_eq!(restored["status"], "awaiting_pickup");
+            assert!(since.is_i64());
+            assert_eq!(
+                view().await["slots"][0]["reservation"]["awaiting_pickup_since_millis"],
+                since
+            );
             return;
         }
         assert!(worker.poll_ie_door(&mut active, &permit).await.unwrap());
