@@ -46,6 +46,8 @@ pub(crate) struct IntakeTask {
     pub(crate) plan: MovePlan,
     pub(crate) placement: [u8; 24],
     pub(crate) phase: IntakePhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) refusal: Option<CleanupReason>,
     claim: DeviceClaim,
     pub(super) domain: Uuid,
     namespace: Uuid,
@@ -94,10 +96,14 @@ impl IntakeTask {
     pub(crate) fn receipt(&self) -> Value {
         let serial = &self.scope.library_serial;
         let id = self.request.request_id;
-        json!({"operation":id,"deposit_generation":self.deposit,
+        let mut receipt = json!({"operation":id,"deposit_generation":self.deposit,
             "source":self.plan.source.address,"target":self.plan.destination.address,
             "barcode":self.plan.barcode,"physical_library":serial,"logical_library":self.request.logical_library,
-            "execution":self.phase,"status_url":format!("/libraries/{serial}/admin/ie-intakes/{id}")})
+            "execution":self.phase,"status_url":format!("/libraries/{serial}/admin/ie-intakes/{id}")});
+        if let Some(reason) = self.refusal {
+            receipt["reason"] = json!(reason.code());
+        }
+        receipt
     }
 }
 
@@ -391,6 +397,7 @@ async fn candidate(
         plan: move_plan,
         placement,
         phase: IntakePhase::Locking,
+        refusal: None,
         claim: inventory.claim,
         domain,
         namespace: ns,
@@ -800,17 +807,17 @@ impl ManagedCatalog {
                         }
                         let mut next = task.clone();
                         next.phase = match (task.phase, proof) {
-                            (
-                                IntakePhase::Locking,
-                                IntakeProof::Abandon(IeLockState::Available),
-                            ) => IntakePhase::Refused,
-                            (
-                                IntakePhase::Locking,
-                                IntakeProof::Abandon(IeLockState::Locked(lock)),
-                            ) => IntakePhase::Unlocking {
-                                lock,
-                                arrived: false,
-                            },
+                            (IntakePhase::Locking, IntakeProof::Abandon(state, reason)) => {
+                                next.refusal = reason;
+                                match state {
+                                    IeLockState::Available => IntakePhase::Refused,
+                                    IeLockState::Locked(lock) => IntakePhase::Unlocking {
+                                        lock,
+                                        arrived: false,
+                                    },
+                                    _ => return Err(CatalogError::Incomplete),
+                                }
+                            }
                             (IntakePhase::Moving { command, lock }, IntakeProof::NotIssued)
                                 if task.started_by(claim) =>
                             {
@@ -898,7 +905,7 @@ impl ManagedCatalog {
 
 #[derive(Clone, Copy)]
 pub(crate) enum IntakeProof<'a> {
-    Abandon(IeLockState),
+    Abandon(IeLockState, Option<CleanupReason>),
     NotIssued,
     Position {
         observed: &'a SharedIeObservation<'a>,

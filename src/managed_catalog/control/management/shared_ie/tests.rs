@@ -245,6 +245,33 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
         SharedExportPhase::Moving { command }
     );
     drop(conflict);
+    // First readable UUID is disputed under a different label. The original
+    // reservation has no UUID and no prior independent verification.
+    let review = async |action: &str, expected: Option<Value>| {
+        let input=serde_json::from_value(json!({"request_id":Uuid::new_v4(),"evidence_id":Uuid::new_v4(),"media_identity":arrived.target_identity,"barcode":"OTHER02L8","action":action,"expected_revision":expected})).unwrap();
+        catalog
+            .review_ie_history(&serial, route, domain, a, &input)
+            .await
+            .unwrap()["revision"]
+            .clone()
+    };
+    let dispute = review("dispute", None).await;
+    let blocked = catalog.db.create_trx().unwrap();
+    save_export(&blocked, &serial, &original).unwrap();
+    assert!(
+        confirm_export_at(&blocked, &serial, &first, command, None, &arrived)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        require_reservation(&blocked, &serial, &first)
+            .await
+            .unwrap()
+            .phase,
+        SharedExportPhase::Moving { command }
+    );
+    drop(blocked);
+    review("confirm", Some(dispute)).await;
     let finish = catalog.db.create_trx().unwrap();
     assert!(matches!(
         confirm_export_at(&finish, &serial, &first, Uuid::new_v4(), None, &arrived).await,
@@ -984,6 +1011,32 @@ impl ManagedCatalog {
             } else {
                 tr.clear(&key);
             }
+        }
+        tr.commit().await.unwrap();
+    }
+}
+
+impl ManagedCatalog {
+    // The gateway fixture pauses the actor while this competing MOVE owns
+    // the library gate. Remove only the exact record installed by the test.
+    pub(crate) async fn ordinary_move_fixture(
+        &self,
+        ns: Uuid,
+        serial: &str,
+        operation: Uuid,
+        install: bool,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        let key = native_device::library_gate(ns, serial);
+        let gate =
+            json!({"version":1,"operation":operation,"request":{"change":{"kind":"media-move"}}});
+        let current = read::<Value>(&tr, &key).await.unwrap();
+        if install {
+            assert!(current.is_none());
+            write(&tr, &key, &gate).unwrap();
+        } else {
+            assert_eq!(current, Some(gate));
+            tr.clear(&key);
         }
         tr.commit().await.unwrap();
     }

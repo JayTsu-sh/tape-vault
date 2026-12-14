@@ -269,6 +269,8 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     const TIMEOUT_TRIGGER: usize = 10;
     const BEFORE_LOCK: usize = TIMEOUT_TRIGGER + 3;
     const AFTER_LOCK: usize = TIMEOUT_TRIGGER + 4;
+    const ISSUANCE_DOWN: usize = 8;
+    const INTAKE_AUTH_DOWN: usize = 9;
     let counter = requests.clone();
     let sim = SimLibrary::new(1, 4, 1);
     let door_on_check = Arc::new(AtomicUsize::new(0));
@@ -303,6 +305,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             // Count prepare, submit and selection before the two lock checks.
             if request["action"]=="move" && behavior.load(Ordering::SeqCst)>=TIMEOUT_TRIGGER
                 && behavior.fetch_sub(1,Ordering::SeqCst)==TIMEOUT_TRIGGER {
+                if station.managed_station_locked(){station.fail_next_lock_status();}
                 tokio::time::sleep(Duration::from_secs(4)).await;
             }
             if behavior.load(Ordering::SeqCst)==7 && request["action"]=="move" {
@@ -329,6 +332,10 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
                     && ((scope["request"]["outcome"]=="inbound_arrived" && scope["request"]["evidence_id"] == json!(operator))
                     || (scope["request"]["outcome"]=="inbound_not_executed" && scope["request"]["evidence_id"]==json!(logical)));
                 return crate::daemon::http::json_reply(StatusCode::OK,json!({"version":1,"check_id":request["check_id"],"allow":allow}));
+            }
+            if station.managed_station_locked() && matches!((behavior.load(Ordering::SeqCst),request["action"].as_str()),(ISSUANCE_DOWN,Some("attest_new_ie_medium"))|(INTAKE_AUTH_DOWN,Some("intake"))) {
+                if behavior.load(Ordering::SeqCst)==ISSUANCE_DOWN {station.fail_next_lock_status();}
+                return crate::daemon::http::json_reply(StatusCode::SERVICE_UNAVAILABLE,json!({"error":"test unavailable"}));
             }
             if request["action"] == "attest_new_ie_medium" {
                 let scope = &request["scopes"][0];
@@ -1776,6 +1783,32 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         refused.1
     );
     grant(Phase::Serving);
+    for (mode, reason) in [
+        (ISSUANCE_DOWN, "issuance_unavailable"),
+        (INTAKE_AUTH_DOWN, "authorization_unavailable"),
+    ] {
+        let request = prepare_submission("T003L8", Uuid::new_v4()).await;
+        decision.store(mode, Ordering::SeqCst);
+        let (status, receipt) = send("POST", &new_intake_path, request).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+        let url = format!(
+            "{}?management_domain={domain}",
+            receipt["status_url"].as_str().unwrap()
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (_, terminal) = send("GET", &url, Value::Null).await;
+            if terminal["execution"]["phase"] == "refused" {
+                assert_eq!(terminal["reason"], reason, "{terminal}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "{terminal}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        decision.store(0, Ordering::SeqCst);
+        assert!(!sim.managed_station_locked());
+        grant(Phase::Serving);
+    }
     decision.store(5, Ordering::SeqCst);
     let (status, receipt) = send(
         "POST",
@@ -2388,6 +2421,48 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         },
         home_address: Some(source),
     };
+    // A competing MOVE can take the gate after selection. No candidate
+    // should reach the slow authorizer while that MOVE needs the actor.
+    let mut queued = Vec::new();
+    for _ in 0..6 {
+        let mut extra = request.clone();
+        extra.as_object_mut().unwrap().remove("source_proofs");
+        extra["request_id"] = json!(Uuid::new_v4());
+        let (_, proof) = send("POST", "/admin/move-batches/prepare", extra.clone()).await;
+        extra["source_proofs"] = proof["source_proofs"].clone();
+        let (_, batch) = send("POST", "/admin/move-batches", extra).await;
+        assert_eq!(batch["items"][0]["state"], "waiting_resource", "{batch}");
+        queued.push(batch["status_url"].as_str().unwrap().to_owned());
+    }
+    let competing = Uuid::new_v4();
+    catalog
+        .ordinary_move_fixture(namespace, &serial, competing, true)
+        .await;
+    assert!(
+        catalog
+            .arm_shared_export(route, claim, &jobs[0], Ok(&plan))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        matches!(catalog.shared_export_work(&serial,route,claim,domain).await.unwrap(),ExportWork::Waiting(ref ready) if ready.is_empty())
+    );
+    catalog
+        .ordinary_move_fixture(namespace, &serial, competing, false)
+        .await;
+    assert!(
+        matches!(catalog.shared_export_work(&serial,route,claim,domain).await.unwrap(),ExportWork::Waiting(ref ready) if ready.len()==7)
+    );
+    for url in queued {
+        let (_, cancelled) = send(
+            "POST",
+            &format!("{url}/cancel?management_domain={domain}"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
+    }
     // Cancel after the interlock is acquired, before the MOVE intent commits.
     let gate = catalog
         .arm_shared_export(route, claim, &jobs[0], Ok(&plan))

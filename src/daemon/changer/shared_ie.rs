@@ -26,6 +26,48 @@ async fn lock_authorization_failure(
     }
 }
 
+// Retry only the missing evidence. Never replace an acquired operation token.
+pub(super) fn cleanup_lock(
+    previous: IeLockState,
+    read: impl FnOnce() -> Result<IeLockState>,
+) -> Result<IeLockState> {
+    match previous {
+        IeLockState::Available | IeLockState::Locked(_) => Ok(previous),
+        _ => read(),
+    }
+}
+
+#[test]
+fn cleanup_rechecks_after_door_closes_but_preserves_acquired_token() {
+    use crate::scsi::transport::ScsiTransport;
+    let sim = crate::scsi::sim::SimLibrary::new(1, 2, 1);
+    let dev = sim.changer_as(1);
+    let mut robot = MediumChanger::new(&dev);
+    robot.load_address_map().unwrap();
+    let address = robot
+        .read_all_status()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.element_type == ElementType::ImportExport)
+        .unwrap()
+        .address;
+    let operation = Uuid::new_v4();
+    let read = || dev.ie_lock_state(address, operation);
+    sim.set_ie_station_open(true).unwrap();
+    let previous = read().unwrap();
+    assert_eq!(previous, IeLockState::Unavailable);
+    sim.set_ie_station_open(false).unwrap();
+    assert_eq!(
+        cleanup_lock(previous, read).unwrap(),
+        IeLockState::Available
+    );
+    let held = IeLockState::Locked([1; 24]);
+    assert_eq!(
+        cleanup_lock(held, || panic!("must keep token")).unwrap(),
+        held
+    );
+}
+
 fn filter_deferred<T>(
     jobs: &mut Vec<T>,
     deferred: &mut std::collections::BTreeSet<Uuid>,
@@ -291,28 +333,41 @@ impl Worker {
         reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
         match gate.phase {
             DispatchPhase::Locking if !gate.cancel_requested && gate.started_by(claim) => {
+                if let Some((id, lock, reason)) = active.stopped_export
+                    && id == operation
+                {
+                    let lock = lock
+                        .map(|state| {
+                            cleanup_lock(state, || device.ie_lock_state(target, operation))
+                        })
+                        .transpose()?;
+                    return self.stop_export(active, gate, lock, reason).await;
+                }
                 let config = self.shared_ie.as_ref().expect("shared I/E authorizer");
+                let mut lock = if gate.robot_only {
+                    None
+                } else {
+                    Some(device.ie_lock_state(target, operation)?)
+                };
                 if let Some(reason) = lock_authorization_failure(config, gate).await {
-                    return self.clean_shared_export(active, gate, reason).await;
+                    return self.stop_export(active, gate, lock, reason).await;
                 }
                 reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
-                if !gate.robot_only
-                    && !matches!(
-                        device.ie_lock_state(target, operation)?,
-                        IeLockState::Locked(_)
-                    )
-                {
-                    device.acquire_ie_lock(target, operation, claim.reservation())?;
+                if lock.is_some() && !matches!(lock, Some(IeLockState::Locked(_))) {
+                    lock = Some(IeLockState::Locked(device.acquire_ie_lock(
+                        target,
+                        operation,
+                        claim.reservation(),
+                    )?));
                 }
                 let before = capture()?;
                 if !before.confirms(&gate.binding, returning) {
                     return self
-                        .clean_shared_export(active, gate, CleanupReason::OriginalSourceChanged)
+                        .stop_export(active, gate, lock, CleanupReason::OriginalSourceChanged)
                         .await;
                 }
-                // Revocation while obtaining the interlock cannot result in a MOVE.
                 if let Some(reason) = lock_authorization_failure(config, gate).await {
-                    return self.clean_shared_export(active, gate, reason).await;
+                    return self.stop_export(active, gate, lock, reason).await;
                 }
                 let command = Uuid::new_v4();
                 match control
@@ -324,7 +379,7 @@ impl Worker {
                     Ok(false) => return Ok(()),
                     Err(error) if matches!(error.domain(), CatalogError::Incomplete) => {
                         return self
-                            .clean_shared_export(active, gate, CleanupReason::OriginalSourceChanged)
+                            .stop_export(active, gate, lock, CleanupReason::OriginalSourceChanged)
                             .await;
                     }
                     Err(error) => return Err(catalog(error)),
@@ -408,6 +463,25 @@ impl Worker {
                     .await?;
             }
         }
+        Ok(())
+    }
+
+    async fn stop_export(
+        &self,
+        active: &mut Active,
+        gate: &ExportDispatch,
+        lock: Option<IeLockState>,
+        reason: CleanupReason,
+    ) -> Result<()> {
+        // Use the acquisition token, never a new read between refusal and
+        // recording Cleaning. Only Cleaning may verify and release the lock.
+        active.stopped_export = Some((gate.name(), lock, reason));
+        self.control
+            .catalog
+            .begin_shared_export_cleanup(self.control.route, active.claim, gate, lock, reason, None)
+            .await
+            .map_err(catalog)?;
+        active.stopped_export = None;
         Ok(())
     }
 

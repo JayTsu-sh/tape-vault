@@ -204,6 +204,8 @@ struct LibState {
     ie_station_locked: bool,
     #[cfg(all(test, feature = "fdb"))]
     fail_locked_map: Option<u8>,
+    #[cfg(all(test, feature = "fdb"))]
+    fail_lock_status: bool,
     ie_lock_operation: Option<uuid::Uuid>,
     ie_lock_release: Option<(uuid::Uuid, [u8; 24])>,
     ie_station_revision: Option<u64>,
@@ -406,6 +408,18 @@ fn lock(m: &Mutex<LibState>) -> MutexGuard<'_, LibState> {
 
 impl SimLibrary {
     #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn managed_station_locked(&self) -> bool {
+        lock(&self.state).ie_lock_operation.is_some()
+    }
+
+    #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn fail_next_lock_status(&self) {
+        let mut state = lock(&self.state);
+        assert!(state.ie_station_locked);
+        state.fail_lock_status = true;
+    }
+
+    #[cfg(all(test, feature = "fdb"))]
     pub(crate) fn fail_second_locked_map_read(&self) {
         lock(&self.state).fail_locked_map = Some(1);
     }
@@ -476,6 +490,8 @@ impl SimLibrary {
                 ie_station_locked: false,
                 #[cfg(all(test, feature = "fdb"))]
                 fail_locked_map: None,
+                #[cfg(all(test, feature = "fdb"))]
+                fail_lock_status: false,
                 ie_lock_operation: None,
                 ie_lock_release: None,
                 ie_station_revision: Some(0),
@@ -982,6 +998,10 @@ impl ScsiTransport for SimTransport {
     ) -> Result<super::transport::IeLockState> {
         if !matches!(self.target, Target::Changer) {
             return Ok(super::transport::IeLockState::Unsupported);
+        }
+        #[cfg(all(test, feature = "fdb"))]
+        if std::mem::take(&mut lock(&self.lib).fail_lock_status) {
+            return Err(TapeError::NotReady("模拟读取站锁失败".into()));
         }
         Ok(lock(&self.lib).station_lock_state(address, operation))
     }

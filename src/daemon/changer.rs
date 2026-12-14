@@ -115,6 +115,18 @@ struct Active {
     moves: media_move::MoveProgress,
     shared_export_due: Instant,
     deferred_exports: std::collections::BTreeSet<uuid::Uuid>,
+    // A cancelled or failed FDB write cannot make this round retry a
+    // rejected authorization. Only the catalog may complete cleanup.
+    stopped_export: Option<(
+        uuid::Uuid,
+        Option<crate::scsi::transport::IeLockState>,
+        crate::managed_catalog::CleanupReason,
+    )>,
+    stopped_intake: Option<(
+        uuid::Uuid,
+        crate::scsi::transport::IeLockState,
+        crate::managed_catalog::CleanupReason,
+    )>,
     intake_retry: Instant,
     import_due: Instant,
     assign_due: Instant,
@@ -176,6 +188,8 @@ impl Worker {
             moves: media_move::MoveProgress::default(),
             shared_export_due: Instant::now(),
             deferred_exports: Default::default(),
+            stopped_export: None,
+            stopped_intake: None,
             intake_retry: Instant::now(),
             import_due: Instant::now(),
             assign_due: Instant::now(),

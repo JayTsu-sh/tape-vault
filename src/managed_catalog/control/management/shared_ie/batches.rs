@@ -1441,6 +1441,9 @@ pub(super) async fn project_inbound_phase(
         .position(|item| item.item_id == task.request.request_id)
         .ok_or(CatalogError::Corrupt("共享归槽任务缺少原批次项"))?;
     let result = &mut saved.items[pos];
+    if let Some(reason) = task.refusal {
+        result.reason = Some(reason.code().into());
+    }
     result.state = match task.phase {
         intake::IntakePhase::Locking => BatchItemState::Dispatching,
         intake::IntakePhase::Moving { .. } => BatchItemState::OutcomeUnconfirmed,

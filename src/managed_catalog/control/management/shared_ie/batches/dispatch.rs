@@ -60,16 +60,20 @@ pub(crate) enum DispatchPhase {
 pub(crate) enum CleanupReason {
     AuthorizationRevoked,
     AuthorizationUnavailable,
+    IssuanceRevoked,
+    IssuanceUnavailable,
     OriginalSourceChanged,
     OriginalOwnerChanged,
     NotIssued,
 }
 
 impl CleanupReason {
-    const fn code(self) -> &'static str {
+    pub(crate) const fn code(self) -> &'static str {
         match self {
             Self::AuthorizationRevoked => "authorization_revoked",
             Self::AuthorizationUnavailable => "authorization_unavailable",
+            Self::IssuanceUnavailable => "issuance_unavailable",
+            Self::IssuanceRevoked => "issuance_revoked",
             Self::OriginalSourceChanged => "source_proof_stale",
             Self::NotIssued => "move_not_issued",
             Self::OriginalOwnerChanged => "source_owner_changed",
@@ -339,6 +343,21 @@ async fn return_target(
     .await
 }
 
+// Distinguish a library-wide conflict from a busy tape or slot. Only the
+// latter allows trying another candidate before the existing owner runs.
+async fn library_available(tr: &Transaction, ns: Uuid, serial: &str) -> Result<bool> {
+    let result = async {
+        exclusion::require_available_at(tr, ns, serial).await?;
+        native_device::require_library_available(tr, ns, serial).await
+    }
+    .await;
+    match result {
+        Ok(()) => Ok(true),
+        Err(e) if matches!(e.domain(), CatalogError::PoolBusy) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 async fn source_still_valid(
     tr: &Transaction,
     ns: Uuid,
@@ -395,6 +414,8 @@ impl ManagedCatalog {
         let prefix = physical_key(serial, b'q', &[]);
         let page = read_page(&tr, &prefix, None, MAX_WAITING_ITEMS, false).await?;
         let mut jobs = Vec::new();
+        let available = page.items.is_empty() || library_available(&tr, ns, serial).await?;
+        let now = chrono::Utc::now().timestamp();
         for (key, raw) in page.items {
             let index: QueuedItem = serde_json::from_slice(&raw)
                 .map_err(|_| CatalogError::Corrupt("共享出库队列编码无效"))?;
@@ -413,6 +434,9 @@ impl ManagedCatalog {
                     .is_none_or(|order| queue_key(serial, order) != key)
             {
                 return Err(CatalogError::Corrupt("共享出库队列与原请求不符"));
+            }
+            if !available && batch.queue_deadline > now {
+                continue;
             }
             // Intake, drive jobs and returns never need a free export slot.
             if source.returning.is_none() && export_targets.is_none() {
@@ -507,8 +531,10 @@ impl ManagedCatalog {
                                 return Ok(None);
                             }
                         };
-                        exclusion::require_available_at(&tr, ns, serial).await?;
-                        native_device::require_library_available(&tr, ns, serial).await?;
+                        // Another operation can acquire the gate during authorization.
+                        if !library_available(&tr, ns, serial).await? {
+                            return Ok(None);
+                        }
                         let (scope, source, barcode) = fields(&saved, pos)?;
                         selected_pool::require_tape_available(&tr, ns, serial, barcode).await?;
                         if let Some(home) = moves::home_at(&tr, ns, serial, barcode).await?
@@ -820,11 +846,18 @@ impl ManagedCatalog {
                                 || record.binding.plan.barcode != plan.barcode
                                 || record.binding.plan.destination != plan.destination
                                 || record.binding.plan.map != plan.map
-                                || !record.matches_identity(verified, observation.source_identity)
                                 || !observation.confirms(&gate.binding, false)
                             {
                                 return Err(CatalogError::Incomplete);
                             }
+                            record
+                                .require_observed_identity(
+                                    &tr,
+                                    serial,
+                                    verified,
+                                    observation.source_identity,
+                                )
+                                .await?;
                             history::arrive(
                                 &tr,
                                 serial,
@@ -940,10 +973,17 @@ impl ManagedCatalog {
                             {
                                 return Err(CatalogError::Incomplete);
                             }
+                            let identity = if returning {
+                                observed.target_identity
+                            } else {
+                                observed.source_identity
+                            };
+                            record
+                                .require_observed_identity(&tr, serial, verified, identity)
+                                .await?;
                             if returning {
                                 if record.phase != (SharedExportPhase::Returning { command })
                                     || record.target_placement != observed.target_placement
-                                    || !record.matches_identity(verified, observed.target_identity)
                                 {
                                     return Err(CatalogError::Incomplete);
                                 }
@@ -954,7 +994,6 @@ impl ManagedCatalog {
                                 if record.binding != gate.binding
                                     || record.phase != (SharedExportPhase::Moving { command })
                                     || record.source_placement != observed.source_placement
-                                    || !record.matches_identity(verified, observed.source_identity)
                                     || record.station_continuity != observed.continuity
                                 {
                                     return Err(CatalogError::Incomplete);

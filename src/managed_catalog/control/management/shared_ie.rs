@@ -651,6 +651,30 @@ impl ExportRecord {
         }
     }
 
+    // A UUID first reported at settlement was absent from the command's
+    // identity check. Read its global freeze and both mappings with conflicts
+    // before changing the reservation, including on a proven non-submission.
+    async fn require_observed_identity(
+        &self,
+        tr: &Transaction,
+        serial: &str,
+        verified: Option<Uuid>,
+        observed: Option<Uuid>,
+    ) -> Result<()> {
+        if !self.matches_identity(verified, observed) {
+            return Err(CatalogError::Incomplete);
+        }
+        if let (None, None, Some(identity)) = (self.media_identity, verified, observed)
+            && (identity.is_nil()
+                || history::check_identity(tr, serial, &self.binding.plan.barcode, identity, false)
+                    .await?
+                    .is_some())
+        {
+            return Err(CatalogError::Incomplete);
+        }
+        Ok(())
+    }
+
     fn holds_source(&self) -> bool {
         matches!(
             self.phase,
@@ -799,11 +823,13 @@ pub(in crate::managed_catalog) async fn confirm_export_at(
     if command != completed_command
         || observed.continuity != record.station_continuity
         || observed.source_placement.is_some()
-        || !record.matches_identity(verified_identity, observed.target_identity)
         || !observed.confirms(binding, true)
     {
         return Err(CatalogError::Incomplete);
     }
+    record
+        .require_observed_identity(tr, serial, verified_identity, observed.target_identity)
+        .await?;
     // require_reservation read all three keys with conflicts in this transaction.
     tr.clear(&physical_key(
         serial,

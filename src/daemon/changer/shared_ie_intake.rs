@@ -1,7 +1,7 @@
 //! Move an explicitly claimed, verified historical deposit to its original home.
 use super::*;
 use crate::daemon::executor::operation_guard::Guard;
-use crate::managed_catalog::{IntakePhase, IntakeProof, SharedIeObservation};
+use crate::managed_catalog::{CleanupReason, IntakePhase, IntakeProof, SharedIeObservation};
 use crate::scsi::transport::IeLockState;
 use uuid::Uuid;
 
@@ -32,46 +32,88 @@ impl Worker {
         let operation = task.request.request_id;
         let _activity = permit.begin_device_activity(claim.round)?;
         reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
-        let lock = device.ie_lock_state(source, operation)?;
+        let stopped = active
+            .stopped_intake
+            .filter(|(id, _, _)| task.phase == IntakePhase::Locking && *id == operation);
+        let read = || device.ie_lock_state(source, operation);
+        let lock = match stopped {
+            Some((_, previous, _)) => shared_ie::cleanup_lock(previous, read)?,
+            None => read()?,
+        };
         match task.phase {
             IntakePhase::Locking => {
-                if task.cancel_requested
-                    || !task.started_by(claim)
-                    || !matches!(lock, IeLockState::Locked(_))
-                        && !config
-                            .authorize_media(task.action(), task.principal, &task.scope)
-                            .await?
-                {
+                if task.cancel_requested || !task.started_by(claim) {
                     control
                         .catalog
-                        .update_ie_intake(control.route, claim, &task, IntakeProof::Abandon(lock))
+                        .update_ie_intake(
+                            control.route,
+                            claim,
+                            &task,
+                            IntakeProof::Abandon(lock, None),
+                        )
                         .await
                         .map_err(catalog)?;
                     return Ok(true);
                 }
-                if !matches!(lock, IeLockState::Locked(_)) {
+                let locked = matches!(lock, IeLockState::Locked(_));
+                let observed = if locked && stopped.is_none() {
+                    Some(SharedIeObservation::capture(device, source, target)?)
+                } else {
+                    None
+                };
+                let mut refusal = stopped.map(|(_, _, reason)| reason);
+                if let Some(observed) = &observed {
+                    if !observed.confirms_intake(plan, false, !task.is_return())
+                        || device.ie_slot_generation(source) != Some(task.placement)
+                    {
+                        refusal = Some(CleanupReason::OriginalSourceChanged);
+                    } else {
+                        refusal = match config
+                            .verify_issuance(task.principal, task.issuance_scope())
+                            .await
+                        {
+                            Ok(true) => None,
+                            Ok(false) => Some(CleanupReason::IssuanceRevoked),
+                            Err(error) => {
+                                log::warn!("共享入库 {operation} 发行核验失败：{error}");
+                                Some(CleanupReason::IssuanceUnavailable)
+                            }
+                        };
+                    }
+                }
+                if refusal.is_none() {
+                    refusal = match config
+                        .authorize_media(task.action(), task.principal, &task.scope)
+                        .await
+                    {
+                        Ok(true) => None,
+                        Ok(false) => Some(CleanupReason::AuthorizationRevoked),
+                        Err(error) => {
+                            log::warn!("共享入库 {operation} 授权失败：{error}");
+                            Some(CleanupReason::AuthorizationUnavailable)
+                        }
+                    };
+                }
+                if let Some(reason) = refusal {
+                    active.stopped_intake = Some((operation, lock, reason));
+                    control
+                        .catalog
+                        .update_ie_intake(
+                            control.route,
+                            claim,
+                            &task,
+                            IntakeProof::Abandon(lock, Some(reason)),
+                        )
+                        .await
+                        .map_err(catalog)?;
+                    active.stopped_intake = None;
+                    return Ok(true);
+                }
+                let Some(observed) = observed else {
                     reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
                     device.acquire_ie_lock(source, operation, claim.reservation())?;
                     return Ok(true);
-                }
-                let observed = SharedIeObservation::capture(device, source, target)?;
-                if !observed.confirms_intake(plan, false, !task.is_return())
-                    || device.ie_slot_generation(source) != Some(task.placement)
-                    || !config
-                        .verify_issuance(task.principal, task.issuance_scope())
-                        .await?
-                    || !config
-                        .authorize_media(task.action(), task.principal, &task.scope)
-                        .await?
-                {
-                    let lock = device.ie_lock_state(source, operation)?;
-                    control
-                        .catalog
-                        .update_ie_intake(control.route, claim, &task, IntakeProof::Abandon(lock))
-                        .await
-                        .map_err(catalog)?;
-                    return Ok(true);
-                }
+                };
                 let command = Uuid::new_v4();
                 match control
                     .catalog
@@ -86,17 +128,22 @@ impl Worker {
                             CatalogError::Incomplete | CatalogError::Invalid(_)
                         ) =>
                     {
-                        let lock = device.ie_lock_state(source, operation)?;
+                        active.stopped_intake =
+                            Some((operation, lock, CleanupReason::OriginalSourceChanged));
                         control
                             .catalog
                             .update_ie_intake(
                                 control.route,
                                 claim,
                                 &task,
-                                IntakeProof::Abandon(lock),
+                                IntakeProof::Abandon(
+                                    lock,
+                                    Some(CleanupReason::OriginalSourceChanged),
+                                ),
                             )
                             .await
                             .map_err(catalog)?;
+                        active.stopped_intake = None;
                         return Ok(true);
                     }
                     Err(error) => return Err(catalog(error)),
