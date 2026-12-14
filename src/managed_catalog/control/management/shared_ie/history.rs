@@ -11,6 +11,58 @@ fn identity_key(identity: Uuid) -> Vec<u8> {
 
 #[cfg(test)]
 impl ManagedCatalog {
+    pub(crate) async fn mounted_home_fixture(
+        &self,
+        ns: Uuid,
+        serial: &str,
+        barcode: &str,
+        volume: Uuid,
+        bind: bool,
+    ) -> ElementAddressMap {
+        use crate::managed_catalog::drive_ownership::{self, Phase};
+        let tr = self.db.create_trx().unwrap();
+        let sim = crate::scsi::sim::SimLibrary::new(1, 4, 1);
+        let device = sim.changer();
+        let map = crate::changer::commands::MediumChanger::new(&device)
+            .load_address_map()
+            .unwrap()
+            .clone();
+        if bind {
+            save(
+                &tr,
+                serial,
+                MediaHistory {
+                    namespace: ns,
+                    logical_library: None,
+                    barcode: barcode.into(),
+                    home: map.storage_start,
+                    map: map.clone(),
+                    first_export: Uuid::new_v4(),
+                    outside: false,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        drive_ownership::store(
+            &tr,
+            &drive_ownership::owner_key(ns, serial, "SIMDRV0000"),
+            drive_ownership::Record {
+                claim: DeviceClaim {
+                    node: 1,
+                    round: 100,
+                },
+                phase: Phase::Reading { volume },
+                densities: 0,
+                write_densities: 0,
+                write_after_unix_ms: None,
+            },
+        )
+        .unwrap();
+        tr.commit().await.unwrap();
+        map
+    }
+
     pub(crate) async fn unbound_mount_fixture(&self, serial: &str, label: &str, id: Uuid) {
         let tr = self.db.create_trx().unwrap();
         check_identity(&tr, serial, label, id, false).await.unwrap();
@@ -503,6 +555,46 @@ pub(in crate::managed_catalog) async fn uses_library_at(
         .get(&library_key(serial, logical), false)
         .await?
         .is_some())
+}
+
+// All available FDB records must describe the same mounted cartridge,
+// reserved home and geometry. A drive's source hint is not a reservation.
+pub(in crate::managed_catalog::control) async fn mounted_home(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+    logical: Option<Uuid>,
+    map: &ElementAddressMap,
+    assignment: Option<&crate::managed_catalog::control::TapeAssignment>,
+) -> Result<Option<u16>> {
+    let shared = match verified_home(tr, ns, serial, barcode, logical).await {
+        Ok(home) => home,
+        Err(error) if matches!(error.domain(), CatalogError::Invalid(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let original = moves::home_at(tr, ns, serial, barcode).await?;
+    let native = ManagedCatalog::native_device_home_at(tr, ns, serial, barcode, assignment).await?;
+    let Some(home) = shared
+        .as_ref()
+        .map(|(address, _)| *address)
+        .or_else(|| original.as_ref().and_then(|p| p.home_address))
+        .or(native)
+    else {
+        return Ok(None);
+    };
+    if shared.as_ref().is_some_and(|(_, saved)| saved != map)
+        || original
+            .as_ref()
+            .is_some_and(|p| p.home_address != Some(home) || &p.map != map)
+        || native.is_some_and(|address| address != home)
+        || home
+            .checked_sub(map.storage_start)
+            .is_none_or(|slot| slot >= map.storage_count)
+    {
+        return Ok(None);
+    }
+    Ok(Some(home))
 }
 
 pub(super) async fn verified_home(

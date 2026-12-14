@@ -381,7 +381,7 @@ impl ManagedCatalog {
         drive: &str,
         at: u16,
         barcode: &str,
-        home: u16,
+        map: &crate::changer::element::ElementAddressMap,
     ) -> Result<Option<TapeImportEvictionPlan>> {
         let tr = self.db.create_trx()?;
         let state = state(&tr, import, round).await?;
@@ -400,7 +400,22 @@ impl ManagedCatalog {
         let Some(placement) = verified_placement(&tr, volume).await? else {
             return Ok(None);
         };
+        let assignment = ManagedCatalog::verified_assignment(&tr, serial, barcode).await?;
+        let Some(home) = management::shared_ie::history::mounted_home(
+            &tr,
+            ns,
+            serial,
+            barcode,
+            import.request().logical_library(),
+            map,
+            assignment.as_ref(),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
         let plan = TapeImportEvictionPlan {
+            map: map.clone(),
             drive_serial: drive.into(),
             source: at,
             barcode: barcode.into(),
@@ -418,14 +433,25 @@ impl ManagedCatalog {
         {
             return Ok(None);
         }
-        match logical_libraries::require_mechanical_locations(
-            &tr,
-            ns,
-            serial,
-            import.request(),
-            &[&locations[0]],
-            Some(home),
-        )
+        match async {
+            logical_libraries::recheck_eviction(
+                &tr,
+                serial,
+                import.request(),
+                &locations[0],
+                &plan.barcode,
+                plan.home,
+            )
+            .await?;
+            logical_libraries::require_plan_capacity(
+                &tr,
+                serial,
+                import.request(),
+                &[&locations[0]],
+                Some(home),
+            )
+            .await
+        }
         .await
         {
             Err(error)

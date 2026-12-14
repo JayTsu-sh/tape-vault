@@ -418,18 +418,47 @@ pub(super) async fn recheck_mechanical_locations(
     locations: &[&management::moves::MoveLocation],
     home: Option<u16>,
 ) -> Result<()> {
+    check_locations_for(tr, ns, serial, request, locations, home, None).await
+}
+
+pub(super) async fn recheck_eviction(
+    tr: &Transaction,
+    serial: &str,
+    request: &ManagementRequest,
+    drive: &management::moves::MoveLocation,
+    barcode: &str,
+    home: u16,
+) -> Result<()> {
+    let ns = request.namespace();
+    check_locations_for(tr, ns, serial, request, &[drive], Some(home), Some(barcode)).await
+}
+
+async fn check_locations_for(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    request: &ManagementRequest,
+    locations: &[&management::moves::MoveLocation],
+    home: Option<u16>,
+    victim: Option<&str>,
+) -> Result<()> {
     use management::moves::MoveLocationKind;
     mechanical_resources_at(tr, ns, serial, request).await?;
     let expected = request.logical_library();
     let prefix = at(ns, serial, b'r');
     let mut keys = Vec::with_capacity(locations.len() + 1);
-    let own = selected_pool::original_tape_at(tr, request).await?;
+    // The original pool reservation belongs to the incoming cartridge only.
+    let own = if victim.is_none() {
+        selected_pool::original_tape_at(tr, request).await?
+    } else {
+        None
+    };
     let own_pool = own.and_then(|_| {
         request.value()["change"]["pool"]
             .as_str()
             .and_then(|id| Uuid::parse_str(id).ok())
     });
-    let barcode = request.value()["change"]["barcode"].as_str();
+    let barcode = victim.or_else(|| request.value()["change"]["barcode"].as_str());
     if let Some(home) = home {
         tokio::try_join!(
             management::shared_ie::require_unreserved_storage_at(tr, serial, home),

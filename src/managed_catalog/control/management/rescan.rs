@@ -157,7 +157,7 @@ pub(in crate::managed_catalog) async fn queued_changer_task_at(
             // Preserve ordinary MOVE order. At the first batch child, pick
             // the earliest eligible child, or continue to a non-batch MOVE.
             if kind == "media-move"
-                && shared_ie::is_drive_return(tr, serial, epoch, operation).await?
+                && shared_ie::is_drive_return(tr, ns, serial, epoch, operation).await?
             {
                 if !skipped_children {
                     if let Some(child) = shared_ie::queued_child_at(tr, ns, serial).await? {
@@ -193,8 +193,14 @@ impl ManagedCatalog {
                         if !routing::drive_mode_at(&tr, serial).await? {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        require_ordinary_task(&tr, serial, request.epoch(), request.operation())
-                            .await?;
+                        require_ordinary_task(
+                            &tr,
+                            ns,
+                            serial,
+                            request.epoch(),
+                            request.operation(),
+                        )
+                        .await?;
                         if let Some(saved) =
                             read_task_at(&tr, ns, serial, request.epoch(), request.operation())
                                 .await?
@@ -238,7 +244,7 @@ impl ManagedCatalog {
                         if !routing::drive_mode_at(&tr, serial).await? {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        require_ordinary_task(&tr, serial, epoch, operation).await?;
+                        require_ordinary_task(&tr, ns, serial, epoch, operation).await?;
                         let (request, task) =
                             task_for_identity(&tr, serial, ns, epoch, operation).await?;
                         let kind = request.value()["change"]["kind"].as_str();

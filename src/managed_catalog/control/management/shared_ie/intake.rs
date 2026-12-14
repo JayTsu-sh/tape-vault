@@ -56,7 +56,7 @@ pub(crate) struct IntakeTask {
     pub(super) assignment: Option<Value>,
     first_intake: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    media_identity: Option<Uuid>,
+    pub(super) media_identity: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     history_revision: Option<Uuid>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -790,6 +790,13 @@ impl ManagedCatalog {
         Ok(Some(task))
     }
 
+    pub(crate) async fn intake_deadline_passed(&self, task: &IntakeTask) -> Result<bool> {
+        if task.batch.is_none() {
+            return Ok(false);
+        }
+        batches::inbound_expired(&self.db.create_trx()?, task).await
+    }
+
     pub(crate) async fn begin_ie_intake_move(
         &self,
         route: ActiveLibraryRoute,
@@ -813,6 +820,31 @@ impl ManagedCatalog {
                         {
                             return Ok(false);
                         }
+                        let lock = observation.continuity.ok_or(CatalogError::Incomplete)?;
+                        let expire = || async {
+                            let mut next = task.clone();
+                            next.refusal = Some(CleanupReason::QueueDeadlineExceeded);
+                            next.phase = IntakePhase::Unlocking {
+                                lock,
+                                arrived: false,
+                            };
+                            save(&tr, &next)?;
+                            batches::project_inbound_phase(&tr, &next).await?;
+                            Ok(false)
+                        };
+                        if batches::inbound_expired(&tr, task).await? {
+                            return expire().await;
+                        }
+                        if task.batch.is_some()
+                            && library_observations::source_evidence_missing(
+                                Some(task.placement),
+                                task.media_identity,
+                                observation.target_placement,
+                                observation.target_identity,
+                            )
+                        {
+                            return Ok(false);
+                        }
                         if command.is_nil()
                             || !observation.confirms_intake(&task.plan, false, !task.is_return())
                             || observation.target_placement != Some(task.placement)
@@ -820,6 +852,20 @@ impl ManagedCatalog {
                             || task.media_identity.is_none()
                         {
                             return Err(CatalogError::Incomplete);
+                        }
+                        if task.batch.is_some()
+                            && library_observations::waiting_for_source_sample(
+                                &tr,
+                                ns,
+                                serial,
+                                &task.plan.barcode,
+                                task.plan.source.address,
+                                Some(task.placement),
+                                task.media_identity,
+                            )
+                            .await?
+                        {
+                            return Err(CatalogError::PoolBusy);
                         }
                         let current = plan(
                             &tr,
@@ -834,11 +880,11 @@ impl ManagedCatalog {
                         if !task.same_bound_path(&current) {
                             return Err(CatalogError::Incomplete);
                         }
+                        if batches::inbound_expired(&tr, task).await? {
+                            return expire().await;
+                        }
                         let mut next = task.clone();
-                        next.phase = IntakePhase::Moving {
-                            command,
-                            lock: observation.continuity.ok_or(CatalogError::Incomplete)?,
-                        };
+                        next.phase = IntakePhase::Moving { command, lock };
                         library_observations::invalidate_element_placements(&tr, ns, serial);
                         save(&tr, &next)?;
                         batches::project_inbound_phase(&tr, &next).await?;
@@ -909,7 +955,13 @@ impl ManagedCatalog {
                         let mut next = task.clone();
                         next.phase = match (task.phase, proof) {
                             (IntakePhase::Locking, IntakeProof::Abandon(state, reason)) => {
-                                next.refusal = reason;
+                                next.refusal = if !task.cancel_requested
+                                    && batches::inbound_expired(&tr, task).await?
+                                {
+                                    Some(CleanupReason::QueueDeadlineExceeded)
+                                } else {
+                                    reason
+                                };
                                 match state {
                                     IeLockState::Available => IntakePhase::Refused,
                                     IeLockState::Locked(lock) => IntakePhase::Unlocking {

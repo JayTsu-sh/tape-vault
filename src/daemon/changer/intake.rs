@@ -84,6 +84,14 @@ impl Worker {
                 .map_err(super::catalog)?
         };
         snapshot.robot()?;
+        if progress
+            .plan
+            .eviction
+            .as_ref()
+            .is_some_and(|victim| victim.map != snapshot.map)
+        {
+            return Err(unavailable("导入原退带计划的地址图已变化，保留原计划"));
+        }
         if let Some(victim) = &progress.plan.eviction
             && matches!(
                 progress.phase,
@@ -171,6 +179,9 @@ impl Worker {
             return Ok(true);
         };
         let fresh = self.capture_inventory(active, permit)?;
+        if fresh.map != snapshot.map {
+            return Err(unavailable("导入发令前地址图已变化，保留原计划"));
+        }
         if import_at_drive(&fresh, import.barcode(), &progress.plan)? {
             return catalog
                 .confirm_tape_import_moved(&import, claim.round)
@@ -178,8 +189,7 @@ impl Worker {
                 .map_err(super::catalog)
                 .map(|()| true);
         }
-        if fresh.map != snapshot.map || !import_at_source(&fresh, import.barcode(), &progress.plan)?
-        {
+        if !import_at_source(&fresh, import.barcode(), &progress.plan)? {
             return Err(unavailable("导入发令前原位置或 map 已变化，保留原计划"));
         }
         let checked = super::super::executor::operation_guard::Guard::new(&active.device, || {
@@ -326,34 +336,22 @@ impl Worker {
             else {
                 continue;
             };
-            let homes = drive
-                .source_address
-                .into_iter()
-                .filter(|home| snapshot.at(*home).is_ok_and(open_slot))
-                .chain(
-                    snapshot
-                        .rows
-                        .iter()
-                        .filter(|row| open_slot(row) && Some(row.address) != drive.source_address)
-                        .map(|row| row.address),
-                );
-            for home in homes {
-                let candidate = catalog
-                    .native_intake_eviction_candidate(
-                        import,
-                        round,
-                        serial,
-                        drive.address,
-                        barcode,
-                        home,
-                    )
-                    .await
-                    .map_err(super::catalog)?;
-                if let Some(victim) =
-                    candidate.filter(|victim| !limit_reached || victim.pool == pool.id)
-                {
-                    return Ok(Some(plan(empty.unwrap_or(drive), Some(victim))));
-                }
+            let candidate = catalog
+                .native_intake_eviction_candidate(
+                    import,
+                    round,
+                    serial,
+                    drive.address,
+                    barcode,
+                    &snapshot.map,
+                )
+                .await
+                .map_err(super::catalog)?;
+            if let Some(victim) = candidate.filter(|victim| {
+                (!limit_reached || victim.pool == pool.id)
+                    && snapshot.at(victim.home).is_ok_and(open_slot)
+            }) {
+                return Ok(Some(plan(empty.unwrap_or(drive), Some(victim))));
             }
         }
         Ok(None)
@@ -361,6 +359,9 @@ impl Worker {
 }
 
 fn eviction_at_home(snapshot: &Snapshot, plan: &TapeImportEvictionPlan) -> Result<bool> {
+    if snapshot.map != plan.map {
+        return Ok(false);
+    }
     let drive = snapshot.at(plan.source)?;
     let home = snapshot.at(plan.home)?;
     Ok(drive.element_type == ElementType::DataTransfer
@@ -375,6 +376,9 @@ fn eviction_at_home(snapshot: &Snapshot, plan: &TapeImportEvictionPlan) -> Resul
 }
 
 fn eviction_at_drive(snapshot: &Snapshot, plan: &TapeImportEvictionPlan) -> Result<bool> {
+    if snapshot.map != plan.map {
+        return Ok(false);
+    }
     let drive = snapshot.at(plan.source)?;
     let home = snapshot.at(plan.home)?;
     Ok(drive.element_type == ElementType::DataTransfer

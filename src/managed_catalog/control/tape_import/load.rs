@@ -17,6 +17,7 @@ pub struct TapeImportLoadPlan {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TapeImportEvictionPlan {
+    pub map: crate::changer::element::ElementAddressMap,
     pub drive_serial: String,
     pub source: u16,
     pub barcode: String,
@@ -104,7 +105,7 @@ fn validate_plan(plan: &TapeImportLoadPlan) -> Result<()> {
     }
     Ok(())
 }
-async fn require_plan_scope(
+pub(super) async fn require_plan_scope(
     tr: &Transaction,
     import: &TapeImport,
     plan: &TapeImportLoadPlan,
@@ -143,13 +144,28 @@ async fn require_plan_scope(
             kind: MoveLocationKind::Drive,
             drive_serial: Some(eviction.drive_serial.clone()),
         };
-        logical_libraries::recheck_mechanical_locations(
+        let assignment = ManagedCatalog::verified_assignment(tr, serial, &eviction.barcode).await?;
+        if management::shared_ie::history::mounted_home(
             tr,
             ns,
             serial,
+            &eviction.barcode,
+            expected,
+            &eviction.map,
+            assignment.as_ref(),
+        )
+        .await?
+            != Some(eviction.home)
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        logical_libraries::recheck_eviction(
+            tr,
+            serial,
             request,
-            &[&victim],
-            Some(eviction.home),
+            &victim,
+            &eviction.barcode,
+            eviction.home,
         )
         .await?;
     }

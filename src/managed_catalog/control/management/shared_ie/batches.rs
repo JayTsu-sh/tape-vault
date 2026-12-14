@@ -114,6 +114,31 @@ struct PreparedBatch {
 
 #[cfg(test)]
 impl ManagedCatalog {
+    // One handed-off child and one ordinary waiter are already queued.
+    // The synthetic admissions are confined to this uncommitted transaction.
+    pub(crate) async fn assert_shared_wait_limit(
+        &self,
+        serial: &str,
+        domain: Uuid,
+        principal: Uuid,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        for n in 3..=101 {
+            let item = QueuedItem {
+                domain,
+                principal,
+                batch: Uuid::new_v4(),
+                item: Uuid::new_v4(),
+            };
+            let result = queue_item(&tr, serial, &item, None).await.unwrap();
+            if n <= 100 {
+                assert!(result.state == BatchItemState::WaitingResource);
+            } else {
+                assert_eq!(result.reason.as_deref(), Some("waiting_queue_full"));
+            }
+        }
+    }
+
     pub(crate) async fn assert_interrupted_unload(&self, ns: Uuid, serial: &str) {
         let task = self.interrupted_unload_fixture(ns, serial).await;
         let mut item = json!({});
@@ -1079,6 +1104,20 @@ fn project_drive_return(item: &mut Value, task: &Value) {
 }
 
 impl AcceptedBatch {
+    fn wait_reason(
+        &mut self,
+        tr: &Transaction,
+        key: &[u8],
+        pos: usize,
+        reason: &str,
+    ) -> Result<()> {
+        if self.items[pos].reason.as_deref() != Some(reason) {
+            self.items[pos].reason = Some(reason.into());
+            write(tr, key, self)?;
+        }
+        Ok(())
+    }
+
     async fn receipt(&self, tr: &Transaction, selected: Option<Uuid>) -> Result<Value> {
         let prepared = &self.prepared;
         let batch = batch_name(prepared.batch_id);
@@ -1097,6 +1136,12 @@ impl AcceptedBatch {
             let mut item =
                 json!({"item_id":original.item_id,"barcode":barcode,"state":result.state});
             original.resolution.add_pool_to(&mut item);
+            if original.resolution.source.is_some()
+                || original.resolution.inbound.is_some()
+                || original.resolution.drive.is_some()
+            {
+                item["queue_deadline"] = json!(self.queue_deadline);
+            }
             if let Some(reason) = &result.reason {
                 item["reason"] = json!(reason);
             }
@@ -1106,7 +1151,6 @@ impl AcceptedBatch {
                 if let Some((id, _)) = source.returning {
                     item["handoff_generation"] = json!(id);
                 }
-                item["queue_deadline"] = json!(self.queue_deadline);
             }
             if let Some(task) = &original.resolution.inbound {
                 item["scope"] = json!(original.resolution.scope);
@@ -1133,13 +1177,14 @@ impl AcceptedBatch {
                     .ok_or(CatalogError::Corrupt("驱动器归槽缺少原授权范围"))?;
                 item["scope"] = json!(scope);
                 item["source"] = json!(path.plan.source.address);
-                item["queue_deadline"] = json!(self.queue_deadline);
                 if result.state == BatchItemState::Dispatching
-                    && let Some((task, reason)) =
+                    && let Some((task, binding)) =
                         drive_return::receipt(tr, &scope.library_serial, path, original.item_id)
                             .await?
                 {
-                    if let Some(reason) = reason {
+                    if task["status"] == "queued"
+                        && let Some(reason) = binding.wait_reason(tr, &scope.library_serial).await?
+                    {
                         item["reason"] = json!(reason);
                         item["state"] = json!(BatchItemState::WaitingResource);
                     } else {
@@ -1707,6 +1752,16 @@ async fn inbound_still_bound(
     }
 }
 
+pub(super) async fn inbound_expired(tr: &Transaction, task: &intake::IntakeTask) -> Result<bool> {
+    let Some(batch) = task.batch else {
+        return Ok(false);
+    };
+    let saved = read::<AcceptedBatch>(tr, &accepted_key(task.domain, task.principal, batch))
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    Ok(chrono::Utc::now().timestamp() >= saved.queue_deadline)
+}
+
 pub(super) async fn project_inbound_phase(
     tr: &Transaction,
     task: &intake::IntakeTask,
@@ -1752,6 +1807,16 @@ pub(super) async fn project_inbound_phase(
 }
 
 impl ManagedCatalog {
+    #[cfg(test)]
+    pub(crate) async fn expire_batch_fixture(&self, domain: Uuid, principal: Uuid, batch: Uuid) {
+        let tr = self.db.create_trx().unwrap();
+        let key = accepted_key(domain, principal, batch);
+        let mut saved = read::<AcceptedBatch>(&tr, &key).await.unwrap().unwrap();
+        saved.queue_deadline = 1;
+        write(&tr, &key, &saved).unwrap();
+        tr.commit().await.unwrap();
+    }
+
     // No admission or gate transfer here. A stuck device command must not
     // extend a waiting claim or cause a queued return to start.
     pub(crate) async fn expire_ie_waiters(
@@ -1797,10 +1862,9 @@ impl ManagedCatalog {
                                 continue;
                             }
                             let item = &mut batch.items[pos];
-                            if item.state != BatchItemState::WaitingResource
-                                || item
-                                    .queue_order
-                                    .is_none_or(|n| queue_key(serial, n) != queue)
+                            if item
+                                .queue_order
+                                .is_none_or(|n| queue_key(serial, n) != queue)
                                 || batch.prepared.items[pos]
                                     .resolution
                                     .scope
@@ -1810,6 +1874,20 @@ impl ManagedCatalog {
                                 return Err(CatalogError::Corrupt("过期队列与原任务不符"));
                             }
                             require_management_domain(&tr, idx.domain).await?;
+                            if item.state == BatchItemState::Dispatching {
+                                let path = batch.prepared.items[pos]
+                                    .resolution
+                                    .drive
+                                    .as_ref()
+                                    .ok_or(CatalogError::Corrupt("过期归槽缺少原驱动器路径"))?;
+                                if !drive_return::cancel(&tr, serial, path, idx.item).await? {
+                                    return Err(CatalogError::Corrupt(
+                                        "过期归槽子任务不在等待队列",
+                                    ));
+                                }
+                            } else if item.state != BatchItemState::WaitingResource {
+                                return Err(CatalogError::Corrupt("过期队列与原任务状态不符"));
+                            }
                             *item = BatchItemResult::reject("queue_deadline_exceeded");
                             write(&tr, &key, &batch)?;
                             tr.clear(&queue);
@@ -1872,6 +1950,20 @@ impl ManagedCatalog {
                         }
                         let expired = chrono::Utc::now().timestamp() >= saved.queue_deadline;
                         if !expired {
+                            if library_observations::waiting_for_source_sample(
+                                &tr,
+                                ns,
+                                serial,
+                                &task.plan.barcode,
+                                task.plan.source.address,
+                                Some(task.placement),
+                                task.media_identity,
+                            )
+                            .await?
+                            {
+                                saved.wait_reason(&tr, &key, pos, "source_unavailable")?;
+                                return Ok(None);
+                            }
                             match inbound_still_bound(&tr, ns, task).await {
                                 Ok(true) => (),
                                 Ok(false) => {
@@ -1932,11 +2024,7 @@ impl ManagedCatalog {
                             )
                             .await?
                             else {
-                                if saved.items[pos].reason.as_deref() != Some("storage_unavailable")
-                                {
-                                    saved.items[pos].reason = Some("storage_unavailable".into());
-                                    write(&tr, &key, &saved)?;
-                                }
+                                saved.wait_reason(&tr, &key, pos, "storage_unavailable")?;
                                 return Ok(None);
                             };
                             task.plan.destination.address = target;

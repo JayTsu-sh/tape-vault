@@ -64,6 +64,8 @@ pub(crate) struct DoorTask {
     pub(crate) inspect_anomaly: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) pickup_identity: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pickup_revision: Option<Uuid>,
     pub(crate) target_generation: Option<[u8; 24]>,
     pub(crate) phase: DoorPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,6 +87,22 @@ pub(crate) enum DoorDecision {
 }
 
 impl DoorTask {
+    async fn pickup_current(&self, tr: &Transaction) -> Result<bool> {
+        if self.request.export.is_none() {
+            return Ok(true);
+        }
+        let Some((identity, barcode)) = self.pickup_identity.zip(self.barcode.as_deref()) else {
+            return Ok(false);
+        };
+        match history::check_identity(tr, &self.scope.library_serial, barcode, identity, false)
+            .await
+        {
+            Ok(revision) => Ok(revision == self.pickup_revision),
+            Err(error) if matches!(error.domain(), CatalogError::Invalid(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn permits_inspection(&self, generation: Option<[u8; 24]>) -> bool {
         self.previous_inspection
             .as_ref()
@@ -418,6 +436,7 @@ async fn plan(
                 inspect_anomaly: true,
                 previous_inspection,
                 pickup_identity: None,
+                pickup_revision: None,
                 target_generation: None,
                 phase: DoorPhase::Pending,
                 issue_revision: None,
@@ -495,6 +514,12 @@ async fn plan(
         }
         (selected.ok_or(CatalogError::PoolBusy)?, None, None, None)
     };
+    let pickup_revision = match pickup_identity.zip(barcode.as_deref()) {
+        Some((identity, label)) => {
+            history::check_identity(tr, serial, label, identity, false).await?
+        }
+        None => None,
+    };
     let scope = DoorScope {
         library_serial: serial.to_owned(),
         lock_domain: "physical_station".into(),
@@ -515,6 +540,7 @@ async fn plan(
         previous_inspection,
         target_generation,
         pickup_identity,
+        pickup_revision,
         phase: DoorPhase::Pending,
         issue_revision: None,
         conflicting_removal_identity: None,
@@ -801,7 +827,8 @@ impl ManagedCatalog {
                             return Ok(false);
                         }
                         let mut next = task.clone();
-                        let approved = decision == DoorDecision::Approved;
+                        let approved =
+                            decision == DoorDecision::Approved && task.pickup_current(&tr).await?;
                         if approved {
                             handoff::drive::require_admitting(&tr, ns, serial).await?;
                             if !task.started_by(claim) {
@@ -980,9 +1007,11 @@ impl ManagedCatalog {
                         let target = placement.map(|p| {
                             (p, current.and_then(|row| row["barcode"].as_str()), identity)
                         });
+                        let pickup_current = task.pickup_current(&tr).await?;
                         next.result = Some(
                             match cycle.changes.as_slice() {
                                 [] if cycle.evidence_complete
+                                    && pickup_current
                                     && (task.request.export.is_none()
                                         || task.pickup_identity.is_some_and(|expected| {
                                             identity == Some(expected)
@@ -1034,6 +1063,7 @@ impl ManagedCatalog {
                                         }
                                         require_reservation(&tr, serial, &record.binding).await?;
                                         if placement.is_some()
+                                            && pickup_current
                                             && record.media_identity.is_some_and(|id| {
                                                 !id.is_nil() && change.media_identity == Some(id)
                                             })
@@ -1313,6 +1343,14 @@ impl ManagedCatalog {
                             {
                                 return Err(CatalogError::Invalid("取空的实物与原出库交接不符"));
                             }
+                            history::check_identity(
+                                &tr,
+                                serial,
+                                &export.binding.plan.barcode,
+                                proof.media_identity,
+                                false,
+                            )
+                            .await?;
                             require_reservation(&tr, serial, &export.binding).await?;
                             for key in export.held_keys(serial) {
                                 tr.clear(&key);
@@ -1513,6 +1551,14 @@ impl ManagedCatalog {
                         }) {
                             return Err(CatalogError::Invalid("当前盘点未证明原交接实物"));
                         }
+                        history::check_identity(
+                            &tr,
+                            serial,
+                            &export.binding.plan.barcode,
+                            export.media_identity.ok_or(CatalogError::Incomplete)?,
+                            false,
+                        )
+                        .await?;
                         export.phase = SharedExportPhase::AwaitingPickup { command };
                         save_export(&tr, serial, &export)?;
                         tr.clear(&key);

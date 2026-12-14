@@ -455,10 +455,17 @@ impl ManagedCatalog {
                     .scope
                     .as_ref()
                     .is_none_or(|scope| scope.library_serial != serial)
-                || batch.items[pos].state != BatchItemState::WaitingResource
                 || queue_key(serial, order) != key
             {
                 return Err(CatalogError::Corrupt("共享 MOVE 队列与原请求不符"));
+            }
+            if resolution.drive.is_some() && batch.items[pos].state == BatchItemState::Dispatching {
+                // The ordinary MOVE actor owns scheduling, but admission and
+                // expiry still count this child until gate acquisition.
+                continue;
+            }
+            if batch.items[pos].state != BatchItemState::WaitingResource {
+                return Err(CatalogError::Corrupt("共享 MOVE 队列状态与原请求不符"));
             }
             if !available && batch.queue_deadline > now {
                 continue;
@@ -541,6 +548,15 @@ impl ManagedCatalog {
                         if saved.items[pos].state != BatchItemState::WaitingResource {
                             return Ok(None);
                         }
+                        let order = saved.items[pos]
+                            .queue_order
+                            .ok_or(CatalogError::Corrupt("共享出库项目缺少排队顺序"))?;
+                        let queued_key = queue_key(serial, order);
+                        if read::<QueuedItem>(&tr, &queued_key).await?.as_ref()
+                            != Some(&queued.index)
+                        {
+                            return Err(CatalogError::Corrupt("共享出库项目缺少原队列记录"));
+                        }
                         let reason = if chrono::Utc::now().timestamp() >= saved.queue_deadline {
                             Some("queue_deadline_exceeded")
                         } else if library_observations::waiting_for_source_sample(
@@ -554,21 +570,13 @@ impl ManagedCatalog {
                         )
                         .await?
                         {
+                            saved.wait_reason(&tr, &key, pos, "source_unavailable")?;
                             return Ok(None);
                         } else if !source_still_valid(&tr, ns, serial, &saved, pos).await? {
                             Some("source_proof_stale")
                         } else {
                             None
                         };
-                        let order = saved.items[pos]
-                            .queue_order
-                            .ok_or(CatalogError::Corrupt("共享出库项目缺少排队顺序"))?;
-                        let queued_key = queue_key(serial, order);
-                        if read::<QueuedItem>(&tr, &queued_key).await?.as_ref()
-                            != Some(&queued.index)
-                        {
-                            return Err(CatalogError::Corrupt("共享出库项目缺少原队列记录"));
-                        }
                         if let Some(reason) = reason {
                             tr.clear(&queued_key);
                             saved.items[pos] = BatchItemResult::reject(reason);
@@ -578,10 +586,7 @@ impl ManagedCatalog {
                         let plan = match plan {
                             Ok(plan) => plan,
                             Err(reason) => {
-                                if saved.items[pos].reason.as_deref() != Some(reason) {
-                                    saved.items[pos].reason = Some(reason.into());
-                                    write(&tr, &key, &saved)?;
-                                }
+                                saved.wait_reason(&tr, &key, pos, reason)?;
                                 return Ok(None);
                             }
                         };

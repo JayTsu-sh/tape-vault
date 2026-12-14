@@ -107,14 +107,7 @@ impl Worker {
             && job.execution.is_none()
         {
             if binding.queue_expired() {
-                self.note_move_failure(
-                    active,
-                    request,
-                    false,
-                    unavailable("驱动器归槽等待期限已到"),
-                )
-                .await?;
-                return Ok(true);
+                return Ok(false);
             }
             let defer = async |reason| {
                 catalog

@@ -564,8 +564,14 @@ impl ManagedCatalog {
                 requests::retry_result(
                     async {
                         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
-                        require_ordinary_task(&tr, serial, request.epoch(), request.operation())
-                            .await?;
+                        require_ordinary_task(
+                            &tr,
+                            ns,
+                            serial,
+                            request.epoch(),
+                            request.operation(),
+                        )
+                        .await?;
                         if let Some(task) =
                             read_task_at(&tr, ns, serial, request.epoch(), request.operation())
                                 .await?

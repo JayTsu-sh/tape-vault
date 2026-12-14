@@ -73,7 +73,14 @@ impl Worker {
         }
         match task.phase {
             IntakePhase::Locking => {
-                if task.cancel_requested || !task.started_by(claim) {
+                if task.cancel_requested
+                    || !task.started_by(claim)
+                    || control
+                        .catalog
+                        .intake_deadline_passed(&task)
+                        .await
+                        .map_err(catalog)?
+                {
                     control
                         .catalog
                         .update_ie_intake(
@@ -95,7 +102,9 @@ impl Worker {
                 let mut refusal = stopped.map(|(_, _, reason)| reason);
                 if let Some(observed) = &observed {
                     if !observed.confirms_intake(plan, false, !task.is_return())
-                        || device.ie_slot_generation(source) != Some(task.placement)
+                        || device
+                            .ie_slot_generation(source)
+                            .is_some_and(|g| g != task.placement)
                     {
                         refusal = Some(CleanupReason::OriginalSourceChanged);
                     } else {
@@ -152,13 +161,23 @@ impl Worker {
                     return Ok(true);
                 };
                 let command = Uuid::new_v4();
-                match control
-                    .catalog
-                    .begin_ie_intake_move(control.route, claim, &task, &observed, command)
-                    .await
+                match Box::pin(control.catalog.begin_ie_intake_move(
+                    control.route,
+                    claim,
+                    &task,
+                    &observed,
+                    command,
+                ))
+                .await
                 {
                     Ok(true) => {}
                     Ok(false) => return Ok(true),
+                    Err(error) if matches!(error.domain(), CatalogError::PoolBusy) => {
+                        active.pending_inventory = None;
+                        active.inventory_due = Instant::now();
+                        Box::pin(self.refresh_inventory(active, permit)).await?;
+                        return Ok(true);
+                    }
                     Err(error)
                         if matches!(
                             error.domain(),

@@ -1636,6 +1636,7 @@ impl ManagedCatalog {
         sim: &SimLibrary,
         principal: Uuid,
         operation: Uuid,
+        robot_only: bool,
     ) -> (String, Uuid, ActiveLibraryRoute, DeviceClaim) {
         let (serial, domain, ns, route, claim) = new_physical_library(self).await;
         sim.enable_changer_pr();
@@ -1646,7 +1647,7 @@ impl ManagedCatalog {
         let mut robot = MediumChanger::new(&device);
         let map = robot.load_address_map().unwrap().clone();
         let layout = SharedIeLayout {
-            robot_only: false,
+            robot_only,
             generation: Uuid::new_v4(),
             slots: BTreeSet::from([IE_START, IE_START + 1]),
         };

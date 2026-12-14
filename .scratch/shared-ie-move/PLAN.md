@@ -245,3 +245,19 @@
 本轮仅用隔离 FDB 和 SimLibrary。未组合注入开门许可提交结果未知与控制器掉电、长时间缺证与换主同时发生、导入退带争用最后回程槽与 FDB 提交超时、三台真实节点同时失联。未部署或操作真实带库。
 
 全仓串行通过 1,214 项，默认忽略 216 项。另跑 59 项隔离联测，覆盖共享 I/E 与 MOVE 26 项、导入及原生操作等 23 项、库存与分配等 4 项、通知及池管理 6 项。四次连续授权超时的网关回归通过，未实测 50 项及以上的持续超时负载。格式、全目标全特性编译、Clippy 和差异检查通过，既有 Clippy 告警清单无变化。联测结束后无残留 fdbserver。
+
+### PR #81 对 ca31c82 的复核
+
+| 优先级 | 不变量 | 验收结果与回归入口 |
+| --- | --- | --- |
+| P1 | 普通取带必须同时满足现场身份与 FDB 争议策略 | 受理后登记争议不能创建门周期。开门后、取走前登记的争议阻止自动结清与人工放行。解除争议、独立确认取空后才释放原预约。见 `pickup_dispute_before_issue_refuses_permit` 和 `pickup_dispute_after_open_keeps_reservation` |
+| P1 | 受控收回在写入意图前仍受原批次期限约束 | 锁站后到期、预检后跨过截止时间都只能按原凭证解锁，返回 `rejected / queue_deadline_exceeded`，原交接仍待取，MOVE 次数不增加。见 `expired_locked_intake_cannot_issue_move` 和 `intake_deadline_crossed_after_preflight_cannot_issue_move` |
+| P1 | 驱动器中待退带有独立的可信 home | 候选只查待退带的共享历史、MOVE 及原生归位记录。缺证、地址图不一致或改选其他槽不能通过。见 `native_intake_and_write_reservations_exclude_each_other` |
+| P2 | 归槽子任务移交不释放等待名额 | 一个已移交子项与 99 个等待项占满限额。另一个机械任务占用整库期间，超期子项可独立结清且原占用不变。取消和取得执行权均与离队原子提交。见 `unix_gateway_requires_peer_identity_and_current_authorization` |
+| P2 | 纯机械收回缺证时让其他合格项先行 | 原凭证有代次，现场暂缺，后继出库可先执行。恢复样本后两项均成功。见 `robot_return_missing_generation_yields_to_export` |
+| P2 | 锁站后补证不能改换目标或重复走带 | 现场 UUID、I/E 在位代次和 FDB 样本依次暂缺，仍持原锁，恢复后收回与相邻出库各执行一次 MOVE。见 `locked_intake_waits_for_missing_proof` |
+| P3 | 等待原因与当前来源证据一致 | 出库、收回、归槽缺证显示 `source_unavailable`。恢复派发后清除，队列顺序和期限不变。见 `missing_storage_identity_preserves_original_queue` 和网关联测 |
+
+开发期直接变更检查点。普通取带任务保存受理时的身份修订，导入退带计划保存原地址图。切换前先结清旧版门任务、待调度归槽及退带计划，禁止混跑。未注入身份争议与开门许可提交未知并发、原站锁失效与换主同时跨期、管理队列满载时准备和取消并发提交未知、真实设备在 UNLOAD 后变更布局。无真实设备部署或操作。
+
+最终软件验收通过。全仓串行 1,214 项通过，222 项默认忽略。另在独立回环 FDB 中运行 65 项并全部通过，包括共享 I/E、网关和 MOVE 32 项，导入及原生操作等 23 项，库存与分配等 4 项，通知和池管理 6 项。门控场景使用独立测试线程，未全局调整线程栈。全目标全特性检查、格式、Clippy 和差异检查通过，Clippy 告警清单与上一轮一致，未残留 fdbserver。

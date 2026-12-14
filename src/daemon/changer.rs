@@ -555,7 +555,7 @@ impl Worker {
             let budget = INVENTORY_RPC_BUDGET + 2 * super::http::shared_ie_gateway::AUTH_TIMEOUT;
             let result = tokio::time::timeout_at(
                 self.operation_deadline(permit, active.claim.round, budget)?,
-                self.poll_ie_intake(active, permit),
+                Box::pin(self.poll_ie_intake(active, permit)),
             )
             .await
             .map_err(|_| unavailable("共享 I/E 入库回执超时"))
@@ -576,7 +576,7 @@ impl Worker {
                     active.claim.round,
                     INVENTORY_RPC_BUDGET + 3 * super::http::shared_ie_gateway::AUTH_TIMEOUT,
                 )?,
-                self.poll_shared_export(active, permit),
+                Box::pin(self.poll_shared_export(active, permit)),
             )
             .await
             .map_err(|_| unavailable("共享出库回执超时"))??

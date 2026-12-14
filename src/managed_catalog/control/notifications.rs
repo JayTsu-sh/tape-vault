@@ -846,7 +846,7 @@ impl ManagedCatalog {
                             && let Some(raw)=event["data"]["current"]["task_id"].as_str() {
                             let id=raw.parse::<crate::management_task_id::ManagementTaskId>()
                                 .map_err(CatalogError::Corrupt)?;
-                            if management::shared_ie::is_drive_return(&tr,serial,id.epoch,id.operation).await? {
+                            if management::shared_ie::is_drive_return(&tr,ns,serial,id.epoch,id.operation).await? {
                                 continue;
                             }
                         }

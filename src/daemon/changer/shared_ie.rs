@@ -291,6 +291,8 @@ impl Worker {
                 let (source, target) = if let Some(home) = job.return_home {
                     let ie = source.filter(|row| {
                         row.element_type == ElementType::ImportExport
+                            && (job.source_generation.is_none()
+                                || active.device.ie_slot_generation(row.address).is_some())
                             && row.operator_inserted == Some(false)
                             && row.import_enabled == Some(true)
                     });

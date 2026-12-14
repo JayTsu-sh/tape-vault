@@ -2924,6 +2924,39 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let candidate = async |map: &crate::changer::element::ElementAddressMap| {
+            catalog
+                .native_intake_eviction_candidate(&intake, 100, "SIMDRV0000", 1, "READY0L8", map)
+                .await
+                .unwrap()
+        };
+        let map = catalog
+            .mounted_home_fixture(ns, &serial, "READY0L8", pending.volume_id, false)
+            .await;
+        assert!(candidate(&map).await.is_none());
+        catalog
+            .mounted_home_fixture(ns, &serial, "READY0L8", pending.volume_id, true)
+            .await;
+        let victim = candidate(&map).await.unwrap();
+        assert_eq!(victim.home, 1001);
+        let mut wrong = map.clone();
+        wrong.storage_count += 1;
+        assert!(candidate(&wrong).await.is_none());
+        let mut plan = TapeImportLoadPlan {
+            source: 1002,
+            destination: 1,
+            drive_serial: "SIMDRV0000".into(),
+            home: Some(1002),
+            eviction: Some(victim),
+        };
+        let tr = catalog.db.create_trx().unwrap();
+        load::require_plan_scope(&tr, &intake, &plan).await.unwrap();
+        plan.eviction.as_mut().unwrap().home = 1003;
+        assert!(matches!(
+            load::require_plan_scope(&tr, &intake, &plan).await,
+            Err(CatalogError::PoolBusy)
+        ));
+        drop(tr);
         // Reverse order: a prepared but unreserved upload must recheck the
         // pool gate inside its admission transaction, without creating rows.
         assert!(matches!(

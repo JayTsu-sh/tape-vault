@@ -2642,6 +2642,19 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             .await
             .unwrap()
     );
+    let (_, missing) = send(
+        "GET",
+        &format!(
+            "{}?management_domain={domain}",
+            batch["status_url"].as_str().unwrap()
+        ),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        missing["items"][0]["reason"], "source_unavailable",
+        "{missing}"
+    );
     publish_drive_inventory().await;
     assert!(
         catalog
@@ -2673,6 +2686,19 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         .await
         .unwrap();
     assert!(selected().await.is_none());
+    let status = async || {
+        send(
+            "GET",
+            &format!(
+                "{}?management_domain={domain}",
+                batch["status_url"].as_str().unwrap()
+            ),
+            Value::Null,
+        )
+        .await
+        .1
+    };
+    assert_eq!(status().await["items"][0]["reason"], "source_unavailable");
     assert!(matches!(
         catalog
             .prepare_changer_move(
@@ -2692,6 +2718,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         selected().await.unwrap().request.operation(),
         original.request.operation()
     );
+    assert!(status().await["items"][0]["reason"].is_null());
     // A timeout before gate acquisition must yield to the other
     // eligible batch without replacing or expiring this mount.
     catalog
@@ -2708,6 +2735,9 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     assert!(
         matches!(catalog.shared_export_work(&serial,route,reacquired_changer,domain).await.unwrap(),ExportWork::Waiting(ref jobs) if !jobs.is_empty())
     );
+    catalog
+        .assert_shared_wait_limit(&serial, domain, operator)
+        .await;
     let retry_limit = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(job) = selected().await {
@@ -2802,6 +2832,66 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     );
     robot.move_medium_once(actual_home, map.dt_start).unwrap();
     publish_drive_inventory().await;
+    let mut expiring = drive_return.clone();
+    expiring["request_id"] = json!(Uuid::new_v4());
+    let (_, proof) = send("POST", "/admin/move-batches/prepare", expiring.clone()).await;
+    expiring["source_proofs"] = proof["source_proofs"].clone();
+    let (_, waiting) = send("POST", "/admin/move-batches", expiring).await;
+    let ExportWork::Waiting(ready) = catalog
+        .shared_export_work(&serial, route, reacquired_changer, domain)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let crate::managed_catalog::QueuedMove::Drive { order, operation } = ready[0] else {
+        panic!()
+    };
+    assert!(
+        catalog
+            .try_queue_drive_return(route, &serial, reacquired_changer, order, operation)
+            .await
+            .unwrap()
+    );
+    let job = selected().await.unwrap();
+    catalog
+        .defer_drive_return(
+            &serial,
+            route,
+            reacquired_changer,
+            &job.request,
+            "authorization_unavailable",
+        )
+        .await
+        .unwrap();
+    let id = Uuid::parse_str(
+        waiting["batch_id"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("batch-")
+            .unwrap(),
+    )
+    .unwrap();
+    catalog.expire_batch_fixture(domain, operator, id).await;
+    let blocker = Uuid::new_v4();
+    catalog
+        .ordinary_move_fixture(namespace, &serial, blocker, true)
+        .await;
+    catalog
+        .expire_ie_waiters(route, &serial, reacquired_changer)
+        .await
+        .unwrap();
+    catalog
+        .ordinary_move_fixture(namespace, &serial, blocker, false)
+        .await;
+    let expired = catalog
+        .get_move_batch(domain, operator, id, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(expired["items"][0]["state"], "rejected", "{expired}");
+    assert_eq!(expired["items"][0]["reason"], "queue_deadline_exceeded");
+    assert!(selected().await.is_none());
     drive_return["source_proofs"] = prepared["source_proofs"].clone();
     let (status, rejected) = send("POST", "/admin/move-batches", drive_return).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{rejected}");

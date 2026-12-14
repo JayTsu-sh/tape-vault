@@ -27,11 +27,12 @@ pub(super) async fn retained(
 // The gateway owns shared children. Keep internal executor reads unrestricted.
 async fn require_ordinary_task(
     tr: &Transaction,
+    ns: Uuid,
     serial: &str,
     epoch: u64,
     operation: Uuid,
 ) -> Result<()> {
-    if shared_ie::is_drive_return(tr, serial, epoch, operation).await? {
+    if shared_ie::is_drive_return(tr, ns, serial, epoch, operation).await? {
         return Err(CatalogError::Invalid("管理请求不存在"));
     }
     Ok(())
@@ -512,6 +513,12 @@ pub(super) async fn write_task(
             {
                 return Err(CatalogError::Corrupt("任务原身份、创建时间或终态被改写"));
             }
+            if old["status"] == "queued"
+                && value["status"] != "queued"
+                && request.value()["change"]["kind"] == "media-move"
+            {
+                shared_ie::leave_drive_queue(tr, serial, request).await?;
+            }
             Some(task_event_view(&old))
         }
         None => {
@@ -620,8 +627,14 @@ impl ManagedCatalog {
                         routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
                         let ns = request.namespace();
                         let w = window(&tr, ns).await?;
-                        require_ordinary_task(&tr, serial, request.epoch(), request.operation())
-                            .await?;
+                        require_ordinary_task(
+                            &tr,
+                            ns,
+                            serial,
+                            request.epoch(),
+                            request.operation(),
+                        )
+                        .await?;
                         if let Some(saved) =
                             read_task_at(&tr, ns, serial, request.epoch(), request.operation())
                                 .await?
@@ -700,7 +713,7 @@ impl ManagedCatalog {
                     async {
                         routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
                         let ns = route.route.namespace;
-                        require_ordinary_task(&tr, serial, epoch, operation).await?;
+                        require_ordinary_task(&tr, ns, serial, epoch, operation).await?;
                         let value = read_task_at(&tr, ns, serial, epoch, operation)
                             .await?
                             .ok_or(CatalogError::Invalid("管理请求不存在"))?;
@@ -757,7 +770,7 @@ impl ManagedCatalog {
     ) -> Result<Option<Value>> {
         let tr = self.db.create_trx()?;
         let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
-        if shared_ie::is_drive_return(&tr, serial, epoch, operation).await? {
+        if shared_ie::is_drive_return(&tr, ns, serial, epoch, operation).await? {
             return Ok(None);
         }
         let mut value = read_task_at(&tr, ns, serial, epoch, operation).await?;
@@ -798,7 +811,7 @@ impl ManagedCatalog {
                 let operation = uuid_from(&key[prefix.len() + 8..])?;
                 require_retained(w, epoch, operation)
                     .map_err(|_| CatalogError::Corrupt("管理记录代次无效"))?;
-                if shared_ie::is_drive_return(&tr, serial, epoch, operation).await? {
+                if shared_ie::is_drive_return(&tr, ns, serial, epoch, operation).await? {
                     continue;
                 }
                 let mut value = task(&raw, serial, ns, epoch, operation)?;

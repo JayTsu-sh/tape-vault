@@ -365,88 +365,124 @@ impl Worker {
     }
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
-async fn malformed_neighbor_refuses_pickup_then_inspection_and_replacement_settle() {
-    check_station(Scenario::Complete).await;
+fn malformed_neighbor_refuses_pickup_then_inspection_and_replacement_settle() {
+    check_station(Scenario::Complete);
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
-async fn pickup_identity_changed_before_permit_blocks_open() {
-    check_station(Scenario::ChangedPickup).await;
+fn pickup_dispute_before_issue_refuses_permit() {
+    check_station(Scenario::Frozen);
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
-async fn live_storage_proof_gap_allows_another_batch() {
-    check_station(Scenario::MissingLive).await;
+fn pickup_dispute_after_open_keeps_reservation() {
+    check_station(Scenario::FrozenOpen);
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
-async fn locked_source_proof_gap_resumes_without_second_move() {
-    check_station(Scenario::MissingLocked).await;
+fn robot_return_missing_generation_yields_to_export() {
+    check_station(Scenario::RobotGap);
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
-async fn missing_storage_identity_preserves_original_queue() {
-    check_station(Scenario::MissingStorage).await;
+fn locked_intake_waits_for_missing_proof() {
+    check_station(Scenario::IntakeProof);
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
-async fn unused_inspection_permit_preserves_pickup_restoration() {
-    check_station(Scenario::UnusedInspection).await;
+fn intake_deadline_crossed_after_preflight_cannot_issue_move() {
+    check_station(Scenario::IntakeCrossed);
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
-async fn opened_inspection_retires_pickup_restoration() {
-    check_station(Scenario::Inspected).await;
+fn expired_locked_intake_cannot_issue_move() {
+    check_station(Scenario::IntakeExpired);
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
-async fn missing_pickup_identity_preserves_handoff() {
-    check_station(Scenario::MissingIdentity).await;
+fn pickup_identity_changed_before_permit_blocks_open() {
+    check_station(Scenario::ChangedPickup);
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
-async fn conflicting_insert_identity_blocks_replacement() {
-    check_station(Scenario::ReplacementConflict).await;
+fn live_storage_proof_gap_allows_another_batch() {
+    check_station(Scenario::MissingLive);
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
-async fn conflicting_insert_identity_blocks_deposit() {
-    check_station(Scenario::DepositConflict).await;
+fn locked_source_proof_gap_resumes_without_second_move() {
+    check_station(Scenario::MissingLocked);
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
-async fn earlier_export_runs_before_ready_batch_return() {
-    check_station(Scenario::BothReady).await;
+fn missing_storage_identity_preserves_original_queue() {
+    check_station(Scenario::MissingStorage);
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
-async fn full_station_allows_later_batch_return_to_free_a_slot() {
-    check_station(Scenario::Full).await;
+fn unused_inspection_permit_preserves_pickup_restoration() {
+    check_station(Scenario::UnusedInspection);
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
-async fn missing_empty_generation_preserves_handoff() {
-    check_station(Scenario::MissingGeneration).await;
+fn opened_inspection_retires_pickup_restoration() {
+    check_station(Scenario::Inspected);
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
-async fn missing_export_sample_allows_ready_batch_return() {
-    check_station(Scenario::Partial).await;
+fn missing_pickup_identity_preserves_handoff() {
+    check_station(Scenario::MissingIdentity);
+}
+
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn conflicting_insert_identity_blocks_replacement() {
+    check_station(Scenario::ReplacementConflict);
+}
+
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn conflicting_insert_identity_blocks_deposit() {
+    check_station(Scenario::DepositConflict);
+}
+
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn earlier_export_runs_before_ready_batch_return() {
+    check_station(Scenario::BothReady);
+}
+
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn full_station_allows_later_batch_return_to_free_a_slot() {
+    check_station(Scenario::Full);
+}
+
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn missing_empty_generation_preserves_handoff() {
+    check_station(Scenario::MissingGeneration);
+}
+
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn missing_export_sample_allows_ready_batch_return() {
+    check_station(Scenario::Partial);
 }
 
 #[cfg(test)]
@@ -459,6 +495,12 @@ enum Scenario {
     MissingLocked,
     MissingLive,
     ChangedPickup,
+    IntakeExpired,
+    IntakeCrossed,
+    IntakeProof,
+    RobotGap,
+    FrozenOpen,
+    Frozen,
     MissingIdentity,
     MissingGeneration,
     DepositConflict,
@@ -469,7 +511,25 @@ enum Scenario {
 }
 
 #[cfg(test)]
-async fn check_station(fault: Scenario) {
+fn check_station(fault: Scenario) {
+    // Like the gateway scenario, construct and poll the complete simulated
+    // worker on one dedicated thread, including in unoptimized test builds.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(station_scenario(fault));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[cfg(test)]
+async fn station_scenario(fault: Scenario) {
     use crate::managed_catalog::{DoorRequest, ManagedCatalog, RemovalReconciliation};
     use crate::scsi::sim::{IE_START, SimCartridge, SimLibrary};
     use uuid::Uuid;
@@ -480,7 +540,7 @@ async fn check_station(fault: Scenario) {
     let operator = Uuid::new_v4();
     let export = Uuid::new_v4();
     let (serial, domain, route, claim) = catalog
-        .two_slot_pickup_fixture(&sim, operator, export)
+        .two_slot_pickup_fixture(&sim, operator, export, fault == Scenario::RobotGap)
         .await;
     let permit = Arc::new(Permission::default());
     assert!(permit.renew(
@@ -496,17 +556,29 @@ async fn check_station(fault: Scenario) {
             | Scenario::MissingStorage
             | Scenario::MissingLocked
             | Scenario::MissingLive
+            | Scenario::RobotGap
+            | Scenario::IntakeProof
+            | Scenario::IntakeExpired
+            | Scenario::IntakeCrossed
     ) {
         sim.insert_cartridge(SimCartridge::blank("NEXT01L8", 1 << 20), 1)
             .unwrap();
-        if fault == Scenario::Full {
+        if matches!(
+            fault,
+            Scenario::Full
+                | Scenario::IntakeProof
+                | Scenario::IntakeExpired
+                | Scenario::IntakeCrossed
+        ) {
             sim.set_ie_station_open(true).unwrap();
             sim.insert_into_ie(SimCartridge::blank("EXTRA1L8", 1 << 20), 1)
                 .unwrap();
             sim.set_ie_station_open(false).unwrap();
         }
     }
-    let dev = sim.changer_as(u32::from(claim.node));
+    let mut dev = sim.changer_as(u32::from(claim.node));
+    let command_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    dev.share_command_log(command_log.clone());
     let drives = vec!["SIMDRV0000".to_owned()];
     let sample = crate::daemon::executor::management::capture_changer(
         &dev,
@@ -552,6 +624,10 @@ async fn check_station(fault: Scenario) {
             | Scenario::MissingStorage
             | Scenario::MissingLocked
             | Scenario::MissingLive
+            | Scenario::RobotGap
+            | Scenario::IntakeProof
+            | Scenario::IntakeExpired
+            | Scenario::IntakeCrossed
     ) {
         use crate::managed_catalog::PrepareMoveBatch;
         let routes = std::collections::BTreeMap::from([(serial.clone(), route)]);
@@ -590,8 +666,15 @@ async fn check_station(fault: Scenario) {
                 .parse::<Uuid>()
                 .unwrap()
         };
-        let export = submit("NEXT01L8", "ieslot").await;
-        let intake = submit("TAKE01L8", "homeslot").await;
+        let (export, intake) = if fault == Scenario::RobotGap {
+            let intake = submit("TAKE01L8", "homeslot").await;
+            (submit("NEXT01L8", "ieslot").await, intake)
+        } else {
+            (
+                submit("NEXT01L8", "ieslot").await,
+                submit("TAKE01L8", "homeslot").await,
+            )
+        };
         let item = async |batch| {
             catalog
                 .get_move_batch(domain, operator, batch, None)
@@ -600,7 +683,29 @@ async fn check_station(fault: Scenario) {
                 .unwrap()["items"][0]
                 .clone()
         };
-        let before = [item(export).await, item(intake).await];
+        if fault == Scenario::RobotGap {
+            sim.hide_ie_generation(Some(IE_START));
+            for _ in 0..3 {
+                active.shared_export_due = Instant::now();
+                Box::pin(worker.tick(&mut active, &permit)).await.unwrap();
+            }
+            assert_eq!(item(intake).await["state"], "waiting_resource");
+            assert_ne!(item(export).await["state"], "waiting_resource");
+            sim.hide_ie_generation(None);
+            for _ in 0..20 {
+                active.shared_export_due = Instant::now();
+                active.inventory_due = Instant::now();
+                Box::pin(worker.tick(&mut active, &permit)).await.unwrap();
+                if item(intake).await["state"] == "succeeded" {
+                    break;
+                }
+            }
+            for id in [export, intake] {
+                assert_eq!(item(id).await["state"], "succeeded", "{}", item(id).await);
+            }
+            return;
+        }
+        let mut before = [item(export).await, item(intake).await];
         let crate::managed_catalog::ExportWork::Waiting(jobs) = catalog
             .shared_export_work(&serial, route, claim, domain)
             .await
@@ -625,6 +730,9 @@ async fn check_station(fault: Scenario) {
             .invalidate_shared_sample_fixture(route.route.namespace, &serial)
             .await;
         Box::pin(worker.tick(&mut active, &permit)).await.unwrap();
+        for item in &mut before {
+            item["reason"] = serde_json::json!("source_unavailable");
+        }
         assert_eq!([item(export).await, item(intake).await], before);
         let mut refresh = crate::daemon::executor::management::capture_changer(
             &active.device,
@@ -700,6 +808,107 @@ async fn check_station(fault: Scenario) {
             "{view}"
         );
         assert_eq!(item(second).await["state"], "waiting_resource");
+        if fault == Scenario::MissingStorage {
+            assert_eq!(item(export).await["reason"], "source_unavailable");
+        }
+        let before_moves = command_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| **c == crate::scsi::cdb::opcode::MOVE_MEDIUM)
+            .count();
+        if matches!(
+            fault,
+            Scenario::IntakeProof | Scenario::IntakeExpired | Scenario::IntakeCrossed
+        ) {
+            let advance = async |active: &mut Active| {
+                active.shared_export_due = Instant::now();
+                Box::pin(worker.tick(active, &permit)).await.unwrap();
+            };
+            let moves = || {
+                command_log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|c| **c == crate::scsi::cdb::opcode::MOVE_MEDIUM)
+                    .count()
+            };
+            let count = moves();
+            advance(&mut active).await;
+            if fault == Scenario::IntakeProof {
+                sim.hide_identity(Some((IE_START, false)));
+                advance(&mut active).await;
+                assert_eq!(item(intake).await["state"], "dispatching");
+                assert_eq!(moves(), count);
+                sim.hide_identity(None);
+                sim.hide_ie_generation(Some(IE_START));
+                advance(&mut active).await;
+                assert_eq!(item(intake).await["state"], "dispatching");
+                assert_eq!(moves(), count);
+                sim.hide_ie_generation(None);
+                catalog
+                    .invalidate_shared_sample_fixture(route.route.namespace, &serial)
+                    .await;
+                advance(&mut active).await;
+                assert_eq!(item(intake).await["state"], "dispatching");
+                assert_eq!(moves(), count);
+            } else {
+                if fault == Scenario::IntakeCrossed {
+                    let task = catalog
+                        .ie_intake_work(route, &serial, claim)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(!catalog.intake_deadline_passed(&task).await.unwrap());
+                    let sample = crate::managed_catalog::SharedIeObservation::capture(
+                        &active.device,
+                        task.plan.source.address,
+                        task.plan.destination.address,
+                    )
+                    .unwrap();
+                    catalog.expire_batch_fixture(domain, operator, intake).await;
+                    assert!(
+                        !Box::pin(catalog.begin_ie_intake_move(
+                            route,
+                            claim,
+                            &task,
+                            &sample,
+                            Uuid::new_v4()
+                        ))
+                        .await
+                        .unwrap()
+                    );
+                } else {
+                    catalog.expire_batch_fixture(domain, operator, intake).await;
+                }
+                for _ in 0..4 {
+                    advance(&mut active).await;
+                    if item(intake).await["state"] == "rejected" {
+                        break;
+                    }
+                }
+                let expired = item(intake).await;
+                assert_eq!(expired["state"], "rejected", "{expired}");
+                assert_eq!(expired["reason"], "queue_deadline_exceeded");
+                let child = serde_json::from_value(expired["item_id"].clone()).unwrap();
+                assert!(matches!(
+                    active.device.ie_lock_state(IE_START, child).unwrap(),
+                    crate::scsi::transport::IeLockState::Released(_)
+                ));
+                let view = catalog
+                    .shared_ie_physical_view(&serial, route, domain)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    view["slots"][0]["reservation"]["operation"],
+                    expired["handoff_generation"]
+                );
+                assert_eq!(view["slots"][0]["reservation"]["state"], "awaiting_pickup");
+                assert_eq!(moves(), count);
+                assert!(active.device.element_media_identity(IE_START).is_some());
+                return;
+            }
+        }
         for _ in 0..20 {
             active.shared_export_due = Instant::now();
             active.inventory_due = Instant::now();
@@ -708,9 +917,21 @@ async fn check_station(fault: Scenario) {
                 break;
             }
         }
+        if fault == Scenario::IntakeProof {
+            assert_eq!(
+                command_log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|c| **c == crate::scsi::cdb::opcode::MOVE_MEDIUM)
+                    .count(),
+                before_moves + 2
+            );
+        }
         for id in [export, intake] {
             let view = item(id).await;
             assert_eq!(view["state"], "succeeded", "{view}");
+            assert!(view["reason"].is_null(), "{view}");
         }
         return;
     }
@@ -748,6 +969,69 @@ async fn check_station(fault: Scenario) {
             .await
             .unwrap()
     };
+    if matches!(fault, Scenario::Frozen | Scenario::FrozenOpen) {
+        let id = request(Some(export), None).await;
+        let identity = active.device.element_media_identity(IE_START).unwrap();
+        if fault == Scenario::FrozenOpen {
+            assert!(worker.poll_ie_door(&mut active, &permit).await.unwrap());
+        }
+        let review = serde_json::from_value(serde_json::json!({
+            "request_id":Uuid::new_v4(),"evidence_id":Uuid::new_v4(),"barcode":"TAKE01L8",
+            "media_identity":identity,"action":"dispute"
+        }))
+        .unwrap();
+        let disputed = catalog
+            .review_ie_history(&serial, route, domain, operator, &review)
+            .await
+            .unwrap();
+        if fault == Scenario::FrozenOpen {
+            sim.remove_from_ie(0).unwrap();
+            sim.set_ie_station_open(false).unwrap();
+        }
+        assert!(worker.poll_ie_door(&mut active, &permit).await.unwrap());
+        if fault == Scenario::Frozen {
+            assert!(active.device.ie_door_cycle(id).unwrap().is_none());
+            assert_eq!(status(id).await["result"], "door_preconditions_not_met");
+        } else {
+            assert_eq!(status(id).await["result"], "removed_pending_verification");
+            assert!(view().await["slots"][0]["case_id"].is_string());
+        }
+        assert_eq!(
+            view().await["slots"][0]["reservation"]["operation"],
+            serde_json::json!(export)
+        );
+        if fault == Scenario::FrozenOpen {
+            let settle = RemovalReconciliation {
+                request_id: Uuid::new_v4(),
+                case_id: serde_json::from_value(view().await["slots"][0]["case_id"].clone())
+                    .unwrap(),
+                address: IE_START,
+                original_generation: export,
+                removal_id: id,
+            };
+            assert!(
+                catalog
+                    .reconcile_ie_removal(domain, &serial, route, operator, &settle)
+                    .await
+                    .is_err()
+            );
+            let confirm = serde_json::from_value(serde_json::json!({
+                "request_id":Uuid::new_v4(),"evidence_id":Uuid::new_v4(),"barcode":"TAKE01L8",
+                "media_identity":identity,"action":"confirm","expected_revision":disputed["revision"]
+            })).unwrap();
+            catalog
+                .review_ie_history(&serial, route, domain, operator, &confirm)
+                .await
+                .unwrap();
+            let receipt = catalog
+                .reconcile_ie_removal(domain, &serial, route, operator, &settle)
+                .await
+                .unwrap();
+            assert_eq!(receipt["status"], "picked_up");
+            assert!(view().await["slots"][0]["reservation"].is_null());
+        }
+        return;
+    }
     if fault == Scenario::ChangedPickup {
         let id = request(Some(export), None).await;
         assert!(sim.with_cartridge_mut("TAKE01L8", |t| *t =

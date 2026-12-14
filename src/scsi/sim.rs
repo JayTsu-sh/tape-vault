@@ -209,6 +209,8 @@ struct LibState {
     #[cfg(all(test, feature = "fdb"))]
     fail_mount_sample: bool,
     #[cfg(all(test, feature = "fdb"))]
+    missing_generation: Option<u16>,
+    #[cfg(all(test, feature = "fdb"))]
     missing_identity: Option<(u16, bool)>,
     ie_lock_operation: Option<uuid::Uuid>,
     ie_lock_release: Option<(uuid::Uuid, [u8; 24])>,
@@ -433,6 +435,11 @@ impl SimLibrary {
     }
 
     #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn hide_ie_generation(&self, address: Option<u16>) {
+        lock(&self.state).missing_generation = address;
+    }
+
+    #[cfg(all(test, feature = "fdb"))]
     pub(crate) fn hide_identity(&self, slot: Option<(u16, bool)>) {
         lock(&self.state).missing_identity = slot;
     }
@@ -531,6 +538,8 @@ impl SimLibrary {
                 fail_lock_status: false,
                 #[cfg(all(test, feature = "fdb"))]
                 fail_mount_sample: false,
+                #[cfg(all(test, feature = "fdb"))]
+                missing_generation: None,
                 #[cfg(all(test, feature = "fdb"))]
                 missing_identity: None,
                 ie_lock_operation: None,
@@ -1160,6 +1169,10 @@ impl ScsiTransport for SimTransport {
             return None;
         }
         let state = lock(&self.lib);
+        #[cfg(all(test, feature = "fdb"))]
+        if state.missing_generation == Some(address) {
+            return None;
+        }
         let Some(ElemRef::Ie(slot)) = state.resolve(address) else {
             return None;
         };

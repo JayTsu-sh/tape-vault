@@ -110,7 +110,9 @@ pub(in crate::managed_catalog::control::management) async fn require_prepare_at(
         .ok_or(CatalogError::PoolBusy)?;
     if let Some(binding) = shared_ie::drive_return_binding_at(tr, serial, request).await? {
         if binding.queue_expired() {
-            return Err(CatalogError::Invalid("驱动器归槽等待期限已到"));
+            // Leave the original index for expire_ie_waiters, including
+            // authorization that returned after the deadline.
+            return Err(CatalogError::PoolBusy);
         }
         if binding.deferred()
             || library_observations::waiting_for_source_sample(

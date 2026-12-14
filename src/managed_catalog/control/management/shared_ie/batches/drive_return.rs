@@ -161,6 +161,31 @@ impl DriveReturnBinding {
             .is_some_and(|r| chrono::Utc::now().timestamp_millis() < r.after_millis)
     }
 
+    pub(super) async fn wait_reason(
+        &self,
+        tr: &Transaction,
+        serial: &str,
+    ) -> Result<Option<String>> {
+        if library_observations::waiting_for_source_sample(
+            tr,
+            self.path.namespace,
+            serial,
+            &self.path.plan.barcode,
+            self.address(),
+            Some(self.generation().0),
+            Some(self.media_identity()),
+        )
+        .await?
+        {
+            return Ok(Some("source_unavailable".into()));
+        }
+        Ok(self
+            .retry
+            .as_ref()
+            .filter(|_| self.deferred())
+            .map(|r| r.reason.clone()))
+    }
+
     pub(crate) fn media_identity(&self) -> Uuid {
         self.path.mount.media_identity
     }
@@ -193,6 +218,7 @@ fn binding_key(serial: &str, operation: Uuid) -> Vec<u8> {
 
 pub(in crate::managed_catalog::control) async fn is_drive_return(
     tr: &Transaction,
+    ns: Uuid,
     serial: &str,
     epoch: u64,
     operation: Uuid,
@@ -200,8 +226,39 @@ pub(in crate::managed_catalog::control) async fn is_drive_return(
     Ok(
         read::<DriveReturnBinding>(tr, &binding_key(serial, operation))
             .await?
-            .is_some_and(|binding| binding.epoch == epoch),
+            .is_some_and(|binding| binding.epoch == epoch && binding.path.namespace == ns),
     )
+}
+
+// Called in the same transaction as queued -> running/failed/cancelled.
+// Never release a gate here: an unrelated door or MOVE may own it.
+pub(in crate::managed_catalog::control::management) async fn leave_drive_queue(
+    tr: &Transaction,
+    serial: &str,
+    request: &ManagementRequest,
+) -> Result<()> {
+    let Some(binding) = binding_at(tr, serial, request).await? else {
+        return Ok(());
+    };
+    let key = queue_key(serial, binding.queue_order);
+    let idx = read::<QueuedItem>(tr, &key)
+        .await?
+        .filter(|idx| {
+            idx.item == request.operation()
+                && idx.domain == binding.domain
+                && idx.principal == binding.principal
+        })
+        .ok_or(CatalogError::Corrupt("驱动器归槽缺少原等待索引"))?;
+    if tr
+        .get(&batch_operation_key(serial, idx.item), false)
+        .await?
+        .as_deref()
+        != Some(idx.batch.as_bytes().as_slice())
+    {
+        return Err(CatalogError::Corrupt("驱动器归槽等待索引与批次不符"));
+    }
+    tr.clear(&key);
+    Ok(())
 }
 
 // A drive child can be queued without holding the mechanical gate yet.
@@ -242,9 +299,10 @@ pub(in crate::managed_catalog::control::management) async fn queued_child_at(
     pending.sort_unstable_by_key(|(_, binding)| binding.queue_order);
     let now = chrono::Utc::now().timestamp_millis();
     for (operation, binding) in pending {
-        let expired = binding.queue_expired();
-        if !expired
-            && binding
+        // Only the independent expiry transaction may reject a timed-out
+        // waiter. It settles both the queued child and the parent receipt.
+        if binding.queue_expired()
+            || binding
                 .retry
                 .as_ref()
                 .is_some_and(|r| now < r.after_millis || r.yield_to_round(now, last_timeout))
@@ -252,14 +310,12 @@ pub(in crate::managed_catalog::control::management) async fn queued_child_at(
             continue;
         }
         let (child, _) = task_for_identity(tr, serial, ns, binding.epoch, operation).await?;
-        if !expired {
-            match binding.path.drive_busy(tr, serial, &child).await {
-                Ok(true) => continue,
-                Ok(false) => (),
-                // The ordinary actor must finish obsolete tasks.
-                Err(e) if matches!(e.domain(), CatalogError::Invalid(_)) => (),
-                Err(e) => return Err(e),
-            }
+        match binding.path.drive_busy(tr, serial, &child).await {
+            Ok(true) => continue,
+            Ok(false) => (),
+            // The ordinary actor must finish obsolete tasks.
+            Err(e) if matches!(e.domain(), CatalogError::Invalid(_)) => (),
+            Err(e) => return Err(e),
         }
         return Ok(Some(child));
     }
@@ -271,13 +327,13 @@ pub(in crate::managed_catalog::control) async fn binding_at(
     serial: &str,
     request: &ManagementRequest,
 ) -> Result<Option<DriveReturnBinding>> {
-    let Some(binding) =
-        read::<DriveReturnBinding>(tr, &binding_key(serial, request.operation())).await?
+    let Some(binding) = read::<DriveReturnBinding>(tr, &binding_key(serial, request.operation()))
+        .await?
+        .filter(|b| b.epoch == request.epoch() && b.path.namespace == request.namespace())
     else {
         return Ok(None);
     };
-    if binding.epoch != request.epoch()
-        || binding.scope.library_serial != serial
+    if binding.scope.library_serial != serial
         || binding
             .path
             .request(serial, binding.epoch, request.operation())?
@@ -384,34 +440,20 @@ pub(super) async fn resolve(
             }
             Err(error) => return Err(error),
         };
-    let shared = history::verified_home(tr, ns, serial, barcode, logical).await;
-    let shared = match shared {
-        Ok(home) => home,
-        Err(error) if matches!(error.domain(), CatalogError::Invalid(_)) => {
-            return Ok(Some(reject("home_unverified")));
-        }
-        Err(error) => return Err(error),
-    };
-    let original = moves::home_at(tr, ns, serial, barcode).await?;
-    let native =
-        ManagedCatalog::native_device_home_at(tr, ns, serial, barcode, assignment.as_ref()).await?;
-    let home = shared
-        .as_ref()
-        .map(|(address, _)| *address)
-        .or_else(|| original.as_ref().and_then(|plan| plan.home_address))
-        .or(native);
-    let Some(home) = home else {
+    let Some(home) = history::mounted_home(
+        tr,
+        ns,
+        serial,
+        barcode,
+        logical,
+        &mount.map,
+        assignment.as_ref(),
+    )
+    .await?
+    else {
         return Ok(Some(reject("home_unverified")));
     };
-    if shared
-        .as_ref()
-        .is_some_and(|(address, map)| *address != home || *map != mount.map)
-        || original
-            .as_ref()
-            .is_some_and(|plan| plan.home_address != Some(home) || plan.map != mount.map)
-        || native.is_some_and(|address| address != home)
-        || logical_libraries::storage_library_at(tr, ns, serial, home).await? != owner
-    {
+    if logical_libraries::storage_library_at(tr, ns, serial, home).await? != owner {
         return Ok(Some(reject("home_unverified")));
     }
     if current_ie_inventory_at(tr, ns, serial)
@@ -505,7 +547,7 @@ pub(super) async fn receipt(
     serial: &str,
     path: &DriveReturn,
     operation: Uuid,
-) -> Result<Option<(Value, Option<String>)>> {
+) -> Result<Option<(Value, DriveReturnBinding)>> {
     let Some(binding) = read::<DriveReturnBinding>(tr, &binding_key(serial, operation)).await?
     else {
         return Ok(None);
@@ -516,13 +558,7 @@ pub(super) async fn receipt(
     let task = read_task_at(tr, path.namespace, serial, binding.epoch, operation)
         .await?
         .ok_or(CatalogError::Corrupt("驱动器归槽缺少原 MOVE 任务"))?;
-    // Keep the last wait reason until this queued child actually advances.
-    let reason = if task["status"] == "queued" {
-        binding.retry.map(|r| r.reason)
-    } else {
-        None
-    };
-    Ok(Some((task, reason)))
+    Ok(Some((task, binding)))
 }
 
 pub(super) async fn cancel(
@@ -547,6 +583,30 @@ impl ManagedCatalog {
     pub(crate) async fn assert_busy_drive_yields(&self, ns: Uuid, serial: &str, drive: &str) {
         let tr = self.db.create_trx().unwrap();
         let first = queued_child_at(&tr, ns, serial).await.unwrap().unwrap();
+        // The same UUID in a new epoch must not release an old child's index.
+        let binding = binding_at(&tr, serial, &first).await.unwrap().unwrap();
+        assert!(
+            !is_drive_return(
+                &tr,
+                Uuid::new_v4(),
+                serial,
+                first.epoch(),
+                first.operation()
+            )
+            .await
+            .unwrap()
+        );
+        let later_epoch = binding
+            .path
+            .request(serial, binding.epoch + 1, first.operation())
+            .unwrap();
+        leave_drive_queue(&tr, serial, &later_epoch).await.unwrap();
+        assert!(
+            tr.get(&queue_key(serial, binding.queue_order), false)
+                .await
+                .unwrap()
+                .is_some()
+        );
         // Reverse UUID order within one epoch. The original FIFO order wins.
         let mut later = binding_at(&tr, serial, &first).await.unwrap().unwrap();
         later.queue_order += 1;
@@ -711,6 +771,9 @@ impl ManagedCatalog {
                             .as_ref()
                             .filter(|scope| scope.library_serial == serial)
                             .ok_or(CatalogError::Corrupt("归槽队列缺少原授权范围"))?;
+                        if saved.items[pos].state == BatchItemState::Dispatching {
+                            return Ok(false);
+                        }
                         if saved.items[pos].state != BatchItemState::WaitingResource
                             || saved.items[pos]
                                 .queue_order
@@ -732,8 +795,11 @@ impl ManagedCatalog {
                             Some(path.mount.media_identity),
                         )
                         .await?
-                            || path.waiting_for_home(&tr, ns, serial).await?
                         {
+                            saved.wait_reason(&tr, &key, pos, "source_unavailable")?;
+                            return Ok(false);
+                        } else if path.waiting_for_home(&tr, ns, serial).await? {
+                            saved.wait_reason(&tr, &key, pos, "storage_unavailable")?;
                             return Ok(false);
                         } else if !still_bound(&tr, ns, serial, &saved.prepared.request, path)
                             .await?
@@ -797,10 +863,11 @@ impl ManagedCatalog {
                             }
                         }
                         write(&tr, &binding_key, &binding)?;
+                        // Handoff alone grants no gate. Keep the original capacity
+                        // slot and expiry index until the child leaves queued.
+                        saved.items[pos].reason = None;
                         saved.items[pos].state = BatchItemState::Dispatching;
-                        saved.items[pos].queue_order = None;
                         write(&tr, &key, &saved)?;
-                        tr.clear(&queue);
                         Ok(true)
                     }
                     .await
