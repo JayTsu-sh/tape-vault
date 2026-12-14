@@ -40,75 +40,84 @@ impl Worker {
                 return Ok(true);
             }
         };
-        let snapshot = self.capture_inventory(active, permit)?;
+        let mut inventory = None;
         for job in jobs {
-            let source = snapshot.barcode(&job.barcode).ok().filter(|row| {
-                row.address == job.source_address
-                    && row.is_data_medium()
-                    && Snapshot::enabled(row, true).is_ok()
-            });
-            // The durable plan always describes the reserved home and I/E pair.
-            let (source, target) = if let Some(home) = job.return_home {
-                let ie = source.filter(|row| {
-                    row.element_type == ElementType::ImportExport
-                        && row.operator_inserted == Some(false)
-                        && row.import_enabled == Some(true)
-                });
-                let storage = snapshot.at(home)?;
-                (
-                    Some(storage).filter(|row| {
-                        row.element_type == ElementType::Storage
-                            && !row.full
-                            && Snapshot::enabled(row, true).is_ok()
-                    }),
-                    ie,
-                )
+            let mut plan = if job.return_home.is_none() && job.targets.is_empty() {
+                // Still check queue expiry and stale source evidence below.
+                None
             } else {
-                let source = source.filter(|row| {
-                    row.element_type == ElementType::Storage
-                        && active.device.storage_placement(row.address) == job.source_generation
-                });
-                let target = if source.is_some() {
-                    let mut found = None;
-                    for &address in &job.targets {
-                        let row = snapshot.at(address)?;
-                        if row.element_type == ElementType::ImportExport
-                            && !row.full
-                            && Snapshot::enabled(row, true).is_ok()
-                            && row.export_enabled == Some(true)
-                            && (!job.robot_only || row.import_enabled == Some(true))
-                            && row.operator_inserted == Some(false)
-                            && (job.robot_only
-                                || active.device.ie_lock_state(address, job.operation())?
-                                    == IeLockState::Available)
-                        {
-                            found = Some(row);
-                            break;
-                        }
-                    }
-                    found
-                } else {
-                    None
+                let snapshot: &Snapshot = match &inventory {
+                    Some(snapshot) => snapshot,
+                    None => inventory.insert(self.capture_inventory(active, permit)?),
                 };
-                (source, target)
-            };
-            let mut plan = source
-                .zip(target)
-                .map(|(source, target)| {
-                    Ok::<_, crate::error::TapeError>(MovePlan {
-                        version: 1,
-                        barcode: job.barcode.clone(),
-                        captured_at: snapshot.observation["observed_at"]
-                            .as_str()
-                            .expect("inventory time")
-                            .to_owned(),
-                        map: snapshot.map.clone(),
-                        source: Snapshot::location(source)?,
-                        destination: Snapshot::location(target)?,
-                        home_address: Some(source.address),
+                let source = snapshot.barcode(&job.barcode).ok().filter(|row| {
+                    row.address == job.source_address
+                        && row.is_data_medium()
+                        && Snapshot::enabled(row, true).is_ok()
+                });
+                // The durable plan always describes the reserved home and I/E pair.
+                let (source, target) = if let Some(home) = job.return_home {
+                    let ie = source.filter(|row| {
+                        row.element_type == ElementType::ImportExport
+                            && row.operator_inserted == Some(false)
+                            && row.import_enabled == Some(true)
+                    });
+                    let storage = snapshot.at(home)?;
+                    (
+                        Some(storage).filter(|row| {
+                            row.element_type == ElementType::Storage
+                                && !row.full
+                                && Snapshot::enabled(row, true).is_ok()
+                        }),
+                        ie,
+                    )
+                } else {
+                    let source = source.filter(|row| {
+                        row.element_type == ElementType::Storage
+                            && active.device.storage_placement(row.address) == job.source_generation
+                    });
+                    let target = if source.is_some() {
+                        let mut found = None;
+                        for &address in &job.targets {
+                            let row = snapshot.at(address)?;
+                            if row.element_type == ElementType::ImportExport
+                                && !row.full
+                                && Snapshot::enabled(row, true).is_ok()
+                                && row.export_enabled == Some(true)
+                                && (!job.robot_only || row.import_enabled == Some(true))
+                                && row.operator_inserted == Some(false)
+                                && (job.robot_only
+                                    || active.device.ie_lock_state(address, job.operation())?
+                                        == IeLockState::Available)
+                            {
+                                found = Some(row);
+                                break;
+                            }
+                        }
+                        found
+                    } else {
+                        None
+                    };
+                    (source, target)
+                };
+                source
+                    .zip(target)
+                    .map(|(source, target)| {
+                        Ok::<_, crate::error::TapeError>(MovePlan {
+                            version: 1,
+                            barcode: job.barcode.clone(),
+                            captured_at: snapshot.observation["observed_at"]
+                                .as_str()
+                                .expect("inventory time")
+                                .to_owned(),
+                            map: snapshot.map.clone(),
+                            source: Snapshot::location(source)?,
+                            destination: Snapshot::location(target)?,
+                            home_address: Some(source.address),
+                        })
                     })
-                })
-                .transpose()?;
+                    .transpose()?
+            };
             if plan.is_some() && !config.authorize_move(job.principal(), &job.scope).await? {
                 plan = None;
             }
@@ -230,8 +239,8 @@ impl Worker {
                 if !arrived.confirms(&gate.binding, !returning) {
                     return Ok(());
                 }
-                let snapshot = crate::daemon::executor::management::capture_changer(
-                    device,
+                let snapshot = crate::daemon::executor::management::capture_arrival(
+                    &arrived,
                     &control.serial,
                     &self.drives,
                     claim.node,

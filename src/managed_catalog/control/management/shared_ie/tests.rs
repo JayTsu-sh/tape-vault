@@ -724,6 +724,75 @@ async fn automatic_ie_discovery_is_atomic_and_skips_ineligible_deposit_slots() {
         .unwrap();
     assert_eq!(first["layout_generation"], second["layout_generation"]);
     assert_eq!(second["robot_only"], false);
+    // Selecting the preferred home must not conflict with a concurrent reservation elsewhere.
+    let preferred = STORAGE_START + 1;
+    let reservation = |addr: u16| physical_key(&serial, b'h', &addr.to_be_bytes());
+    let tr = catalog.db.create_trx().unwrap();
+    let inventory = library_observations::current_ie_inventory_at(&tr, ns, &serial)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        intake::select_home(&tr, ns, &serial, None, &map, &inventory, Some(preferred))
+            .await
+            .unwrap(),
+        Some(preferred)
+    );
+    let racing = catalog.db.create_trx().unwrap();
+    assert_eq!(
+        intake::select_home(
+            &racing,
+            ns,
+            &serial,
+            None,
+            &map,
+            &inventory,
+            Some(preferred)
+        )
+        .await
+        .unwrap(),
+        Some(preferred)
+    );
+    let other = catalog.db.create_trx().unwrap();
+    other.set(&reservation(STORAGE_START), owner.as_bytes());
+    other.commit().await.unwrap();
+    tr.set(&reservation(preferred), owner.as_bytes());
+    tr.commit().await.unwrap();
+    racing.set(&reservation(preferred), Uuid::new_v4().as_bytes());
+    assert_eq!(racing.commit().await.unwrap_err().code(), 1020);
+    let cleanup = catalog.db.create_trx().unwrap();
+    assert_eq!(
+        intake::select_home(
+            &cleanup,
+            ns,
+            &serial,
+            None,
+            &map,
+            &inventory,
+            Some(preferred)
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    cleanup.clear(&reservation(STORAGE_START));
+    assert_eq!(
+        intake::select_home(
+            &cleanup,
+            ns,
+            &serial,
+            None,
+            &map,
+            &inventory,
+            Some(preferred)
+        )
+        .await
+        .unwrap(),
+        Some(STORAGE_START)
+    );
+    cleanup.clear(&reservation(preferred));
+    cleanup.commit().await.unwrap();
+
     let task = catalog
         .door_request_preview(
             domain,

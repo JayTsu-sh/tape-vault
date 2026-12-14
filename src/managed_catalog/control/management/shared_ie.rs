@@ -161,6 +161,17 @@ impl<'a> SharedIeObservation<'a> {
             && self.device.changer_inventory_revision() == self.inventory_revision
     }
 
+    pub(crate) fn device(&self) -> &dyn ScsiTransport {
+        self.device
+    }
+
+    pub(crate) fn versioned_inventory(
+        &self,
+    ) -> Option<([u8; 24], &ElementAddressMap, &[ElementStatus])> {
+        self.inventory_revision
+            .map(|revision| (revision, &self.map, self.elements.as_slice()))
+    }
+
     pub(crate) fn matches_inventory(
         &self,
         map: &ElementAddressMap,
@@ -386,7 +397,16 @@ pub(in crate::managed_catalog::control) async fn require_return_capacity(
         .await?
         .ok_or(CatalogError::Incomplete)?;
     let map = inventory.map.as_ref().ok_or(CatalogError::Incomplete)?;
-    let free = intake::eligible_homes(tr, ns, serial, logical, map, &inventory).await?;
+    let free = intake::eligible_homes(
+        tr,
+        ns,
+        serial,
+        logical,
+        map,
+        &inventory,
+        intake::HomeSearch::All,
+    )
+    .await?;
     let remaining = free.iter().filter(|addr| !consumed.contains(addr)).count();
     if remaining < free.len() && remaining < demand {
         return Err(CatalogError::PoolBusy);

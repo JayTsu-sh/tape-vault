@@ -410,10 +410,23 @@ pub(super) async fn select_home(
     inventory: &library_observations::IeInventory,
     preferred: Option<u16>,
 ) -> Result<Option<u16>> {
-    Ok(eligible_homes(tr, ns, serial, logical, map, inventory)
-        .await?
-        .into_iter()
-        .min_by_key(|addr| (Some(*addr) != preferred, *addr)))
+    Ok(eligible_homes(
+        tr,
+        ns,
+        serial,
+        logical,
+        map,
+        inventory,
+        HomeSearch::First(preferred),
+    )
+    .await?
+    .into_iter()
+    .next())
+}
+
+pub(super) enum HomeSearch {
+    First(Option<u16>),
+    All,
 }
 
 pub(super) async fn eligible_homes(
@@ -423,6 +436,7 @@ pub(super) async fn eligible_homes(
     logical: Option<Uuid>,
     map: &ElementAddressMap,
     inventory: &library_observations::IeInventory,
+    search: HomeSearch,
 ) -> Result<Vec<u16>> {
     let mut candidates = Vec::new();
     for offset in 0..map.storage_count {
@@ -432,6 +446,28 @@ pub(super) async fn eligible_homes(
             .ok_or(CatalogError::Corrupt("原存储槽布局越界"))?;
         if !inventory.occupied_storage.contains(&address)
             && !inventory.unavailable_storage.contains(&address)
+        {
+            candidates.push(address);
+        }
+    }
+    // Both claim indexes are keyed by barcode. Scan each once for this transaction.
+    let (native, managed) = tokio::try_join!(
+        native_device::home_claims_in(tr, ns, serial, &candidates),
+        moves::home_claims_in(tr, ns, serial, &candidates),
+    )?;
+    let claims: BTreeSet<_> = native
+        .into_iter()
+        .chain(managed)
+        .map(|(addr, _)| addr)
+        .collect();
+    if let HomeSearch::First(Some(preferred)) = search
+        && let Ok(index) = candidates.binary_search(&preferred)
+    {
+        candidates[..=index].rotate_right(1);
+    }
+    let mut homes = Vec::new();
+    for address in candidates {
+        if !claims.contains(&address)
             && tr
                 .get(&physical_key(serial, b'h', &address.to_be_bytes()), false)
                 .await?
@@ -443,22 +479,18 @@ pub(super) async fn eligible_homes(
             && !history::uses_storage_at(tr, serial, &[address]).await?
         {
             match selected_pool::require_home_available(tr, ns, serial, address, None).await {
-                Ok(()) => candidates.push(address),
+                Ok(()) => {
+                    homes.push(address);
+                    if matches!(search, HomeSearch::First(_)) {
+                        break;
+                    }
+                }
                 Err(e) if matches!(e.domain(), CatalogError::PoolBusy) => continue,
                 Err(e) => return Err(e),
             }
         }
     }
-    let claims: BTreeSet<_> = native_device::home_claims_in(tr, ns, serial, &candidates)
-        .await?
-        .into_iter()
-        .chain(moves::home_claims_in(tr, ns, serial, &candidates).await?)
-        .map(|(address, _)| address)
-        .collect();
-    Ok(candidates
-        .into_iter()
-        .filter(|address| !claims.contains(address))
-        .collect())
+    Ok(homes)
 }
 
 impl ManagedCatalog {

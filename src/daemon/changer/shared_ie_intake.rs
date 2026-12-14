@@ -118,8 +118,8 @@ impl Worker {
             IntakePhase::Moving { lock: original, .. } if lock == IeLockState::Locked(original) => {
                 let observed = SharedIeObservation::capture(device, source, target)?;
                 if observed.confirms_intake(plan, true, !task.is_return()) {
-                    let inventory = crate::daemon::executor::management::capture_changer(
-                        device,
+                    let inventory = crate::daemon::executor::management::capture_arrival(
+                        &observed,
                         serial,
                         &self.drives,
                         claim.node,

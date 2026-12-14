@@ -281,20 +281,7 @@ impl ManagedCatalog {
         let Some(layout) = layout_at(&tr, serial).await? else {
             return Ok(ExportWork::Waiting(Vec::new()));
         };
-        let mut targets = Vec::new();
-        for address in layout.slots {
-            if tr
-                .get(&physical_key(serial, b's', &address.to_be_bytes()), false)
-                .await?
-                .is_none()
-                && door::deposit_at(&tr, serial, address).await?.is_none()
-                && door::quarantine_case_at(&tr, serial, address)
-                    .await?
-                    .is_none()
-            {
-                targets.push(address);
-            }
-        }
+        let mut export_targets = None;
         let prefix = physical_key(serial, b'q', &[]);
         let page = read_page(&tr, &prefix, None, MAX_WAITING_ITEMS, false).await?;
         let mut jobs = Vec::new();
@@ -317,6 +304,24 @@ impl ManagedCatalog {
             {
                 return Err(CatalogError::Corrupt("共享出库队列与原请求不符"));
             }
+            // Intake, drive jobs and returns never need a free export slot.
+            if source.returning.is_none() && export_targets.is_none() {
+                let mut targets = Vec::new();
+                for &address in &layout.slots {
+                    if tr
+                        .get(&physical_key(serial, b's', &address.to_be_bytes()), false)
+                        .await?
+                        .is_none()
+                        && door::deposit_at(&tr, serial, address).await?.is_none()
+                        && door::quarantine_case_at(&tr, serial, address)
+                            .await?
+                            .is_none()
+                    {
+                        targets.push(address);
+                    }
+                }
+                export_targets = Some(targets);
+            }
             jobs.push(QueuedExport {
                 index,
                 scope: scope.clone(),
@@ -328,7 +333,11 @@ impl ManagedCatalog {
                     Some((_, home)) => return_target(&tr, serial, source, scope, home).await?,
                     None => None,
                 },
-                targets: targets.clone(),
+                targets: if source.returning.is_some() {
+                    Vec::new()
+                } else {
+                    export_targets.clone().unwrap_or_default()
+                },
             });
         }
         Ok(ExportWork::Waiting(jobs))

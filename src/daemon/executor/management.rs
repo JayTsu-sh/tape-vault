@@ -68,6 +68,61 @@ pub(in crate::daemon) fn capture_changer(
     let mut robot = MediumChanger::new(changer);
     let map = robot.load_address_map()?.clone();
     let rows = robot.read_all_status()?;
+    build_snapshot(
+        changer,
+        serial,
+        drives,
+        node,
+        round,
+        inventory_revision,
+        (map, rows),
+    )
+}
+
+#[cfg(feature = "fdb")]
+pub(in crate::daemon) fn capture_arrival(
+    observed: &crate::managed_catalog::SharedIeObservation<'_>,
+    serial: &str,
+    drives: &[String],
+    node: u8,
+    round: u64,
+) -> Result<changer_snapshot::Snapshot> {
+    let changer = observed.device();
+    let Some((revision, map, rows)) = observed.versioned_inventory() else {
+        // Basic changers need an independent second sample for comparison.
+        return capture_changer(changer, serial, drives, node, round);
+    };
+    if changer.changer_inventory_revision() != Some(revision) {
+        return Err(error("共享 I/E 到位后库存代次已变化"));
+    }
+    let snapshot = build_snapshot(
+        changer,
+        serial,
+        drives,
+        node,
+        round,
+        Some(revision),
+        (map.clone(), rows.to_vec()),
+    )?;
+    if snapshot.element_placements.is_none() {
+        return Err(error("共享 I/E 到位核验期间库存代次已变化"));
+    }
+    Ok(snapshot)
+}
+
+#[cfg(feature = "fdb")]
+fn build_snapshot(
+    changer: &dyn ScsiTransport,
+    serial: &str,
+    drives: &[String],
+    node: u8,
+    round: u64,
+    inventory_revision: Option<[u8; 24]>,
+    (map, rows): (
+        crate::changer::element::ElementAddressMap,
+        Vec<crate::changer::element::ElementStatus>,
+    ),
+) -> Result<changer_snapshot::Snapshot> {
     let descriptor = crate::scsi::inquiry::standard_inquiry(changer)?;
     let drives: Vec<_> = drives.iter().map(String::as_str).collect();
     let mut observation =
@@ -471,5 +526,51 @@ mod inventory_tests {
             observe_devices(&devices, 2, 100).is_err(),
             "不能把未映射的配置驱动静默省略"
         );
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn versioned_arrival_reads_inventory_once() {
+        use crate::managed_catalog::SharedIeObservation;
+        use crate::scsi::sim::{IE_START, STORAGE_START};
+        let sim = SimLibrary::new(1, 2, 2);
+        let device = sim.changer_as(1);
+        let _lock = sim.lock_ie_station().unwrap();
+        let observed = SharedIeObservation::capture(&device, IE_START, STORAGE_START).unwrap();
+        let snapshot = capture_arrival(&observed, "SIM", &["SIMDRV0000".into()], 1, 1).unwrap();
+        assert!(observed.matches_inventory(&snapshot.map, &snapshot.rows));
+        assert_eq!(
+            device
+                .command_log()
+                .into_iter()
+                .filter(|&op| op == opcode::READ_ELEMENT_STATUS)
+                .count(),
+            1
+        );
+        sim.insert_cartridge(SimCartridge::blank("T00001L8", 1 << 20), 1)
+            .unwrap();
+        assert!(capture_arrival(&observed, "SIM", &["SIMDRV0000".into()], 1, 1).is_err());
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn unversioned_arrival_checks_an_independent_sample() {
+        use crate::managed_catalog::SharedIeObservation;
+        use crate::scsi::sim::{IE_START, STORAGE_START};
+        let sim = SimLibrary::new(1, 2, 2);
+        sim.insert_cartridge(SimCartridge::blank("TEST01L8", 1 << 20), 0)
+            .unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let devices = devices(&sim, &reads, sim.changer(), true);
+        let observed = SharedIeObservation::capture_move(
+            devices[0].dev.as_ref(),
+            IE_START,
+            STORAGE_START,
+            true,
+        )
+        .unwrap();
+        let snapshot = capture_arrival(&observed, "SIM", &["SIMDRV0000".into()], 1, 1).unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert!(!observed.matches_inventory(&snapshot.map, &snapshot.rows));
     }
 }
