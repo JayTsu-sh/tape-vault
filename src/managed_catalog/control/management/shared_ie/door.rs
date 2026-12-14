@@ -1,4 +1,4 @@
-//! Journal one authorized door cycle over the controller's full physical lock domain.
+//! Journal one authorized door cycle over the simulator's full physical lock domain.
 use super::*;
 use crate::scsi::transport::IeDoorCycle;
 

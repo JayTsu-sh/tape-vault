@@ -151,7 +151,8 @@ fn finalize_probe_epoch(
     Ok(())
 }
 
-// Reads facts without granting write access.
+// Private read algorithm, exercised on simulated media without minting a scope
+// or bypassing the opaque production capability. It exposes no writable state.
 fn capture_facts(
     device: &dyn ScsiTransport,
     volume: Uuid,
@@ -349,6 +350,13 @@ impl ReportStamp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ltfs::mkltfs::{MkltfsOptions, mkltfs};
+    use crate::ltfs::volume::LtfsVolume;
+    use crate::scsi::cdb::opcode;
+    use crate::scsi::sim::{
+        Fault, FaultAction, LogicalObject, SimCartridge, SimLibrary, SimTransport,
+    };
+    use std::path::PathBuf;
 
     struct EpochDevice(std::cell::Cell<Option<u64>>);
     impl ScsiTransport for EpochDevice {
@@ -439,5 +447,264 @@ mod tests {
         assert!(
             matches!(result, Err(TapeError::NotReady(reason)) if reason == "test authority lost")
         );
+    }
+
+    const BARCODE: &str = "PROBE01L8";
+    struct Case {
+        lib: SimLibrary,
+        dev: SimTransport,
+        volume: Uuid,
+        base: IndexSourceIdentity,
+        eod: u64,
+        budget: RecoveryBudget,
+        scratch: PathBuf,
+    }
+    impl Drop for Case {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.scratch);
+        }
+    }
+    impl Case {
+        fn new() -> Self {
+            let scratch = std::env::temp_dir().join(format!("attempt-probe-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&scratch).unwrap();
+            let mut budget = RecoveryBudget::default();
+            budget.index_scratch.directory = scratch.clone();
+            budget.index_scratch.max_bytes = 64 << 20;
+            budget.index_scratch.headroom_bytes = 0;
+            let lib = SimLibrary::new(1, 2, 1);
+            lib.insert_cartridge(SimCartridge::blank(BARCODE, 64 << 20), 0)
+                .unwrap();
+            lib.load_into_drive(BARCODE, 0).unwrap();
+            let dev = lib.drive(0);
+            mkltfs(
+                &dev,
+                &MkltfsOptions {
+                    block_size: 64 << 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let label = read_label_pair(&dev).unwrap();
+            let captured =
+                recovery::capture_complete_index_source(&TapeDrive::new(&dev), &label, &budget)
+                    .unwrap();
+            let base = captured.identity().unwrap();
+            let eod = captured.construct_end();
+            drop(captured);
+            Self {
+                lib,
+                dev,
+                volume: label.volume_uuid,
+                base,
+                eod,
+                budget,
+                scratch,
+            }
+        }
+        fn probe(&self) -> Result<PhysicalFacts> {
+            capture_facts(&self.dev, self.volume, &self.base, self.eod, &self.budget)
+        }
+        fn assert_read_only(&self, before: usize) {
+            let commands = self.dev.command_log();
+            assert!(!commands[before..].iter().any(|op| matches!(
+                *op,
+                0x04 | 0x0a | 0x10 | 0x15 | 0x19 | 0x1b | 0x55 | 0x5f | 0x8d | 0xa5 | 0xa6
+            )));
+        }
+        fn add_tail(&self, objects: Vec<LogicalObject>) {
+            assert!(self.lib.with_cartridge_mut(BARCODE, |cart| {
+                cart.partitions[1].objects.extend(objects);
+                cart.partitions[1].flushed = cart.partitions[1].objects.len();
+                cart.vcr += 1;
+            }));
+        }
+    }
+
+    #[test]
+    fn exact_clean_base_is_read_from_media_without_any_write_or_business_state() {
+        let case = Case::new();
+        let media_before = case.lib.cartridge(BARCODE).unwrap();
+        let before = case.dev.command_log().len();
+        let facts = case.probe().unwrap();
+        assert_eq!(facts.base.identity().unwrap(), case.base);
+        assert_eq!(facts.base.construct_end(), case.eod);
+        assert_eq!(facts.base.scope(), IndexSourceScope::Recorded);
+        assert_eq!(facts.report.dp.tail, TailKind::Complete);
+        assert!(facts.current.is_some());
+        case.assert_read_only(before);
+        let media_after = case.lib.cartridge(BARCODE).unwrap();
+        assert_eq!(media_before.mam, media_after.mam);
+        for (before, after) in media_before.partitions.iter().zip(&media_after.partitions) {
+            assert_eq!(before.objects, after.objects);
+        }
+    }
+
+    #[test]
+    fn t1_and_t2_keep_exact_recorded_base_and_never_force_clean_current_or_repair() {
+        for tail in [TailKind::UnindexedData, TailKind::TruncatedIndex] {
+            let case = Case::new();
+            let records = if tail == TailKind::UnindexedData {
+                vec![LogicalObject::Record(b"uncommitted-body".to_vec())]
+            } else {
+                vec![
+                    LogicalObject::Filemark,
+                    LogicalObject::Record(b"<?xml version=\"1.0\"?><ltfsindex".to_vec()),
+                ]
+            };
+            case.add_tail(records);
+            let before = case.dev.command_log().len();
+            let facts = case.probe().unwrap();
+            assert_eq!(facts.report.dp.tail, tail, "{:?}", facts.report.dp.notes);
+            assert_eq!(facts.base.identity().unwrap(), case.base);
+            assert!(facts.report.dp.eod > case.eod);
+            assert!(facts.current.is_none());
+            case.assert_read_only(before);
+        }
+    }
+
+    #[test]
+    fn unexpected_complete_head_is_only_observed_not_guessed_from_absent_actual_or_header() {
+        let case = Case::new();
+        let mut volume = LtfsVolume::mount(&case.dev).unwrap();
+        volume.append_bytes("new-body", b"new contents").unwrap();
+        volume.commit().unwrap();
+        drop(volume);
+        let before = case.dev.command_log().len();
+        let facts = case.probe().unwrap();
+        assert_eq!(facts.base.identity().unwrap(), case.base);
+        assert_eq!(
+            facts.current.unwrap().construct().generation,
+            case.base.head().generation + 1
+        );
+        case.assert_read_only(before);
+    }
+
+    #[test]
+    fn incremental_head_keeps_original_chain_and_ip_debt_instead_of_an_s4_verdict() {
+        let mut case = Case::new();
+        let mut volume = LtfsVolume::mount(&case.dev).unwrap();
+        volume
+            .append_bytes("delta-body", b"incremental contents")
+            .unwrap();
+        volume.commit_incremental().unwrap();
+        drop(volume);
+        let label = read_label_pair(&case.dev).unwrap();
+        let captured = recovery::capture_complete_index_source(
+            &TapeDrive::new(&case.dev),
+            &label,
+            &case.budget,
+        )
+        .unwrap();
+        case.base = captured.identity().unwrap();
+        case.eod = captured.construct_end();
+        assert!(case.base.head().incremental);
+        assert!(!case.base.predecessors().is_empty());
+        drop(captured);
+        let before = case.dev.command_log().len();
+        let facts = case.probe().unwrap();
+        assert!(facts.report.ip_debt);
+        assert_eq!(facts.base.identity().unwrap(), case.base);
+        assert_eq!(facts.current.unwrap().identity().unwrap(), case.base);
+        case.assert_read_only(before);
+    }
+
+    #[test]
+    fn wrong_volume_exact_eod_and_predecessor_sha_fail_closed_without_writes() {
+        let mut case = Case::new();
+        let before = case.dev.command_log().len();
+        assert!(
+            capture_facts(
+                &case.dev,
+                Uuid::new_v4(),
+                &case.base,
+                case.eod,
+                &case.budget
+            )
+            .is_err()
+        );
+        assert_eq!(case.dev.command_log().len(), before);
+        assert!(
+            capture_facts(
+                &case.dev,
+                case.volume,
+                &case.base,
+                case.eod + 1,
+                &case.budget
+            )
+            .is_err()
+        );
+        case.assert_read_only(before);
+        let mut volume = LtfsVolume::mount(&case.dev).unwrap();
+        volume.append_bytes("delta", b"data").unwrap();
+        volume.commit_incremental().unwrap();
+        drop(volume);
+        let label = read_label_pair(&case.dev).unwrap();
+        let capture = recovery::capture_complete_index_source(
+            &TapeDrive::new(&case.dev),
+            &label,
+            &case.budget,
+        )
+        .unwrap();
+        let actual = capture.identity().unwrap();
+        let mut predecessors = actual.predecessors().to_vec();
+        predecessors[0].sha256[0] ^= 1;
+        case.base = IndexSourceIdentity::new(actual.head(), predecessors).unwrap();
+        case.eod = capture.construct_end();
+        drop(capture);
+        let before = case.dev.command_log().len();
+        assert!(case.probe().is_err());
+        case.assert_read_only(before);
+    }
+
+    #[test]
+    fn fake_or_unknown_tail_and_exhausted_budget_cannot_create_evidence() {
+        let case = Case::new();
+        let mut budget = case.budget.clone();
+        budget.max_index_bytes = 1;
+        let before = case.dev.command_log().len();
+        assert!(capture_facts(&case.dev, case.volume, &case.base, case.eod, &budget).is_err());
+        case.assert_read_only(before);
+        let index = LtfsVolume::mount(&case.dev).unwrap().index().clone();
+        case.add_tail(vec![
+            LogicalObject::Filemark,
+            LogicalObject::Record(index.to_xml().unwrap().to_vec()),
+            LogicalObject::Filemark,
+        ]);
+        let before = case.dev.command_log().len();
+        assert!(case.probe().is_err());
+        case.assert_read_only(before);
+        let case = Case::new();
+        assert!(case.lib.with_cartridge_mut(BARCODE, |cart| {
+            cart.partitions[1].objects.truncate(3);
+            cart.partitions[1].flushed = 3;
+            cart.vcr += 1;
+        }));
+        let before = case.dev.command_log().len();
+        assert!(case.probe().is_err());
+        case.assert_read_only(before);
+    }
+
+    #[test]
+    fn read_host_error_and_read_unit_attention_do_not_return_partial_evidence() {
+        for action in [
+            FaultAction::HostError(7),
+            FaultAction::CheckCondition {
+                sense_key: 6,
+                asc: 0x29,
+                ascq: 0,
+            },
+        ] {
+            let case = Case::new();
+            case.dev.inject(Fault {
+                opcode: opcode::READ_6,
+                action,
+                after: 0,
+                remaining: 1,
+            });
+            let before = case.dev.command_log().len();
+            assert!(case.probe().is_err());
+            case.assert_read_only(before);
+        }
     }
 }

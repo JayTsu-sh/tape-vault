@@ -392,6 +392,297 @@ mod tests {
     use super::*;
     use crate::ltfs::index::{DirectoryNode, FileNode};
 
+    use crate::ltfs::mam::Mam;
+    use crate::ltfs::mkltfs::{MkltfsOptions, mkltfs};
+    use crate::ltfs::recovery::TailKind;
+    use crate::scsi::cdb::opcode;
+    use crate::scsi::reservation::fence;
+    use crate::scsi::sim::{Fault, FaultAction, SimCartridge, SimLibrary, SimTransport};
+
+    const FULL_BARCODE: &str = "FULL01L8";
+    fn nonempty_target() -> (SimLibrary, SimTransport, ReservationKey) {
+        let library = SimLibrary::new(1, 2, 1);
+        library
+            .insert_cartridge(SimCartridge::blank(FULL_BARCODE, 64 << 20), 0)
+            .unwrap();
+        library.load_into_drive(FULL_BARCODE, 0).unwrap();
+        let device = library.drive(0);
+        mkltfs(
+            &device,
+            &MkltfsOptions {
+                block_size: 4096,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let key = ReservationKey::new(1, 17);
+        fence(&device, key).unwrap();
+        let mut volume = LtfsVolume::mount(&device).unwrap();
+        volume.set_reservation_guard(Some(key));
+        for ordinal in 0..32 {
+            volume
+                .append_bytes(&format!("kept/{ordinal:02}"), b"original body")
+                .unwrap();
+        }
+        volume.commit().unwrap();
+        assert!(volume.index().to_xml().unwrap().len() > 4 * 4096);
+        drop(volume);
+        (library, device, key)
+    }
+    fn append_two_bodies(volume: &mut LtfsVolume<'_>) {
+        volume.append_bytes("new/one", b"first new body").unwrap();
+        volume.append_bytes("new/two", b"second new body").unwrap();
+    }
+    fn assert_dp_only_s4(
+        library: &SimLibrary,
+        device: &SimTransport,
+        before_commands: usize,
+        before_ip: &[crate::scsi::sim::LogicalObject],
+        previous: ActiveIndexIdentity,
+        current: ActiveIndexIdentity,
+    ) {
+        assert_eq!(current.generation, previous.generation + 1);
+        assert_eq!(current.volume_uuid, previous.volume_uuid);
+        assert_eq!(
+            library.cartridge(FULL_BARCODE).unwrap().partitions[0].objects,
+            before_ip
+        );
+        let commands = device.command_log();
+        assert_eq!(
+            commands[before_commands..]
+                .iter()
+                .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
+                .count(),
+            3
+        );
+        let ip_vci = Mam::with_partition(device, 0).read_vci().unwrap().unwrap();
+        let dp_vci = Mam::with_partition(device, 1).read_vci().unwrap().unwrap();
+        assert!(ip_vci.generation < current.generation);
+        assert_eq!(dp_vci.generation, current.generation);
+        assert_eq!(dp_vci.block, current.location.start_block);
+    }
+
+    #[test]
+    fn nonempty_target_adaptive_is_delta_but_group_sync_is_full_without_extra_ip_commit() {
+        // A real nonempty target, valid minimum block size and unchanged tree
+        // make the ordinary adaptive choice demonstrably Delta, not assumed.
+        let (_control_library, control, key) = nonempty_target();
+        let mut adaptive = LtfsVolume::mount(&control).unwrap();
+        adaptive.set_reservation_guard(Some(key));
+        append_two_bodies(&mut adaptive);
+        adaptive.sync_batch().unwrap();
+        assert!(adaptive.committed_index_construct().incremental);
+        assert!(adaptive.index().incremental);
+
+        let (library, device, key) = nonempty_target();
+        let mut volume = LtfsVolume::mount(&device).unwrap();
+        volume.set_reservation_guard(Some(key));
+        let previous =
+            ActiveIndexIdentity::from(volume.verified_committed_index_construct().unwrap());
+        let before_ip = library.cartridge(FULL_BARCODE).unwrap().partitions[0]
+            .objects
+            .clone();
+        append_two_bodies(&mut volume);
+        let before_commands = device.command_log().len();
+        let current = sync_reclaim_full_dp(&mut volume).unwrap();
+        assert!(
+            !current.incremental,
+            "group checkpoint must be Full on a nonempty target"
+        );
+        assert!(!volume.index().incremental);
+        assert_eq!(volume.index().previous_location, Some(previous.location));
+        assert_eq!(volume.index().previous_incremental_location, None);
+        assert_dp_only_s4(
+            &library,
+            &device,
+            before_commands,
+            &before_ip,
+            previous,
+            current,
+        );
+        drop(volume);
+        library.power_cut();
+        fence(&device, key).unwrap();
+        let mut reopened = LtfsVolume::mount(&device).unwrap();
+        reopened.set_reservation_guard(Some(key));
+        assert_eq!(
+            ActiveIndexIdentity::from(reopened.verified_committed_index_construct().unwrap()),
+            current
+        );
+        assert_eq!(reopened.recovery().dp.tail, TailKind::Complete);
+        assert!(reopened.recovery().ip_debt);
+        assert!(!reopened.index().incremental);
+        let mut bytes = Vec::new();
+        reopened.read_file_to_writer("new/two", &mut bytes).unwrap();
+        assert_eq!(bytes, b"second new body");
+        bytes.clear();
+        reopened.read_file_to_writer("kept/00", &mut bytes).unwrap();
+        assert_eq!(bytes, b"original body");
+    }
+
+    #[test]
+    fn delta_base_group_sync_is_full_with_original_full_and_delta_backlinks() {
+        let (library, device, key) = nonempty_target();
+        let mut volume = LtfsVolume::mount(&device).unwrap();
+        volume.set_reservation_guard(Some(key));
+        let full_base = volume.committed_index_construct();
+        volume
+            .append_bytes("delta-base", b"retained delta")
+            .unwrap();
+        volume.commit_incremental().unwrap();
+        let delta_base = volume.committed_index_construct();
+        assert!(delta_base.incremental);
+        let previous = ActiveIndexIdentity::from(delta_base);
+        let before_ip = library.cartridge(FULL_BARCODE).unwrap().partitions[0]
+            .objects
+            .clone();
+        append_two_bodies(&mut volume);
+        let before_commands = device.command_log().len();
+        let current = sync_reclaim_full_dp(&mut volume).unwrap();
+        assert!(
+            !current.incremental,
+            "a Delta base must still produce a Full group checkpoint"
+        );
+        assert!(!volume.index().incremental);
+        assert_eq!(volume.index().previous_location, Some(full_base.location));
+        assert_eq!(
+            volume.index().previous_incremental_location,
+            Some(delta_base.location)
+        );
+        assert_dp_only_s4(
+            &library,
+            &device,
+            before_commands,
+            &before_ip,
+            previous,
+            current,
+        );
+        drop(volume);
+        library.power_cut();
+        let reopened = LtfsVolume::mount(&device).unwrap();
+        assert_eq!(
+            ActiveIndexIdentity::from(reopened.committed_index_construct()),
+            current
+        );
+        assert!(!reopened.index().incremental);
+        let mut bytes = Vec::new();
+        reopened
+            .read_file_to_writer("delta-base", &mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"retained delta");
+    }
+
+    #[test]
+    fn group_full_sync_barrier_and_vci_failure_keep_old_committed_identity_and_freeze() {
+        for (opcode, after, expected_stage) in
+            [(opcode::WRITE_FILEMARKS_6, 2, "barrier"), (0x8d, 0, "vci")]
+        {
+            let (_library, device, key) = nonempty_target();
+            let mut volume = LtfsVolume::mount(&device).unwrap();
+            volume.set_reservation_guard(Some(key));
+            let previous = volume.committed_index_construct();
+            append_two_bodies(&mut volume);
+            device.inject(Fault {
+                opcode,
+                action: FaultAction::CheckCondition {
+                    sense_key: 3,
+                    asc: 0x0c,
+                    ascq: 0,
+                },
+                after,
+                remaining: 1,
+            });
+            let error = sync_reclaim_full_dp(&mut volume).unwrap_err();
+            assert!(
+                matches!(error, TapeError::CommitFailed { ref stage, .. } if stage == expected_stage)
+            );
+            assert_eq!(volume.committed_index_construct(), previous);
+            assert!(!volume.writable());
+            assert!(volume.verified_committed_index_construct().is_err());
+        }
+    }
+
+    #[test]
+    fn no_dirty_sync_and_adaptive_sync_preserve_head_and_issue_no_write_on_full_or_delta_base() {
+        for delta_base in [false, true] {
+            let (library, device, key) = nonempty_target();
+            let mut volume = LtfsVolume::mount(&device).unwrap();
+            volume.set_reservation_guard(Some(key));
+            if delta_base {
+                volume
+                    .append_bytes("existing-delta", b"kept delta")
+                    .unwrap();
+                volume.commit_incremental().unwrap();
+                assert!(volume.committed_index_construct().incremental);
+            }
+            let previous = volume.verified_committed_index_construct().unwrap();
+            let before = library.cartridge(FULL_BARCODE).unwrap();
+            let commands_before = device.command_log().len();
+            volume.sync().unwrap();
+            assert_eq!(
+                volume.verified_committed_index_construct().unwrap(),
+                previous
+            );
+            volume.sync_batch().unwrap();
+            assert_eq!(
+                volume.verified_committed_index_construct().unwrap(),
+                previous
+            );
+            let after = library.cartridge(FULL_BARCODE).unwrap();
+            assert_eq!(before.mam, after.mam);
+            for (left, right) in before.partitions.iter().zip(&after.partitions) {
+                assert_eq!(left.objects, right.objects);
+            }
+            assert!(
+                !device.command_log()[commands_before..]
+                    .iter()
+                    .any(|op| matches!(*op, 0x0a | 0x10 | 0x8d))
+            );
+        }
+    }
+
+    #[test]
+    fn zero_byte_bodies_still_commit_metadata_as_one_full_dp_generation() {
+        let (library, device, key) = nonempty_target();
+        let mut volume = LtfsVolume::mount(&device).unwrap();
+        volume.set_reservation_guard(Some(key));
+        let previous =
+            ActiveIndexIdentity::from(volume.verified_committed_index_construct().unwrap());
+        let before_ip = library.cartridge(FULL_BARCODE).unwrap().partitions[0]
+            .objects
+            .clone();
+        volume.append_bytes("empty/one", b"").unwrap();
+        volume.append_bytes("empty/two", b"").unwrap();
+        let before_commands = device.command_log().len();
+        let current = sync_reclaim_full_dp(&mut volume).unwrap();
+        assert!(!current.incremental);
+        assert_eq!(volume.index().find_file("empty/one").unwrap().length, 0);
+        assert_eq!(volume.index().find_file("empty/two").unwrap().length, 0);
+        assert_dp_only_s4(
+            &library,
+            &device,
+            before_commands,
+            &before_ip,
+            previous,
+            current,
+        );
+        drop(volume);
+        library.power_cut();
+        let reopened = LtfsVolume::mount(&device).unwrap();
+        assert_eq!(
+            ActiveIndexIdentity::from(reopened.committed_index_construct()),
+            current
+        );
+        let mut bytes = Vec::new();
+        assert_eq!(
+            reopened
+                .read_file_to_writer("empty/one", &mut bytes)
+                .unwrap(),
+            0
+        );
+        assert!(bytes.is_empty());
+    }
+
     #[test]
     fn quota_includes_each_archive_and_checks_exact_boundary() {
         assert_eq!(required_file_count(3, 2, 7).unwrap(), 7);

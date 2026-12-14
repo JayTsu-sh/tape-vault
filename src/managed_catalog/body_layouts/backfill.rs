@@ -291,6 +291,10 @@ pub(crate) struct VerifiedExistingCopyLayout {
 }
 
 impl VerifiedExistingCopyLayout {
+    #[cfg(test)]
+    pub(in crate::managed_catalog) fn test_binding(&self) -> &CopyLayoutBinding {
+        &self.binding
+    }
     pub(crate) fn from_captured(
         source: &ActiveReadSource,
         captured: &CapturedIndexSource,

@@ -467,6 +467,8 @@ impl std::fmt::Display for ScsiDevice {
 
 /// 把一次命令的 SCSI 状态、sense 与传输结果归类为 `Result`。
 ///
+/// `ScsiDevice` 与 `SimTransport` 共用这一逻辑，保证模拟器与真实设备对
+/// CHECK CONDITION / RESERVATION CONFLICT / BUSY 等状态的处理完全一致：
 /// status != GOOD 要分门别类报错，而不是当成功返回 — 否则像 0x18
 /// (RESERVATION CONFLICT)、0x08 (BUSY) 这类不带 sense 的状态会被吞掉，
 /// 上层会以为命令成功执行（实际上 target 根本没动）。

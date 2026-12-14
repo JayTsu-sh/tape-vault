@@ -386,6 +386,9 @@ pub(in crate::daemon) mod assign;
 #[cfg(feature = "fdb")]
 pub(in crate::daemon) mod initialize;
 
+#[cfg(all(test, feature = "fdb"))]
+mod observations_fixture;
+
 #[cfg(feature = "fdb")]
 mod library_handoff;
 #[cfg(feature = "fdb")]

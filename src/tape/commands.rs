@@ -901,11 +901,155 @@ fn short_position_matches(buf: &[u8; 20], partition: u8, block: u64) -> bool {
 }
 
 #[cfg(all(test, feature = "fdb"))]
-mod block_mode_tests {}
+mod block_mode_tests {
+    use super::*;
+    use crate::scsi::sim::{Fault, FaultAction, SimCartridge, SimLibrary};
+
+    #[test]
+    fn fixed_read_accepts_four_records_and_reports_a_confirmed_short_record() {
+        let lib = SimLibrary::new(1, 2, 1);
+        lib.insert_cartridge(SimCartridge::blank("BATCH0L8", 64 << 20), 0)
+            .unwrap();
+        lib.load_into_drive("BATCH0L8", 0).unwrap();
+        let device = lib.drive(0);
+        let drive = TapeDrive::new(&device);
+        for byte in 0..6 {
+            assert_eq!(
+                drive.write_block(&vec![byte; BATCH_RECORD_BYTES]).unwrap(),
+                BATCH_RECORD_BYTES
+            );
+        }
+        drive.write_block(b"short").unwrap();
+        drive.locate(0, 0, true).unwrap();
+        let mut data = vec![0xff; BATCH_RECORD_BYTES * BATCH_RECORDS];
+        assert_eq!(
+            drive
+                .with_fixed_batches(|| Ok(()), || drive.read_fixed_batch(&mut data))
+                .unwrap(),
+            Some(true)
+        );
+        for (byte, record) in data.as_chunks::<BATCH_RECORD_BYTES>().0.iter().enumerate() {
+            assert!(record.iter().all(|b| *b == byte as u8));
+        }
+        assert!(drive.position_matches(0, 4).unwrap());
+        assert_eq!(
+            drive
+                .with_fixed_batches(|| Ok(()), || drive.read_fixed_batch(&mut data))
+                .unwrap(),
+            Some(false)
+        );
+        assert!(drive.position_matches(0, 7).unwrap());
+        assert_eq!(drive.block_mode().unwrap(), Some((16, 0)));
+        drive.locate(0, 6, true).unwrap();
+        assert_eq!(
+            drive.read_block(&mut data[..BATCH_RECORD_BYTES]).unwrap(),
+            5
+        );
+        assert_eq!(&data[..5], b"short");
+    }
+
+    #[test]
+    fn a_fresh_drive_handle_can_restore_an_unsettled_mode() {
+        let lib = SimLibrary::new(1, 2, 1);
+        let device = lib.drive(0);
+        let drive = TapeDrive::new(&device);
+        device.inject(Fault {
+            opcode: cdb::opcode::MODE_SELECT_10,
+            after: 1,
+            remaining: 1,
+            action: FaultAction::HostError(7),
+        });
+        let result = drive.with_fixed_batches(|| Ok(()), || Ok(()));
+        assert!(matches!(result, Err(TapeError::NotReady(_))));
+        let replacement = lib.drive(0);
+        let replacement = TapeDrive::new(&replacement);
+        assert_eq!(
+            replacement.block_mode().unwrap(),
+            Some((16, BATCH_RECORD_BYTES))
+        );
+        replacement.restore_variable_blocks().unwrap();
+        assert_eq!(replacement.block_mode().unwrap(), Some((16, 0)));
+    }
+
+    #[test]
+    fn a_definite_mode_select_rejection_leaves_variable_reads_available() {
+        let lib = SimLibrary::new(1, 2, 1);
+        let device = lib.drive(0);
+        let drive = TapeDrive::new(&device);
+        device.inject(Fault {
+            opcode: cdb::opcode::MODE_SELECT_10,
+            after: 0,
+            remaining: 1,
+            action: FaultAction::CheckCondition {
+                sense_key: 5,
+                asc: 0x26,
+                ascq: 0,
+            },
+        });
+        let result =
+            drive.with_fixed_batches(|| Ok(()), || -> Result<()> { panic!("invalid fixed mode") });
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(drive.block_mode().unwrap(), Some((16, 0)));
+    }
+}
 
 #[cfg(test)]
 mod position_tests {
     use super::short_position_matches;
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn forward_read_streams_across_filemarks_and_bounds_skip_work() {
+        use super::TapeDrive;
+        use crate::scsi::sim::{SimCartridge, SimLibrary};
+        let library = SimLibrary::new(1, 1, 0);
+        library
+            .insert_cartridge(SimCartridge::blank("FWD00L8", 1 << 20), 0)
+            .unwrap();
+        library.load_into_drive("FWD00L8", 0).unwrap();
+        let raw = library.drive(0);
+        let drive = TapeDrive::new(&raw);
+        assert!(drive.test_unit_ready().unwrap());
+        drive.write_block(b"skip-first").unwrap();
+        drive.write_filemark(1).unwrap();
+        drive.write_block(b"skip-third").unwrap();
+        drive.write_block(b"target").unwrap();
+        for _ in 0..70 {
+            drive.write_block(b"distant").unwrap();
+        }
+        drive.write_filemark(0).unwrap();
+        drive.locate(0, 0, true).unwrap();
+        let before = raw.command_log().len();
+        let mut buffer = [0; 128];
+        drive.read_forward_to(0, 3, &mut buffer).unwrap();
+        assert!(!raw.command_log()[before..].contains(&0x92));
+        let n = drive.read_block(&mut buffer).unwrap();
+        assert_eq!(&buffer[..n], b"target");
+        let before = raw.command_log().len();
+        drive.read_forward_to(0, 70, &mut buffer).unwrap();
+        assert_eq!(
+            raw.command_log()[before..]
+                .iter()
+                .filter(|op| **op == 0x92)
+                .count(),
+            1
+        );
+        assert!(
+            !raw.command_log()[before..].contains(&0x08),
+            "大间隔不逐记录扫描"
+        );
+        let before = raw.command_log().len();
+        drive.read_forward_to(0, 3, &mut buffer).unwrap();
+        assert_eq!(
+            raw.command_log()[before..]
+                .iter()
+                .filter(|op| **op == 0x92)
+                .count(),
+            1
+        );
+        assert_eq!(drive.read_block(&mut buffer).unwrap(), 6);
+        assert_eq!(&buffer[..6], b"target");
+    }
 
     #[test]
     fn short_position_requires_exact_unoverflowed_location_and_partition() {

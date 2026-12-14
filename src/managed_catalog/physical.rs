@@ -158,6 +158,10 @@ pub(super) fn validate_active_file_intent(intent: &ActiveFileIntent) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ltfs::mkltfs::{MkltfsOptions, mkltfs};
+    use crate::scsi::sim::{SimCartridge, SimLibrary};
+    use sha2::{Digest, Sha256};
+    use std::io::Cursor;
 
     #[test]
     fn upload_paths_reject_xml_forbidden_characters_before_admission() {
@@ -211,5 +215,91 @@ mod tests {
             intent.ltfs_path().is_ok(),
             "合法 XML 特殊字符由索引 writer 转义"
         );
+    }
+
+    #[test]
+    fn real_simulated_append_yields_exact_precommit_receipt() {
+        let library = SimLibrary::new(1, 4, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("FDB001L8", 64 << 20), 0)
+            .unwrap();
+        library.load_into_drive("FDB001L8", 0).unwrap();
+        let drive = library.drive(0);
+        mkltfs(
+            &drive,
+            &MkltfsOptions {
+                volume_id: "FDB001".into(),
+                block_size: 64 * 1024,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut volume = LtfsVolume::mount(&drive).unwrap();
+        let bytes = b"FDB physical receipt";
+        let digest = ContentDigest::Sha256(Sha256::digest(bytes).into());
+        let intent = ActiveFileIntent {
+            barcode_constraint: None,
+            namespace: Uuid::new_v4(),
+            parent: Uuid::new_v4(),
+            parent_path: b"/nested".to_vec(),
+            name: b"sample".to_vec(),
+            file_id: Uuid::new_v4(),
+            expected_version: None,
+            operation_id: Uuid::new_v4(),
+            request_epoch: 1,
+            library_serial: "SIM-CHANGER".into(),
+            pool_id: Some(Uuid::new_v4()),
+            owner_epoch: 7,
+            volume_id: volume.label().volume_uuid,
+            volume_generation: volume.index().generation + 1,
+            volume_scan_id: Uuid::new_v4(),
+            expected_size: bytes.len() as u64,
+            expected_digest: digest,
+        };
+        assert_eq!(intent.ltfs_path().unwrap(), "/nested/sample");
+        let mut oversized = intent.clone();
+        oversized.parent_path = format!("/{}", vec!["p".repeat(250); 8].join("/")).into_bytes();
+        oversized.name = vec![b'n'; 50];
+        assert!(oversized.ltfs_path().is_err());
+        assert!(prepare_active_file(&volume, "/nested/sample", &intent).is_err());
+        volume
+            .append_file("/nested/sample", &mut Cursor::new(bytes))
+            .unwrap();
+        let prepared = prepare_active_file(&volume, "/nested/sample", &intent).unwrap();
+        assert_eq!(prepared.receipt.volume_id, volume.label().volume_uuid);
+        assert_eq!(
+            prepared.receipt.volume_generation,
+            volume.index().generation + 1
+        );
+        assert_eq!(prepared.receipt.content_digest, digest);
+        let mut invalid = prepared.receipt.clone();
+        invalid.expected_version = Some(0);
+        invalid.copy_id = derive_copy_id(&invalid);
+        assert!(
+            validate_receipt(&invalid).is_err(),
+            "zero previous must not alias an original create receipt"
+        );
+        assert_eq!(
+            prepared.receipt.ltfs_file_uid,
+            prepared.attributes.meta().unwrap().file_uid
+        );
+        assert_eq!(prepared.receipt.copy_id, derive_copy_id(&prepared.receipt));
+        let mut wrong = intent.clone();
+        wrong.expected_size += 1;
+        assert!(prepare_active_file(&volume, "/nested/sample", &wrong).is_err());
+        wrong = intent.clone();
+        wrong.expected_digest = ContentDigest::Sha256([0; 32]);
+        assert!(prepare_active_file(&volume, "/nested/sample", &wrong).is_err());
+        wrong = intent.clone();
+        wrong.volume_id = Uuid::new_v4();
+        assert!(prepare_active_file(&volume, "/nested/sample", &wrong).is_err());
+        wrong = intent.clone();
+        wrong.volume_generation += 1;
+        assert!(prepare_active_file(&volume, "/nested/sample", &wrong).is_err());
+        wrong = intent.clone();
+        wrong.parent_path = b"/".to_vec();
+        assert!(prepare_active_file(&volume, "/nested/sample", &wrong).is_err());
+        volume.sync_batch().unwrap();
+        assert!(prepare_active_file(&volume, "/nested/sample", &intent).is_err());
     }
 }

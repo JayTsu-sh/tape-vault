@@ -374,3 +374,6 @@ impl ManagedCatalog {
         })
     }
 }
+
+#[cfg(test)]
+mod plan_tests;

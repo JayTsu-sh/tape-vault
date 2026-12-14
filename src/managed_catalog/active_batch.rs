@@ -603,6 +603,25 @@ fn layout_requirement(
     }
 }
 
+#[cfg(test)]
+pub(in crate::managed_catalog) async fn test_layout_requirement_at(
+    tr: &Transaction,
+    serial: &str,
+    volume: Uuid,
+    generation: u64,
+) -> Result<body_layouts::BatchLayoutRequirement> {
+    let header = Header::decode(
+        &tr.get(&batch_key(volume, generation), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?,
+    )?;
+    let (scan, source) = active_volume::observed_at(tr, serial, volume).await?;
+    if source.generation != generation || header.scan_id != scan.id {
+        return Err(CatalogError::Incomplete);
+    }
+    Ok(layout_requirement(header, source))
+}
+
 async fn complete_preparation_at(
     tr: &Transaction,
     volume: Uuid,

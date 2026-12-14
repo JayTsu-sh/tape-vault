@@ -260,3 +260,27 @@ impl ManagedCatalog {
         }).await?
     }
 }
+
+#[cfg(test)]
+impl ManagedCatalog {
+    pub(crate) async fn verify_legacy_release_snapshot(
+        &self,
+        ns: Uuid,
+        serial: &str,
+        release: Uuid,
+        active: bool,
+    ) {
+        // Keep the simulated downgrade transaction-local so normal acquire still tests detailed evidence.
+        let tr = self.db.create_trx().unwrap();
+        let key = manifest_key(serial, release);
+        let mut manifest = read::<HandoffManifest>(&tr, &key).await.unwrap().unwrap();
+        manifest.detailed = false;
+        write(&tr, &key, &manifest).unwrap();
+        assert_eq!(
+            require_handoff_manifest_at(&tr, ns, serial, release)
+                .await
+                .is_ok(),
+            active
+        );
+    }
+}

@@ -481,6 +481,541 @@ impl ManagedCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    fn elsewhere(action: impl FnOnce() + Send) {
+        std::thread::scope(|scope| scope.spawn(action).join().unwrap());
+    }
+
+    struct Intercept<'a> {
+        data: Cursor<&'a [u8]>,
+        at: u64,
+        action: Option<Box<dyn FnOnce() + 'a>>,
+    }
+    impl Read for Intercept<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.data.position() >= self.at
+                && let Some(action) = self.action.take()
+            {
+                action();
+            }
+            self.data.read(buffer)
+        }
+    }
+    struct AfterOutput<'a> {
+        bytes: Vec<u8>,
+        total: usize,
+        action: Option<Box<dyn FnOnce() + 'a>>,
+    }
+    impl Write for AfterOutput<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.bytes.extend_from_slice(bytes);
+            if self.bytes.len() == self.total
+                && let Some(action) = self.action.take()
+            {
+                action();
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；SimLibrary 生成真实计划，不访问设备"]
+    async fn node_plan_upload_is_resumable_immutable_scoped_and_fenced() {
+        use crate::ltfs::index::Xattr;
+        use crate::ltfs::mkltfs::{MkltfsOptions, mkltfs};
+        use crate::ltfs::volume::LtfsVolume;
+        use crate::scsi::reservation::{ReservationKey, fence};
+        use crate::scsi::sim::{SimCartridge, SimLibrary};
+        use serde_json::json;
+
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let ns = Uuid::new_v4();
+        let serial = format!("SIM-PLAN-{ns}");
+        let challenge = Uuid::new_v4();
+        let replies = (1..=3).map(|id| json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":id,"term":7,"leader":2,
+            "role":if id==2 {"Leader"} else {"Follower"},"members":{"1":"a:1","2":"b:2","3":"c:3"},
+            "quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect::<Vec<_>>();
+        let proof = verify_native_barriers(&serial, challenge, &replies).unwrap();
+        let route = catalog.initialize_native_library(ns, &proof).await.unwrap();
+        catalog
+            .claim_active_owner_epoch(&serial, 100)
+            .await
+            .unwrap();
+
+        let library = SimLibrary::new(1, 4, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("PLAN001L8", 64 << 20), 0)
+            .unwrap();
+        library.load_into_drive("PLAN001L8", 0).unwrap();
+        let dev = library.drive(0);
+        mkltfs(
+            &dev,
+            &MkltfsOptions {
+                volume_id: "PLN001".into(),
+                block_size: 64 << 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let reservation = ReservationKey::new(1, 100);
+        fence(&dev, reservation).unwrap();
+        let mut volume = LtfsVolume::mount(&dev).unwrap();
+        volume.set_reservation_guard(Some(reservation));
+        volume
+            .append_file("/file", &mut Cursor::new(b"preserved body"))
+            .unwrap();
+        volume.sync_batch().unwrap();
+        let previous = volume.verified_committed_index_construct().unwrap().into();
+        let context = NodeMutationContext {
+            library_serial: serial.clone(),
+            namespace: ns,
+            pool: Uuid::new_v4(),
+            operation: Uuid::new_v4(),
+            request_epoch: 1,
+            owner_epoch: 100,
+            parent: Uuid::new_v4(),
+            parent_version: 1,
+            node: Uuid::new_v4(),
+            expected_version: Some(1),
+            scan: Uuid::new_v4(),
+            previous,
+            path: "/file".into(),
+        };
+        let canonical_ancestors = vec![NodeMutationAncestor {
+            path: "/".into(),
+            id: context.parent,
+            version: context.parent_version,
+            attributes: NodeAttributes::from_directory(&volume.index().root).unwrap(),
+        }];
+        let canonical_target =
+            NodeAttributes::from_file(volume.index().find_file("/file").unwrap()).unwrap();
+        let plan = NodeMutationPlan::prepare(
+            context,
+            NodeMutation::SetXattr {
+                attribute: Xattr {
+                    key: "large-unknown".into(),
+                    value: "x".repeat(200_000),
+                    base64: false,
+                },
+                mode: XattrMode::Upsert,
+            },
+            volume.index(),
+            "2026-10-31T08:00:00.000000000Z",
+            &canonical_ancestors,
+            Some((NodeKind::File, &canonical_target)),
+        )
+        .unwrap();
+        let bytes = plan.encode().unwrap();
+        let object = NodePlanObject::for_bytes(&serial, ns, &bytes, bytes.len()).unwrap();
+        assert_eq!(object.digest(), plan.fingerprint());
+        assert!(object.chunks() > 3);
+        assert!(
+            catalog
+                .db
+                .create_trx()
+                .unwrap()
+                .get(&node_key(ns, plan.context().node), false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // A short stream persists only complete chunks and is never readable.
+        let partial = &bytes[..CHUNK_SIZE * 2 + 3];
+        assert!(matches!(
+            catalog
+                .upload_node_plan_object(route, 100, &object, &mut Cursor::new(partial))
+                .await,
+            Err(CatalogError::NodePlanIo { .. })
+        ));
+        let mut output = Vec::new();
+        assert!(matches!(
+            catalog
+                .node_plan_object_to(route, 100, &object, bytes.len(), &mut output)
+                .await,
+            Err(CatalogError::Incomplete)
+        ));
+        assert!(output.is_empty());
+        assert_eq!(
+            catalog
+                .upload_node_plan_object(route, 100, &object, &mut Cursor::new(&bytes))
+                .await
+                .unwrap(),
+            NodePlanUpload::Sealed
+        );
+        assert_eq!(
+            catalog
+                .upload_node_plan_object(route, 100, &object, &mut Cursor::new(&bytes))
+                .await
+                .unwrap(),
+            NodePlanUpload::AlreadySealed
+        );
+        catalog
+            .node_plan_object_to(route, 100, &object, bytes.len(), &mut output)
+            .await
+            .unwrap();
+        assert_eq!(output, bytes);
+        assert_eq!(NodeMutationPlan::decode(&output).unwrap(), plan);
+        assert_eq!(
+            catalog
+                .load_node_mutation_plan(route, 100, &object, bytes.len())
+                .await
+                .unwrap(),
+            plan
+        );
+        assert_eq!(
+            catalog
+                .upload_node_mutation_plan(route, 100, &plan, bytes.len())
+                .await
+                .unwrap(),
+            object
+        );
+        assert!(matches!(
+            catalog
+                .upload_node_mutation_plan(route, 99, &plan, bytes.len())
+                .await,
+            Err(CatalogError::OwnerFenced)
+        ));
+        assert_eq!(
+            ActiveIndexIdentity::from(volume.verified_committed_index_construct().unwrap()),
+            previous
+        );
+        assert!(
+            volume
+                .index()
+                .find_file("/file")
+                .unwrap()
+                .xattr("large-unknown")
+                .is_none()
+        );
+        assert!(
+            catalog
+                .discard_partial_node_plan_object(route, 100, &object)
+                .await
+                .is_err()
+        );
+
+        let mut altered = bytes.clone();
+        altered[CHUNK_SIZE] ^= 1;
+        assert!(
+            catalog
+                .upload_node_plan_object(route, 100, &object, &mut Cursor::new(&altered))
+                .await
+                .is_err()
+        );
+        assert!(
+            catalog
+                .node_plan_object_to(route, 100, &object, bytes.len() - 1, &mut Vec::new())
+                .await
+                .is_err()
+        );
+        assert!(
+            catalog
+                .node_plan_object_to(route, 99, &object, bytes.len(), &mut Vec::new())
+                .await
+                .is_err()
+        );
+        let other_ns =
+            NodePlanObject::for_bytes(&serial, Uuid::new_v4(), &bytes, bytes.len()).unwrap();
+        let other_library =
+            NodePlanObject::for_bytes("OTHER-PLAN", ns, &bytes, bytes.len()).unwrap();
+        for wrong in [&other_ns, &other_library] {
+            assert!(
+                catalog
+                    .upload_node_plan_object(route, 100, wrong, &mut Cursor::new(&bytes))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                catalog
+                    .node_plan_object_to(route, 100, wrong, bytes.len(), &mut Vec::new())
+                    .await
+                    .is_err()
+            );
+        }
+
+        // Inert storage permits opaque bytes, but typed loading never accepts
+        // bytes for a different library or a non-plan payload as a node plan.
+        let mut wrong_scope = plan.context().clone();
+        wrong_scope.namespace = Uuid::new_v4();
+        let wrong_plan = NodeMutationPlan::prepare(
+            wrong_scope,
+            plan.mutation().clone(),
+            volume.index(),
+            "2026-10-31T08:00:00.000000000Z",
+            &canonical_ancestors,
+            Some((NodeKind::File, &canonical_target)),
+        )
+        .unwrap();
+        let wrong_bytes = wrong_plan.encode().unwrap();
+        let wrong =
+            NodePlanObject::for_bytes(&serial, ns, &wrong_bytes, wrong_bytes.len()).unwrap();
+        catalog
+            .upload_node_plan_object(route, 100, &wrong, &mut wrong_bytes.as_slice())
+            .await
+            .unwrap();
+        assert!(
+            catalog
+                .load_node_mutation_plan(route, 100, &wrong, wrong_bytes.len())
+                .await
+                .is_err()
+        );
+
+        // Overlong input and bad digests cannot seal. Explicit reset is needed
+        // for poisoned complete chunks; it must fence writers of the old token.
+        let payload = vec![7; CHUNK_SIZE * 3 + 1];
+        let reset = NodePlanObject::for_bytes(&serial, ns, &payload, payload.len()).unwrap();
+        let mut overlong = payload.clone();
+        overlong.push(8);
+        assert!(
+            catalog
+                .upload_node_plan_object(route, 100, &reset, &mut Cursor::new(overlong))
+                .await
+                .is_err()
+        );
+        assert!(
+            !progress_at(&catalog.db.create_trx().unwrap(), &reset)
+                .await
+                .unwrap()
+                .sealed
+        );
+        assert!(
+            catalog
+                .discard_partial_node_plan_object(route, 100, &reset)
+                .await
+                .unwrap()
+        );
+        let mut bad = payload.clone();
+        bad[0] ^= 1;
+        assert!(
+            catalog
+                .upload_node_plan_object(route, 100, &reset, &mut Cursor::new(bad))
+                .await
+                .is_err()
+        );
+        assert!(
+            !progress_at(&catalog.db.create_trx().unwrap(), &reset)
+                .await
+                .unwrap()
+                .sealed
+        );
+        assert!(
+            catalog
+                .upload_node_plan_object(route, 100, &reset, &mut Cursor::new(&payload))
+                .await
+                .is_err()
+        );
+        assert!(
+            catalog
+                .discard_partial_node_plan_object(route, 100, &reset)
+                .await
+                .unwrap()
+        );
+        let mut input = Intercept {
+            data: Cursor::new(&payload),
+            at: CHUNK_SIZE as u64,
+            action: Some(Box::new(|| {
+                elsewhere(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(async {
+                            assert!(
+                                catalog
+                                    .discard_partial_node_plan_object(route, 100, &reset)
+                                    .await
+                                    .unwrap()
+                            );
+                            catalog
+                                .upload_node_plan_object(
+                                    route,
+                                    100,
+                                    &reset,
+                                    &mut Cursor::new(&payload),
+                                )
+                                .await
+                                .unwrap();
+                        })
+                });
+            })),
+        };
+        assert!(
+            catalog
+                .upload_node_plan_object(route, 100, &reset, &mut input)
+                .await
+                .is_err()
+        );
+        let mut recovered = Vec::new();
+        catalog
+            .node_plan_object_to(route, 100, &reset, payload.len(), &mut recovered)
+            .await
+            .unwrap();
+        assert_eq!(recovered, payload);
+
+        // Corruption in sealed storage is detected even at the same length.
+        let tr = catalog.db.create_trx().unwrap();
+        let original = tr
+            .get(&reset.chunk(0), false)
+            .await
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        let mut damaged = original.clone();
+        damaged[0] ^= 1;
+        tr.set(&reset.chunk(0), &damaged);
+        tr.commit().await.unwrap();
+        assert!(
+            catalog
+                .node_plan_object_to(route, 100, &reset, payload.len(), &mut Vec::new())
+                .await
+                .is_err()
+        );
+        let tr = catalog.db.create_trx().unwrap();
+        tr.clear(&reset.chunk(0));
+        tr.commit().await.unwrap();
+        assert!(
+            catalog
+                .node_plan_object_to(route, 100, &reset, payload.len(), &mut Vec::new())
+                .await
+                .is_err()
+        );
+        let tr = catalog.db.create_trx().unwrap();
+        tr.set(&reset.chunk(0), &original[..1]);
+        tr.commit().await.unwrap();
+        assert!(
+            catalog
+                .node_plan_object_to(route, 100, &reset, payload.len(), &mut Vec::new())
+                .await
+                .is_err()
+        );
+        let tr = catalog.db.create_trx().unwrap();
+        tr.set(&reset.chunk(0), &original);
+        tr.commit().await.unwrap();
+
+        // The final owner check must run after the last byte was delivered.
+        let mut sink = AfterOutput {
+            bytes: Vec::new(),
+            total: payload.len(),
+            action: Some(Box::new(|| {
+                elsewhere(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(async {
+                            catalog
+                                .claim_active_owner_epoch(&serial, 101)
+                                .await
+                                .unwrap();
+                        })
+                });
+            })),
+        };
+        assert!(
+            catalog
+                .node_plan_object_to(route, 100, &reset, payload.len(), &mut sink)
+                .await
+                .is_err()
+        );
+        assert_eq!(sink.bytes, payload);
+        catalog
+            .node_plan_object_to(route, 101, &reset, payload.len(), &mut Vec::new())
+            .await
+            .unwrap();
+        assert!(
+            catalog
+                .load_node_mutation_plan(route, 101, &reset, payload.len())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            catalog
+                .load_node_mutation_plan(route, 101, &object, bytes.len())
+                .await
+                .unwrap(),
+            plan
+        );
+
+        let payload2 = vec![9; CHUNK_SIZE * 3];
+        let unfinished = NodePlanObject::for_bytes(&serial, ns, &payload2, payload2.len()).unwrap();
+        let mut input = Intercept {
+            data: Cursor::new(&payload2),
+            at: CHUNK_SIZE as u64,
+            action: Some(Box::new(|| {
+                elsewhere(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(async {
+                            catalog
+                                .claim_active_owner_epoch(&serial, 102)
+                                .await
+                                .unwrap();
+                        })
+                });
+            })),
+        };
+        assert!(
+            catalog
+                .upload_node_plan_object(route, 101, &unfinished, &mut input)
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            catalog
+                .node_plan_object_to(route, 102, &unfinished, payload2.len(), &mut Vec::new())
+                .await,
+            Err(CatalogError::Incomplete)
+        ));
+        catalog
+            .upload_node_plan_object(route, 102, &unfinished, &mut Cursor::new(&payload2))
+            .await
+            .unwrap();
+        assert!(
+            catalog
+                .db
+                .create_trx()
+                .unwrap()
+                .get(&node_key(ns, plan.context().node), false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let orphan = NodePlanObject::for_bytes(&serial, ns, b"orphan", 6).unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        tr.set(&orphan.chunk(0), b"orphan");
+        tr.commit().await.unwrap();
+        assert!(matches!(
+            catalog
+                .upload_node_plan_object(route, 102, &orphan, &mut Cursor::new(b"orphan"))
+                .await,
+            Err(CatalogError::Corrupt(_))
+        ));
+        assert!(matches!(
+            catalog
+                .discard_partial_node_plan_object(route, 102, &orphan)
+                .await,
+            Err(CatalogError::Corrupt(_))
+        ));
+        let tr = catalog.db.create_trx().unwrap();
+        tr.clear(&orphan.chunk(0));
+        tr.commit().await.unwrap();
+        assert!(
+            !catalog
+                .discard_partial_node_plan_object(route, 102, &orphan)
+                .await
+                .unwrap()
+        );
+    }
     #[test]
     fn reference_and_progress_are_strict_scoped_and_bounded() {
         let ns = Uuid::new_v4();

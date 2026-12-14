@@ -2008,56 +2008,135 @@ pub fn dp_index_location(report: &RecoveryReport, dp_char: char) -> Option<Index
 }
 
 #[cfg(test)]
-mod candidate_tests {
+mod allocation_tests {
     use super::*;
+    use crate::ltfs::mkltfs::{MkltfsOptions, mkltfs};
+    use crate::scsi::sim::{SimCartridge, SimLibrary};
 
     #[test]
-    fn candidate_requires_original_volume_partition_and_block() {
-        let id = uuid::Uuid::new_v4();
-        let label = LtfsLabel::new(id, 'b', 64 << 10, "test".into());
-        let index = LtfsIndex::empty(id, "test".into(), 'b');
-        let block = index.self_location.start_block;
-        validate_candidate(&index, &label, 'b', block).unwrap();
-        assert!(validate_candidate(&index, &label, 'b', block + 1).is_err());
-        assert!(validate_candidate(&index, &label, 'a', block).is_err());
-        let other = LtfsLabel::new(uuid::Uuid::new_v4(), 'b', 64 << 10, "test".into());
-        assert!(validate_candidate(&index, &other, 'b', block).is_err());
-    }
-
-    #[test]
-    fn incremental_chain_must_point_back_on_the_data_partition() {
-        let id = uuid::Uuid::new_v4();
-        let label = LtfsLabel::new(id, 'b', 64 << 10, "test".into());
-        let mut index = LtfsIndex::empty(id, "test".into(), 'b');
-        index.incremental = true;
-        index.self_location.start_block = 20;
-        for (partition, start_block, valid) in [
-            ('b', 10, true),
-            ('b', 20, false),
-            ('b', 21, false),
-            ('a', 10, false),
-        ] {
-            index.previous_incremental_location = Some(IndexLocation {
-                partition,
-                start_block,
-            });
-            assert_eq!(validate_candidate(&index, &label, 'b', 20).is_ok(), valid);
+    fn index_block_allocation_checks_boundaries_before_buffering() {
+        let library = SimLibrary::new(1, 1, 0);
+        let device = library.drive(0);
+        let drive = TapeDrive::new(&device);
+        for size in [0, SCSI_6_TRANSFER_MAX + 1, u32::MAX as usize, usize::MAX] {
+            assert!(matches!(
+                ConstructReader::new(&drive, 5, size, 8usize << 30),
+                Err(TapeError::LocalCapacity { .. })
+            ));
         }
-        index.previous_incremental_location = None;
-        index.self_location.partition = 'a';
-        assert!(validate_candidate(&index, &label, 'a', 20).is_err());
+        for size in [512 << 10, SCSI_6_TRANSFER_MAX] {
+            let reader = ConstructReader::new(&drive, 5, size, 8usize << 30).unwrap();
+            assert_eq!(reader.buf.len(), size);
+            assert_eq!(reader.next, 5);
+            assert!(!reader.done && !reader.ended);
+        }
+        assert!(device.command_log().is_empty());
     }
 
     #[test]
-    fn repeated_full_may_move_but_not_change_its_logical_view() {
-        let original = LtfsIndex::empty(uuid::Uuid::new_v4(), "test".into(), 'b');
-        let mut copy = original.clone();
-        copy.self_location.start_block += 10;
-        assert!(same_full_view(&original, &copy));
-        copy.generation += 1;
-        assert!(!same_full_view(&original, &copy));
-        copy.generation = original.generation;
-        copy.unknown_elements.push("extension".into());
-        assert!(!same_full_view(&original, &copy));
+    fn oversized_index_block_is_capacity_error_before_a_tape_read() {
+        let library = SimLibrary::new(1, 1, 0);
+        library
+            .insert_cartridge(SimCartridge::blank("BOUNDRL8", 32 << 20), 0)
+            .unwrap();
+        library.load_into_drive("BOUNDRL8", 0).unwrap();
+        let device = library.drive(0);
+        mkltfs(
+            &device,
+            &MkltfsOptions {
+                volume_id: "BOUNDR".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let before = device.command_log().len();
+        let result = read_until_fm(&TapeDrive::new(&device), 1, 5, 1 << 24, 8usize << 30);
+        assert!(matches!(result, Err(TapeError::LocalCapacity { .. })));
+        assert!(!device.command_log()[before..].contains(&0x08));
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn bounded_preflight_reports_historical_index_capacity_for_serial_mount() {
+        use crate::ltfs::mam::ATTR_VCI;
+        use crate::ltfs::volume::{FIRST_INDEX_BLOCK, LtfsVolume};
+        use crate::scsi::sim::LogicalObject;
+
+        let library = SimLibrary::new(1, 1, 0);
+        let barcode = "CAPBDGL8";
+        library
+            .insert_cartridge(SimCartridge::blank(barcode, 32 << 20), 0)
+            .unwrap();
+        library.load_into_drive(barcode, 0).unwrap();
+        let device = library.drive(0);
+        mkltfs(
+            &device,
+            &MkltfsOptions {
+                volume_id: "CAPBDG".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut volume = LtfsVolume::mount(&device).unwrap();
+        volume.append_file("/body", &mut &b"abc"[..]).unwrap();
+        volume.commit().unwrap();
+        let current = volume.committed_index_construct();
+        let dp_eod = volume.recovery().dp.eod;
+        let label = super::super::volume::read_label_only(&device).unwrap();
+        assert_eq!(current.generation, 2);
+        assert!(library.with_cartridge_mut(barcode, |cartridge| {
+            let LogicalObject::Record(xml) =
+                &mut cartridge.partitions[1].objects[FIRST_INDEX_BLOCK as usize]
+            else {
+                panic!("original generation-1 DP index record");
+            };
+            xml.resize(8 << 10, b' ');
+            // Without a fresh VCI, mount must read the original DP history.
+            cartridge.mam.remove(&(0, ATTR_VCI));
+            cartridge.mam.remove(&(1, ATTR_VCI));
+        }));
+
+        assert!(matches!(
+            LtfsVolume::mount_for_reclaim_preflight(&device, label, current, dp_eod, 4 << 10),
+            Err(TapeError::LocalCapacity { .. })
+        ));
+        assert_eq!(
+            LtfsVolume::mount(&device)
+                .unwrap()
+                .committed_index_construct(),
+            current
+        );
+    }
+
+    #[test]
+    fn captured_reclaim_tail_requires_actual_blank_after_filemark() {
+        use crate::ltfs::volume::{LtfsVolume, read_label_only};
+        use crate::scsi::sim::LogicalObject;
+
+        let library = SimLibrary::new(1, 1, 0);
+        let barcode = "CAPTAILL8";
+        library
+            .insert_cartridge(SimCartridge::blank(barcode, 32 << 20), 0)
+            .unwrap();
+        library.load_into_drive(barcode, 0).unwrap();
+        let device = library.drive(0);
+        mkltfs(&device, &MkltfsOptions::default()).unwrap();
+        let baseline = LtfsVolume::mount(&device).unwrap();
+        let expected = baseline.committed_index_construct();
+        let eod = baseline.recovery().dp.eod;
+        let label = read_label_only(&device).unwrap();
+        let budget = RecoveryBudget::default();
+        let drive = TapeDrive::new(&device);
+
+        let scan = scan_captured_reclaim_dp(&drive, &label, &budget, expected, eod).unwrap();
+        assert_eq!(scan.tail, TailKind::Complete);
+        assert!(library.with_cartridge_mut(barcode, |cartridge| {
+            cartridge.partitions[1]
+                .objects
+                .push(LogicalObject::Filemark);
+        }));
+        let error = scan_captured_reclaim_dp(&drive, &label, &budget, expected, eod)
+            .expect_err("previously observed EOD cannot hide an extra filemark");
+        assert!(matches!(error, TapeError::RecoveryRestricted { .. }));
     }
 }

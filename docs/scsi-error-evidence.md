@@ -8,7 +8,7 @@ SG_IO sense 缓冲从 64 扩为 255 字节，即现有 u8 长度字段的完整�
 
 `current_condition()` 从原始字节取得完整 current 条件，只接受 0x70/0x72、完整声明长度与足够的字段。deferred 0x71/0x73、截断、未知格式及超出 SG 长度预算的输入均返回 None；短包不会因缺少 ASCQ 而被补成一个可归因的 00。此方法只给出 key/ASC/ASCQ，不证明错误属于当前命令、当前磁带或其 payload；上层仍须结合实际失败 CDB、阶段、卷身份与 owner。它不授予重试、写入或清除故障的权限。
 
-默认测试只做软件验证；真实设备测试 `scsi_error_evidence_physical` 保留 ignore 门控，必须由现场协调器确认目标序列号、当前 owner、无并发设备任务和原 PR key，再提供以下环境变量运行：
+模拟器的 CheckCondition 注入也经相同 finish_command 生成显式模拟 sense。默认测试只做软件验证；真实设备测试 `scsi_error_evidence_physical` 保留 ignore 门控，必须由现场协调器确认目标序列号、当前 owner、无并发设备任务和原 PR key，再提供以下环境变量运行：
 
 - TAPE_RS_SCSI_EVIDENCE_DEVICE：已确认设备路径。
 - TAPE_RS_SCSI_EVIDENCE_SERIAL：目标驱动器序列号，打开前还会通过 sysfs 校验。

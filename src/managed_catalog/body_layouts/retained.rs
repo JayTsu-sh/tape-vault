@@ -75,6 +75,25 @@ fn retained_binding_key(authority: &RetainedLedgerAuthority) -> Vec<u8> {
     key
 }
 
+#[cfg(test)]
+pub(in crate::managed_catalog) fn test_retained_layout_key(
+    authority: &RetainedLedgerAuthority,
+) -> Vec<u8> {
+    retained_binding_key(authority)
+}
+
+#[cfg(test)]
+pub(in crate::managed_catalog) fn test_inert_neighbor_scope_key(
+    authority: &RetainedLedgerAuthority,
+    parent: Uuid,
+) -> Vec<u8> {
+    let (epoch, original, child, file, copy) = authority.scope_identity();
+    assert_ne!(original, parent);
+    let mut key = child_prefix(authority.namespace(), epoch, parent, child);
+    key.extend_from_slice(file.as_bytes());
+    key.extend_from_slice(copy.as_bytes());
+    key
+}
 pub(in crate::managed_catalog) async fn retained_binding_at(
     tr: &Transaction,
     authority: &RetainedLedgerAuthority,

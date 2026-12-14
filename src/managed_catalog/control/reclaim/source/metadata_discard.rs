@@ -321,3 +321,6 @@ impl ReclaimMetadataTailEvidence {
         Ok(())
     }
 }
+
+#[cfg(test)]
+pub(super) mod tests;

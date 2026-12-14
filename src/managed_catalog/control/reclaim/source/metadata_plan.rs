@@ -957,3 +957,6 @@ impl TargetTree {
         self.hash.finalize().into()
     }
 }
+
+#[cfg(test)]
+mod node_tests;

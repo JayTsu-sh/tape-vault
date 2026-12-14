@@ -129,6 +129,15 @@ impl ReclaimMetadataRecoveryEvidence {
     pub fn kind(&self) -> ReclaimMetadataRecoveryKind {
         self.view.kind
     }
+    #[cfg(test)]
+    pub(crate) fn from_current(
+        task: &ReclaimMetadataWrite,
+        owner: u64,
+        current: &CapturedIndexSource,
+        original: &CapturedIndexSource,
+    ) -> Result<Self> {
+        Self::from_current_with_raw_read(task, owner, current, original, None)
+    }
     pub(crate) fn from_current_with_raw_read(
         task: &ReclaimMetadataWrite,
         owner: u64,
@@ -594,3 +603,6 @@ impl ManagedCatalog {
         })
     }
 }
+
+#[cfg(test)]
+mod checkpoint_tests;

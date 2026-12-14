@@ -80,7 +80,7 @@ FUSE 持有资源锁时，另一个 `tape-library status` 不打开设备，也�
 
 按顺序执行：核验 assignment/home slot → 确认 changer 与 drive 的 PR → 必要时将本库已分配介质归槽 → 重新查库存 → MOVE → 核对目标条码 → LOAD → 保留长超时的 TUR ready polling → LTFS 恢复 → 操作。优先沿用已有目标卷，其次选空驱动器，最后才驱逐本库分配卷；未知/未分配介质不搬动。
 
-changer 不支持 PR 时安全拒绝自动调度，不把文件锁冒充跨主机隔离。单元测试不能证明 TS4300 的 changer PR 行为。
+changer 不支持 PR 时安全拒绝自动调度，不把文件锁冒充跨主机隔离。模拟器的默认 changer 不支持 PR，因此新测试使用独立模拟 PR transport；这不能证明 TS4300 的 changer PR 行为。
 
 连续同卷访问沿用已验证的 `VolumeSession`；每次仍检查 PR、TUR 和设备 epoch，换带/UA/复位后失效。失去资格后本实例停止，不能重新 fence。写操作完成完整双分区 commit 后才返回成功，直接 FUSE 的 close/upload 因而比原 HTTP 暂存模式更强。正常 FUSE 卸载和 CLI 结束会归槽已访问卷并释放本轮 PR；Rust 调用方必须检查 `close()` 结果。Drop 不执行机械操作，异常终止可能留下装载介质/PR，需要核实现场后重新接续。
 

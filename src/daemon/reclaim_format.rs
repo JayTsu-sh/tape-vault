@@ -578,3 +578,157 @@ impl ReclaimFormatter<'_> {
         .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ltfs::volume::read_label_pair;
+    use crate::scsi::cdb::opcode;
+    use crate::scsi::device::ScsiResult;
+    use crate::scsi::sim::{Fault, FaultAction, SimCartridge, SimLibrary, SimTransport};
+    use std::cell::RefCell;
+
+    const TIME: &str = "2026-11-09T01:02:03.123456789Z";
+
+    fn empty_reset() -> (SimTransport, MkltfsOptions) {
+        let library = SimLibrary::new(1, 2, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("RSET02L8", 64 << 20), 0)
+            .unwrap();
+        library.load_into_drive("RSET02L8", 0).unwrap();
+        let device = library.drive(0);
+        crate::ltfs::mkltfs::mkltfs(&device, &MkltfsOptions::default()).unwrap();
+        let options = MkltfsOptions {
+            volume_id: "RSET02".into(),
+            volume_uuid: Some(uuid::Uuid::new_v4()),
+            quick: true,
+            ..Default::default()
+        };
+        reset_ltfs_at(&device, &options, TIME, false).unwrap();
+        (device, options)
+    }
+
+    struct Trace<'a> {
+        device: &'a SimTransport,
+        locates: RefCell<Vec<(u8, bool, u64)>>,
+        bad_position: bool,
+    }
+
+    impl ScsiTransport for Trace<'_> {
+        fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
+            if cdb[0] == opcode::LOCATE_16 {
+                let block = u64::from_be_bytes(cdb[4..12].try_into().unwrap());
+                self.locates
+                    .borrow_mut()
+                    .push((cdb[3], cdb[1] & 0x18 == 0x18, block));
+            }
+            self.device.execute_no_data(cdb, timeout)
+        }
+
+        fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+            let result = self.device.execute_read(cdb, data, timeout)?;
+            if self.bad_position && cdb[0] == opcode::READ_POSITION {
+                data[0] |= 0x02;
+            }
+            Ok(result)
+        }
+
+        fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+            panic!("空卷验证不能写带")
+        }
+
+        fn identity(&self) -> &str {
+            self.device.identity()
+        }
+    }
+
+    #[test]
+    fn empty_reset_observation_matches_generic_capture_in_one_partition_pass() {
+        let (device, options) = empty_reset();
+        let trace = Trace {
+            device: &device,
+            locates: RefCell::default(),
+            bad_position: false,
+        };
+        let budget = RecoveryBudget::default();
+        let start = device.command_log().len();
+        let exact =
+            capture_empty_reset_head(&trace, &options, TIME, budget.max_index_bytes).unwrap();
+        let log = device.command_log();
+        let reads = &log[start..];
+        assert_eq!(
+            *trace.locates.borrow(),
+            [(0, false, 0), (0, true, 0), (1, false, 0), (1, true, 0)]
+        );
+        assert_eq!(reads.iter().filter(|&&op| op == opcode::READ_6).count(), 16);
+        assert!(!reads.contains(&opcode::SPACE_6));
+        let label = read_label_pair(&device).unwrap();
+        let generic =
+            capture_complete_index_source(&TapeDrive::new(&device), &label, &budget).unwrap();
+        assert_eq!(exact, generic.construct());
+        assert_eq!(generic.construct_end(), FIRST_INDEX_BLOCK + 2);
+        assert!(generic.predecessors().is_empty());
+    }
+
+    #[test]
+    fn empty_reset_observation_rejects_incomplete_or_wrong_media() {
+        for bad_record in ["extra", "short", "changed"] {
+            let (device, options) = empty_reset();
+            let drive = TapeDrive::new(&device);
+            if bad_record == "extra" {
+                drive.locate_eod(1).unwrap();
+            } else {
+                let records = reset_partition_records(&options, TIME, 1).unwrap();
+                let mut corrupted = records[FIRST_INDEX_BLOCK as usize].clone().unwrap();
+                if bad_record == "short" {
+                    corrupted.pop();
+                } else {
+                    corrupted[0] ^= 1;
+                }
+                drive.locate(1, FIRST_INDEX_BLOCK, true).unwrap();
+                drive.write_block(&corrupted).unwrap();
+            }
+            drive.write_filemark(1).unwrap();
+            assert!(
+                capture_empty_reset_head(&device, &options, TIME, usize::MAX).is_err(),
+                "unexpected media change: {bad_record}"
+            );
+        }
+        let (device, options) = empty_reset();
+        let trace = Trace {
+            device: &device,
+            locates: RefCell::default(),
+            bad_position: true,
+        };
+        assert!(capture_empty_reset_head(&trace, &options, TIME, usize::MAX).is_err());
+        assert_eq!(*trace.locates.borrow(), [(0, false, 0), (0, true, 0)]);
+        assert!(capture_empty_reset_head(&device, &options, TIME, 1).is_err());
+    }
+
+    #[test]
+    fn empty_reset_observation_latches_unit_attention() {
+        let (device, options) = empty_reset();
+        device.inject(Fault {
+            opcode: opcode::LOCATE_16,
+            action: FaultAction::CheckCondition {
+                sense_key: 6,
+                asc: 0x28,
+                ascq: 0,
+            },
+            after: 1,
+            remaining: 1,
+        });
+        let guard = Guard::new_bracketed_read(&device, || Ok(()));
+        let start = device.command_log().len();
+        assert!(capture_empty_reset_head(&guard, &options, TIME, usize::MAX).is_err());
+        assert!(guard.verify_proof().is_err());
+        assert_eq!(
+            device.command_log()[start..]
+                .iter()
+                .filter(|&&op| op == opcode::LOCATE_16)
+                .count(),
+            2,
+            "首次 UA 以后不再向驱动器发送定位命令"
+        );
+    }
+}

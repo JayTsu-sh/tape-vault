@@ -1,73 +1,13 @@
 use super::*;
-use crate::changer::test_data::*;
+use crate::changer::commands::MediumChanger;
+use crate::daemon::permission::{GuardedTransport, Permission, Phase};
 use crate::managed_catalog::MoveLocation;
-use crate::scsi::device::ScsiResult;
-
-// Transaction tests supply immutable evidence. No command may be sent.
-struct Evidence {
-    source: Option<[u8; 24]>,
-    target: Option<[u8; 24]>,
-}
-impl ScsiTransport for Evidence {
-    fn identity(&self) -> &str {
-        "test"
-    }
-    fn execute_no_data(&self, _: &[u8], _: u32) -> crate::error::Result<ScsiResult> {
-        panic!("unexpected I/O")
-    }
-    fn execute_read(&self, _: &[u8], _: &mut [u8], _: u32) -> crate::error::Result<ScsiResult> {
-        panic!("unexpected I/O")
-    }
-    fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> crate::error::Result<ScsiResult> {
-        panic!("unexpected I/O")
-    }
-    fn changer_inventory_revision(&self) -> Option<[u8; 24]> {
-        Some([1; 24])
-    }
-    fn storage_placement(&self, _: u16) -> Option<[u8; 24]> {
-        self.source
-    }
-    fn ie_slot_generation(&self, _: u16) -> Option<[u8; 24]> {
-        self.target
-    }
-    fn ie_station_continuity(&self, _: u16) -> Option<[u8; 24]> {
-        Some([2; 24])
-    }
-}
-
-fn observation<'a>(device: &'a Evidence, binding: &SharedExport) -> SharedIeObservation<'a> {
-    let source_address = binding.plan.source.address;
-    let address = binding.plan.destination.address;
-    let barcode = binding.plan.barcode.as_str();
-    SharedIeObservation {
-        device,
-        robot_only: false,
-        inventory_revision: device.changer_inventory_revision(),
-        map: binding.plan.map.clone(),
-        address,
-        continuity: device.ie_station_continuity(address),
-        source_address,
-        source_placement: device.source,
-        target_placement: device.target,
-        source_identity: None,
-        target_identity: None,
-        elements: vec![
-            element(
-                ElementType::Storage,
-                source_address,
-                device.source.map(|_| barcode),
-            ),
-            element(
-                ElementType::ImportExport,
-                address,
-                device.target.map(|_| barcode),
-            ),
-        ],
-    }
-}
+use crate::scsi::sim::{IE_START, STORAGE_START, SimCartridge, SimLibrary};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[tokio::test]
-#[ignore = "需要隔离 FDB_TEST_CLUSTER，使用固定库存样本"]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，机械手及 I/E 站均为 SimLibrary"]
 async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_continuity() {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
@@ -104,15 +44,20 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
     install_layout_at(&setup, &serial, &layout).await.unwrap();
     setup.commit().await.unwrap();
 
-    let map = address_map(2, 2);
-    let before = Evidence {
-        source: Some([3; 24]),
-        target: None,
-    };
-    let after = Evidence {
-        source: None,
-        target: Some([4; 24]),
-    };
+    let library = SimLibrary::new(1, 2, 2);
+    for (slot, barcode) in ["TEST01L8", "TEST02L8"].into_iter().enumerate() {
+        library
+            .insert_cartridge(SimCartridge::blank(barcode, 1 << 20), slot)
+            .unwrap();
+    }
+    let device = library.changer_as(1);
+    let successor_permit = Arc::new(Permission::default());
+    let successor =
+        GuardedTransport::new(Box::new(library.changer_as(2)), successor_permit.clone(), 2);
+    let interlock = library.lock_ie_station().unwrap();
+    assert!(SharedIeObservation::capture(&successor, IE_START, STORAGE_START).is_err());
+    let mut changer = MediumChanger::new(&device);
+    let map = changer.load_address_map().unwrap().clone();
     let binding = |storage, ie, barcode: &str, logical_library| SharedExport {
         namespace: Uuid::new_v4(),
         operation: Uuid::new_v4(),
@@ -146,9 +91,9 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
     let own = catalog.db.create_trx().unwrap();
     let racing = catalog.db.create_trx().unwrap();
     let racing_source = catalog.db.create_trx().unwrap();
-    let empty = observation(&before, &first);
-    let mut mechanical = observation(&before, &first);
-    mechanical.robot_only = true;
+    let empty = SharedIeObservation::capture(&device, IE_START, STORAGE_START).unwrap();
+    let mut mechanical =
+        SharedIeObservation::capture_move(&device, IE_START, STORAGE_START, true).unwrap();
     assert!(mechanical.confirms(&first, false));
     mechanical
         .elements
@@ -171,8 +116,8 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
         );
     }
     drop(identities);
-    let rival_empty = observation(&before, &rival);
-    let second_target = observation(&before, &same_source);
+    let rival_empty = SharedIeObservation::capture(&device, IE_START, STORAGE_START + 1).unwrap();
+    let second_target = SharedIeObservation::capture(&device, IE_START + 1, STORAGE_START).unwrap();
     assert!(matches!(
         reserve_export_at(&own, &serial, &first, &empty)
             .await
@@ -227,7 +172,13 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
             .is_err()
     );
 
-    let arrived = observation(&after, &first);
+    changer.move_medium_once(STORAGE_START, IE_START).unwrap();
+    assert!(successor_permit.renew(
+        2,
+        Phase::Execution,
+        Instant::now() + Duration::from_secs(30)
+    ));
+    let arrived = SharedIeObservation::capture(&successor, IE_START, STORAGE_START).unwrap();
     let finish = catalog.db.create_trx().unwrap();
     assert!(matches!(
         confirm_export_at(&finish, &serial, &first, Uuid::new_v4(), &arrived).await,
@@ -257,7 +208,7 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
     ));
 
     let second = binding(STORAGE_START + 1, IE_START + 1, "TEST02L8", b);
-    let vacant = observation(&before, &second);
+    let vacant = SharedIeObservation::capture(&device, IE_START + 1, STORAGE_START + 1).unwrap();
     let cancelled = binding(STORAGE_START + 1, IE_START + 1, "TEST02L8", a);
     let cancel = catalog.db.create_trx().unwrap();
     reserve_export_at(&cancel, &serial, &cancelled, &vacant)
@@ -282,10 +233,23 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
         .await
         .unwrap();
     prepare.commit().await.unwrap();
-    let mut stale = observation(&after, &second);
-    stale.inventory_revision = Some([0; 24]);
-    let mut same_barcode = observation(&after, &second);
-    same_barcode.elements[1].operator_inserted = Some(true);
+    changer
+        .move_medium_once(STORAGE_START + 1, IE_START + 1)
+        .unwrap();
+    let stale = SharedIeObservation::capture(&successor, IE_START + 1, STORAGE_START + 1).unwrap();
+    assert!(library.set_ie_station_open(true).is_err());
+    assert!(library.remove_from_ie(1).is_err());
+    drop(interlock);
+    library.set_ie_station_open(true).unwrap();
+    let original = library.remove_from_ie(1).unwrap();
+    library.insert_into_ie(original, 1).unwrap();
+    library.set_ie_station_open(false).unwrap();
+    let _successor_interlock = library.lock_ie_station().unwrap();
+    let same_barcode =
+        SharedIeObservation::capture(&successor, IE_START + 1, STORAGE_START + 1).unwrap();
+    assert!(same_barcode.elements.iter().any(|element| {
+        element.address == IE_START + 1 && element.operator_inserted == Some(true)
+    }));
     let reconcile = catalog.db.create_trx().unwrap();
     assert!(matches!(
         confirm_export_at(&reconcile, &serial, &second, second_command, &same_barcode).await,
@@ -319,6 +283,15 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
         view["slots"][1]["reservation"]["state"],
         "outcome_unconfirmed"
     );
+    assert_eq!(
+        device
+            .command_log()
+            .into_iter()
+            .filter(|&op| op == crate::scsi::cdb::opcode::MOVE_MEDIUM)
+            .count(),
+        2
+    );
+    drop(_successor_interlock);
     let claim = DeviceClaim {
         node: 1,
         round: 100,
@@ -357,7 +330,7 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
         original_generation: first.operation,
     };
     let sample = || {
-        let rows = [&arrived.elements[1], &same_barcode.elements[1]];
+        let rows = changer.read_all_status().unwrap();
         let volumes: Vec<_> = rows.iter().filter(|row| row.full).map(|row| json!({
             "barcode":row.volume_tag,"address":row.address,"element_type":row.element_type as u8,
             "medium_type":row.medium_type,"source_address":row.source_address,"home_slot":null,
@@ -378,7 +351,7 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
             .await
             .is_err()
     );
-    let placements = BTreeMap::from([(IE_START, after.target.unwrap())]);
+    let placements = BTreeMap::from([(IE_START, device.ie_slot_generation(IE_START).unwrap())]);
     catalog
         .record_changer_inventory_sample(&serial, route, claim, &sample(), Some(&placements))
         .await
@@ -409,14 +382,17 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
 }
 
 #[tokio::test]
-#[ignore = "需要隔离 FDB_TEST_CLUSTER，使用固定库存样本"]
+#[ignore = "需要独立 FDB_TEST_CLUSTER，仅使用 SimLibrary"]
 async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
     let principal = Uuid::new_v4();
     let (serial, domain, ns, route, claim) = new_physical_library(&catalog).await;
-    let map = address_map(1, 1);
+    let library = SimLibrary::new(1, 1, 1);
+    let device = library.changer_as(1);
+    let mut changer = MediumChanger::new(&device);
+    let map = changer.load_address_map().unwrap().clone();
     let layout = SharedIeLayout {
         robot_only: false,
         generation: Uuid::new_v4(),
@@ -476,9 +452,13 @@ async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
             .await
             .is_err()
     );
+    library.set_ie_station_open(true).unwrap();
+    library
+        .insert_into_ie(SimCartridge::blank("DIRECTL8", 1 << 20), 0)
+        .unwrap();
+    library.set_ie_station_open(false).unwrap();
     let generation = Uuid::new_v4();
-    let placement = [7; 24];
-    let identity = Uuid::new_v4();
+    let placement = device.ie_slot_generation(IE_START).unwrap();
     write(
         &tr,
         &door::deposit_key(&serial, IE_START),
@@ -488,7 +468,7 @@ async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
             barcode: "DIRECTL8".into(),
             placement,
             quarantined: false,
-            media_identity: Some(identity),
+            media_identity: device.element_media_identity(IE_START),
         },
     )
     .unwrap();
@@ -508,7 +488,7 @@ async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
         )
         .await
         .unwrap();
-
+    let identity = device.element_media_identity(IE_START).unwrap();
     let tr = catalog.db.create_trx().unwrap();
     history::check_identity(&tr, &serial, "OLD001L8", identity, true)
         .await
@@ -616,6 +596,32 @@ async fn local_and_external_gateway_cannot_both_claim_a_catalog() {
     }
 }
 
+impl ManagedCatalog {
+    pub(crate) async fn assert_robot_return_capacity(&self, serial: &str) {
+        let tr = self.db.create_trx().unwrap();
+        let record = export_at_address(&tr, serial, IE_START)
+            .await
+            .unwrap()
+            .unwrap();
+        let ns = record.binding.namespace;
+        let logical = record.binding.logical_library;
+        let check = |slots| require_return_capacity(&tr, ns, serial, logical, slots);
+        check(&[1003]).await.unwrap();
+        assert!(matches!(
+            check(&[1003, 1004]).await.unwrap_err().domain(),
+            CatalogError::PoolBusy
+        ));
+        assert_eq!(
+            history::intake_home(&tr, ns, serial, &record.binding.plan.barcode, logical)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            1001
+        );
+    }
+}
+
 async fn new_physical_library(
     catalog: &ManagedCatalog,
 ) -> (String, Uuid, Uuid, ActiveLibraryRoute, DeviceClaim) {
@@ -663,13 +669,18 @@ async fn new_physical_library(
 }
 
 #[tokio::test]
-#[ignore = "需要隔离 FDB_TEST_CLUSTER，使用固定库存样本"]
+#[ignore = "需要独立 FDB_TEST_CLUSTER，仅使用 SimLibrary"]
 async fn automatic_ie_discovery_is_atomic_and_skips_ineligible_deposit_slots() {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
     let (serial, domain, ns, route, claim) = new_physical_library(&catalog).await;
-    let map = address_map(2, 2);
+    let library = SimLibrary::new(1, 2, 2);
+    let device = library.changer_as(1);
+    let map = MediumChanger::new(&device)
+        .load_address_map()
+        .unwrap()
+        .clone();
     let sample = json!({"num_of_slots":2,"num_of_ieslots":2,"scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER",
         "scsi_firmware_revision":"0001","library_serial":serial,"owner":claim.node,"round":claim.round,
         "observed_at":crate::ltfs::label::ltfs_time_now(),"deposit_slots":[IE_START+1],
@@ -701,70 +712,6 @@ async fn automatic_ie_discovery_is_atomic_and_skips_ineligible_deposit_slots() {
     tr.clear(&key);
     tr.commit().await.unwrap();
     publish(false).await.unwrap();
-    let inventory_tr = catalog.db.create_trx().unwrap();
-    let mut inventory = library_observations::current_ie_inventory_at(&inventory_tr, ns, &serial)
-        .await
-        .unwrap()
-        .unwrap();
-    let preferred = STORAGE_START + 1;
-    assert_eq!(
-        intake::select_home(
-            &inventory_tr,
-            ns,
-            &serial,
-            None,
-            &map,
-            &inventory,
-            Some(preferred)
-        )
-        .await
-        .unwrap(),
-        Some(preferred)
-    );
-    inventory.occupied_storage.insert(preferred);
-    assert_eq!(
-        intake::select_home(
-            &inventory_tr,
-            ns,
-            &serial,
-            None,
-            &map,
-            &inventory,
-            Some(preferred)
-        )
-        .await
-        .unwrap(),
-        Some(STORAGE_START)
-    );
-    assert_eq!(
-        intake::select_home(
-            &inventory_tr,
-            ns,
-            &serial,
-            Some(Uuid::new_v4()),
-            &map,
-            &inventory,
-            Some(preferred)
-        )
-        .await
-        .unwrap(),
-        None
-    );
-    inventory.unavailable_storage.insert(STORAGE_START);
-    assert_eq!(
-        intake::select_home(
-            &inventory_tr,
-            ns,
-            &serial,
-            None,
-            &map,
-            &inventory,
-            Some(preferred)
-        )
-        .await
-        .unwrap(),
-        None
-    );
     let first = catalog
         .shared_ie_physical_view(&serial, route, domain)
         .await

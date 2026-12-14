@@ -906,7 +906,25 @@ impl RetainedLedgerAuthority {
     pub(crate) fn original_record(&self) -> &[u8] {
         &self.0.original_copy
     }
-
+    #[cfg(test)]
+    pub(in crate::managed_catalog) fn test_dependency_keys(&self) -> [Vec<u8>; 3] {
+        // Return the exact keys already captured by this private factory:
+        // child, reverse child identity, and retirement receipt.
+        [
+            self.0.rows[0].0.clone(),
+            self.0.rows[4].0.clone(),
+            self.0.rows[3].0.clone(),
+        ]
+    }
+    #[cfg(test)]
+    pub(in crate::managed_catalog) async fn test_cleanup_page_at(
+        &self,
+        tr: &Transaction,
+    ) -> Result<bool> {
+        // Kernel only. The production caller's completion/claim gates remain
+        // mandatory; this delegate never constructs a completion receipt.
+        cleanup_completed_page_at(tr, &self.0.reservation).await
+    }
     pub(crate) fn namespace(&self) -> Uuid {
         self.0.reservation.namespace()
     }

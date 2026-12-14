@@ -20,7 +20,8 @@ mod backfill;
 mod import_source;
 pub(in crate::managed_catalog) use import_source::{CapturedImportBody, captured_import_body};
 mod object_refs;
-
+#[cfg(test)]
+pub(in crate::managed_catalog) use attach_test_fault::{AttachTestPoint, arm_attach_test_fault};
 pub(in crate::managed_catalog) use backfill::CopyReadSnapshot;
 pub(crate) use backfill::VerifiedExistingCopyLayout;
 mod retained;
@@ -348,6 +349,23 @@ impl<'view, 'device> CommittedLayoutSource<'view, 'device> {
             .find_file(path)
             .ok_or(CatalogError::Invalid("正文布局尺寸预检缺少已提交文件"))?;
         Ok(projection_size(file.extents.len()).is_some())
+    }
+
+    #[cfg(test)]
+    fn file(
+        &self,
+        intent: &ActiveFileIntent,
+        receipt: &CommitReceipt,
+    ) -> Result<Option<VerifiedCommittedBodyLayout<'_>>> {
+        validate_receipt(receipt)?;
+        let path = intent.ltfs_path()?;
+        let prepared = prepare_committed_active_file(self.volume, &path, intent)?;
+        if receipt_fingerprint(&prepared.receipt) != receipt_fingerprint(receipt) {
+            return Err(CatalogError::Invalid(
+                "已提交正文布局与原收据或索引身份不符",
+            ));
+        }
+        self.prepared(&path, &prepared)
     }
 
     pub(crate) fn prepared(
@@ -1079,6 +1097,53 @@ fn required_copy_value(raw_binding: &[u8]) -> [u8; 35] {
     value
 }
 
+#[cfg(test)]
+pub(in crate::managed_catalog) fn test_copy_layout_keys(
+    namespace: Uuid,
+    file: Uuid,
+    copy: Uuid,
+) -> (Vec<u8>, Vec<u8>) {
+    (
+        binding_key(namespace, file, copy),
+        required_copy_key(namespace, file, copy),
+    )
+}
+
+#[cfg(test)]
+pub(in crate::managed_catalog) fn test_required_layout_value(
+    binding: &CopyLayoutBinding,
+) -> [u8; 35] {
+    required_copy_value(&binding.encode().expect("validated test binding"))
+}
+
+#[cfg(test)]
+pub(in crate::managed_catalog) use retained::{
+    test_inert_neighbor_scope_key, test_retained_layout_key,
+};
+
+#[cfg(test)]
+pub(in crate::managed_catalog) fn test_first_extent_chunk(
+    binding: &CopyLayoutBinding,
+) -> (Vec<u8>, usize) {
+    assert!(binding.manifest.extents > 0);
+    // First extent's start-block least-significant byte in the real codec.
+    (
+        chunk_key(binding.storage(), binding.manifest, 0),
+        LAYOUT_HEADER + 8,
+    )
+}
+
+#[cfg(test)]
+pub(in crate::managed_catalog) fn test_small_layout_object_keys(
+    binding: &CopyLayoutBinding,
+) -> Vec<Vec<u8>> {
+    assert!(binding.manifest.chunks <= CHUNKS_PER_TRANSACTION as u32);
+    let mut keys = vec![progress_key(binding.storage(), binding.manifest)];
+    for index in 0..binding.manifest.chunks {
+        keys.push(chunk_key(binding.storage(), binding.manifest, index));
+    }
+    keys
+}
 pub(in crate::managed_catalog) async fn has_required_copy_at(
     tr: &Transaction,
     namespace: Uuid,
