@@ -30,7 +30,7 @@ mod device;
 mod intake;
 mod media_move;
 mod reclaim;
-mod shared_ie;
+pub(super) mod shared_ie;
 mod shared_ie_door;
 mod shared_ie_intake;
 
@@ -114,7 +114,7 @@ struct Active {
     pending_rescan: Option<(ManagementRequest, ChangerRescanSample)>,
     moves: media_move::MoveProgress,
     shared_export_due: Instant,
-    last_export_attempt: Option<uuid::Uuid>,
+    deferred_exports: std::collections::BTreeSet<uuid::Uuid>,
     intake_retry: Instant,
     import_due: Instant,
     assign_due: Instant,
@@ -175,7 +175,7 @@ impl Worker {
             pending_rescan: None,
             moves: media_move::MoveProgress::default(),
             shared_export_due: Instant::now(),
-            last_export_attempt: None,
+            deferred_exports: Default::default(),
             intake_retry: Instant::now(),
             import_due: Instant::now(),
             assign_due: Instant::now(),

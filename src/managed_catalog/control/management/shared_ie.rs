@@ -640,6 +640,17 @@ fn reservation_keys(serial: &str, binding: &SharedExport) -> [Vec<u8>; 3] {
 }
 
 impl ExportRecord {
+    // A device that reported a UUID must keep reporting it. A barcode-only
+    // robot may still lack one after review, but cannot contradict evidence.
+    fn matches_identity(&self, verified: Option<Uuid>, observed: Option<Uuid>) -> bool {
+        match self.media_identity {
+            Some(original) => {
+                observed == Some(original) && verified.is_none_or(|id| id == original)
+            }
+            None => verified.zip(observed).is_none_or(|(a, b)| a == b),
+        }
+    }
+
     fn holds_source(&self) -> bool {
         matches!(
             self.phase,
@@ -773,6 +784,7 @@ pub(in crate::managed_catalog) async fn confirm_export_at(
     serial: &str,
     binding: &SharedExport,
     completed_command: Uuid,
+    verified_identity: Option<Uuid>,
     observed: &SharedIeObservation<'_>,
 ) -> Result<()> {
     let mut record = require_reservation(tr, serial, binding).await?;
@@ -787,9 +799,7 @@ pub(in crate::managed_catalog) async fn confirm_export_at(
     if command != completed_command
         || observed.continuity != record.station_continuity
         || observed.source_placement.is_some()
-        || record
-            .media_identity
-            .is_some_and(|identity| observed.target_identity != Some(identity))
+        || !record.matches_identity(verified_identity, observed.target_identity)
         || !observed.confirms(binding, true)
     {
         return Err(CatalogError::Incomplete);

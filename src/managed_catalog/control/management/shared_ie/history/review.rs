@@ -160,7 +160,14 @@ impl HistoryReview {
         .await
     }
 
-    async fn relabel(&self, tr: &Transaction, ns: Uuid, serial: &str, new: &str) -> Result<()> {
+    async fn relabel(
+        &self,
+        tr: &Transaction,
+        ns: Uuid,
+        serial: &str,
+        new: &str,
+        revision: Uuid,
+    ) -> Result<()> {
         let old = &self.barcode;
         validate_barcode(new)?;
         native_device::require_library_available(tr, ns, serial).await?;
@@ -234,7 +241,7 @@ impl HistoryReview {
             tr,
             &revision_key(serial, new),
             &Revision {
-                revision: self.request_id,
+                revision,
                 identity: self.media_identity,
                 disputed: false,
                 retired: false,
@@ -266,11 +273,14 @@ impl ManagedCatalog {
         {
             return Err(CatalogError::Invalid("身份核对请求无效"));
         }
+        // Request IDs are only unique within one physical library. The
+        // identity revision spans libraries and must survive transaction retries.
+        let revision = Uuid::new_v4();
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     input
-                        .apply(&tr, serial, route, domain, principal)
+                        .apply(&tr, serial, route, domain, principal, revision)
                         .await
                         .map_err(notifications::atomic_error),
                 )
@@ -287,6 +297,7 @@ impl HistoryReview {
         route: ActiveLibraryRoute,
         domain: Uuid,
         principal: Uuid,
+        revision: Uuid,
     ) -> Result<Value> {
         let input = self;
         let label = &self.barcode;
@@ -295,8 +306,11 @@ impl HistoryReview {
         require_management_domain(tr, domain).await?;
         let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
         let receipt_key = physical_key(serial, 0x08, input.request_id.as_bytes());
-        let receipt = json!({"revision":input.request_id,"request":input,"principal":principal,"domain":domain,"namespace":ns});
+        let mut receipt = json!({"revision":revision,"request":input,"principal":principal,"domain":domain,"namespace":ns});
         if let Some(saved) = read::<Value>(tr, &receipt_key).await? {
+            let original: Uuid = serde_json::from_value(saved["revision"].clone())
+                .map_err(|_| CatalogError::Corrupt("介质身份核对回执缺少修订"))?;
+            receipt["revision"] = json!(original);
             if saved != receipt {
                 return Err(CatalogError::IdempotencyMismatch);
             }
@@ -325,7 +339,7 @@ impl HistoryReview {
                 if tr.get(&freeze, false).await?.is_some() {
                     return Err(CatalogError::PoolBusy);
                 }
-                write(tr, &freeze, &(serial, label, input.request_id))?;
+                write(tr, &freeze, &(serial, label, revision))?;
             }
             Action::Confirm => {
                 let original = read::<(String, String, Uuid)>(tr, &freeze).await?;
@@ -346,6 +360,7 @@ impl HistoryReview {
                             .new_barcode
                             .as_deref()
                             .ok_or(CatalogError::Incomplete)?,
+                        revision,
                     )
                     .await?
             }
@@ -354,13 +369,13 @@ impl HistoryReview {
             tr,
             &key,
             &Revision {
-                revision: input.request_id,
+                revision,
                 identity,
                 disputed: input.action == Action::Dispute,
                 retired: input.action == Action::Relabel,
             },
         )?;
-        write(tr, &identity_revision(identity), &input.request_id)?;
+        write(tr, &identity_revision(identity), &revision)?;
         write(tr, &receipt_key, &receipt)?;
         tr.set(&consumed, input.request_id.as_bytes());
         Ok(receipt)

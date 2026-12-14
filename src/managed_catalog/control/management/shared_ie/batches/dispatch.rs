@@ -59,6 +59,7 @@ pub(crate) enum DispatchPhase {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CleanupReason {
     AuthorizationRevoked,
+    AuthorizationUnavailable,
     OriginalSourceChanged,
     OriginalOwnerChanged,
     NotIssued,
@@ -68,6 +69,7 @@ impl CleanupReason {
     const fn code(self) -> &'static str {
         match self {
             Self::AuthorizationRevoked => "authorization_revoked",
+            Self::AuthorizationUnavailable => "authorization_unavailable",
             Self::OriginalSourceChanged => "source_proof_stale",
             Self::NotIssued => "move_not_issued",
             Self::OriginalOwnerChanged => "source_owner_changed",
@@ -100,11 +102,11 @@ pub(crate) struct ExportDispatch {
 // Re-read the original reservation and identity in the same transaction as
 // the final command check or automatic settlement. A cleared dispute also
 // changes the revision and requires independent reconciliation.
-async fn require_command_identity(
+async fn require_command_record(
     tr: &Transaction,
     serial: &str,
     gate: &ExportDispatch,
-) -> Result<(ExportRecord, Option<Uuid>)> {
+) -> Result<ExportRecord> {
     let command = match gate.phase {
         DispatchPhase::Moving { command }
         | DispatchPhase::VerifiedArrival { command }
@@ -132,6 +134,15 @@ async fn require_command_identity(
     {
         return Err(CatalogError::Incomplete);
     }
+    Ok(record)
+}
+
+async fn require_command_identity(
+    tr: &Transaction,
+    serial: &str,
+    gate: &ExportDispatch,
+) -> Result<(ExportRecord, Option<Uuid>)> {
+    let record = require_command_record(tr, serial, gate).await?;
     if gate.robot_only
         && record.media_identity.is_none()
         && !matches!(gate.phase, DispatchPhase::Moving { .. })
@@ -142,20 +153,40 @@ async fn require_command_identity(
                 .await?;
         return Ok((record, Some(identity)));
     }
-    if history::check_robot_identity(
+    if !command_history_matches(tr, serial, gate, &record).await? {
+        return Err(CatalogError::Incomplete);
+    }
+    let identity = record.media_identity;
+    Ok((record, identity))
+}
+
+// Only a verified policy rejection is distinct from loss of execution authority.
+async fn command_history_matches(
+    tr: &Transaction,
+    serial: &str,
+    gate: &ExportDispatch,
+    record: &ExportRecord,
+) -> Result<bool> {
+    match history::check_robot_identity(
         tr,
         serial,
         &gate.binding.plan.barcode,
         record.media_identity,
         false,
     )
-    .await?
-        != gate.history_revision
+    .await
     {
-        return Err(CatalogError::Incomplete);
+        Ok(current) => Ok(current == gate.history_revision),
+        Err(error)
+            if matches!(
+                error.domain(),
+                CatalogError::Invalid(_) | CatalogError::Incomplete
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
     }
-    let identity = record.media_identity;
-    Ok((record, identity))
 }
 
 impl ExportDispatch {
@@ -724,14 +755,14 @@ impl ManagedCatalog {
             .await?
     }
 
-    pub(crate) async fn require_shared_export_command(
+    pub(crate) async fn shared_export_command_allowed(
         &self,
         route: ActiveLibraryRoute,
         claim: DeviceClaim,
         serial: &str,
         operation: Uuid,
         command: Uuid,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let tr = self.db.create_trx()?;
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
         handoff::drive::require_admitting(&tr, ns, serial).await?;
@@ -744,9 +775,8 @@ impl ManagedCatalog {
                     && gate.phase == (DispatchPhase::Moving { command })
             })
             .ok_or(CatalogError::OwnerFenced)?;
-        require_command_identity(&tr, serial, &gate)
-            .await
-            .map(|_| ())
+        let record = require_command_record(&tr, serial, &gate).await?;
+        command_history_matches(&tr, serial, &gate, &record).await
     }
 
     pub(crate) async fn confirm_shared_export_command(
@@ -778,7 +808,8 @@ impl ManagedCatalog {
                         if dispatch_at(&tr, ns, serial).await?.as_ref() != Some(gate) {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        let (mut record, _) = require_command_identity(&tr, serial, gate).await?;
+                        let (mut record, verified) =
+                            require_command_identity(&tr, serial, gate).await?;
                         if gate.returning.is_some() {
                             let plan = &gate.binding.plan;
                             require_layout_slot(&tr, serial, &record.binding).await?;
@@ -789,7 +820,7 @@ impl ManagedCatalog {
                                 || record.binding.plan.barcode != plan.barcode
                                 || record.binding.plan.destination != plan.destination
                                 || record.binding.plan.map != plan.map
-                                || record.media_identity != observation.source_identity
+                                || !record.matches_identity(verified, observation.source_identity)
                                 || !observation.confirms(&gate.binding, false)
                             {
                                 return Err(CatalogError::Incomplete);
@@ -813,8 +844,15 @@ impl ManagedCatalog {
                             save_export(&tr, serial, &record)?;
                             write(&tr, &last_return_key(serial, &plan.barcode), &gate.name())?;
                         } else {
-                            confirm_export_at(&tr, serial, &gate.binding, command, observation)
-                                .await?;
+                            confirm_export_at(
+                                &tr,
+                                serial,
+                                &gate.binding,
+                                command,
+                                verified,
+                                observation,
+                            )
+                            .await?;
                             history::record(&tr, serial, &gate.binding).await?;
                         }
                         library_observations::commit_changer_inventory_at(
@@ -865,6 +903,7 @@ impl ManagedCatalog {
                 DispatchPhase::Locking,
                 None,
                 CleanupReason::AuthorizationRevoked
+                    | CleanupReason::AuthorizationUnavailable
                     | CleanupReason::OriginalSourceChanged
                     | CleanupReason::OriginalOwnerChanged
             ) | (
@@ -889,7 +928,7 @@ impl ManagedCatalog {
                         if let (DispatchPhase::NotIssued { command }, Some(observed)) =
                             (gate.phase, unissued)
                         {
-                            let (mut record, _) =
+                            let (mut record, verified) =
                                 require_command_identity(&tr, serial, gate).await?;
                             let returning = gate.returning.is_some();
                             require_layout_slot(&tr, serial, &record.binding).await?;
@@ -904,7 +943,7 @@ impl ManagedCatalog {
                             if returning {
                                 if record.phase != (SharedExportPhase::Returning { command })
                                     || record.target_placement != observed.target_placement
-                                    || record.media_identity != observed.target_identity
+                                    || !record.matches_identity(verified, observed.target_identity)
                                 {
                                     return Err(CatalogError::Incomplete);
                                 }
@@ -915,7 +954,7 @@ impl ManagedCatalog {
                                 if record.binding != gate.binding
                                     || record.phase != (SharedExportPhase::Moving { command })
                                     || record.source_placement != observed.source_placement
-                                    || record.media_identity != observed.source_identity
+                                    || !record.matches_identity(verified, observed.source_identity)
                                     || record.station_continuity != observed.continuity
                                 {
                                     return Err(CatalogError::Incomplete);

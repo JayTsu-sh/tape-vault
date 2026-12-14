@@ -266,6 +266,9 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     let expected_other = other_serial.clone();
     let requests = Arc::new(AtomicUsize::new(0));
     let decision = Arc::new(AtomicUsize::new(0));
+    const TIMEOUT_TRIGGER: usize = 10;
+    const BEFORE_LOCK: usize = TIMEOUT_TRIGGER + 3;
+    const AFTER_LOCK: usize = TIMEOUT_TRIGGER + 4;
     let counter = requests.clone();
     let sim = SimLibrary::new(1, 4, 1);
     let door_on_check = Arc::new(AtomicUsize::new(0));
@@ -296,6 +299,11 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             let request: Value = serde_json::from_slice(&bytes).unwrap();
             if behavior.load(Ordering::SeqCst)==5 && matches!(request["action"].as_str(),Some("intake"|"attest_new_ie_medium")) {
                 tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            // Count prepare, submit and selection before the two lock checks.
+            if request["action"]=="move" && behavior.load(Ordering::SeqCst)>=TIMEOUT_TRIGGER
+                && behavior.fetch_sub(1,Ordering::SeqCst)==TIMEOUT_TRIGGER {
+                tokio::time::sleep(Duration::from_secs(4)).await;
             }
             if behavior.load(Ordering::SeqCst)==7 && request["action"]=="move" {
                 tokio::time::sleep(Duration::from_millis(2600)).await;
@@ -1800,7 +1808,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     }
     decision.store(0, Ordering::SeqCst);
     assert_eq!(send("POST", prepare_path, preparation).await.1, proof);
-    let single_move = |location: &'static str, expect_refused: bool| async move {
+    let single_move = |location: &'static str, refusal: Option<&'static str>| async move {
         let mut request = json!({"management_domain":domain,"request_id":Uuid::new_v4(),
             "barcodes":["T003L8"],"library":logical,"location":location});
         let (status, prepared) = send("POST", "/admin/move-batches/prepare", request.clone()).await;
@@ -1816,8 +1824,10 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         let deadline = Instant::now() + Duration::from_secs(18);
         loop {
             let (status, batch) = send("GET", &url, Value::Null).await;
-            if expect_refused && batch["items"][0]["state"] == "rejected" {
-                assert_eq!(batch["items"][0]["reason"], "move_not_issued");
+            if let Some(reason) = refusal
+                && batch["items"][0]["state"] == "rejected"
+            {
+                assert_eq!(batch["items"][0]["reason"], reason);
                 return (url, batch);
             }
             assert_eq!(status, StatusCode::OK, "{batch}");
@@ -1828,26 +1838,37 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             tokio::time::sleep(Duration::from_millis(55)).await;
         }
     };
-    let (_, home) = single_move("homeslot", false).await;
+    let (_, home) = single_move("homeslot", None).await;
     assert_eq!(home["items"][0]["target"], 1003);
     grant(Phase::Serving);
+    for mode in [BEFORE_LOCK, AFTER_LOCK] {
+        decision.store(mode, Ordering::SeqCst);
+        let (_, failed) = single_move("ieslot", Some("authorization_unavailable")).await;
+        assert_eq!(failed["items"][0]["state"], "rejected", "{failed}");
+        assert_eq!(decision.load(Ordering::SeqCst), TIMEOUT_TRIGGER - 1);
+        let token = sim
+            .lock_ie_station()
+            .expect("authorization timeout left the station locked");
+        drop(token);
+        grant(Phase::Serving);
+    }
     decision.store(7, Ordering::SeqCst);
-    let (out_url, _) = single_move("ieslot", false).await;
+    let (out_url, _) = single_move("ieslot", None).await;
     decision.store(0, Ordering::SeqCst);
-    let (_, same) = single_move("ieslot", false).await;
+    let (_, same) = single_move("ieslot", None).await;
     assert_eq!(same["items"][0]["reason"], "already_at_ie");
     sim.fail_second_locked_map_read();
-    let (_, failed) = single_move("homeslot", true).await;
+    let (_, failed) = single_move("homeslot", Some("move_not_issued")).await;
     assert_eq!(failed["items"][0]["state"], "rejected");
     let (_, unchanged) = send("GET", &out_url, Value::Null).await;
     assert_eq!(unchanged["items"][0]["handoff"], "awaiting_pickup");
-    let (_, returned) = single_move("homeslot", false).await;
+    let (_, returned) = single_move("homeslot", None).await;
     assert_eq!(returned["items"][0]["target"], 1003);
     let (_, export) = send("GET", &out_url, Value::Null).await;
     assert_eq!(export["items"][0]["handoff"], "returned");
 
     // The single-item endpoint must choose its target during admission, not wait for a batch dispatcher.
-    let (_, direct) = single_move("ieslot", false).await;
+    let (_, direct) = single_move("ieslot", None).await;
     let path = format!("/libraries/{serial}/admin/tapes/T003L8/return?management_domain={domain}");
     let body = json!({"request_id":Uuid::new_v4(),"logical_library":logical,
         "handoff_generation":direct["items"][0]["handoff_generation"]});
@@ -1863,7 +1884,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         assert!(Instant::now() < deadline, "{receipt}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let (_, replacement) = single_move("ieslot", false).await;
+    let (_, replacement) = single_move("ieslot", None).await;
     let export = replacement["items"][0]["handoff_generation"].clone();
     let (status, pickup) = send(
         "POST",
@@ -2480,16 +2501,31 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         gate
     };
     let (gate, command, lock, _) = start_export().await;
-    catalog
-        .record_unissued_export(route, claim, &gate, command)
-        .await
-        .unwrap();
     let identity = device.element_media_identity(source).unwrap();
     let (_, view) = query_gateway(&listener, &serial, domain, &[operator]).await;
     let reservation = &view["slots"][0]["reservation"];
     assert_eq!(reservation["command"], json!(command));
     assert_eq!(reservation["move_operation"], json!(gate.name()));
+    let before = SharedIeObservation::capture(&device, address, source).unwrap();
     let revision = review(identity, "PRE001L8", None).await;
+    let count_moves = || {
+        device
+            .command_log()
+            .iter()
+            .filter(|op| **op == crate::scsi::cdb::opcode::MOVE_MEDIUM)
+            .count()
+    };
+    let initial = count_moves();
+    let error = crate::daemon::changer::shared_ie::issue_shared_export(
+        &control, claim, &gate, command, &before,
+    )
+    .await
+    .unwrap_err();
+    assert!(!reservation::ownership_lost(&error), "{error}");
+    assert_eq!(initial, count_moves());
+    assert!(
+        matches!(pending_export().await.phase,crate::managed_catalog::DispatchPhase::NotIssued{command:id} if id==command)
+    );
     let clean = async || {
         let pending = pending_export().await;
         let observed = SharedIeObservation::capture(&device, address, source).unwrap();
@@ -2533,16 +2569,28 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     let original = gate.name();
     let check_command = async || {
         catalog
-            .require_shared_export_command(route, claim, &serial, original, command)
+            .shared_export_command_allowed(route, claim, &serial, original, command)
             .await
     };
-    check_command().await.unwrap();
+    assert!(check_command().await.unwrap());
     let identity = device.element_media_identity(source).unwrap();
     let log = device.command_log();
-    let revision = review(identity, "OLD003L8", None).await;
-    assert!(check_command().await.is_err());
-    let confirmed = review(identity, "OLD003L8", Some(revision)).await;
-    assert!(check_command().await.is_err());
+    // The second physical library can reuse a request ID, but cannot
+    // restore the identity revision held by the first library's command.
+    let other_review = async |action: &str, id: Value, expected: Option<Value>| {
+        let input=serde_json::from_value(json!({"request_id":id,"evidence_id":Uuid::new_v4(),"barcode":"OLD003L8","media_identity":identity,"action":action,"expected_revision":expected})).unwrap();
+        catalog
+            .review_ie_history(&other_serial, other_route, domain, operator, &input)
+            .await
+            .unwrap()["revision"]
+            .clone()
+    };
+    let revision = other_review("dispute", json!(Uuid::new_v4()), None).await;
+    assert!(!check_command().await.unwrap());
+    let previous = confirmed;
+    let confirmed = other_review("confirm", previous.clone(), Some(revision)).await;
+    assert_ne!(confirmed, previous);
+    assert!(!check_command().await.unwrap());
     assert_eq!(device.command_log(), log);
     assert!(matches!(
         catalog

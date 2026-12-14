@@ -7,6 +7,75 @@ use crate::managed_catalog::{
 use crate::scsi::transport::IeLockState;
 use uuid::Uuid;
 
+// No MOVE intent exists yet. On timeout, clean up this operation's
+// interlock through the same durable path as explicit revocation.
+async fn lock_authorization_failure(
+    config: &SharedIeGatewayConfig,
+    gate: &ExportDispatch,
+) -> Option<CleanupReason> {
+    match config
+        .authorize_move(gate.binding.principal, &gate.scope)
+        .await
+    {
+        Ok(true) => None,
+        Ok(false) => Some(CleanupReason::AuthorizationRevoked),
+        Err(error) => {
+            log::warn!("共享出库 {} 锁站阶段授权失败：{error}", gate.name());
+            Some(CleanupReason::AuthorizationUnavailable)
+        }
+    }
+}
+
+fn filter_deferred<T>(
+    jobs: &mut Vec<T>,
+    deferred: &mut std::collections::BTreeSet<Uuid>,
+    operation: impl Fn(&T) -> Uuid,
+) {
+    deferred.retain(|id| jobs.iter().any(|job| operation(job) == *id));
+    jobs.retain(|job| !deferred.contains(&operation(job)));
+}
+
+// Register before awaiting so a cancelled authorization is also deferred.
+// A later reservation conflict must never change an authorized job's priority.
+async fn authorize_candidate(
+    deferred: &mut std::collections::BTreeSet<Uuid>,
+    operation: Uuid,
+    check: impl Future<Output = Result<bool>>,
+) -> Result<bool> {
+    deferred.insert(operation);
+    let allowed = check.await?;
+    if allowed {
+        deferred.remove(&operation);
+    }
+    Ok(allowed)
+}
+
+#[tokio::test]
+async fn recovered_source_keeps_fifo_priority_after_another_authorization_fails() {
+    let [a, b, c] = [1, 2, 3].map(Uuid::from_u128);
+    // A had no source on the first poll. Only B failed authorization.
+    let mut deferred = std::collections::BTreeSet::new();
+    assert!(
+        !authorize_candidate(&mut deferred, b, async { Ok(false) })
+            .await
+            .unwrap()
+    );
+    let mut jobs = vec![a, b, c];
+    filter_deferred(&mut jobs, &mut deferred, |id| *id);
+    assert_eq!(jobs, [a, c]);
+    // A now passes authorization but loses the reservation race. It must
+    // still precede C when the conflict clears on the following poll.
+    assert!(
+        authorize_candidate(&mut deferred, a, async { Ok(true) })
+            .await
+            .unwrap()
+    );
+    let mut jobs = vec![a, c];
+    filter_deferred(&mut jobs, &mut deferred, |id| *id);
+    assert!(deferred.is_empty());
+    assert_eq!(jobs, [a, c]);
+}
+
 fn export_blocker(row: &ElementStatus, robot_only: bool) -> Option<&'static str> {
     if row.full {
         Some("ie_full")
@@ -64,7 +133,11 @@ impl Worker {
                 .await
                 .map_err(catalog)?;
         }
-        resume_queue(&mut jobs, active.last_export_attempt, |job| job.operation());
+        // Keep FIFO among eligible jobs, including an older source that
+        // became accessible while a later job was awaiting authorization.
+        filter_deferred(&mut jobs, &mut active.deferred_exports, |job| {
+            job.operation()
+        });
         let mut inventory = None;
         for job in jobs {
             let mut wait = "source_unavailable";
@@ -155,12 +228,17 @@ impl Worker {
                     })
                     .transpose()?
             };
-            // One authorization candidate per poll. Advance before awaiting so
-            // an outer timeout cannot restart the next poll at the same head.
+            // Defer only this candidate for the rest of the sweep, including
+            // when the outer deadline interrupts the authorization call.
             let attempted = plan.is_some();
             if attempted {
-                active.last_export_attempt = Some(job.operation());
-                match config.authorize_move(job.principal(), &job.scope).await {
+                match authorize_candidate(
+                    &mut active.deferred_exports,
+                    job.operation(),
+                    config.authorize_move(job.principal(), &job.scope),
+                )
+                .await
+                {
                     Ok(true) => {}
                     Ok(false) => {
                         wait = "authorization_revoked";
@@ -178,11 +256,12 @@ impl Worker {
                 .await
             {
                 Ok(Some(gate)) => {
+                    active.deferred_exports.clear();
                     self.step_shared_export(active, permit, &gate).await?;
                     return Ok(true);
                 }
                 Ok(None) => {}
-                Err(error) if matches!(error.domain(), CatalogError::PoolBusy) => {}
+                Err(error) if matches!(error.domain(), CatalogError::PoolBusy) => continue,
                 Err(error) => return Err(catalog(error)),
             }
             if attempted {
@@ -190,7 +269,7 @@ impl Worker {
                 return Ok(false);
             }
         }
-        active.last_export_attempt = None;
+        active.deferred_exports.clear();
         Ok(false)
     }
 
@@ -213,13 +292,8 @@ impl Worker {
         match gate.phase {
             DispatchPhase::Locking if !gate.cancel_requested && gate.started_by(claim) => {
                 let config = self.shared_ie.as_ref().expect("shared I/E authorizer");
-                if !config
-                    .authorize_move(gate.binding.principal, &gate.scope)
-                    .await?
-                {
-                    return self
-                        .clean_shared_export(active, gate, CleanupReason::AuthorizationRevoked)
-                        .await;
+                if let Some(reason) = lock_authorization_failure(config, gate).await {
+                    return self.clean_shared_export(active, gate, reason).await;
                 }
                 reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
                 if !gate.robot_only
@@ -237,13 +311,8 @@ impl Worker {
                         .await;
                 }
                 // Revocation while obtaining the interlock cannot result in a MOVE.
-                if !config
-                    .authorize_move(gate.binding.principal, &gate.scope)
-                    .await?
-                {
-                    return self
-                        .clean_shared_export(active, gate, CleanupReason::AuthorizationRevoked)
-                        .await;
+                if let Some(reason) = lock_authorization_failure(config, gate).await {
+                    return self.clean_shared_export(active, gate, reason).await;
                 }
                 let command = Uuid::new_v4();
                 match control
@@ -260,57 +329,7 @@ impl Worker {
                     }
                     Err(error) => return Err(catalog(error)),
                 }
-                let submitted = std::cell::Cell::new(false);
-                let mark_move = |cdb: &[u8]| {
-                    if cdb.first() == Some(&crate::scsi::cdb::opcode::MOVE_MEDIUM) {
-                        submitted.set(true);
-                    }
-                    Ok(())
-                };
-                let issue = || -> Result<()> {
-                    let checked = Guard::new(device, || {
-                        reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
-                        futures_executor::block_on(control.catalog.require_shared_export_command(
-                            control.route,
-                            claim,
-                            &control.serial,
-                            operation,
-                            command,
-                        ))
-                        .map_err(catalog)
-                    })
-                    .with_preflight(&mark_move);
-                    let mut robot = MediumChanger::new(&checked);
-                    if robot.load_address_map()? != &plan.map
-                        || !before.confirms(&gate.binding, returning)
-                        || gate.robot_only && !capture()?.confirms(&gate.binding, returning)
-                    {
-                        return Err(unavailable("共享出库原源、目标或站锁已变化"));
-                    }
-                    let (from, to) = if returning {
-                        (target, source)
-                    } else {
-                        (source, target)
-                    };
-                    log::info!("共享搬带 {operation}，条码 {}，{from} → {to}", plan.barcode);
-                    robot.move_medium_once(from, to)
-                };
-                if let Err(error) = issue() {
-                    // Return loss to the actor synchronously. A fenced issuer
-                    // cannot attest non-submission, even if FDB is reachable.
-                    if !submitted.get()
-                        && !reservation::ownership_lost(&error)
-                        && let Err(write_error) = control
-                            .catalog
-                            .record_unissued_export(control.route, claim, gate, command)
-                            .await
-                    {
-                        log::warn!(
-                            "共享出库 {operation} 命令 {command} 未发令（{error}），未能记录证明：{write_error}"
-                        );
-                    }
-                    return Err(error);
-                }
+                issue_shared_export(control, claim, gate, command, &before).await?;
                 active.pending_inventory = None;
                 active.inventory_due = Instant::now();
             }
@@ -459,25 +478,83 @@ fn wait_reason_tracks_export_slot_evidence() {
     assert_eq!(export_blocker(&row, false), None);
 }
 
-fn resume_queue<T>(jobs: &mut [T], last: Option<Uuid>, id: impl Fn(&T) -> Uuid) {
-    if let Some(previous) = last
-        && let Some(index) = jobs.iter().position(|j| id(j) == previous)
-    {
-        jobs.rotate_left(index + 1);
+pub(in crate::daemon) async fn issue_shared_export(
+    control: &DeviceCatalog,
+    claim: DeviceClaim,
+    gate: &ExportDispatch,
+    command: Uuid,
+    before: &SharedIeObservation<'_>,
+) -> Result<()> {
+    let device = before.device();
+    let operation = gate.name();
+    let plan = &gate.binding.plan;
+    let (source, target) = (plan.source.address, plan.destination.address);
+    let returning = gate.returning.is_some();
+    let policy_denied = std::cell::Cell::new(false);
+    let submitted = std::cell::Cell::new(false);
+    let mark_move = |cdb: &[u8]| {
+        if policy_denied.get() {
+            return Err(unavailable("共享出库实物身份或争议修订已变化"));
+        }
+        if cdb.first() == Some(&crate::scsi::cdb::opcode::MOVE_MEDIUM) {
+            submitted.set(true);
+        }
+        Ok(())
+    };
+    let issue = || -> Result<()> {
+        let checked = Guard::new(device, || {
+            reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
+            let allowed =
+                futures_executor::block_on(control.catalog.shared_export_command_allowed(
+                    control.route,
+                    claim,
+                    &control.serial,
+                    operation,
+                    command,
+                ))
+                .map_err(catalog)?;
+            if !allowed {
+                policy_denied.set(true);
+            }
+            Ok(())
+        })
+        .with_preflight(&mark_move);
+        let mut robot = MediumChanger::new(&checked);
+        if robot.load_address_map()? != &plan.map
+            || !before.confirms(&gate.binding, returning)
+            || gate.robot_only
+                && !SharedIeObservation::capture_move(device, target, source, true)?
+                    .confirms(&gate.binding, returning)
+        {
+            return Err(unavailable("共享出库原源、目标或站锁已变化"));
+        }
+        let (from, to) = if returning {
+            (target, source)
+        } else {
+            (source, target)
+        };
+        log::info!("共享搬带 {operation}，条码 {}，{from} → {to}", plan.barcode);
+        robot.move_medium_once(from, to)
+    };
+    if let Err(error) = issue() {
+        // Return loss to the actor synchronously. A fenced issuer
+        // cannot attest non-submission, even if FDB is reachable.
+        if submitted.get() || reservation::ownership_lost(&error) {
+            return Err(error);
+        }
+        if policy_denied.get() {
+            reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
+        }
+        if let Err(write_error) = control
+            .catalog
+            .record_unissued_export(control.route, claim, gate, command)
+            .await
+        {
+            log::warn!(
+                "共享出库 {operation} 命令 {command} 未发令（{error}），未能记录证明：{write_error}"
+            );
+        }
+        return Err(error);
     }
-}
-
-#[test]
-fn slow_denials_do_not_restart_each_poll_at_the_head() {
-    let queue: Vec<_> = (1..=7).map(Uuid::from_u128).collect();
-    let mut last = None;
-    for expected in &queue {
-        let mut snapshot = queue.clone();
-        resume_queue(&mut snapshot, last, |id| *id);
-        assert_eq!(snapshot[0], *expected);
-        last = Some(snapshot[0]);
-    }
-    let mut remaining = queue[..6].to_vec();
-    resume_queue(&mut remaining, last, |id| *id);
-    assert_eq!(remaining, queue[..6]);
+    Ok(())
 }

@@ -119,11 +119,20 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
     let review = async |action: &str, expected: Option<Uuid>| {
         let id = Uuid::new_v4();
         let input=serde_json::from_value(json!({"request_id":id,"evidence_id":Uuid::new_v4(),"media_identity":identity,"barcode":"LABEL01L8","action":action,"expected_revision":expected})).unwrap();
-        catalog
+        let saved = catalog
             .review_ie_history(&serial, route, domain, a, &input)
             .await
             .unwrap();
-        id
+        assert_eq!(
+            catalog
+                .review_ie_history(&serial, route, domain, a, &input)
+                .await
+                .unwrap(),
+            saved
+        );
+        let revision = serde_json::from_value::<Uuid>(saved["revision"].clone()).unwrap();
+        assert_ne!(revision, id);
+        revision
     };
     let dispute = review("dispute", None).await;
     let confirmed = review("confirm", Some(dispute)).await;
@@ -212,12 +221,36 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
         Instant::now() + Duration::from_secs(30)
     ));
     let arrived = SharedIeObservation::capture(&successor, IE_START, STORAGE_START).unwrap();
-    let finish = catalog.db.create_trx().unwrap();
+    // A previously barcode-only reservation now observes a UUID different
+    // from the independently attested one. No receipt or resource may change.
+    let conflict = catalog.db.create_trx().unwrap();
+    let mut original = require_reservation(&conflict, &serial, &first)
+        .await
+        .unwrap();
+    original.media_identity = None;
+    save_export(&conflict, &serial, &original).unwrap();
+    let verified = Some(Uuid::new_v4());
+    assert!(original.matches_identity(verified, None));
+    assert!(original.matches_identity(verified, verified));
+    assert!(arrived.target_identity.is_some());
     assert!(matches!(
-        confirm_export_at(&finish, &serial, &first, Uuid::new_v4(), &arrived).await,
+        confirm_export_at(&conflict, &serial, &first, command, verified, &arrived).await,
         Err(CatalogError::Incomplete)
     ));
-    confirm_export_at(&finish, &serial, &first, command, &arrived)
+    assert_eq!(
+        require_reservation(&conflict, &serial, &first)
+            .await
+            .unwrap()
+            .phase,
+        SharedExportPhase::Moving { command }
+    );
+    drop(conflict);
+    let finish = catalog.db.create_trx().unwrap();
+    assert!(matches!(
+        confirm_export_at(&finish, &serial, &first, Uuid::new_v4(), None, &arrived).await,
+        Err(CatalogError::Incomplete)
+    ));
+    confirm_export_at(&finish, &serial, &first, command, None, &arrived)
         .await
         .unwrap();
     require_unreserved_storage_at(&finish, &serial, STORAGE_START)
@@ -314,11 +347,19 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
     }));
     let reconcile = catalog.db.create_trx().unwrap();
     assert!(matches!(
-        confirm_export_at(&reconcile, &serial, &second, second_command, &same_barcode).await,
+        confirm_export_at(
+            &reconcile,
+            &serial,
+            &second,
+            second_command,
+            None,
+            &same_barcode
+        )
+        .await,
         Err(CatalogError::Incomplete)
     ));
     assert!(matches!(
-        confirm_export_at(&reconcile, &serial, &second, second_command, &stale).await,
+        confirm_export_at(&reconcile, &serial, &second, second_command, None, &stale).await,
         Err(CatalogError::Incomplete)
     ));
     assert!(matches!(
