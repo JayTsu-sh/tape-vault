@@ -16,7 +16,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Args)]
 pub struct Targets {
-    /// 逻辑带库 UUID
+    /// 普通管理接口的逻辑带库 UUID。共享 MOVE 仅使用 -l 指定范围
     #[arg(long)]
     logical_library: Option<Uuid>,
     /// 目标条码；恢复时省略并指定原请求文件
@@ -587,6 +587,9 @@ pub fn move_batch(
     command: Move,
 ) -> Result<()> {
     command.check_return_pool(pool)?;
+    if command.targets.logical_library.is_some() {
+        return Err("共享 MOVE 只使用 -l 指定物理库序列号或逻辑库 UUID".into());
+    }
     if command.handoff_generation.is_some() {
         return return_shared_move(client, domain, library, command);
     }
@@ -596,12 +599,7 @@ pub fn move_batch(
         asynchronous,
         ..
     } = command;
-    if library.is_some() && targets.logical_library.is_some() {
-        return Err("MOVE 批次只接受一个带库范围".into());
-    }
-    let scope = library
-        .map(str::to_owned)
-        .or_else(|| targets.logical_library.map(|id| id.to_string()));
+    let scope = library.map(str::to_owned);
     let pool = pool.map(str::parse).transpose()?;
     let request_id = Uuid::new_v4();
     let path = targets
@@ -851,6 +849,7 @@ enum IntakeFile {
     Draft(PendingIntake),
     Prepared(PreparedIntake),
     Legacy(IntakeCheckpoint),
+    Return(ReturnCheckpoint),
 }
 
 pub fn intake(
@@ -916,6 +915,11 @@ pub fn intake(
             prepared
         }
         IntakeFile::Prepared(prepared) => prepared,
+        IntakeFile::Return(saved) => {
+            saved.validate_cancel(&command, domain, logical)?;
+            crate::print_json(client.cancel_ie_intake(domain, &saved.serial, saved.request)?);
+            return Ok(());
+        }
         IntakeFile::Legacy(old) => {
             validate_intake(&command, domain, logical, &old)?;
             let receipt = if command.cancel {
@@ -1070,10 +1074,6 @@ fn return_shared_move(
             || barcode
                 .as_ref()
                 .is_some_and(|barcode| &saved.barcode != barcode)
-            || command
-                .targets
-                .logical_library
-                .is_some_and(|logical| saved.logical != Some(logical))
         {
             return Err("请沿用共享收回的原请求参数".into());
         }
@@ -1083,7 +1083,7 @@ fn return_shared_move(
             domain,
             generation,
             serial: serial.ok_or("收回须用 -l 指定物理带库")?.to_owned(),
-            logical: command.targets.logical_library,
+            logical: None,
             request: Uuid::new_v4(),
             barcode: barcode.ok_or("收回须指定条码")?,
         };
@@ -1155,6 +1155,28 @@ struct ReturnCheckpoint {
     request: Uuid,
     generation: Uuid,
     barcode: String,
+}
+
+impl ReturnCheckpoint {
+    fn validate_cancel(&self, command: &Intake, domain: Uuid, library: Option<&str>) -> Result<()> {
+        if !command.cancel
+            || command.deposit_generation.is_some()
+            || self.domain != domain
+            || self.request.is_nil()
+            || self.generation.is_nil()
+            || library.is_some_and(|v| {
+                v != self.serial && self.logical.is_none_or(|id| v != id.to_string())
+            })
+            || command
+                .physical_library
+                .as_ref()
+                .is_some_and(|v| v != &self.serial)
+            || command.barcode.as_ref().is_some_and(|v| v != &self.barcode)
+        {
+            return Err("收回请求文件仅可按原管理域、带库和条码取消等槽认领".into());
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn validate_move_library_option(
@@ -1258,6 +1280,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn intake_recognizes_original_return_checkpoint() {
+        let saved = ReturnCheckpoint {
+            domain: Uuid::new_v4(),
+            serial: "LIB".into(),
+            logical: Some(Uuid::new_v4()),
+            request: Uuid::new_v4(),
+            generation: Uuid::new_v4(),
+            barcode: "TEST01L8".into(),
+        };
+        let IntakeFile::Return(original) = serde_json::from_value(json!(saved)).unwrap() else {
+            panic!()
+        };
+        let mut command = Intake {
+            barcode: None,
+            physical_library: None,
+            deposit_generation: None,
+            cancel: true,
+            request: None,
+        };
+        assert!(
+            original
+                .validate_cancel(&command, saved.domain, None)
+                .is_ok()
+        );
+        assert!(
+            original
+                .validate_cancel(&command, saved.domain, Some("OTHER"))
+                .is_err()
+        );
+        assert!(
+            original
+                .validate_cancel(&command, Uuid::new_v4(), None)
+                .is_err()
+        );
+        command.cancel = false;
+        assert!(
+            original
+                .validate_cancel(&command, saved.domain, None)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn interrupted_prepare_preserves_the_original_request() {
         let path = std::env::temp_dir().join(format!("intake-{}.json", Uuid::new_v4()));
         let draft = json!({"request":Uuid::new_v4()});
@@ -1286,6 +1351,28 @@ mod tests {
         assert_eq!(results[0]["request_file"], original[0]["request_file"]);
         assert_eq!(results[0]["wait_error"], "wait_timeout");
         assert_eq!(results[1], original[1]);
+    }
+
+    #[test]
+    fn shared_move_uses_only_library_before_writing_a_checkpoint() {
+        let client = FdbClient::new(["127.0.0.1:1"]).unwrap();
+        let path = std::env::temp_dir().join(format!("move-{}.json", Uuid::new_v4()));
+        for handoff_generation in [None, Some(Uuid::new_v4())] {
+            let command = Move {
+                targets: Targets {
+                    logical_library: Some(Uuid::new_v4()),
+                    barcodes: vec!["T001L8".into()],
+                    request: Some(path.clone()),
+                },
+                location: Some("homeslot".into()),
+                asynchronous: true,
+                handoff_generation,
+            };
+            let error =
+                move_batch(&client, Uuid::new_v4(), Some("LIB"), None, command).unwrap_err();
+            assert!(error.to_string().contains("只使用 -l"));
+            assert!(!path.exists());
+        }
     }
 
     #[test]

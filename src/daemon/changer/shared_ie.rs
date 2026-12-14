@@ -425,7 +425,12 @@ impl Worker {
                 {
                     Ok(true) => {}
                     Ok(false) => return Ok(()),
-                    Err(error) if matches!(error.domain(), CatalogError::Incomplete) => {
+                    Err(error)
+                        if matches!(
+                            error.domain(),
+                            CatalogError::Incomplete | CatalogError::Invalid(_)
+                        ) =>
+                    {
                         return self
                             .stop_export(active, gate, lock, CleanupReason::OriginalSourceChanged)
                             .await;

@@ -684,7 +684,7 @@ impl SimLibrary {
             target: Target::Changer,
             initiator,
             faults: Mutex::new(Vec::new()),
-            log: Mutex::new(Vec::new()),
+            log: Arc::default(),
             session_epoch: std::sync::atomic::AtomicU64::new(0),
             identity: "sim:changer".to_string(),
         }
@@ -702,7 +702,7 @@ impl SimLibrary {
             target: Target::Drive(idx),
             initiator,
             faults: Mutex::new(Vec::new()),
-            log: Mutex::new(Vec::new()),
+            log: Arc::default(),
             session_epoch: std::sync::atomic::AtomicU64::new(0),
             identity: format!("sim:drive{}@i{}", idx, initiator),
         }
@@ -800,7 +800,7 @@ pub struct SimTransport {
     target: Target,
     initiator: u32,
     faults: Mutex<Vec<Fault>>,
-    log: Mutex<Vec<u8>>,
+    log: Arc<Mutex<Vec<u8>>>,
     session_epoch: std::sync::atomic::AtomicU64,
     identity: String,
 }
@@ -821,6 +821,11 @@ impl SimTransport {
     }
 
     /// 已执行命令的 opcode 序列（用于断言命令顺序）。
+    #[cfg(test)]
+    pub(crate) fn share_command_log(&mut self, log: Arc<Mutex<Vec<u8>>>) {
+        self.log = log;
+    }
+
     pub fn command_log(&self) -> Vec<u8> {
         self.log.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -1172,6 +1177,7 @@ impl ScsiTransport for SimTransport {
         &self,
         scope: &[u16],
         operation: uuid::Uuid,
+        revision: [u8; 24],
         holder: crate::scsi::reservation::ReservationKey,
     ) -> Result<()> {
         let mut state = lock(&self.lib);
@@ -1193,6 +1199,14 @@ impl ScsiTransport for SimTransport {
             .is_some_and(|cycle| cycle.operation == operation)
         {
             return Ok(());
+        }
+        if state.station_token() != Some(revision) {
+            // Fence delayed delivery and retain the refusal for the Issued
+            // task even though the station revision has already advanced.
+            if state.revoked_doors.len() < 4096 {
+                state.revoked_doors.insert(operation, revision);
+            }
+            return Err(TapeError::NotReady("模拟站门许可代次已失效".into()));
         }
         if state.ie_station_open || state.ie_station_locked {
             return Err(TapeError::NotReady("模拟站仍有原门周期或站锁".into()));

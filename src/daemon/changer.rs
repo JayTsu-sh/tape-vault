@@ -475,12 +475,8 @@ impl Worker {
         {
             return Ok(());
         }
-        if tokio::time::timeout_at(
-            self.inventory_deadline(permit, active.claim.round)?,
-            self.poll_move(active, permit),
-        )
-        .await
-        .map_err(|_| unavailable("搬带原任务回执超时"))??
+        if shared_ie_door::within_permit(permit, active.claim.round, self.poll_move(active, permit))
+            .await?
         {
             return Ok(());
         }

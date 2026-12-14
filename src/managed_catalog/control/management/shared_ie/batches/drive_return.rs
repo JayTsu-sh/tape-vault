@@ -1,7 +1,7 @@
 //! Pin a drive return to its original mount and run it through the managed MOVE task.
 use super::*;
 use crate::managed_catalog::control::library_observations::{
-    DriveMountProof, current_drive_mount_at, current_ie_inventory_at,
+    DriveMountProof, current_drive_mount_at, current_ie_inventory_at, observed_barcode_drive_at,
 };
 use crate::managed_catalog::drive_ownership::recall::pending;
 use crate::scsi::transport::DriveMountGeneration;
@@ -133,14 +133,11 @@ pub(super) async fn resolve(
     request: &PrepareMoveBatch,
     logical_filter: Option<Uuid>,
 ) -> Result<Option<ResolvedSource>> {
-    let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
-    let volume = assignment.as_ref().and_then(|a| a.volume_id);
-    let Some((mount, observed_at)) =
-        current_drive_mount_at(tr, ns, serial, barcode, volume).await?
-    else {
+    let Some(drive) = observed_barcode_drive_at(tr, ns, serial, barcode).await? else {
         return Ok(None);
     };
-    let owner = logical_libraries::drive_library_at(tr, ns, serial, &mount.drive).await?;
+    let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
+    let owner = logical_libraries::drive_library_at(tr, ns, serial, &drive).await?;
     let (logical, revision) = owner.unzip();
     if owner.is_none() && logical_libraries::logical_business_enabled_at(tr, serial).await? {
         return Ok(None);
@@ -163,13 +160,23 @@ pub(super) async fn resolve(
             assignment.as_ref().map(|a| a.pool_id),
         )
     };
-    if assignment.as_ref().is_some_and(|a| a.volume_id.is_none())
+    if (request.location == "homeslot"
+        && assignment.as_ref().is_some_and(|a| a.volume_id.is_none()))
         || request
             .pool
             .is_some_and(|pool| assignment.as_ref().is_none_or(|a| a.pool_id != pool))
     {
         return Ok(Some(reject("pool_scope_mismatch")));
     }
+    if request.location == "ieslot" {
+        return Ok(Some(reject("source_in_drive")));
+    }
+    let volume = assignment.as_ref().and_then(|a| a.volume_id);
+    let Some((mount, observed_at)) =
+        current_drive_mount_at(tr, ns, serial, barcode, volume).await?
+    else {
+        return Ok(None);
+    };
     let shared = history::verified_home(tr, ns, serial, barcode, logical).await;
     let shared = match shared {
         Ok(home) => home,

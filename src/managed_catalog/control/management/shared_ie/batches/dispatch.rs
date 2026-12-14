@@ -685,6 +685,8 @@ impl ManagedCatalog {
                             (observation.source_placement, observation.source_identity)
                         };
                         if generation != source.placement.generation
+                            || (source.placement.identity.is_some()
+                                && identity != source.placement.identity)
                             || !observation.confirms(&gate.binding, gate.returning.is_some())
                         {
                             return Err(CatalogError::Incomplete);

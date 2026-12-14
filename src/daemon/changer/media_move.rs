@@ -11,6 +11,7 @@ pub(super) struct MoveProgress {
     // Matches the intent of this process. Clear before entering the device call.
     // A successor can confirm placement but cannot inherit permission to send.
     command: Option<(Uuid, Uuid)>,
+    refused: Option<(Uuid, Uuid)>,
     completion: Option<MoveCompletion>,
 }
 
@@ -294,15 +295,38 @@ impl Worker {
             }
             if unloaded_generation.is_none()
                 || active.device.drive_mount_generation(binding.address()) != unloaded_generation
-                || !self
+            {
+                self.note_move_failure(active, request, true, unavailable("原卸载介质无法确认"))
+                    .await?;
+                return Ok(true);
+            }
+            if let Some((id, command)) = active.moves.refused
+                && id == operation
+            {
+                self.refuse_drive_move(
+                    active,
+                    request,
+                    Some(command),
+                    binding.address(),
+                    unloaded_generation,
+                )
+                .await?;
+                return Ok(true);
+            }
+            if job
+                .execution
+                .as_ref()
+                .is_some_and(|e| e.phase != MovePhase::Moving)
+                && !self
                     .authorize_drive_return(binding.domain, binding.principal, &binding.scope)
                     .await?
             {
-                self.note_move_failure(
+                self.refuse_drive_move(
                     active,
                     request,
-                    true,
-                    unavailable("原卸载介质或 MOVE 授权无法确认"),
+                    None,
+                    binding.address(),
+                    unloaded_generation,
                 )
                 .await?;
                 return Ok(true);
@@ -386,9 +410,14 @@ impl Worker {
                 .authorize_drive_return(binding.domain, binding.principal, &binding.scope)
                 .await?
         {
-            active.moves.command = None;
-            self.note_move_failure(active, request, true, unavailable("原 MOVE 授权已经失效"))
-                .await?;
+            self.refuse_drive_move(
+                active,
+                request,
+                Some(command),
+                binding.address(),
+                unloaded_generation,
+            )
+            .await?;
             return Ok(true);
         }
         let verify_source = |cdb: &[u8]| {
@@ -428,6 +457,42 @@ impl Worker {
             self.note_move_failure(active, request, true, error).await?;
         }
         Ok(true)
+    }
+
+    async fn refuse_drive_move(
+        &self,
+        active: &mut Active,
+        request: &ManagementRequest,
+        command: Option<Uuid>,
+        address: u16,
+        expected: Option<crate::scsi::transport::DriveMountGeneration>,
+    ) -> Result<()> {
+        // If the commit times out, retry only this proof, never the device call.
+        active.moves.refused = command.map(|id| (request.operation(), id));
+        let claim = active.claim;
+        reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+        let generation = active
+            .device
+            .drive_mount_generation(address)
+            .filter(|id| Some(*id) == expected)
+            .ok_or_else(|| unavailable("原卸载介质已改变，无法结清拒绝的 MOVE"))?;
+        self.control
+            .catalog
+            .record_unissued_drive_return(
+                &self.control.serial,
+                self.control.route,
+                claim,
+                request,
+                command,
+                generation,
+            )
+            .await
+            .map_err(super::catalog)?;
+        active.moves.command = None;
+        active.moves.refused = None;
+        // Keep the unloaded tape reserved while waiting for authorization.
+        active.moves.due = Some(Instant::now() + INVENTORY_RPC_BUDGET);
+        Ok(())
     }
 
     async fn authorize_drive_return(

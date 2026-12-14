@@ -1217,6 +1217,24 @@ pub(in crate::managed_catalog::control) struct DriveMountProof {
     pub(in crate::managed_catalog::control) map: crate::changer::element::ElementAddressMap,
 }
 
+pub(super) async fn observed_barcode_drive_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+) -> Result<Option<String>> {
+    Ok(current_changer_inventory_at(tr, ns, serial)
+        .await?
+        .and_then(|(_, inventory)| {
+            inventory
+                .observation
+                .drives
+                .into_iter()
+                .find(|drive| drive.barcode.as_deref() == Some(barcode))
+                .map(|drive| drive.serial)
+        }))
+}
+
 pub(super) async fn current_drive_mount_at(
     tr: &Transaction,
     ns: Uuid,
@@ -1328,7 +1346,10 @@ pub(super) async fn current_move_source_at(
         };
         (Some(sample.map), media.get(&address).copied())
     } else if generation.is_some() && !from_ie {
-        (None, None)
+        let identity = element_sample_at(tr, ns, serial, &observed.observed_at)
+            .await?
+            .and_then(|sample| sample.storage_media.get(&address).copied());
+        (None, identity)
     } else {
         return Ok(None);
     };

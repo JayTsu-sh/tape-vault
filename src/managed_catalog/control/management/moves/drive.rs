@@ -330,6 +330,76 @@ impl ManagedCatalog {
             .await?
     }
 
+    // Only the drive worker that still holds the unsent command can unwind
+    // the drain. A successor must instead observe the original unload.
+    pub(crate) async fn reject_unissued_unload(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: (&str, DeviceClaim),
+        identity: (Uuid, Uuid),
+        generation: DriveMountGeneration,
+    ) -> Result<()> {
+        let (drive, claim) = owner;
+        let (operation, command) = identity;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = namespace(&tr, serial, route).await?;
+                        let Some((request, mut task, execution)) =
+                            drive_job(&tr, ns, serial, drive)
+                                .await?
+                                .filter(|(request, _, _)| request.operation() == operation)
+                        else {
+                            return Ok(());
+                        };
+                        let binding = shared_ie::drive_return_binding_at(&tr, serial, &request)
+                            .await?
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        binding.require_drive(claim)?;
+                        let step = execution
+                            .unload
+                            .filter(|step| {
+                                !step.settled && step.claim == claim && step.command == command
+                            })
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        if execution.phase != MovePhase::Unloading
+                            || binding.plan() != &execution.plan
+                            || binding.generation() != generation
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        let key = owner_key(ns, serial, drive);
+                        let record = current(&tr, &key)
+                            .await?
+                            .filter(|r| r.claim == claim && r.phase == drained_phase(step.volume))
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        store(
+                            &tr,
+                            &key,
+                            Record {
+                                phase: loaded_phase(step.volume),
+                                ..record
+                            },
+                        )?;
+                        fail_unissued_at(
+                            &tr,
+                            serial,
+                            &request,
+                            &mut task,
+                            "原 MOVE 授权已拒绝，未发出卸载命令",
+                            Some(command),
+                        )
+                        .await
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
     pub(crate) async fn record_drive_unload(
         &self,
         serial: &str,

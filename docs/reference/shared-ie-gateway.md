@@ -92,17 +92,20 @@ ltfsctl -e unix:/run/tape-rs/ie.sock -l SERIAL library shared-ie
 
 网关转发以下路径至专用 Unix 入口。调用方的连接认证沿用部署环境。网关校验操作者后注入本页约定的身份头。
 
-- `POST /admin/move-batches/prepare` 接收 `management_domain`、`request_id`、`barcodes`、`location`、可选 `library` 和可选 `pool`。支持从存储槽准备 `ieslot` 出库，也支持 `homeslot` 从驱动器归槽或从共享槽收回原交接。驱动器归槽凭证绑定原装载代次、驱动器和可信 home。介质离开后重新装载，即使条码相同，旧凭证也会以 `original_drive_mount_ended` 结清。每批最多 32 项。响应包含稳定的 `batch_id`、按原顺序返回的 `item_id` 和 `source_proofs`。客户端在提交前保存这些字段与原请求。凭证有效期为 300 秒。
+- `POST /admin/move-batches/prepare` 接收 `management_domain`、`request_id`、`barcodes`、`location`、可选 `library` 和可选 `pool`。`library` 仅传一个物理库序列号或逻辑库 UUID。共享 MOVE 的 CLI 仅使用 `-l` 传入该范围。支持从存储槽准备 `ieslot` 出库，也支持 `homeslot` 从驱动器归槽或从共享槽收回原交接。驱动器归槽凭证绑定原装载代次、驱动器和可信 home。介质离开后重新装载，即使条码相同，旧凭证也会以 `original_drive_mount_ended` 结清。每批最多 32 项。响应包含稳定的 `batch_id`、按原顺序返回的 `item_id` 和 `source_proofs`。客户端在提交前保存这些字段与原请求。凭证有效期为 300 秒。
 - `POST /admin/move-batches` 携带原请求及 `source_proofs` 受理。HTTP 202 返回持久批次及各盘独立状态。等槽期限为 900 秒，每个物理库最多保留 100 个等待项。相同请求重放查询原批次，除 `move` 外还须取得原范围的 `query_move` 授权。并发提交时按最终提交事务区分首次受理和重放。改参或改凭证返回 409。
 - `GET /admin/move-batches/{batch_id}?management_domain={uuid}` 查询原批次。在路径追加 `/items/{item_id}` 查询单项。以 POST 调用相同路径的 `/cancel` 子路径取消仍在等待的项。取消和提交机械意图竞争同一 FDB 记录。锁站阶段接受取消后，状态仍为 `dispatching`，原因是 `cancel_requested`。原执行者不能再提交 MOVE。必要时先进入 `unlocking`，确认原锁已释放后才返回 `cancelled`。
 - 受理及发令用 `move`，查询用 `query_move`，取消同时要求 `query_move` 和 `cancel_move`。授权服务根据已经解析的物理库及逻辑库核权。批次状态显示等待、执行、结果未知和解锁。出库成功保留原共享槽占用。
+- 准备记录和受理记录按各自的批次键保存。超过 64 KiB 时，同一事务保存分块数量和最多四个 64 KiB 数据块。查询和重放在同一事务读取并校验完整记录。缺块时拒绝继续派发。
+- 已装入驱动器的介质出库前按驱动器实际归属核权。授权范围匹配时返回 `source_in_drive`，须先归槽。受控出库准备时核对可用的实物身份，锁站后发现冲突且尚未写入 MOVE 意图时，按原锁凭证解除占用，保留身份争议。
+- 驱动器归槽只允许原执行者在持有执行权且原装载代次一致时证明未发令。UNLOAD 未发出且授权被拒绝时，保存原命令号，恢复驱动器状态并释放整库占用。已完成 UNLOAD 后撤权时，保留原装载、退带检查点和整库占用，回执显示 `dispatching` 和 `authorization_revoked`。已暂存的 MOVE 另存未发令的命令号。授权恢复后复核介质和空目标再发 MOVE。无法证明未发令时保留原意图等待核验。
 - 驱动器归槽子任务仅通过所属批次查询或取消。普通管理任务列表、分页游标、详情、通知和请求重放都不提供该子任务信息。普通取消接口无权取消子任务。
 - 驱动器归槽在派发时检查同号管理任务及绑定。受控收回在派发事务中按最终 `item_id` 检查单盘任务和等槽认领。已有同号记录时保留原回执，仅拒绝冲突项，原因是 `operation_id_conflict`。批次收回不能使用单盘接口查询。
 - 对同一条码先逐个授权候选范围，再判断是否重码。候选库已有单盘等槽认领时，保留该库的范围和 `source_busy` 原因。只有授权成功的匹配参与选择。授权服务不可用时不提交新准备。准备、批次与逐项回执的 `pool` 固定为当时解析出的普通池 UUID，已确认未分池时为 `null`。已核实归属的拒绝项也保留该快照，重放原请求不重新取池。未解析或未授权的项目不披露归属。槽位或驱动器内的磁带归属其他逻辑库时，返回 `logical_inventory_blocked` 并省略 `pool`。
 - 等待出库时，调度器先处理已过期项，依受理顺序检查可用候选项。普通 MOVE 等操作占用整库时，只处理过期项，跳过候选授权，让原任务继续。授权后复查整库占用，单项冲突仍可检查后续候选。下轮仍保留原顺序。授权被拒绝时记录 `authorization_revoked`，授权服务故障时记录 `authorization_unavailable`，本轮只暂缓该项，其余任务仍按受理顺序选槽。已取得机械 gate、尚未提交 MOVE 意图时，锁站前后任一次授权超时均停止该项。使用授权前已取得的锁状态或原锁凭证将清理决定写入 FDB，然后按原操作核实并清理站锁。读锁失败只重试清理，禁止恢复发令。清理完成后，以 `authorization_unavailable` 拒绝该项。不能确认锁归属或释放结果时保留原任务。调度器在检查后更新 `reason`。所有候选已满为 `ie_full`，预约、交接或隔离占用为 `ie_reserved`，访问受限为 `ie_inaccessible`，方向能力未证实为 `ie_direction_unverified`。源暂不可用为 `source_unavailable`，收回时没有合格目标为 `storage_unavailable`。开始调度或取消后清除等待原因。
 - 发令前，纯机械路径的第二次盘点须与原快照的实物 UUID、存储槽及共享槽在位代次、库存和站锁证据一致。原先读不到的 UUID 此时首次出现也视为证据变化。入库及出库在锁站阶段等待授权被外层超时取消时，只能按原任务清理，续租或授权恢复不允许重新发令。
 - 原执行者确认 MOVE 未交给传输层时，按原命令写入 `not_issued`。受控收回须在原站锁下复核 I/E 实物身份、在位代次、原交接和目标空闲，再释放原锁，保留待取交接。清理完成后批次项以 `move_not_issued` 拒绝，单盘收回返回 `refused`。命令后校验发现失权时，即使设备同时返回确定错误，也保留两份诊断。失权时立即停止原轮并上报，禁止等待 FDB 写入未发令证明。已经提交给设备或无法持久化未发令证明时，保留原意图等待核验，禁止重发。
-- 开门要求两次取得同一有效门代次。受控取空在总预算内顺序核验 `inspect_remove` 和 `pickup`，只接受同一执行轮的有效续租。开门前授权服务故障、明确拒绝、现场前提改变分别以 `authorization_unavailable`、`authorization_revoked`、`door_preconditions_not_met` 结束。确认 `refused` 后，核实授权及现场条件再提交新请求。取走介质的实物身份与交接冲突时，保留预约及事件证据，返回 `pickup_identity_mismatch` 并转入隔离。已授权的入库目标与历史逻辑库不一致时返回 HTTP 409 `intake_library_mismatch`。
+- 开门要求两次取得同一有效门代次。设备在消费许可和开门的同一临界区复核获准代次。发现变化时拒绝开门，原任务仅在取得设备未开门证明后以 `door_not_opened` 结清。受控取空在总预算内顺序核验 `inspect_remove` 和 `pickup`，只接受同一执行轮的有效续租。开门前授权服务故障、明确拒绝、现场前提改变分别以 `authorization_unavailable`、`authorization_revoked`、`door_preconditions_not_met` 结束。确认 `refused` 后，核实授权及现场条件再提交新请求。取走介质的实物身份与交接冲突时，保留预约及事件证据，返回 `pickup_identity_mismatch` 并转入隔离。已授权的入库目标与历史逻辑库不一致时返回 HTTP 409 `intake_library_mismatch`。
 
 已在可信原槽的 `homeslot`、原交接仍在位的 `ieslot` 也须准备和提交。服务按布局复核原路径凭证及权限后返回 `succeeded`，原因分别为 `already_home` 和 `already_at_ie`。这两项不排队、不发机械命令、不创建新交接。
 
@@ -122,11 +125,11 @@ CLI 的 `--management-domain UUID` 选择认证批次接口，`-e` 使用部署�
 
 未划分逻辑库的物理库在 intake 和 return 请求中用 `physical_library` 指定路径中的原序列号，省略 `logical_library`。已划分时只传 `logical_library`。获授权的 SDK 调用者在前一种情况下向 `request_intake` 或 `return_shared_move_home` 传 `None`，CLI 入库使用 `-l SERIAL --deposit-generation UUID`。
 
-CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape intake`，指定 `--management-domain`、认证网关和原 `--request FILE`。MOVE 与入库可省略文件名，默认使用 `move-<UUID>.json` 或 `intake-<UUID>.json`。自动准备前独占写入草稿 `FILE`，准备成功后原子替换同一文件并同步父目录才提交。恢复时使用 `--request FILE`。已划分逻辑库时也可手工指定 `-l UUID --physical-library SERIAL --deposit-generation UUID`。手工参数只用于核对准备结果。SDK 的 `request_intake` 仅用于重放旧请求。原文件缺少代次时须先查原操作，确认未受理并重新核实实物后才能创建新请求。已有共享槽交接可用 `tape move -L homeslot` 走批次，或附 `--handoff-generation` 固定单盘原交接。单盘收回接口不接受池断言，CLI 明确拒绝同时指定 `--handoff-generation` 和 `--pool`。需要显式校验池时使用带 `--pool` 的批次归槽。
+CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape intake`，指定 `--management-domain`、认证网关和原 `--request FILE`。MOVE 与入库可省略文件名，默认使用 `move-<UUID>.json` 或 `intake-<UUID>.json`。自动准备前独占写入草稿 `FILE`，准备成功后原子替换同一文件并同步父目录才提交。恢复时使用 `--request FILE`。已划分逻辑库时也可手工指定 `-l UUID --physical-library SERIAL --deposit-generation UUID`。手工参数只用于核对准备结果。SDK 的 `request_intake` 仅用于重放旧请求。原文件缺少代次时须先查原操作，确认未受理并重新核实实物后才能创建新请求。已有共享槽交接可用 `tape move -L homeslot` 走批次，或用 `-l SERIAL --handoff-generation UUID` 固定单盘原交接。服务端按物理库、条码和交接代次恢复原逻辑库并核权。单盘收回接口不接受池断言，CLI 明确拒绝同时指定 `--handoff-generation` 和 `--pool`。需要显式校验池时使用带 `--pool` 的批次归槽。
 
 单盘收回的提交或查询返回 `expired`、`claim_ended`、`cancelled` 或 `refused` 时，CLI 打印原回执并以非零状态退出，停止轮询。
 
-单盘收回、旧带重新入库或首次入库缺少可分配的存储槽时，返回 `waiting_resource` 和空目标，按放入槽独占认领。FDB 按受理先后分配 `queue_order`，依次检查并跳过资源未就绪的认领。升级前没有序号的认领排在最前，按原槽地址排序。每个物理库最多 256 个入库等待项，期限为 900 秒。执行者恢复时先检查期限，过期项标记为 `expired` 并释放认领，保留原放入记录。原认领不占机械手。用 `POST /libraries/{serial}/admin/ie-intakes/{operation}/cancel?management_domain={uuid}` 取消仍在等待的认领。原操作者须同时具有对应操作的权限（收回用 `move`，入库用 `intake`）和 `cancel_intake`，两者均按原物理库和目标逻辑库授权。CLI 使用 `tape intake --request FILE --cancel`，SDK 使用 `cancel_ie_intake`。取消与选定目标在同一认领记录上互斥。已选择目标时返回 409，不释放在途资源。
+单盘收回、旧带重新入库或首次入库缺少可分配的存储槽时，返回 `waiting_resource` 和空目标，按放入槽独占认领。FDB 按受理先后分配 `queue_order`，依次检查并跳过资源未就绪的认领。升级前没有序号的认领排在最前，按原槽地址排序。每个物理库最多 256 个入库等待项，期限为 900 秒。执行者恢复时先检查期限，过期项标记为 `expired` 并释放认领，保留原放入记录。原认领不占机械手。用 `POST /libraries/{serial}/admin/ie-intakes/{operation}/cancel?management_domain={uuid}` 取消仍在等待的认领。原操作者须同时具有对应操作的权限（收回用 `move`，入库用 `intake`）和 `cancel_intake`，两者均按原物理库和目标逻辑库授权。CLI 使用 `tape intake --request FILE --cancel`，单盘收回直接使用原 MOVE 收回文件，SDK 使用 `cancel_ie_intake`。取消与选定目标在同一认领记录上互斥。已选择目标时返回 409，不释放在途资源。
 
 入库或受控收回在提交 MOVE 意图前遇到授权故障时停止原任务。锁站后先保存清理决定和原锁凭证，复核并释放原锁后进入 `refused`。原始放入记录或交接继续保留。单盘和批次回执的 `reason` 可区分 `issuance_unavailable`（发行核验故障）、`issuance_revoked`（发行核验拒绝）、`authorization_unavailable`（操作授权故障）和 `authorization_revoked`（操作授权拒绝）。
 

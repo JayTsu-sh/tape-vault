@@ -114,6 +114,124 @@ struct PreparedBatch {
 
 #[cfg(test)]
 impl ManagedCatalog {
+    // Exercise the persistence boundary with 32 distinct copies of a real
+    // controlled return. Only the original cartridge exists on the simulator.
+    pub(crate) async fn assert_full_return_batch_storage(
+        &self,
+        domain: Uuid,
+        principal: Uuid,
+        request_id: Uuid,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        let mut prepared = read::<PreparedBatch>(&tr, &prepare_key(domain, principal, request_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let template = prepared.items.pop().unwrap().resolution;
+        let batch = Uuid::new_v4();
+        prepared.batch_id = batch;
+        prepared.request.request_id = Uuid::new_v4();
+        prepared.request.barcodes.clear();
+        let mut supplied_proofs = BTreeMap::new();
+        for i in 0..32 {
+            let barcode = format!("{i:032}");
+            let mut resolution = template.clone();
+            let task = resolution.inbound.as_mut().unwrap();
+            task.scope.library_serial = "S".repeat(64);
+            task.plan.barcode = barcode.clone();
+            task.request.handoff_generation = Some(Uuid::new_v4());
+            task.placement = [255; 24];
+            task.request.request_id = prepared.request.request_id;
+            task.assignment = Some(
+                TapeAssignment {
+                    library_serial: task.scope.library_serial.clone(),
+                    barcode: barcode.clone(),
+                    namespace: Uuid::new_v4(),
+                    pool_id: Uuid::new_v4(),
+                    volume_id: Some(Uuid::new_v4()),
+                    revision: u64::MAX,
+                    online: false,
+                    blacklisted: false,
+                }
+                .to_json(),
+            );
+            resolution.scope = Some(task.scope.clone());
+            let proof = Uuid::new_v4();
+            supplied_proofs.insert(barcode.clone(), proof);
+            prepared.request.barcodes.push(barcode);
+            prepared.items.push(PreparedItem {
+                item_id: Uuid::new_v4(),
+                proof,
+                resolution,
+            });
+        }
+        let request = prepared.request.clone();
+        let draft = prepare_key(domain, principal, request.request_id);
+        write(&tr, &draft, &prepared).unwrap();
+        tr.commit().await.unwrap();
+        let preview = self
+            .preview_prepared_move_batch(principal, &request)
+            .await
+            .unwrap();
+        let key = accepted_key(domain, principal, batch);
+        let mut saved = AcceptedBatch {
+            prepared,
+            supplied_proofs,
+            queue_deadline: i64::MAX,
+            items: (1..=32)
+                .map(|order| BatchItemResult {
+                    state: BatchItemState::WaitingResource,
+                    reason: None,
+                    queue_order: Some(order),
+                    target: None,
+                })
+                .collect(),
+        };
+        for state in ["waiting_resource", "storage_unavailable", "succeeded"] {
+            let tr = self.db.create_trx().unwrap();
+            for item in &mut saved.items {
+                if state == "succeeded" {
+                    item.state = BatchItemState::Succeeded;
+                    item.reason = None;
+                    item.queue_order = None;
+                    item.target = Some(1001);
+                }
+                if state == "storage_unavailable" {
+                    item.reason = Some(state.into());
+                }
+            }
+            let size = serde_json::to_vec(&saved).unwrap().len();
+            assert!(size > MAX_RECORD_BYTES, "{state}: {size}");
+            write(&tr, &key, &saved).unwrap();
+            tr.commit().await.unwrap();
+            let receipt = self
+                .get_move_batch(domain, principal, batch, None)
+                .await
+                .unwrap()
+                .unwrap();
+            let (replay, duplicate) = self
+                .submit_move_batch(
+                    &BTreeMap::new(),
+                    principal,
+                    &request,
+                    &preview,
+                    &saved.supplied_proofs,
+                )
+                .await
+                .unwrap();
+            assert!(duplicate);
+            assert_eq!(receipt, replay);
+            let items = receipt["items"].as_array().unwrap();
+            assert_eq!(items.len(), 32);
+            let field = if state == "storage_unavailable" {
+                "reason"
+            } else {
+                "state"
+            };
+            assert!(items.iter().all(|item| item[field] == state));
+        }
+    }
+
     // Deterministically collide the generated ID with a completed single-tape request.
     pub(crate) async fn collide_return_fixture(
         &self,
@@ -412,7 +530,7 @@ async fn resolve_move_source(
     let Some(layout) = layout else {
         return Ok(Some(reject("no_authorized_shared_slot")));
     };
-    if robot_only
+    if (robot_only || placement.identity.is_some())
         && let Err(error) =
             history::check_robot_identity(tr, serial, barcode, placement.identity, false).await
     {
@@ -663,7 +781,7 @@ async fn resolve(
             let mut found =
                 resolve_return(tr, *ns, serial, barcode, principal, request, logical_filter)
                     .await?;
-            if found.is_none() && request.location == "homeslot" {
+            if found.is_none() {
                 found = drive_return::resolve(tr, *ns, serial, barcode, request, logical_filter)
                     .await?;
             }
@@ -679,16 +797,12 @@ async fn resolve(
                 continue;
             }
             match current_barcode_location_at(tr, *ns, serial, barcode).await? {
-                Some(Some((kind, _))) => matches.push(ResolvedSource::rejection(
+                Some(Some(_)) => matches.push(ResolvedSource::rejection(
                     Some(MoveBatchScope {
                         library_serial: (*serial).clone(),
                         logical_library: None,
                     }),
-                    if kind == 4 {
-                        "source_in_drive"
-                    } else {
-                        "source_unverified"
-                    },
+                    "source_unverified",
                 )),
                 Some(None) => {}
                 None => unknown = true,
@@ -911,6 +1025,12 @@ impl AcceptedBatch {
                             BatchItemState::Rejected
                         }
                         Some("cancelled") => BatchItemState::Cancelled,
+                        Some("running")
+                            if task["execution"]["error"] == "authorization_revoked" =>
+                        {
+                            item["reason"] = json!("authorization_revoked");
+                            BatchItemState::Dispatching
+                        }
                         Some("running")
                             if task["execution"]["error"].is_string()
                                 || task["execution"]["phase"] == "moving" =>

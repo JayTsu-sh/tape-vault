@@ -17,7 +17,12 @@ pub(super) fn validate_execution(task: &Value, request: &ManagementRequest) -> R
         Some("queued" | "cancelled" | "failed") if task["execution"].is_null() => Ok(()),
         Some("failed") if task["result"]["effects"] == "not_started" => {
             let execution = MoveExecution::parse(task["execution"].clone(), request)?;
-            if execution.phase != MovePhase::Prepared {
+            let unissued = execution.phase == MovePhase::Unloading
+                && execution.plan.destination.kind == MoveLocationKind::Storage
+                && execution.unload.is_some_and(|step| {
+                    !step.settled && task["result"]["unload_not_issued"] == json!(step.command)
+                });
+            if !unissued && execution.phase != MovePhase::Prepared {
                 return Err(CatalogError::Corrupt("未发令的搬带失败回执与机械阶段不符"));
             }
             Ok(())
@@ -351,6 +356,33 @@ async fn require_move_scope(
     .await
 }
 
+async fn fail_unissued_at(
+    tr: &Transaction,
+    serial: &str,
+    request: &ManagementRequest,
+    task: &mut Value,
+    detail: &str,
+    unload: Option<Uuid>,
+) -> Result<()> {
+    task["status"] = json!("failed");
+    task["result"] = json!({"error":detail,"effects":"not_started"});
+    if let Some(command) = unload {
+        task["result"]["unload_not_issued"] = json!(command);
+    }
+    task["completed_at_millis"] =
+        json!(now().max(task["created_at_millis"].as_u64().expect("time")));
+    write_task(tr, request, task).await?;
+    tr.clear(&identity_key(
+        request.namespace(),
+        serial,
+        b'q',
+        request.epoch(),
+        request.operation(),
+    ));
+    tr.clear(&native_device::library_gate(request.namespace(), serial));
+    Ok(())
+}
+
 async fn save(
     tr: &Transaction,
     request: &ManagementRequest,
@@ -631,6 +663,66 @@ impl ManagedCatalog {
             .await
     }
 
+    /// Retire only an unsent MOVE, preserving the completed drive unload and gate.
+    pub(crate) async fn record_unissued_drive_return(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        request: &ManagementRequest,
+        command: Option<Uuid>,
+        generation: crate::scsi::transport::DriveMountGeneration,
+    ) -> Result<()> {
+        require_request(serial, route, request)?;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = MoveAuthority::Changer(claim)
+                            .require(&tr, serial, route)
+                            .await?;
+                        let mut task = require_gate(&tr, ns, serial, request).await?;
+                        if task["owner_epoch"] != claim.round {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        let mut execution =
+                            MoveExecution::parse(task["execution"].clone(), request)?;
+                        let binding = shared_ie::drive_return_binding_at(&tr, serial, request)
+                            .await?
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        if binding.plan() != &execution.plan
+                            || execution.unloaded_generation() != Some(generation)
+                            || !generation.after_unload(binding.generation())
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        drive::require_unloaded_at(&tr, ns, serial, &execution).await?;
+                        if let Some(command) = command {
+                            if execution.unissued_move == Some(command) {
+                                return Ok(());
+                            }
+                            if execution.phase != MovePhase::Moving
+                                || execution.command != Some(command)
+                            {
+                                return Err(CatalogError::OwnerFenced);
+                            }
+                            execution.phase = MovePhase::Unloading;
+                            execution.unissued_move = execution.command.take();
+                        } else if execution.phase != MovePhase::Unloading {
+                            return Err(CatalogError::OwnerFenced);
+                        } else if execution.error.as_deref() == Some("authorization_revoked") {
+                            return Ok(());
+                        }
+                        execution.error = Some("authorization_revoked".into());
+                        save(&tr, request, &mut task, &execution).await
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
     pub(crate) async fn stage_changer_move(
         &self,
         serial: &str,
@@ -775,20 +867,7 @@ impl ManagedCatalog {
                                 Err(error) => return Err(error),
                             }
                         };
-                        task["status"] = json!("failed");
-                        task["result"] = json!({"error": detail, "effects": "not_started"});
-                        task["completed_at_millis"] =
-                            json!(now().max(task["created_at_millis"].as_u64().expect("time")));
-                        // The home record can still reference the original plan.
-                        write_task(&tr, request, &task).await?;
-                        tr.clear(&identity_key(
-                            ns,
-                            serial,
-                            b'q',
-                            request.epoch(),
-                            request.operation(),
-                        ));
-                        tr.clear(&native_device::library_gate(ns, serial));
+                        fail_unissued_at(&tr, serial, request, &mut task, detail, None).await?;
                         Ok(true)
                     }
                     .await
@@ -935,7 +1014,7 @@ impl ManagedCatalog {
                 }
                 task["status"] = json!("running");
                 task["owner_epoch"] = json!(owner);
-                save(&tr, request, &mut task, &MoveExecution { version:1, plan:plan.clone(), phase:MovePhase::Prepared, error:None, command:None, unload:None }).await?;
+                save(&tr, request, &mut task, &MoveExecution { version:1, plan:plan.clone(), phase:MovePhase::Prepared, error:None, command:None, unissued_move:None, unload:None }).await?;
                 tr.set(&native_device::library_gate(ns, serial), &encode(&json!({"version":1,"epoch":request.epoch(),"operation":request.operation().to_string(),"fingerprint":request.fingerprint()})));
                 Ok(task)
             }.await;
@@ -1024,6 +1103,7 @@ impl ManagedCatalog {
                         logical_libraries::note_mechanical_observation_stale(&tr, ns, serial);
                         execution.phase = next;
                         execution.error = None;
+                        execution.unissued_move = None;
                         execution.command = command;
                         save(&tr, request, &mut task, &execution).await?;
                         Ok((task, fresh_command))

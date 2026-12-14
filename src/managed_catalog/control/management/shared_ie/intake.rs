@@ -536,6 +536,27 @@ impl ManagedCatalog {
         let tr = self.db.create_trx()?;
         require_management_domain(&tr, domain).await?;
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+        // A direct return names the physical station. Bind its logical scope
+        // from the original export before authorizing or comparing replays.
+        let mut resolved;
+        let request = if let Some(export) = request.handoff_generation
+            && request.logical_library.is_none()
+        {
+            let original = read_export(&tr, serial, export)
+                .await?
+                .filter(|record| {
+                    record.binding.namespace == ns && record.binding.plan.barcode == barcode
+                })
+                .ok_or(CatalogError::OwnerFenced)?;
+            resolved = request.clone();
+            if let Some(logical) = original.binding.logical_library {
+                resolved.logical_library = Some(logical);
+                resolved.physical_library = None;
+            }
+            &resolved
+        } else {
+            request
+        };
         if let Some(task) = task_at(&tr, ns, serial, request.request_id).await? {
             if task.batch.is_some()
                 || task.principal != principal

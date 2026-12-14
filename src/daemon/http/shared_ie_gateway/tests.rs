@@ -12,6 +12,37 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::io::AsyncReadExt;
 
+#[test]
+fn stale_revision_cannot_open_a_closed_station() {
+    use crate::scsi::transport::ScsiTransport;
+    let sim = SimLibrary::new(1, 2, 1);
+    sim.enable_changer_pr();
+    let device = sim.changer_as(1);
+    let key = DeviceClaim { node: 1, round: 3 }.reservation();
+    reservation::fence(&device, key).unwrap();
+    let revision = device.ie_door_revision().unwrap();
+    sim.set_ie_station_open(true).unwrap();
+    sim.set_ie_station_open(false).unwrap();
+    let id = Uuid::new_v4();
+    let scope = &[crate::scsi::sim::IE_START];
+    assert!(device.open_ie_door(scope, id, revision, key).is_err());
+    assert!(device.ie_door_cycle(id).unwrap().is_none());
+    assert!(device.revoke_unused_ie_door(id, revision, key).unwrap());
+    assert!(
+        device
+            .open_ie_door(scope, id, device.ie_door_revision().unwrap(), key)
+            .is_err()
+    );
+    device
+        .open_ie_door(
+            scope,
+            Uuid::new_v4(),
+            device.ie_door_revision().unwrap(),
+            key,
+        )
+        .unwrap();
+}
+
 struct ResumeMatrixFdb(nix::unistd::Pid);
 
 impl Drop for ResumeMatrixFdb {
@@ -272,6 +303,11 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     const DOOR_ADMIT: usize = 16;
     const DOOR_DOWN: usize = 17;
     const SLOW_DOOR: usize = 18;
+    const DENY_UNLOAD: usize = 19;
+    const DENY_STAGED_MOVE: usize = 20;
+    const DISPUTE_LOCKED: usize = 21;
+    let frozen = Arc::new(Mutex::new(None));
+    let freeze = frozen.clone();
     const QUERY_REVOKED: usize = 15;
     const ISSUANCE_DOWN: usize = 8;
     const INTAKE_AUTH_DOWN: usize = 9;
@@ -299,6 +335,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         let controller_attestation = controller_attestation.clone();
         let refresh_on_authorize = refresh_on_authorize.clone();
         let attestation_catalog = attestation_catalog.clone();
+        let freeze=freeze.clone();
         let pause_on_authorize = pause_on_authorize.clone();
         async move {
             let bytes = axum::body::to_bytes(request.into_body(), 4096).await.unwrap();
@@ -318,6 +355,22 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
                 && behavior.fetch_sub(1,Ordering::SeqCst)==TIMEOUT_TRIGGER {
                 if station.managed_station_locked(){station.fail_next_lock_status();}
                 tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+            let mode=behavior.load(Ordering::SeqCst);
+            if mode==DISPUTE_LOCKED && request["action"]=="move" && station.managed_station_locked() {
+                let identity=station.changer_as(1).element_media_identity(1003).unwrap();
+                let input=serde_json::from_value(json!({"request_id":Uuid::new_v4(),"evidence_id":Uuid::new_v4(),
+                    "barcode":"OLD003L8","media_identity":identity,"action":"dispute"})).unwrap();
+                let revision=attestation_catalog.review_ie_history(&expected_serial,route,domain,operator,&input).await.unwrap();
+                *freeze.lock().unwrap()=Some((identity,revision["revision"].clone()));
+                behavior.store(0,Ordering::SeqCst);
+            }
+            if matches!(mode,DENY_UNLOAD|DENY_STAGED_MOVE) && request["action"]=="move" {
+                let execution=attestation_catalog.pending_move_execution_fixture(route.route.namespace,&expected_serial).await;
+                if (mode==DENY_UNLOAD && execution["phase"]=="unloading" && execution["unload"]["settled"]==false)
+                    || (mode==DENY_STAGED_MOVE && (execution["phase"]=="moving" || execution["unissued_move"].is_string())) {
+                    return crate::daemon::http::json_reply(StatusCode::OK,json!({"version":1,"check_id":request["check_id"],"allow":false}));
+                }
             }
             if behavior.load(Ordering::SeqCst)==7 && request["action"]=="move" {
                 tokio::time::sleep(Duration::from_millis(2600)).await;
@@ -1424,6 +1477,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             .open_ie_door(
                 &[101],
                 lost_id,
+                sim.changer_as(3).ie_door_revision().unwrap(),
                 DeviceClaim { node: 3, round }.reservation()
             )
             .is_err()
@@ -1925,6 +1979,28 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     let (_, home) = single_move("homeslot", None).await;
     assert_eq!(home["items"][0]["target"], 1003);
     grant(Phase::Serving);
+    decision.store(DISPUTE_LOCKED, Ordering::SeqCst);
+    let (_, blocked) = single_move("ieslot", Some("source_proof_stale")).await;
+    assert_eq!(blocked["items"][0]["state"], "rejected");
+    assert!(!sim.managed_station_locked());
+    let (_, denied) = send(
+        "POST",
+        "/admin/move-batches/prepare",
+        json!({"management_domain":domain,"request_id":Uuid::new_v4(),
+        "barcodes":["T003L8"],"library":logical,"location":"ieslot"}),
+    )
+    .await;
+    assert_eq!(
+        denied["items"][0]["reason"], "identity_unverified",
+        "{denied}"
+    );
+    let (identity, revision) = frozen.lock().unwrap().take().unwrap();
+    let confirm=serde_json::from_value(json!({"request_id":Uuid::new_v4(),"evidence_id":Uuid::new_v4(),
+        "barcode":"OLD003L8","media_identity":identity,"action":"confirm","expected_revision":revision})).unwrap();
+    catalog
+        .review_ie_history(&serial, route, domain, operator, &confirm)
+        .await
+        .unwrap();
     for mode in [BEFORE_LOCK, AFTER_LOCK] {
         decision.store(mode, Ordering::SeqCst);
         let (_, failed) = single_move("ieslot", Some("authorization_unavailable")).await;
@@ -1950,6 +2026,9 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         let (_, prepared) = send("POST", "/admin/move-batches/prepare", body.clone()).await;
         body["source_proofs"] = prepared["source_proofs"].clone();
         if conflict {
+            catalog
+                .assert_full_return_batch_storage(domain, operator, request_id)
+                .await;
             catalog
                 .collide_return_fixture(
                     domain,
@@ -2018,11 +2097,34 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     // The single-item endpoint must choose its target during admission, not wait for a batch dispatcher.
     let (_, direct) = single_move("ieslot", None).await;
     let path = format!("/libraries/{serial}/admin/tapes/T003L8/return?management_domain={domain}");
-    let body = json!({"request_id":Uuid::new_v4(),"logical_library":logical,
+    let mut body = json!({"request_id":Uuid::new_v4(),"physical_library":serial,
         "handoff_generation":direct["items"][0]["handoff_generation"]});
+    let cancel_url = |id: &Value| {
+        format!(
+            "/libraries/{serial}/admin/ie-intakes/{}/cancel?management_domain={domain}",
+            id.as_str().unwrap()
+        )
+    };
+    catalog.reserve_return_homes_fixture(&serial, true).await;
+    let (_, waiting) = send("POST", &path, body.clone()).await;
+    assert_eq!(
+        waiting["execution"]["phase"], "waiting_resource",
+        "{waiting}"
+    );
+    let (status, cancelled) = send("POST", &cancel_url(&body["request_id"]), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["execution"]["phase"], "cancelled", "{cancelled}");
+    catalog.reserve_return_homes_fixture(&serial, false).await;
+    body["request_id"] = json!(Uuid::new_v4());
     let (status, accepted) = send("POST", &path, body.clone()).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
     assert_eq!(accepted["target"], 1003);
+    assert_eq!(
+        send("POST", &cancel_url(&body["request_id"]), json!({}))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         let (_, receipt) = send("POST", &path, body.clone()).await;
@@ -2403,6 +2505,9 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     robot.move_medium_once(map.dt_start, actual_home).unwrap();
     let (events, returned_events) = mpsc::channel();
     let medium = sim.clone();
+    let command_log = Arc::new(Mutex::new(Vec::new()));
+    let drive_log = command_log.clone();
+    let robot_log = command_log.clone();
     let (drive_actor, _) = crate::daemon::drive::spawn_drive_actor_with_shared_ie(
         control.clone(),
         drives[0].clone(),
@@ -2413,7 +2518,11 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             writable: false,
             shared_ie: Some(config.clone()),
         },
-        move || Ok(Box::new(medium.drive_as(0, 4))),
+        move || {
+            let mut device = medium.drive_as(0, 4);
+            device.share_command_log(drive_log.clone());
+            Ok(Box::new(device))
+        },
     )
     .unwrap();
     let medium = sim.clone();
@@ -2424,7 +2533,11 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         events,
         true,
         Some(config.clone()),
-        move || Ok(Box::new(medium.changer_as(4))),
+        move || {
+            let mut device = medium.changer_as(4);
+            device.share_command_log(robot_log.clone());
+            Ok(Box::new(device))
+        },
     )
     .unwrap();
     let next_event = || {
@@ -2468,7 +2581,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     sim.load_into_drive("T001L8", 0).unwrap();
     let input = json!({"management_domain":domain,"barcodes":["T001L8"],"library":serial,"location":"homeslot"});
     let deadline = Instant::now() + Duration::from_secs(12);
-    let (mut input, verified) = loop {
+    let prepare_drive_return = async || loop {
         let mut input = input.clone();
         input["request_id"] = json!(Uuid::new_v4());
         let (status, prepared) = send("POST", "/admin/move-batches/prepare", input.clone()).await;
@@ -2486,7 +2599,73 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         assert!(Instant::now() < deadline, "{prepared}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
+    let (mut denied, prepared) = prepare_drive_return().await;
+    let counts = || {
+        let log = command_log.lock().unwrap();
+        let count = |code| log.iter().filter(|op| **op == code).count();
+        (
+            count(crate::scsi::cdb::opcode::LOAD_UNLOAD),
+            count(crate::scsi::cdb::opcode::MOVE_MEDIUM),
+        )
+    };
+    let initial = counts();
+    denied["source_proofs"] = prepared["source_proofs"].clone();
+    decision.store(DENY_UNLOAD, Ordering::SeqCst);
+    let (_, receipt) = send("POST", "/admin/move-batches", denied).await;
+    let url = format!(
+        "{}?management_domain={domain}",
+        receipt["status_url"].as_str().unwrap()
+    );
+    loop {
+        let (_, status) = send("GET", &url, Value::Null).await;
+        if status["items"][0]["reason"] == "drive_return_refused" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{status}");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert_eq!(counts(), initial);
+    assert_eq!(sim.loaded_barcode(0).as_deref(), Some("T001L8"));
+    decision.store(0, Ordering::SeqCst);
+    // Draining invalidated the earlier placement sample, even on refusal.
+    let claim = DeviceClaim {
+        node: 4,
+        round: reacquired_changer.round + 5,
+    };
+    let sample = executor::management::capture_changer(
+        &sim.changer_as(4),
+        &serial,
+        &drives,
+        claim.node,
+        claim.round,
+    )
+    .unwrap();
+    catalog
+        .record_changer_inventory_sample(
+            &serial,
+            route,
+            claim,
+            &sample.observation,
+            sample.element_placements.as_ref().map(|proof| &proof.slots),
+        )
+        .await
+        .unwrap();
+    let (mut input, verified) = prepare_drive_return().await;
     check_foreign_pool("homeslot").await;
+    check_foreign_pool("ieslot").await;
+    let mut export = json!({"management_domain":domain,"request_id":Uuid::new_v4(),"barcodes":["T001L8"],"library":logical,"location":"ieslot"});
+    let (_, rejected) = send("POST", "/admin/move-batches/prepare", export.clone()).await;
+    assert_eq!(
+        rejected["items"][0]["reason"], "source_in_drive",
+        "{rejected}"
+    );
+    export["source_proofs"] = rejected["source_proofs"].clone();
+    let (_, rejected) = send("POST", "/admin/move-batches", export.clone()).await;
+    assert_eq!(
+        rejected["items"][0]["reason"], "source_in_drive",
+        "{rejected}"
+    );
+    decision.store(DENY_STAGED_MOVE, Ordering::SeqCst);
     input["source_proofs"] = verified["source_proofs"].clone();
     let (status, accepted) = send("POST", "/admin/move-batches", input.clone()).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
@@ -2494,7 +2673,18 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         "{}?management_domain={domain}",
         accepted["status_url"].as_str().unwrap()
     );
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(35);
+    loop {
+        let (_, receipt) = send("GET", &status_url, Value::Null).await;
+        if receipt["items"][0]["reason"] == "authorization_revoked" {
+            assert_eq!(receipt["items"][0]["state"], "dispatching");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{receipt}");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert_eq!(counts(), (initial.0 + 1, initial.1));
+    decision.store(7, Ordering::SeqCst);
     let terminal = loop {
         let (status, receipt) = send("GET", &status_url, Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{receipt}");
@@ -2522,6 +2712,8 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         terminal["items"][0]["item_id"],
         verified["items"][0]["item_id"]
     );
+    decision.store(0, Ordering::SeqCst);
+    assert_eq!(counts(), (initial.0 + 1, initial.1 + 1));
     assert_eq!(terminal["items"][0]["source"], map.dt_start);
     assert_eq!(terminal["items"][0]["target"], actual_home);
     assert_eq!(
@@ -2894,7 +3086,12 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         IeLockState::Released(lock)
     );
     device
-        .open_ie_door(&[address], evidence, claim.reservation())
+        .open_ie_door(
+            &[address],
+            evidence,
+            device.ie_door_revision().unwrap(),
+            claim.reservation(),
+        )
         .unwrap();
     assert_eq!(sim.remove_from_ie(0).unwrap().barcode, "T001L8");
     sim.insert_into_ie(SimCartridge::blank("T004L8", 1 << 20), 0)

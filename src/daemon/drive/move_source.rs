@@ -72,7 +72,9 @@ impl Worker {
             return Ok(true);
         }
 
-        if let Some(binding) = &work.drive_return {
+        if work.phase == MovePhase::Prepared
+            && let Some(binding) = &work.drive_return
+        {
             let Some(config) = &self.shared_ie else {
                 return Ok(true);
             };
@@ -128,25 +130,36 @@ impl Worker {
         }
 
         if let Some(binding) = &work.drive_return {
-            let config = self.shared_ie.as_ref().expect("authorized above");
-            if !config
-                .authorize_move(binding.principal, &binding.scope)
-                .await?
-                || !verify_original()
-            {
-                active.move_command = None;
-                control
-                    .catalog
-                    .record_drive_unload(
-                        serial,
-                        route,
-                        &self.drive,
-                        claim,
-                        operation,
-                        Err("原驱动器装载或 MOVE 授权已经失效"),
-                    )
-                    .await
-                    .map_err(catalog)?;
+            let refused = active.refused_unload == Some((operation, command))
+                || match &self.shared_ie {
+                    Some(config) if config.management_domain() == binding.domain => {
+                        !config
+                            .authorize_move(binding.principal, &binding.scope)
+                            .await?
+                    }
+                    _ => true,
+                };
+            if refused {
+                active.refused_unload = Some((operation, command));
+                reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+                if verify_original() {
+                    control
+                        .catalog
+                        .reject_unissued_unload(
+                            serial,
+                            route,
+                            (&self.drive, claim),
+                            (operation, command),
+                            binding.generation(),
+                        )
+                        .await
+                        .map_err(catalog)?;
+                    active.move_command = None;
+                    active.refused_unload = None;
+                }
+                return Ok(true);
+            }
+            if !verify_original() {
                 return Ok(true);
             }
         }

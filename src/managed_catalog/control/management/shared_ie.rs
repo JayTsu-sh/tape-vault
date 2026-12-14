@@ -314,6 +314,17 @@ pub(super) fn physical_key(serial: &str, kind: u8, suffix: &[u8]) -> Vec<u8> {
     key
 }
 
+// Batch keys end in three UUIDs. Suffix bytes are reserved for bounded
+// continuations, read and written in the same transaction as the first part.
+const MAX_BATCH_PARTS: usize = 4;
+fn is_batch_key(key: &[u8]) -> bool {
+    key.strip_prefix(PREFIX).is_some_and(|key| {
+        [b"shared-ie/prepare/1/".as_slice(), b"shared-ie/batch/1/"]
+            .iter()
+            .any(|prefix| key.strip_prefix(*prefix).is_some_and(|ids| ids.len() == 48))
+    })
+}
+
 pub(super) async fn read<T: DeserializeOwned + Serialize>(
     tr: &Transaction,
     key: &[u8],
@@ -325,8 +336,31 @@ pub(super) async fn read<T: DeserializeOwned + Serialize>(
     if raw.len() > MAX_RECORD_BYTES {
         return Err(corrupt());
     }
-    let value = serde_json::from_slice(&raw).map_err(|_| corrupt())?;
-    if serde_json::to_vec(&value).map_err(|_| corrupt())? != raw.as_ref() {
+    let mut joined;
+    let raw: &[u8] = if let [0xff, parts] = raw.as_ref() {
+        if !is_batch_key(key) || !(2..=MAX_BATCH_PARTS).contains(&usize::from(*parts)) {
+            return Err(corrupt());
+        }
+        joined = Vec::new();
+        for part in 0..*parts {
+            let bytes = tr
+                .get(&[key, &[part]].concat(), false)
+                .await?
+                .ok_or_else(corrupt)?;
+            if bytes.is_empty()
+                || bytes.len() > MAX_RECORD_BYTES
+                || (part + 1 < *parts && bytes.len() != MAX_RECORD_BYTES)
+            {
+                return Err(corrupt());
+            }
+            joined.extend_from_slice(&bytes);
+        }
+        &joined
+    } else {
+        raw.as_ref()
+    };
+    let value = serde_json::from_slice(raw).map_err(|_| corrupt())?;
+    if serde_json::to_vec(&value).map_err(|_| corrupt())? != raw {
         return Err(corrupt());
     }
     Ok(Some(value))
@@ -335,7 +369,23 @@ pub(super) async fn read<T: DeserializeOwned + Serialize>(
 pub(super) fn write<T: Serialize>(tr: &Transaction, key: &[u8], value: &T) -> Result<()> {
     let bytes =
         serde_json::to_vec(value).map_err(|_| CatalogError::Corrupt("共享 I/E 记录无法编码"))?;
-    if bytes.len() > MAX_RECORD_BYTES {
+    if is_batch_key(key) {
+        let parts = bytes.chunks(MAX_RECORD_BYTES);
+        if parts.len() > MAX_BATCH_PARTS {
+            return Err(CatalogError::Invalid("共享 MOVE 批次记录过大"));
+        }
+        tr.clear_range(
+            &[key, &[0]].concat(),
+            &[key, &[MAX_BATCH_PARTS as u8]].concat(),
+        );
+        if parts.len() > 1 {
+            tr.set(key, &[0xff, parts.len() as u8]);
+            for (part, data) in parts.enumerate() {
+                tr.set(&[key, &[part as u8]].concat(), data);
+            }
+            return Ok(());
+        }
+    } else if bytes.len() > MAX_RECORD_BYTES {
         return Err(CatalogError::Invalid("共享 I/E 记录过大"));
     }
     tr.set(key, &bytes);

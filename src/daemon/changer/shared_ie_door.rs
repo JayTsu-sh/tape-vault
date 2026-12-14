@@ -16,13 +16,13 @@ pub(super) async fn within_permit(
     loop {
         let lease = permit.deadline(round, Phase::Serving).ok_or_else(|| {
             crate::error::TapeError::OwnershipLost {
-                device: "共享 I/E 站门".into(),
-                detail: "站门执行许可已失效".into(),
+                device: "机械手".into(),
+                detail: "机械手执行许可已失效".into(),
             }
         })?;
         match tokio::time::timeout_at(end.min(lease).into(), &mut work).await {
             Ok(result) => return result,
-            Err(_) if Instant::now() >= end => return Err(unavailable("共享 I/E 门周期回执超时")),
+            Err(_) if Instant::now() >= end => return Err(unavailable("机械手操作回执超时")),
             Err(_) => continue,
         }
     }
@@ -154,6 +154,7 @@ impl Worker {
                     device.open_ie_door(
                         &task.scope.ie_slots,
                         task.request.request_id,
+                        revision.ok_or_else(|| unavailable("缺少获准的门代次"))?,
                         claim.reservation(),
                     )?;
                 }

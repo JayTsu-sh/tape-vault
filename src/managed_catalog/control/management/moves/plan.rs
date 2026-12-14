@@ -58,6 +58,8 @@ pub struct MoveExecution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) command: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) unissued_move: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) unload: Option<DriveUnload>,
 }
 fn contains(start: u16, count: u16, address: u16) -> bool {
@@ -208,6 +210,12 @@ impl MoveExecution {
             }
         }
         if execution.version != 1
+            || execution.unissued_move.is_some_and(|id| {
+                id.is_nil()
+                    || execution.phase != MovePhase::Unloading
+                    || execution.unloaded_generation().is_none()
+                    || execution.plan.destination.kind != MoveLocationKind::Storage
+            })
             || execution
                 .error
                 .as_ref()

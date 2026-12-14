@@ -799,6 +799,14 @@ async fn local_and_external_gateway_cannot_both_claim_a_catalog() {
 }
 
 impl ManagedCatalog {
+    pub(crate) async fn pending_move_execution_fixture(&self, ns: Uuid, serial: &str) -> Value {
+        let tr = self.db.create_trx().unwrap();
+        moves::pending_at(&tr, ns, serial)
+            .await
+            .unwrap()
+            .map_or(Value::Null, |task| task["execution"].clone())
+    }
+
     pub(crate) async fn assert_robot_return_capacity(&self, serial: &str) {
         let tr = self.db.create_trx().unwrap();
         let record = export_at_address(&tr, serial, IE_START)

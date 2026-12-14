@@ -154,10 +154,12 @@ pub trait ScsiTransport {
         Ok(false)
     }
 
+    /// Check the approved revision and consume the permit atomically with opening.
     fn open_ie_door(
         &self,
         _scope: &[u16],
         _operation: uuid::Uuid,
+        _revision: [u8; 24],
         _holder: crate::scsi::reservation::ReservationKey,
     ) -> Result<()> {
         Err(TapeError::NotReady("设备未验证一次性 I/E 开门许可".into()))

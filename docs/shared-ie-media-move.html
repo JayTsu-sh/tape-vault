@@ -614,7 +614,7 @@ section{padding:clamp(16px,3vw,36px);margin-bottom:22px;border:1px solid #d8e4e2
 </tbody>
 </table></div>
 <p>服务端按 FDB 登记的物理库序列号和逻辑库 UUID 精确匹配参数值，无需类型前缀。标识未登记或无权时拒绝，同时匹配两种类型时报告歧义。限制到某个逻辑库后，仍须核对物理库存中的条码唯一性。回执记录实际物理库与逻辑库；重试沿用原绑定。</p>
-<p>已有的 <code>--logical-library UUID</code> 保留为兼容写法。旧脚本同时指定物理库和该参数时，校验父子关系；条件冲突则拒绝。新调用使用单个 <code>-l</code>。</p>
+<p>共享 MOVE 批次最多使用一个 <code>-l</code>，可传物理库序列号或逻辑库 UUID，也可省略。共享入口不接受 <code>--logical-library</code>。单盘指定 <code>--handoff-generation</code> 时使用 <code>-l SERIAL</code>，服务端按原交接记录确定逻辑库并核权。</p>
 <p>归槽先固定来源。驱动器路径同时绑定序列号、原装载和预留槽，原装载结束后不得卸载新装入的同码带。共享 I/E 路径固定原出库任务、槽位及交接代次，按前述规则分配目标。普通运维命令不接受源或目标元素号。回执区分实际路径、最近存储地址与本次选定目标，原请求重试不得再次选带。</p>
 <p>共享批次用 <code>ltfsctl task show BATCH_ID</code> 查询，<code>ltfsctl task cancel BATCH_ID</code> 取消可取消的项。提交回执丢失时使用原 <code>--request FILE</code> 恢复。出库完成只说明带已到达 I/E，不能凭此开门。</p>
 </section>
