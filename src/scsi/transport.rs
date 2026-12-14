@@ -12,6 +12,14 @@ use log::warn;
 use crate::error::{Result, TapeError};
 use crate::scsi::device::{ScsiDevice, ScsiResult};
 
+/// Physical evidence to consume atomically with an ordinary pickup permit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IePickupProof {
+    pub address: u16,
+    pub generation: [u8; 24],
+    pub identity: uuid::Uuid,
+}
+
 /// State of a station lock identified by its original durable operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IeLockState {
@@ -154,10 +162,11 @@ pub trait ScsiTransport {
         Ok(false)
     }
 
-    /// Check the approved revision and consume the permit atomically with opening.
+    /// Check the revision and any pickup proof in the same critical section as opening.
     fn open_ie_door(
         &self,
         _scope: &[u16],
+        _pickup: Option<IePickupProof>,
         _operation: uuid::Uuid,
         _revision: [u8; 24],
         _holder: crate::scsi::reservation::ReservationKey,

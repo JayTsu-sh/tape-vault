@@ -808,6 +808,27 @@ async fn mismatched_claim_ends_and_next_inbound_stays_visible_until_unlock() {
         };
         let row = view().await;
         assert_eq!(row["state"], "unlocking");
+        let tr = catalog.db.create_trx().unwrap();
+        let mut active = pending_at(&tr, ns, &serial).await.unwrap().unwrap();
+        let owner = Uuid::new_v4();
+        let other = logical_ie_status_at(&tr, ns, &serial, owner, &Value::Null)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            other["slots"][n],
+            json!({"address":active.plan.source.address,"state":"reserved"})
+        );
+        active.scope.logical_library = Some(owner);
+        write(&tr, &native_device::library_gate(ns, &serial), &active).unwrap();
+        write(&tr, &task_key(&serial, operation), &active).unwrap();
+        let own = logical_ie_status_at(&tr, ns, &serial, owner, &Value::Null)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(own["slots"][n]["state"], "unlocking");
+        assert_eq!(own["slots"][n]["move_operation"], json!(operation));
+        drop(tr);
         assert_eq!(row["move_operation"], json!(operation));
         assert_eq!(
             row[if n == 2 {

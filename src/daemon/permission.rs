@@ -295,13 +295,14 @@ impl ScsiTransport for GuardedTransport {
     fn open_ie_door(
         &self,
         scope: &[u16],
+        pickup: Option<crate::scsi::transport::IePickupProof>,
         operation: uuid::Uuid,
         revision: [u8; 24],
         holder: crate::scsi::reservation::ReservationKey,
     ) -> Result<()> {
         self.check(&[])?;
         self.inner
-            .open_ie_door(scope, operation, revision, holder)?;
+            .open_ie_door(scope, pickup, operation, revision, holder)?;
         self.check(&[])
     }
 

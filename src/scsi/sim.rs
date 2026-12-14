@@ -208,6 +208,8 @@ struct LibState {
     fail_lock_status: bool,
     #[cfg(all(test, feature = "fdb"))]
     fail_mount_sample: bool,
+    #[cfg(all(test, feature = "fdb"))]
+    missing_identity: Option<(u16, bool)>,
     ie_lock_operation: Option<uuid::Uuid>,
     ie_lock_release: Option<(uuid::Uuid, [u8; 24])>,
     ie_station_revision: Option<u64>,
@@ -431,6 +433,20 @@ impl SimLibrary {
     }
 
     #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn hide_identity(&self, slot: Option<(u16, bool)>) {
+        lock(&self.state).missing_identity = slot;
+    }
+
+    #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn lose_door_events(&self) {
+        lock(&self.state)
+            .ie_door_cycle
+            .as_mut()
+            .unwrap()
+            .evidence_complete = false;
+    }
+
+    #[cfg(all(test, feature = "fdb"))]
     pub(crate) fn change_removal_identity(&self, identity: uuid::Uuid) {
         let mut state = lock(&self.state);
         let cycle = state.ie_door_cycle.as_mut().unwrap();
@@ -515,6 +531,8 @@ impl SimLibrary {
                 fail_lock_status: false,
                 #[cfg(all(test, feature = "fdb"))]
                 fail_mount_sample: false,
+                #[cfg(all(test, feature = "fdb"))]
+                missing_identity: None,
                 ie_lock_operation: None,
                 ie_lock_release: None,
                 ie_station_revision: Some(0),
@@ -992,6 +1010,10 @@ impl ScsiTransport for SimTransport {
 
     fn storage_placement(&self, address: u16) -> Option<[u8; 24]> {
         let state = lock(&self.lib);
+        #[cfg(all(test, feature = "fdb"))]
+        if state.missing_identity == Some((address, true)) && state.ie_station_locked {
+            return None;
+        }
         let Some(ElemRef::Storage(slot)) = state.resolve(address) else {
             return None;
         };
@@ -1118,6 +1140,12 @@ impl ScsiTransport for SimTransport {
             return None;
         }
         let state = lock(&self.lib);
+        #[cfg(all(test, feature = "fdb"))]
+        if state.missing_identity.is_some_and(|(slot, locked_only)| {
+            slot == address && (!locked_only || state.ie_station_locked)
+        }) {
+            return None;
+        }
         let barcode = match state.resolve(address)? {
             ElemRef::Storage(slot) => state.storage[slot].as_ref(),
             ElemRef::Ie(slot) => state.ie[slot].as_ref(),
@@ -1205,6 +1233,7 @@ impl ScsiTransport for SimTransport {
     fn open_ie_door(
         &self,
         scope: &[u16],
+        pickup: Option<crate::scsi::transport::IePickupProof>,
         operation: uuid::Uuid,
         revision: [u8; 24],
         holder: crate::scsi::reservation::ReservationKey,
@@ -1229,13 +1258,28 @@ impl ScsiTransport for SimTransport {
         {
             return Ok(());
         }
-        if state.station_token() != Some(revision) {
+        let matches = pickup.is_none_or(|proof| {
+            let Some(ElemRef::Ie(slot)) = state.resolve(proof.address) else {
+                return false;
+            };
+            !proof.identity.is_nil()
+                && proof.generation[..16] == state.change_scope
+                && state.ie_placements[slot]
+                    .is_some_and(|g| proof.generation[16..] == g.to_be_bytes())
+                && state.ie[slot]
+                    .as_ref()
+                    .and_then(|barcode| state.cartridges.get(barcode))
+                    .is_some_and(|tape| tape.media_identity == proof.identity)
+        });
+        if !matches || state.station_token() != Some(revision) {
             // Fence delayed delivery and retain the refusal for the Issued
             // task even though the station revision has already advanced.
             if state.revoked_doors.len() < 4096 {
                 state.revoked_doors.insert(operation, revision);
             }
-            return Err(TapeError::NotReady("模拟站门许可代次已失效".into()));
+            return Err(TapeError::NotReady(
+                "模拟站门许可代次或取带身份已失效".into(),
+            ));
         }
         if state.ie_station_open || state.ie_station_locked {
             return Err(TapeError::NotReady("模拟站仍有原门周期或站锁".into()));

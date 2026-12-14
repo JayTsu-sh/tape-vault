@@ -62,6 +62,8 @@ pub(crate) struct DoorTask {
     pub(crate) barcode: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) inspect_anomaly: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pickup_identity: Option<Uuid>,
     pub(crate) target_generation: Option<[u8; 24]>,
     pub(crate) phase: DoorPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -415,6 +417,7 @@ async fn plan(
                 barcode: None,
                 inspect_anomaly: true,
                 previous_inspection,
+                pickup_identity: None,
                 target_generation: None,
                 phase: DoorPhase::Pending,
                 issue_revision: None,
@@ -429,7 +432,7 @@ async fn plan(
     let inventory = library_observations::current_ie_inventory_at(tr, ns, serial)
         .await?
         .ok_or(CatalogError::Incomplete)?;
-    let (target, barcode, target_generation) = if let Some(address) = inspection {
+    let (target, barcode, target_generation, pickup_identity) = if let Some(address) = inspection {
         let barcode = inventory
             .slots
             .get(&address)
@@ -441,7 +444,7 @@ async fn plan(
         {
             return Err(CatalogError::Invalid("已有交接或放入的空槽缺少原取走证明"));
         }
-        (address, barcode, None)
+        (address, barcode, None, None)
     } else if let Some(export) = request.export {
         let record = read_export(tr, serial, export)
             .await?
@@ -460,7 +463,23 @@ async fn plan(
         {
             return Err(CatalogError::Incomplete);
         }
-        (address, Some(record.binding.plan.barcode), Some(placement))
+        let identity = record
+            .media_identity
+            .filter(|id| !id.is_nil())
+            .ok_or(CatalogError::Incomplete)?;
+        if inventory
+            .ie_media
+            .get(&address)
+            .is_some_and(|id| *id != identity)
+        {
+            return Err(CatalogError::Incomplete);
+        }
+        (
+            address,
+            Some(record.binding.plan.barcode),
+            Some(placement),
+            Some(identity),
+        )
     } else {
         let mut selected = None;
         for &address in &layout.slots {
@@ -474,7 +493,7 @@ async fn plan(
                 break;
             }
         }
-        (selected.ok_or(CatalogError::PoolBusy)?, None, None)
+        (selected.ok_or(CatalogError::PoolBusy)?, None, None, None)
     };
     let scope = DoorScope {
         library_serial: serial.to_owned(),
@@ -495,11 +514,28 @@ async fn plan(
         inspect_anomaly: false,
         previous_inspection,
         target_generation,
+        pickup_identity,
         phase: DoorPhase::Pending,
         issue_revision: None,
         conflicting_removal_identity: None,
         result: None,
     })
+}
+
+// Only a confirmed cycle consumes the neighbor restoration proof. A
+// revoked, unused permit never reaches either closed-cycle settlement.
+async fn retire_inspected_pickup(tr: &Transaction, task: &DoorTask) -> Result<()> {
+    if let Some(case) = task.request.case {
+        let serial = &task.scope.library_serial;
+        let mut record = quarantine_at(tr, serial, task.target)
+            .await?
+            .filter(|q| q.case == case && q.layout == task.layout)
+            .ok_or(CatalogError::OwnerFenced)?;
+        if record.pickup_command.take().is_some() {
+            write(tr, &quarantine_key(serial, task.target), &record)?;
+        }
+    }
+    Ok(())
 }
 
 // Another slot's events can require isolation without invalidating a
@@ -879,6 +915,7 @@ impl ManagedCatalog {
                             return Err(CatalogError::OwnerFenced);
                         }
                         let mut next = task.clone();
+                        retire_inspected_pickup(&tr, task).await?;
                         next.phase = DoorPhase::NeedsReconciliation;
                         next.result = Some(
                             isolate_cycle(&tr, &mut next, cycle, conflicts, target)
@@ -929,6 +966,7 @@ impl ManagedCatalog {
                             return Err(CatalogError::OwnerFenced);
                         }
                         let mut next = task.clone();
+                        retire_inspected_pickup(&tr, task).await?;
                         next.phase = DoorPhase::Closed;
                         let volumes = inventory["volumes"]
                             .as_array()
@@ -945,6 +983,12 @@ impl ManagedCatalog {
                         next.result = Some(
                             match cycle.changes.as_slice() {
                                 [] if cycle.evidence_complete
+                                    && (task.request.export.is_none()
+                                        || task.pickup_identity.is_some_and(|expected| {
+                                            identity == Some(expected)
+                                                && placement.is_some()
+                                                && placement == task.target_generation
+                                        }))
                                     && current.and_then(|row| row["barcode"].as_str())
                                         == task.barcode.as_deref() =>
                                 {

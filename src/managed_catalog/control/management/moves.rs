@@ -353,7 +353,7 @@ async fn require_move_scope(
     request: &ManagementRequest,
     plan: &MovePlan,
 ) -> Result<()> {
-    logical_libraries::require_mechanical_locations(
+    logical_libraries::recheck_mechanical_locations(
         tr,
         ns,
         serial,
@@ -641,18 +641,6 @@ impl ManagedCatalog {
             return Ok(None);
         };
         rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
-        // Management keys are ordered by epoch and UUID. When the next
-        // entry is a drive child, use the same eligible batch order that
-        // prevented later exports from taking the gate.
-        let request =
-            if shared_ie::is_drive_return(&tr, serial, request.epoch(), request.operation()).await?
-            {
-                shared_ie::queued_child_at(&tr, ns, serial)
-                    .await?
-                    .unwrap_or(request)
-            } else {
-                request
-            };
         let barcode = request.value()["change"]["barcode"]
             .as_str()
             .expect("barcode");
@@ -1019,6 +1007,7 @@ impl ManagedCatalog {
                 plan.require_allowed_command()?;
                 require_command_assignment_at(&tr, ns, serial, request).await?;
                 require_move_scope(&tr, ns, serial, request, plan).await?;
+                logical_libraries::require_plan_capacity(&tr, serial, request, &[&plan.source, &plan.destination], plan.home_address).await?;
                 native_device::require_library_available(&tr, ns, serial).await?;
                 if matches!(authority, MoveAuthority::Changer(_)) {
                     drive::require_prepare_at(&tr, ns, serial, request, plan).await?;

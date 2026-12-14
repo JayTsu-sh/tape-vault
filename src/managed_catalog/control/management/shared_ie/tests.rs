@@ -1084,6 +1084,15 @@ impl ManagedCatalog {
             .map_or(Value::Null, |task| task["execution"].clone())
     }
 
+    pub(crate) async fn set_robot_only_fixture(&self, serial: &str, robot_only: bool) {
+        let tr = self.db.create_trx().unwrap();
+        assert!(blocking_exports_at(&tr, serial).await.unwrap().is_empty());
+        let mut layout = layout_at(&tr, serial).await.unwrap().unwrap();
+        layout.robot_only = robot_only;
+        write(&tr, &physical_key(serial, b'l', &[]), &layout).unwrap();
+        tr.commit().await.unwrap();
+    }
+
     pub(crate) async fn assert_robot_return_capacity(&self, serial: &str) {
         let tr = self.db.create_trx().unwrap();
         let record = export_at_address(&tr, serial, IE_START)

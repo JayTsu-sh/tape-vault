@@ -417,7 +417,7 @@ async fn require_plan_scope(tr: &Transaction, task: &NativeDeviceTask, plan: &Va
         drive_serial: Some(serial.to_owned()),
     });
     let home = plan["home"].as_u64().expect("validated home") as u16;
-    logical_libraries::require_mechanical_locations(
+    logical_libraries::recheck_mechanical_locations(
         tr,
         task.request.namespace(),
         task.serial(),
@@ -1108,6 +1108,22 @@ impl ManagedCatalog {
                     async {
                         let mut value = read_state(&tr, task, owner).await?;
                         require_plan_scope(&tr, task, plan).await?;
+                        if value["plan"].is_null()
+                            && matches!(
+                                task.kind(),
+                                "media-unassign" | "media-validate" | "media-online"
+                            )
+                        {
+                            let home = plan["home"].as_u64().expect("validated home") as u16;
+                            logical_libraries::require_plan_capacity(
+                                &tr,
+                                task.serial(),
+                                &task.request,
+                                &[],
+                                Some(home),
+                            )
+                            .await?;
+                        }
                         if matches!(task.kind(), "media-validate" | "media-online")
                             && next_phase == "verified"
                         {

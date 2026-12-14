@@ -230,3 +230,18 @@
 未实际注入双驱动器中一个卷仍有未结清写批次且另一驱动器同时就绪。未联合注入 FDB 提交结果未知与机械手换主、换带人工核验与整库交还竞争、控制器重启与迟到解锁同时发生、真实多节点网络分区与门事件日志中断。旧执行代次拒绝用单进程事务测试，不能代表多机故障演练。没有部署或操作真实设备。
 
 最终软件验证通过。全仓串行测试 1,214 通过，0 失败，210 默认忽略。另用逐例隔离的 FDB 运行共享 I/E、MOVE、网关与盘点 20 项，管理、观测、通知等 10 项，合计 30 项均通过。格式、全目标全特性编译、Clippy 和差异空白检查通过。Clippy 的既有告警仍在，与上轮按告警正文及数量比对无新增。测试结束未发现残留 fdbserver。
+
+### PR #81 对 599c499 的复核
+
+| 不变量 | 故障注入与结清条件 | 回归入口 |
+| --- | --- | --- |
+| 普通取带不得放走同码异物 | 受理后替换 UUID，门周期不存在且原预约保留。许可已发时，设备必须原子拒绝并保留可核验的拒绝凭证 | `pickup_identity_changed_before_permit_blocks_open`、`stale_revision_cannot_open_a_closed_station` |
+| 检查不能绕过原隔离 | 检查开门未取带，旧恢复凭证失效。设备撤销未使用许可后，重新盘点仍匹配才允许恢复 | `opened_inspection_retires_pickup_restoration`、`unused_inspection_permit_preserves_pickup_restoration` |
+| 原凭证缺证等待，已证实冲突终止 | 在 FDB 样本、现场预检、持站锁后分别移除 UUID。未持锁时后项先行，持锁后只恢复原计划。补证后两项都成功 | `missing_storage_identity_preserves_original_queue`、`live_storage_proof_gap_allows_another_batch`、`locked_source_proof_gap_resumes_without_second_move` |
+| 移交不改变归槽身份和期限 | 选择和准备之间丢失实物 UUID，不得建立 gate，恢复原任务。连续四次授权超时覆盖首项退避期，后项出库在第二轮授权前完成，超时项仍能取消。持续超时最多让行一轮 | `unix_gateway_requires_peer_identity_and_current_authorization` |
+| 回程容量随原 gate 固定 | 同逻辑库另一盘暂存期间，归槽拒绝、UNLOAD、MOVE 和恢复均按原计划核验，最终恰好一次 UNLOAD 和一次 MOVE，随后暂存带可收回 | 同上，使用测试夹具切换纯机械布局 |
+| 物理和逻辑查询同步 | 受控出库、入库和收回到位后延迟解锁，所属逻辑库仍可见解锁阶段，跨库不泄露介质或操作号 | 同上及 `mismatched_claim_ends_and_next_inbound_stays_visible_until_unlock` |
+
+本轮仅用隔离 FDB 和 SimLibrary。未组合注入开门许可提交结果未知与控制器掉电、长时间缺证与换主同时发生、导入退带争用最后回程槽与 FDB 提交超时、三台真实节点同时失联。未部署或操作真实带库。
+
+全仓串行通过 1,214 项，默认忽略 216 项。另跑 59 项隔离联测，覆盖共享 I/E 与 MOVE 26 项、导入及原生操作等 23 项、库存与分配等 4 项、通知及池管理 6 项。四次连续授权超时的网关回归通过，未实测 50 项及以上的持续超时负载。格式、全目标全特性编译、Clippy 和差异检查通过，既有 Clippy 告警清单无变化。联测结束后无残留 fdbserver。

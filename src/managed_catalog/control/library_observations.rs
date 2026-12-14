@@ -1326,7 +1326,8 @@ pub(super) async fn waiting_for_source_sample(
     serial: &str,
     barcode: &str,
     address: u16,
-    requires_generation: bool,
+    generation: Option<[u8; 24]>,
+    identity: Option<Uuid>,
 ) -> Result<bool> {
     let Some((_, inventory)) = current_changer_inventory_at(tr, ns, serial).await? else {
         return Ok(true);
@@ -1342,13 +1343,41 @@ pub(super) async fn waiting_for_source_sample(
     let Some(sample) = element_sample_at(tr, ns, serial, &observed.observed_at).await? else {
         return Ok(true);
     };
-    Ok(
-        (volume.element_type == 4 && sample.drive_media.get(&address).is_none_or(Uuid::is_nil))
-            || (requires_generation
-                && placement_generation_at(tr, ns, serial, address, &observed.observed_at)
-                    .await?
-                    .is_none()),
-    )
+    let observed_identity = match volume.element_type {
+        2 => sample.storage_media.get(&address),
+        3 => sample.ie_media.get(&address),
+        4 => sample.drive_media.get(&address),
+        _ => return Ok(false),
+    }
+    .copied()
+    .filter(|id| !id.is_nil());
+    let observed_generation =
+        placement_generation_at(tr, ns, serial, address, &observed.observed_at).await?;
+    Ok(source_evidence_missing(
+        generation,
+        identity,
+        observed_generation,
+        observed_identity,
+    ))
+}
+
+// A known mismatch wins even if a different proof is absent. Use the same
+// rule for the published inventory and for the final locked device sample.
+pub(super) fn source_evidence_missing(
+    generation: Option<[u8; 24]>,
+    identity: Option<Uuid>,
+    observed_generation: Option<[u8; 24]>,
+    observed_identity: Option<Uuid>,
+) -> bool {
+    if identity.zip(observed_identity).is_some_and(|(a, b)| a != b)
+        || generation
+            .zip(observed_generation)
+            .is_some_and(|(a, b)| a != b)
+    {
+        return false;
+    }
+    (identity.is_some() && observed_identity.is_none())
+        || (generation.is_some() && observed_generation.is_none())
 }
 
 pub(super) async fn current_move_source_at(

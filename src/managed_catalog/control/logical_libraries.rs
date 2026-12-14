@@ -375,7 +375,42 @@ pub(super) async fn mechanical_resources_at(
     Ok(Some(decode(logical, &raw)?.resources))
 }
 
+// Check capacity in the transaction that pins the plan under the
+// exclusive library gate. Command intents deliberately invalidate the
+// inventory, so subsequent checks use the original plan and gate and
+// still verify ownership, reservations, history and logical scope below.
+pub(super) async fn require_plan_capacity(
+    tr: &Transaction,
+    serial: &str,
+    request: &ManagementRequest,
+    locations: &[&management::moves::MoveLocation],
+    home: Option<u16>,
+) -> Result<()> {
+    use management::moves::MoveLocationKind;
+    let ns = request.namespace();
+    let expected = request.logical_library();
+    let storage: Vec<_> = locations
+        .iter()
+        .filter(|l| l.kind == MoveLocationKind::Storage)
+        .map(|l| l.address)
+        .chain(home)
+        .collect();
+    management::shared_ie::require_return_capacity(tr, ns, serial, expected, &storage).await
+}
+
 pub(super) async fn require_mechanical_locations(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    request: &ManagementRequest,
+    locations: &[&management::moves::MoveLocation],
+    home: Option<u16>,
+) -> Result<()> {
+    require_plan_capacity(tr, serial, request, locations, home).await?;
+    recheck_mechanical_locations(tr, ns, serial, request, locations, home).await
+}
+
+pub(super) async fn recheck_mechanical_locations(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
@@ -386,13 +421,6 @@ pub(super) async fn require_mechanical_locations(
     use management::moves::MoveLocationKind;
     mechanical_resources_at(tr, ns, serial, request).await?;
     let expected = request.logical_library();
-    let storage: Vec<_> = locations
-        .iter()
-        .filter(|l| l.kind == MoveLocationKind::Storage)
-        .map(|l| l.address)
-        .chain(home)
-        .collect();
-    management::shared_ie::require_return_capacity(tr, ns, serial, expected, &storage).await?;
     let prefix = at(ns, serial, b'r');
     let mut keys = Vec::with_capacity(locations.len() + 1);
     let own = selected_pool::original_tape_at(tr, request).await?;

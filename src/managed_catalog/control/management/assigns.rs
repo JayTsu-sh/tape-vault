@@ -89,7 +89,7 @@ async fn eligible(
     let pool = decode_pool(pool_id, &raw)?;
     require_pool_library(tr, request.namespace(), pool_id, serial).await?;
     active_pools::require_indexes(tr, request.namespace(), &pool).await?;
-    logical_libraries::require_mechanical_locations(
+    logical_libraries::recheck_mechanical_locations(
         tr,
         request.namespace(),
         serial,
@@ -244,6 +244,7 @@ impl ManagedCatalog {
                         return Err(CatalogError::PoolBusy);
                     }
                     eligible(&tr, serial, request, plan).await?;
+                    logical_libraries::require_plan_capacity(&tr, serial, request, &[&plan.source, &plan.drive], Some(plan.home_address)).await?;
                     native_device::require_library_available(&tr, ns, serial).await?;
                     tr.set(&volume_claim_key(request),&volume_claim(request));
                     task["status"] = json!("running");

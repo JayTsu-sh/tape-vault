@@ -3594,7 +3594,10 @@ mod tests {
                 tr.commit().await.unwrap();
                 assert!(
                     matches!(
-                        c.release_reserved_reclaim(reservation, 100).await,
+                        c.release_reserved_reclaim(reservation, 100)
+                            .await
+                            .as_ref()
+                            .map_err(|error| error.domain()),
                         Err(CatalogError::Corrupt(_))
                     ),
                     "孤立库占用不得误报释放成功"
@@ -3653,7 +3656,9 @@ mod tests {
         assert!(
             matches!(
                 c.reserve_reclaim_pool(&serial, route, 100, 1, operation, &spec)
-                    .await,
+                    .await
+                    .as_ref()
+                    .map_err(|error| error.domain()),
                 Err(CatalogError::PoolBusy)
             ),
             "同库 rescan 运行时不能取得 reclaim 父任务"
@@ -3679,7 +3684,9 @@ mod tests {
         assert!(
             matches!(
                 c.begin_library_rescan(&serial, route, 100, &scan_again)
-                    .await,
+                    .await
+                    .as_ref()
+                    .map_err(|error| error.domain()),
                 Err(CatalogError::PoolBusy)
             ),
             "reclaim 也阻止同库 rescan，排队不能视为已开始"
@@ -3734,7 +3741,9 @@ mod tests {
         assert!(
             matches!(
                 c.apply_management(&serial, route, 100, disabled.epoch(), disabled.operation())
-                    .await,
+                    .await
+                    .as_ref()
+                    .map_err(|error| error.domain()),
                 Err(CatalogError::PoolBusy)
             ),
             "可排队，但同库 reclaim 期间不能执行 tape set"
@@ -3777,7 +3786,9 @@ mod tests {
         assert!(
             matches!(
                 c.reserve_reclaim_pool(&serial, route, 100, 1, Uuid::new_v4(), &spec_b)
-                    .await,
+                    .await
+                    .as_ref()
+                    .map_err(|error| error.domain()),
                 Err(CatalogError::PoolBusy)
             ),
             "同库跨池 reclaim 也互斥"
@@ -3791,7 +3802,9 @@ mod tests {
         assert!(
             matches!(
                 c.apply_management(&serial, route, 100, set_b.epoch(), set_b.operation())
-                    .await,
+                    .await
+                    .as_ref()
+                    .map_err(|error| error.domain()),
                 Err(CatalogError::PoolBusy)
             ),
             "reclaim 阻止同库另一池的 tape set"
@@ -3852,17 +3865,23 @@ mod tests {
         c.release_reserved_reclaim(&resumed, 101).await.unwrap();
         assert!(matches!(
             c.reserve_reclaim_pool(&serial, route, 101, 1, Uuid::new_v4(), &spec)
-                .await,
+                .await
+                .as_ref()
+                .map_err(|error| error.domain()),
             Err(CatalogError::PoolBusy)
         ));
         assert!(matches!(
             c.begin_library_rescan(&serial, route, 101, &scan_again)
-                .await,
+                .await
+                .as_ref()
+                .map_err(|error| error.domain()),
             Err(CatalogError::PoolBusy)
         ));
         assert!(matches!(
             c.apply_management(&serial, route, 101, set_b.epoch(), set_b.operation())
-                .await,
+                .await
+                .as_ref()
+                .map_err(|error| error.domain()),
             Err(CatalogError::PoolBusy)
         ));
         // No CDB has been admitted; the original Ready task may fail safely.
@@ -3901,7 +3920,9 @@ mod tests {
         );
         assert!(matches!(
             c.apply_management(&serial, route, 101, set_b.epoch(), set_b.operation())
-                .await,
+                .await
+                .as_ref()
+                .map_err(|error| error.domain()),
             Err(CatalogError::PoolBusy)
         ));
         finish_scan(&c, &serial, route, 101, &scan_again).await;

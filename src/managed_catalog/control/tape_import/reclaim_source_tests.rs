@@ -256,7 +256,11 @@ async fn reclaim_source_inventory_is_atomic_resumable_and_never_retires_uncovere
         tr.commit().await.unwrap();
         assert!(
             matches!(
-                catalog.release_reserved_reclaim(resumed, 101).await,
+                catalog
+                    .release_reserved_reclaim(resumed, 101)
+                    .await
+                    .as_ref()
+                    .map_err(|error| error.domain()),
                 Err(CatalogError::Corrupt(_))
             ),
             "零child释放不能跳过孤立的迁移证明"

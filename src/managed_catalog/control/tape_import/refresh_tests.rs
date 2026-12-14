@@ -365,7 +365,10 @@ async fn assigned_refresh_rejects_foreign_or_older_source_and_retains_old_catalo
         let (_, bad) = source_at(&root, id, generation, &[("a", 3, size)]);
         let r = start_target(&c, &serial, route, pool.id, 100, "REFRESH3L8", ("/", true)).await;
         assert!(matches!(
-            c.bind_tape_import_source(&r, 100, &bad).await,
+            c.bind_tape_import_source(&r, 100, &bad)
+                .await
+                .as_ref()
+                .map_err(|error| error.domain()),
             Err(CatalogError::Invalid(_))
         ));
         c.abort_tape_import(&r, 100, Some("invalid source"))

@@ -14,6 +14,7 @@ pub(crate) struct QueuedExport {
     pub(crate) scope: MoveBatchScope,
     pub(crate) barcode: String,
     pub(crate) source_address: u16,
+    pub(crate) source_identity: Option<Uuid>,
     pub(crate) source_generation: Option<[u8; 24]>,
     pub(crate) robot_only: bool,
     pub(crate) returning: bool,
@@ -63,6 +64,7 @@ pub(crate) enum CleanupReason {
     IssuanceRevoked,
     IssuanceUnavailable,
     OriginalSourceChanged,
+    QueueDeadlineExceeded,
     OriginalOwnerChanged,
     NotIssued,
 }
@@ -74,6 +76,7 @@ impl CleanupReason {
             Self::AuthorizationUnavailable => "authorization_unavailable",
             Self::IssuanceUnavailable => "issuance_unavailable",
             Self::IssuanceRevoked => "issuance_revoked",
+            Self::QueueDeadlineExceeded => "queue_deadline_exceeded",
             Self::OriginalSourceChanged => "source_proof_stale",
             Self::NotIssued => "move_not_issued",
             Self::OriginalOwnerChanged => "source_owner_changed",
@@ -88,6 +91,7 @@ pub(crate) struct ExportDispatch {
     index: QueuedItem,
     claim: DeviceClaim,
     pub(crate) binding: SharedExport,
+    pub(crate) queue_deadline: i64,
     pub(crate) phase: DispatchPhase,
     pub(crate) scope: MoveBatchScope,
     pool: Option<Value>,
@@ -500,6 +504,7 @@ impl ManagedCatalog {
                 barcode: barcode.to_owned(),
                 source_address: source.placement.address,
                 source_generation: source.placement.generation,
+                source_identity: source.placement.identity,
                 robot_only: source.placement.robot_map.is_some(),
                 returning: source.returning.is_some(),
                 return_home: match source.returning {
@@ -544,7 +549,8 @@ impl ManagedCatalog {
                             serial,
                             &queued.barcode,
                             queued.source_address,
-                            queued.source_generation.is_some(),
+                            queued.source_generation,
+                            queued.source_identity,
                         )
                         .await?
                         {
@@ -651,6 +657,7 @@ impl ManagedCatalog {
                         let gate = ExportDispatch {
                             version: 2,
                             index: queued.index.clone(),
+                            queue_deadline: saved.queue_deadline,
                             claim,
                             binding,
                             phase: DispatchPhase::Locking,
@@ -708,6 +715,19 @@ impl ManagedCatalog {
                         }
                         let (key, mut saved, pos) = indexed(&tr, &gate.index).await?;
                         let (_, source, _) = fields(&saved, pos)?;
+                        if library_observations::waiting_for_source_sample(
+                            &tr,
+                            ns,
+                            serial,
+                            &gate.binding.plan.barcode,
+                            source.placement.address,
+                            source.placement.generation,
+                            source.placement.identity,
+                        )
+                        .await?
+                        {
+                            return Err(CatalogError::PoolBusy);
+                        }
                         if !source_still_valid(&tr, ns, serial, &saved, pos).await?
                             || gate.robot_only != source.placement.robot_map.is_some()
                             || gate.returning != source.returning.map(|(op, _)| op)
@@ -732,6 +752,19 @@ impl ManagedCatalog {
                         } else {
                             (observation.source_placement, observation.source_identity)
                         };
+                        // The same gate and station lock are already held. No
+                        // command exists yet. Re-sample under that lock, subject
+                        // to cancellation and the original queue deadline.
+                        if chrono::Utc::now().timestamp() >= saved.queue_deadline
+                            || library_observations::source_evidence_missing(
+                                source.placement.generation,
+                                source.placement.identity,
+                                generation,
+                                identity,
+                            )
+                        {
+                            return Ok(false);
+                        }
                         if generation != source.placement.generation
                             || (source.placement.identity.is_some()
                                 && identity != source.placement.identity)
@@ -988,6 +1021,7 @@ impl ManagedCatalog {
                 CleanupReason::AuthorizationRevoked
                     | CleanupReason::AuthorizationUnavailable
                     | CleanupReason::OriginalSourceChanged
+                    | CleanupReason::QueueDeadlineExceeded
                     | CleanupReason::OriginalOwnerChanged
             ) | (
                 DispatchPhase::NotIssued { .. },

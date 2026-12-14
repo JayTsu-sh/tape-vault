@@ -1135,11 +1135,16 @@ impl AcceptedBatch {
                 item["source"] = json!(path.plan.source.address);
                 item["queue_deadline"] = json!(self.queue_deadline);
                 if result.state == BatchItemState::Dispatching
-                    && let Some(task) =
+                    && let Some((task, reason)) =
                         drive_return::receipt(tr, &scope.library_serial, path, original.item_id)
                             .await?
                 {
-                    project_drive_return(&mut item, &task);
+                    if let Some(reason) = reason {
+                        item["reason"] = json!(reason);
+                        item["state"] = json!(BatchItemState::WaitingResource);
+                    } else {
+                        project_drive_return(&mut item, &task);
+                    }
                 }
             }
             if let Some(target) = result.target {

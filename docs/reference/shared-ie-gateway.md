@@ -105,7 +105,7 @@ ltfsctl -e unix:/run/tape-rs/ie.sock -l SERIAL library shared-ie
 - 等待出库时，调度器先处理已过期项，依受理顺序检查可用候选项。普通 MOVE 等操作占用整库时，只处理过期项，跳过候选授权，让原任务继续。授权后复查整库占用，单项冲突仍可检查后续候选。下轮仍保留原顺序。授权被拒绝时记录 `authorization_revoked`，授权服务故障时记录 `authorization_unavailable`，本轮只暂缓该项，其余任务仍按受理顺序选槽。已取得机械 gate、尚未提交 MOVE 意图时，锁站前后任一次授权超时均停止该项。使用授权前已取得的锁状态或原锁凭证将清理决定写入 FDB，然后按原操作核实并清理站锁。读锁失败只重试清理，禁止恢复发令。清理完成后，以 `authorization_unavailable` 拒绝该项。不能确认锁归属或释放结果时保留原任务。调度器在检查后更新 `reason`。所有候选已满为 `ie_full`，预约、交接或隔离占用为 `ie_reserved`，访问受限为 `ie_inaccessible`，方向能力未证实为 `ie_direction_unverified`。源暂不可用为 `source_unavailable`，收回时没有合格目标为 `storage_unavailable`。开始调度或取消后清除等待原因。
 - 发令前，纯机械路径的第二次盘点须与原快照的实物 UUID、存储槽及共享槽在位代次、库存和站锁证据一致。原先读不到的 UUID 此时首次出现也视为证据变化。入库及出库在锁站阶段等待授权被外层超时取消时，只能按原任务清理，续租或授权恢复不允许重新发令。
 - 原执行者确认 MOVE 未交给传输层时，按原命令写入 `not_issued`。受控收回须在原站锁下复核 I/E 实物身份、在位代次、原交接和目标空闲，再释放原锁，保留待取交接。清理完成后批次项以 `move_not_issued` 拒绝，单盘收回返回 `refused`。命令后校验发现失权时，即使设备同时返回确定错误，也保留两份诊断。失权时立即停止原轮并上报，禁止等待 FDB 写入未发令证明。已经提交给设备或无法持久化未发令证明时，保留原意图等待核验，禁止重发。
-- 开门要求两次取得同一有效门代次。设备在消费许可和开门的同一临界区复核获准代次。发现变化时拒绝开门，原任务仅在取得设备未开门证明后以 `door_not_opened` 结清。受控取空在总预算内顺序核验 `inspect_remove` 和 `pickup`，只接受同一执行轮的有效续租。开门前授权服务故障、明确拒绝、现场前提改变分别以 `authorization_unavailable`、`authorization_revoked`、`door_preconditions_not_met` 结束。确认 `refused` 后，核实授权及现场条件再提交新请求。取走介质的实物身份与交接冲突时，保留预约及事件证据，返回 `pickup_identity_mismatch` 并转入隔离。已授权的入库目标与历史逻辑库不一致时返回 HTTP 409 `intake_library_mismatch`。
+- 开门要求两次取得同一有效门代次。设备在消费许可和开门的同一临界区复核获准代次。普通取带还须在该临界区匹配任务绑定的目标地址、实物 UUID 和槽位代次。发现变化时拒绝开门，原任务仅在取得设备未开门证明后以 `door_not_opened` 结清。受控取空在总预算内顺序核验 `inspect_remove` 和 `pickup`，只接受同一执行轮的有效续租。开门前授权服务故障、明确拒绝、现场前提改变分别以 `authorization_unavailable`、`authorization_revoked`、`door_preconditions_not_met` 结束。确认 `refused` 后，核实授权及现场条件再提交新请求。取走介质的实物身份与交接冲突时，保留预约及事件证据，返回 `pickup_identity_mismatch` 并转入隔离。已授权的入库目标与历史逻辑库不一致时返回 HTTP 409 `intake_library_mismatch`。
 
 已在可信原槽的 `homeslot`、原交接仍在位的 `ieslot` 也须准备和提交。服务按布局复核原路径凭证及权限后返回 `succeeded`，原因分别为 `already_home` 和 `already_at_ie`。这两项不排队、不发机械命令、不创建新交接。
 
@@ -175,7 +175,7 @@ CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape inta
 
 无交接、无放入记录的隔离槽也可申请受控取空。空槽须完成一次无变化的受控门周期，再用 `case_id` 作为 `original_generation` 提交核对。当前空槽代次匹配时返回 `unclaimed_slot_empty`。该入口不能解除已有交接或放入预约。无主槽原检查后代次变化，可按同一案件重新申请检查。开门前由机械手确认新代次，原检查证据随新请求留存。旧回执不能结清本次占用。
 
-相邻槽开门导致原交接隔离时，使用 `POST /libraries/{serial}/admin/ie-reconciliations/{case_id}/restore-pickup?management_domain={uuid}`，正文包含 `request_id` 和 `original_generation`。只有当前设备的逐槽代次仍能证明介质在原槽连续在位时才恢复 `awaiting_pickup`。整库交还造成的隔离及已开始受控取空的案件继续保留原隔离。
+相邻槽开门导致原交接隔离时，使用 `POST /libraries/{serial}/admin/ie-reconciliations/{case_id}/restore-pickup?management_domain={uuid}`，正文包含 `request_id` 和 `original_generation`。只有当前设备的逐槽代次仍能证明介质在原槽连续在位时才恢复 `awaiting_pickup`。整库交还造成的隔离及已开始受控取空的案件继续保留原隔离。检查实际开门后即使原带未动，关门结清时也会撤销原恢复凭证。只有设备证实许可未被消费且已阻止延迟开门时，才能在重新盘点后沿用原恢复凭证。
 
 ### 争议解除后的出库或机械收回
 

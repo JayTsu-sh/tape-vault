@@ -282,6 +282,8 @@ impl Worker {
                 };
                 let source = snapshot.barcode(&job.barcode).ok().filter(|row| {
                     row.address == job.source_address
+                        && (job.source_identity.is_none()
+                            || active.device.element_media_identity(row.address).is_some())
                         && row.is_data_medium()
                         && Snapshot::enabled(row, true).is_ok()
                 });
@@ -433,6 +435,11 @@ impl Worker {
                 } else {
                     Some(device.ie_lock_state(target, operation)?)
                 };
+                if chrono::Utc::now().timestamp() >= gate.queue_deadline {
+                    return self
+                        .stop_export(active, gate, lock, CleanupReason::QueueDeadlineExceeded)
+                        .await;
+                }
                 if let Some(reason) =
                     lock_authorization_failure(config, gate, &mut active.stopped_export, lock).await
                 {
@@ -465,6 +472,13 @@ impl Worker {
                 {
                     Ok(true) => {}
                     Ok(false) => return Ok(()),
+                    Err(error) if matches!(error.domain(), CatalogError::PoolBusy) => {
+                        // Locking owns the worker tick. Refresh missing or expired
+                        // FDB evidence here before attempting the original gate again.
+                        active.pending_inventory = None;
+                        active.inventory_due = Instant::now();
+                        return Box::pin(self.refresh_inventory(active, permit)).await;
+                    }
                     Err(error)
                         if matches!(
                             error.domain(),

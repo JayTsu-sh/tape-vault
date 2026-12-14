@@ -116,11 +116,28 @@ impl Worker {
                 .await?;
                 return Ok(true);
             }
-            if !self
+            let defer = async |reason| {
+                catalog
+                    .defer_drive_return(serial, route, claim, request, reason)
+                    .await
+                    .map_err(super::catalog)?;
+                Ok(false)
+            };
+            let authorized = match self
                 .authorize_drive_return(binding.domain, binding.principal, &binding.scope)
-                .await?
-                || active.device.drive_mount_generation(binding.address())
-                    != Some(binding.generation())
+                .await
+            {
+                Ok(allowed) => allowed,
+                Err(error) => {
+                    log::warn!("驱动器归槽 {operation} 授权暂不可用，保留原排队顺序：{error}");
+                    return defer("authorization_unavailable").await;
+                }
+            };
+            let generation = active.device.drive_mount_generation(binding.address());
+            let identity = active.device.element_media_identity(binding.address());
+            if !authorized
+                || generation.is_some_and(|g| g != binding.generation())
+                || identity.is_some_and(|id| id != binding.media_identity())
             {
                 self.note_move_failure(
                     active,
@@ -132,6 +149,9 @@ impl Worker {
                 return Ok(true);
             }
             match snapshot.reconcile(&plan) {
+                Ok(false) if generation.is_none() || identity.is_none() => {
+                    return defer("source_unavailable").await;
+                }
                 Ok(false) => {}
                 Ok(true) => {
                     self.note_move_failure(

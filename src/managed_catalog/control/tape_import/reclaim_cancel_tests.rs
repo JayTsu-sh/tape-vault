@@ -347,7 +347,10 @@ async fn reclaim_prepared_cancel_settles_original_permit_once_and_survives_gc_an
         PublishOutcome::RequestCancelled
     );
     assert!(matches!(
-        c.release_reserved_reclaim(&reservation, 100).await,
+        c.release_reserved_reclaim(&reservation, 100)
+            .await
+            .as_ref()
+            .map_err(|error| error.domain()),
         Err(CatalogError::PoolBusy)
     ));
     assert!(matches!(
@@ -455,7 +458,10 @@ async fn reclaim_prepared_cancel_settles_original_permit_once_and_survives_gc_an
         before
     );
     assert!(matches!(
-        c.check_active_pool_gate(&serial, route, 101, pool.id).await,
+        c.check_active_pool_gate(&serial, route, 101, pool.id)
+            .await
+            .as_ref()
+            .map_err(|error| error.domain()),
         Err(CatalogError::PoolBusy)
     ));
     let parent = &claimed.items[0];

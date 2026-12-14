@@ -109,12 +109,26 @@ pub(in crate::managed_catalog::control::management) async fn require_prepare_at(
         .filter(|record| record.phase == loaded_phase(volume))
         .ok_or(CatalogError::PoolBusy)?;
     if let Some(binding) = shared_ie::drive_return_binding_at(tr, serial, request).await? {
-        let mount =
-            library_observations::current_drive_mount_at(tr, ns, serial, &plan.barcode, volume)
-                .await?;
         if binding.queue_expired() {
             return Err(CatalogError::Invalid("驱动器归槽等待期限已到"));
         }
+        if binding.deferred()
+            || library_observations::waiting_for_source_sample(
+                tr,
+                ns,
+                serial,
+                &plan.barcode,
+                binding.address(),
+                Some(binding.generation().0),
+                Some(binding.media_identity()),
+            )
+            .await?
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        let mount =
+            library_observations::current_drive_mount_at(tr, ns, serial, &plan.barcode, volume)
+                .await?;
         if binding.plan() != plan || !mount.is_some_and(|(mount, _)| binding.matches_mount(&mount))
         {
             return Err(CatalogError::Invalid("原驱动器装载已结束"));

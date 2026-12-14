@@ -99,9 +99,29 @@ pub(crate) struct DriveReturnBinding {
     epoch: u64,
     queue_order: u64,
     queue_deadline: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry: Option<DriveRetry>,
     path: DriveReturn,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     confirmed_revision: Option<Uuid>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct DriveRetry {
+    failed_at_millis: i64,
+    backoff_seconds: u16,
+    after_millis: i64,
+    reason: String,
+}
+
+impl DriveRetry {
+    // Allow one round of other authorization checks (3s timeout plus
+    // polling). A stream of new failures cannot extend this indefinitely.
+    fn yield_to_round(&self, now: i64, last_timeout: i64) -> bool {
+        self.reason == "authorization_unavailable"
+            && now.saturating_sub(last_timeout) < 5000
+            && now.saturating_sub(self.failed_at_millis) < MAX_QUEUED as i64 * 4000
+    }
 }
 
 impl DriveReturnBinding {
@@ -133,6 +153,12 @@ impl DriveReturnBinding {
 
     pub(crate) fn queue_expired(&self) -> bool {
         chrono::Utc::now().timestamp() >= self.queue_deadline
+    }
+
+    pub(in crate::managed_catalog::control) fn deferred(&self) -> bool {
+        self.retry
+            .as_ref()
+            .is_some_and(|r| chrono::Utc::now().timestamp_millis() < r.after_millis)
     }
 
     pub(crate) fn media_identity(&self) -> Uuid {
@@ -185,8 +211,8 @@ pub(in crate::managed_catalog::control::management) async fn queued_child_at(
     ns: Uuid,
     serial: &str,
 ) -> Result<Option<ManagementRequest>> {
-    let mut selected = None;
-    let mut earliest = None;
+    let mut pending = Vec::new();
+    let mut last_timeout = i64::MIN;
     let prefix = library_prefix(ns, serial, b'q');
     let page = read_page(tr, &prefix, None, MAX_QUEUED, false).await?;
     if page.next.is_some() {
@@ -202,24 +228,42 @@ pub(in crate::managed_catalog::control::management) async fn queued_child_at(
             .await?
             .filter(|b| b.epoch == read_u64(epoch) && b.path.namespace == ns)
         {
-            if earliest.is_some_and(|order| order <= binding.queue_order) {
-                continue;
+            if !binding.queue_expired()
+                && let Some(retry) = &binding.retry
+                && retry.reason == "authorization_unavailable"
+            {
+                last_timeout = last_timeout.max(retry.failed_at_millis);
             }
-            let (child, _) = task_for_identity(tr, serial, ns, binding.epoch, operation).await?;
-            if !binding.queue_expired() {
-                match binding.path.drive_busy(tr, serial, &child).await {
-                    Ok(true) => continue,
-                    Ok(false) => (),
-                    // The ordinary actor must finish obsolete tasks.
-                    Err(e) if matches!(e.domain(), CatalogError::Invalid(_)) => (),
-                    Err(e) => return Err(e),
-                }
-            }
-            earliest = Some(binding.queue_order);
-            selected = Some(child);
+            pending.push((operation, binding));
         }
     }
-    Ok(selected)
+    // Use the same bounded snapshot for the whole round. Only previously
+    // timed-out checks yield. Ready children retain their original order.
+    pending.sort_unstable_by_key(|(_, binding)| binding.queue_order);
+    let now = chrono::Utc::now().timestamp_millis();
+    for (operation, binding) in pending {
+        let expired = binding.queue_expired();
+        if !expired
+            && binding
+                .retry
+                .as_ref()
+                .is_some_and(|r| now < r.after_millis || r.yield_to_round(now, last_timeout))
+        {
+            continue;
+        }
+        let (child, _) = task_for_identity(tr, serial, ns, binding.epoch, operation).await?;
+        if !expired {
+            match binding.path.drive_busy(tr, serial, &child).await {
+                Ok(true) => continue,
+                Ok(false) => (),
+                // The ordinary actor must finish obsolete tasks.
+                Err(e) if matches!(e.domain(), CatalogError::Invalid(_)) => (),
+                Err(e) => return Err(e),
+            }
+        }
+        return Ok(Some(child));
+    }
+    Ok(None)
 }
 
 pub(in crate::managed_catalog::control) async fn binding_at(
@@ -461,7 +505,7 @@ pub(super) async fn receipt(
     serial: &str,
     path: &DriveReturn,
     operation: Uuid,
-) -> Result<Option<Value>> {
+) -> Result<Option<(Value, Option<String>)>> {
     let Some(binding) = read::<DriveReturnBinding>(tr, &binding_key(serial, operation)).await?
     else {
         return Ok(None);
@@ -469,10 +513,16 @@ pub(super) async fn receipt(
     if !binding.path.same_path(path) || binding.scope.library_serial != serial {
         return Err(CatalogError::Corrupt("驱动器归槽回执与原路径不符"));
     }
-    read_task_at(tr, path.namespace, serial, binding.epoch, operation)
+    let task = read_task_at(tr, path.namespace, serial, binding.epoch, operation)
         .await?
-        .map(Some)
-        .ok_or(CatalogError::Corrupt("驱动器归槽缺少原 MOVE 任务"))
+        .ok_or(CatalogError::Corrupt("驱动器归槽缺少原 MOVE 任务"))?;
+    // Keep the last wait reason until this queued child actually advances.
+    let reason = if task["status"] == "queued" {
+        binding.retry.map(|r| r.reason)
+    } else {
+        None
+    };
+    Ok(Some((task, reason)))
 }
 
 pub(super) async fn cancel(
@@ -481,7 +531,7 @@ pub(super) async fn cancel(
     path: &DriveReturn,
     operation: Uuid,
 ) -> Result<bool> {
-    let Some(task) = receipt(tr, serial, path, operation).await? else {
+    let Some((task, _)) = receipt(tr, serial, path, operation).await? else {
         return Ok(false);
     };
     if task["status"] != "queued" {
@@ -512,11 +562,119 @@ impl ManagedCatalog {
                 .operation(),
             first.operation()
         );
+        // A recovered earlier child keeps priority over a fresh one.
+        let mut recovered = binding_at(&tr, serial, &first).await.unwrap().unwrap();
+        recovered.retry = Some(DriveRetry {
+            failed_at_millis: 0,
+            after_millis: 0,
+            backoff_seconds: 7,
+            reason: "source_unavailable".into(),
+        });
+        write(&tr, &binding_key(serial, first.operation()), &recovered).unwrap();
+        assert_eq!(
+            queued_child_at(&tr, ns, serial)
+                .await
+                .unwrap()
+                .unwrap()
+                .operation(),
+            first.operation()
+        );
+        // A later timeout outlasts the first child's individual backoff.
+        // Neither may cut off a fresh dispatch during this round.
+        let now = chrono::Utc::now().timestamp_millis();
+        let timeout = |after_millis| {
+            Some(DriveRetry {
+                failed_at_millis: after_millis - 7000,
+                after_millis,
+                backoff_seconds: 7,
+                reason: "authorization_unavailable".into(),
+            })
+        };
+        recovered.retry = timeout(now - 2000);
+        later.retry = timeout(now + 7000);
+        write(&tr, &binding_key(serial, first.operation()), &recovered).unwrap();
+        write(&tr, &binding_key(serial, operation), &later).unwrap();
+        assert!(queued_child_at(&tr, ns, serial).await.unwrap().is_none());
+        // A continuous stream of newer timeouts cannot starve a retry.
+        recovered.retry = timeout(now - MAX_QUEUED as i64 * 4000);
+        write(&tr, &binding_key(serial, first.operation()), &recovered).unwrap();
+        assert_eq!(
+            queued_child_at(&tr, ns, serial)
+                .await
+                .unwrap()
+                .unwrap()
+                .operation(),
+            first.operation()
+        );
+        recovered.retry = timeout(now - 2000);
+        write(&tr, &binding_key(serial, first.operation()), &recovered).unwrap();
+        later.retry = None;
+        write(&tr, &binding_key(serial, operation), &later).unwrap();
+        assert_eq!(
+            queued_child_at(&tr, ns, serial)
+                .await
+                .unwrap()
+                .unwrap()
+                .operation(),
+            first.operation()
+        );
         // Simulate a busy drive without publishing a change of ownership.
         tr.clear(&crate::managed_catalog::drive_ownership::owner_key(
             ns, serial, drive,
         ));
         assert!(queued_child_at(&tr, ns, serial).await.unwrap().is_none());
+    }
+
+    // A slow scope cannot monopolize the physical queue. Freeze the
+    // retry time outside the FDB callback, including commit-unknown retries.
+    pub(crate) async fn defer_drive_return(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        request: &ManagementRequest,
+        reason: &'static str,
+    ) -> Result<()> {
+        let jitter = i64::from(Uuid::new_v4().as_bytes()[0]) * 4;
+        let now = chrono::Utc::now().timestamp_millis();
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
+                        if request.namespace() != ns
+                            || read_task(&tr, serial, request).await?["status"] != "queued"
+                        {
+                            return Ok(());
+                        }
+                        let mut binding = binding_at(&tr, serial, request)
+                            .await?
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        if !binding.queue_expired()
+                            && binding.retry.as_ref().is_none_or(|r| r.after_millis <= now)
+                        {
+                            // Repeated slow checks need a progressively wider window
+                            // for other scopes, never a new queue position.
+                            let backoff_seconds = binding
+                                .retry
+                                .as_ref()
+                                .map_or(7, |r| r.backoff_seconds.saturating_mul(2).min(300));
+                            binding.retry = Some(DriveRetry {
+                                failed_at_millis: now,
+                                backoff_seconds,
+                                after_millis: now + i64::from(backoff_seconds) * 1000 + jitter,
+                                reason: reason.into(),
+                            });
+                            write(&tr, &binding_key(serial, request.operation()), &binding)?;
+                        }
+                        Ok(())
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
     }
 
     pub(crate) async fn try_queue_drive_return(
@@ -570,7 +728,8 @@ impl ManagedCatalog {
                             serial,
                             &path.plan.barcode,
                             path.plan.source.address,
-                            true,
+                            Some(path.mount.generation.0),
+                            Some(path.mount.media_identity),
                         )
                         .await?
                             || path.waiting_for_home(&tr, ns, serial).await?
@@ -611,6 +770,7 @@ impl ManagedCatalog {
                             epoch,
                             queue_order: order,
                             queue_deadline: saved.queue_deadline,
+                            retry: None,
                         };
                         let binding_key = binding_key(serial, idx.item);
                         if tr.get(&binding_key, false).await?.is_some()

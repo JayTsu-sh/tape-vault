@@ -145,6 +145,7 @@ pub(in crate::managed_catalog) async fn queued_changer_task_at(
     if page.next.is_some() {
         return Err(CatalogError::Corrupt("管理队列超过上限"));
     }
+    let mut skipped_children = false;
     for (key, raw) in page.items {
         if key.len() != prefix.len() + 24 || !raw.is_empty() {
             return Err(CatalogError::Corrupt("管理队列索引编码"));
@@ -153,6 +154,21 @@ pub(in crate::managed_catalog) async fn queued_changer_task_at(
         let operation = uuid_from(&key[prefix.len() + 8..])?;
         let (request, task) = task_for_identity(tr, serial, ns, epoch, operation).await?;
         if request.value()["change"]["kind"] == kind {
+            // Preserve ordinary MOVE order. At the first batch child, pick
+            // the earliest eligible child, or continue to a non-batch MOVE.
+            if kind == "media-move"
+                && shared_ie::is_drive_return(tr, serial, epoch, operation).await?
+            {
+                if !skipped_children {
+                    if let Some(child) = shared_ie::queued_child_at(tr, ns, serial).await? {
+                        return task_for_identity(tr, serial, ns, child.epoch(), child.operation())
+                            .await
+                            .map(Some);
+                    }
+                    skipped_children = true;
+                }
+                continue;
+            }
             return Ok(Some((request, task)));
         }
     }

@@ -548,6 +548,44 @@ pub(in crate::managed_catalog) async fn observed_export_library_at(
     }
 }
 
+fn reservation_state(
+    record: &ExportRecord,
+    robot_only: bool,
+    gate: Option<&Value>,
+) -> &'static str {
+    match record.phase {
+        SharedExportPhase::Reserved => "reserved",
+        SharedExportPhase::Moving { .. } | SharedExportPhase::Returning { .. } => {
+            "outcome_unconfirmed"
+        }
+        SharedExportPhase::AwaitingPickup { .. }
+            if gate.is_some_and(|g| g["operation"] == json!(record.binding.operation)) =>
+        {
+            "unlocking"
+        }
+        SharedExportPhase::AwaitingPickup { .. } if robot_only => "at_ie",
+        SharedExportPhase::AwaitingPickup { .. } => "awaiting_pickup",
+        SharedExportPhase::NeedsReconciliation { .. } => "needs_reconciliation",
+        SharedExportPhase::Cancelled
+        | SharedExportPhase::PickedUp { .. }
+        | SharedExportPhase::Returned { .. } => unreachable!("checked occupancy"),
+    }
+}
+
+fn show_inbound(row: &mut Value, task: &intake::IntakeTask) -> Result<()> {
+    row["move_operation"] = json!(task.request.request_id);
+    row["state"] = json!(match task.phase {
+        IntakePhase::Locking => "dispatching",
+        IntakePhase::Moving { command, .. } => {
+            row["command"] = json!(command);
+            "outcome_unconfirmed"
+        }
+        IntakePhase::NotIssued { .. } | IntakePhase::Unlocking { .. } => "unlocking",
+        _ => return Err(CatalogError::Incomplete),
+    });
+    Ok(())
+}
+
 pub(in crate::managed_catalog) async fn logical_ie_status_at(
     tr: &Transaction,
     ns: Uuid,
@@ -558,6 +596,8 @@ pub(in crate::managed_catalog) async fn logical_ie_status_at(
     let Some(layout) = layout_at(tr, serial).await? else {
         return Ok(None);
     };
+    let gate = shared_export_gate_at(tr, ns, serial).await?;
+    let inbound = intake::pending_at(tr, ns, serial).await?;
     let mut slots = Vec::new();
     for address in layout.slots {
         let mut value = json!({"address":address,"state":"unverified"});
@@ -566,14 +606,8 @@ pub(in crate::managed_catalog) async fn logical_ie_status_at(
             if record.binding.namespace == ns && record.binding.logical_library == Some(logical) {
                 value["operation"] = json!(record.binding.operation);
                 value["barcode"] = json!(record.binding.plan.barcode);
-                value["state"] = json!(match record.phase {
-                    SharedExportPhase::AwaitingPickup { .. } if layout.robot_only => "at_ie",
-                    SharedExportPhase::AwaitingPickup { .. } => "awaiting_pickup",
-                    SharedExportPhase::Moving { .. } | SharedExportPhase::Returning { .. } =>
-                        "outcome_unconfirmed",
-                    SharedExportPhase::NeedsReconciliation { .. } => "needs_reconciliation",
-                    _ => "reserved",
-                });
+                value["state"] =
+                    json!(reservation_state(&record, layout.robot_only, gate.as_ref()));
             }
         } else if inventory["status"] == "current"
             && let Some(volumes) = inventory["observation"]["volumes"].as_array()
@@ -585,6 +619,17 @@ pub(in crate::managed_catalog) async fn logical_ie_status_at(
                     "unreserved"
                 }
             );
+        }
+        if let Some(task) = inbound
+            .as_ref()
+            .filter(|t| t.plan.source.address == address)
+        {
+            if task.scope.logical_library == Some(logical) {
+                value["barcode"] = json!(task.plan.barcode);
+                show_inbound(&mut value, task)?;
+            } else {
+                value = json!({"address":address,"state":"reserved"});
+            }
         }
         slots.push(value);
     }
@@ -1077,27 +1122,7 @@ impl ManagedCatalog {
                     {
                         return Err(CatalogError::Corrupt("共享 I/E 预约与原操作不符"));
                     }
-                    let state = match record.phase {
-                        SharedExportPhase::Reserved => "reserved",
-                        SharedExportPhase::Moving { .. } | SharedExportPhase::Returning { .. } => {
-                            "outcome_unconfirmed"
-                        }
-                        SharedExportPhase::AwaitingPickup { .. }
-                            if gate
-                                .as_ref()
-                                .is_some_and(|gate| gate["operation"] == json!(operation)) =>
-                        {
-                            "unlocking"
-                        }
-                        SharedExportPhase::AwaitingPickup { .. } if layout.robot_only => "at_ie",
-                        SharedExportPhase::AwaitingPickup { .. } => "awaiting_pickup",
-                        SharedExportPhase::NeedsReconciliation { .. } => "needs_reconciliation",
-                        SharedExportPhase::Cancelled
-                        | SharedExportPhase::PickedUp { .. }
-                        | SharedExportPhase::Returned { .. } => {
-                            unreachable!("checked occupancy")
-                        }
-                    };
+                    let state = reservation_state(&record, layout.robot_only, gate.as_ref());
                     let mut reservation = json!({"operation":operation,"handoff_generation":operation,"namespace":record.binding.namespace,
                         "logical_library":record.binding.logical_library,"barcode":record.binding.plan.barcode,
                         "source":record.binding.plan.source.address,"state":state});
@@ -1148,17 +1173,7 @@ impl ManagedCatalog {
                     } else if let Some(task) = inbound.as_ref().filter(|t| {
                         t.plan.source.address == address && generation == json!(t.deposit)
                     }) {
-                        row["move_operation"] = json!(task.request.request_id);
-                        row["state"] = json!(match task.phase {
-                            intake::IntakePhase::Locking => "dispatching",
-                            intake::IntakePhase::Moving { command, .. } => {
-                                row["command"] = json!(command);
-                                "outcome_unconfirmed"
-                            }
-                            intake::IntakePhase::NotIssued { .. }
-                            | intake::IntakePhase::Unlocking { .. } => "unlocking",
-                            _ => return Err(CatalogError::Incomplete),
-                        });
+                        show_inbound(row, task)?;
                     } else if let Some(wait) =
                         intake::waiting::snapshot(&tr, ns, serial, address).await?
                         && generation == json!(wait.generation)
