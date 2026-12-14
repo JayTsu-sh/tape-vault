@@ -48,6 +48,21 @@ struct ResolvedSource {
 }
 
 impl ResolvedSource {
+    fn add_pool_to(&self, item: &mut Value) {
+        let assignment = if let Some(source) = &self.source {
+            &source.assignment
+        } else if let Some(task) = &self.inbound {
+            &task.assignment
+        } else if let Some(path) = &self.drive {
+            &path.assignment
+        } else {
+            return;
+        };
+        item["pool"] = assignment
+            .as_ref()
+            .map_or(Value::Null, |a| a["pool"].clone());
+    }
+
     fn rejection(scope: Option<MoveBatchScope>, reason: &str) -> Self {
         Self {
             scope,
@@ -108,6 +123,7 @@ impl PreparedBatch {
             .map(|(barcode, item)| {
                 proofs.insert(barcode, item.proof);
                 let mut result = json!({"barcode":barcode,"item_id":item.item_id});
+                item.resolution.add_pool_to(&mut result);
                 if let Some(source) = &item.resolution.source {
                     result["state"] = json!("prepared");
                     result["scope"] = json!(item.resolution.scope);
@@ -158,15 +174,60 @@ fn prepare_key(domain: Uuid, principal: Uuid, request_id: Uuid) -> Vec<u8> {
     .concat()
 }
 
+struct SourceCandidates {
+    matches: Vec<ResolvedSource>,
+    uncertain: bool,
+}
+
+impl SourceCandidates {
+    fn authorized(&self, denied: &BTreeSet<MoveBatchScope>) -> ResolvedSource {
+        let mut visible = self.matches.iter().filter(|item| {
+            item.scope
+                .as_ref()
+                .is_none_or(|scope| !denied.contains(scope))
+        });
+        match (visible.next(), visible.next()) {
+            (None, _) => ResolvedSource::rejection(None, "shared_ie_forbidden"),
+            (_, Some(_)) => ResolvedSource::rejection(None, "source_ambiguous"),
+            (Some(_), None) if self.uncertain => {
+                ResolvedSource::rejection(None, "source_unverified")
+            }
+            (Some(one), None) => one.clone(),
+        }
+    }
+}
+
 pub(crate) struct MoveBatchPreview {
-    resolutions: Vec<ResolvedSource>,
+    candidates: Vec<SourceCandidates>,
     pub(crate) replay: bool,
 }
 
 impl MoveBatchPreview {
-    pub(crate) fn scopes(&self) -> BTreeSet<MoveBatchScope> {
-        self.resolutions
+    fn saved(batch: &PreparedBatch) -> Self {
+        Self {
+            candidates: batch
+                .resolutions()
+                .into_iter()
+                .map(|one| SourceCandidates {
+                    matches: vec![one],
+                    uncertain: false,
+                })
+                .collect(),
+            replay: true,
+        }
+    }
+
+    fn resolutions(&self, denied: &BTreeSet<MoveBatchScope>) -> Vec<ResolvedSource> {
+        self.candidates
             .iter()
+            .map(|group| group.authorized(denied))
+            .collect()
+    }
+
+    pub(crate) fn scopes(&self) -> BTreeSet<MoveBatchScope> {
+        self.candidates
+            .iter()
+            .flat_map(|group| &group.matches)
             .filter_map(|item| item.scope.clone())
             .collect()
     }
@@ -475,7 +536,7 @@ async fn resolve(
     routes: &BTreeMap<String, ActiveLibraryRoute>,
     request: &PrepareMoveBatch,
     principal: Uuid,
-) -> Result<Vec<ResolvedSource>> {
+) -> Result<MoveBatchPreview> {
     let explicit_serial = request
         .library
         .as_deref()
@@ -545,23 +606,24 @@ async fn resolve(
                 None => unknown = true,
             }
         }
-        let item = match matches.len() {
-            0 => ResolvedSource::rejection(
+        if matches.is_empty() {
+            matches.push(ResolvedSource::rejection(
                 explicit_serial.map(|serial| MoveBatchScope {
                     library_serial: serial.to_owned(),
                     logical_library: None,
                 }),
                 "source_unverified",
-            ),
-            1 if unknown && explicit_serial.is_none() => {
-                ResolvedSource::rejection(None, "source_unverified")
-            }
-            1 => matches.pop().expect("one MOVE source"),
-            _ => ResolvedSource::rejection(None, "source_ambiguous"),
-        };
-        result.push(item);
+            ));
+        }
+        result.push(SourceCandidates {
+            matches,
+            uncertain: unknown && explicit_serial.is_none(),
+        });
     }
-    Ok(result)
+    Ok(MoveBatchPreview {
+        candidates: result,
+        replay: false,
+    })
 }
 
 impl ManagedCatalog {
@@ -575,16 +637,9 @@ impl ManagedCatalog {
         require_management_domain(&tr, request.management_domain).await?;
         let key = prepare_key(request.management_domain, principal, request.request_id);
         if let Some(original) = read::<PreparedBatch>(&tr, &key).await? {
-            return Ok(MoveBatchPreview {
-                resolutions: original.resolutions(),
-                replay: true,
-            });
+            return Ok(MoveBatchPreview::saved(&original));
         }
-        let resolutions = resolve(&tr, routes, request, principal).await?;
-        Ok(MoveBatchPreview {
-            resolutions,
-            replay: false,
-        })
+        resolve(&tr, routes, request, principal).await
     }
 
     pub(crate) async fn preview_prepared_move_batch(
@@ -598,10 +653,7 @@ impl ManagedCatalog {
         let saved = read::<PreparedBatch>(&tr, &prepare_key(domain, principal, request.request_id))
             .await?
             .ok_or(CatalogError::Invalid("缺少 MOVE 原准备回执"))?;
-        Ok(MoveBatchPreview {
-            resolutions: saved.resolutions(),
-            replay: true,
-        })
+        Ok(MoveBatchPreview::saved(&saved))
     }
 
     pub(crate) async fn prepare_move_batch(
@@ -622,20 +674,12 @@ impl ManagedCatalog {
             request: request.clone(),
             expires_at: chrono::Utc::now().timestamp() + PROOF_LIFETIME_SECONDS,
             items: preview
-                .resolutions
-                .iter()
+                .resolutions(denied)
+                .into_iter()
                 .map(|resolution| PreparedItem {
                     item_id: Uuid::new_v4(),
                     proof: Uuid::new_v4(),
-                    resolution: if resolution
-                        .scope
-                        .as_ref()
-                        .is_some_and(|scope| denied.contains(scope))
-                    {
-                        ResolvedSource::rejection(None, "shared_ie_forbidden")
-                    } else {
-                        resolution.clone()
-                    },
+                    resolution,
                 })
                 .collect(),
         };
@@ -652,14 +696,19 @@ impl ManagedCatalog {
                                     return Err(CatalogError::IdempotencyMismatch);
                                 }
                                 if !denied.is_empty()
-                                    || original.resolutions() != preview.resolutions
+                                    || original.resolutions() != proposed.resolutions()
                                 {
                                     return Err(CatalogError::OwnerFenced);
                                 }
                                 return Ok(original.receipt());
                             }
                             let fresh = resolve(&tr, routes, request, principal).await?;
-                            if !PreparedBatch::matches_resolution(&preview.resolutions, &fresh) {
+                            if fresh.scopes() != preview.scopes()
+                                || !PreparedBatch::matches_resolution(
+                                    &proposed.resolutions(),
+                                    &fresh.resolutions(denied),
+                                )
+                            {
                                 return Err(CatalogError::OwnerFenced);
                             }
                             write(&tr, key, proposed)?;
@@ -736,6 +785,7 @@ impl AcceptedBatch {
             }
             let mut item =
                 json!({"item_id":original.item_id,"barcode":barcode,"state":result.state});
+            original.resolution.add_pool_to(&mut item);
             if let Some(reason) = &result.reason {
                 item["reason"] = json!(reason);
             }
@@ -1086,7 +1136,7 @@ impl ManagedCatalog {
                             if prepared.request != *request || prepared.principal != principal {
                                 return Err(CatalogError::IdempotencyMismatch);
                             }
-                            if prepared.resolutions() != preview.resolutions {
+                            if prepared.resolutions() != preview.resolutions(&BTreeSet::new()) {
                                 return Err(CatalogError::OwnerFenced);
                             }
                             let index = accepted_key(domain, principal, prepared.batch_id);
@@ -1254,6 +1304,7 @@ impl ManagedCatalog {
                                 }
                                 tr.clear(&queue);
                                 result.state = BatchItemState::Cancelled;
+                                result.reason = None;
                                 result.queue_order = None;
                             }
                             let receipt = saved.receipt(&tr, item).await?;

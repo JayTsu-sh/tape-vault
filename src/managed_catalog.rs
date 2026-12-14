@@ -221,6 +221,8 @@ pub enum CatalogError {
     Fdb(#[from] FdbBindingError),
     #[error("FDB 客户端初始化失败: {0}")]
     Client(#[from] foundationdb::FdbError),
+    #[error("入库目标与介质的原逻辑库不符")]
+    IntakeLibraryMismatch,
     #[error("无效目录参数: {0}")]
     Invalid(&'static str),
     #[error("FDB 目录记录损坏: {0}")]

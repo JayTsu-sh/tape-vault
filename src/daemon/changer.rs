@@ -114,6 +114,7 @@ struct Active {
     pending_rescan: Option<(ManagementRequest, ChangerRescanSample)>,
     moves: media_move::MoveProgress,
     shared_export_due: Instant,
+    intake_retry: Instant,
     import_due: Instant,
     assign_due: Instant,
     device_due: Instant,
@@ -173,6 +174,7 @@ impl Worker {
             pending_rescan: None,
             moves: media_move::MoveProgress::default(),
             shared_export_due: Instant::now(),
+            intake_retry: Instant::now(),
             import_due: Instant::now(),
             assign_due: Instant::now(),
             device_due: Instant::now(),
@@ -231,11 +233,18 @@ impl Worker {
     }
 
     fn inventory_deadline(&self, permit: &Permission, round: u64) -> Result<tokio::time::Instant> {
+        self.operation_deadline(permit, round, INVENTORY_RPC_BUDGET)
+    }
+
+    fn operation_deadline(
+        &self,
+        permit: &Permission,
+        round: u64,
+        budget: Duration,
+    ) -> Result<tokio::time::Instant> {
         permit
             .deadline(round, Phase::Serving)
-            .map(|end| {
-                tokio::time::Instant::from_std(end.min(Instant::now() + INVENTORY_RPC_BUDGET))
-            })
+            .map(|end| tokio::time::Instant::from_std(end.min(Instant::now() + budget)))
             .ok_or_else(|| crate::error::TapeError::OwnershipLost {
                 device: self.control.serial.clone(),
                 detail: "机械手库存观测的执行许可已失效".into(),
@@ -414,15 +423,23 @@ impl Worker {
             active.inventory_due = Instant::now();
             return Ok(());
         }
-        if self.shared_ie.is_some()
-            && tokio::time::timeout_at(
-                self.inventory_deadline(permit, active.claim.round)?,
+        if self.shared_ie.is_some() && Instant::now() >= active.intake_retry {
+            // Lock acquisition and locked verification run on separate ticks. The
+            // latter can require both an issuance attestation and a fresh grant.
+            let budget = INVENTORY_RPC_BUDGET + 2 * super::http::shared_ie_gateway::AUTH_TIMEOUT;
+            let result = tokio::time::timeout_at(
+                self.operation_deadline(permit, active.claim.round, budget)?,
                 self.poll_ie_intake(active, permit),
             )
             .await
-            .map_err(|_| unavailable("共享 I/E 入库回执超时"))??
-        {
-            return Ok(());
+            .map_err(|_| unavailable("共享 I/E 入库回执超时"))
+            .and_then(|result| result);
+            if result.is_err() {
+                active.intake_retry = Instant::now() + Duration::from_secs(1);
+            }
+            if result? {
+                return Ok(());
+            }
         }
         if self.shared_ie.is_some()
             && tokio::time::timeout_at(

@@ -403,6 +403,14 @@ fn lock(m: &Mutex<LibState>) -> MutexGuard<'_, LibState> {
 }
 
 impl SimLibrary {
+    #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn change_removal_identity(&self, identity: uuid::Uuid) {
+        let mut state = lock(&self.state);
+        let cycle = state.ie_door_cycle.as_mut().unwrap();
+        assert!(cycle.open && cycle.changes.len() == 1 && !cycle.changes[0].inserted);
+        cycle.changes[0].media_identity = Some(identity);
+    }
+
     /// Override the source address reported for a simulated drive element.
     #[cfg(all(test, feature = "fdb"))]
     pub(crate) fn set_drive_source_address(&self, drive: usize, source: Option<u16>) {

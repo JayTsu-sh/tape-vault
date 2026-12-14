@@ -44,7 +44,11 @@ fn isolated_fdb_pid(cluster: &str) -> Option<nix::unistd::Pid> {
 }
 
 // Only the SCSI commands available on the ordinary changer transport.
-struct BasicChanger(crate::scsi::sim::SimTransport, Arc<AtomicUsize>);
+struct BasicChanger(
+    crate::scsi::sim::SimTransport,
+    Arc<AtomicUsize>,
+    Arc<AtomicBool>,
+);
 impl crate::scsi::transport::ScsiTransport for BasicChanger {
     fn identity(&self) -> &str {
         self.0.identity()
@@ -69,6 +73,24 @@ impl crate::scsi::transport::ScsiTransport for BasicChanger {
         buf: &mut [u8],
         ms: u32,
     ) -> crate::error::Result<crate::scsi::device::ScsiResult> {
+        use crate::scsi::cdb::opcode;
+        // The last pre-command map read follows a complete source observation,
+        // unlike planning and periodic inventory, which finish with INQUIRY.
+        if cdb.first() == Some(&opcode::MODE_SENSE_10)
+            && self.2.load(Ordering::SeqCst)
+            && self
+                .0
+                .command_log()
+                .into_iter()
+                .rev()
+                .find(|op| matches!(*op, opcode::READ_ELEMENT_STATUS | opcode::INQUIRY))
+                == Some(opcode::READ_ELEMENT_STATUS)
+            && self.2.swap(false, Ordering::SeqCst)
+        {
+            return Err(crate::error::TapeError::NotReady(
+                "模拟发令前 MODE SENSE 失败".into(),
+            ));
+        }
         self.0.execute_read(cdb, buf, ms)
     }
     fn execute_write(
@@ -99,7 +121,11 @@ impl DeviceProvider for OfflineDevices<'_> {
                 serial: self.serial.into(),
                 kind: DeviceKind::Changer,
                 dev: if self.basic {
-                    Box::new(BasicChanger(self.library.changer_as(2), Default::default()))
+                    Box::new(BasicChanger(
+                        self.library.changer_as(2),
+                        Default::default(),
+                        Default::default(),
+                    ))
                 } else {
                     Box::new(self.library.changer_as(2))
                 },
@@ -163,14 +189,19 @@ async fn exchange(
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，网关和授权服务仅使用本机 Unix socket"]
 async fn unix_gateway_requires_peer_identity_and_current_authorization() {
-    gateway_scenario(false).await
+    gateway_scenario(false, false).await
 }
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "单独进程运行，需要全新隔离 FDB_TEST_CLUSTER 和 SimLibrary"]
 async fn robot_only_roundtrip_without_controller_extensions() {
-    gateway_scenario(true).await
+    gateway_scenario(true, false).await
 }
-async fn gateway_scenario(robot_only: bool) {
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "需要全新隔离 FDB_TEST_CLUSTER 和 SimLibrary"]
+async fn pickup_identity_conflict_preserves_the_original_reservation() {
+    gateway_scenario(false, true).await
+}
+async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
@@ -239,6 +270,9 @@ async fn gateway_scenario(robot_only: bool) {
         async move {
             let bytes = axum::body::to_bytes(request.into_body(), 4096).await.unwrap();
             let request: Value = serde_json::from_slice(&bytes).unwrap();
+            if behavior.load(Ordering::SeqCst)==5 && matches!(request["action"].as_str(),Some("intake"|"attest_new_ie_medium")) {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
             let check=counter.fetch_add(1, Ordering::SeqCst)+1;
             if request["action"]=="configure_shared_ie" && check_number.load(Ordering::SeqCst)==check {
                 station.set_ie_station_open(true).unwrap();
@@ -300,7 +334,7 @@ async fn gateway_scenario(robot_only: bool) {
                 || request["scopes"] == json!([{"library_serial":expected_serial,"logical_library":logical}])
                 || request["scopes"] == json!([{"library_serial":expected_serial,"lock_domain":"physical_station","ie_slots":[101]}]));
             let mode = behavior.load(Ordering::SeqCst);
-            let allow = mode != 1 && (mode != 3 || request["action"] == "inspect_shared_ie");
+            let allow = !(mode==6 && request["scopes"][0]["library_serial"] == expected_other) && mode != 1 && (mode != 3 || request["action"] == "inspect_shared_ie");
             crate::daemon::http::json_reply(StatusCode::OK, json!({"version":1,"check_id":if mode==2 {json!(Uuid::new_v4())} else {request["check_id"].clone()},"allow":allow}))
         }
     }));
@@ -816,6 +850,63 @@ async fn gateway_scenario(robot_only: bool) {
         async move { exchange(UnixStream::connect(listener).await.unwrap(), request).await }
     };
     if !robot_only {
+        // A second managed library contains the same barcode. Resolve only
+        // after the peer has authorized every candidate.
+        let other = SimLibrary::new(1, 4, 1);
+        other
+            .insert_cartridge(SimCartridge::blank("T001L8", 1 << 20), 0)
+            .unwrap();
+        let dev = other.changer_as(2);
+        catalog
+            .begin_recall_changer(
+                &other_serial,
+                other_route,
+                changer_claim,
+                &crate::scsi::reservation::PrStatus {
+                    generation: 0,
+                    keys: vec![],
+                    holder: None,
+                },
+            )
+            .await
+            .unwrap();
+        catalog
+            .confirm_recall_changer(&other_serial, other_route, changer_claim)
+            .await
+            .unwrap();
+        let sample = executor::management::capture_changer(
+            &dev,
+            &other_serial,
+            &drives,
+            changer_claim.node,
+            changer_claim.round,
+        )
+        .unwrap();
+        catalog
+            .publish_changer_inventory(
+                &other_serial,
+                other_route,
+                changer_claim,
+                &sample.observation,
+                sample.element_placements.as_ref().map(|p| &p.slots),
+                Some((domain, false)),
+            )
+            .await
+            .unwrap();
+        for mode in [6, 0, 2] {
+            decision.store(mode, Ordering::SeqCst);
+            let body = json!({"management_domain":domain,"request_id":Uuid::new_v4(),"barcodes":["T001L8"],"location":"ieslot"});
+            let (status, reply) = send("POST", "/admin/move-batches/prepare", body).await;
+            match mode {
+                6 => assert_eq!(
+                    reply["items"][0]["scope"]["library_serial"], serial,
+                    "{reply}"
+                ),
+                0 => assert_eq!(reply["items"][0]["reason"], "source_ambiguous", "{reply}"),
+                _ => assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}"),
+            }
+        }
+        decision.store(0, Ordering::SeqCst);
         let mut body = json!({"management_domain":domain,"request_id":Uuid::new_v4(),
         "barcodes":["T001L8","T002L8"],"library":logical,"location":"ieslot"});
         let (status, preparation) = send("POST", "/admin/move-batches/prepare", body.clone()).await;
@@ -876,6 +967,12 @@ async fn gateway_scenario(robot_only: bool) {
             .unwrap();
         assert!(
             catalog
+                .issue_ie_door(route, changer_claim, &door_task, true, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            catalog
                 .issue_ie_door(
                     route,
                     changer_claim,
@@ -898,6 +995,8 @@ async fn gateway_scenario(robot_only: bool) {
     let medium = sim.clone();
     let moves = Arc::new(AtomicUsize::new(0));
     let move_counter = moves.clone();
+    let fail_map = Arc::new(AtomicBool::new(false));
+    let inject_map = fail_map.clone();
     let actor = crate::daemon::changer::spawn_changer_actor_with_shared_ie(
         control.clone(),
         drives.clone(),
@@ -910,6 +1009,7 @@ async fn gateway_scenario(robot_only: bool) {
                 Ok(Box::new(BasicChanger(
                     medium.changer_as(3),
                     move_counter.clone(),
+                    inject_map.clone(),
                 )))
             } else {
                 Ok(Box::new(medium.changer_as(3)))
@@ -954,6 +1054,7 @@ async fn gateway_scenario(robot_only: bool) {
         let mut stale = None;
         let mut observed_pending_return = false;
         for (location, target) in [
+            ("ieslot", 0),
             ("ieslot", 101),
             ("homeslot", 1003),
             ("ieslot", 101),
@@ -971,7 +1072,9 @@ async fn gateway_scenario(robot_only: bool) {
                 assert!(Instant::now() < deadline, "{response}");
                 tokio::time::sleep(Duration::from_millis(150)).await;
             };
-            if location == "ieslot" {
+            if target == 0 {
+                fail_map.store(true, Ordering::SeqCst);
+            } else if location == "ieslot" {
                 if let Some(old) = stale.take() {
                     let (_, rejected) = send("POST", "/admin/move-batches", old).await;
                     assert_eq!(
@@ -998,6 +1101,11 @@ async fn gateway_scenario(robot_only: bool) {
             );
             loop {
                 let (_, batch) = send("GET", &url, Value::Null).await;
+                if target == 0 && batch["items"][0]["state"] == "rejected" {
+                    assert_eq!(batch["items"][0]["reason"], "move_not_issued");
+                    assert_eq!(moves.load(Ordering::SeqCst), 0);
+                    break;
+                }
                 if location == "homeslot" && batch["items"][0]["state"] == "outcome_unconfirmed" {
                     let (_, view) = query_gateway(&listener, &serial, domain, &[operator]).await;
                     observed_pending_return |=
@@ -1014,7 +1122,11 @@ async fn gateway_scenario(robot_only: bool) {
                         if moves.load(Ordering::SeqCst) == 1 {
                             sim.insert_cartridge(SimCartridge::blank("REUSEL8", 1 << 20), 0)
                                 .unwrap();
-                            let basic = BasicChanger(sim.changer_as(3), Default::default());
+                            let basic = BasicChanger(
+                                sim.changer_as(3),
+                                Default::default(),
+                                Default::default(),
+                            );
                             let sample = executor::management::capture_changer(
                                 &basic, &serial, &drives, 3, round,
                             )
@@ -1130,7 +1242,14 @@ async fn gateway_scenario(robot_only: bool) {
         if batch["items"][0]["state"] == "succeeded" {
             assert_eq!(batch["items"][0]["target"], 101);
             assert_eq!(batch["items"][0]["handoff"], "awaiting_pickup");
+            assert_eq!(batch["items"][0].get("pool"), Some(&Value::Null));
             assert_eq!(batch["items"][1]["state"], "waiting_resource", "{batch}");
+            if batch["items"][1]["reason"].is_null() {
+                assert!(Instant::now() < deadline, "{batch}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            assert_eq!(batch["items"][1]["reason"], "ie_reserved");
             break;
         }
         assert!(Instant::now() < deadline, "{batch}");
@@ -1168,11 +1287,32 @@ async fn gateway_scenario(robot_only: bool) {
         tokio::time::sleep(Duration::from_millis(30)).await;
     };
     assert_eq!(cartridge.barcode, "T001L8");
+    if identity_conflict {
+        sim.change_removal_identity(Uuid::new_v4());
+    }
     sim.set_ie_station_open(false).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let (status, pickup) = send("GET", &pickup_url, Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{pickup}");
+        if identity_conflict && !pickup["result"].is_null() {
+            assert_eq!(pickup["result"], "pickup_identity_mismatch", "{pickup}");
+            let (_, view) = query_gateway(&listener, &serial, domain, &[operator]).await;
+            assert_eq!(
+                view["slots"][0]["reservation"]["operation"], operation,
+                "{view}"
+            );
+            assert!(view["slots"][0]["case_id"].is_string());
+            let (done, ack) = mpsc::channel();
+            actor
+                .exec
+                .send(ExecRequest::Shutdown { done: Some(done) })
+                .unwrap();
+            ack.recv_timeout(Duration::from_secs(5)).unwrap();
+            authorizer.abort();
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        }
         if pickup["result"] == "picked_up" {
             break;
         }
@@ -1453,6 +1593,8 @@ async fn gateway_scenario(robot_only: bool) {
         "unverified issuance: {:?}",
         refused.1
     );
+    grant(Phase::Serving);
+    decision.store(5, Ordering::SeqCst);
     let (status, receipt) = send(
         "POST",
         &new_intake_path,
@@ -1472,7 +1614,7 @@ async fn gateway_scenario(robot_only: bool) {
         "{}?management_domain={domain}",
         receipt["status_url"].as_str().unwrap()
     );
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(16);
     loop {
         let (status, terminal) = send("GET", &new_intake_url, Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{terminal}");
@@ -1482,6 +1624,7 @@ async fn gateway_scenario(robot_only: bool) {
         assert!(Instant::now() < deadline, "{terminal}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    decision.store(0, Ordering::SeqCst);
     assert_eq!(send("POST", prepare_path, preparation).await.1, proof);
     let single_move = |location: &'static str| async move {
         let mut request = json!({"management_domain":domain,"request_id":Uuid::new_v4(),
@@ -2031,7 +2174,7 @@ async fn gateway_scenario(robot_only: bool) {
     };
     // Cancel after the interlock is acquired, before the MOVE intent commits.
     let gate = catalog
-        .arm_shared_export(route, claim, &jobs[0], Some(&plan))
+        .arm_shared_export(route, claim, &jobs[0], Ok(&plan))
         .await
         .unwrap()
         .unwrap();
@@ -2069,6 +2212,7 @@ async fn gateway_scenario(robot_only: bool) {
             &cleanup,
             Some(device.ie_lock_state(address, gate.name()).unwrap()),
             crate::managed_catalog::CleanupReason::OriginalOwnerChanged,
+            None,
         )
         .await
         .unwrap();
@@ -2111,7 +2255,7 @@ async fn gateway_scenario(robot_only: bool) {
         panic!("expected queued export")
     };
     let gate = catalog
-        .arm_shared_export(route, claim, &jobs[0], Some(&plan))
+        .arm_shared_export(route, claim, &jobs[0], Ok(&plan))
         .await
         .unwrap()
         .unwrap();

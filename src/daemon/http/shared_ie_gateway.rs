@@ -27,7 +27,7 @@ use tokio::net::UnixStream;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
+pub(in crate::daemon) const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
 const PRINCIPAL: &str = "x-tapers-principal";
 const MAX_LAYOUT_INTENT_BYTES: usize = 64 * 1024;
 
@@ -1092,6 +1092,9 @@ async fn door_status(
 
 fn door_error(failure: CatalogError) -> Response {
     match failure.domain() {
+        CatalogError::IntakeLibraryMismatch => {
+            error(StatusCode::CONFLICT, "intake_library_mismatch")
+        }
         CatalogError::IdempotencyMismatch
         | CatalogError::OwnerFenced
         | CatalogError::PoolBusy
@@ -1184,6 +1187,23 @@ async fn request_ie_inbound(
         .await
     {
         Ok(intake) => intake,
+        Err(failure) if matches!(failure.domain(), CatalogError::IntakeLibraryMismatch) => {
+            let scope = MoveBatchScope {
+                library_serial: serial.clone(),
+                logical_library: input.logical_library,
+            };
+            if let Err((status, code)) = authorize_scopes(
+                &ctx.config,
+                principal,
+                if returning { "move" } else { "intake" },
+                &[scope],
+            )
+            .await
+            {
+                return error(status, code);
+            }
+            return door_error(failure);
+        }
         Err(failure) => return door_error(failure),
     };
     if let Err((status, code)) = authorize_scopes(

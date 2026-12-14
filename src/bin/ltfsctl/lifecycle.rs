@@ -61,7 +61,7 @@ pub struct Move {
     #[arg(long = "async")]
     asynchronous: bool,
     /// 收回仍在共享 I/E 中的原交接代次
-    #[arg(long, requires = "location")]
+    #[arg(long, requires = "location", conflicts_with = "pool")]
     handoff_generation: Option<Uuid>,
 }
 #[derive(Args)]

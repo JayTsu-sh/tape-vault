@@ -525,6 +525,14 @@ async fn checked_home(
     let Some(saved) = read::<MediaHistory>(tr, &barcode_key(serial, barcode)).await? else {
         return Ok(None);
     };
+    if outside
+        && saved.outside
+        && saved.namespace == namespace
+        && saved.barcode == barcode
+        && saved.logical_library != logical
+    {
+        return Err(CatalogError::IntakeLibraryMismatch);
+    }
     if saved.outside != outside
         || saved.barcode != barcode
         || saved.namespace != namespace

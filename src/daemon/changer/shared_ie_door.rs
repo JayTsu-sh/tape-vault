@@ -24,7 +24,8 @@ impl Worker {
             DoorPhase::Pending => {
                 let revision = device.ie_door_revision();
                 let mut approved = false;
-                if task.started_by(claim)
+                if revision.is_some()
+                    && task.started_by(claim)
                     && device.ie_door_scope().as_ref() == Some(&task.scope.ie_slots)
                 {
                     let sample = crate::daemon::executor::management::capture_changer(

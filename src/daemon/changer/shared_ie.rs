@@ -7,6 +7,21 @@ use crate::managed_catalog::{
 use crate::scsi::transport::IeLockState;
 use uuid::Uuid;
 
+fn export_blocker(row: &ElementStatus, robot_only: bool) -> Option<&'static str> {
+    if row.full {
+        Some("ie_full")
+    } else if row.element_type != ElementType::ImportExport
+        || Snapshot::enabled(row, true).is_err()
+        || row.operator_inserted != Some(false)
+    {
+        Some("ie_inaccessible")
+    } else if row.export_enabled != Some(true) || robot_only && row.import_enabled != Some(true) {
+        Some("ie_direction_unverified")
+    } else {
+        None
+    }
+}
+
 impl Worker {
     pub(super) async fn poll_shared_export(
         &self,
@@ -42,7 +57,13 @@ impl Worker {
         };
         let mut inventory = None;
         for job in jobs {
+            let mut wait = "source_unavailable";
             let mut plan = if job.return_home.is_none() && job.targets.is_empty() {
+                wait = if job.returning {
+                    "storage_unavailable"
+                } else {
+                    "ie_reserved"
+                };
                 // Still check queue expiry and stale source evidence below.
                 None
             } else {
@@ -63,6 +84,9 @@ impl Worker {
                             && row.import_enabled == Some(true)
                     });
                     let storage = snapshot.at(home)?;
+                    if ie.is_some() {
+                        wait = "storage_unavailable";
+                    }
                     (
                         Some(storage).filter(|row| {
                             row.element_type == ElementType::Storage
@@ -78,21 +102,24 @@ impl Worker {
                     });
                     let target = if source.is_some() {
                         let mut found = None;
+                        wait = "ie_full";
                         for &address in &job.targets {
                             let row = snapshot.at(address)?;
-                            if row.element_type == ElementType::ImportExport
-                                && !row.full
-                                && Snapshot::enabled(row, true).is_ok()
-                                && row.export_enabled == Some(true)
-                                && (!job.robot_only || row.import_enabled == Some(true))
-                                && row.operator_inserted == Some(false)
-                                && (job.robot_only
-                                    || active.device.ie_lock_state(address, job.operation())?
-                                        == IeLockState::Available)
-                            {
-                                found = Some(row);
-                                break;
+                            if let Some(reason) = export_blocker(row, job.robot_only) {
+                                if reason != "ie_full" {
+                                    wait = reason;
+                                }
+                                continue;
                             }
+                            if !job.robot_only
+                                && active.device.ie_lock_state(address, job.operation())?
+                                    != IeLockState::Available
+                            {
+                                wait = "ie_inaccessible";
+                                continue;
+                            }
+                            found = Some(row);
+                            break;
                         }
                         found
                     } else {
@@ -119,10 +146,11 @@ impl Worker {
                     .transpose()?
             };
             if plan.is_some() && !config.authorize_move(job.principal(), &job.scope).await? {
+                wait = "authorization_revoked";
                 plan = None;
             }
             match catalog_db
-                .arm_shared_export(control.route, claim, &job, plan.as_ref())
+                .arm_shared_export(control.route, claim, &job, plan.as_ref().ok_or(wait))
                 .await
             {
                 Ok(Some(gate)) => {
@@ -198,31 +226,57 @@ impl Worker {
                     }
                     Err(error) => return Err(catalog(error)),
                 }
-                let checked = Guard::new(device, || {
-                    reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
-                    futures_executor::block_on(control.catalog.require_shared_export_command(
-                        control.route,
-                        claim,
-                        &control.serial,
-                        operation,
-                        command,
-                    ))
-                    .map_err(catalog)
-                });
-                let mut robot = MediumChanger::new(&checked);
-                if robot.load_address_map()? != &plan.map
-                    || !before.confirms(&gate.binding, returning)
-                    || gate.robot_only && !capture()?.confirms(&gate.binding, returning)
-                {
-                    return Err(unavailable("共享出库原源、目标或站锁已变化"));
-                }
-                let (from, to) = if returning {
-                    (target, source)
-                } else {
-                    (source, target)
+                let submitted = std::cell::Cell::new(false);
+                let mark_move = |cdb: &[u8]| {
+                    if cdb.first() == Some(&crate::scsi::cdb::opcode::MOVE_MEDIUM) {
+                        submitted.set(true);
+                    }
+                    Ok(())
                 };
-                log::info!("共享搬带 {operation}，条码 {}，{from} → {to}", plan.barcode);
-                robot.move_medium_once(from, to)?;
+                let issue = || -> Result<()> {
+                    let checked = Guard::new(device, || {
+                        reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
+                        futures_executor::block_on(control.catalog.require_shared_export_command(
+                            control.route,
+                            claim,
+                            &control.serial,
+                            operation,
+                            command,
+                        ))
+                        .map_err(catalog)
+                    })
+                    .with_preflight(&mark_move);
+                    let mut robot = MediumChanger::new(&checked);
+                    if robot.load_address_map()? != &plan.map
+                        || !before.confirms(&gate.binding, returning)
+                        || gate.robot_only && !capture()?.confirms(&gate.binding, returning)
+                    {
+                        return Err(unavailable("共享出库原源、目标或站锁已变化"));
+                    }
+                    let (from, to) = if returning {
+                        (target, source)
+                    } else {
+                        (source, target)
+                    };
+                    log::info!("共享搬带 {operation}，条码 {}，{from} → {to}", plan.barcode);
+                    robot.move_medium_once(from, to)
+                };
+                if let Err(error) = issue() {
+                    if !submitted.get() {
+                        control
+                            .catalog
+                            .record_unissued_export(control.route, claim, gate, command)
+                            .await
+                            .map_err(catalog)?;
+                    }
+                    return Err(error);
+                }
+                active.pending_inventory = None;
+                active.inventory_due = Instant::now();
+            }
+            DispatchPhase::NotIssued { .. } => {
+                self.clean_shared_export(active, gate, CleanupReason::NotIssued)
+                    .await?;
                 active.pending_inventory = None;
                 active.inventory_due = Instant::now();
             }
@@ -312,10 +366,55 @@ impl Worker {
             Some(active.device.ie_lock_state(target, gate.name())?)
         };
         reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+        let observed = if reason == CleanupReason::NotIssued {
+            Some(SharedIeObservation::capture_move(
+                &active.device,
+                target,
+                gate.binding.plan.source.address,
+                gate.robot_only,
+            )?)
+        } else {
+            None
+        };
+        reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
         self.control
             .catalog
-            .begin_shared_export_cleanup(self.control.route, claim, gate, lock, reason)
+            .begin_shared_export_cleanup(
+                self.control.route,
+                claim,
+                gate,
+                lock,
+                reason,
+                observed.as_ref(),
+            )
             .await
             .map_err(catalog)
     }
+}
+
+#[test]
+fn wait_reason_tracks_export_slot_evidence() {
+    let sim = crate::scsi::sim::SimLibrary::new(1, 2, 1);
+    let dev = sim.changer_as(1);
+    let mut robot = MediumChanger::new(&dev);
+    robot.load_address_map().unwrap();
+    let mut row = robot
+        .read_all_status()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.element_type == ElementType::ImportExport)
+        .unwrap();
+    assert_eq!(export_blocker(&row, true), None);
+    row.full = true;
+    assert_eq!(export_blocker(&row, true), Some("ie_full"));
+    row.full = false;
+    row.disabled = true;
+    assert_eq!(export_blocker(&row, true), Some("ie_inaccessible"));
+    row.disabled = false;
+    row.export_enabled = None;
+    assert_eq!(export_blocker(&row, false), Some("ie_direction_unverified"));
+    row.export_enabled = Some(true);
+    row.import_enabled = None;
+    assert_eq!(export_blocker(&row, true), Some("ie_direction_unverified"));
+    assert_eq!(export_blocker(&row, false), None);
 }

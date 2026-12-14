@@ -14,7 +14,7 @@ pub(super) struct DriveReturn {
     logical_revision: Option<u64>,
     mount: DriveMountProof,
     pub(super) plan: MovePlan,
-    assignment: Option<Value>,
+    pub(super) assignment: Option<Value>,
 }
 
 impl DriveReturn {

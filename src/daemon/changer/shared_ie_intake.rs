@@ -37,9 +37,10 @@ impl Worker {
             IntakePhase::Locking => {
                 if task.cancel_requested
                     || !task.started_by(claim)
-                    || !config
-                        .authorize_media(task.action(), task.principal, &task.scope)
-                        .await?
+                    || !matches!(lock, IeLockState::Locked(_))
+                        && !config
+                            .authorize_media(task.action(), task.principal, &task.scope)
+                            .await?
                 {
                     control
                         .catalog
@@ -48,7 +49,11 @@ impl Worker {
                         .map_err(catalog)?;
                     return Ok(true);
                 }
-                device.acquire_ie_lock(source, operation, claim.reservation())?;
+                if !matches!(lock, IeLockState::Locked(_)) {
+                    reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
+                    device.acquire_ie_lock(source, operation, claim.reservation())?;
+                    return Ok(true);
+                }
                 let observed = SharedIeObservation::capture(device, source, target)?;
                 if !observed.confirms_intake(plan, false, !task.is_return())
                     || device.ie_slot_generation(source) != Some(task.placement)

@@ -1383,6 +1383,28 @@ mod inventory_cli_tests {
     use super::*;
 
     #[test]
+    fn explicit_return_never_discards_pool() {
+        let id = "11111111-1111-4111-8111-111111111111";
+        let mut args = vec![
+            "ltfsctl",
+            "-e",
+            "localhost:1",
+            "tape",
+            "move",
+            "TAPE00L8",
+            "-l",
+            "LIB",
+            "-L",
+            "homeslot",
+            "--handoff-generation",
+            id,
+        ];
+        assert!(Args::try_parse_from(&args).is_ok());
+        args.extend(["--pool", id]);
+        assert!(Args::try_parse_from(args).is_err());
+    }
+
+    #[test]
     fn library_handoff_uses_release_and_acquire_commands() {
         let id = "11111111-1111-4111-8111-111111111111";
         for command in ["release", "acquire", "unload", "load"] {

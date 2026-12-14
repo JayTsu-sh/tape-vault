@@ -64,6 +64,8 @@ pub(crate) struct DoorTask {
     pub(crate) phase: DoorPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) issue_revision: Option<[u8; 24]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conflicting_removal_identity: Option<Uuid>,
     result: Option<String>,
 }
 
@@ -380,6 +382,7 @@ async fn plan(
         target_generation,
         phase: DoorPhase::Pending,
         issue_revision: None,
+        conflicting_removal_identity: None,
         result: None,
     })
 }
@@ -514,7 +517,7 @@ impl ManagedCatalog {
                                 return Err(CatalogError::OwnerFenced);
                             }
                             next.phase = DoorPhase::Issued;
-                            next.issue_revision = revision;
+                            next.issue_revision = Some(revision.ok_or(CatalogError::Incomplete)?);
                             library_observations::invalidate_element_placements(&tr, ns, serial);
                             write(&tr, &native_device::library_gate(ns, serial), &next)?;
                         } else {
@@ -671,14 +674,35 @@ impl ManagedCatalog {
                                             return Err(CatalogError::OwnerFenced);
                                         }
                                         require_reservation(&tr, serial, &record.binding).await?;
-                                        for key in record.held_keys(serial) {
-                                            tr.clear(&key);
+                                        if let Some((expected, actual)) =
+                                            record.media_identity.zip(change.media_identity)
+                                            && expected != actual
+                                        {
+                                            let case =
+                                                isolate(&tr, serial, task.target, task.layout)
+                                                    .await?;
+                                            isolate_door_export(
+                                                &tr,
+                                                serial,
+                                                task.target,
+                                                case,
+                                                false,
+                                                record,
+                                            )
+                                            .await?;
+                                            next.phase = DoorPhase::NeedsReconciliation;
+                                            next.conflicting_removal_identity = Some(actual);
+                                            "pickup_identity_mismatch"
+                                        } else {
+                                            for key in record.held_keys(serial) {
+                                                tr.clear(&key);
+                                            }
+                                            record.phase = SharedExportPhase::PickedUp {
+                                                door: task.request.request_id,
+                                            };
+                                            save_export(&tr, serial, &record)?;
+                                            "picked_up"
                                         }
-                                        record.phase = SharedExportPhase::PickedUp {
-                                            door: task.request.request_id,
-                                        };
-                                        save_export(&tr, serial, &record)?;
-                                        "picked_up"
                                     }
                                 }
                                 [change]

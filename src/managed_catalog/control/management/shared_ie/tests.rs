@@ -441,6 +441,10 @@ async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
             .await
             .unwrap()
     );
+    assert!(matches!(
+        history::intake_home(&tr, ns, &serial, "OLD001L8", Some(Uuid::new_v4())).await,
+        Err(CatalogError::IntakeLibraryMismatch)
+    ));
     assert!(
         history::intake_home(&tr, ns, &serial, "OLD001L8", None)
             .await

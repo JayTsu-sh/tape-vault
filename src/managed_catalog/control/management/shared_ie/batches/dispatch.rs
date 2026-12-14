@@ -13,6 +13,7 @@ pub(crate) struct QueuedExport {
     pub(crate) source_address: u16,
     pub(crate) source_generation: Option<[u8; 24]>,
     pub(crate) robot_only: bool,
+    pub(crate) returning: bool,
     pub(crate) return_home: Option<u16>,
     pub(crate) targets: Vec<u16>,
 }
@@ -36,6 +37,9 @@ pub(crate) enum DispatchPhase {
     Moving {
         command: Uuid,
     },
+    NotIssued {
+        command: Uuid,
+    },
     Unlocking {
         token: [u8; 24],
     },
@@ -51,6 +55,7 @@ pub(crate) enum CleanupReason {
     AuthorizationRevoked,
     OriginalSourceChanged,
     OriginalOwnerChanged,
+    NotIssued,
 }
 
 impl CleanupReason {
@@ -58,6 +63,7 @@ impl CleanupReason {
         match self {
             Self::AuthorizationRevoked => "authorization_revoked",
             Self::OriginalSourceChanged => "source_proof_stale",
+            Self::NotIssued => "move_not_issued",
             Self::OriginalOwnerChanged => "source_owner_changed",
         }
     }
@@ -79,6 +85,8 @@ pub(crate) struct ExportDispatch {
     pub(crate) robot_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) returning: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pickup_command: Option<Uuid>,
 }
 
 impl ExportDispatch {
@@ -182,7 +190,9 @@ pub(in crate::managed_catalog::control) async fn shared_export_gate_at(
     let (_, saved, pos) = indexed(tr, &gate.index).await?;
     let expected = match gate.phase {
         DispatchPhase::Locking => BatchItemState::Dispatching,
-        DispatchPhase::Moving { .. } => BatchItemState::OutcomeUnconfirmed,
+        DispatchPhase::Moving { .. } | DispatchPhase::NotIssued { .. } => {
+            BatchItemState::OutcomeUnconfirmed
+        }
         DispatchPhase::Unlocking { .. } | DispatchPhase::Cleaning { .. } => {
             BatchItemState::Unlocking
         }
@@ -329,6 +339,7 @@ impl ManagedCatalog {
                 source_address: source.placement.address,
                 source_generation: source.placement.generation,
                 robot_only: source.placement.robot_map.is_some(),
+                returning: source.returning.is_some(),
                 return_home: match source.returning {
                     Some((_, home)) => return_target(&tr, serial, source, scope, home).await?,
                     None => None,
@@ -348,7 +359,7 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         claim: DeviceClaim,
         queued: &QueuedExport,
-        plan: Option<&MovePlan>,
+        plan: std::result::Result<&MovePlan, &'static str>,
     ) -> Result<Option<ExportDispatch>> {
         let serial = &queued.scope.library_serial;
         self.db
@@ -385,8 +396,15 @@ impl ManagedCatalog {
                             write(&tr, &key, &saved)?;
                             return Ok(None);
                         }
-                        let Some(plan) = plan else {
-                            return Ok(None);
+                        let plan = match plan {
+                            Ok(plan) => plan,
+                            Err(reason) => {
+                                if saved.items[pos].reason.as_deref() != Some(reason) {
+                                    saved.items[pos].reason = Some(reason.into());
+                                    write(&tr, &key, &saved)?;
+                                }
+                                return Ok(None);
+                            }
                         };
                         exclusion::require_available_at(&tr, ns, serial).await?;
                         native_device::require_library_available(&tr, ns, serial).await?;
@@ -465,10 +483,12 @@ impl ManagedCatalog {
                             pool,
                             cancel_requested: false,
                             robot_only: source.placement.robot_map.is_some(),
+                            pickup_command: None,
                             returning: source.returning.map(|(id, _)| id),
                         };
                         tr.clear(&queued_key);
                         saved.items[pos].state = BatchItemState::Dispatching;
+                        saved.items[pos].reason = None;
                         saved.items[pos].queue_order = None;
                         saved.items[pos].target = Some(if gate.returning.is_some() {
                             plan.source.address
@@ -560,11 +580,18 @@ impl ManagedCatalog {
                             )
                             .await?;
                         }
+                        let mut next = gate.clone();
                         if let Some(original) = gate.returning {
                             // source_still_valid checked the original reservation in this transaction.
                             let mut record = read_export(&tr, serial, original)
                                 .await?
                                 .ok_or(CatalogError::Incomplete)?;
+                            let SharedExportPhase::AwaitingPickup { command: pickup } =
+                                record.phase
+                            else {
+                                return Err(CatalogError::OwnerFenced);
+                            };
+                            next.pickup_command = Some(pickup);
                             record.phase = SharedExportPhase::Returning { command };
                             save_export(&tr, serial, &record)?;
                         } else {
@@ -575,13 +602,48 @@ impl ManagedCatalog {
                                 return Ok(false);
                             }
                         }
-                        let mut next = gate.clone();
                         next.phase = DispatchPhase::Moving { command };
                         saved.items[pos].state = BatchItemState::OutcomeUnconfirmed;
                         library_observations::invalidate_element_placements(&tr, ns, serial);
                         write(&tr, &key, &saved)?;
                         write(&tr, &native_device::library_gate(ns, serial), &next)?;
                         Ok(true)
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
+    // Only the original issuer can attest that the MOVE never reached transport.
+    // Keep the reservation until a separate inventory check, even across takeover.
+    pub(crate) async fn record_unissued_export(
+        &self,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        gate: &ExportDispatch,
+        command: Uuid,
+    ) -> Result<()> {
+        let serial = &gate.scope.library_serial;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
+                        let mut current = dispatch_at(&tr, ns, serial).await?.ok_or(CatalogError::OwnerFenced)?;
+                        let same_command = matches!(current.phase,
+                            DispatchPhase::Moving { command: id } | DispatchPhase::NotIssued { command: id } if id == command);
+                        if !current.started_by(claim)
+                            || current.index != gate.index
+                            || current.binding != gate.binding
+                            || !same_command
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        current.phase = DispatchPhase::NotIssued { command };
+                        write(&tr, &native_device::library_gate(ns, serial), &current)
                     }
                     .await
                     .map_err(notifications::atomic_error),
@@ -724,6 +786,7 @@ impl ManagedCatalog {
         gate: &ExportDispatch,
         lock: Option<IeLockState>,
         reason: CleanupReason,
+        unissued: Option<&SharedIeObservation<'_>>,
     ) -> Result<()> {
         let token = match lock {
             None if gate.robot_only => None,
@@ -731,7 +794,20 @@ impl ManagedCatalog {
             Some(IeLockState::Locked(token)) => Some(token),
             _ => return Err(CatalogError::Incomplete),
         };
-        if gate.phase != DispatchPhase::Locking {
+        if !matches!(
+            (gate.phase, unissued, reason),
+            (
+                DispatchPhase::Locking,
+                None,
+                CleanupReason::AuthorizationRevoked
+                    | CleanupReason::OriginalSourceChanged
+                    | CleanupReason::OriginalOwnerChanged
+            ) | (
+                DispatchPhase::NotIssued { .. },
+                Some(_),
+                CleanupReason::NotIssued
+            )
+        ) {
             return Err(CatalogError::OwnerFenced);
         }
         let serial = &gate.scope.library_serial;
@@ -745,6 +821,50 @@ impl ManagedCatalog {
                             return Err(CatalogError::OwnerFenced);
                         }
                         let (key, mut saved, pos) = indexed(&tr, &gate.index).await?;
+                        if let (DispatchPhase::NotIssued { command }, Some(observed)) =
+                            (gate.phase, unissued)
+                        {
+                            let returning = gate.returning.is_some();
+                            let original = gate.returning.unwrap_or(gate.name());
+                            let mut record = read_export(&tr, serial, original)
+                                .await?
+                                .ok_or(CatalogError::Incomplete)?;
+                            require_reservation(&tr, serial, &record.binding).await?;
+                            require_layout_slot(&tr, serial, &record.binding).await?;
+                            if !observed.confirms(&gate.binding, returning)
+                                || record.binding.namespace != ns
+                                || record.binding.logical_library != gate.binding.logical_library
+                                || record.binding.plan.barcode != gate.binding.plan.barcode
+                                || record.binding.plan.destination != gate.binding.plan.destination
+                            {
+                                return Err(CatalogError::Incomplete);
+                            }
+                            if returning {
+                                if record.phase != (SharedExportPhase::Returning { command })
+                                    || record.target_placement != observed.target_placement
+                                    || record.media_identity != observed.target_identity
+                                {
+                                    return Err(CatalogError::Incomplete);
+                                }
+                                record.phase = SharedExportPhase::AwaitingPickup {
+                                    command: gate.pickup_command.ok_or(CatalogError::Incomplete)?,
+                                };
+                            } else {
+                                if record.binding != gate.binding
+                                    || record.phase != (SharedExportPhase::Moving { command })
+                                    || record.source_placement != observed.source_placement
+                                    || record.media_identity != observed.source_identity
+                                    || record.station_continuity != observed.continuity
+                                {
+                                    return Err(CatalogError::Incomplete);
+                                }
+                                for resource in record.held_keys(serial) {
+                                    tr.clear(&resource);
+                                }
+                                record.phase = SharedExportPhase::Cancelled;
+                            }
+                            save_export(&tr, serial, &record)?;
+                        }
                         if gate.robot_only {
                             saved.items[pos].state = if gate.cancel_requested {
                                 BatchItemState::Cancelled
