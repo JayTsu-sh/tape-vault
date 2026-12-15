@@ -359,6 +359,9 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     const DENY_SWAP: usize = 28;
     const OCCUPY_HOME: usize = 29;
     const DENY_DISPATCH: usize = 30;
+    const DENY_AFTER_HOLD: usize = 31;
+    const DENY_BEFORE_MOVE: usize = 32;
+    const TAKEOVER_AFTER_HOLD: usize = 33;
     let frozen = Arc::new(Mutex::new(None));
     let freeze = frozen.clone();
     const QUERY_REVOKED: usize = 15;
@@ -429,13 +432,18 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
                 }
                 behavior.store(0,Ordering::SeqCst);
             }
-            if mode==DENY_DISPATCH && request["action"]=="move" {
+            if matches!(mode,DENY_DISPATCH|DENY_AFTER_HOLD|TAKEOVER_AFTER_HOLD) && request["action"]=="move" {
                 let execution=attestation_catalog.pending_move_execution_fixture(route.route.namespace,&expected_serial).await;
                 if execution["phase"]=="unloading" && execution["unload_check"]["command"].is_string(){
                     assert_eq!(execution["unload"]["unissued"],true);
-                    station.set_inventory_fault(Some(InventoryFault::ChangerPrUnavailable));
+                    if mode!=DENY_DISPATCH {
+                        station.set_inventory_fault(Some(InventoryFault::DrivePrUnavailable));
+                        attestation_catalog.hold_pending_unload_fixture(&expected_serial,route).await;
+                    } else {
+                        station.set_inventory_fault(Some(InventoryFault::ChangerPrUnavailable));
+                    }
                     behavior.store(0,Ordering::SeqCst);
-                    return crate::daemon::http::json_reply(StatusCode::OK,json!({"version":1,"check_id":request["check_id"],"allow":false}));
+                    return crate::daemon::http::json_reply(StatusCode::OK,json!({"version":1,"check_id":request["check_id"],"allow":mode==TAKEOVER_AFTER_HOLD}));
                 }
             }
             if mode==OCCUPY_HOME && request["action"]=="move" {
@@ -451,7 +459,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
                     return crate::daemon::http::json_reply(StatusCode::OK,json!({"version":1,"check_id":request["check_id"],"allow":false}));
                 }
             }
-            if matches!(mode,DENY_RECHECK|SWAP_BEFORE_MOVE|FAIL_PREFLIGHT|DENY_UNLOAD|DENY_STAGED_MOVE|DISPUTE_UNLOAD) && request["action"]=="move" {
+            if matches!(mode,DENY_RECHECK|SWAP_BEFORE_MOVE|FAIL_PREFLIGHT|DENY_UNLOAD|DENY_STAGED_MOVE|DENY_BEFORE_MOVE|DISPUTE_UNLOAD) && request["action"]=="move" {
                 let execution=attestation_catalog.pending_move_execution_fixture(route.route.namespace,&expected_serial).await;
                 if mode==DISPUTE_UNLOAD && execution["phase"]=="unloading" && execution["unload"]["settled"]==false && behavior.compare_exchange(mode,0,Ordering::SeqCst,Ordering::SeqCst).is_ok(){
                     let (identity,expected)=freeze.lock().unwrap().take().unwrap();
@@ -475,6 +483,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
                     station.miss_second_drive_identity();
                 }
                 if (matches!(mode,DENY_UNLOAD|DENY_RECHECK) && execution["phase"]=="unloading" && execution["unload"]["settled"]==false)
+                    || (mode==DENY_BEFORE_MOVE && execution["unload"]["settled"]==true)
                     || (mode==DENY_STAGED_MOVE && (execution["phase"]=="moving" || execution["unissued_move"].is_string())) {
                     return crate::daemon::http::json_reply(StatusCode::OK,json!({"version":1,"check_id":request["check_id"],"allow":false}));
                 }
@@ -3188,21 +3197,29 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         },
     )
     .unwrap();
-    let medium = sim.clone();
-    let return_changer = crate::daemon::changer::spawn_changer_actor_with_shared_ie(
-        control.clone(),
-        drives.clone(),
-        4,
-        events,
-        true,
-        Some(config.clone()),
-        move || {
-            let mut device = medium.changer_as(4);
-            device.share_command_log(robot_log.clone());
-            Ok(Box::new(device))
-        },
-    )
-    .unwrap();
+    let spawn_changer = |node: u8| {
+        let medium = sim.clone();
+        let log = robot_log.clone();
+        crate::daemon::changer::spawn_changer_actor_with_shared_ie(
+            control.clone(),
+            drives.clone(),
+            node,
+            events.clone(),
+            true,
+            Some(config.clone()),
+            move || {
+                let mut device = medium.changer_as(u32::from(node));
+                device.share_command_log(log.clone());
+                Ok(Box::new(device))
+            },
+        )
+        .unwrap()
+    };
+    let mut changer_claim = DeviceClaim {
+        node: 5,
+        round: reacquired_changer.round + 4,
+    };
+    let mut return_changer = spawn_changer(changer_claim.node);
     let next_event = || {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -3240,7 +3257,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         permission
     };
     let drive_permission = start_actor(&drive_actor, reacquired_drive.round + 5);
-    let changer_permission = start_actor(&return_changer, reacquired_changer.round + 5);
+    let mut changer_permission = start_actor(&return_changer, changer_claim.round);
     sim.load_into_drive("T001L8", 0).unwrap();
     let input = json!({"management_domain":domain,"barcodes":["T001L8"],"library":serial,"location":"homeslot"});
     let deadline = Instant::now() + Duration::from_secs(85);
@@ -3359,6 +3376,8 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         DENY_SWAP,
         DENY_RECHECK,
         DENY_DISPATCH,
+        DENY_AFTER_HOLD,
+        TAKEOVER_AFTER_HOLD,
         DENY_UNLOAD,
     ] {
         if mode == DENY_RECHECK {
@@ -3382,6 +3401,106 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
                 }
                 assert!(Instant::now() < deadline, "{held}");
                 tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            sim.set_inventory_fault(None);
+        }
+        if mode == TAKEOVER_AFTER_HOLD {
+            // The drive has withdrawn its nomination. Change only the
+            // changer round before the drive can request another grant.
+            let until = Instant::now() + Duration::from_secs(15);
+            let held = loop {
+                let row = catalog
+                    .pending_move_execution_fixture(namespace, &serial)
+                    .await;
+                if row["error"] == "identity_unverified" && row["unload_check"].is_null() {
+                    break row;
+                }
+                assert!(Instant::now() < until, "{row}");
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            };
+            return_changer
+                .exec
+                .send(ExecRequest::Stop {
+                    round: Some(changer_claim.round),
+                    reason: "模拟换带器换主".into(),
+                })
+                .unwrap();
+            while changer_permission.allows(changer_claim.round, Phase::Serving) {
+                assert!(Instant::now() < until);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            changer_claim = DeviceClaim {
+                node: 4,
+                round: changer_claim.round + 1,
+            };
+            return_changer = spawn_changer(changer_claim.node);
+            changer_permission = start_actor(&return_changer, changer_claim.round);
+            loop {
+                let (_, receipt) = send("GET", &url, Value::Null).await;
+                assert_eq!(counts(), initial);
+                if receipt["items"][0]["reason"] == "authorization_interrupted" {
+                    assert_eq!(receipt["items"][0]["state"], "dispatching");
+                    let adopted = catalog
+                        .pending_move_execution_fixture(namespace, &serial)
+                        .await;
+                    assert_eq!(adopted["unload"], held["unload"]);
+                    assert!(adopted["unload_check"].is_null());
+                    break;
+                }
+                assert!(Instant::now() < until, "{receipt}");
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            sim.set_inventory_fault(None);
+        }
+        if mode == DENY_AFTER_HOLD {
+            let until = Instant::now() + Duration::from_secs(15);
+            loop {
+                let (_, receipt) = send("GET", &url, Value::Null).await;
+                assert_eq!(counts(), initial);
+                if receipt["items"][0]["reason"] == "authorization_revoked" {
+                    assert_eq!(receipt["items"][0]["state"], "dispatching");
+                    break;
+                }
+                assert!(Instant::now() < until, "{receipt}");
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            // A later temporary hold cannot reverse the same refusal.
+            catalog.hold_pending_unload_fixture(&serial, route).await;
+            let held = catalog
+                .pending_move_execution_fixture(namespace, &serial)
+                .await;
+            assert_eq!(held["error"], "authorization_revoked");
+            assert_eq!(held["unload"]["unissued"], true);
+            assert!(held["unload_check"].is_null());
+            // Retrying the final decision after a lost reply is idempotent.
+            let claim = changer_claim;
+            let job = catalog
+                .next_changer_move(&serial, route, claim)
+                .await
+                .unwrap()
+                .unwrap();
+            let original = serde_json::from_value(held["unload"]["command"].clone()).unwrap();
+            for (command, accepted) in [(Uuid::new_v4(), false), (original, true)] {
+                assert_eq!(
+                    catalog
+                        .record_unload_check(
+                            &serial,
+                            route,
+                            claim,
+                            &job.request,
+                            Some((crate::managed_catalog::MovePhase::Unloading, command)),
+                            Some("authorization_revoked")
+                        )
+                        .await
+                        .unwrap(),
+                    accepted
+                );
+                assert_eq!(
+                    catalog
+                        .pending_move_execution_fixture(namespace, &serial)
+                        .await,
+                    held
+                );
             }
             sim.set_inventory_fault(None);
         }
@@ -3434,12 +3553,9 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             sim.set_inventory_fault(None);
         }
         // Draining invalidated the earlier placement sample, even on refusal.
-        let claim = DeviceClaim {
-            node: 4,
-            round: reacquired_changer.round + 5,
-        };
+        let claim = changer_claim;
         let sample = executor::management::capture_changer(
-            &sim.changer_as(4),
+            &sim.changer_as(u32::from(changer_claim.node)),
             &serial,
             &drives,
             claim.node,
@@ -3464,7 +3580,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     }
     for (permission, round) in [
         (&drive_permission, reacquired_drive.round + 5),
-        (&changer_permission, reacquired_changer.round + 5),
+        (&changer_permission, changer_claim.round),
     ] {
         assert!(permission.renew(
             round,
@@ -3507,7 +3623,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
                 assert!(Instant::now() < deadline, "{batch} {held}");
                 tokio::time::sleep(Duration::from_millis(80)).await;
             }
-            let device = sim.changer_as(4);
+            let device = sim.changer_as(u32::from(changer_claim.node));
             let owner = DeviceClaim {
                 node: 4,
                 round: reacquired_drive.round + 5,
@@ -3634,7 +3750,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
                     &serial,
                     &drives,
                     4,
-                    reacquired_changer.round + 5,
+                    changer_claim.round,
                 )
                 .unwrap()
                 .barcode("REUSEL8")
@@ -3675,7 +3791,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     }
     for (permission, round) in [
         (&drive_permission, reacquired_drive.round + 5),
-        (&changer_permission, reacquired_changer.round + 5),
+        (&changer_permission, changer_claim.round),
     ] {
         assert!(permission.renew(
             round,
@@ -3731,11 +3847,11 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     sim.set_inventory_fault(Some(InventoryFault::UnreadableTag(map.dt_start)));
     assert!(
         executor::management::capture_changer(
-            &sim.changer_as(4),
+            &sim.changer_as(u32::from(changer_claim.node)),
             &serial,
             &drives,
             4,
-            reacquired_changer.round + 5
+            changer_claim.round
         )
         .is_err()
     );
@@ -3906,7 +4022,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         assert!(Instant::now() < deadline, "{receipt}");
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
-    decision.store(DENY_STAGED_MOVE, Ordering::SeqCst);
+    decision.store(DENY_BEFORE_MOVE, Ordering::SeqCst);
     // Slow the identity check after Dispatch consumed the grant. A new
     // owner must be able to distinguish this from an unknown device call.
     sim.set_inventory_fault(Some(InventoryFault::DelayDriveIdentity { skip: 1 }));
@@ -3950,26 +4066,55 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
     sim.set_inventory_fault(None);
-    loop {
+    let assert_unissued_reason = async |reason: &str, staged: bool| {
+        let claim = changer_claim;
+        let before = loop {
+            let held = catalog
+                .pending_move_execution_fixture(namespace, &serial)
+                .await;
+            if held["error"] == reason && held["unissued_move"].is_string() == staged {
+                break held;
+            }
+            assert!(Instant::now() < deadline, "{held}");
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        };
+        let job = catalog
+            .next_changer_move(&serial, route, claim)
+            .await
+            .unwrap()
+            .unwrap();
+        // The UNLOAD already settled. A late refusal of the exact
+        // original command must not be merged with the MOVE checkpoint.
+        let unload = serde_json::from_value(before["unload"]["command"].clone()).unwrap();
+        assert!(
+            !catalog
+                .record_unload_check(
+                    &serial,
+                    route,
+                    claim,
+                    &job.request,
+                    Some((crate::managed_catalog::MovePhase::Unloading, unload)),
+                    Some("authorization_revoked")
+                )
+                .await
+                .unwrap()
+        );
+        let task = catalog
+            .note_changer_move_failure(&serial, route, claim, &job.request, true, "模拟盘点缺证")
+            .await
+            .unwrap();
+        assert_eq!(task["execution"]["unissued_move"], before["unissued_move"]);
+        assert_eq!(task["execution"]["error"], reason);
         let (_, receipt) = send("GET", &status_url, Value::Null).await;
-        if receipt["items"][0]["reason"] == "authorization_revoked" {
-            assert_eq!(receipt["items"][0]["state"], "dispatching");
-            break;
-        }
-        assert!(Instant::now() < deadline, "{receipt}");
-        tokio::time::sleep(Duration::from_millis(80)).await;
-    }
-    assert_eq!(counts(), (initial.0 + 1, initial.1));
+        assert_eq!(receipt["items"][0]["state"], "dispatching", "{receipt}");
+        assert_eq!(receipt["items"][0]["reason"], reason, "{receipt}");
+        assert_eq!(counts(), (initial.0 + 1, initial.1));
+    };
+    assert_unissued_reason("authorization_revoked", false).await;
+    decision.store(DENY_STAGED_MOVE, Ordering::SeqCst);
+    assert_unissued_reason("authorization_revoked", true).await;
     decision.store(FAIL_PREFLIGHT, Ordering::SeqCst);
-    loop {
-        let (_, receipt) = send("GET", &status_url, Value::Null).await;
-        if receipt["items"][0]["reason"] == "move_not_issued" {
-            break;
-        }
-        assert!(Instant::now() < deadline, "{receipt}");
-        tokio::time::sleep(Duration::from_millis(80)).await;
-    }
-    assert_eq!(counts(), (initial.0 + 1, initial.1));
+    assert_unissued_reason("move_not_issued", true).await;
     // Same label and post-UNLOAD generation. A different UUID must
     // prevent staging, even when authorization becomes available again.
     let original = catalog
@@ -4026,10 +4171,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     sim.change_cartridge_identity("T001L8", media);
     decision.store(7, Ordering::SeqCst);
     Box::pin(async {
-        let claim = DeviceClaim {
-            node: 4,
-            round: reacquired_changer.round + 5,
-        };
+        let claim = changer_claim;
         let held = loop {
             let (_, receipt) = send("GET", &status_url, Value::Null).await;
             assert_eq!(receipt["status"], "in_progress", "{receipt}");
@@ -4056,7 +4198,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             .unwrap()
             .unwrap();
         let sample = executor::management::capture_changer(
-            &sim.changer_as(4),
+            &sim.changer_as(u32::from(changer_claim.node)),
             &serial,
             &drives,
             claim.node,
@@ -4098,7 +4240,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         // A good UUID alone must not pin an uncommittable observation
         // in the worker. The next complete inventory can settle this MOVE.
         sim.set_inventory_fault(Some(InventoryFault::MissingInventoryRevision));
-        let device = sim.changer_as(4);
+        let device = sim.changer_as(u32::from(changer_claim.node));
         assert!(device.changer_inventory_revision().is_none());
         assert_eq!(device.element_media_identity(actual_home), Some(media));
         let until = Instant::now() + Duration::from_secs(8);
@@ -4177,10 +4319,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         }
         assert_eq!(receipt["status"], "in_progress", "{receipt}");
         if Instant::now() >= deadline {
-            let claim = DeviceClaim {
-                node: 4,
-                round: reacquired_changer.round + 5,
-            };
+            let claim = changer_claim;
             let job = catalog
                 .next_changer_move(&serial, route, claim)
                 .await
@@ -4217,10 +4356,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         ExportWork, MoveLocation, MoveLocationKind, MovePlan, SharedIeObservation,
     };
     use crate::scsi::transport::{IeLockState, ScsiTransport};
-    let claim = DeviceClaim {
-        node: 4,
-        round: reacquired_changer.round + 5,
-    };
+    let claim = changer_claim;
     let device = sim.changer_as(4);
     let review = async |identity: Uuid, label: &str, expected: Option<Value>| {
         let input=serde_json::from_value(json!({"request_id":Uuid::new_v4(),"evidence_id":Uuid::new_v4(),"barcode":label,"media_identity":identity,"action":if expected.is_some() {"confirm"} else {"dispute"},"expected_revision":expected})).unwrap();

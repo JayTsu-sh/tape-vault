@@ -15,16 +15,19 @@ pub(super) fn validate_execution(task: &Value, request: &ManagementRequest) -> R
     if request.value()["change"]["kind"] != "media-move" {
         return Ok(());
     }
-    match task["status"].as_str() {
-        Some("queued" | "cancelled" | "failed") if task["execution"].is_null() => Ok(()),
-        Some("cancelled")
-            if task["result"]["cancelled"] == true
-                && MoveExecution::parse(task["execution"].clone(), request)?.cancel_requested =>
-        {
+    let status = task["status"].as_str();
+    if matches!(status, Some("queued" | "cancelled" | "failed")) && task["execution"].is_null() {
+        return Ok(());
+    }
+    let execution = MoveExecution::parse(task["execution"].clone(), request)?;
+    if status != Some("running") && execution.unload_check.is_some() {
+        return Err(CatalogError::Corrupt("搬带终态仍保留驱动器预检提名"));
+    }
+    match status {
+        Some("cancelled") if task["result"]["cancelled"] == true && execution.cancel_requested => {
             Ok(())
         }
         Some("failed") if task["result"]["effects"] == "not_started" => {
-            let execution = MoveExecution::parse(task["execution"].clone(), request)?;
             let unissued = execution.phase == MovePhase::Unloading
                 && execution.plan.destination.kind == MoveLocationKind::Storage
                 && execution.unload.is_some_and(|step| {
@@ -36,7 +39,6 @@ pub(super) fn validate_execution(task: &Value, request: &ManagementRequest) -> R
             Ok(())
         }
         Some("failed") if task["result"]["outcome"] == "unloaded_not_exported" => {
-            let execution = MoveExecution::parse(task["execution"].clone(), request)?;
             if !matches!(
                 (execution.phase, execution.command),
                 (MovePhase::Unloading, None) | (MovePhase::Moving, Some(_))
@@ -49,7 +51,6 @@ pub(super) fn validate_execution(task: &Value, request: &ManagementRequest) -> R
             Ok(())
         }
         Some("running" | "succeeded") => {
-            let execution = MoveExecution::parse(task["execution"].clone(), request)?;
             if (task["status"] == "succeeded") != (execution.phase == MovePhase::Confirmed) {
                 return Err(CatalogError::Corrupt("搬带任务终态与机械阶段不符"));
             }
@@ -1118,7 +1119,7 @@ impl ManagedCatalog {
                 if !matches!(task["status"].as_str(), Some("queued" | "running")) { return Ok(task); }
                 if task["status"] == "running" {
                     let current = require_gate(&tr, ns, serial, request).await?;
-                    let execution = MoveExecution::parse(current["execution"].clone(), request)?;
+                    let mut execution = MoveExecution::parse(current["execution"].clone(), request)?;
                     if execution.plan != *plan { return Err(CatalogError::Corrupt("禁止替换已准备的原搬带计划")); }
                     if task["owner_epoch"].as_u64().is_none_or(|old| old > owner) { return Err(CatalogError::Corrupt("搬带原owner轮次无效")); }
                     // Adopt recovery even if an assignment changed. Every command
@@ -1126,7 +1127,10 @@ impl ManagedCatalog {
                     // the new owner can then persist the unresolved diagnostic.
                     if task["owner_epoch"] != owner {
                         task["owner_epoch"] = json!(owner);
-                        write_task(&tr, request, &task).await?;
+                        if matches!(authority, MoveAuthority::Changer(_)) {
+                            execution.interrupt_unissued_unload();
+                        }
+                        save(&tr, request, &mut task, &execution).await?;
                     }
                     return Ok(task);
                 }
@@ -1303,6 +1307,13 @@ impl ManagedCatalog {
                         // A generic placement diagnostic must not overwrite a
                         // dispatch refusal or an unissued-command checkpoint.
                         if execution.unload.is_some_and(|step| step.unissued)
+                            || execution.unissued_move.is_some()
+                            || (execution.phase == MovePhase::Unloading
+                                && execution.unload_settled()
+                                && matches!(
+                                    execution.error.as_deref(),
+                                    Some("identity_unverified" | "authorization_revoked")
+                                ))
                             || execution.error.as_deref() == Some(detail)
                         {
                             return Ok(task);

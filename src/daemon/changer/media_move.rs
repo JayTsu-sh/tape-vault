@@ -136,12 +136,26 @@ impl Worker {
         };
         let request = &job.request;
         let operation = request.operation();
-        let dispatch = job
+        // A failed refusal commit can be retried even when a temporary
+        // drive hold removed the nomination in the meantime.
+        if let Some((id, command)) = active.moves.denied_unload
+            && id == operation
+            && job
+                .execution
+                .as_ref()
+                .and_then(|e| e.unissued_unload_command())
+                == Some(command)
+        {
+            return self.refuse_unload(active, request, command).await;
+        }
+        let awaiting_unload = job
             .execution
             .as_ref()
-            .is_some_and(|e| e.phase == MovePhase::Unloading && e.unload_check_command().is_some());
+            .filter(|e| e.phase == MovePhase::Unloading && !e.unload_settled());
+        let dispatch_command = awaiting_unload.and_then(|e| e.unload_check_command());
+        let dispatch = dispatch_command.is_some();
         let before_unload = job.drive_return.as_ref().filter(|_| {
-            dispatch
+            awaiting_unload.is_some()
                 || job
                     .execution
                     .as_ref()
@@ -168,10 +182,17 @@ impl Worker {
             let cancelling = prepared.is_some_and(|execution| execution.cancel_requested);
             if prepared.is_some() {
                 reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
-                catalog
+                let current = catalog
                     .prepare_changer_move(serial, route, claim, request, plan)
                     .await
                     .map_err(super::catalog)?;
+                if awaiting_unload.is_some()
+                    && (!dispatch || current["execution"]["unload_check"].is_null())
+                {
+                    // Adopt a held command before inventory can fail. Only
+                    // the drive can confirm UNLOAD or request a fresh check.
+                    return Ok(true);
+                }
                 if catalog
                     .reject_obsolete_prepared_move(serial, route, claim, request)
                     .await
@@ -187,14 +208,8 @@ impl Worker {
                     .map_err(super::catalog)?;
                 Ok(false)
             };
-            let dispatch_id = prepared
-                .filter(|_| dispatch)
-                .and_then(|execution| execution.unload_check_command())
-                .map(|command| (operation, command));
             let authorized = if cancelling {
                 true
-            } else if dispatch_id.is_some() && active.moves.denied_unload == dispatch_id {
-                false
             } else if !dispatch && binding.queue_expired() {
                 if prepared.is_none() {
                     return Ok(false);
@@ -226,23 +241,10 @@ impl Worker {
                     }
                 }
             };
-            if dispatch && !authorized {
-                // Withdrawal is safe even if the next PR IN or inventory
-                // fails. A failed commit may only retry this refusal.
-                active.moves.denied_unload = dispatch_id;
-                catalog
-                    .record_unload_check(
-                        serial,
-                        route,
-                        claim,
-                        request,
-                        None,
-                        Some("authorization_revoked"),
-                    )
-                    .await
-                    .map_err(super::catalog)?;
-                active.moves.denied_unload = None;
-                return Ok(true);
+            if let Some(command) = dispatch_command
+                && !authorized
+            {
+                return self.refuse_unload(active, request, command).await;
             }
             let eligible = cancelling
                 || dispatch
@@ -750,6 +752,32 @@ impl Worker {
         Ok(true)
     }
 
+    async fn refuse_unload(
+        &self,
+        active: &mut Active,
+        request: &ManagementRequest,
+        command: Uuid,
+    ) -> Result<bool> {
+        active.moves.denied_unload = Some((request.operation(), command));
+        let control = &self.control;
+        if control
+            .catalog
+            .record_unload_check(
+                &control.serial,
+                control.route,
+                active.claim,
+                request,
+                Some((MovePhase::Unloading, command)),
+                Some("authorization_revoked"),
+            )
+            .await
+            .map_err(super::catalog)?
+        {
+            active.moves.denied_unload = None;
+        }
+        Ok(true)
+    }
+
     async fn refuse_drive_move(
         &self,
         active: &mut Active,
@@ -811,7 +839,7 @@ impl Worker {
         let control = &self.control;
         let mut detail = error.to_string();
         detail.truncate(detail.floor_char_boundary(2048));
-        control
+        let task = control
             .catalog
             .note_changer_move_failure(
                 &control.serial,
@@ -823,6 +851,18 @@ impl Worker {
             )
             .await
             .map_err(catalog)?;
+        let execution = &task["execution"];
+        if prepared && execution["error"] != detail {
+            // poll_move already limits inventory attempts to once a second.
+            log::debug!(
+                "库 {} 归槽 {}，阶段 {}，目标 {}，保留原发令状态，盘点诊断：{}",
+                control.serial,
+                request.operation(),
+                execution["phase"],
+                execution["plan"]["destination"]["address"],
+                detail
+            );
+        }
         Ok(())
     }
 }

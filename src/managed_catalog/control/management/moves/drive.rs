@@ -292,11 +292,8 @@ impl ManagedCatalog {
                 .and_then(|check| check.current_owner(version))
                 .is_some(),
             stop_preflight: execution.stopping_preflight(),
-            refused: execution.error.as_deref() == Some("authorization_revoked"),
-            unissued: execution
-                .unload
-                .filter(|step| step.unissued)
-                .map(|step| step.command),
+            refused: execution.unload_refused(),
+            unissued: execution.unissued_unload_command(),
             settled: execution.unload.is_some_and(|step| step.settled),
             recheck_required: execution.unload.is_some_and(|step| step.recheck_required),
         }))
@@ -375,7 +372,7 @@ impl ManagedCatalog {
                                     allowed && matches!(admission, UnloadAdmission::Checked(_))
                                 );
                             }
-                            if execution.error.as_deref() == Some("authorization_revoked") {
+                            if execution.unload_refused() {
                                 return Ok(false);
                             }
                             match admission {
@@ -540,7 +537,7 @@ impl ManagedCatalog {
                             binding.require_drive(claim)?;
                             let reason = hold.reason();
                             // A temporary hold must never replace a final refusal.
-                            if execution.error.as_deref() == Some("authorization_revoked") {
+                            if execution.unload_refused() {
                                 return Ok(());
                             }
                             if !step.unissued
@@ -693,7 +690,7 @@ impl ManagedCatalog {
         request: &ManagementRequest,
         observed_command: Option<(MovePhase, Uuid)>,
         reason: Option<&'static str>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let sampled_at = std::time::Instant::now();
         self.db
             .run(|tr, _| async move {
@@ -712,21 +709,21 @@ impl ManagedCatalog {
                         }
                         let mut execution =
                             MoveExecution::parse(task["execution"].clone(), request)?;
-                        if execution.phase != MovePhase::Prepared
-                            && execution.unload_check.is_none()
-                        {
-                            return Ok(());
-                        }
-                        if execution.stopping_preflight() {
-                            return Ok(());
-                        }
                         let before = execution.unload_check;
-                        if execution.phase == MovePhase::Unloading
-                            && reason == Some("authorization_revoked")
-                        {
-                            // Terminal refusal of an unissued command. Only the drive
-                            // can restore its loaded state and close this intent.
+                        if reason == Some("authorization_revoked") {
+                            // A temporary drive hold may already have withdrawn the
+                            // grant. The proof belongs to the command, not the grant.
+                            let Some((MovePhase::Unloading, command)) = observed_command else {
+                                return Err(CatalogError::Invalid("归槽撤权缺少原卸载命令"));
+                            };
+                            if execution.unissued_unload_command() != Some(command) {
+                                return Ok(false);
+                            }
                             execution.unload_check = None;
+                        } else if execution.stopping_preflight()
+                            || (execution.phase != MovePhase::Prepared && before.is_none())
+                        {
+                            return Ok(false);
                         }
                         if let Some(check) = &mut execution.unload_check {
                             check.verified_by = (reason.is_none()
@@ -744,7 +741,7 @@ impl ManagedCatalog {
                             execution.error = reason.map(str::to_owned);
                             save(&tr, request, &mut task, &execution).await?;
                         }
-                        Ok(())
+                        Ok(true)
                     }
                     .await
                     .map_err(notifications::atomic_error),
@@ -1034,6 +1031,40 @@ impl ManagedCatalog {
         tr.commit().await.unwrap();
     }
 
+    // Reproduce the drive saving a temporary hold while the changer
+    // is waiting on the final external authorization.
+    pub(crate) async fn hold_pending_unload_fixture(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        let task = pending_at(&tr, route.route.namespace, serial)
+            .await
+            .unwrap()
+            .unwrap();
+        let request = ManagementRequest::parse(task["request"].clone()).unwrap();
+        let execution = MoveExecution::parse(task["execution"].clone(), &request).unwrap();
+        let step = execution.unload.unwrap();
+        let binding = shared_ie::drive_return_binding_at(&tr, serial, &request)
+            .await
+            .unwrap()
+            .unwrap();
+        self.reject_unissued_unload(
+            serial,
+            route,
+            (
+                execution.plan.source.drive_serial.as_deref().unwrap(),
+                step.claim,
+            ),
+            (request.operation(), step.command),
+            binding.generation(),
+            Some(UnloadHold::IdentityUnverified),
+        )
+        .await
+        .unwrap();
+    }
+
     pub(crate) async fn interrupted_unload_fixture(
         &self,
         ns: Uuid,
@@ -1052,6 +1083,32 @@ impl ManagedCatalog {
         if after_dispatch {
             execution.unload.as_mut().unwrap().unissued = false;
             execution.unload_check = None;
+        }
+        // The changer may disappear before persisting its final answer.
+        // Only a proven non-command can be closed on this takeover.
+        let mut adopted = execution.clone();
+        if !after_dispatch {
+            let mut refused = execution.clone();
+            refused.unload_check = None;
+            refused.error = Some("authorization_revoked".into());
+            refused.interrupt_unissued_unload();
+            assert_eq!(refused.error.as_deref(), Some("authorization_revoked"));
+            adopted.unload_check =
+                Some(plan::UnloadCheck::pending(adopted.unload.unwrap().command));
+        }
+        adopted.interrupt_unissued_unload();
+        assert_eq!(adopted.unload_refused(), !after_dispatch);
+        assert_eq!(adopted.unload, execution.unload);
+        if after_dispatch {
+            assert_eq!(adopted, execution);
+        } else {
+            assert!(adopted.unload_check.is_none());
+            assert_eq!(adopted.error.as_deref(), Some("authorization_interrupted"));
+            adopted.interrupt_unissued_unload();
+            assert!(adopted.unload_refused());
+            save(&tr, &request, &mut task, &adopted).await.unwrap();
+            let held = pending_at(&tr, ns, serial).await.unwrap().unwrap();
+            assert_eq!(held["execution"], adopted.value());
         }
         let original = execution.unload.unwrap();
         let next = DeviceClaim {

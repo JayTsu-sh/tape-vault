@@ -227,6 +227,28 @@ impl MoveExecution {
             .is_some_and(|check| check.verified_by == Some(claim))
     }
 
+    pub(super) fn unload_refused(&self) -> bool {
+        matches!(
+            self.error.as_deref(),
+            Some("authorization_revoked" | "authorization_interrupted")
+        )
+    }
+
+    pub(super) fn interrupt_unissued_unload(&mut self) {
+        // The old changer could have received a refusal without saving it.
+        // Never infer non-submission from a change of owner alone.
+        if self.unissued_unload_command().is_some() && !self.unload_refused() {
+            self.unload_check = None;
+            self.error = Some("authorization_interrupted".into());
+        }
+    }
+
+    pub(crate) fn unissued_unload_command(&self) -> Option<Uuid> {
+        self.unload
+            .filter(|step| step.unissued)
+            .map(|step| step.command)
+    }
+
     pub(crate) fn unload_check_command(&self) -> Option<Uuid> {
         self.unload_check.map(|check| check.command)
     }

@@ -32,6 +32,59 @@ fn plan() -> MovePlan {
         home_address: Some(1001),
     }
 }
+#[test]
+fn terminal_drive_receipts_require_preflight_exit() {
+    let request = request(Uuid::new_v4(), "SIMLIB0001", "homeslot");
+    let mut home = plan();
+    home.destination = home.source.clone();
+    home.source = MoveLocation {
+        address: home.map.dt_start,
+        kind: MoveLocationKind::Drive,
+        drive_serial: Some("SIMDRV0000".into()),
+    };
+    let command = Uuid::new_v4();
+    for (status, result, stop) in [
+        (
+            "cancelled",
+            json!({"cancelled":true}),
+            json!({"cancel_requested":true}),
+        ),
+        (
+            "failed",
+            json!({"effects":"not_started"}),
+            json!({"preflight_rejection":"授权拒绝"}),
+        ),
+        (
+            "failed",
+            json!({"effects":"not_started","unload_not_issued":command}),
+            json!({"phase":"unloading","unload":{"claim":{"node":1,"round":2},"command":command,"volume":null,"writer_epoch":null,"settled":false,"unissued":true}}),
+        ),
+    ] {
+        let mut execution = json!({"version":1,"plan":home,"phase":"prepared","error":null,
+            "unload_check":{"command":command,"verified_by":null}});
+        execution
+            .as_object_mut()
+            .unwrap()
+            .extend(stop.as_object().unwrap().clone());
+        let mut task = json!({"status":"running","execution":execution});
+        validate_execution(&task, &request).unwrap();
+        task["status"] = json!(status);
+        task["result"] = result;
+        assert!(
+            matches!(
+                validate_execution(&task, &request),
+                Err(CatalogError::Corrupt(_))
+            ),
+            "{task}"
+        );
+        task["execution"]
+            .as_object_mut()
+            .unwrap()
+            .remove("unload_check");
+        validate_execution(&task, &request).unwrap();
+    }
+}
+
 async fn observe(
     c: &ManagedCatalog,
     serial: &str,

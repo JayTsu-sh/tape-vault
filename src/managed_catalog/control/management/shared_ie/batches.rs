@@ -1093,6 +1093,12 @@ fn project_drive_return(item: &mut Value, task: &Value) {
             BatchItemState::Rejected
         }
         Some("cancelled") => BatchItemState::Cancelled,
+        Some("running")
+            if task["execution"]["phase"] == "moving"
+                || (task["execution"]["phase"] == "unloading"
+                    && task["execution"]["unload"]["settled"] != true
+                    && task["execution"]["unload"]["unissued"] != true) =>
+            BatchItemState::OutcomeUnconfirmed,
         Some("running") if task["execution"]["preflight_rejection"].is_string() => {
             item["reason"] = json!("preflight_stopping");
             BatchItemState::Dispatching
@@ -1101,10 +1107,7 @@ fn project_drive_return(item: &mut Value, task: &Value) {
             item["reason"] = json!("cancel_requested");
             BatchItemState::Dispatching
         }
-        Some("running")
-            if task["execution"]["unload"]["recheck_required"] == true
-                && task["execution"]["phase"] != "moving" =>
-        {
+        Some("running") if task["execution"]["unload"]["recheck_required"] == true => {
             item["reason"] = json!("identity_unverified");
             BatchItemState::Dispatching
         }
@@ -1126,7 +1129,10 @@ fn project_drive_return(item: &mut Value, task: &Value) {
                 task["execution"]["error"].as_str(),
                 Some("authorization_revoked" | "move_not_issued")
             ) || (task["execution"]["unload"]["unissued"] == true
-                && task["execution"]["error"] == "unload_not_issued")
+                && matches!(
+                    task["execution"]["error"].as_str(),
+                    Some("unload_not_issued" | "authorization_interrupted")
+                ))
                 || ((task["execution"]["unload"]["settled"] == true
                     || task["execution"]["unload"]["unissued"] == true)
                     && task["execution"]["error"] == "identity_unverified") =>
@@ -1134,11 +1140,57 @@ fn project_drive_return(item: &mut Value, task: &Value) {
             item["reason"] = task["execution"]["error"].clone();
             BatchItemState::Dispatching
         }
+        // A generic inventory diagnostic cannot turn a proven non-command
+        // into an unknown device outcome. Prefer the specific reasons above.
         Some("running")
-            if task["execution"]["error"].is_string() || task["execution"]["phase"] == "moving" =>
+            if task["execution"]["unissued_move"].is_string()
+                || (task["execution"]["phase"] == "unloading"
+                    && task["execution"]["unload"]["settled"] == true
+                    && task["execution"]["error"].is_string()) =>
+        {
+            item["reason"] = json!("move_not_issued");
+            BatchItemState::Dispatching
+        }
+        Some("running") if task["execution"]["error"].is_string() =>
             BatchItemState::OutcomeUnconfirmed,
         _ => BatchItemState::Dispatching,
     });
+}
+
+#[test]
+fn drive_receipt_keeps_unissued_move_distinct_from_unknown_submission() {
+    let dispatched = json!({"status":"running","execution":{"phase":"unloading",
+        "unload":{"settled":false},"error":null}});
+    let mut pending = json!({});
+    project_drive_return(&mut pending, &dispatched);
+    assert_eq!(pending, json!({"state":"outcome_unconfirmed"}));
+    let interrupted = json!({"status":"running","execution":{"phase":"unloading",
+        "unload":{"unissued":true},"error":"authorization_interrupted"}});
+    let mut refusal = json!({});
+    project_drive_return(&mut refusal, &interrupted);
+    assert_eq!(
+        refusal,
+        json!({"state":"dispatching","reason":"authorization_interrupted"})
+    );
+    let mut task = json!({"status":"running","execution":{
+        "phase":"unloading","unissued_move":Uuid::new_v4(),
+        "unload":{"settled":true},"error":"模拟盘点失败"
+    }});
+    let mut held = json!({});
+    project_drive_return(&mut held, &task);
+    assert_eq!(
+        held,
+        json!({"state":"dispatching","reason":"move_not_issued"})
+    );
+    task["execution"]["phase"] = json!("moving");
+    task["execution"]["command"] = json!(Uuid::new_v4());
+    task["execution"]
+        .as_object_mut()
+        .unwrap()
+        .remove("unissued_move");
+    let mut unknown = json!({});
+    project_drive_return(&mut unknown, &task);
+    assert_eq!(unknown, json!({"state":"outcome_unconfirmed"}));
 }
 
 impl AcceptedBatch {
