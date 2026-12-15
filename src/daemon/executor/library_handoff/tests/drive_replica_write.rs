@@ -789,12 +789,19 @@ fn run_native_sim(single: bool, native: bool, ordinary_fuse: Option<fuse_crash::
                 .block_on(catalog.replica_read_volume(selection, route))
                 .unwrap(),
         };
-        let assert_no_layout = || {
+        let imported_layout = || {
             let source = rt
                 .block_on(catalog.resolve_replica_read_on_drive(selection, route, &drive_owner))
                 .unwrap();
-            assert!(source.layout_binding().is_none());
+            source
+                .layout_binding()
+                .expect("导入发布必须绑定正文布局")
+                .fingerprint()
+                .unwrap()
         };
+        // Native starts with the other member mounted. Only the mounted
+        // member may be resolved against the drive owner.
+        let published_layout = (!native).then(imported_layout);
         let serial_op = Uuid::new_v4();
         if native {
             use crate::replicated_pool::ReplicatedArchive;
@@ -810,7 +817,7 @@ fn run_native_sim(single: bool, native: bool, ordinary_fuse: Option<fuse_crash::
                 .unwrap();
             assert_eq!(std::fs::read(path).unwrap(), IMPORTED);
             assert_eq!(sim.loaded_barcode(0).as_deref(), Some(tapes[0]));
-            assert_no_layout();
+            let _verified_layout = imported_layout();
 
             let source = root.join("native-archive");
             std::fs::write(&source, SINGLE_DRIVE).unwrap();
@@ -948,7 +955,6 @@ fn run_native_sim(single: bool, native: bool, ordinary_fuse: Option<fuse_crash::
             );
             peer_server.abort();
         } else {
-            assert_no_layout();
             let (status, _, body) = rt.block_on(s3_request(
                 address,
                 "GET",
@@ -958,7 +964,7 @@ fn run_native_sim(single: bool, native: bool, ordinary_fuse: Option<fuse_crash::
             ));
             assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
             assert_eq!(body, IMPORTED);
-            assert_no_layout();
+            assert_eq!(Some(imported_layout()), published_layout);
             let result = rt.block_on(s3_request(
                 address,
                 "PUT",
