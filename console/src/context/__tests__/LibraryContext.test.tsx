@@ -29,8 +29,8 @@ const clusterPayload = {
 const librariesPayload = {
   version: 1,
   items: [
-    { library_serial: 'LIB01', name: 'LIB01', num_of_drives: 2, num_of_volumes: 10 },
     { library_serial: 'LIB02', name: 'LIB02', num_of_drives: 4, num_of_volumes: 24 },
+    { library_serial: 'LIB01', name: 'LIB01', num_of_drives: 2, num_of_volumes: 10 },
   ],
 };
 
@@ -62,7 +62,7 @@ describe('LibraryContext', () => {
     jest.restoreAllMocks();
   });
 
-  it('loads cluster, readyz, libraries, selects default_library, and loads its context', async () => {
+  it('loads readyz and libraries without calling /cluster, selects first library, and loads its context', async () => {
     const fetchMock = jest.fn(async (url: string) => {
       if (url === '/api/cluster') return jsonResponse(200, clusterPayload);
       if (url === '/api/readyz') return jsonResponse(200, { ready: true, mode: 'fdb-owner-writable' });
@@ -103,6 +103,8 @@ describe('LibraryContext', () => {
       expect(screen.getByTestId('ready')).toHaveTextContent('true');
       expect(screen.getByTestId('banner-type')).toHaveTextContent('none');
     });
+
+    expect(fetchMock).not.toHaveBeenCalledWith('/api/cluster', expect.anything());
 
     await user.click(screen.getByRole('button', { name: 'Switch to LIB01' }));
 
@@ -230,7 +232,6 @@ describe('LibraryContext', () => {
     let contextCalls = 0;
 
     global.fetch = jest.fn(async (url: string) => {
-      if (url === '/api/cluster') return jsonResponse(200, clusterPayload);
       if (url === '/api/readyz') {
         return new Promise((resolve) => {
           resolveReadyz = resolve;
@@ -239,16 +240,16 @@ describe('LibraryContext', () => {
       if (url === '/api/admin/libraries') {
         return jsonResponse(500, { error: 'libraries_unavailable', detail: '带库列表读取失败' });
       }
-      if (url === '/api/libraries/LIB02/admin/context') {
+      if (url === '/api/libraries/LIB01/admin/context') {
         contextCalls += 1;
         return jsonResponse(200, {
           version: 1,
-          library_serial: 'LIB02',
-          namespace: '22222222-2222-4222-8222-222222222222',
+          library_serial: 'LIB01',
+          namespace: '11111111-1111-4111-8111-111111111111',
           window: { first_retained: 1, accepting: contextCalls === 1 ? 7 : 9 },
         });
       }
-      if (url === '/api/libraries/LIB02/admin/requests') {
+      if (url === '/api/libraries/LIB01/admin/requests') {
         return jsonResponse(409, {
           error: '管理请求代次已改变',
           detail: 'epoch 7 is stale',
@@ -257,6 +258,7 @@ describe('LibraryContext', () => {
       return jsonResponse(404, { error: 'not_found' });
     }) as unknown as typeof fetch;
 
+    const user = userEvent.setup();
     render(
       <LibraryProvider>
         <ContextProbe />
@@ -273,12 +275,17 @@ describe('LibraryContext', () => {
     await waitFor(() => {
       expect(screen.getByTestId('ready')).toHaveTextContent('true');
       expect(screen.getByTestId('context-error')).toHaveTextContent('带库列表读取失败');
+    });
+
+    // Select LIB01 manually to load context epoch 7, then trigger 409 epoch conflict -> refreshes to epoch 9
+    await user.click(screen.getByRole('button', { name: 'Switch to LIB01' }));
+
+    await waitFor(() => {
       expect(screen.getByTestId('epoch')).toHaveTextContent('7');
     });
 
-    // Trigger 409 epoch conflict -> banner shown and /admin/context refreshed to epoch 9
     await act(async () => {
-      await apiRequest('/libraries/LIB02/admin/requests', {
+      await apiRequest('/libraries/LIB01/admin/requests', {
         method: 'POST',
         body: { a: 1 },
       }).catch(() => {});

@@ -1,7 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   fetchAdminLibraries,
-  fetchClusterStatus,
   fetchLibraryContext,
   fetchReadyz,
 } from '@/services/api';
@@ -13,7 +12,7 @@ import {
   isReadOnlyError,
   subscribeApiError,
 } from '@/services/http';
-import type { ClusterStatus, LibraryContextResponse, LibrarySummary } from '@/services/types';
+import type { LibraryContextResponse, LibrarySummary } from '@/services/types';
 
 export type GlobalBannerType = 'degraded' | 'read_only' | 'namespace_changed' | 'queue_full';
 
@@ -25,7 +24,6 @@ export interface GlobalBanner {
 }
 
 export interface LibraryContextValue {
-  cluster: ClusterStatus | null;
   libraries: LibrarySummary[];
   selectedLibrary: string | null;
   activeLibrary: LibrarySummary | null;
@@ -49,7 +47,6 @@ export interface LibraryContextValue {
 const LibraryContext = createContext<LibraryContextValue | null>(null);
 
 export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [cluster, setCluster] = useState<ClusterStatus | null>(null);
   const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
   const [selectedLibrary, setSelectedLibrary] = useState<string | null>(null);
   const [libraryContext, setLibraryContext] = useState<LibraryContextResponse | null>(null);
@@ -98,20 +95,12 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setLoading(true);
     setError(null);
 
-    const [clusterResult, readyzResult, librariesResult] = await Promise.allSettled([
-      fetchClusterStatus(),
+    const [readyzResult, librariesResult] = await Promise.allSettled([
       fetchReadyz(),
       fetchAdminLibraries(),
     ]);
 
     const errors: string[] = [];
-    let loadedCluster: ClusterStatus | null = null;
-    if (clusterResult.status === 'fulfilled') {
-      loadedCluster = clusterResult.value;
-      setCluster(loadedCluster);
-    } else {
-      errors.push(formatApiError(clusterResult.reason));
-    }
 
     if (readyzResult.status === 'fulfilled') {
       const r = readyzResult.value;
@@ -123,7 +112,7 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setReadyBanner({
           type: 'degraded',
           severity: 'error',
-          message: '集群服务未就绪或处于降级状态',
+          message: '服务未就绪或处于降级状态',
           detail: r.error || (r.mode ? `当前模式：${r.mode}` : 'readyz 返回未就绪'),
         });
       } else if (r.mode && r.mode.includes('readonly')) {
@@ -144,7 +133,7 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setReadyBanner({
         type: 'degraded',
         severity: 'error',
-        message: '集群就绪检查异常（/readyz 不可用）',
+        message: '服务就绪检查异常（/readyz 不可用）',
         detail,
       });
     }
@@ -165,15 +154,8 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const hasCurrent = current && loadedLibraries.some((lib) => lib.library_serial === current);
     let nextSelected: string | null = hasCurrent ? current : null;
 
-    if (!nextSelected) {
-      const defaultLib = loadedCluster?.default_library ?? null;
-      if (defaultLib && loadedLibraries.some((lib) => lib.library_serial === defaultLib)) {
-        nextSelected = defaultLib;
-      } else if (loadedLibraries.length > 0) {
-        nextSelected = loadedLibraries[0].library_serial;
-      } else if (defaultLib) {
-        nextSelected = defaultLib;
-      }
+    if (!nextSelected && loadedLibraries.length > 0) {
+      nextSelected = loadedLibraries[0].library_serial;
     }
 
     setSelectedLibrary(nextSelected);
@@ -259,7 +241,6 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const value = useMemo<LibraryContextValue>(
     () => ({
-      cluster,
       libraries,
       selectedLibrary,
       activeLibrary,
@@ -280,7 +261,6 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({ child
       dismissBanner,
     }),
     [
-      cluster,
       libraries,
       selectedLibrary,
       activeLibrary,

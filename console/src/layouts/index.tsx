@@ -43,7 +43,7 @@ const NAV_ITEMS: MenuProps['items'] = [
   { key: '/resources', icon: <DashboardOutlined />, label: '资源总览' },
   { key: '/libraries', icon: <ClusterOutlined />, label: '物理带库' },
   { key: '/logical-libraries', icon: <PartitionOutlined />, label: '逻辑带库' },
-  { key: '/drives', icon: <HddOutlined />, label: '驱动器与节点' },
+  { key: '/drives', icon: <HddOutlined />, label: '驱动器' },
   { key: '/pools', icon: <DatabaseOutlined />, label: '存储池' },
   { key: '/tapes', icon: <AppstoreOutlined />, label: '磁带管理' },
   { key: '/tasks', icon: <UnorderedListOutlined />, label: '管理任务' },

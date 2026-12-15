@@ -28,7 +28,6 @@ import type { LibrarySummary } from '@/services/types';
 const ResourcesPage: React.FC = () => {
   const navigate = useNavigate();
   const {
-    cluster,
     libraries,
     selectedLibrary,
     namespace,
@@ -56,7 +55,6 @@ const ResourcesPage: React.FC = () => {
       render: (serial: string) => (
         <Space size={6}>
           <MonoText copyable>{serial}</MonoText>
-          {cluster?.default_library === serial && <Tag color="blue">默认</Tag>}
           {selectedLibrary === serial && <Tag color="geekblue">当前</Tag>}
         </Space>
       ),
@@ -88,12 +86,6 @@ const ResourcesPage: React.FC = () => {
           {record.num_of_drives ?? 0} 驱动器 / {record.num_of_volumes ?? 0} 磁带
         </span>
       ),
-    },
-    {
-      title: '活动节点',
-      dataIndex: 'active_node',
-      key: 'active_node',
-      render: (node?: number | null) => (node !== null && node !== undefined ? `Node ${node}` : '-'),
     },
     {
       title: '执行器状态',
@@ -146,7 +138,9 @@ const ResourcesPage: React.FC = () => {
     },
   ];
 
-  const vips = cluster?.vips ?? [];
+  const totalDrives = libraries.reduce((sum, lib) => sum + (lib.num_of_drives ?? 0), 0);
+  const totalTapes = libraries.reduce((sum, lib) => sum + (lib.num_of_volumes ?? 0), 0);
+  const readyLibraries = libraries.filter((lib) => lib.executor_ready === true).length;
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
@@ -162,7 +156,7 @@ const ResourcesPage: React.FC = () => {
             资源总览
           </Typography.Title>
           <Typography.Text type="secondary">
-            集群健康状态、物理带库库存摘要与快捷运维入口
+            物理带库库存摘要、资源统计与快捷运维入口
           </Typography.Text>
         </div>
         <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void refreshAll()}>
@@ -175,21 +169,32 @@ const ResourcesPage: React.FC = () => {
           <Card
             size="small"
             style={{ borderColor: '#e0e7ef', borderRadius: 6, height: '100%' }}
-            title="集群角色与共识"
+            title="物理带库统计"
           >
             <Space direction="vertical" size={6} style={{ width: '100%' }}>
-              <div>
-                <StatusPill tone={cluster?.role === 'Leader' ? 'ok' : 'neutral'}>
-                  {cluster?.role ?? '未知'}
-                </StatusPill>
-              </div>
+              <Typography.Title level={3} style={{ margin: 0 }}>
+                {libraries.length}
+              </Typography.Title>
               <Typography.Text type="secondary">
-                节点 ID: <MonoText>{cluster?.id ?? '-'}</MonoText> / Leader:{' '}
-                <MonoText>{cluster?.leader ?? '-'}</MonoText>
+                就绪带库: <MonoText>{readyLibraries}</MonoText> /{' '}
+                <MonoText>{libraries.length}</MonoText>
               </Typography.Text>
-              <Typography.Text type="secondary">
-                Term: <MonoText>{cluster?.term ?? '-'}</MonoText> / Applied:{' '}
-                <MonoText>{cluster?.applied_index ?? '-'}</MonoText>
+            </Space>
+          </Card>
+        </Col>
+
+        <Col xs={24} sm={12} lg={6}>
+          <Card
+            size="small"
+            style={{ borderColor: '#e0e7ef', borderRadius: 6, height: '100%' }}
+            title="驱动器与磁带汇总"
+          >
+            <Space direction="vertical" size={6} style={{ width: '100%' }}>
+              <Typography.Text>
+                驱动器总数: <MonoText>{totalDrives}</MonoText>
+              </Typography.Text>
+              <Typography.Text>
+                磁带总数: <MonoText>{totalTapes}</MonoText>
               </Typography.Text>
             </Space>
           </Card>
@@ -216,33 +221,7 @@ const ResourcesPage: React.FC = () => {
               <Typography.Text type="secondary">
                 模式: <MonoText>{readyMode ?? '-'}</MonoText>
               </Typography.Text>
-              <Typography.Text type="secondary">
-                物理带库数: <MonoText>{libraries.length}</MonoText>
-              </Typography.Text>
             </Space>
-          </Card>
-        </Col>
-
-        <Col xs={24} sm={12} lg={6}>
-          <Card
-            size="small"
-            style={{ borderColor: '#e0e7ef', borderRadius: 6, height: '100%' }}
-            title="高可用 VIP"
-          >
-            {vips.length === 0 ? (
-              <Typography.Text type="secondary">未配置 VIP</Typography.Text>
-            ) : (
-              <Space direction="vertical" size={4} style={{ width: '100%' }}>
-                {vips.map((vip) => (
-                  <div key={`${vip.address}-${vip.token}`}>
-                    <MonoText>{vip.address}</MonoText>{' '}
-                    <Typography.Text type="secondary">
-                      {vip.holder ? `(Node ${vip.holder.node})` : '(未持有)'}
-                    </Typography.Text>
-                  </div>
-                ))}
-              </Space>
-            )}
           </Card>
         </Col>
 
@@ -278,7 +257,7 @@ const ResourcesPage: React.FC = () => {
       >
         <Space wrap>
           <Button icon={<HddOutlined />} onClick={() => jumpTo('/drives')}>
-            驱动器与节点
+            驱动器
           </Button>
           <Button icon={<DatabaseOutlined />} onClick={() => jumpTo('/pools')}>
             存储池

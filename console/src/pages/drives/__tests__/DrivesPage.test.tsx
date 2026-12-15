@@ -571,10 +571,9 @@ describe('DrivesPage', () => {
     expect(within(drv2Row).getAllByText('策略读取失败').length).toBeGreaterThanOrEqual(1);
   });
 
-  it('switches to Cluster Nodes tab and displays node details in right-side drawer', async () => {
-    installMockServer();
+  it('renders Drives management without Cluster Nodes tab or /admin/nodes call', async () => {
+    const fetchMock = installMockServer();
     const storage = createMemoryStorage();
-    const user = userEvent.setup();
 
     render(
       <LibraryProvider>
@@ -588,19 +587,11 @@ describe('DrivesPage', () => {
       expect(screen.getByText('DRV1')).toBeInTheDocument();
     });
 
-    await user.click(screen.getByRole('tab', { name: /集群节点/ }));
-
-    await waitFor(() => {
-      expect(screen.getByText('10.0.0.1:8080')).toBeInTheDocument();
-      expect(screen.getByText('10.0.0.2:8080')).toBeInTheDocument();
-    });
-
-    const node1Row = screen.getByText('10.0.0.1:8080').closest('tr')!;
-    await user.click(within(node1Row).getByRole('button', { name: '详情' }));
-
-    const drawer = await screen.findByRole('dialog');
-    expect(within(drawer).getByText('10.0.0.1:8080')).toBeInTheDocument();
-    expect(within(drawer).getByText('活跃节点')).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: /集群节点/ })).not.toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalledWith(
+      expect.stringContaining('/admin/nodes'),
+      expect.anything(),
+    );
   });
 
   it('blocks empty role submission and displays verbatim errors on 409 namespace conflict and 429 queue full', async () => {

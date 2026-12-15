@@ -79,7 +79,6 @@ function handoffPhaseMeta(phase: LibraryHandoffPhase): { tone: StatusPillTone; l
 
 const LibrariesPage: React.FC = () => {
   const {
-    cluster,
     libraries,
     selectedLibrary,
     libraryContext,
@@ -435,7 +434,6 @@ const LibrariesPage: React.FC = () => {
       render: (serial: string) => (
         <Space size={6}>
           <MonoText copyable>{serial}</MonoText>
-          {cluster?.default_library === serial && <Tag color="blue">默认</Tag>}
           {selectedLibrary === serial && <Tag color="geekblue">当前</Tag>}
         </Space>
       ),

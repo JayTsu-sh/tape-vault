@@ -78,7 +78,8 @@ describe('ConsoleLayout', () => {
     expect(screen.getByText('资源总览')).toBeInTheDocument();
     expect(screen.getByText('物理带库')).toBeInTheDocument();
     expect(screen.getByText('逻辑带库')).toBeInTheDocument();
-    expect(screen.getByText('驱动器与节点')).toBeInTheDocument();
+    expect(screen.getByText('驱动器')).toBeInTheDocument();
+    expect(screen.queryByText('集群管理')).not.toBeInTheDocument();
     expect(screen.getByText('存储池')).toBeInTheDocument();
     expect(screen.getByText('磁带管理')).toBeInTheDocument();
     expect(screen.getByText('管理任务')).toBeInTheDocument();

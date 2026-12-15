@@ -12,7 +12,6 @@ import {
   Spin,
   Switch,
   Table,
-  Tabs,
   Tooltip,
   Typography,
   message,
@@ -26,21 +25,17 @@ import { StatusPill } from '@/components/StatusPill';
 import type { StatusPillTone } from '@/components/StatusPill';
 import { formatApiError } from '@/services/http';
 import { generateOperationUuid } from '@/services/tasksApi';
-import type { InventoryObservation } from '@/services/types';
 import {
   DEFAULT_DRIVE_POLICY,
   buildDrivePolicyRequest,
   getDrive,
   getDrivePolicy,
-  getNode,
   listDrives,
   listLogicalLibraryOptions,
-  listNodes,
   normalizeDriveRole,
   parseDriveRole,
 } from '@/services/drivesApi';
 import type {
-  ClusterNodeRecord,
   DriveItem,
   DrivePolicy,
   DriveRoleFlag,
@@ -116,8 +111,6 @@ const DrivesPage: React.FC = () => {
   const { submitManagedMutation, subscribeTaskTerminal } = useTaskTracker();
   const [msgApi, msgContextHolder] = message.useMessage();
 
-  const [activeTab, setActiveTab] = useState<'drives' | 'nodes'>('drives');
-
   // Drives state
   const [drives, setDrives] = useState<DriveItem[]>([]);
   const [policyMap, setPolicyMap] = useState<Record<string, DrivePolicy>>({});
@@ -148,20 +141,7 @@ const DrivesPage: React.FC = () => {
   const [editSubmitting, setEditSubmitting] = useState<boolean>(false);
   const [editError, setEditError] = useState<string | null>(null);
 
-  // Nodes state
-  const [nodes, setNodes] = useState<ClusterNodeRecord[]>([]);
-  const [activeNodeId, setActiveNodeId] = useState<number | null>(null);
-  const [nodesObservation, setNodesObservation] = useState<InventoryObservation | null>(null);
-  const [nodesLoading, setNodesLoading] = useState<boolean>(false);
-  const [nodesError, setNodesError] = useState<string | null>(null);
-
-  // Node Detail Drawer state
-  const [detailNode, setDetailNode] = useState<ClusterNodeRecord | null>(null);
-  const [detailNodeLoading, setDetailNodeLoading] = useState<boolean>(false);
-  const [detailNodeError, setDetailNodeError] = useState<string | null>(null);
-
   const drivesReqIdRef = useRef(0);
-  const nodesReqIdRef = useRef(0);
 
   // Reset filters and drawers when active physical library changes
   useEffect(() => {
@@ -170,7 +150,6 @@ const DrivesPage: React.FC = () => {
     setSerialSearch('');
     setDetailDrive(null);
     setEditDrive(null);
-    setDetailNode(null);
     setPolicyErrorMap({});
     setPolicyUnknownWarning(null);
   }, [selectedLibrary]);
@@ -268,44 +247,9 @@ const DrivesPage: React.FC = () => {
     }
   }, [selectedLibrary, namespace, selectedLogicalLibrary]);
 
-  const fetchNodesData = useCallback(async () => {
-    if (!selectedLibrary || !namespace) {
-      setNodes([]);
-      setActiveNodeId(null);
-      setNodesObservation(null);
-      return;
-    }
-    const reqId = ++nodesReqIdRef.current;
-    setNodesLoading(true);
-    setNodesError(null);
-    try {
-      const res = await listNodes(selectedLibrary, namespace);
-      if (nodesReqIdRef.current !== reqId) {
-        return;
-      }
-      setNodes(res.items ?? []);
-      setActiveNodeId(res.active_node ?? null);
-      setNodesObservation(res.inventory_observation ?? null);
-    } catch (err) {
-      if (nodesReqIdRef.current !== reqId) {
-        return;
-      }
-      setNodesError(formatApiError(err));
-      setNodes([]);
-    } finally {
-      if (nodesReqIdRef.current === reqId) {
-        setNodesLoading(false);
-      }
-    }
-  }, [selectedLibrary, namespace]);
-
   useEffect(() => {
     void fetchDrivesData();
   }, [fetchDrivesData]);
-
-  useEffect(() => {
-    void fetchNodesData();
-  }, [fetchNodesData]);
 
   // Refresh drives automatically when a drive policy task completes
   useEffect(() => {
@@ -457,28 +401,6 @@ const DrivesPage: React.FC = () => {
     msgApi,
   ]);
 
-  const openNodeDetail = useCallback(
-    async (node: ClusterNodeRecord) => {
-      setDetailNode(node);
-      setDetailNodeError(null);
-      if (!selectedLibrary || !namespace) {
-        return;
-      }
-      setDetailNodeLoading(true);
-      try {
-        const res = await getNode(selectedLibrary, namespace, node.id);
-        if (res.item) {
-          setDetailNode(res.item);
-        }
-      } catch (err) {
-        setDetailNodeError(formatApiError(err));
-      } finally {
-        setDetailNodeLoading(false);
-      }
-    },
-    [selectedLibrary, namespace],
-  );
-
   const statusOptions = useMemo(() => {
     const base = ['ready', 'idle', 'recovering', 'unavailable'];
     const observed = drives
@@ -624,67 +546,6 @@ const DrivesPage: React.FC = () => {
     [policyMap, policyErrorMap, isReadOnly, openDriveDetail, openPolicyEdit],
   );
 
-  const nodeColumns: ColumnsType<ClusterNodeRecord> = useMemo(
-    () => [
-      {
-        title: '节点 ID',
-        dataIndex: 'id',
-        key: 'id',
-        width: 120,
-        render: (id: number) => <MonoText>{String(id)}</MonoText>,
-      },
-      {
-        title: '通信端点',
-        dataIndex: 'endpoint',
-        key: 'endpoint',
-        render: (endpoint: string | undefined) => <MonoText copyable={Boolean(endpoint)}>{endpoint}</MonoText>,
-      },
-      {
-        title: '活跃状态',
-        key: 'active',
-        width: 130,
-        render: (_: unknown, record: ClusterNodeRecord) => {
-          const isActive = Boolean(record.active || (activeNodeId !== null && record.id === activeNodeId));
-          return isActive ? (
-            <StatusPill tone="ok">活跃节点</StatusPill>
-          ) : (
-            <StatusPill tone="neutral">备节点</StatusPill>
-          );
-        },
-      },
-      {
-        title: 'HA 资格',
-        dataIndex: 'reported_eligible',
-        key: 'reported_eligible',
-        width: 130,
-        render: (eligible: boolean | undefined) =>
-          eligible ? (
-            <StatusPill tone="ok">具备资格</StatusPill>
-          ) : (
-            <StatusPill tone="warning">未就绪</StatusPill>
-          ),
-      },
-      {
-        title: '上报驱动器数',
-        dataIndex: 'reported_drives',
-        key: 'reported_drives',
-        width: 130,
-        render: (count: number | undefined) => (typeof count === 'number' ? count : '-'),
-      },
-      {
-        title: '操作',
-        key: 'actions',
-        width: 100,
-        render: (_: unknown, record: ClusterNodeRecord) => (
-          <Button type="link" size="small" onClick={() => void openNodeDetail(record)}>
-            详情
-          </Button>
-        ),
-      },
-    ],
-    [activeNodeId, openNodeDetail],
-  );
-
   const drivesTabContent = (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       <div
@@ -771,56 +632,6 @@ const DrivesPage: React.FC = () => {
     </Space>
   );
 
-  const nodesTabContent = (
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      <div
-        style={{
-          display: 'flex',
-          flexWrap: 'wrap',
-          gap: 12,
-          alignItems: 'center',
-          justifyContent: 'space-between',
-        }}
-      >
-        <Space size={16} wrap>
-          <Typography.Text type="secondary">
-            当前活跃节点：
-            <MonoText>{activeNodeId !== null ? `节点 ${activeNodeId}` : '-'}</MonoText>
-          </Typography.Text>
-          {nodesObservation?.observed_at && (
-            <Typography.Text type="secondary">
-              最近库存观测：{formatIso(nodesObservation.observed_at)}（Round{' '}
-              {nodesObservation.round ?? '-'}）
-            </Typography.Text>
-          )}
-        </Space>
-        <Button
-          icon={<ReloadOutlined />}
-          onClick={() => void fetchNodesData()}
-          loading={nodesLoading}
-        >
-          刷新
-        </Button>
-      </div>
-
-      {nodesError && (
-        <Alert type="error" showIcon message="加载集群节点失败" description={nodesError} />
-      )}
-
-      <div className="tv-table-card">
-        <Table<ClusterNodeRecord>
-          rowKey="id"
-          columns={nodeColumns}
-          dataSource={nodes}
-          loading={nodesLoading || contextLoading}
-          pagination={false}
-          size="middle"
-          locale={{ emptyText: '当前物理带库暂无集群节点记录' }}
-        />
-      </div>
-    </Space>
-  );
-
   const effectiveDetailPolicy = detailPolicy ?? detailDrive?.policy ?? null;
 
   return (
@@ -828,21 +639,14 @@ const DrivesPage: React.FC = () => {
       {msgContextHolder}
       <Card
         style={{ borderColor: '#e0e7ef', borderRadius: 6 }}
-        title="驱动器与集群节点"
+        title="驱动器管理"
         extra={
           <Typography.Text type="secondary">
             物理带库：<MonoText>{selectedLibrary ?? '-'}</MonoText>
           </Typography.Text>
         }
       >
-        <Tabs
-          activeKey={activeTab}
-          onChange={(key) => setActiveTab(key as 'drives' | 'nodes')}
-          items={[
-            { key: 'drives', label: '驱动器', children: drivesTabContent },
-            { key: 'nodes', label: '集群节点', children: nodesTabContent },
-          ]}
-        />
+        {drivesTabContent}
       </Card>
 
       {/* Drive Detail Drawer */}
@@ -1037,81 +841,6 @@ const DrivesPage: React.FC = () => {
                   </Typography.Text>
                 )}
               </div>
-            </Space>
-          </Spin>
-        )}
-      </Drawer>
-
-      {/* Cluster Node Detail Drawer */}
-      <Drawer
-        title={detailNode ? `集群节点详情 · 节点 ${detailNode.id}` : '集群节点详情'}
-        open={Boolean(detailNode)}
-        onClose={() => setDetailNode(null)}
-        width={480}
-      >
-        {detailNode && (
-          <Spin spinning={detailNodeLoading}>
-            <Space direction="vertical" size={16} style={{ width: '100%' }}>
-              {detailNodeError && (
-                <Alert
-                  type="warning"
-                  showIcon
-                  message="刷新节点详情失败"
-                  description={detailNodeError}
-                />
-              )}
-
-              <Descriptions title="节点信息" bordered size="small" column={1}>
-                <Descriptions.Item label="物理带库">
-                  <MonoText>{selectedLibrary}</MonoText>
-                </Descriptions.Item>
-                <Descriptions.Item label="节点 ID">
-                  <MonoText>{String(detailNode.id)}</MonoText>
-                </Descriptions.Item>
-                <Descriptions.Item label="通信端点">
-                  <MonoText copyable={Boolean(detailNode.endpoint)}>
-                    {detailNode.endpoint}
-                  </MonoText>
-                </Descriptions.Item>
-                <Descriptions.Item label="活跃状态">
-                  {detailNode.active ||
-                  (activeNodeId !== null && detailNode.id === activeNodeId) ? (
-                    <StatusPill tone="ok">活跃节点</StatusPill>
-                  ) : (
-                    <StatusPill tone="neutral">备节点</StatusPill>
-                  )}
-                </Descriptions.Item>
-                <Descriptions.Item label="HA 资格">
-                  {detailNode.reported_eligible ? (
-                    <StatusPill tone="ok">具备资格</StatusPill>
-                  ) : (
-                    <StatusPill tone="warning">未就绪</StatusPill>
-                  )}
-                </Descriptions.Item>
-                <Descriptions.Item label="上报驱动器数">
-                  {typeof detailNode.reported_drives === 'number'
-                    ? String(detailNode.reported_drives)
-                    : '-'}
-                </Descriptions.Item>
-              </Descriptions>
-
-              {nodesObservation && (
-                <Descriptions title="库存观测信息" bordered size="small" column={1}>
-                  <Descriptions.Item label="观测时间">
-                    {formatIso(nodesObservation.observed_at)}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="观测主节点">
-                    {nodesObservation.owner !== null && nodesObservation.owner !== undefined
-                      ? `节点 ${nodesObservation.owner}`
-                      : '-'}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="观测轮次 (Round)">
-                    {nodesObservation.round !== null && nodesObservation.round !== undefined
-                      ? String(nodesObservation.round)
-                      : '-'}
-                  </Descriptions.Item>
-                </Descriptions>
-              )}
             </Space>
           </Spin>
         )}

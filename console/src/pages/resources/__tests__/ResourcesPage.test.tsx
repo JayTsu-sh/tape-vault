@@ -75,9 +75,8 @@ describe('ResourcesPage', () => {
     jest.restoreAllMocks();
   });
 
-  it('renders cluster health cards, physical libraries table, and quick-jump buttons', async () => {
-    global.fetch = jest.fn(async (url: string) => {
-      if (url === '/api/cluster') return jsonResponse(200, clusterPayload);
+  it('renders resource overview cards, physical libraries table, and quick-jump buttons without calling /cluster', async () => {
+    const fetchMock = jest.fn(async (url: string) => {
       if (url === '/api/readyz') return jsonResponse(200, { ready: true, mode: 'fdb-owner-writable' });
       if (url === '/api/admin/libraries') return jsonResponse(200, librariesPayload);
       if (url === '/api/libraries/LIB01/admin/context') {
@@ -97,7 +96,8 @@ describe('ResourcesPage', () => {
         });
       }
       return jsonResponse(404, { error: 'not_found' });
-    }) as unknown as typeof fetch;
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
 
     const user = userEvent.setup();
     render(
@@ -107,13 +107,17 @@ describe('ResourcesPage', () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByText('Leader')).toBeInTheDocument();
-      expect(screen.getByText('10.0.0.10')).toBeInTheDocument();
+      expect(screen.getByText('物理带库统计')).toBeInTheDocument();
+      expect(screen.getByText('驱动器与磁带汇总')).toBeInTheDocument();
       expect(screen.getByText('fdb-owner-writable')).toBeInTheDocument();
       const table = screen.getByRole('table');
       expect(within(table).getByText('LIB01')).toBeInTheDocument();
       expect(within(table).getByText('LIB02')).toBeInTheDocument();
     });
+
+    expect(screen.queryByText('集群角色与共识')).not.toBeInTheDocument();
+    expect(screen.queryByText('高可用 VIP')).not.toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalledWith('/api/cluster', expect.anything());
 
     // Click top quick-jump to Tapes
     const quickJumpCard = screen.getByTestId('quick-jump-actions');
