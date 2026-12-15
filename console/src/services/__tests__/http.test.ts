@@ -1,0 +1,168 @@
+import {
+  ApiError,
+  apiRequest,
+  isNamespaceChangedError,
+  isQueueFullError,
+  isReadOnlyError,
+} from '../http';
+
+function mockFetchResponse(status: number, body: unknown, headers?: Record<string, string>) {
+  const raw = typeof body === 'string' ? body : JSON.stringify(body);
+  return jest.fn().mockResolvedValue({
+    ok: status >= 200 && status < 300,
+    status,
+    statusText: `HTTP ${status}`,
+    headers: new Headers({ 'content-type': 'application/json', ...headers }),
+    text: async () => raw,
+  });
+}
+
+describe('http transport layer', () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    jest.restoreAllMocks();
+  });
+
+  it('prefixes paths with /api and injects namespace and logical library headers', async () => {
+    const fetchMock = mockFetchResponse(200, { items: [], next: null });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const result = await apiRequest<{ items: unknown[]; next: string | null }>(
+      '/libraries/LIB01/admin/pools',
+      {
+        namespace: '11111111-1111-4111-8111-111111111111',
+        logicalLibrary: '22222222-2222-4222-8222-222222222222',
+      },
+    );
+
+    expect(result.data).toEqual({ items: [], next: null });
+    expect(result.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe('/api/libraries/LIB01/admin/pools');
+    expect(init.method).toBe('GET');
+    expect(init.headers['x-tapers-catalog-namespace']).toBe(
+      '11111111-1111-4111-8111-111111111111',
+    );
+    expect(init.headers['x-tapers-logical-library']).toBe(
+      '22222222-2222-4222-8222-222222222222',
+    );
+  });
+
+  it('serializes JSON request bodies as deterministic canonical JSON', async () => {
+    const fetchMock = mockFetchResponse(202, { status: 'queued' });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    await apiRequest('/libraries/LIB01/admin/library/rescan', {
+      method: 'POST',
+      namespace: '11111111-1111-4111-8111-111111111111',
+      body: {
+        version: 1,
+        library: 'LIB01',
+        epoch: 2,
+        namespace: '11111111-1111-4111-8111-111111111111',
+        operation: '550e8400-e29b-41d4-a716-446655440000',
+        change: { kind: 'library-rescan' },
+      },
+    });
+
+    const [, init] = fetchMock.mock.calls[0];
+    expect(init.method).toBe('POST');
+    expect(init.headers['Content-Type']).toBe('application/json');
+    expect(init.body).toBe(
+      '{"change":{"kind":"library-rescan"},"epoch":2,"library":"LIB01","namespace":"11111111-1111-4111-8111-111111111111","operation":"550e8400-e29b-41d4-a716-446655440000","version":1}',
+    );
+  });
+
+  it('normalizes 409 namespace_changed errors and detects them via isNamespaceChangedError', async () => {
+    const payload = {
+      error: 'namespace_changed',
+      detail: '目录命名空间缺失、重复或已改变；请核对原请求',
+      retryable: false,
+    };
+    global.fetch = mockFetchResponse(409, payload) as unknown as typeof fetch;
+
+    let caught: unknown;
+    try {
+      await apiRequest('/libraries/LIB01/admin/pools', {
+        namespace: '11111111-1111-4111-8111-111111111111',
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(ApiError);
+    const apiErr = caught as ApiError;
+    expect(apiErr.status).toBe(409);
+    expect(apiErr.error).toBe('namespace_changed');
+    expect(apiErr.detail).toBe('目录命名空间缺失、重复或已改变；请核对原请求');
+    expect(apiErr.retryable).toBe(false);
+    expect(apiErr.rawBody).toBe(JSON.stringify(payload));
+    expect(isNamespaceChangedError(apiErr)).toBe(true);
+    expect(isReadOnlyError(apiErr)).toBe(false);
+    expect(isQueueFullError(apiErr)).toBe(false);
+  });
+
+  it('recognizes management::header_scope 409 Chinese namespace error as namespace changed', async () => {
+    global.fetch = mockFetchResponse(409, {
+      error: '请求 namespace 缺失、重复或已改变',
+    }) as unknown as typeof fetch;
+
+    let caught: unknown;
+    try {
+      await apiRequest('/libraries/LIB01/admin/requests', { method: 'POST', body: { a: 1 } });
+    } catch (err) {
+      caught = err;
+    }
+    expect(isNamespaceChangedError(caught)).toBe(true);
+  });
+
+  it('recognizes 405 read-only and 429 queue_full errors', async () => {
+    global.fetch = mockFetchResponse(405, {
+      error: 'read_only',
+    }) as unknown as typeof fetch;
+
+    let err405: unknown;
+    try {
+      await apiRequest('/libraries/LIB01/admin/requests', { method: 'POST', body: { a: 1 } });
+    } catch (err) {
+      err405 = err;
+    }
+    expect(isReadOnlyError(err405)).toBe(true);
+    expect((err405 as ApiError).error).toBe('read_only');
+
+    global.fetch = mockFetchResponse(429, {
+      error: 'queue_full',
+      detail: '管理任务队列已满',
+      retryable: true,
+    }) as unknown as typeof fetch;
+
+    let err429: unknown;
+    try {
+      await apiRequest('/libraries/LIB01/admin/requests', { method: 'POST', body: { a: 1 } });
+    } catch (err) {
+      err429 = err;
+    }
+    expect(isQueueFullError(err429)).toBe(true);
+    expect((err429 as ApiError).retryable).toBe(true);
+  });
+
+  it('wraps network failures as ApiError with isNetworkError=true', async () => {
+    global.fetch = jest.fn().mockRejectedValue(new TypeError('Failed to fetch'));
+
+    let caught: unknown;
+    try {
+      await apiRequest('/cluster');
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(ApiError);
+    const apiErr = caught as ApiError;
+    expect(apiErr.status).toBe(0);
+    expect(apiErr.isNetworkError).toBe(true);
+    expect(apiErr.detail).toContain('Failed to fetch');
+  });
+});
