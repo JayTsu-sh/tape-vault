@@ -117,6 +117,7 @@ pub(in crate::managed_catalog::control::management) async fn require_prepare_at(
         if binding.deferred()
             || binding.source_evidence(tr, serial).await?
                 != library_observations::SourceEvidence::Current
+            || binding.waiting_for_home(tr, serial).await?
         {
             return Err(CatalogError::PoolBusy);
         }
@@ -288,14 +289,11 @@ impl ManagedCatalog {
                         if execution.plan.is_direct_drive_export() {
                             return Ok(false);
                         }
-                        if let Some(binding) =
-                            shared_ie::drive_return_binding_at(&tr, serial, &request).await?
-                        {
+                        let binding =
+                            shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
+                        if let Some(binding) = &binding {
                             binding.require_drive(claim)?;
-                            if generation != Some(binding.generation())
-                                || (execution.phase == MovePhase::Prepared
-                                    && binding.queue_expired())
-                            {
+                            if generation != Some(binding.generation()) {
                                 return Ok(false);
                             }
                         }
@@ -335,6 +333,26 @@ impl ManagedCatalog {
                                 record.claim == claim && record.phase == loaded_phase(volume)
                             })
                             .ok_or(CatalogError::OwnerFenced)?;
+                        if let Some(binding) = binding {
+                            if binding.queue_expired() {
+                                return Ok(false);
+                            }
+                            if execution.unload_check_command() != Some(command) {
+                                execution.unload_check = Some(plan::UnloadCheck {
+                                    command,
+                                    verified_by: None,
+                                });
+                                save(&tr, &request, &mut task, &execution).await?;
+                                return Ok(false);
+                            }
+                            let Some(changer) =
+                                execution.unload_check.and_then(|check| check.verified_by)
+                            else {
+                                return Ok(false);
+                            };
+                            rescan::require_changer_inflight_at(&tr, ns, serial, changer).await?;
+                            execution.unload_check = None;
+                        }
                         let writer_epoch = writer_epoch(&tr, ns, drive, claim, volume).await?;
                         if let Some(volume) = volume.filter(|_| writer_epoch.is_some()) {
                             volume_write_binding::require_settled_eviction(
@@ -554,6 +572,57 @@ impl ManagedCatalog {
         Ok(shared_ie::drive_return_binding_at(&tr, serial, &request)
             .await?
             .map(|binding| binding.address()))
+    }
+
+    // Serialize missing changer evidence against the drive's UNLOAD
+    // intent. Never change a checkpoint that has already advanced.
+    pub(crate) async fn record_unload_check(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        request: &ManagementRequest,
+        observed_command: Option<Uuid>,
+        reason: Option<&'static str>,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = MoveAuthority::Changer(claim)
+                            .require(&tr, serial, route)
+                            .await?;
+                        let mut task = require_gate(&tr, ns, serial, request).await?;
+                        if task["owner_epoch"] != claim.round
+                            || shared_ie::drive_return_binding_at(&tr, serial, request)
+                                .await?
+                                .is_none()
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        let mut execution =
+                            MoveExecution::parse(task["execution"].clone(), request)?;
+                        if execution.phase != MovePhase::Prepared {
+                            return Ok(());
+                        }
+                        let before = execution.unload_check;
+                        if let Some(check) = &mut execution.unload_check {
+                            check.verified_by = (reason.is_none()
+                                && Some(check.command) == observed_command)
+                                .then_some(claim);
+                        }
+                        if before != execution.unload_check || execution.error.as_deref() != reason
+                        {
+                            execution.error = reason.map(str::to_owned);
+                            save(&tr, request, &mut task, &execution).await?;
+                        }
+                        Ok(())
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
     }
 
     pub(crate) async fn bound_drive_can_unload(

@@ -343,14 +343,19 @@ fn device_at_destination(
     let source = snapshot.at(element(plan, "source"))?;
     let target = snapshot.at(element(plan, "destination"))?;
     let matched = if task.operation_kind() == "media-unassign" {
-        target.element_type == ElementType::Storage && target.address == element(plan, "home")
+        target.element_type == ElementType::Storage
+            && target.address == element(plan, "home")
+            && (source.address == target.address
+                || source
+                    .drive_serial()
+                    .is_some_and(|id| Some(id) == plan["drive_serial"].as_str()))
     } else {
         target.element_type == ElementType::DataTransfer
             && target.drive_serial() == plan["drive_serial"].as_str()
             && (target.address == source.address || target.source_address == Some(source.address))
     };
     Ok(matched
-        && (target.address == source.address || !source.full)
+        && (target.address == source.address || Snapshot::confirmed_empty(source))
         && target.full
         && target.volume_tag.as_deref() == task.barcode()
         && Snapshot::enabled(target, false).is_ok())

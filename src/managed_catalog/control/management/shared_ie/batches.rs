@@ -1095,6 +1095,18 @@ fn project_drive_return(item: &mut Value, task: &Value) {
             BatchItemState::Dispatching
         }
         Some("running")
+            if task["execution"]["phase"] == "prepared"
+                && matches!(
+                    task["execution"]["error"].as_str(),
+                    Some(
+                        "source_unavailable" | "storage_unavailable" | "authorization_unavailable"
+                    )
+                ) =>
+        {
+            item["reason"] = task["execution"]["error"].clone();
+            BatchItemState::Dispatching
+        }
+        Some("running")
             if matches!(
                 task["execution"]["error"].as_str(),
                 Some("authorization_revoked" | "move_not_issued")

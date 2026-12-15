@@ -395,15 +395,17 @@ fn eviction_at_drive(snapshot: &Snapshot, plan: &TapeImportEvictionPlan) -> Resu
 fn import_at_drive(snapshot: &Snapshot, barcode: &str, plan: &TapeImportLoadPlan) -> Result<bool> {
     let target = snapshot.at(plan.destination)?;
     let source = snapshot.at(plan.source)?;
-    Ok((plan.source == plan.destination || !source.full)
-        && target.full
-        && target.element_type == ElementType::DataTransfer
-        && target.volume_tag.as_deref() == Some(barcode)
-        && target.drive_serial() == Some(&plan.drive_serial)
-        && plan
-            .home
-            .is_none_or(|home| target.source_address == Some(home))
-        && Snapshot::enabled(target, false).is_ok())
+    Ok(
+        (plan.source == plan.destination || Snapshot::confirmed_empty(source))
+            && target.full
+            && target.element_type == ElementType::DataTransfer
+            && target.volume_tag.as_deref() == Some(barcode)
+            && target.drive_serial() == Some(&plan.drive_serial)
+            && plan
+                .home
+                .is_none_or(|home| target.source_address == Some(home))
+            && Snapshot::enabled(target, false).is_ok(),
+    )
 }
 
 fn import_at_source(snapshot: &Snapshot, barcode: &str, plan: &TapeImportLoadPlan) -> Result<bool> {

@@ -186,6 +186,8 @@ impl SimQuirks {
 
 #[derive(Debug)]
 struct LibState {
+    #[cfg(all(test, feature = "fdb"))]
+    inventory_fault: Option<InventoryFault>,
     change_scope: [u8; 16],
     change_revision: Option<u64>,
     changer_pr: Option<PrState>,
@@ -414,7 +416,22 @@ fn lock(m: &Mutex<LibState>) -> MutexGuard<'_, LibState> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(all(test, feature = "fdb"))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum InventoryFault {
+    DisabledStorage(u16),
+    UnreadableTag(u16),
+    ExceptionalEmptyDrive(u16),
+    MissingDriveIdentity,
+    MissingChangerGeneration,
+}
+
 impl SimLibrary {
+    #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn set_inventory_fault(&self, fault: Option<InventoryFault>) {
+        lock(&self.state).inventory_fault = fault;
+    }
+
     #[cfg(all(test, feature = "fdb"))]
     pub(crate) fn managed_station_locked(&self) -> bool {
         lock(&self.state).ie_lock_operation.is_some()
@@ -554,6 +571,8 @@ impl SimLibrary {
                 fail_lock_status: false,
                 #[cfg(all(test, feature = "fdb"))]
                 fail_mount_sample: false,
+                #[cfg(all(test, feature = "fdb"))]
+                inventory_fault: None,
                 #[cfg(all(test, feature = "fdb"))]
                 drive_identity_reads_until_miss: std::cell::Cell::new(0),
                 #[cfg(all(test, feature = "fdb"))]
@@ -1147,6 +1166,12 @@ impl ScsiTransport for SimTransport {
             return None;
         }
         let state = lock(&self.lib);
+        #[cfg(all(test, feature = "fdb"))]
+        if matches!(self.target, Target::Changer)
+            && state.inventory_fault == Some(InventoryFault::MissingChangerGeneration)
+        {
+            return None;
+        }
         let Some(ElemRef::Drive(slot)) = state.resolve(address) else {
             return None;
         };
@@ -1164,6 +1189,12 @@ impl ScsiTransport for SimTransport {
 
     fn element_media_identity(&self, address: u16) -> Option<uuid::Uuid> {
         let state = lock(&self.lib);
+        #[cfg(all(test, feature = "fdb"))]
+        if matches!(self.target, Target::Drive(_))
+            && state.inventory_fault == Some(InventoryFault::MissingDriveIdentity)
+        {
+            return None;
+        }
         if let Target::Drive(own) = self.target
             && !matches!(state.resolve(address), Some(ElemRef::Drive(slot)) if slot == own)
         {
@@ -1723,6 +1754,14 @@ fn read_element_status(st: &LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
                 d[9] |= 0x80;
                 d[10..12].copy_from_slice(&home.to_be_bytes());
             }
+            #[cfg(all(test, feature = "fdb"))]
+            if st.inventory_fault == Some(InventoryFault::DisabledStorage(*addr)) {
+                d[9] |= 0x08;
+            } else if bc.is_none()
+                && st.inventory_fault == Some(InventoryFault::ExceptionalEmptyDrive(*addr))
+            {
+                d[2] |= 0x04;
+            }
             if voltag {
                 let mut tag = [b' '; 36];
                 tag[32..].fill(0);
@@ -1730,6 +1769,10 @@ fn read_element_status(st: &LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
                     let n = b.len().min(32);
                     tag[..n].copy_from_slice(&b.as_bytes()[..n]);
                 } else {
+                    tag[..32].fill(0);
+                }
+                #[cfg(all(test, feature = "fdb"))]
+                if st.inventory_fault == Some(InventoryFault::UnreadableTag(*addr)) {
                     tag[..32].fill(0);
                 }
                 d[12..48].copy_from_slice(&tag);

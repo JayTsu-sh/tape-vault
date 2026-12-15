@@ -44,6 +44,17 @@ impl Snapshot {
         }
         Ok(source)
     }
+    pub(in crate::daemon) fn confirmed_empty(row: &ElementStatus) -> bool {
+        !row.full && !row.exception && !row.disabled
+    }
+
+    pub(in crate::daemon) fn storage_unavailable(&self, address: u16) -> bool {
+        self.at(address).is_ok_and(|row| {
+            row.element_type == ElementType::Storage
+                && (row.full || Self::enabled(row, true).is_err())
+        })
+    }
+
     pub(in crate::daemon) fn drive_mount_ended(&self, address: u16, barcode: &str) -> bool {
         self.at(address).is_ok_and(|source| {
             source.element_type == ElementType::DataTransfer
@@ -220,9 +231,11 @@ impl Snapshot {
             if actual.operator_inserted == Some(true) {
                 return Err(refused("原目标 I/E 槽内有人工放入的介质，须核对原交接"));
             }
-            if plan.source.address != plan.destination.address && self.at(plan.source.address)?.full
-            {
-                return Err(refused("目标已有原条码但原源位置被占用，需核对"));
+            if plan.source.address != plan.destination.address {
+                let source = self.at(plan.source.address)?;
+                if Self::location(source)? != plan.source || !Self::confirmed_empty(source) {
+                    return Err(refused("目标已有原条码但无法确认原源位置为空，需核对"));
+                }
             }
             return Ok(true);
         }
@@ -271,6 +284,46 @@ mod tests {
         assert!(!ended(&snapshot));
         snapshot.rows[slot].volume_tag = Some("OTHER1L8".into());
         assert!(ended(&snapshot));
+    }
+
+    #[test]
+    fn drive_arrival_requires_a_trustworthy_empty_source() {
+        let library = SimLibrary::new(1, 2, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("TEST01L8", 1 << 20), 0)
+            .unwrap();
+        let device = library.changer();
+        let mut changer = MediumChanger::new(&device);
+        let map = changer.load_address_map().unwrap().clone();
+        let mut snapshot = Snapshot {
+            element_placements: None,
+            map,
+            rows: changer.read_all_status().unwrap(),
+            observation: Value::Null,
+        };
+        let slot = snapshot
+            .rows
+            .iter()
+            .position(|e| e.address == snapshot.map.dt_start)
+            .unwrap();
+        let plan = MovePlan {
+            version: 1,
+            barcode: "TEST01L8".into(),
+            captured_at: crate::ltfs::label::ltfs_time_now(),
+            map: snapshot.map.clone(),
+            source: Snapshot::location(&snapshot.rows[slot]).unwrap(),
+            destination: Snapshot::location(snapshot.barcode("TEST01L8").unwrap()).unwrap(),
+            home_address: Some(snapshot.map.storage_start),
+        };
+        for (exception, disabled) in [(true, false), (false, true)] {
+            snapshot.rows[slot].exception = exception;
+            snapshot.rows[slot].disabled = disabled;
+            assert!(snapshot.reconcile(&plan).is_err());
+        }
+        snapshot.rows[slot].disabled = false;
+        assert!(snapshot.reconcile(&plan).unwrap());
+        snapshot.rows[slot].drive_id = Some("OTHERDRV01".into());
+        assert!(snapshot.reconcile(&plan).is_err());
     }
 
     #[test]

@@ -346,6 +346,28 @@ pub(super) async fn require_tape_policy_change_at(
     Ok(())
 }
 
+// Destination identity alone cannot attest an empty drive. Check the
+// original descriptor in this same inventory before publishing any writes.
+fn require_empty_drive_source(source: &MoveLocation, inventory: &Value) -> Result<()> {
+    if source.kind != MoveLocationKind::Drive {
+        return Ok(());
+    }
+    let unavailable = inventory["unavailable_drives"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|address| *address == source.address));
+    let empty = inventory["drives"].as_array().is_some_and(|drives| {
+        drives.iter().any(|drive| {
+            drive["address"] == source.address
+                && drive["serial"].as_str() == source.drive_serial.as_deref()
+                && drive["barcode"].is_null()
+        })
+    });
+    if unavailable || !empty {
+        return Err(CatalogError::Invalid("归槽库存无法确认原驱动器为空"));
+    }
+    Ok(())
+}
+
 async fn require_move_scope(
     tr: &Transaction,
     ns: Uuid,
@@ -1030,7 +1052,7 @@ impl ManagedCatalog {
                 }
                 task["status"] = json!("running");
                 task["owner_epoch"] = json!(owner);
-                save(&tr, request, &mut task, &MoveExecution { version:1, plan:plan.clone(), phase:MovePhase::Prepared, error:None, command:None, unissued_move:None, unload:None }).await?;
+                save(&tr, request, &mut task, &MoveExecution { version:1, plan:plan.clone(), phase:MovePhase::Prepared, error:None, command:None, unissued_move:None, unload:None, unload_check:None }).await?;
                 tr.set(&native_device::library_gate(ns, serial), &encode(&json!({"version":1,"epoch":request.epoch(),"operation":request.operation().to_string(),"fingerprint":request.fingerprint()})));
                 Ok(task)
             }.await;
@@ -1341,6 +1363,7 @@ impl ManagedCatalog {
                                 library_observations::validate_element_placements(
                                     serial, claim, value, placements,
                                 )?;
+                                require_empty_drive_source(&execution.plan.source, value)?;
                                 let result = library_observations::commit_changer_inventory_at(
                                     &tr, ns, serial, claim, value,
                                 )

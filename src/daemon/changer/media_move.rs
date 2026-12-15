@@ -22,6 +22,51 @@ struct MoveCompletion {
     arrival: Option<Uuid>,
 }
 
+#[derive(PartialEq)]
+enum DriveReadiness {
+    Changed,
+    Waiting(&'static str),
+    Ready,
+}
+
+// A definite mount conflict takes precedence over another missing proof.
+// None means there is no complete inventory. Never publish partial rows.
+fn drive_readiness(
+    device: &dyn ScsiTransport,
+    snapshot: Option<&Snapshot>,
+    plan: &crate::managed_catalog::MovePlan,
+    expected_generation: crate::scsi::transport::DriveMountGeneration,
+    expected_identity: Uuid,
+) -> DriveReadiness {
+    let address = plan.source.address;
+    let generation = device.drive_mount_generation(address);
+    let identity = device.element_media_identity(address);
+    if generation.is_some_and(|g| g != expected_generation)
+        || identity.is_some_and(|id| id != expected_identity)
+        || snapshot
+            .is_some_and(|s| s.map != plan.map || s.drive_mount_ended(address, &plan.barcode))
+    {
+        return DriveReadiness::Changed;
+    }
+    let Some(snapshot) = snapshot else {
+        return DriveReadiness::Waiting("source_unavailable");
+    };
+    if generation.is_none()
+        || identity.is_none()
+        || !snapshot.at(address).is_ok_and(|row| {
+            !row.disabled
+                && !row.exception
+                && row.drive_serial() == plan.source.drive_serial.as_deref()
+        })
+    {
+        return DriveReadiness::Waiting("source_unavailable");
+    }
+    if snapshot.storage_unavailable(plan.destination.address) {
+        return DriveReadiness::Waiting("storage_unavailable");
+    }
+    DriveReadiness::Ready
+}
+
 impl Worker {
     pub(super) async fn poll_move(&self, active: &mut Active, permit: &Permission) -> Result<bool> {
         let control = &self.control;
@@ -83,7 +128,161 @@ impl Worker {
         };
         let request = &job.request;
         let operation = request.operation();
-        let snapshot = self.capture_inventory(active, permit)?;
+        let before_unload = job.drive_return.as_ref().filter(|_| {
+            job.execution
+                .as_ref()
+                .is_none_or(|execution| execution.phase == MovePhase::Prepared)
+        });
+        // Revoke any unconsumed grant before sampling again. The drive's
+        // transaction must either have advanced the phase or see no grant,
+        // even if this round fails during capture or authorization.
+        if job
+            .execution
+            .as_ref()
+            .is_some_and(|e| e.unload_verified_by(claim))
+        {
+            reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+            catalog
+                .record_unload_check(serial, route, claim, request, None, None)
+                .await
+                .map_err(super::catalog)?;
+        }
+        // Ownership errors must reach the actor before adoption or expiry.
+        let snapshot = match self.capture_inventory(active, permit) {
+            Ok(snapshot) => Some(snapshot),
+            Err(error) if reservation::ownership_lost(&error) => return Err(error),
+            Err(error) if before_unload.is_some() && job.execution.is_some() => {
+                // Even unrelated strict inventory failures must not strand
+                // a never-issued Prepared task beyond its deadline.
+                reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+                log::warn!("驱动器归槽 {operation} 缺少完整盘点，保留原计划：{error}");
+                None
+            }
+            Err(crate::error::TapeError::UnreadableDriveBarcode { addresses })
+                if before_unload.is_some_and(|b| addresses.contains(&b.address())) =>
+            {
+                reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(binding) = before_unload {
+            let plan = binding.plan();
+            let prepared = job.execution.as_ref();
+            if prepared.is_some() {
+                catalog
+                    .prepare_changer_move(serial, route, claim, request, plan)
+                    .await
+                    .map_err(super::catalog)?;
+                if catalog
+                    .reject_obsolete_prepared_move(serial, route, claim, request)
+                    .await
+                    .map_err(super::catalog)?
+                {
+                    return Ok(true);
+                }
+            }
+            let defer = async |reason| {
+                catalog
+                    .defer_drive_return(serial, route, claim, request, reason)
+                    .await
+                    .map_err(super::catalog)?;
+                Ok(false)
+            };
+            let authorized = if binding.queue_expired() {
+                if prepared.is_none() {
+                    return Ok(false);
+                }
+                false
+            } else {
+                match self
+                    .authorize_drive_return(binding.domain, binding.principal, &binding.scope)
+                    .await
+                {
+                    Ok(allowed) => allowed,
+                    Err(error) if prepared.is_none() => {
+                        log::warn!("驱动器归槽 {operation} 授权暂不可用，保留原排队顺序：{error}");
+                        return defer("authorization_unavailable").await;
+                    }
+                    Err(error) => {
+                        catalog
+                            .record_unload_check(
+                                serial,
+                                route,
+                                claim,
+                                request,
+                                None,
+                                Some("authorization_unavailable"),
+                            )
+                            .await
+                            .map_err(super::catalog)?;
+                        return Err(error);
+                    }
+                }
+            };
+            let readiness = drive_readiness(
+                &active.device,
+                snapshot.as_ref(),
+                plan,
+                binding.generation(),
+                binding.media_identity(),
+            );
+            reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+            if let Some(execution) = prepared {
+                if !authorized
+                    || readiness == DriveReadiness::Changed
+                    || !catalog
+                        .bound_drive_can_unload(serial, route, request, plan)
+                        .await
+                        .map_err(super::catalog)?
+                {
+                    catalog
+                        .reject_bound_drive_before_unload(
+                            serial,
+                            route,
+                            claim,
+                            request,
+                            "原驱动器装载或 MOVE 授权已经失效",
+                        )
+                        .await
+                        .map_err(super::catalog)?;
+                } else {
+                    let wait = match readiness {
+                        DriveReadiness::Waiting(reason) => Some(reason),
+                        _ => None,
+                    };
+                    catalog
+                        .record_unload_check(
+                            serial,
+                            route,
+                            claim,
+                            request,
+                            execution.unload_check_command(),
+                            wait,
+                        )
+                        .await
+                        .map_err(super::catalog)?;
+                }
+                return Ok(true);
+            }
+            if !authorized {
+                self.note_move_failure(active, request, false, unavailable("MOVE 授权已经失效"))
+                    .await?;
+                return Ok(true);
+            }
+            match readiness {
+                DriveReadiness::Changed => {
+                    catalog
+                        .end_queued_drive_mount(serial, route, claim, request)
+                        .await
+                        .map_err(super::catalog)?;
+                    return Ok(true);
+                }
+                DriveReadiness::Waiting(reason) => return defer(reason).await,
+                DriveReadiness::Ready => {}
+            }
+        }
+        let snapshot = snapshot.expect("unreadable drive deferred before planning");
         let plan = if let Some(execution) = &job.execution {
             execution.plan.clone()
         } else if let Some(binding) = &job.drive_return {
@@ -103,65 +302,13 @@ impl Worker {
                 }
             }
         };
-        if let Some(binding) = &job.drive_return
+        if job.drive_return.is_some()
             && job.execution.is_none()
+            && let Err(error) = snapshot.reconcile(&plan)
         {
-            if binding.queue_expired() {
-                return Ok(false);
-            }
-            let defer = async |reason| {
-                catalog
-                    .defer_drive_return(serial, route, claim, request, reason)
-                    .await
-                    .map_err(super::catalog)?;
-                Ok(false)
-            };
-            let authorized = match self
-                .authorize_drive_return(binding.domain, binding.principal, &binding.scope)
-                .await
-            {
-                Ok(allowed) => allowed,
-                Err(error) => {
-                    log::warn!("驱动器归槽 {operation} 授权暂不可用，保留原排队顺序：{error}");
-                    return defer("authorization_unavailable").await;
-                }
-            };
-            if !authorized {
-                self.note_move_failure(active, request, false, unavailable("MOVE 授权已经失效"))
-                    .await?;
-                return Ok(true);
-            }
-            let generation = active.device.drive_mount_generation(binding.address());
-            let identity = active.device.element_media_identity(binding.address());
-            if generation.is_some_and(|g| g != binding.generation())
-                || identity.is_some_and(|id| id != binding.media_identity())
-                || (snapshot.map == plan.map
-                    && snapshot.drive_mount_ended(binding.address(), &plan.barcode))
-            {
-                reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
-                catalog
-                    .end_queued_drive_mount(serial, route, claim, request)
-                    .await
-                    .map_err(super::catalog)?;
-                return Ok(true);
-            }
-            if snapshot.map == plan.map
-                && snapshot.at(binding.address()).is_ok_and(|source| {
-                    source.disabled || source.exception || source.volume_tag.is_none()
-                })
-            {
-                return defer("source_unavailable").await;
-            }
-            // A successful arrival is already covered by the unique barcode
-            // at a different address above. No gate has been acquired yet.
-            if let Err(error) = snapshot.reconcile(&plan) {
-                self.note_move_failure(active, request, false, error)
-                    .await?;
-                return Ok(true);
-            }
-            if generation.is_none() || identity.is_none() {
-                return defer("source_unavailable").await;
-            }
+            self.note_move_failure(active, request, false, error)
+                .await?;
+            return Ok(true);
         }
         match catalog
             .prepare_changer_move(serial, route, claim, request, &plan)
@@ -190,36 +337,6 @@ impl Worker {
                 .map_err(super::catalog)?
         {
             active.moves.command = None;
-            return Ok(true);
-        }
-        if let Some(binding) = &job.drive_return
-            && let Some(execution) = &job.execution
-            && execution.phase == MovePhase::Prepared
-            && (binding.queue_expired()
-                || !self
-                    .authorize_drive_return(binding.domain, binding.principal, &binding.scope)
-                    .await?
-                || active.device.drive_mount_generation(binding.address())
-                    != Some(binding.generation())
-                || active
-                    .device
-                    .element_media_identity(binding.address())
-                    .is_some_and(|id| id != binding.media_identity())
-                || !catalog
-                    .bound_drive_can_unload(serial, route, request, &plan)
-                    .await
-                    .map_err(super::catalog)?)
-            && catalog
-                .reject_bound_drive_before_unload(
-                    serial,
-                    route,
-                    claim,
-                    request,
-                    "原驱动器装载或 MOVE 授权已经失效",
-                )
-                .await
-                .map_err(super::catalog)?
-        {
             return Ok(true);
         }
         if plan.is_direct_drive_export() {

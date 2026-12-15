@@ -122,6 +122,9 @@ impl Worker {
         if work.phase == MovePhase::Prepared
             && let Some(binding) = &work.drive_return
         {
+            // A failed drive-side recheck discards the local nomination.
+            // Recovery will require a fresh command and changer check.
+            active.move_command = None;
             let Some(config) = &self.shared_ie else {
                 return Ok(true);
             };
@@ -175,7 +178,11 @@ impl Worker {
                 .await
                 .map_err(catalog)?
         {
-            active.move_command = None;
+            // Keep the proposed command while the changer verifies this
+            // exact request. A new owner must propose its own command.
+            if work.phase != MovePhase::Prepared || work.drive_return.is_none() {
+                active.move_command = None;
+            }
             return Ok(true);
         }
 

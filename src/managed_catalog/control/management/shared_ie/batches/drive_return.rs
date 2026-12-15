@@ -219,6 +219,16 @@ impl DriveReturnBinding {
         self.path.source_evidence(tr, serial).await
     }
 
+    pub(in crate::managed_catalog::control::management) async fn waiting_for_home(
+        &self,
+        tr: &Transaction,
+        serial: &str,
+    ) -> Result<bool> {
+        self.path
+            .waiting_for_home(tr, self.path.namespace, serial)
+            .await
+    }
+
     pub(super) async fn wait_reason(
         &self,
         tr: &Transaction,
@@ -247,6 +257,9 @@ impl DriveReturnBinding {
         }
         if self.source_evidence(tr, serial).await? == SourceEvidence::Missing {
             return Ok(Some("source_unavailable".into()));
+        }
+        if self.waiting_for_home(tr, serial).await? {
+            return Ok(Some("storage_unavailable".into()));
         }
         let child = self.path.request(serial, self.epoch, operation)?;
         Ok(self
@@ -673,6 +686,19 @@ pub(super) async fn cancel(
 }
 
 impl ManagedCatalog {
+    #[cfg(test)]
+    pub(crate) async fn expire_prepared_drive_fixture(&self, serial: &str, operation: Uuid) {
+        let tr = self.db.create_trx().unwrap();
+        let key = binding_key(serial, operation);
+        let mut binding = read::<DriveReturnBinding>(&tr, &key)
+            .await
+            .unwrap()
+            .unwrap();
+        binding.queue_deadline = 1;
+        write(&tr, &key, &binding).unwrap();
+        tr.commit().await.unwrap();
+    }
+
     #[cfg(test)]
     pub(crate) async fn queued_drive_fixture(&self, ns: Uuid, serial: &str) -> bool {
         let tr = self.db.create_trx().unwrap();

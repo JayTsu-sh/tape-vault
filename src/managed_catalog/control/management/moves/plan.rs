@@ -54,6 +54,15 @@ pub(super) struct DriveUnload {
     pub(super) generation: Option<crate::scsi::transport::DriveMountGeneration>,
 }
 
+// The drive nominates a command only after checking its own mount.
+// The changer must observe this nomination before confirming the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UnloadCheck {
+    pub(super) command: Uuid,
+    pub(super) verified_by: Option<DeviceClaim>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MoveExecution {
@@ -67,6 +76,8 @@ pub struct MoveExecution {
     pub(super) unissued_move: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) unload: Option<DriveUnload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) unload_check: Option<UnloadCheck>,
 }
 fn contains(start: u16, count: u16, address: u16) -> bool {
     (u32::from(start)..u32::from(start) + u32::from(count)).contains(&u32::from(address))
@@ -175,6 +186,15 @@ impl MovePlan {
     }
 }
 impl MoveExecution {
+    pub(crate) fn unload_verified_by(&self, claim: DeviceClaim) -> bool {
+        self.unload_check
+            .is_some_and(|check| check.verified_by == Some(claim))
+    }
+
+    pub(crate) fn unload_check_command(&self) -> Option<Uuid> {
+        self.unload_check.map(|check| check.command)
+    }
+
     pub(crate) fn unloaded_generation(
         &self,
     ) -> Option<crate::scsi::transport::DriveMountGeneration> {
@@ -218,6 +238,15 @@ impl MoveExecution {
             }
         }
         if execution.version != 1
+            || execution.unload_check.is_some_and(|check| {
+                execution.phase != MovePhase::Prepared
+                    || execution.plan.source.kind != MoveLocationKind::Drive
+                    || execution.plan.destination.kind != MoveLocationKind::Storage
+                    || check.command.is_nil()
+                    || check
+                        .verified_by
+                        .is_some_and(|owner| owner.validate().is_err() || execution.error.is_some())
+            })
             || execution.unissued_move.is_some_and(|id| {
                 id.is_nil()
                     || execution.phase != MovePhase::Unloading

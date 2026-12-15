@@ -470,6 +470,20 @@ fn inventory_for_drives<'a>(
     };
     let mut barcodes = std::collections::BTreeSet::new();
     let mut addresses = std::collections::BTreeSet::new();
+    if strict {
+        let addresses: Vec<_> = elems
+            .iter()
+            .filter(|e| {
+                e.element_type == ElementType::DataTransfer
+                    && e.full
+                    && e.volume_tag.as_deref().is_none_or(|s| s.trim().is_empty())
+            })
+            .map(|e| e.address)
+            .collect();
+        if !addresses.is_empty() {
+            return Err(TapeError::UnreadableDriveBarcode { addresses });
+        }
+    }
     for e in elems {
         if strict
             && (!addresses.insert(e.address)
@@ -534,6 +548,27 @@ fn inventory_for_drives<'a>(
 #[cfg(test)]
 mod read_error_tests {
     use super::*;
+
+    #[test]
+    fn strict_inventory_reports_every_missing_drive_barcode() {
+        let library = crate::scsi::sim::SimLibrary::new(2, 1, 1);
+        let device = library.changer();
+        let mut changer = crate::changer::commands::MediumChanger::new(&device);
+        let first = changer.load_address_map().unwrap().dt_start;
+        let mut rows = changer.read_all_status().unwrap();
+        for row in rows
+            .iter_mut()
+            .filter(|row| row.element_type == ElementType::DataTransfer)
+        {
+            row.full = true;
+            row.volume_tag = None;
+        }
+        let drives = ["SIMDRV0000", "SIMDRV0001"];
+        assert!(
+            matches!(inventory_for_drives(drives.into_iter().enumerate(),&rows,true),
+            Err(TapeError::UnreadableDriveBarcode {addresses}) if addresses == [first, first+1])
+        );
+    }
 
     #[test]
     fn ownership_errors_are_distinct_from_medium_errors() {
