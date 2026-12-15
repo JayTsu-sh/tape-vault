@@ -135,6 +135,18 @@ function buildUrl(path: string): string {
   return `${API_PREFIX}${normalized}`;
 }
 
+function summarizeHtmlError(status: number, statusText: string, rawBody: string): string {
+  const statusLabel = statusText ? `HTTP ${status} ${statusText}` : `HTTP ${status}`;
+  if (status === 502 || status === 503 || status === 504) {
+    return `后端 ltfsd 服务不可达（${statusLabel}），请检查 ltfsd 是否已启动及 LTFSD_UPSTREAM 上游配置`;
+  }
+  const titleMatch = rawBody.match(/<title[^>]*>([^<]+)<\/title>/i);
+  if (titleMatch && titleMatch[1].trim()) {
+    return titleMatch[1].trim();
+  }
+  return statusLabel;
+}
+
 function parseErrorPayload(
   status: number,
   statusText: string,
@@ -161,13 +173,15 @@ function parseErrorPayload(
         });
       }
     } catch {
-      // Fall through to raw text error
+      // Fall through to raw text / HTML error
     }
   }
+  const trimmed = rawBody.trimStart();
+  const isHtml = trimmed.startsWith('<') && /<(?:!doctype|html|head|body|h1)\b/i.test(trimmed);
   return new ApiError({
     status,
     error: statusText || `HTTP ${status}`,
-    detail: rawBody || undefined,
+    detail: isHtml ? summarizeHtmlError(status, statusText, rawBody) : rawBody || undefined,
     rawBody,
     path,
   });

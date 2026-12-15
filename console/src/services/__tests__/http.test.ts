@@ -229,4 +229,22 @@ describe('http transport layer', () => {
     expect(formatApiError(epochErr)).toBe('管理请求代次已改变：expected epoch 5, got 4');
     expect(formatApiError(new Error('plain failure'))).toBe('plain failure');
   });
+
+  it('summarizes Nginx HTML 502 Bad Gateway pages cleanly without exposing raw HTML', async () => {
+    const nginxHtml =
+      '<html><head><title>502 Bad Gateway</title></head><body><center><h1>502 Bad Gateway</h1></center></body></html>';
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: false,
+      status: 502,
+      statusText: 'Bad Gateway',
+      text: async () => nginxHtml,
+    });
+
+    await expect(apiRequest('/readyz')).rejects.toMatchObject({
+      status: 502,
+      error: 'Bad Gateway',
+      detail: expect.stringContaining('后端 ltfsd 服务不可达（HTTP 502 Bad Gateway）'),
+      rawBody: nginxHtml,
+    });
+  });
 });
