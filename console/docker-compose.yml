@@ -1,0 +1,12 @@
+services:
+  tape-vault-console:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tape-vault-console:latest
+    container_name: tape-vault-console
+    restart: unless-stopped
+    ports:
+      - "${CONSOLE_PORT:-8082}:80"
+    environment:
+      LTFSD_UPSTREAM: "${LTFSD_UPSTREAM:-127.0.0.1:7400}"
