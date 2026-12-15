@@ -1,0 +1,234 @@
+import React from 'react';
+import { act, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import {
+  TASK_POLL_INTERVAL_MS,
+  TaskTrackerProvider,
+  useTaskTracker,
+} from '../TaskTrackerContext';
+import { buildManagementRequest } from '@/services/tasksApi';
+import type { ManagementTask } from '@/services/tasksApi';
+
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.has(key) ? store.get(key)! : null;
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, value);
+    },
+  };
+}
+
+function jsonResponse(status: number, body: unknown) {
+  const raw = JSON.stringify(body);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    statusText: `HTTP ${status}`,
+    headers: new Headers({ 'content-type': 'application/json' }),
+    text: async () => raw,
+  };
+}
+
+const NS = '11111111-1111-4111-8111-111111111111';
+const OP = '33333333-3333-4333-8333-333333333333';
+
+function makeTask(status: ManagementTask['status']): ManagementTask {
+  return {
+    version: 1,
+    library_serial: 'LIB01',
+    namespace: NS,
+    operation: OP,
+    epoch: 2,
+    request: buildManagementRequest({
+      library: 'LIB01',
+      namespace: NS,
+      epoch: 2,
+      operation: OP,
+      change: { kind: 'library-rescan' },
+    }),
+    fingerprint: 'f'.repeat(64),
+    status,
+    created_at_millis: 1700000000000,
+    completed_at_millis: status === 'succeeded' || status === 'failed' || status === 'cancelled' ? 1700000009000 : null,
+    owner_epoch: status === 'queued' ? 0 : 1,
+    result: status === 'succeeded' ? { ok: true } : null,
+  };
+}
+
+const Harness: React.FC = () => {
+  const { activeCount, trackedTasks, pendingIntents, submitManagedMutation, retryIntent } =
+    useTaskTracker();
+
+  const submitRescan = () => {
+    const req = buildManagementRequest({
+      library: 'LIB01',
+      namespace: NS,
+      epoch: 2,
+      operation: OP,
+      change: { kind: 'library-rescan' },
+    });
+    void submitManagedMutation({
+      operation: OP,
+      librarySerial: 'LIB01',
+      namespace: NS,
+      epoch: 2,
+      kind: 'library-rescan',
+      summary: '重新扫描 LIB01',
+      method: 'POST',
+      path: '/libraries/LIB01/admin/library/rescan',
+      body: req,
+    });
+  };
+
+  return (
+    <div>
+      <button type="button" onClick={submitRescan}>
+        submit-rescan
+      </button>
+      {pendingIntents.map((intent) => (
+        <button
+          key={intent.operation}
+          type="button"
+          onClick={() => void retryIntent(intent)}
+        >
+          retry-{intent.operation}
+        </button>
+      ))}
+      <div data-testid="active-count">{activeCount}</div>
+      <div data-testid="pending-count">{pendingIntents.length}</div>
+      <div data-testid="task-status">{trackedTasks[0]?.status ?? 'none'}</div>
+    </div>
+  );
+};
+
+describe('TaskTrackerContext', () => {
+  const originalFetch = global.fetch;
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    global.fetch = originalFetch;
+    jest.restoreAllMocks();
+  });
+
+  it('polls active tasks every 3 seconds and stops polling automatically after reaching terminal state', async () => {
+    const storage = createMemoryStorage();
+    let pollCount = 0;
+
+    global.fetch = jest.fn(async (url: string) => {
+      if (url.endsWith('/library/rescan')) {
+        return jsonResponse(202, makeTask('queued'));
+      }
+      if (url.endsWith(`/admin/tasks/2/${OP}`)) {
+        pollCount += 1;
+        if (pollCount === 1) {
+          return jsonResponse(200, makeTask('running'));
+        }
+        return jsonResponse(200, makeTask('succeeded'));
+      }
+      return jsonResponse(404, { error: 'not_found' });
+    }) as unknown as typeof fetch;
+
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+
+    render(
+      <TaskTrackerProvider storage={storage}>
+        <Harness />
+      </TaskTrackerProvider>,
+    );
+
+    await user.click(screen.getByText('submit-rescan'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('active-count')).toHaveTextContent('1');
+      expect(screen.getByTestId('task-status')).toHaveTextContent('queued');
+    });
+
+    // Advance 3s -> first poll transitions queued -> running
+    await act(async () => {
+      jest.advanceTimersByTime(TASK_POLL_INTERVAL_MS);
+    });
+    await waitFor(() => {
+      expect(pollCount).toBe(1);
+      expect(screen.getByTestId('task-status')).toHaveTextContent('running');
+      expect(screen.getByTestId('active-count')).toHaveTextContent('1');
+    });
+
+    // Advance another 3s -> second poll transitions running -> succeeded
+    await act(async () => {
+      jest.advanceTimersByTime(TASK_POLL_INTERVAL_MS);
+    });
+    await waitFor(() => {
+      expect(pollCount).toBe(2);
+      expect(screen.getByTestId('task-status')).toHaveTextContent('succeeded');
+      expect(screen.getByTestId('active-count')).toHaveTextContent('0');
+    });
+
+    // Advance 9s more -> polling MUST have stopped
+    await act(async () => {
+      jest.advanceTimersByTime(TASK_POLL_INTERVAL_MS * 3);
+    });
+    expect(pollCount).toBe(2);
+  });
+
+  it('tracks pending intents on network error and retries with exact same operation UUID', async () => {
+    const storage = createMemoryStorage();
+    const sentBodies: string[] = [];
+    let calls = 0;
+
+    global.fetch = jest.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/library/rescan')) {
+        calls += 1;
+        sentBodies.push(String(init?.body ?? ''));
+        if (calls === 1) {
+          throw new TypeError('Network disconnected');
+        }
+        return jsonResponse(202, makeTask('queued'));
+      }
+      return jsonResponse(200, makeTask('succeeded'));
+    }) as unknown as typeof fetch;
+
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+
+    render(
+      <TaskTrackerProvider storage={storage}>
+        <Harness />
+      </TaskTrackerProvider>,
+    );
+
+    await user.click(screen.getByText('submit-rescan'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pending-count')).toHaveTextContent('1');
+      expect(screen.getByTestId('active-count')).toHaveTextContent('0');
+    });
+
+    await user.click(screen.getByText(`retry-${OP}`));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pending-count')).toHaveTextContent('0');
+      expect(screen.getByTestId('active-count')).toHaveTextContent('1');
+    });
+
+    expect(sentBodies).toHaveLength(2);
+    expect(sentBodies[1]).toBe(sentBodies[0]);
+  });
+});
