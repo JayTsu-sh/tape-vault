@@ -909,7 +909,7 @@ impl ManagedCatalog {
         no_medium: bool,
         densities: (u16, u16),
         recovered: Option<(u16, DriveMountGeneration, Uuid)>,
-    ) -> Result<bool> {
+    ) -> Result<DriveMoveRecovery> {
         let (drive, claim) = owner;
         self.db
             .run(|tr, _| async move {
@@ -919,12 +919,12 @@ impl ManagedCatalog {
                             routing::require_expected_active_namespace(&tr, serial, Some(route))
                                 .await?;
                         if !routing::drive_mode_at(&tr, serial).await? {
-                            return Ok(false);
+                            return Ok(DriveMoveRecovery::Normal);
                         }
                         let Some((request, mut task, mut execution)) =
                             drive_job(&tr, ns, serial, drive).await?
                         else {
-                            return Ok(false);
+                            return Ok(DriveMoveRecovery::Normal);
                         };
                         let binding =
                             shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
@@ -932,7 +932,22 @@ impl ManagedCatalog {
                         if execution.phase == MovePhase::Prepared
                             && (volume.is_some() || binding.is_some())
                         {
-                            return Ok(false);
+                            // The successor has fenced the old device owner and
+                            // verified its own PR. A stopped nomination cannot
+                            // outlive that fence, even if the reader is offline.
+                            if execution.stopping_preflight() && execution.unload_check.is_some() {
+                                namespace(&tr, serial, route).await?;
+                                current(&tr, &owner_key(ns, serial, drive))
+                                    .await?
+                                    .filter(|record| {
+                                        record.claim == claim
+                                            && matches!(record.phase, Phase::Fencing { .. })
+                                    })
+                                    .ok_or(CatalogError::OwnerFenced)?;
+                                execution.unload_check = None;
+                                save(&tr, &request, &mut task, &execution).await?;
+                            }
+                            return Ok(DriveMoveRecovery::Normal);
                         }
                         namespace(&tr, serial, route).await?;
                         let key = owner_key(ns, serial, drive);
@@ -943,7 +958,7 @@ impl ManagedCatalog {
                         if record.phase == drained_phase(volume)
                             && execution.unload.is_none_or(|step| step.claim == claim)
                         {
-                            return Ok(true);
+                            return Ok(DriveMoveRecovery::Pending);
                         }
                         if !matches!(record.phase, Phase::Fencing { .. }) {
                             return Err(CatalogError::OwnerFenced);
@@ -967,8 +982,8 @@ impl ManagedCatalog {
                                     .expect("validated rejection")
                                     .claim = claim;
                                 save(&tr, &request, &mut task, &execution).await?;
-                                if volume.is_some() {
-                                    return Ok(false);
+                                if let Some(volume) = volume {
+                                    return Ok(DriveMoveRecovery::RejectedUnload(volume));
                                 }
                             } else {
                                 execution.unload_check = None;
@@ -982,7 +997,7 @@ impl ManagedCatalog {
                                     Some(step.command),
                                 )
                                 .await?;
-                                return Ok(false);
+                                return Ok(DriveMoveRecovery::Normal);
                             }
                         }
                         if execution.unload.is_some() && !rejected {
@@ -1005,7 +1020,7 @@ impl ManagedCatalog {
                                 ..record
                             },
                         )?;
-                        Ok(true)
+                        Ok(DriveMoveRecovery::Pending)
                     }
                     .await
                     .map_err(notifications::atomic_error),
@@ -1013,6 +1028,13 @@ impl ManagedCatalog {
             })
             .await?
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DriveMoveRecovery {
+    Normal,
+    Pending,
+    RejectedUnload(Uuid),
 }
 
 async fn require_original_mount(

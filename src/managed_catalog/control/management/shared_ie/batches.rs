@@ -704,23 +704,23 @@ async fn resolve_move_source(
 
             current_map
         };
-        match history::checked_mounted_home(
+        match history::checked_home_address(
             tr,
             ns,
             serial,
             barcode,
             logical,
-            &current_map,
+            history::HomeLocation::Storage {
+                map: &current_map,
+                address: placement.address,
+                robot_only,
+            },
             assignment.as_ref(),
         )
         .await
         {
-            Ok(Some(home)) if robot_only && !home.shared => {
-                return Ok(Some(reject("home_unverified")));
-            }
-            Ok(Some(home)) if home.address == placement.address => {}
+            Ok(Some(_)) => {}
             Ok(None) => return Ok(Some(reject("home_unverified"))),
-            Ok(Some(_)) => return Ok(Some(reject("home_conflict"))),
             Err(error) if matches!(error.domain(), CatalogError::HomeConflict) => {
                 return Ok(Some(reject("home_conflict")));
             }
@@ -1760,6 +1760,9 @@ async fn accept_item(
         scope.logical_library,
     )
     .await?;
+    if fresh.as_ref().and_then(|item| item.reason.as_deref()) == Some("home_unverified") {
+        return Ok(BatchItemResult::reject("home_unverified"));
+    }
     if let Some(reason) = source_change_reason(fresh.as_ref(), source) {
         return Ok(BatchItemResult::reject(reason.code()));
     }

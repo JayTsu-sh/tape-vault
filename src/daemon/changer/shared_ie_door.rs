@@ -788,6 +788,68 @@ async fn station_scenario(fault: Scenario) {
                 .stored_conflict_fixture(&serial, stored_native)
                 .await;
             if stored_native {
+                for (reverse, foreign, reason, late, forward) in [
+                    (Some("NEXT01L8"), true, "home_conflict", false, true),
+                    (Some("OTHER1L8"), false, "home_conflict", false, true),
+                    (None, false, "home_unverified", false, true),
+                    (None, true, "home_conflict", false, true),
+                    (None, false, "home_unverified", true, true),
+                    (Some("NEXT01L8"), true, "home_conflict", true, true),
+                    (Some("OTHER1L8"), false, "home_conflict", false, false),
+                ] {
+                    if late {
+                        catalog
+                            .stored_evidence_fixture(&serial, Some("NEXT01L8"), false, true)
+                            .await;
+                    } else {
+                        catalog
+                            .stored_evidence_fixture(&serial, reverse, foreign, forward)
+                            .await;
+                    }
+                    let request = PrepareMoveBatch {
+                        management_domain: domain,
+                        request_id: Uuid::new_v4(),
+                        barcodes: vec!["NEXT01L8".into()],
+                        location: "homeslot".into(),
+                        library: Some(serial.clone()),
+                        pool: None,
+                    };
+                    let preview = catalog
+                        .preview_move_batch(&routes, operator, &request)
+                        .await
+                        .unwrap();
+                    let prepared = catalog
+                        .prepare_move_batch(
+                            &routes,
+                            operator,
+                            &request,
+                            &preview,
+                            &Default::default(),
+                        )
+                        .await
+                        .unwrap();
+                    let preview = catalog
+                        .preview_prepared_move_batch(operator, &request)
+                        .await
+                        .unwrap();
+                    let proofs = serde_json::from_value(prepared["source_proofs"].clone()).unwrap();
+                    if late {
+                        assert_eq!(prepared["items"][0]["state"], "prepared", "{prepared}");
+                        catalog
+                            .stored_evidence_fixture(&serial, reverse, foreign, forward)
+                            .await;
+                    } else {
+                        assert_eq!(prepared["items"][0]["state"], "rejected", "{prepared}");
+                        assert_eq!(prepared["items"][0]["reason"], reason, "{prepared}");
+                    }
+                    let (submitted, _) = catalog
+                        .submit_move_batch(&routes, operator, &request, &preview, &proofs)
+                        .await
+                        .unwrap();
+                    assert_eq!(submitted["items"][0]["state"], "rejected", "{submitted}");
+                    assert_eq!(submitted["items"][0]["reason"], reason, "{submitted}");
+                }
+                catalog.stored_conflict_fixture(&serial, true).await;
                 catalog
                     .conflict_export_home_fixture(
                         &serial,

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Result, TapeError};
 use crate::ltfs::volume::{VolumeSession, read_label_only};
-use crate::managed_catalog::{DeviceClaim, DriveReadOwner, RecallPhase};
+use crate::managed_catalog::{DeviceClaim, DriveMoveRecovery, DriveReadOwner, RecallPhase};
 use crate::scsi::reservation::{self, FenceOutcome};
 use crate::scsi::transport::{ScsiTransport, retry_unit_attention};
 use crate::tape::commands::TapeDrive;
@@ -28,6 +28,8 @@ mod intake;
 mod monitor;
 mod move_source;
 mod nodes;
+#[cfg(test)]
+mod offline_return;
 mod reclaim;
 pub use reclaim::BorrowedReclaimDrive;
 pub use reclaim::spawn_local_reclaim;
@@ -514,7 +516,7 @@ impl Worker {
                     })
             });
         checked.verify_proof()?;
-        if control
+        let recovery = control
             .catalog
             .recover_drive_move(
                 &control.serial,
@@ -525,8 +527,8 @@ impl Worker {
                 recovered_move,
             )
             .await
-            .map_err(catalog)?
-        {
+            .map_err(catalog)?;
+        if recovery == DriveMoveRecovery::Pending {
             return Ok(DriveRecovery::pending_move(empty, recovered_move.is_some()));
         }
         if empty {
@@ -545,6 +547,11 @@ impl Worker {
             return Ok(DriveRecovery::Empty);
         }
         let label = read_label_only(&checked)?;
+        if let DriveMoveRecovery::RejectedUnload(expected) = recovery
+            && expected != label.volume_uuid
+        {
+            return Err(unavailable("原拒绝命令的卷与驱动器卷标不符"));
+        }
         let placement = control
             .catalog
             .volume_placement(label.volume_uuid)
@@ -576,7 +583,13 @@ impl Worker {
         });
         let index = self
             .reader_on(&checked, active.claim, permission)
-            .verify_loaded_drive(&owner, &placement.barcode, &label, self.files.spool_dir())
+            .verify_loaded_drive(
+                &owner,
+                &placement.barcode,
+                &label,
+                self.files.spool_dir(),
+                recovery,
+            )
             .await?;
         checked.verify_proof()?;
         if let Some(epoch) = active.writer {

@@ -6,6 +6,77 @@ use crate::scsi::sim::{IE_START, STORAGE_START, SimCartridge, SimLibrary};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER 和 SimLibrary"]
+async fn mounted_home_requires_matching_pool_even_for_the_same_volume() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, _, ns, _, _) = new_physical_library(&catalog).await;
+    let volume = Uuid::new_v4();
+    let pool = Uuid::new_v4();
+    let barcode = "T001L8";
+    let map = catalog
+        .mounted_home_fixture(ns, &serial, barcode, volume, true)
+        .await;
+    catalog
+        .pooled_drive_fixture(ns, &serial, None, pool, volume, true)
+        .await;
+    let assignment = catalog
+        .tape_assignment(&serial, barcode)
+        .await
+        .unwrap()
+        .unwrap();
+    for saved_pool in [Uuid::new_v4(), pool] {
+        let tr = catalog.db.create_trx().unwrap();
+        let home = json!({"version":1,"namespace":ns,"library":serial,"barcode":barcode,
+            "pool":saved_pool,"volume":volume,"home":map.storage_start,
+            "epoch":1,"operation":Uuid::new_v4(),"fingerprint":"0".repeat(64)});
+        write(&tr, &native_device::home_key(ns, &serial, barcode), &home).unwrap();
+        let checked = history::checked_home_address(
+            &tr,
+            ns,
+            &serial,
+            barcode,
+            None,
+            history::HomeLocation::Drive(&map),
+            Some(&assignment),
+        )
+        .await;
+        if saved_pool == pool {
+            assert_eq!(checked.unwrap(), Some(map.storage_start));
+            tr.clear(&physical_key(
+                &serial,
+                b'K',
+                &map.storage_start.to_be_bytes(),
+            ));
+            for robot_only in [true, false] {
+                // An observed address conflict takes priority over a missing reverse key.
+                let location = history::HomeLocation::Storage {
+                    map: &map,
+                    address: map.storage_start + 1,
+                    robot_only,
+                };
+                assert!(matches!(
+                    history::checked_home_address(
+                        &tr,
+                        ns,
+                        &serial,
+                        barcode,
+                        None,
+                        location,
+                        Some(&assignment)
+                    )
+                    .await,
+                    Err(CatalogError::HomeConflict)
+                ));
+            }
+        } else {
+            assert!(matches!(checked, Err(CatalogError::HomeConflict)));
+        }
+    }
+}
+
 #[test]
 fn robot_rejects_same_barcode_on_a_different_cartridge() {
     let library = SimLibrary::new(1, 2, 1);
@@ -878,7 +949,7 @@ async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
             .is_some()
     );
     assert!(
-        history::verified_home(&tr, ns, &serial, "OLD001L8", None)
+        history::stored_home_record(&tr, ns, &serial, "OLD001L8", None)
             .await
             .is_err()
     );
@@ -936,7 +1007,7 @@ async fn physical_only_ie_binds_intake_to_its_serial_and_preserves_history() {
             .is_err()
     );
     assert!(
-        history::verified_home(&tr, ns, &serial, "DIRECTL8", Some(Uuid::new_v4()))
+        history::stored_home_record(&tr, ns, &serial, "DIRECTL8", Some(Uuid::new_v4()))
             .await
             .is_err()
     );
@@ -1575,7 +1646,7 @@ impl ManagedCatalog {
         &self,
         ns: Uuid,
         serial: &str,
-        logical: Uuid,
+        logical: impl Into<Option<Uuid>>,
         pool: Uuid,
         volume: Uuid,
         mounted: bool,
@@ -1584,6 +1655,7 @@ impl ManagedCatalog {
             control::*,
             drive_ownership::{self, Phase},
         };
+        let logical = logical.into();
         let barcode = "T001L8";
         let record = PoolRecord {
             id: pool,
@@ -1600,7 +1672,7 @@ impl ManagedCatalog {
         let mut owner = drive_ownership::current(&tr, &key).await.unwrap().unwrap();
         if mounted {
             assert!(matches!(
-                active_pools::create_pool_at(&tr, ns, Some(logical), false, false, &record)
+                active_pools::create_pool_at(&tr, ns, logical, false, false, &record)
                     .await
                     .unwrap(),
                 ActivePoolCreation::Created(_)
@@ -1627,13 +1699,47 @@ impl ManagedCatalog {
             tr.clear(&placement_key(volume));
             tr.clear(&assignment_key(serial, barcode));
             tr.clear(&member);
-            active_pools::discard_empty_selection_at(&tr, ns, Some(logical), &record)
+            active_pools::discard_empty_selection_at(&tr, ns, logical, &record)
                 .await
                 .unwrap();
             assert!(matches!(owner.phase, Phase::Idle));
         }
         drive_ownership::store(&tr, &key, owner).unwrap();
         tr.commit().await.unwrap();
+    }
+
+    pub(crate) async fn offline_drive_fixture(
+        &self,
+        index: crate::ltfs::volume::CommittedIndexConstruct,
+    ) -> (String, Uuid, ActiveLibraryRoute, DeviceClaim) {
+        use crate::managed_catalog::control::*;
+        let (serial, domain, ns, route, claim) = new_physical_library(self).await;
+        let volume = index.volume_uuid;
+        let pool = Uuid::new_v4();
+        self.mounted_home_fixture(ns, &serial, "T001L8", volume, true)
+            .await;
+        self.pooled_drive_fixture(ns, &serial, None, pool, volume, true)
+            .await;
+        let tr = self.db.create_trx().unwrap();
+        let scan = VolumeScan {
+            generation: index.generation,
+            id: Uuid::new_v4(),
+        };
+        let identity = crate::ltfs::recovery::IndexSourceIdentity::new(index, Vec::new()).unwrap();
+        tr.set(
+            &source_key(volume, scan.id),
+            &index_evidence::encode_source(&identity, 0),
+        );
+        tr.set(
+            &ready_volume_key(volume),
+            &encode_ready_volume(scan, &serial),
+        );
+        tr.set(
+            &assignment_key(&serial, "T001L8"),
+            &encode_assignment_state(ns, pool, Some(volume), 1, false, false),
+        );
+        tr.commit().await.unwrap();
+        (serial, domain, route, claim)
     }
 
     pub(crate) async fn foreign_pool_fixture(

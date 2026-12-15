@@ -191,6 +191,37 @@ impl ManagedCatalog {
         tr.commit().await.unwrap();
     }
 
+    pub(crate) async fn stored_evidence_fixture(
+        &self,
+        serial: &str,
+        reverse: Option<&str>,
+        foreign: bool,
+        forward: bool,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        let barcode = "NEXT01L8";
+        let history = read::<MediaHistory>(&tr, &barcode_key(serial, barcode))
+            .await
+            .unwrap()
+            .unwrap();
+        if !forward {
+            tr.clear(&barcode_key(serial, barcode));
+        }
+        let key = home_key(serial, history.home);
+        if let Some(label) = reverse {
+            write(&tr, &key, &label).unwrap();
+        } else {
+            tr.clear(&key);
+        }
+        let ns = history.namespace;
+        let assignment = foreign.then(|| (Uuid::new_v4(), Uuid::new_v4()));
+        let home = json!({"version":1,"namespace":ns,"library":serial,"barcode":barcode,
+            "pool":assignment.map(|a|a.0),"volume":assignment.map(|a|a.1),"home":history.home,
+            "epoch":1,"operation":Uuid::new_v4(),"fingerprint":"0".repeat(64)});
+        write(&tr, &native_device::home_key(ns, serial, barcode), &home).unwrap();
+        tr.commit().await.unwrap();
+    }
+
     pub(crate) async fn conflict_return_owner_fixture(
         &self,
         serial: &str,
@@ -249,6 +280,27 @@ async fn existing(
     Ok(found)
 }
 
+// The native lookup returns only usable addresses. Shared moves must
+// distinguish an absent home from a record owned by a different volume/pool.
+async fn checked_native_home(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+    assignment: Option<&crate::managed_catalog::control::TapeAssignment>,
+) -> Result<Option<u16>> {
+    if tr
+        .get(&native_device::home_key(ns, serial, barcode), false)
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let address =
+        ManagedCatalog::native_device_home_at(tr, ns, serial, barcode, assignment).await?;
+    address.map(Some).ok_or(CatalogError::HomeConflict)
+}
+
 async fn matching_claims(
     tr: &Transaction,
     ns: Uuid,
@@ -258,17 +310,17 @@ async fn matching_claims(
     map: &ElementAddressMap,
 ) -> Result<bool> {
     let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
-    let conflicting_home = moves::home_at(tr, ns, serial, barcode)
+    if moves::home_at(tr, ns, serial, barcode)
         .await?
         .is_some_and(|p| p.home_address != Some(home) || &p.map != map)
-        || tr
-            .get(&native_device::home_key(ns, serial, barcode), false)
-            .await?
-            .is_some()
-            && ManagedCatalog::native_device_home_at(tr, ns, serial, barcode, assignment.as_ref())
-                .await?
-                != Some(home);
-    Ok(!conflicting_home)
+    {
+        return Ok(false);
+    }
+    match checked_native_home(tr, ns, serial, barcode, assignment.as_ref()).await {
+        Ok(native) => Ok(native.is_none_or(|address| address == home)),
+        Err(CatalogError::HomeConflict) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) async fn require_home(
@@ -609,38 +661,64 @@ pub(in crate::managed_catalog::control) async fn mounted_home(
     map: &ElementAddressMap,
     assignment: Option<&crate::managed_catalog::control::TapeAssignment>,
 ) -> Result<Option<u16>> {
-    match checked_mounted_home(tr, ns, serial, barcode, logical, map, assignment).await {
+    match checked_home_address(
+        tr,
+        ns,
+        serial,
+        barcode,
+        logical,
+        HomeLocation::Drive(map),
+        assignment,
+    )
+    .await
+    {
         Err(error) if matches!(error.domain(), CatalogError::HomeConflict) => Ok(None),
-        other => other.map(|known| known.map(|home| home.address)),
+        other => other,
     }
 }
 
-pub(super) struct HomeEvidence {
-    pub(super) address: u16,
-    pub(super) shared: bool,
+pub(super) enum HomeLocation<'a> {
+    Drive(&'a ElementAddressMap),
+    Storage {
+        map: &'a ElementAddressMap,
+        address: u16,
+        robot_only: bool,
+    },
 }
 
-pub(super) async fn checked_mounted_home(
+pub(super) async fn checked_home_address(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     barcode: &str,
     logical: Option<Uuid>,
-    map: &ElementAddressMap,
+    location: HomeLocation<'_>,
     assignment: Option<&crate::managed_catalog::control::TapeAssignment>,
-) -> Result<Option<HomeEvidence>> {
-    let shared = verified_home(tr, ns, serial, barcode, logical).await?;
+) -> Result<Option<u16>> {
+    let (map, observed, require_shared) = match location {
+        HomeLocation::Drive(map) => (map, None, false),
+        HomeLocation::Storage {
+            map,
+            address,
+            robot_only,
+        } => (map, Some(address), robot_only),
+    };
+    let shared = stored_home_record(tr, ns, serial, barcode, logical).await?;
     let original = moves::home_at(tr, ns, serial, barcode).await?;
-    let native = ManagedCatalog::native_device_home_at(tr, ns, serial, barcode, assignment).await?;
+    let native = checked_native_home(tr, ns, serial, barcode, assignment).await?;
     let Some(home) = shared
         .as_ref()
         .map(|(address, _)| *address)
         .or_else(|| original.as_ref().and_then(|p| p.home_address))
         .or(native)
     else {
+        if let Some(address) = observed {
+            reverse_home_matches(tr, serial, address, barcode).await?;
+        }
         return Ok(None);
     };
-    if shared.as_ref().is_some_and(|(_, saved)| saved != map)
+    if observed.is_some_and(|address| address != home)
+        || shared.as_ref().is_some_and(|(_, saved)| saved != map)
         || original
             .as_ref()
             .is_some_and(|p| p.home_address != Some(home) || &p.map != map)
@@ -651,13 +729,16 @@ pub(super) async fn checked_mounted_home(
     {
         return Err(CatalogError::HomeConflict);
     }
-    Ok(Some(HomeEvidence {
-        address: home,
-        shared: shared.is_some(),
-    }))
+    // Only classify missing evidence after checking every recorded claim.
+    // Another source cannot replace a missing reverse reservation.
+    let reserved = reverse_home_matches(tr, serial, home, barcode).await?;
+    if (shared.is_some() && !reserved) || (require_shared && shared.is_none()) {
+        return Ok(None);
+    }
+    Ok(Some(home))
 }
 
-pub(super) async fn verified_home(
+pub(super) async fn stored_home_record(
     tr: &Transaction,
     namespace: Uuid,
     serial: &str,
@@ -699,17 +780,26 @@ async fn checked_home(
             return Err(CatalogError::IntakeLibraryMismatch);
         }
     }
-    if saved.outside != outside
-        || saved.logical_library != logical
-        || !saved.outside
-            && read::<String>(tr, &home_key(serial, saved.home))
-                .await?
-                .as_deref()
-                != Some(barcode)
-    {
+    if saved.outside != outside || saved.logical_library != logical {
         return Err(CatalogError::HomeConflict);
     }
     Ok(Some((saved.home, saved.map)))
+}
+
+async fn reverse_home_matches(
+    tr: &Transaction,
+    serial: &str,
+    home: u16,
+    barcode: &str,
+) -> Result<bool> {
+    match read::<String>(tr, &home_key(serial, home))
+        .await?
+        .as_deref()
+    {
+        None => Ok(false),
+        Some(owner) if owner != barcode => Err(CatalogError::HomeConflict),
+        Some(_) => Ok(true),
+    }
 }
 
 pub(in crate::managed_catalog) async fn require_home_for_barcode(

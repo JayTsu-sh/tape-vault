@@ -3,7 +3,7 @@ use super::*;
 use crate::managed_catalog::DeviceClaim;
 use crate::managed_catalog::drive_ownership::recall::{pending, ready_changer_at};
 mod drive;
-pub(crate) use drive::{RejectedUnload, UnloadAdmission, UnloadHold};
+pub(crate) use drive::{DriveMoveRecovery, RejectedUnload, UnloadAdmission, UnloadHold};
 mod legacy_reconciliation;
 pub(crate) use legacy_reconciliation::LegacyMoveReconciliation;
 mod plan;
@@ -297,6 +297,19 @@ pub(in crate::managed_catalog::control) async fn home_at(
     }
     Ok(Some(execution.plan))
 }
+async fn drive_identity_rejection(
+    tr: &Transaction,
+    serial: &str,
+    request: &ManagementRequest,
+) -> Result<Option<(&'static str, CatalogError)>> {
+    if request.value()["change"]["destination"] == "homeslot"
+        && let Some(binding) = shared_ie::drive_return_binding_at(tr, serial, request).await?
+    {
+        return binding.identity_rejection(tr).await;
+    }
+    Ok(None)
+}
+
 async fn assignment_at(
     tr: &Transaction,
     ns: Uuid,
@@ -307,10 +320,8 @@ async fn assignment_at(
     let barcode = change["barcode"].as_str().expect("validated barcode");
     // Preparation, command guards and the arrival commit must see the same
     // original identity, including disputes opened under another label.
-    if change["destination"] == "homeslot"
-        && let Some(binding) = shared_ie::drive_return_binding_at(tr, serial, request).await?
-    {
-        binding.require_identity(tr).await?;
+    if let Some((_, error)) = drive_identity_rejection(tr, serial, request).await? {
+        return Err(error);
     }
     let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
     match assignment {
@@ -438,6 +449,12 @@ async fn fail_unissued_at(
         return Err(CatalogError::PoolBusy);
     }
     task["result"] = json!({"error":detail,"effects":"not_started"});
+    if task["execution"]["preflight_rejection"].is_string()
+        && let Some(reason @ ("identity_unverified" | "identity_revision_changed")) =
+            task["execution"]["error"].as_str()
+    {
+        task["result"]["reason"] = json!(reason);
+    }
     if let Some(command) = unload {
         task["result"]["unload_not_issued"] = json!(command);
     }
@@ -1024,9 +1041,16 @@ impl ManagedCatalog {
                                 Err(error) => return Err(error),
                             }
                         };
-                        if execution.unload_check.is_some() {
+                        // Pin the decision in the same transaction as the stop.
+                        // A later identity review must not alter it during exit.
+                        let rejection = drive_identity_rejection(&tr, serial, request).await?;
+                        if execution.unload_check.is_some() || rejection.is_some() {
                             execution.stop_preflight(Some(detail));
-                            save(&tr, request, &mut task, &execution).await?;
+                            execution.error = rejection.map(|(reason, _)| reason.to_owned());
+                            task["execution"] = execution.value();
+                        }
+                        if execution.unload_check.is_some() {
+                            write_task(&tr, request, &task).await?;
                         } else {
                             fail_unissued_at(&tr, serial, request, &mut task, detail, None).await?;
                         }
@@ -1327,7 +1351,8 @@ impl ManagedCatalog {
                             MoveExecution::parse(task["execution"].clone(), request)?;
                         // A generic placement diagnostic must not overwrite a
                         // dispatch refusal or an unissued-command checkpoint.
-                        if execution.unload_rejection.is_some()
+                        if execution.stopping_preflight()
+                            || execution.unload_rejection.is_some()
                             || execution.unload.is_some_and(|step| step.unissued)
                             || execution.unissued_move.is_some()
                             || (execution.phase == MovePhase::Unloading
@@ -1406,10 +1431,8 @@ impl ManagedCatalog {
                         task["completed_at_millis"] =
                             json!(now().max(task["created_at_millis"].as_u64().expect("time")));
                         task["result"] = json!({"error":detail,"effects":"not_started"});
-                        if request.value()["change"]["destination"] == "homeslot"
-                            && let Some(binding) =
-                                shared_ie::drive_return_binding_at(&tr, serial, request).await?
-                            && let Some((reason, _)) = binding.identity_rejection(&tr).await?
+                        if let Some((reason, _)) =
+                            drive_identity_rejection(&tr, serial, request).await?
                         {
                             task["result"]["reason"] = json!(reason);
                         }

@@ -200,7 +200,7 @@ impl HistoryReview {
                 .await?
                 .is_some()
                 || moves::home_at(tr, ns, serial, label).await?.is_some()
-                || ManagedCatalog::native_device_home_at(tr, ns, serial, label, None)
+                || checked_native_home(tr, ns, serial, label, None)
                     .await?
                     .is_some()
             {
@@ -231,6 +231,9 @@ impl HistoryReview {
             if tr.get(&key, false).await?.is_some() {
                 return Err(CatalogError::Invalid("新条码已有历史"));
             }
+        }
+        if !history.outside && !reverse_home_matches(tr, serial, history.home, old).await? {
+            return Err(CatalogError::Incomplete);
         }
         if !history.outside
             && logical_libraries::storage_library_at(tr, ns, serial, history.home)

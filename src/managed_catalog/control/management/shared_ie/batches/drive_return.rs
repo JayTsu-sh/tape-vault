@@ -130,11 +130,15 @@ impl DriveReturn {
 
     fn request(&self, serial: &str, epoch: u64, operation: Uuid) -> Result<ManagementRequest> {
         let assignment = self.assignment.as_ref().unwrap_or(&Value::Null);
+        let mut change = json!({"kind":"media-move","barcode":self.plan.barcode,
+            "destination":"homeslot","pool":assignment["pool"],
+            "volume":assignment["volume"],"revision":assignment["revision"]});
+        if let Some(logical) = self.logical_library {
+            change["logical_library"] = json!(logical);
+        }
         ManagementRequest::parse(json!({
             "version":1,"library":serial,"namespace":self.namespace,"epoch":epoch,
-            "operation":operation,"change":{"kind":"media-move","barcode":self.plan.barcode,
-                "destination":"homeslot","logical_library":self.logical_library,
-                "pool":assignment["pool"],"volume":assignment["volume"],"revision":assignment["revision"]}
+            "operation":operation,"change":change
         }))
     }
 }
@@ -588,18 +592,18 @@ pub(super) async fn resolve(
             }
             Err(error) => return Err(error),
         };
-    let home = match history::checked_mounted_home(
+    let home = match history::checked_home_address(
         tr,
         ns,
         serial,
         barcode,
         logical,
-        &mount.map,
+        history::HomeLocation::Drive(&mount.map),
         assignment.as_ref(),
     )
     .await
     {
-        Ok(Some(home)) => home.address,
+        Ok(Some(home)) => home,
         Ok(None) => return Ok(Some(reject("home_unverified"))),
         Err(error) if matches!(error.domain(), CatalogError::HomeConflict) => {
             return Ok(Some(reject("home_conflict")));
