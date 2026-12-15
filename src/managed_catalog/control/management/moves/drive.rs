@@ -29,6 +29,12 @@ impl UnloadHold {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum RejectedUnload<'a> {
+    DeviceResponse(&'a [u8]),
+    OriginalMountVerified(DriveMountGeneration),
+}
+
 pub(crate) struct DriveUnloadWork {
     pub(crate) request: ManagementRequest,
     pub(crate) drive_return: Option<shared_ie::DriveReturnBinding>,
@@ -38,6 +44,7 @@ pub(crate) struct DriveUnloadWork {
     pub(crate) settled: bool,
     pub(crate) recheck_required: bool,
     pub(crate) unissued: Option<Uuid>,
+    pub(crate) rejected: Option<Uuid>,
     pub(crate) nominated: Option<Uuid>,
     pub(crate) verified: bool,
     pub(crate) stop_preflight: bool,
@@ -268,6 +275,14 @@ impl ManagedCatalog {
             // A fenced successor can acknowledge that preflight has stopped
             // even when the original volume is no longer loaded.
             None if execution.stopping_preflight() => None,
+            Some(step)
+                if execution.unload_rejection.is_some()
+                    && step.claim == claim
+                    && record.phase == loaded_phase(volume)
+                    && volume.is_some() =>
+            {
+                writer_epoch(&tr, ns, drive, claim, volume).await?
+            }
             Some(step) if step.claim == claim && record.phase == drained_phase(volume) => {
                 step.writer_epoch
             }
@@ -294,6 +309,10 @@ impl ManagedCatalog {
             stop_preflight: execution.stopping_preflight(),
             refused: execution.unload_refused(),
             unissued: execution.unissued_unload_command(),
+            rejected: execution
+                .unload_rejection
+                .as_ref()
+                .map(|proof| proof.command),
             settled: execution.unload.is_some_and(|step| step.settled),
             recheck_required: execution.unload.is_some_and(|step| step.recheck_required),
         }))
@@ -322,7 +341,9 @@ impl ManagedCatalog {
                         else {
                             return Ok(false);
                         };
-                        if execution.plan.is_direct_drive_export() {
+                        if execution.unload_rejection.is_some()
+                            || execution.plan.is_direct_drive_export()
+                        {
                             return Ok(false);
                         }
                         let version = tr.get_read_version().await?;
@@ -523,6 +544,7 @@ impl ManagedCatalog {
                             })
                             .ok_or(CatalogError::OwnerFenced)?;
                         if execution.phase != MovePhase::Unloading
+                            || execution.unload_rejection.is_some()
                             || binding.plan() != &execution.plan
                             || binding.generation() != generation
                         {
@@ -589,6 +611,110 @@ impl ManagedCatalog {
             .await?
     }
 
+    // Save the device response before attempting any further observation.
+    // Only a later check of the still-threaded mount can release the gate.
+    pub(crate) async fn rejected_drive_unload(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: (&str, DeviceClaim),
+        identity: (Uuid, Uuid),
+        evidence: RejectedUnload<'_>,
+    ) -> Result<()> {
+        let (drive, claim) = owner;
+        let (operation, command) = identity;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = namespace(&tr, serial, route).await?;
+                        let Some((request, mut task, mut execution)) =
+                            drive_job(&tr, ns, serial, drive)
+                                .await?
+                                .filter(|(request, _, _)| request.operation() == operation)
+                        else {
+                            return Ok(());
+                        };
+                        let binding = shared_ie::drive_return_binding_at(&tr, serial, &request)
+                            .await?
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        let step = execution
+                            .unload
+                            .filter(|step| {
+                                step.claim == claim
+                                    && step.command == command
+                                    && !step.settled
+                                    && !step.unissued
+                            })
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        let key = owner_key(ns, serial, drive);
+                        let record = current(&tr, &key)
+                            .await?
+                            .filter(|r| r.claim == claim)
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        if execution.phase != MovePhase::Unloading
+                            || binding.plan() != &execution.plan
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        let generation = match evidence {
+                            RejectedUnload::DeviceResponse(sense) => {
+                                binding.require_drive(claim)?;
+                                if record.phase != drained_phase(step.volume) {
+                                    return Err(CatalogError::OwnerFenced);
+                                }
+                                let proof = plan::UnloadRejection {
+                                    issuer: claim,
+                                    command,
+                                    status: 2,
+                                    sense: sense.to_vec(),
+                                };
+                                if let Some(saved) = &execution.unload_rejection {
+                                    return if *saved == proof {
+                                        Ok(())
+                                    } else {
+                                        Err(CatalogError::OwnerFenced)
+                                    };
+                                }
+                                execution.unload_rejection = Some(proof);
+                                execution.error = Some("device_rejected".into());
+                                return save(&tr, &request, &mut task, &execution).await;
+                            }
+                            RejectedUnload::OriginalMountVerified(generation) => generation,
+                        };
+                        let proof = execution
+                            .unload_rejection
+                            .as_ref()
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        binding.require_drive(proof.issuer)?;
+                        if generation != binding.generation()
+                            || (record.phase != drained_phase(step.volume)
+                                && record.phase != loaded_phase(step.volume))
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        binding.require_identity(&tr).await?;
+                        store(
+                            &tr,
+                            &key,
+                            Record {
+                                phase: loaded_phase(step.volume),
+                                ..record
+                            },
+                        )?;
+                        task["result"] = json!({
+                            "error":"驱动器拒绝卸载，已核实原装载",
+                            "effects":"device_rejected","unload_device_rejected":command
+                        });
+                        finish_failed_move_at(&tr, serial, &request, &mut task).await
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
     pub(crate) async fn record_drive_unload(
         &self,
         serial: &str,
@@ -627,7 +753,7 @@ impl ManagedCatalog {
                         {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        if step.unissued {
+                        if step.unissued || execution.unload_rejection.is_some() {
                             return Err(CatalogError::OwnerFenced);
                         }
                         if step.settled {
@@ -822,38 +948,44 @@ impl ManagedCatalog {
                         if !matches!(record.phase, Phase::Fencing { .. }) {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        // A pooled cartridge still needs normal label, reader and
-                        // writer recovery under the successor's own fencing claim.
+                        // Both a proven non-command and a rejection leave the tape
+                        // loaded. Fence a substitute before restoring any sessions.
+                        let rejected = execution.unload_rejection.is_some();
                         if let Some(step) = execution
                             .unload
-                            .filter(|step| step.unissued && step.volume.is_some())
+                            .filter(|step| rejected || (step.unissued && step.volume.is_some()))
                         {
                             let binding = binding.as_ref().ok_or(CatalogError::OwnerFenced)?;
-                            if no_medium
-                                || recovered
-                                    != Some((
-                                        binding.address(),
-                                        binding.generation(),
-                                        binding.media_identity(),
-                                    ))
-                            {
-                                return Err(CatalogError::OwnerFenced);
+                            require_original_mount(&tr, binding, no_medium, recovered).await?;
+                            if let Some(proof) = &execution.unload_rejection {
+                                binding.require_drive(proof.issuer)?;
+                                // Keep the issuer in the rejection proof. The successor
+                                // must complete normal reader/writer recovery first.
+                                execution
+                                    .unload
+                                    .as_mut()
+                                    .expect("validated rejection")
+                                    .claim = claim;
+                                save(&tr, &request, &mut task, &execution).await?;
+                                if volume.is_some() {
+                                    return Ok(false);
+                                }
+                            } else {
+                                execution.unload_check = None;
+                                task["execution"] = execution.value();
+                                fail_unissued_at(
+                                    &tr,
+                                    serial,
+                                    &request,
+                                    &mut task,
+                                    "已证实原卸载未发令，接管时重新核验已装卷",
+                                    Some(step.command),
+                                )
+                                .await?;
+                                return Ok(false);
                             }
-                            binding.require_identity(&tr).await?;
-                            execution.unload_check = None;
-                            task["execution"] = execution.value();
-                            fail_unissued_at(
-                                &tr,
-                                serial,
-                                &request,
-                                &mut task,
-                                "已证实原卸载未发令，接管时重新核验已装卷",
-                                Some(step.command),
-                            )
-                            .await?;
-                            return Ok(false);
                         }
-                        if execution.unload.is_some() {
+                        if execution.unload.is_some() && !rejected {
                             recover_unload(
                                 &mut execution,
                                 binding.as_ref(),
@@ -881,6 +1013,25 @@ impl ManagedCatalog {
             })
             .await?
     }
+}
+
+async fn require_original_mount(
+    tr: &Transaction,
+    binding: &shared_ie::DriveReturnBinding,
+    no_medium: bool,
+    recovered: Option<(u16, DriveMountGeneration, Uuid)>,
+) -> Result<()> {
+    if no_medium
+        || recovered
+            != Some((
+                binding.address(),
+                binding.generation(),
+                binding.media_identity(),
+            ))
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
+    binding.require_identity(tr).await
 }
 
 fn recover_unload(
@@ -952,6 +1103,26 @@ impl ManagedCatalog {
         store(&tr, &key, owner).unwrap();
         let generation = step.generation.unwrap();
         let valid = (binding.address(), generation, binding.media_identity());
+        let original = (
+            binding.address(),
+            binding.generation(),
+            binding.media_identity(),
+        );
+        require_original_mount(&tr, &binding, false, Some(original))
+            .await
+            .unwrap();
+        for (empty, observed) in [
+            (true, Some(original)),
+            (false, None),
+            (false, Some(valid)),
+            (false, Some((original.0, original.1, Uuid::new_v4()))),
+        ] {
+            assert!(
+                require_original_mount(&tr, &binding, empty, observed)
+                    .await
+                    .is_err()
+            );
+        }
         let mut wrong_generation = generation;
         wrong_generation.0[0] ^= 1;
         for (empty, sample) in [

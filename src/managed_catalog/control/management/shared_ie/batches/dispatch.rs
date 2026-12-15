@@ -206,6 +206,14 @@ async fn command_history_matches(
 }
 
 impl ExportDispatch {
+    pub(in super::super) fn cleanup_reason(&self, reason: CleanupReason) -> &'static str {
+        if self.cancel_requested {
+            "cancel_requested"
+        } else {
+            reason.code()
+        }
+    }
+
     pub(in super::super) fn show_pending_command(&self, row: &mut Value) {
         let (command, reason) = match self.phase {
             DispatchPhase::Moving { command } | DispatchPhase::VerifiedArrival { command } => {
@@ -1210,6 +1218,7 @@ impl ManagedCatalog {
                         }
                         let mut next = gate.clone();
                         next.phase = DispatchPhase::Cleaning { token, reason };
+                        saved.items[pos].reason = Some(gate.cleanup_reason(reason).into());
                         saved.items[pos].state = BatchItemState::Unlocking;
                         write(&tr, &key, &saved)?;
                         write(&tr, &native_device::library_gate(ns, serial), &next)

@@ -3,7 +3,7 @@ use super::*;
 use crate::managed_catalog::DeviceClaim;
 use crate::managed_catalog::drive_ownership::recall::{pending, ready_changer_at};
 mod drive;
-pub(crate) use drive::{UnloadAdmission, UnloadHold};
+pub(crate) use drive::{RejectedUnload, UnloadAdmission, UnloadHold};
 mod legacy_reconciliation;
 pub(crate) use legacy_reconciliation::LegacyMoveReconciliation;
 mod plan;
@@ -22,6 +22,18 @@ pub(super) fn validate_execution(task: &Value, request: &ManagementRequest) -> R
     let execution = MoveExecution::parse(task["execution"].clone(), request)?;
     if status != Some("running") && execution.unload_check.is_some() {
         return Err(CatalogError::Corrupt("搬带终态仍保留驱动器预检提名"));
+    }
+    if let Some(proof) = &execution.unload_rejection {
+        return match status {
+            Some("running") => Ok(()),
+            Some("failed")
+                if task["result"]["effects"] == "device_rejected"
+                    && task["result"]["unload_device_rejected"] == json!(proof.command) =>
+            {
+                Ok(())
+            }
+            _ => Err(CatalogError::Corrupt("驱动器拒绝回执与原卸载命令不符")),
+        };
     }
     match status {
         Some("cancelled") if task["result"]["cancelled"] == true && execution.cancel_requested => {
@@ -425,11 +437,20 @@ async fn fail_unissued_at(
     if !task["execution"]["unload_check"].is_null() {
         return Err(CatalogError::PoolBusy);
     }
-    task["status"] = json!("failed");
     task["result"] = json!({"error":detail,"effects":"not_started"});
     if let Some(command) = unload {
         task["result"]["unload_not_issued"] = json!(command);
     }
+    finish_failed_move_at(tr, serial, request, task).await
+}
+
+async fn finish_failed_move_at(
+    tr: &Transaction,
+    serial: &str,
+    request: &ManagementRequest,
+    task: &mut Value,
+) -> Result<()> {
+    task["status"] = json!("failed");
     task["completed_at_millis"] =
         json!(now().max(task["created_at_millis"].as_u64().expect("time")));
     write_task(tr, request, task).await?;
@@ -1159,7 +1180,7 @@ impl ManagedCatalog {
                 }
                 task["status"] = json!("running");
                 task["owner_epoch"] = json!(owner);
-                save(&tr, request, &mut task, &MoveExecution { version:1, plan:plan.clone(), phase:MovePhase::Prepared, error:None, command:None, unissued_move:None, unload:None, unload_check:None, cancel_requested:false, preflight_rejection:None }).await?;
+                save(&tr, request, &mut task, &MoveExecution { version:1, plan:plan.clone(), phase:MovePhase::Prepared, error:None, command:None, unissued_move:None, unload:None, unload_rejection:None, unload_check:None, cancel_requested:false, preflight_rejection:None }).await?;
                 tr.set(&native_device::library_gate(ns, serial), &encode(&json!({"version":1,"epoch":request.epoch(),"operation":request.operation().to_string(),"fingerprint":request.fingerprint()})));
                 Ok(task)
             }.await;
@@ -1306,7 +1327,8 @@ impl ManagedCatalog {
                             MoveExecution::parse(task["execution"].clone(), request)?;
                         // A generic placement diagnostic must not overwrite a
                         // dispatch refusal or an unissued-command checkpoint.
-                        if execution.unload.is_some_and(|step| step.unissued)
+                        if execution.unload_rejection.is_some()
+                            || execution.unload.is_some_and(|step| step.unissued)
                             || execution.unissued_move.is_some()
                             || (execution.phase == MovePhase::Unloading
                                 && execution.unload_settled()
@@ -1516,12 +1538,17 @@ impl ManagedCatalog {
                         }
                         if let Some(binding) =
                             shared_ie::drive_return_binding_at(&tr, serial, request).await?
-                            && (!execution.unload_settled()
+                        {
+                            if !execution.unload_settled() || execution.command.is_none()
                                 || execution.phase != MovePhase::Moving
                                 || !matches!(sample, MoveObservation::Changer { placements, arrival, .. }
-                                    if binding.confirms_arrival(&inventory, placements, arrival)))
-                        {
-                            return Err(CatalogError::Invalid("归槽目标缺少原装载介质的到位证明"));
+                                    if binding.confirms_arrival(&inventory, placements, arrival))
+                            {
+                                return Err(CatalogError::Invalid("归槽目标缺少原装载介质的到位证明"));
+                            }
+                            // Retain only command IDs after releasing the live checkpoints.
+                            result["move_command"] = json!(execution.command);
+                            result["unload_command"] = json!(execution.unload.expect("settled").command);
                         }
                         result["barcode"] = json!(plan.barcode);
                         result["from"] = json!(plan.source.address);

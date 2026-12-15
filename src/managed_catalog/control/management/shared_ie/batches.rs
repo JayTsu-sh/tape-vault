@@ -683,11 +683,14 @@ async fn resolve_move_source(
             Err(err) => return Err(err),
         }
     } else if requested.location == "homeslot" && robot_only {
-        if history::verified_home(tr, ns, serial, barcode, logical)
-            .await?
-            .is_none_or(|(a, m)| a != home || Some(&m) != placement.robot_map.as_ref())
-        {
-            return Ok(Some(reject("home_unverified")));
+        match history::verified_home(tr, ns, serial, barcode, logical).await {
+            Ok(Some((a, m))) if a == home && Some(&m) == placement.robot_map.as_ref() => {}
+            Ok(None) => return Ok(Some(reject("home_unverified"))),
+            Ok(Some(_)) => return Ok(Some(reject("home_conflict"))),
+            Err(err) if matches!(err.domain(), CatalogError::HomeConflict) => {
+                return Ok(Some(reject("home_conflict")));
+            }
+            Err(err) => return Err(err),
         }
     } else if requested.location == "homeslot" {
         let Some((identity, current_map)) =
@@ -703,28 +706,24 @@ async fn resolve_move_source(
             Err(e) => return Err(e),
         }
 
-        let known = match history::verified_home(tr, ns, serial, barcode, logical).await {
-            Ok(value) => value,
-            Err(e) if matches!(e.domain(), CatalogError::Invalid(_)) => {
-                return Ok(Some(reject("home_unverified")));
-            }
-            Err(e) => return Err(e),
-        };
-        let original = moves::home_at(tr, ns, serial, barcode).await?;
-        let native =
-            ManagedCatalog::native_device_home_at(tr, ns, serial, barcode, assignment.as_ref())
-                .await?;
-        let address = placement.address;
-        if (known.is_none() && original.is_none() && native.is_none())
-            || known
-                .as_ref()
-                .is_some_and(|(home, map)| *home != address || *map != current_map)
-            || original
-                .as_ref()
-                .is_some_and(|plan| plan.home_address != Some(address) || current_map != plan.map)
-            || native.is_some_and(|home| home != address)
+        match history::checked_mounted_home(
+            tr,
+            ns,
+            serial,
+            barcode,
+            logical,
+            &current_map,
+            assignment.as_ref(),
+        )
+        .await
         {
-            return Ok(Some(reject("home_unverified")));
+            Ok(Some(home)) if home == placement.address => {}
+            Ok(None) => return Ok(Some(reject("home_unverified"))),
+            Ok(Some(_)) => return Ok(Some(reject("home_conflict"))),
+            Err(error) if matches!(error.domain(), CatalogError::HomeConflict) => {
+                return Ok(Some(reject("home_conflict")));
+            }
+            Err(error) => return Err(error),
         }
     }
     Ok(Some(ResolvedSource {
@@ -927,8 +926,9 @@ async fn resolve(
                 resolve_return(tr, *ns, serial, barcode, principal, request, logical_filter)
                     .await?;
             if found.is_none() {
-                found = drive_return::resolve(tr, *ns, serial, barcode, request, logical_filter)
-                    .await?;
+                found =
+                    drive_return::resolve(tr, *ns, serial, barcode, request, logical_filter, None)
+                        .await?;
             }
             if found.is_none() {
                 found =
@@ -1124,7 +1124,36 @@ struct AcceptedBatch {
 }
 
 fn project_drive_return(item: &mut Value, task: &Value) {
+    let execution = &task["execution"];
+    if execution.is_object() {
+        // Whitelist operator-visible checkpoints. No raw sense, claims or mount tokens.
+        let mut visible = json!({"phase":execution["phase"]});
+        for field in ["command", "unissued_move"] {
+            if execution[field].is_string() {
+                visible[field] = execution[field].clone();
+            }
+        }
+        let unload = &execution["unload"];
+        if unload.is_object() {
+            visible["unload"] = json!({"command":unload["command"],"settled":unload["settled"]});
+            for field in ["unissued", "recheck_required"] {
+                if unload[field] == true {
+                    visible["unload"][field] = json!(true);
+                }
+            }
+        }
+        if task["status"] == "succeeded" {
+            visible["command"] = task["result"]["move_command"].clone();
+            visible["unload"] = json!({"command":task["result"]["unload_command"],"settled":true});
+        }
+        item["execution"] = visible;
+    }
+    if execution["unload_rejection"].is_object() {
+        item["reason"] = json!("device_rejected");
+    }
     item["state"] = json!(match task["status"].as_str() {
+        Some("failed") if execution["unload_rejection"].is_object() => BatchItemState::Rejected,
+        Some("running") if execution["unload_rejection"].is_object() => BatchItemState::Dispatching,
         Some("succeeded") => BatchItemState::Succeeded,
         Some("failed") => {
             item["reason"] = if task["execution"]["cancel_requested"] == true {
@@ -1202,18 +1231,20 @@ fn project_drive_return(item: &mut Value, task: &Value) {
 #[test]
 fn drive_receipt_keeps_unissued_move_distinct_from_unknown_submission() {
     let dispatched = json!({"status":"running","execution":{"phase":"unloading",
-        "unload":{"settled":false},"error":null}});
+        "unload":{"settled":false,"command":Uuid::new_v4(),"claim":"private"},"error":null}});
     let mut pending = json!({});
     project_drive_return(&mut pending, &dispatched);
-    assert_eq!(pending, json!({"state":"outcome_unconfirmed"}));
+    assert_eq!(
+        pending,
+        json!({"state":"outcome_unconfirmed","execution":{"phase":"unloading","unload":{"settled":false,"command":dispatched["execution"]["unload"]["command"]}}})
+    );
     let interrupted = json!({"status":"running","execution":{"phase":"unloading",
         "unload":{"unissued":true},"error":"authorization_interrupted"}});
     let mut refusal = json!({});
     project_drive_return(&mut refusal, &interrupted);
-    assert_eq!(
-        refusal,
-        json!({"state":"dispatching","reason":"authorization_interrupted"})
-    );
+    assert_eq!(refusal["execution"]["unload"]["unissued"], json!(true));
+    assert_eq!(refusal["state"], "dispatching");
+    assert_eq!(refusal["reason"], "authorization_interrupted");
     let mut task = json!({"status":"running","execution":{
         "phase":"unloading","unissued_move":Uuid::new_v4(),
         "unload":{"settled":true},"error":"模拟盘点失败"
@@ -1221,9 +1252,12 @@ fn drive_receipt_keeps_unissued_move_distinct_from_unknown_submission() {
     let mut held = json!({});
     project_drive_return(&mut held, &task);
     assert_eq!(
-        held,
-        json!({"state":"dispatching","reason":"move_not_issued"})
+        held["execution"]["unissued_move"],
+        task["execution"]["unissued_move"]
     );
+    assert_eq!(held["state"], "dispatching");
+    assert_eq!(held["reason"], "move_not_issued");
+    assert_eq!(held["execution"]["unload"]["settled"], true);
     task["execution"]["phase"] = json!("moving");
     task["execution"]["command"] = json!(Uuid::new_v4());
     task["execution"]
@@ -1232,7 +1266,13 @@ fn drive_receipt_keeps_unissued_move_distinct_from_unknown_submission() {
         .remove("unissued_move");
     let mut unknown = json!({});
     project_drive_return(&mut unknown, &task);
-    assert_eq!(unknown, json!({"state":"outcome_unconfirmed"}));
+    assert_eq!(unknown["state"], "outcome_unconfirmed");
+    assert_eq!(unknown["execution"]["phase"], "moving");
+    assert_eq!(
+        unknown["execution"]["command"],
+        task["execution"]["command"]
+    );
+    assert_eq!(unknown["execution"]["unload"]["settled"], true);
 }
 
 impl AcceptedBatch {

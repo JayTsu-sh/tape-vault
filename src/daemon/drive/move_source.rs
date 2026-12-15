@@ -1,9 +1,29 @@
 //! The source drive unthreads a cartridge under its own permit and PR.
 use super::*;
-use crate::managed_catalog::{MovePhase, UnloadAdmission, UnloadHold};
+use crate::managed_catalog::{MovePhase, RejectedUnload, UnloadAdmission, UnloadHold};
 use uuid::Uuid;
 
 impl Worker {
+    async fn persist_unload_rejection(&self, active: &mut ActiveDrive) -> Result<()> {
+        let control = &self.control;
+        let claim = active.claim;
+        if let Some((operation, command, sense)) = &active.rejected_unload {
+            control
+                .catalog
+                .rejected_drive_unload(
+                    &control.serial,
+                    control.route,
+                    (&self.drive, claim),
+                    (*operation, *command),
+                    RejectedUnload::DeviceResponse(sense),
+                )
+                .await
+                .map_err(catalog)?;
+            active.rejected_unload = None;
+        }
+        Ok(())
+    }
+
     pub(super) async fn unload_for_move(
         &self,
         active: &mut ActiveDrive,
@@ -13,6 +33,7 @@ impl Worker {
         let serial = &control.serial;
         let route = control.route;
         let claim = active.claim;
+        self.persist_unload_rejection(active).await?;
         let Some(work) = control
             .catalog
             .pending_drive_unload(serial, route, &self.drive, claim)
@@ -85,6 +106,39 @@ impl Worker {
                 .ok_or("卸载后无法证明原装载连续性"),
             None => Ok(None),
         };
+        if let Some(command) = work.rejected {
+            active.move_command = None;
+            let Some(binding) = &work.drive_return else {
+                return Ok(true);
+            };
+            if verify_original()
+                && work.volume.is_none_or(|volume| {
+                    active
+                        .owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.volume == volume && owner.claim == claim)
+                })
+                && work.writer_epoch == active.writer
+            {
+                tape.test_unit_ready_once()?;
+                if !verify_original() {
+                    return Ok(true);
+                }
+                reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+                control
+                    .catalog
+                    .rejected_drive_unload(
+                        serial,
+                        route,
+                        (&self.drive, claim),
+                        (operation, command),
+                        RejectedUnload::OriginalMountVerified(binding.generation()),
+                    )
+                    .await
+                    .map_err(catalog)?;
+            }
+            return Ok(true);
+        }
         if work.recheck_required {
             // Observation only. Never replay UNLOAD or replace its generation.
             active.move_command = None;
@@ -364,6 +418,16 @@ impl Worker {
         } else {
             tape.set_threaded_once(false)
         };
+        if work.drive_return.is_some()
+            && let Err(error) = &submitted
+            && let Some(sense) =
+                crate::daemon::executor::operation_guard::current_device_rejection(error)
+        {
+            // Keep the loaded sessions and the exact proof across FDB retries.
+            active.rejected_unload = Some((operation, command, sense.to_vec()));
+            self.persist_unload_rejection(active).await?;
+            return Ok(true);
+        }
         active.owner = None;
         active.session = None;
         active.read_session = None;

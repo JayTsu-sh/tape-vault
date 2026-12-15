@@ -133,14 +133,21 @@ impl FdbClient {
             };
         let mut attempt = 0;
         loop {
-            for endpoint in &self.transport.endpoints {
+            for (index, endpoint) in self.transport.endpoints.iter().enumerate() {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     return Err(connection_error("重试预算已耗尽"));
                 }
+                // A polling GET has only one pass. Reserve time for every
+                // remaining gateway, sharing any unused time with later ones.
+                let budget = if single_attempt && method == "GET" {
+                    remaining / (self.transport.endpoints.len() - index) as u32
+                } else {
+                    remaining
+                };
                 let result = rt.block_on(async {
                     tokio::time::timeout(
-                        remaining.min(self.transport.io_timeout),
+                        budget.min(self.transport.io_timeout),
                         rpc_once(endpoint, method, route, body, headers),
                     )
                     .await

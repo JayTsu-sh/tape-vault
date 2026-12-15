@@ -505,6 +505,18 @@ fn controlled_home_conflict_does_not_block_later_export() {
 
 #[test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn stored_home_conflict_does_not_block_controlled_return() {
+    check_station(Scenario::ControlledStoredConflict);
+}
+
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn stored_home_conflict_does_not_block_robot_return() {
+    check_station(Scenario::StoredConflict);
+}
+
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
 fn robot_home_conflict_does_not_block_later_export() {
     check_station(Scenario::ReturnConflict);
 }
@@ -594,6 +606,8 @@ enum Scenario {
     Delayed,
     RejectControlled,
     RejectRobot,
+    StoredConflict,
+    ControlledStoredConflict,
     HomeConflict,
     NativeHomeConflict,
     BothReady,
@@ -649,6 +663,7 @@ async fn station_scenario(fault: Scenario) {
             | Scenario::HistoryInside
             | Scenario::RobotGap
             | Scenario::RejectRobot
+            | Scenario::StoredConflict
     );
     let sim = SimLibrary::new(1, storage, 2);
     let operator = Uuid::new_v4();
@@ -668,6 +683,8 @@ async fn station_scenario(fault: Scenario) {
             | Scenario::Delayed
             | Scenario::RejectControlled
             | Scenario::RejectRobot
+            | Scenario::StoredConflict
+            | Scenario::ControlledStoredConflict
             | Scenario::NativeHomeConflict
             | Scenario::HomeConflict
             | Scenario::BothReady
@@ -742,6 +759,8 @@ async fn station_scenario(fault: Scenario) {
             | Scenario::Delayed
             | Scenario::RejectControlled
             | Scenario::RejectRobot
+            | Scenario::StoredConflict
+            | Scenario::ControlledStoredConflict
             | Scenario::NativeHomeConflict
             | Scenario::HomeConflict
             | Scenario::BothReady
@@ -757,6 +776,62 @@ async fn station_scenario(fault: Scenario) {
     {
         use crate::managed_catalog::PrepareMoveBatch;
         let routes = std::collections::BTreeMap::from([(serial.clone(), route)]);
+        if matches!(
+            fault,
+            Scenario::StoredConflict | Scenario::ControlledStoredConflict
+        ) {
+            catalog.stored_conflict_fixture(&serial).await;
+            let request = PrepareMoveBatch {
+                management_domain: domain,
+                request_id: Uuid::new_v4(),
+                barcodes: vec!["NEXT01L8".into(), "TAKE01L8".into()],
+                location: "homeslot".into(),
+                library: Some(serial.clone()),
+                pool: None,
+            };
+            let preview = catalog
+                .preview_move_batch(&routes, operator, &request)
+                .await
+                .unwrap();
+            let prepared = catalog
+                .prepare_move_batch(&routes, operator, &request, &preview, &Default::default())
+                .await
+                .unwrap();
+            assert_eq!(prepared["items"][0]["state"], "rejected", "{prepared}");
+            assert_eq!(prepared["items"][0]["reason"], "home_conflict");
+            assert_eq!(prepared["items"][1]["state"], "prepared");
+            let preview = catalog
+                .preview_prepared_move_batch(operator, &request)
+                .await
+                .unwrap();
+            let proofs = serde_json::from_value(prepared["source_proofs"].clone()).unwrap();
+            let (batch, _) = catalog
+                .submit_move_batch(&routes, operator, &request, &preview, &proofs)
+                .await
+                .unwrap();
+            let id = batch["batch_id"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("batch-")
+                .unwrap()
+                .parse()
+                .unwrap();
+            for _ in 0..16 {
+                active.shared_export_due = Instant::now();
+                active.inventory_due = Instant::now();
+                Box::pin(worker.tick(&mut active, &permit)).await.unwrap();
+                let result = catalog
+                    .get_move_batch(domain, operator, id, None)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(result["items"][0]["reason"], "home_conflict", "{result}");
+                if result["items"][1]["state"] == "succeeded" {
+                    return;
+                }
+            }
+            panic!("有效收回项未结清");
+        }
         let submit = async |barcode: &str, location: &str| {
             let request = PrepareMoveBatch {
                 management_domain: domain,
@@ -922,6 +997,23 @@ async fn station_scenario(fault: Scenario) {
                                     outcome == "export_device_rejected",
                                     "{verified:?}"
                                 );
+                            }
+                            if !robot_only {
+                                tick(&mut active).await.unwrap();
+                                let view = catalog
+                                    .shared_ie_physical_view(&serial, route, domain)
+                                    .await
+                                    .unwrap();
+                                let slot = &view["slots"][1];
+                                assert!(slot["reservation"].is_null(), "{view}");
+                                assert_eq!(
+                                    slot["cleanup"]["operation"],
+                                    serde_json::json!(gate.name())
+                                );
+                                for row in [&item(export).await, &slot["cleanup"]] {
+                                    assert_eq!(row["state"], "unlocking", "{row}");
+                                    assert_eq!(row["reason"], "device_rejected", "{row}");
+                                }
                             }
                             checked_rejection = true;
                         }

@@ -92,10 +92,13 @@ impl<'a> TapeDrive<'a> {
     }
 
     pub(crate) fn test_unit_ready_with_sense(&self) -> Result<()> {
-        let cdb_bytes = cdb::test_unit_ready();
-        retry_unit_attention("TEST UNIT READY", || {
-            self.device.execute_no_data(&cdb_bytes, 10_000)
-        })?;
+        retry_unit_attention("TEST UNIT READY", || self.test_unit_ready_once())
+    }
+
+    /// Under a fenced claim a reset must reach the owner without a retry.
+    pub(crate) fn test_unit_ready_once(&self) -> Result<()> {
+        self.device
+            .execute_no_data(&cdb::test_unit_ready(), 10_000)?;
         Ok(())
     }
 
@@ -946,6 +949,29 @@ mod block_mode_tests {
             5
         );
         assert_eq!(&data[..5], b"short");
+    }
+
+    #[test]
+    fn single_readiness_probe_propagates_reset_even_if_the_drive_recovers() {
+        let lib = SimLibrary::new(1, 2, 1);
+        lib.insert_cartridge(SimCartridge::blank("RST01L8", 1 << 20), 0)
+            .unwrap();
+        lib.load_into_drive("RST01L8", 0).unwrap();
+        let device = lib.drive(0);
+        let drive = TapeDrive::new(&device);
+        device.inject(Fault {
+            opcode: cdb::opcode::TEST_UNIT_READY,
+            after: 0,
+            remaining: 1,
+            action: FaultAction::CheckCondition {
+                sense_key: 6,
+                asc: 0x29,
+                ascq: 0,
+            },
+        });
+        let reset = drive.test_unit_ready_once().unwrap_err();
+        assert!(crate::scsi::reservation::ownership_lost(&reset));
+        drive.test_unit_ready_once().unwrap();
     }
 
     #[test]

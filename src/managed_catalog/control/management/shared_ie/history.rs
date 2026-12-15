@@ -174,6 +174,21 @@ fn barcode_key(serial: &str, barcode: &str) -> Vec<u8> {
 
 #[cfg(test)]
 impl ManagedCatalog {
+    pub(crate) async fn stored_conflict_fixture(&self, serial: &str) {
+        let tr = self.db.create_trx().unwrap();
+        let mut history = read::<MediaHistory>(&tr, &barcode_key(serial, "TAKE01L8"))
+            .await
+            .unwrap()
+            .unwrap();
+        history.barcode = "NEXT01L8".into();
+        history.logical_library = Some(Uuid::new_v4());
+        history.outside = false;
+        history.home += 1;
+        write(&tr, &home_key(serial, history.home), &history.barcode).unwrap();
+        write(&tr, &barcode_key(serial, &history.barcode), &history).unwrap();
+        tr.commit().await.unwrap();
+    }
+
     pub(crate) async fn conflict_return_owner_fixture(
         &self,
         serial: &str,
@@ -592,11 +607,22 @@ pub(in crate::managed_catalog::control) async fn mounted_home(
     map: &ElementAddressMap,
     assignment: Option<&crate::managed_catalog::control::TapeAssignment>,
 ) -> Result<Option<u16>> {
-    let shared = match verified_home(tr, ns, serial, barcode, logical).await {
-        Ok(home) => home,
-        Err(error) if matches!(error.domain(), CatalogError::Invalid(_)) => return Ok(None),
-        Err(error) => return Err(error),
-    };
+    match checked_mounted_home(tr, ns, serial, barcode, logical, map, assignment).await {
+        Err(error) if matches!(error.domain(), CatalogError::HomeConflict) => Ok(None),
+        other => other,
+    }
+}
+
+pub(super) async fn checked_mounted_home(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+    logical: Option<Uuid>,
+    map: &ElementAddressMap,
+    assignment: Option<&crate::managed_catalog::control::TapeAssignment>,
+) -> Result<Option<u16>> {
+    let shared = verified_home(tr, ns, serial, barcode, logical).await?;
     let original = moves::home_at(tr, ns, serial, barcode).await?;
     let native = ManagedCatalog::native_device_home_at(tr, ns, serial, barcode, assignment).await?;
     let Some(home) = shared
@@ -616,7 +642,7 @@ pub(in crate::managed_catalog::control) async fn mounted_home(
             .checked_sub(map.storage_start)
             .is_none_or(|slot| slot >= map.storage_count)
     {
-        return Ok(None);
+        return Err(CatalogError::HomeConflict);
     }
     Ok(Some(home))
 }
@@ -652,7 +678,10 @@ async fn checked_home(
     let Some(saved) = read::<MediaHistory>(tr, &barcode_key(serial, barcode)).await? else {
         return Ok(None);
     };
-    if outside && saved.namespace == namespace && saved.barcode == barcode {
+    if saved.namespace != namespace || saved.barcode != barcode {
+        return Err(CatalogError::Corrupt("介质历史与命名空间或条码不符"));
+    }
+    if outside {
         if !saved.outside {
             return Err(CatalogError::HomeConflict);
         }
@@ -661,8 +690,6 @@ async fn checked_home(
         }
     }
     if saved.outside != outside
-        || saved.barcode != barcode
-        || saved.namespace != namespace
         || saved.logical_library != logical
         || !saved.outside
             && read::<String>(tr, &home_key(serial, saved.home))
@@ -670,9 +697,7 @@ async fn checked_home(
                 .as_deref()
                 != Some(barcode)
     {
-        return Err(CatalogError::Invalid(
-            "入库目标与介质的原逻辑库和 home 不符",
-        ));
+        return Err(CatalogError::HomeConflict);
     }
     Ok(Some((saved.home, saved.map)))
 }

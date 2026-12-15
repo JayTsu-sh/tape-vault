@@ -36,6 +36,15 @@ pub enum MovePhase {
     Moving,
     Confirmed,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UnloadRejection {
+    pub(super) issuer: DeviceClaim,
+    pub(super) command: Uuid,
+    pub(super) status: u8,
+    pub(super) sense: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DriveUnload {
@@ -95,6 +104,8 @@ pub struct MoveExecution {
     pub(super) unissued_move: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) unload: Option<DriveUnload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) unload_rejection: Option<UnloadRejection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) unload_check: Option<UnloadCheck>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -275,6 +286,20 @@ impl MoveExecution {
             .plan
             .matches(request)
             .map_err(|_| CatalogError::Corrupt("搬带检查点计划与原请求不符"))?;
+        if let Some(proof) = &execution.unload_rejection
+            && (execution.phase != MovePhase::Unloading
+                || execution.plan.destination.kind != MoveLocationKind::Storage
+                || execution.unload.is_none_or(|step| {
+                    step.settled || step.unissued || proof.command != step.command
+                })
+                || proof.issuer.validate().is_err()
+                || proof.status != 2
+                || crate::scsi::sense::SenseInfo::from_bytes(&proof.sense)
+                    .current_condition()
+                    .is_none_or(|(key, _, _)| key != 5))
+        {
+            return Err(CatalogError::Corrupt("卸载拒绝证据与原命令不符"));
+        }
         if let Some(step) = execution.unload {
             let original_volume = request.value()["change"]["volume"]
                 .as_str()

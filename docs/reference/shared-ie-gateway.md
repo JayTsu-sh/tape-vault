@@ -102,6 +102,8 @@ ltfsctl -e unix:/run/tape-rs/ie.sock -l SERIAL library shared-ie
 - 归槽移交前后，原槽暂不可用时显示 `waiting_resource / storage_unavailable`，原驱动器有带但条码不可读时显示 `waiting_resource / source_unavailable`。现场先发现时按原项退避。等待期间保留原顺序、目标和期限，恢复后继续原操作。
 - 已取得机械占用的 `Prepared` 归槽尚未发出 UNLOAD。换带器缺少原代次、UUID、完整库存或未能确认数据带类型时显示 `dispatching / source_unavailable`，原槽不可用时原因为 `storage_unavailable`，授权服务暂不可用时为 `authorization_unavailable`。换带器在授权后盘点，复核失败或确认过期时必须按原命令重新确认。已发 MOVE 时即使目标 UUID 正确，只要原驱动器的空位证据不可信或缺少有效的位置证明，仍为 `outcome_unconfirmed`，只允许复盘原命令。
 - 驱动器归槽只允许原执行者在持有执行权且原装载代次一致时证明未发令。UNLOAD 未发出且授权被拒绝时，保存原命令号，恢复驱动器状态并释放整库占用。初次或复核执行权后的 UUID 核验失败时，若仍能证明原代次和未发令，先持久化该证明。恢复身份后只结清拒绝。已完成 UNLOAD 后撤权时，保留原装载、退带检查点和整库占用，回执显示 `dispatching` 和 `authorization_revoked`。已暂存的 MOVE 另存未发令的命令号。授权恢复后复核介质和空目标再发 MOVE。驱动器在退带前后、接管时均须核对实物 UUID 和装载代次。换主后原退带已确认但新主尚未补证时，原退带记录保留 `settled=true`，另记 `recheck_required=true`。尚未发出 MOVE 时回执显示 `dispatching` 和 `identity_unverified`。对可能发出的原 MOVE 继续显示 `outcome_unconfirmed`，允许核实到位，禁止重发。已退带且源 UUID 缺失或冲突时停止归槽，复盘回执显示 `dispatching` 和 `identity_unverified`，保留既有未发令证明。最后一次代次或 UUID 检查失败且命令未交给传输层时，原执行者复核执行权和退带代次后记录 `move_not_issued`，恢复时跳过已完成的 UNLOAD。无法证明未发令时保留原意图等待核验。身份争议在最终检查拦截 UNLOAD 时，原执行者复核执行权、命令和装载代次后保存未发令证明。独立确认原任务后，原执行者重新核权并在发令前消费该证明。换主后仅允许按证明结束原任务，已分池的卷仍须恢复读写会话。接管者未能确认原 UNLOAD 结果时显示 `outcome_unconfirmed`，仅允许观察原命令结果。
+- 已授权的批次和单项查询在归槽执行期间显示 `execution.phase`、`execution.unload.command` 和 `execution.unload.settled`。未发令证明和接管补证要求分别用 `unissued`、`recheck_required` 表示。MOVE 已有意图时显示 `execution.command`，已证实未发令时保留 `execution.unissued_move`。成功结清后从原结果恢复两个命令号和退带成功标志。不公开执行权、装载凭证或原始 sense。
+- UNLOAD 完整当前 CHECK CONDITION 的 ILLEGAL REQUEST 记作 `device_rejected`。原命令拒绝已持久化但仍待核实原装载时显示 `dispatching`。核实原带仍在、驱动器就绪、执行权及会话有效后以 `rejected` 结清，`settled` 保持 false。未知结果不适用这条路径。
 - UNLOAD 仍有未发令证明时，末次撤权优先于同一命令的临时等待。即使驱动器已经撤回本轮提名，也应显示 `dispatching / authorization_revoked`，核实后以 `rejected / drive_return_refused` 结清。仅换带器换主时，若未发令证明仍在但没有已保存的拒绝，返回 `dispatching / authorization_interrupted`，由驱动器按原证明核验并结清拒绝。已消费未发令证明的命令不接受迟到的撤权回写。
 - 退带成功后，已证明 MOVE 未发出时，通用盘点诊断不能覆盖 `authorization_revoked`、`identity_unverified` 或 `move_not_issued`。只有原 MOVE 未发令证明而缺少具体原因时，返回 `dispatching / move_not_issued`。发出新 MOVE 意图后须按新命令核对结果。
 - 派发检查超时且已证明 UNLOAD 未发出时，返回 `dispatching / unload_not_issued`。原执行者重新申请确认。已消费确认且未能保存证明时，接管者按结果未知核对原命令。
@@ -123,9 +125,11 @@ CLI 的 `--management-domain UUID` 选择认证批次接口，`-e` 使用部署�
 
 共享 I/E 命令的 `-l / --library`、`-p / --pool`、`--management-domain` 各只能显式指定一次。跨层重复、混用长短写法或相同值重复均在域发现、联网和写入请求文件前拒绝。环境变量默认值不计为一次显式指定。
 
+同步轮询批次和单盘收回时，每轮 GET 在剩余的端点间分配本轮时间。每轮最多 3 秒，总等待上限仍为 900 秒。普通任务分页只读独立的可见任务索引，每次至多返回请求的条数。归槽子任务不会进入该索引或分页游标。本开发版从新目录创建索引，未回填旧目录，旧游标失效。
+
 **回执核对。** 批次提交和每次同步查询都要按原准备文件核对请求号、批次号、全部项目号、顺序和条码。汇总必须与逐项状态相符。单盘收回按原操作号、物理库、逻辑库、条码及交接代次核对，入向回执的 `deposit_generation` 对应请求的 `handoff_generation`。仅指定物理库时，首份有效回执按原交接解析逻辑库。之后轮询必须保持同一逻辑库，包括未分库时的空值。无法核验时保留请求文件并返回非零。同步成功要求原项全部成功。
 
-单盘收回和入库的取消回执必须与请求文件中的原操作、物理库、条码、交接或放入代次以及已指定的逻辑库相符。已准备的入库还需核对原放入槽。仅指定物理库的收回允许网关从原交接解析逻辑库。只有 `execution.phase=cancelled` 才报告取消成功。已过期或已终止时显示实际结果并返回非零，回执矛盾时保留请求文件并报告无法核验。
+单盘收回和入库的取消回执必须与请求文件中的原操作、物理库、条码、交接或放入代次以及已指定的逻辑库相符。已准备的入库还需核对原放入槽。仅指定物理库的收回允许网关从原交接解析逻辑库。只有 `execution.phase=cancelled` 且明确返回 `target=null` 才报告取消成功。已过期或已终止时显示实际结果并返回非零，回执矛盾时保留请求文件并报告无法核验。
 
 出库项成功后 `state` 保持 `succeeded`。同槽同代次收回期间，`handoff` 随库存显示 `waiting_resource`、`dispatching`、`outcome_unconfirmed` 或 `unlocking`。隔离优先显示 `needs_reconciliation`。原交接结束后不追踪同槽下一盘。单项历史归属或 home 冲突以 `home_conflict` 拒绝，继续检查后续可派发项。
 
@@ -158,7 +162,7 @@ CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape inta
 
 单盘收回的提交或查询返回 `expired`、`claim_ended`、`cancelled` 或 `refused` 时，CLI 打印原回执并以非零状态退出，停止轮询。
 
-单盘收回、旧带重新入库或首次入库缺少可分配的存储槽时，返回 `waiting_resource` 和空目标，按放入槽独占认领。FDB 按受理先后分配 `queue_order`，依次检查并跳过资源未就绪的认领。每个物理库最多 256 个入库等待项，期限为 900 秒。同一槽的原任务进入锁站阶段后，另一请求不能认领该来源。现有机械任务占用整库期间仍按期清理等待项，保留占用者的命令与预约。执行者恢复时先检查期限，过期项标记为 `expired` 并释放认领，保留原放入记录。原认领不占机械手。用 `POST /libraries/{serial}/admin/ie-intakes/{operation}/cancel?management_domain={uuid}` 取消仍在等待的认领。原操作者须同时具有对应操作的权限（收回用 `move`，入库用 `intake`）和 `cancel_intake`，两者均按原物理库和目标逻辑库授权。CLI 使用 `tape intake --request FILE --cancel`，单盘收回直接使用原 MOVE 收回文件，SDK 使用 `cancel_ie_intake`。取消与选定目标在同一认领记录上互斥。已选择目标时返回 409，不释放在途资源。
+单盘收回、旧带重新入库或首次入库缺少可分配的存储槽时，返回 `waiting_resource` 和空目标，按放入槽独占认领。FDB 按受理先后分配 `queue_order`，依次检查并跳过资源未就绪的认领。每个物理库最多 256 个入库等待项，期限为 900 秒。同一槽的原任务进入锁站阶段后，另一请求不能认领该来源。现有机械任务占用整库期间仍按期清理等待项，保留占用者的命令与预约。执行者恢复时先检查期限，过期项标记为 `expired` 并释放认领，保留原放入记录。原认领不占机械手。用 `POST /libraries/{serial}/admin/ie-intakes/{operation}/cancel?management_domain={uuid}` 取消仍在等待的认领。原操作者须同时具有对应操作的权限（收回用 `move`，入库用 `intake`）和 `cancel_intake`，两者均按原物理库和目标逻辑库授权。CLI 使用 `tape intake --request FILE --cancel`，单盘收回直接使用原 MOVE 收回文件，SDK 使用 `cancel_ie_intake`。取消与选定目标在同一认领记录上互斥。取消事务按原期限判定，达到期限即返回 `expired`，不依赖后台清理进度。等槽预览在授权期间转为正式任务时，原请求核对认领身份和来源证明后返回该任务回执，不能认领批次子任务。已选择目标时返回 409，不释放在途资源。
 
 入库或受控收回在提交 MOVE 意图前遇到授权故障时停止原任务。锁站后先保存清理决定和原锁凭证，复核并释放原锁后进入 `refused`。原始放入记录或交接继续保留。单盘和批次回执的 `reason` 可区分 `issuance_unavailable`（发行核验故障）、`issuance_revoked`（发行核验拒绝）、`authorization_unavailable`（操作授权故障）和 `authorization_revoked`（操作授权拒绝）。
 
@@ -216,6 +220,8 @@ CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape inta
 正文包括新 `request_id`、一次性 `evidence_id`、`barcode`、`media_identity`、解除争议时返回的 `expected_revision`（取 `confirm` 回执的 `revision`）、`original_generation`、`command` 和 `outcome`。从物理库槽位的 `reservation.move_operation` 和 `reservation.command` 取得原操作和命令，收回时原操作与交接代次不同。
 
 待核对期间，批次项和槽位保留 `outcome_unconfirmed` 及原命令号。仅有发令意图时不显示拒绝原因。证明未发令后显示 `reason=move_not_issued`，设备明确拒绝后显示 `reason=device_rejected`。受控收回批次的命令号位于 `execution.command`，出库和纯机械收回位于 `command`。这些原因不释放占用，仍须完成核对和清理。
+
+受控搬运核对完成后，若还在等待解锁，批次项显示 `unlocking` 并保留原原因。槽位的 `cleanup` 单独显示原操作号、`state=unlocking` 和原因。主动取消时显示 `cancel_requested`。清理不恢复已释放的介质预约，解锁完成后清理信息消失。
 
 - `export_device_rejected` 仅用于原命令已有设备拒绝证明、争议核验后需要更新身份修订的情形。更新后仍要核实原位、预约和站锁才能结清。
 - `export_not_issued` 要求 FDB 已保存原执行者的未发令证明。未知结果不能按未发令处理。

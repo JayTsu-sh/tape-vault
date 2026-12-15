@@ -3845,6 +3845,75 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
             .unwrap()["revision"]
             .clone()
     };
+    // A complete current 05/24/00 leaves the same cartridge threaded.
+    // The next request must still be able to return it to storage.
+    sim.reject_unloads(true);
+    Box::pin(async {
+        let publish = async || {
+            let sample = executor::management::capture_changer(
+                &sim.changer_as(u32::from(changer_claim.node)),
+                &serial,
+                &drives,
+                changer_claim.node,
+                changer_claim.round,
+            )
+            .unwrap();
+            catalog
+                .record_changer_inventory_sample(
+                    &serial,
+                    route,
+                    changer_claim,
+                    &sample.observation,
+                    sample.element_placements.as_ref().map(|p| &p.slots),
+                )
+                .await
+                .unwrap();
+        };
+        publish().await;
+        let (mut input, proof) = prepare_drive_return().await;
+        input["source_proofs"] = proof["source_proofs"].clone();
+        sim.insert_cartridge(SimCartridge::blank("OCCUPYL8", 1 << 20), 1)
+            .unwrap();
+        publish().await;
+        let (_, receipt) = send("POST", "/admin/move-batches", input).await;
+        assert_eq!(
+            receipt["items"][0]["state"], "waiting_resource",
+            "{receipt}"
+        );
+        assert_eq!(receipt["items"][0]["reason"], "storage_unavailable");
+        assert_eq!(receipt["items"][0]["target"], actual_home);
+        assert_eq!(counts(), initial);
+        sim.remove_test_storage(1, "OCCUPYL8");
+        publish().await;
+        let url = format!(
+            "{}?management_domain={domain}",
+            receipt["status_url"].as_str().unwrap()
+        );
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            let (_, status) = send("GET", &url, Value::Null).await;
+            let item = &status["items"][0];
+            if item["state"] == "rejected" {
+                assert_eq!(item["reason"], "device_rejected", "{status}");
+                assert_eq!(item["execution"]["phase"], "unloading");
+                assert!(item["execution"]["unload"]["command"].is_string());
+                assert_eq!(item["execution"]["unload"]["settled"], false);
+                break;
+            }
+            assert!(Instant::now() < until, "{status}");
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        // Draining invalidates the last placement sample. Restore fresh
+        // evidence for the next independent identity-dispute scenario.
+        publish().await;
+    })
+    .await;
+    sim.reject_unloads(false);
+    catalog
+        .unbound_mount_fixture(&serial, "T001L8", media)
+        .await;
+    assert_eq!(counts(), (initial.0 + 1, initial.1));
+    let initial = counts();
     let (mut stale, proof) = prepare_drive_return().await;
     let revision = revise("dispute", None).await;
     let (_,frozen_receipt)=send("POST","/admin/move-batches/prepare",json!({"management_domain":domain,"request_id":Uuid::new_v4(),"barcodes":["T001L8"],"library":logical,"location":"homeslot"})).await;
@@ -4201,7 +4270,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
     sim.set_inventory_fault(Some(InventoryFault::ExceptionalEmptyDrive(map.dt_start)));
     sim.change_cartridge_identity("T001L8", media);
     decision.store(7, Ordering::SeqCst);
-    Box::pin(async {
+    let move_command = Box::pin(async {
         let claim = changer_claim;
         let held = loop {
             let (_, receipt) = send("GET", &status_url, Value::Null).await;
@@ -4339,6 +4408,11 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
         );
         let (_, receipt) = send("GET", &status_url, Value::Null).await;
         assert_eq!(receipt["items"][0]["state"], "outcome_unconfirmed");
+        let execution = &receipt["items"][0]["execution"];
+        assert_eq!(execution["phase"], "moving");
+        assert_eq!(execution["command"], held["command"]);
+        assert_eq!(execution["unload"]["settled"], true);
+        held["command"].clone()
     })
     .await;
     sim.set_inventory_fault(None);
@@ -4368,6 +4442,14 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
     );
     decision.store(0, Ordering::SeqCst);
     assert_eq!(counts(), (initial.0 + 1, initial.1 + 1));
+    let confirmed = &terminal["items"][0]["execution"];
+    assert_eq!(confirmed["phase"], "confirmed");
+    assert_eq!(confirmed["command"], move_command);
+    assert_eq!(
+        confirmed["unload"]["command"],
+        original["unload"]["command"]
+    );
+    assert_eq!(confirmed["unload"]["settled"], true);
     assert_eq!(terminal["items"][0]["source"], map.dt_start);
     assert_eq!(terminal["items"][0]["target"], actual_home);
     assert_eq!(
@@ -4549,6 +4631,20 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
     else {
         panic!("missing unlock")
     };
+    let (_, view) = query_gateway(&listener, &serial, domain, &[operator]).await;
+    let (_, cancelling) = send(
+        "GET",
+        &format!(
+            "{}?management_domain={domain}",
+            accepted["status_url"].as_str().unwrap()
+        ),
+        Value::Null,
+    )
+    .await;
+    for row in [&view["slots"][0]["cleanup"], &cancelling["items"][0]] {
+        assert_eq!(row["state"], "unlocking", "{row}");
+        assert_eq!(row["reason"], "cancel_requested", "{row}");
+    }
     device
         .release_ie_lock(address, gate.name(), lock, claim.reservation())
         .unwrap();
@@ -4827,6 +4923,14 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
     let receipt = send("POST", &reconciliation_path, verify.clone()).await;
     assert_eq!(receipt.0, StatusCode::OK, "{receipt:?}");
     clean().await.unwrap();
+    let (_, cleaning) = send("POST", "/admin/move-batches", original_request.clone()).await;
+    let (_, view) = query_gateway(&listener, &serial, domain, &[operator]).await;
+    assert!(view["slots"][0]["reservation"].is_null());
+    assert_eq!(view["slots"][0]["cleanup"]["operation"], json!(gate.name()));
+    for row in [&cleaning["items"][0], &view["slots"][0]["cleanup"]] {
+        assert_eq!(row["state"], "unlocking", "{row}");
+        assert_eq!(row["reason"], "move_not_issued", "{row}");
+    }
     device
         .release_ie_lock(address, gate.name(), lock, claim.reservation())
         .unwrap();
@@ -5053,6 +5157,18 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
     sim.insert_cartridge(SimCartridge::blank("BLOCKER", 1 << 20), 3)
         .unwrap();
     publish_replacement().await;
+    let expired_cancel = prepare_submission("T004L8", Uuid::new_v4()).await;
+    let (_, queued) = send("POST", &inbound_path, expired_cancel.clone()).await;
+    catalog
+        .expire_claim_fixture(namespace, &serial, address)
+        .await;
+    let url = format!(
+        "{}/cancel?management_domain={domain}",
+        queued["status_url"].as_str().unwrap()
+    );
+    let (_, ended) = send("POST", &url, Value::Null).await;
+    assert_eq!(ended["execution"]["phase"], "expired", "{ended}");
+    assert_eq!(send("POST", &inbound_path, expired_cancel).await.1, ended);
     let expiring = prepare_submission("T004L8", Uuid::new_v4()).await;
     let (status, queued) = send("POST", &inbound_path, expiring.clone()).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
@@ -5118,6 +5234,17 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
         .move_medium_once(map.storage_start + 3, map.dt_start)
         .unwrap();
     publish_replacement().await;
+    let replay = catalog
+        .ie_intake_preview(
+            &serial,
+            route,
+            domain,
+            operator,
+            "T004L8",
+            &serde_json::from_value(competing.clone()).unwrap(),
+        )
+        .await
+        .unwrap();
     let inbound_id = Uuid::parse_str(competing["operation"].as_str().unwrap()).unwrap();
     let inbound = competing;
     let (status, started) = send("POST", &inbound_path, inbound.clone()).await;
@@ -5128,6 +5255,9 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
         .unwrap()
         .unwrap();
     assert_eq!(task.request.request_id, inbound_id);
+    let resumed = catalog.request_ie_intake(route, &replay).await.unwrap();
+    assert_eq!(resumed["operation"], inbound["operation"]);
+    assert_eq!(resumed["execution"]["phase"], "locking");
     let (status, value) = send("POST", &inbound_path, late).await;
     assert_eq!(status, StatusCode::CONFLICT, "{value}");
     let (_, view) = query_gateway(&listener, &serial, domain, &[operator]).await;

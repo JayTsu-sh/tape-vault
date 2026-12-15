@@ -85,6 +85,53 @@ fn terminal_drive_receipts_require_preflight_exit() {
     }
 }
 
+#[test]
+fn unload_rejection_requires_current_sense_and_the_same_command() {
+    let request = request(Uuid::new_v4(), "SIMLIB0001", "homeslot");
+    let mut home = plan();
+    home.destination = home.source.clone();
+    home.source = MoveLocation {
+        address: home.map.dt_start,
+        kind: MoveLocationKind::Drive,
+        drive_serial: Some("SIMDRV0000".into()),
+    };
+    let command = Uuid::new_v4();
+    let proof = json!({"issuer":{"node":1,"round":2},"command":command,"status":2,
+        "sense":[0x72,5,0x24,0,0,0,0,0]});
+    let mut task = json!({"status":"running","execution":{"version":1,"plan":home,"phase":"unloading",
+        "error":"device_rejected","unload_rejection":proof,
+        "unload":{"claim":{"node":1,"round":2},"command":command,"volume":null,"writer_epoch":null,"settled":false}}});
+    validate_execution(&task, &request).unwrap();
+    // A successor owns the recovery, never the original response.
+    task["execution"]["unload"]["claim"] = json!({"node":2,"round":3});
+    task["status"] = json!("failed");
+    task["result"] = json!({"effects":"device_rejected","unload_device_rejected":command});
+    validate_execution(&task, &request).unwrap();
+    for (path, value) in [
+        ("/execution/unload_rejection/command", json!(Uuid::new_v4())),
+        (
+            "/execution/unload_rejection/sense",
+            json!([0x73, 5, 0x24, 0, 0, 0, 0, 0]),
+        ),
+        (
+            "/execution/unload_rejection/sense",
+            json!([0x72, 5, 0x24, 0]),
+        ),
+        (
+            "/execution/unload_rejection/sense",
+            json!([0x72, 4, 0x24, 0, 0, 0, 0, 0]),
+        ),
+        ("/execution/unload_rejection/status", json!(0x18)),
+        ("/execution/unload/settled", json!(true)),
+        ("/result/effects", json!("not_started")),
+        ("/result/unload_device_rejected", json!(Uuid::new_v4())),
+    ] {
+        let mut invalid = task.clone();
+        *invalid.pointer_mut(path).unwrap() = value;
+        assert!(validate_execution(&invalid, &request).is_err(), "{invalid}");
+    }
+}
+
 async fn observe(
     c: &ManagedCatalog,
     serial: &str,
@@ -413,6 +460,7 @@ async fn legacy_drive_export_closes_only_without_a_command_intent() {
             phase,
             error: None,
             unissued_move: None,
+            unload_rejection: None,
             unload_check: None,
             cancel_requested: false,
             preflight_rejection: None,

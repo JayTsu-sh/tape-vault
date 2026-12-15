@@ -1025,7 +1025,7 @@ impl IntakeCheckpoint {
 
 fn print_cancelled(receipt: Value) -> Result<()> {
     match receipt["execution"]["phase"].as_str() {
-        Some("cancelled") => {
+        Some("cancelled") if receipt.get("target") == Some(&Value::Null) => {
             crate::print_json(receipt);
             Ok(())
         }

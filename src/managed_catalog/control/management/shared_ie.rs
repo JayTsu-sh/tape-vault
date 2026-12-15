@@ -641,6 +641,16 @@ struct StationActivity {
 }
 
 impl StationActivity {
+    fn show_cleanup(&self, address: u16, logical: Option<Uuid>, slot: &mut Value) {
+        if let Some(gate) = &self.export
+            && gate.binding.plan.destination.address == address
+            && logical.is_none_or(|id| gate.binding.logical_library == Some(id))
+            && let DispatchPhase::Cleaning { reason, .. } = gate.phase
+        {
+            slot["cleanup"] = json!({"operation":gate.name(),"state":"unlocking","reason":gate.cleanup_reason(reason)});
+        }
+    }
+
     async fn load(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Self> {
         Ok(Self {
             inbound: intake::pending_at(tr, ns, serial).await?,
@@ -763,6 +773,7 @@ pub(in crate::managed_catalog) async fn logical_ie_status_at(
                 value = json!({"address":address,"state":"reserved"});
             }
         }
+        activity.show_cleanup(address, Some(logical), &mut value);
         show_pickup_time(&mut value, pickup_since);
         slots.push(value);
     }
@@ -1321,7 +1332,9 @@ impl ManagedCatalog {
                         .await?;
                     show_pickup_time(row, pickup_since);
                 }
-                slots.push(json!({"address":address,"shared":true,"reservation":reservation,"case_id":case}));
+                let mut slot = json!({"address":address,"shared":true,"reservation":reservation,"case_id":case});
+                activity.show_cleanup(address, None, &mut slot);
+                slots.push(slot);
             }
         }
         let evidence =

@@ -279,7 +279,10 @@ impl ManagedCatalog {
                             }
                             return Ok(Admission::Claim(Box::new(saved)).receipt());
                         }
-                        if task_at(&tr, ns, serial, id).await?.is_some() {
+                        if let Some(saved) = task_at(&tr, ns, serial, id).await? {
+                            if saved.batch.is_none() && wait.matches_task(&saved) {
+                                return Ok(saved.receipt());
+                            }
                             return Err(CatalogError::IdempotencyMismatch);
                         }
                         require_direct_id(&tr, serial, id).await?;
@@ -336,7 +339,12 @@ impl ManagedCatalog {
                         }
                         if saved.phase == ClaimPhase::WaitingResource {
                             handoff::drive::require_admitting(&tr, ns, serial).await?;
-                            finish(&tr, &mut saved, ClaimPhase::Cancelled).await?;
+                            let phase = if chrono::Utc::now().timestamp() >= saved.deadline {
+                                ClaimPhase::Expired
+                            } else {
+                                ClaimPhase::Cancelled
+                            };
+                            finish(&tr, &mut saved, phase).await?;
                         }
                         Ok(Admission::Claim(Box::new(saved)).receipt())
                     }

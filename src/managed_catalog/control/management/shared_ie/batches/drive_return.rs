@@ -518,6 +518,7 @@ pub(super) async fn resolve(
     barcode: &str,
     request: &PrepareMoveBatch,
     logical_filter: Option<Uuid>,
+    prepared_home: Option<u16>,
 ) -> Result<Option<ResolvedSource>> {
     let Some(drive) = observed_barcode_drive_at(tr, ns, serial, barcode).await? else {
         return Ok(None);
@@ -568,7 +569,7 @@ pub(super) async fn resolve(
             }
             Err(error) => return Err(error),
         };
-    let Some(home) = history::mounted_home(
+    let home = match history::checked_mounted_home(
         tr,
         ns,
         serial,
@@ -577,16 +578,24 @@ pub(super) async fn resolve(
         &mount.map,
         assignment.as_ref(),
     )
-    .await?
-    else {
-        return Ok(Some(reject("home_unverified")));
+    .await
+    {
+        Ok(Some(home)) => home,
+        Ok(None) => return Ok(Some(reject("home_unverified"))),
+        Err(error) if matches!(error.domain(), CatalogError::HomeConflict) => {
+            return Ok(Some(reject("home_conflict")));
+        }
+        Err(error) => return Err(error),
     };
     if logical_libraries::storage_library_at(tr, ns, serial, home).await? != owner {
         return Ok(Some(reject("home_unverified")));
     }
-    if current_ie_inventory_at(tr, ns, serial)
-        .await?
-        .is_none_or(|inventory| inventory.occupied_storage.contains(&home))
+    // An already prepared return keeps waiting for its exact destination.
+    // The arming path checks current capacity again before enqueuing the child.
+    if prepared_home != Some(home)
+        && current_ie_inventory_at(tr, ns, serial)
+            .await?
+            .is_none_or(|inventory| inventory.occupied_storage.contains(&home))
     {
         return Ok(Some(reject("home_unavailable")));
     }
@@ -663,6 +672,7 @@ pub(super) async fn still_bound(
         &path.plan.barcode,
         request,
         path.logical_library,
+        Some(path.plan.destination.address),
     )
     .await?;
     Ok(found
@@ -686,6 +696,17 @@ pub(super) async fn receipt(
     let task = read_task_at(tr, path.namespace, serial, binding.epoch, operation)
         .await?
         .ok_or(CatalogError::Corrupt("驱动器归槽缺少原 MOVE 任务"))?;
+    if task["status"] == "succeeded" {
+        for field in ["unload_command", "move_command"] {
+            if task["result"][field]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .is_none_or(|id| id.is_nil())
+            {
+                return Err(CatalogError::Corrupt("驱动器归槽成功回执缺少原命令号"));
+            }
+        }
+    }
     Ok(Some((task, binding)))
 }
 
@@ -790,6 +811,15 @@ impl ManagedCatalog {
     pub(crate) async fn assert_busy_drive_yields(&self, ns: Uuid, serial: &str, drive: &str) {
         let tr = self.db.create_trx().unwrap();
         let first = queued_child_at(&tr, ns, serial).await.unwrap().unwrap();
+        assert!(
+            tr.get(
+                &identity_key(ns, serial, VISIBLE_TASK, first.epoch(), first.operation()),
+                false
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
         // The same UUID in a new epoch must not release an old child's index.
         let binding = binding_at(&tr, serial, &first).await.unwrap().unwrap();
         assert!(
@@ -819,7 +849,7 @@ impl ManagedCatalog {
         later.queue_order += 1;
         let operation = Uuid::from_u128(1);
         let duplicate = later.path.request(serial, later.epoch, operation).unwrap();
-        enqueue_at(&tr, serial, &duplicate).await.unwrap();
+        enqueue_task_at(&tr, serial, &duplicate).await.unwrap();
         write(&tr, &binding_key(serial, operation), &later).unwrap();
         assert_eq!(
             queued_child_at(&tr, ns, serial)
@@ -1103,7 +1133,7 @@ impl ManagedCatalog {
                         if path.drive_busy(&tr, serial, &child).await? {
                             return Ok(false);
                         }
-                        match enqueue_at(&tr, serial, &child).await {
+                        match enqueue_task_at(&tr, serial, &child).await {
                             Err(error)
                                 if matches!(error.domain(), CatalogError::ManagementQueueFull) =>
                             {

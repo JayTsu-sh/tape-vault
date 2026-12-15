@@ -161,6 +161,7 @@ struct ActiveDrive {
     yielded: Option<(u64, uuid::Uuid)>,
     recalled_at: Option<Instant>,
     move_command: Option<(uuid::Uuid, uuid::Uuid)>,
+    rejected_unload: Option<(uuid::Uuid, uuid::Uuid, Vec<u8>)>,
     refused_unload: Option<(uuid::Uuid, uuid::Uuid)>,
     validation_command: Option<(uuid::Uuid, uuid::Uuid)>,
     validation_proof: Option<(uuid::Uuid, validate::ValidationProof)>,
@@ -267,6 +268,7 @@ impl Worker {
             recalled_at: None,
             move_command: None,
             refused_unload: None,
+            rejected_unload: None,
             assign_command: None,
             intake_unload: None,
             reclaim_due: Instant::now(),
@@ -1356,7 +1358,7 @@ fn no_medium(device: &dyn ScsiTransport) -> Result<bool> {
 }
 
 fn observed_media_unthreaded(tape: &TapeDrive<'_>) -> Result<bool> {
-    match tape.test_unit_ready_with_sense() {
+    match tape.test_unit_ready_once() {
         // IBM LTO reports 04/02 with a cartridge parked for the robot.
         // Callers use this to settle an issued UNLOAD. A MOVE also requires
         // the changer to verify the original cartridge identity and Access.

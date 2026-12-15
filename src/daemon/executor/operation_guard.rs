@@ -12,6 +12,22 @@ pub(in crate::daemon) fn confirmed_device_failure(error: &TapeError) -> bool {
         if !matches!(sense_key,2|6|0x0b) && sense.as_deref().and_then(|raw|raw.current_condition())==Some((*sense_key,*asc,*ascq)))
 }
 
+// A hardware or medium error can indicate partial motion. Only a complete
+// current ILLEGAL REQUEST proves that the submitted command was rejected.
+pub(in crate::daemon) fn current_device_rejection(error: &TapeError) -> Option<&[u8]> {
+    if crate::scsi::reservation::ownership_lost(error) || !confirmed_device_failure(error) {
+        return None;
+    }
+    match error {
+        TapeError::ScsiCommand {
+            sense_key: 5,
+            sense: Some(sense),
+            ..
+        } => Some(sense.raw_bytes()),
+        _ => None,
+    }
+}
+
 fn confirmed_response(cdb: &[u8], error: &TapeError) -> bool {
     if crate::scsi::reservation::ownership_lost(error) {
         return false;

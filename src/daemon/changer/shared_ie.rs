@@ -795,23 +795,12 @@ impl MovePreflight {
         let rejection = if self.unissued(error) {
             None
         } else {
-            // A hardware/medium error can mean partial transport. Only a current
-            // ILLEGAL REQUEST proves the device rejected this submitted MOVE.
-            if !self.submitted.get()
-                || reservation::ownership_lost(error)
-                || !crate::daemon::executor::operation_guard::confirmed_device_failure(error)
-            {
+            if !self.submitted.get() {
                 return None;
             }
-            let crate::error::TapeError::ScsiCommand {
-                sense_key: 5,
-                sense: Some(sense),
-                ..
-            } = error
-            else {
-                return None;
-            };
-            Some(sense.raw_bytes().to_vec())
+            Some(
+                crate::daemon::executor::operation_guard::current_device_rejection(error)?.to_vec(),
+            )
         };
         Some(StoppedMove {
             operation,

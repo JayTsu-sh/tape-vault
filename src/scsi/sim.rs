@@ -215,6 +215,8 @@ struct LibState {
     #[cfg(all(test, feature = "fdb"))]
     reject_moves: bool,
     #[cfg(all(test, feature = "fdb"))]
+    reject_unloads: bool,
+    #[cfg(all(test, feature = "fdb"))]
     fail_mount_sample: bool,
     #[cfg(all(test, feature = "fdb"))]
     drive_identity_reads_until_miss: std::cell::Cell<u8>,
@@ -471,6 +473,10 @@ impl SimLibrary {
         lock(&self.state).reject_moves = enabled;
     }
     #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn reject_unloads(&self, enabled: bool) {
+        lock(&self.state).reject_unloads = enabled;
+    }
+    #[cfg(all(test, feature = "fdb"))]
     pub(crate) fn delay_station(&self) {
         lock(&self.state).delay_station = true;
     }
@@ -637,6 +643,8 @@ impl SimLibrary {
                 delayed: None,
                 #[cfg(all(test, feature = "fdb"))]
                 reject_moves: false,
+                #[cfg(all(test, feature = "fdb"))]
+                reject_unloads: false,
                 #[cfg(all(test, feature = "fdb"))]
                 fail_mount_sample: false,
                 #[cfg(all(test, feature = "fdb"))]
@@ -2182,6 +2190,10 @@ fn drive_command(
             let load = cdb[4] & 0x01 != 0;
             if st.drives[idx].cartridge.is_none() {
                 return check(SENSE_KEY_NOT_READY, 0x3A, 0x00);
+            }
+            #[cfg(all(test, feature = "fdb"))]
+            if !load && st.reject_unloads {
+                return illegal_request();
             }
             if !load {
                 st.drive_flush(idx);

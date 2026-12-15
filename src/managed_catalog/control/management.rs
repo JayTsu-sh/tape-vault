@@ -101,6 +101,8 @@ async fn project_progress(tr: &Transaction, value: &mut Value) -> Result<()> {
 }
 
 const MAX_QUEUED: usize = 100;
+// One empty key per ordinary task. The paginated API never walks private children.
+const VISIBLE_TASK: u8 = 0x90;
 
 pub(crate) fn prefix(namespace: Uuid, kind: u8) -> Vec<u8> {
     let mut out = key(b'@');
@@ -546,6 +548,25 @@ pub(super) async fn enqueue_at(
     serial: &str,
     request: &ManagementRequest,
 ) -> Result<Value> {
+    let value = enqueue_task_at(tr, serial, request).await?;
+    tr.set(
+        &identity_key(
+            request.namespace(),
+            serial,
+            VISIBLE_TASK,
+            request.epoch(),
+            request.operation(),
+        ),
+        b"",
+    );
+    Ok(value)
+}
+
+async fn enqueue_task_at(
+    tr: &Transaction,
+    serial: &str,
+    request: &ManagementRequest,
+) -> Result<Value> {
     let ns = request.namespace();
     let queued = read_page(
         tr,
@@ -791,52 +812,31 @@ impl ManagedCatalog {
         }
         let tr = self.db.create_trx()?;
         let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
-        let w = window(&tr, ns).await?;
-        let prefix = library_prefix(ns, serial, b'o');
+        let prefix = library_prefix(ns, serial, VISIBLE_TASK);
         if after.is_some_and(|key| !key.starts_with(&prefix) || key.len() != prefix.len() + 24) {
             return Err(CatalogError::Invalid("管理分页游标无效"));
         }
-        // A raw next cursor embeds the child's operation UUID. Only expose a
-        // visible task key, and keep scanning past pages of private children.
-        let mut cursor = after.map(<[u8]>::to_vec);
-        loop {
-            let rows = read_page(&tr, &prefix, cursor.as_deref(), limit, false).await?;
-            let mut items = Vec::new();
-            let mut last_visible = None;
-            for (key, raw) in rows.items {
-                if key.len() != prefix.len() + 24 {
-                    return Err(CatalogError::Corrupt("管理请求键编码"));
-                }
-                let epoch = read_u64(&key[prefix.len()..prefix.len() + 8]);
-                let operation = uuid_from(&key[prefix.len() + 8..])?;
-                require_retained(w, epoch, operation)
-                    .map_err(|_| CatalogError::Corrupt("管理记录代次无效"))?;
-                if shared_ie::is_drive_return(&tr, ns, serial, epoch, operation).await? {
-                    continue;
-                }
-                let mut value = task(&raw, serial, ns, epoch, operation)?;
-                require_queue(&tr, ns, serial, epoch, operation, &value).await?;
-                notifications::require_changed_at(
-                    &tr,
-                    ns,
-                    serial,
-                    &task_entity(epoch, operation),
-                    "task.status.changed",
-                    Some(&task_event_view(&value)),
-                )
-                .await?;
-                project_progress(&tr, &mut value).await?;
-                items.push(value);
-                last_visible = Some(key);
+        let rows = read_page(&tr, &prefix, after, limit, false).await?;
+        let mut items = Vec::with_capacity(rows.items.len());
+        for (key, raw) in rows.items {
+            if key.len() != prefix.len() + 24 || !raw.is_empty() {
+                return Err(CatalogError::Corrupt("管理任务索引编码"));
             }
-            if rows.next.is_none() || !items.is_empty() {
-                return Ok(Page {
-                    items,
-                    next: rows.next.and(last_visible),
-                });
+            let epoch = read_u64(&key[prefix.len()..prefix.len() + 8]);
+            let operation = uuid_from(&key[prefix.len() + 8..])?;
+            if shared_ie::is_drive_return(&tr, ns, serial, epoch, operation).await? {
+                return Err(CatalogError::Corrupt("公开任务索引包含内部归槽任务"));
             }
-            cursor = rows.next;
+            let mut value = read_task_at(&tr, ns, serial, epoch, operation)
+                .await?
+                .ok_or(CatalogError::Corrupt("管理任务索引缺少原请求"))?;
+            project_progress(&tr, &mut value).await?;
+            items.push(value);
         }
+        Ok(Page {
+            items,
+            next: rows.next,
+        })
     }
     pub async fn next_management(
         &self,
@@ -1325,6 +1325,28 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        // A dense prefix of private task rows cannot delay a limit=1 query.
+        // Deliberately omit their projections: listing must not read them.
+        let tr = c.db.create_trx().unwrap();
+        for i in 1..=2_000 {
+            tr.set(
+                &identity_key(ns, &serial, b'o', 1, Uuid::from_u128(i)),
+                b"{}",
+            );
+        }
+        tr.commit().await.unwrap();
+        let first_page = c
+            .list_management_tasks(&serial, route, None, 1)
+            .await
+            .unwrap();
+        let cursor = first_page.next.unwrap();
+        let first_id = Uuid::parse_str(first_page.items[0]["operation"].as_str().unwrap()).unwrap();
+        assert!(cursor.ends_with(first_id.as_bytes()));
+        let next = c
+            .list_management_tasks(&serial, route, Some(&cursor), 1)
+            .await
+            .unwrap();
+        assert_ne!(first_page.items, next.items);
         let mut cursor = None;
         let mut count = 0;
         loop {

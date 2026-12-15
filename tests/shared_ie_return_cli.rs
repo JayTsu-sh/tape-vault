@@ -1,4 +1,4 @@
-//! Public ltfsctl against a private Unix socket. No FDB or device access.
+//! Public ltfsctl against private Unix and loopback TCP sockets. No FDB or device access.
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -140,6 +140,127 @@ fn run(pool_at: Option<usize>, phases: &[&str]) {
         );
     } else {
         assert!(!saved && err.contains("--pool"), "{err}");
+    }
+}
+
+#[test]
+fn polling_survives_a_stalled_first_gateway() {
+    use std::net::TcpListener;
+    for single in [true, false] {
+        let dir = std::env::temp_dir().join(format!("ie-poll-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let bind = || {
+            let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            socket
+        };
+        let first = bind();
+        let second = bind();
+        let domain = Uuid::new_v4();
+        let generation = Uuid::new_v4();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ltfsctl"));
+        cmd.current_dir(&dir).args([
+            "-e",
+            &first.local_addr().unwrap().to_string(),
+            "-e",
+            &second.local_addr().unwrap().to_string(),
+            "--management-domain",
+            &domain.to_string(),
+            "tape",
+            "move",
+            "T001L8",
+            "-l",
+            "LIB",
+            "-L",
+            "homeslot",
+            "--request",
+            "checkpoint.json",
+        ]);
+        if single {
+            cmd.args(["--handoff-generation", &generation.to_string()]);
+        }
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut held = Vec::new();
+        let mut served = 0;
+        let mut operation = Value::Null;
+        let mut batch = json!({"batch_id":format!("batch-{}",Uuid::new_v4()),"source_proofs":{"T001L8":Uuid::new_v4()},
+            "items":[{"item_id":Uuid::new_v4(),"barcode":"T001L8","state":"prepared"}]});
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                break;
+            }
+            let (mut stream, healthy) = if let Ok((stream, _)) = first.accept() {
+                (stream, false)
+            } else if let Ok((stream, _)) = second.accept() {
+                (stream, true)
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let get = line.starts_with("GET ");
+            let prepare = line.contains("/move-batches/prepare");
+            let mut len = 0;
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            if get && !healthy {
+                held.push(stream);
+                continue;
+            }
+            if get {
+                served += 1;
+            } else {
+                assert!(!healthy);
+                let mut bytes = vec![0; len];
+                reader.read_exact(&mut bytes).unwrap();
+                operation = serde_json::from_slice::<Value>(&bytes).unwrap()["request_id"].clone();
+            }
+            let body=if single{
+                json!({"operation":operation,"physical_library":"LIB","logical_library":null,"barcode":"T001L8",
+                    "deposit_generation":generation,"execution":{"phase":if get {"succeeded"}else{"locking"}}})
+            } else {
+                batch["request_id"]=operation.clone();
+                if !prepare {
+                    batch["status"]=json!(if get {"succeeded"} else {"in_progress"});
+                    batch["items"][0]["state"]=json!(if get {"succeeded"}else{"waiting_resource"});
+                }
+                batch.clone()
+            }.to_string();
+            let status = if get || prepare { 200 } else { 202 };
+            write!(
+                stream,
+                "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            out.status.success(),
+            "single={single} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!((held.len(), served), (1, 1));
     }
 }
 
@@ -324,12 +445,18 @@ fn cancel_verifies_return_and_deposit_before_reporting_success() {
             "deposit_generation",
             "logical_library",
             "phase",
+            "target",
+            "missing_target",
             "valid",
         ] {
             let mut reply = json!({"physical_library":"LIB","logical_library":logical,"operation":request,
-                "barcode":"T001L8","deposit_generation":generation,"source":101,"execution":{"phase":"cancelled"}});
+                "barcode":"T001L8","deposit_generation":generation,"source":101,"target":null,"execution":{"phase":"cancelled"}});
             match field {
                 "valid" => (),
+                "target" => reply[field] = json!(1002),
+                "missing_target" => {
+                    reply.as_object_mut().unwrap().remove("target");
+                }
                 "phase" => reply["execution"]["phase"] = json!("waiting_resource"),
                 "logical_library" if kind == "physical-return" => reply[field] = json!("bad"),
                 _ => reply[field] = json!(Uuid::new_v4()),
