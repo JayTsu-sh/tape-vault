@@ -712,7 +712,10 @@ pub fn move_batch(
         }
         let polling = client.clone().with_timeouts(Duration::ZERO, timeout);
         match polling.get_move_batch(domain, batch) {
-            Ok(current) => receipt = current,
+            Ok(current) => {
+                prepared.verify_receipt(&current)?;
+                receipt = current;
+            }
             Err(ClientError::NoLeader(_)) => {}
             Err(error) => return Err(error.into()),
         }
@@ -1102,6 +1105,8 @@ fn return_shared_move(
         original.request,
         original.generation,
     )?;
+    // Pin even a null owner. Later polls cannot switch to a different library.
+    let resolved = serde_json::from_value(receipt["logical_library"].clone())?;
     let deadline = Instant::now() + Duration::from_secs(900);
     let mut current = receipt;
     loop {
@@ -1115,7 +1120,10 @@ fn return_shared_move(
                     "expired" => "共享收回排队已过期",
                     "cancelled" => "共享收回已取消",
                     "claim_ended" => "共享收回原认领已结束",
-                    _ => "共享收回未发令并已结清",
+                    _ if current["reason"] == "device_rejected" => {
+                        "设备明确拒绝共享收回，原操作已结清"
+                    }
+                    _ => "共享收回被拒绝，原操作已结清",
                 };
                 crate::print_json(current);
                 return Err(reason.into());
@@ -1142,7 +1150,17 @@ fn return_shared_move(
                 .with_timeouts(Duration::ZERO, budget)
                 .get_ie_intake(domain, &original.serial, original.request)
             {
-                Ok(status) => current = status,
+                Ok(status) => {
+                    FdbClient::verify_return_receipt(
+                        &status,
+                        &original.serial,
+                        &original.barcode,
+                        resolved,
+                        original.request,
+                        original.generation,
+                    )?;
+                    current = status;
+                }
                 Err(ClientError::NoLeader(_)) => {}
                 Err(error) => return Err(error.into()),
             }
@@ -1315,7 +1333,9 @@ mod tests {
                 posts.push(post.clone());
                 if posts.len() == 2 {
                     let reply =
-                        json!({"operation":post["request_id"],"execution":{"phase":"succeeded"}})
+                        json!({"operation":post["request_id"],"execution":{"phase":"succeeded"},
+                            "physical_library":post["physical_library"],"logical_library":Uuid::new_v4(),
+                            "barcode":"T001L8","deposit_generation":post["handoff_generation"]})
                             .to_string();
                     write!(stream,"HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",reply.len(),reply).unwrap();
                 }

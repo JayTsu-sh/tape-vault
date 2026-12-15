@@ -15,6 +15,7 @@ fn run(pool_at: Option<usize>, phases: &[&str]) {
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let id = Uuid::new_v4().to_string();
+    let assigned = Uuid::new_v4();
     let mut args = vec![
         "tape",
         "move",
@@ -91,8 +92,19 @@ fn run(pool_at: Option<usize>, phases: &[&str]) {
             reader.read_exact(&mut body).unwrap();
             operation = serde_json::from_slice::<Value>(&body).unwrap()["request_id"].clone();
         }
-        let body =
-            json!({"operation":operation,"execution":{"phase":phases[requests]}}).to_string();
+        let phase = phases[requests];
+        let wrong = phase == "wrong";
+        let changed = phase == "changed";
+        let logical = if changed {
+            Some(Uuid::new_v4())
+        } else {
+            (phases[0] == "locking").then_some(assigned)
+        };
+        let body = json!({"operation":operation,"physical_library":if wrong {"OTHER"} else {"LIB"},
+            "logical_library":logical,"barcode":if phase=="label" {"OTHER1L8"} else {"T001L8"},
+            "deposit_generation":if phase=="generation" {Uuid::new_v4().to_string()} else {id.clone()},
+            "reason":if phases[requests]=="refused" {"device_rejected"} else {""},"execution":{"phase":if wrong || changed || matches!(phase,"label"|"generation") {"succeeded"} else {phase}}})
+        .to_string();
         let status = if requests == 0 { 202 } else { 200 };
         write!(
             stream,
@@ -107,9 +119,20 @@ fn run(pool_at: Option<usize>, phases: &[&str]) {
     std::fs::remove_dir_all(dir).unwrap();
     let err = String::from_utf8_lossy(&output.stderr);
     assert_eq!(requests, phases.len(), "{err}");
-    assert!(!output.status.success());
+    assert_eq!(
+        output.status.success(),
+        phases.last() == Some(&"succeeded"),
+        "{err}"
+    );
     if let Some(phase) = phases.last() {
         assert!(saved);
+        if *phase == "refused" {
+            assert!(err.contains("设备明确拒绝"), "{err}");
+        }
+        if matches!(*phase, "wrong" | "changed" | "label" | "generation") {
+            assert!(err.contains("回执"), "{err}");
+            return;
+        }
         assert_eq!(
             serde_json::from_slice::<Value>(&output.stdout).unwrap()["execution"]["phase"],
             *phase,
@@ -129,7 +152,7 @@ fn pool_conflicts_before_any_checkpoint_or_request() {
 
 #[test]
 fn terminal_return_receipts_stop_post_and_poll() {
-    for phase in ["cancelled", "expired", "claim_ended"] {
+    for phase in ["cancelled", "expired", "claim_ended", "refused"] {
         run(None, &[phase]);
         run(None, &["waiting_resource", phase]);
     }
@@ -175,4 +198,46 @@ fn scoped_batch_queries_and_cancellations_never_contact_gateway() {
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reject_wrong_return_on_submission_and_poll() {
+    for mismatch in ["wrong", "label", "generation"] {
+        run(None, &[mismatch]);
+        run(None, &["locking", mismatch]);
+    }
+    run(None, &["locking", "succeeded"]);
+    run(None, &["locking", "changed"]);
+    run(None, &["waiting_resource", "changed"]);
+}
+
+#[test]
+fn shared_commands_reject_pool_before_domain_discovery() {
+    let dir = std::env::temp_dir().join(format!("ie-pool-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    for command in ["intake", "pickup", "deposit", "inspect-remove"] {
+        for flag in ["-p", "--pool"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+                .current_dir(&dir)
+                .args([
+                    "-e",
+                    &format!("unix:{}/missing", dir.display()),
+                    "tape",
+                    command,
+                    flag,
+                    &Uuid::new_v4().to_string(),
+                    "--request",
+                    "checkpoint.json",
+                ])
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && err.contains("--pool"),
+                "{command} {flag} {err}"
+            );
+            assert!(!dir.join("checkpoint.json").exists());
+        }
+    }
+    std::fs::remove_dir(dir).unwrap();
 }

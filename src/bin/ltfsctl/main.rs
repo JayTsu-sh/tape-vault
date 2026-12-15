@@ -460,6 +460,19 @@ fn main() {
     }
     let mut c = Client::new(args.endpoints.clone());
     let r: Result<(), Box<dyn std::error::Error>> = (|| {
+        if args.pool.is_some()
+            && matches!(
+                &args.cmd,
+                Cmd::Tape {
+                    cmd: TapeCmd::Pickup(_)
+                        | TapeCmd::Deposit(_)
+                        | TapeCmd::InspectRemove(_)
+                        | TapeCmd::Intake(_)
+                }
+            )
+        {
+            return Err("共享 I/E 入库和门操作不接受 --pool 或 -p".into());
+        }
         if let Cmd::Tape {
             cmd: TapeCmd::Move(command),
         } = &args.cmd

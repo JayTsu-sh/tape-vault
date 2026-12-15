@@ -248,12 +248,47 @@ impl FdbClient {
         {
             return Err(invalid("共享收回的条码、逻辑库或原交接代次无效"));
         }
-        let barcode = crate::client::encode_query(barcode);
-        self.shared_ie_request(domain,serial,&format!("tapes/{barcode}/return"),request,
+        let encoded = crate::client::encode_query(barcode);
+        let receipt=self.shared_ie_request(domain,serial,&format!("tapes/{encoded}/return"),request,
             Some(match logical {
                 Some(id)=>json!({"request_id":request,"logical_library":id,"handoff_generation":generation}),
                 None=>json!({"request_id":request,"physical_library":serial,"handoff_generation":generation}),
-            }),"operation")
+            }),"operation")?;
+        // A physical-only request resolves its logical owner from the original handoff.
+        // Explicit logical assertions must match even on the first response.
+        let resolved = logical.or_else(|| {
+            receipt["logical_library"]
+                .as_str()
+                .and_then(|id| id.parse().ok())
+        });
+        Self::verify_return_receipt(&receipt, serial, barcode, resolved, request, generation)?;
+        Ok(receipt)
+    }
+
+    /// Returns use the original handoff as the inbound deposit generation.
+    pub fn verify_return_receipt(
+        receipt: &Value,
+        serial: &str,
+        barcode: &str,
+        logical: Option<Uuid>,
+        request: Uuid,
+        generation: Uuid,
+    ) -> Result<()> {
+        if receipt["operation"] != json!(request)
+            || receipt["physical_library"] != serial
+            || logical.is_some_and(|id| id.is_nil())
+            || receipt.get("logical_library") != Some(&json!(logical))
+            || receipt["barcode"] != barcode
+            || receipt["deposit_generation"] != json!(generation)
+            || receipt
+                .get("handoff_generation")
+                .is_some_and(|v| *v != json!(generation))
+        {
+            return Err(ClientError::Indeterminate(format!(
+                "共享收回 {request} 回执与原库、条码或交接代次不符，请保留请求文件"
+            )));
+        }
+        Ok(())
     }
 
     /// Cancel a claim that is still waiting for storage, using the original operation ID.
