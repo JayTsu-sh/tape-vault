@@ -917,6 +917,12 @@ fn plan_read(
         .map_err(|_| CatalogError::Invalid("LTFS 路径必须为 UTF-8"))?
         .strip_prefix('/')
         .ok_or(CatalogError::Invalid("目录路径必须以 / 开头"))?;
+    let indexed_file = |uid| {
+        cache
+            .file_by_uid(uid)
+            .map_err(|error| CatalogError::Cache(error.to_string()))?
+            .ok_or(CatalogError::Corrupt("已确认索引中缺少副本对应的 UID"))
+    };
     let (uid, physical) = if let Some(media) = &copy.media {
         // An imported logical path includes its pool namespace, while the
         // immutable provenance names the actual data object on this tape.
@@ -928,9 +934,7 @@ fn plan_read(
         {
             return Err(CatalogError::Corrupt("逻辑属性与副本来源 UID 不一致"));
         }
-        let indexed = cache
-            .required_file_by_uid(media.logical_file_uid)
-            .map_err(|error| CatalogError::Cache(error.to_string()))?;
+        let indexed = indexed_file(media.logical_file_uid)?;
         if media.ee_alias != indexed.symlink.is_some() {
             return Err(CatalogError::Corrupt("副本来源与索引别名类型不一致"));
         }
@@ -948,9 +952,7 @@ fn plan_read(
             .ok_or(CatalogError::Corrupt("活动副本缺少池内路径"))?;
         // The source construct and UID describe immutable data. Its original
         // name need not match the current logical namespace after a rename.
-        let physical = cache
-            .required_file_by_uid(copy.ltfs_file_uid)
-            .map_err(|error| CatalogError::Cache(error.to_string()))?;
+        let physical = indexed_file(copy.ltfs_file_uid)?;
         if physical.symlink.is_some() {
             return Err(CatalogError::Corrupt("活动数据副本不能指向符号链接"));
         }
@@ -1826,7 +1828,10 @@ mod tests {
             unreachable!()
         };
         copy.ltfs_file_uid = 999;
-        assert!(plan_read(wrong, moved.as_bytes(), &cache).is_err());
+        assert!(matches!(
+            plan_read(wrong, moved.as_bytes(), &cache),
+            Err(CatalogError::Corrupt(_))
+        ));
         let mut wrong = resolved.clone();
         let ResolvedPath::File { copy, .. } = &mut wrong else {
             unreachable!()
@@ -1835,12 +1840,21 @@ mod tests {
         assert!(plan_read(wrong, moved.as_bytes(), &cache).is_err());
         assert!(
             plan_read(
-                resolved,
+                resolved.clone(),
                 format!("/{}/new-name", Uuid::new_v4()).as_bytes(),
                 &cache
             )
             .is_err()
         );
+        // Simulate an unreadable index in this test's private SQLite cache.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("ALTER TABLE files RENAME TO missing_files")
+            .unwrap();
+        assert!(matches!(
+            plan_read(resolved, moved.as_bytes(), &cache),
+            Err(CatalogError::Cache(_))
+        ));
         drop(cache);
         std::fs::remove_dir_all(root).unwrap();
     }
