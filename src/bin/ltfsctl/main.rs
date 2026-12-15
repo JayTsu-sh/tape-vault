@@ -443,6 +443,21 @@ fn main() {
             cmd: LibraryCmd::SharedIe
         }
     );
+    if shared
+        || matches!(
+            &args.cmd,
+            Cmd::Tape {
+                cmd: TapeCmd::Pickup(_) | TapeCmd::Deposit(_) | TapeCmd::InspectRemove(_)
+            }
+        )
+        || matches!(&args.cmd, Cmd::Task { cmd: TaskCmd::Show { id, .. } | TaskCmd::Cancel { id, .. } } if id.starts_with("batch-"))
+    {
+        lifecycle::validate_shared_targets(std::env::args_os().skip(1)).unwrap_or_else(|err| {
+            Args::command()
+                .error(clap::error::ErrorKind::ArgumentConflict, err.to_string())
+                .exit()
+        });
+    }
     if !shared && matches.value_source("management_domain") == Some(ValueSource::EnvVariable) {
         args.management_domain = None;
     }
@@ -1312,7 +1327,6 @@ fn main() {
             Cmd::Tape {
                 cmd: TapeCmd::Move(command),
             } => {
-                lifecycle::validate_move_library_option(std::env::args_os().skip(1))?;
                 let client = tape_rs::client::fdb::FdbClient::new(args.endpoints.clone())?;
                 if let Some(domain) = args.management_domain {
                     lifecycle::move_batch(

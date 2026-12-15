@@ -241,3 +241,166 @@ fn shared_commands_reject_pool_before_domain_discovery() {
     }
     std::fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn repeated_shared_targets_fail_before_discovery_or_checkpoint() {
+    let dir = std::env::temp_dir().join(format!("ie-targets-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let id = Uuid::new_v4().to_string();
+    for cmd in ["move", "intake", "pickup", "deposit", "inspect-remove"] {
+        for (first, second, name) in [
+            (
+                "--library=LIB".to_string(),
+                "-lOTHER".to_string(),
+                "--library",
+            ),
+            (
+                format!("--pool={id}"),
+                format!("-p{}", Uuid::new_v4()),
+                "--pool",
+            ),
+            (
+                format!("--management-domain={id}"),
+                format!("--management-domain={}", Uuid::new_v4()),
+                "--management-domain",
+            ),
+        ] {
+            let out = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+                .current_dir(&dir)
+                .args([
+                    "-e",
+                    "unix:/missing",
+                    &first,
+                    "tape",
+                    cmd,
+                    &second,
+                    "--request",
+                    "original.json",
+                ])
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && err.contains(name) && err.contains("一次"),
+                "{cmd} {name} {err}"
+            );
+            assert!(!dir.join("original.json").exists());
+        }
+    }
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn cancel_verifies_return_and_deposit_before_reporting_success() {
+    let dir = std::env::temp_dir().join(format!("cancel-ie-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let socket = dir.join("gateway");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let domain = Uuid::new_v4();
+    let request = Uuid::new_v4();
+    let generation = Uuid::new_v4();
+    let logical = Uuid::new_v4();
+    let file = dir.join("original.json");
+    for kind in ["return", "prepared", "intake", "physical-return"] {
+        let mut original = json!({"domain":domain,"serial":"LIB","logical":logical,"request":request,"barcode":"T001L8"});
+        match kind {
+            "return" | "physical-return" => {
+                original["generation"] = json!(generation);
+                if kind == "physical-return" {
+                    original["logical"] = Value::Null;
+                }
+            }
+            "prepared" => {
+                original = json!({"physical_library":"LIB","logical_library":logical,"management_domain":domain,
+                "request_id":request,"barcode":"T001L8","deposit_generation":generation,"source":101,"source_proofs":{"T001L8":Uuid::new_v4()}})
+            }
+            _ => original["deposit_generation"] = json!(generation),
+        }
+        std::fs::write(&file, original.to_string()).unwrap();
+        for field in [
+            "physical_library",
+            "barcode",
+            "deposit_generation",
+            "logical_library",
+            "phase",
+            "valid",
+        ] {
+            let mut reply = json!({"physical_library":"LIB","logical_library":logical,"operation":request,
+                "barcode":"T001L8","deposit_generation":generation,"source":101,"execution":{"phase":"cancelled"}});
+            match field {
+                "valid" => (),
+                "phase" => reply["execution"]["phase"] = json!("waiting_resource"),
+                "logical_library" if kind == "physical-return" => reply[field] = json!("bad"),
+                _ => reply[field] = json!(Uuid::new_v4()),
+            };
+            let mut child = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+                .current_dir(&dir)
+                .args([
+                    "-e",
+                    &format!("unix:{}", socket.display()),
+                    "--management-domain",
+                    &domain.to_string(),
+                    "tape",
+                    "intake",
+                    "--cancel",
+                    "--request",
+                    "original.json",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let until = Instant::now() + Duration::from_secs(4);
+            while child.try_wait().unwrap().is_none() {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut reader = BufReader::new(&stream);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    assert!(
+                        line.starts_with(&format!(
+                            "POST /libraries/LIB/admin/ie-intakes/{request}/cancel?"
+                        )),
+                        "{line}"
+                    );
+                    loop {
+                        line.clear();
+                        assert!(reader.read_line(&mut line).unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = [0; 2];
+                    reader.read_exact(&mut body).unwrap();
+                    let body = reply.to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let out = child.wait_with_output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.success(),
+                field == "valid",
+                "{kind} {field} {err}"
+            );
+            if field != "valid" {
+                assert!(err.contains("回执") && out.stdout.is_empty(), "{err}");
+            }
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                original.to_string()
+            );
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

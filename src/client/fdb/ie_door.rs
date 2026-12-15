@@ -254,15 +254,28 @@ impl FdbClient {
                 Some(id)=>json!({"request_id":request,"logical_library":id,"handoff_generation":generation}),
                 None=>json!({"request_id":request,"physical_library":serial,"handoff_generation":generation}),
             }),"operation")?;
-        // A physical-only request resolves its logical owner from the original handoff.
+        Self::verify_initial_return_receipt(
+            &receipt, serial, barcode, logical, request, generation,
+        )?;
+        Ok(receipt)
+    }
+
+    /// A physical-only submission or cancellation can resolve the handoff owner.
+    pub fn verify_initial_return_receipt(
+        receipt: &Value,
+        serial: &str,
+        barcode: &str,
+        logical: Option<Uuid>,
+        request: Uuid,
+        generation: Uuid,
+    ) -> Result<()> {
         // Explicit logical assertions must match even on the first response.
         let resolved = logical.or_else(|| {
             receipt["logical_library"]
                 .as_str()
                 .and_then(|id| id.parse().ok())
         });
-        Self::verify_return_receipt(&receipt, serial, barcode, resolved, request, generation)?;
-        Ok(receipt)
+        Self::verify_return_receipt(receipt, serial, barcode, resolved, request, generation)
     }
 
     /// Returns use the original handoff as the inbound deposit generation.
@@ -274,7 +287,10 @@ impl FdbClient {
         request: Uuid,
         generation: Uuid,
     ) -> Result<()> {
-        if receipt["operation"] != json!(request)
+        if request.is_nil()
+            || generation.is_nil()
+            || !valid_management_barcode(barcode)
+            || receipt["operation"] != json!(request)
             || receipt["physical_library"] != serial
             || logical.is_some_and(|id| id.is_nil())
             || receipt.get("logical_library") != Some(&json!(logical))
@@ -285,7 +301,7 @@ impl FdbClient {
                 .is_some_and(|v| *v != json!(generation))
         {
             return Err(ClientError::Indeterminate(format!(
-                "共享收回 {request} 回执与原库、条码或交接代次不符，请保留请求文件"
+                "共享 I/E {request} 回执与原库、条码或交接代次不符，请保留请求文件"
             )));
         }
         Ok(())

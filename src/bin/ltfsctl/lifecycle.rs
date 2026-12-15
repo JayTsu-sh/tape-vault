@@ -960,47 +960,81 @@ pub fn intake(
         IntakeFile::Prepared(prepared) => prepared,
         IntakeFile::Return(saved) => {
             saved.validate_cancel(&command, domain, logical)?;
-            crate::print_json(client.cancel_ie_intake(domain, &saved.serial, saved.request)?);
+            let receipt = client.cancel_ie_intake(domain, &saved.serial, saved.request)?;
+            FdbClient::verify_initial_return_receipt(
+                &receipt,
+                &saved.serial,
+                &saved.barcode,
+                saved.logical,
+                saved.request,
+                saved.generation,
+            )?;
+            print_cancelled(receipt)?;
             return Ok(());
         }
         IntakeFile::Legacy(old) => {
             validate_intake(&command, domain, logical, &old)?;
-            let receipt = if command.cancel {
-                client.cancel_ie_intake(domain, &old.serial, old.request)?
-            } else {
-                client.request_intake(
-                    domain,
-                    &old.serial,
-                    &old.barcode,
-                    old.logical,
-                    old.request,
-                    old.deposit_generation,
-                )?
-            };
+            if command.cancel {
+                return old.cancel(client, None);
+            }
+            let receipt = client.request_intake(
+                domain,
+                &old.serial,
+                &old.barcode,
+                old.logical,
+                old.request,
+                old.deposit_generation,
+            )?;
             crate::print_json(receipt);
             return Ok(());
         }
     };
-    validate_intake(
-        &command,
-        domain,
-        logical,
-        &IntakeCheckpoint {
-            domain: prepared.management_domain,
-            serial: prepared.physical_library.clone(),
-            request: prepared.request_id,
-            logical: prepared.logical_library,
-            barcode: prepared.barcode.clone(),
-            deposit_generation: prepared.deposit_generation,
-        },
-    )?;
-    let receipt = if command.cancel {
-        client.cancel_ie_intake(domain, &prepared.physical_library, prepared.request_id)?
-    } else {
-        client.submit_intake(&prepared)?
+    let saved = IntakeCheckpoint {
+        domain: prepared.management_domain,
+        serial: prepared.physical_library.clone(),
+        request: prepared.request_id,
+        logical: prepared.logical_library,
+        barcode: prepared.barcode.clone(),
+        deposit_generation: prepared.deposit_generation,
     };
-    crate::print_json(receipt);
+    validate_intake(&command, domain, logical, &saved)?;
+    if command.cancel {
+        return saved.cancel(client, Some(prepared.source));
+    }
+    crate::print_json(client.submit_intake(&prepared)?);
     Ok(())
+}
+
+impl IntakeCheckpoint {
+    fn cancel(&self, client: &FdbClient, source: Option<u16>) -> Result<()> {
+        let receipt = client.cancel_ie_intake(self.domain, &self.serial, self.request)?;
+        FdbClient::verify_return_receipt(
+            &receipt,
+            &self.serial,
+            &self.barcode,
+            self.logical,
+            self.request,
+            self.deposit_generation,
+        )?;
+        if source.is_some_and(|slot| receipt["source"] != slot) {
+            return Err("入库取消回执与原放入位置不符，请保留请求文件".into());
+        }
+        print_cancelled(receipt)
+    }
+}
+
+fn print_cancelled(receipt: Value) -> Result<()> {
+    match receipt["execution"]["phase"].as_str() {
+        Some("cancelled") => {
+            crate::print_json(receipt);
+            Ok(())
+        }
+        Some("expired" | "claim_ended") => {
+            crate::print_json(receipt);
+            Err("原等槽认领已到期或终止，未执行取消".into())
+        }
+        _ => Err("无法核验取消回执，请保留请求文件并查询原操作".into()),
+    }
 }
 
 fn validate_intake(
@@ -1201,22 +1235,27 @@ impl ReturnCheckpoint {
     }
 }
 
-pub(super) fn validate_move_library_option(
+pub(super) fn validate_shared_targets(
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> Result<()> {
     // Clap propagates global values between command levels and can replace
     // a root-level occurrence with a subcommand occurrence.
-    let repeated = args
-        .into_iter()
-        .take_while(|arg| arg.as_ref() != "--")
-        .filter(|arg| {
-            let bytes = arg.as_ref().as_encoded_bytes();
-            bytes == b"--library" || bytes.starts_with(b"--library=") || bytes.starts_with(b"-l")
-        })
-        .nth(1)
-        .is_some();
-    if repeated {
-        return Err("tape move 只接受一次 -l / --library".into());
+    let (mut library, mut pool, mut domain) = (false, false, false);
+    for arg in args {
+        let bytes = arg.as_ref().as_encoded_bytes();
+        if bytes == b"--" {
+            break;
+        }
+        let name = bytes.split(|b| *b == b'=').next().unwrap_or_default();
+        let (seen, option) = match name {
+            b"--library" | [b'-', b'l', ..] => (&mut library, "-l / --library"),
+            b"--pool" | [b'-', b'p', ..] => (&mut pool, "-p / --pool"),
+            b"--management-domain" => (&mut domain, "--management-domain"),
+            _ => continue,
+        };
+        if std::mem::replace(seen, true) {
+            return Err(format!("共享 I/E 只接受一次 {option}").into());
+        }
     }
     Ok(())
 }
@@ -1502,10 +1541,8 @@ mod tests {
     #[test]
     fn move_rejects_repeated_library_options_across_command_levels() {
         for option in ["-lUUID", "--library=UUID", "--library"] {
-            assert!(validate_move_library_option(["-lSERIAL", "tape", "move", option]).is_err());
+            assert!(validate_shared_targets(["-lSERIAL", "tape", "move", option]).is_err());
         }
-        assert!(
-            validate_move_library_option(["-lSERIAL", "tape", "move", "--", "-lBARCODE"]).is_ok()
-        );
+        assert!(validate_shared_targets(["-lSERIAL", "tape", "move", "--", "-lBARCODE"]).is_ok());
     }
 }
