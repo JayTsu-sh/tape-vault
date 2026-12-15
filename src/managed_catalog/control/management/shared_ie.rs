@@ -617,6 +617,9 @@ fn show_pickup_time(row: &mut Value, since: Option<i64>) {
 
 fn show_inbound(row: &mut Value, task: &intake::IntakeTask) -> Result<()> {
     row["move_operation"] = json!(task.request.request_id);
+    if let Some(reason) = task.refusal_reason() {
+        row["reason"] = json!(reason.code());
+    }
     row["state"] = json!(match task.phase {
         IntakePhase::Locking => "dispatching",
         IntakePhase::Moving { command, .. }
@@ -632,7 +635,7 @@ fn show_inbound(row: &mut Value, task: &intake::IntakeTask) -> Result<()> {
 }
 
 struct StationActivity {
-    robot_return: Option<ExportDispatch>,
+    export: Option<ExportDispatch>,
     inbound: Option<intake::IntakeTask>,
     queued: BTreeMap<(u16, Uuid), Uuid>,
 }
@@ -641,9 +644,7 @@ impl StationActivity {
     async fn load(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Self> {
         Ok(Self {
             inbound: intake::pending_at(tr, ns, serial).await?,
-            robot_return: batches::dispatch::dispatch_at(tr, ns, serial)
-                .await?
-                .filter(|g| g.returning.is_some()),
+            export: batches::dispatch::dispatch_at(tr, ns, serial).await?,
             queued: batches::queued_returns(tr, serial).await?,
         })
     }
@@ -662,6 +663,13 @@ async fn project_station_activity(
         .get("handoff_generation")
         .unwrap_or(&row["generation"])
         .clone();
+    let export = activity.export.as_ref().filter(|gate| {
+        gate.binding.plan.destination.address == address
+            && generation == json!(gate.returning.unwrap_or_else(|| gate.name()))
+    });
+    if let Some(gate) = export {
+        gate.show_pending_command(row);
+    }
     if case.is_some() {
         row["state"] = json!("needs_reconciliation");
     } else if let Some(task) = activity
@@ -670,9 +678,7 @@ async fn project_station_activity(
         .filter(|t| t.plan.source.address == address && generation == json!(t.deposit))
     {
         show_inbound(row, task)?;
-    } else if let Some(gate) = activity.robot_return.as_ref().filter(|g| {
-        g.binding.plan.destination.address == address && json!(g.returning) == generation
-    }) {
+    } else if let Some(gate) = export.filter(|g| g.returning.is_some()) {
         row["move_operation"] = json!(gate.name());
         row["state"] = json!(if gate.phase == DispatchPhase::Locking {
             "dispatching"

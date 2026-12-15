@@ -202,20 +202,25 @@ impl Worker {
                             CatalogError::Incomplete
                                 | CatalogError::Invalid(_)
                                 | CatalogError::IntakeLibraryMismatch
+                                | CatalogError::HomeConflict
                         ) =>
                     {
-                        active.stopped_intake =
-                            Some((operation, lock, CleanupReason::OriginalSourceChanged));
+                        let reason = if matches!(
+                            error.domain(),
+                            CatalogError::IntakeLibraryMismatch | CatalogError::HomeConflict
+                        ) {
+                            CleanupReason::HomeConflict
+                        } else {
+                            CleanupReason::OriginalSourceChanged
+                        };
+                        active.stopped_intake = Some((operation, lock, reason));
                         control
                             .catalog
                             .update_ie_intake(
                                 control.route,
                                 claim,
                                 &task,
-                                IntakeProof::Abandon(
-                                    lock,
-                                    Some(CleanupReason::OriginalSourceChanged),
-                                ),
+                                IntakeProof::Abandon(lock, Some(reason)),
                             )
                             .await
                             .map_err(catalog)?;

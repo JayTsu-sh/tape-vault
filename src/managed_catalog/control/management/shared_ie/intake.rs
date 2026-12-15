@@ -122,6 +122,14 @@ impl IntakeTask {
         self.claim == claim
     }
 
+    pub(super) fn refusal_reason(&self) -> Option<CleanupReason> {
+        match self.phase {
+            IntakePhase::NotIssued { .. } => Some(CleanupReason::NotIssued),
+            IntakePhase::DeviceRejected { .. } => Some(CleanupReason::DeviceRejected),
+            _ => self.refusal,
+        }
+    }
+
     pub(crate) fn receipt(&self) -> Value {
         let serial = &self.scope.library_serial;
         let id = self.request.request_id;
@@ -129,7 +137,7 @@ impl IntakeTask {
             "source":self.plan.source.address,"target":self.plan.destination.address,
             "barcode":self.plan.barcode,"physical_library":serial,"logical_library":self.request.logical_library,
             "execution":self.phase,"status_url":format!("/libraries/{serial}/admin/ie-intakes/{id}")});
-        if let Some(reason) = self.refusal {
+        if let Some(reason) = self.refusal_reason() {
             receipt["reason"] = json!(reason.code());
         }
         receipt
@@ -1000,6 +1008,7 @@ impl ManagedCatalog {
                             (IntakePhase::Moving { command, lock }, IntakeProof::NotIssued)
                                 if task.started_by(claim) =>
                             {
+                                next.refusal = Some(CleanupReason::NotIssued);
                                 IntakePhase::NotIssued { command, lock }
                             }
                             (

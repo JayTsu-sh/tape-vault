@@ -527,6 +527,19 @@ async fn pool_scope_rejection(
     }
 }
 
+fn source_change_reason(
+    fresh: Option<&ResolvedSource>,
+    expected: &ExportSource,
+) -> Option<CleanupReason> {
+    if fresh.and_then(|item| item.source.as_ref()) == Some(expected) {
+        None
+    } else if fresh.and_then(|item| item.reason.as_deref()) == Some("home_conflict") {
+        Some(CleanupReason::HomeConflict)
+    } else {
+        Some(CleanupReason::OriginalSourceChanged)
+    }
+}
+
 async fn resolve_move_source(
     tr: &Transaction,
     ns: Uuid,
@@ -653,11 +666,21 @@ async fn resolve_move_source(
             || placement.robot_map.as_ref() != Some(&plan.map)
             || record.media_identity != placement.identity
             || record.target_placement != placement.generation
-            || history::intake_home(tr, ns, serial, barcode, logical)
-                .await?
-                .is_none_or(|(address, map)| address != home || map != plan.map)
         {
             return Ok(Some(reject("original_handoff_unavailable")));
+        }
+        match history::intake_home(tr, ns, serial, barcode, logical).await {
+            Ok(Some((address, map))) if address == home && map == plan.map => {}
+            Ok(_) => return Ok(Some(reject("original_handoff_unavailable"))),
+            Err(err)
+                if matches!(
+                    err.domain(),
+                    CatalogError::IntakeLibraryMismatch | CatalogError::HomeConflict
+                ) =>
+            {
+                return Ok(Some(reject("home_conflict")));
+            }
+            Err(err) => return Err(err),
         }
     } else if requested.location == "homeslot" && robot_only {
         if history::verified_home(tr, ns, serial, barcode, logical)
@@ -796,6 +819,24 @@ async fn resolve_return(
     .await
     {
         Ok(task) => task,
+        Err(error)
+            if matches!(
+                error.domain(),
+                CatalogError::IntakeLibraryMismatch | CatalogError::HomeConflict
+            ) =>
+        {
+            let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
+            if let Some(rejection) =
+                pool_scope_rejection(tr, ns, &scope, assignment.as_ref()).await?
+            {
+                return Ok(Some(rejection));
+            }
+            return Ok(Some(ResolvedSource::rejected_with_pool(
+                Some(scope),
+                "home_conflict",
+                assignment.map(|a| a.pool_id),
+            )));
+        }
         Err(error)
             if matches!(
                 error.domain(),
@@ -1252,6 +1293,23 @@ impl AcceptedBatch {
             if let Some(source) = &original.resolution.source {
                 item["scope"] = json!(original.resolution.scope);
                 item["source"] = json!(source.placement.address);
+                if result.state == BatchItemState::OutcomeUnconfirmed {
+                    let scope = original
+                        .resolution
+                        .scope
+                        .as_ref()
+                        .ok_or(CatalogError::Incomplete)?;
+                    let gate = dispatch::dispatch_at(tr, source.namespace, &scope.library_serial)
+                        .await?
+                        .filter(|g| {
+                            g.matches_item(prepared, original.item_id)
+                                && g.scope == *scope
+                                && g.binding.plan.barcode == *barcode
+                                && g.returning == source.returning.map(|v| v.0)
+                        })
+                        .ok_or(CatalogError::Corrupt("共享搬带核对命令与原批次项不符"))?;
+                    gate.show_pending_command(&mut item);
+                }
                 if let Some((id, _)) = source.returning {
                     item["handoff_generation"] = json!(id);
                 }
@@ -1557,8 +1615,8 @@ async fn accept_item(
             .copied()
             .ok_or(CatalogError::Incomplete)?;
         let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
-        if !inbound_still_bound(tr, ns, task).await? {
-            return Ok(BatchItemResult::reject("original_handoff_ended"));
+        if let Some(reason) = inbound_change_reason(tr, ns, task).await? {
+            return Ok(BatchItemResult::reject(reason));
         }
         if prepared.request.location == "ieslot" {
             return already_there(tr, ns, serial, task.plan.source.address, "already_at_ie").await;
@@ -1648,8 +1706,8 @@ async fn accept_item(
         scope.logical_library,
     )
     .await?;
-    if fresh.as_ref().and_then(|item| item.source.as_ref()) != Some(source) {
-        return Ok(BatchItemResult::reject("source_proof_stale"));
+    if let Some(reason) = source_change_reason(fresh.as_ref(), source) {
+        return Ok(BatchItemResult::reject(reason.code()));
     }
     if source.returning.is_some() && prepared.request.location == "ieslot" {
         return already_there(tr, ns, serial, source.placement.address, "already_at_ie").await;
@@ -1883,16 +1941,16 @@ impl ManagedCatalog {
     }
 }
 
-async fn inbound_still_bound(
+async fn inbound_change_reason(
     tr: &Transaction,
     ns: Uuid,
     task: &intake::IntakeTask,
-) -> Result<bool> {
+) -> Result<Option<&'static str>> {
     if intake::waiting::snapshot(tr, ns, &task.scope.library_serial, task.plan.source.address)
         .await?
         .is_some()
     {
-        return Ok(false);
+        return Ok(Some("original_handoff_ended"));
     }
     match intake::plan(
         tr,
@@ -1905,14 +1963,17 @@ async fn inbound_still_bound(
     )
     .await
     {
-        Ok(fresh) => Ok(task.same_bound_path(&fresh)),
+        Ok(fresh) => Ok((!task.same_bound_path(&fresh)).then_some("original_handoff_ended")),
         Err(error)
             if matches!(
                 error.domain(),
-                CatalogError::Invalid(_) | CatalogError::IntakeLibraryMismatch
+                CatalogError::IntakeLibraryMismatch | CatalogError::HomeConflict
             ) =>
         {
-            Ok(false)
+            Ok(Some("home_conflict"))
+        }
+        Err(error) if matches!(error.domain(), CatalogError::Invalid(_)) => {
+            Ok(Some("original_handoff_ended"))
         }
         Err(error) => Err(error),
     }
@@ -1946,18 +2007,14 @@ pub(super) async fn project_inbound_phase(
         .position(|item| item.item_id == task.request.request_id)
         .ok_or(CatalogError::Corrupt("共享归槽任务缺少原批次项"))?;
     let result = &mut saved.items[pos];
-    if let Some(reason) = task.refusal {
+    if let Some(reason) = task.refusal_reason() {
         result.reason = Some(reason.code().into());
     }
     result.state = match task.phase {
         intake::IntakePhase::Locking => BatchItemState::Dispatching,
-        intake::IntakePhase::DeviceRejected { .. } | intake::IntakePhase::Moving { .. } => {
-            BatchItemState::OutcomeUnconfirmed
-        }
-        intake::IntakePhase::NotIssued { .. } => {
-            result.reason = Some("move_not_issued".into());
-            BatchItemState::OutcomeUnconfirmed
-        }
+        intake::IntakePhase::DeviceRejected { .. }
+        | intake::IntakePhase::Moving { .. }
+        | intake::IntakePhase::NotIssued { .. } => BatchItemState::OutcomeUnconfirmed,
         intake::IntakePhase::Unlocking { .. } => BatchItemState::Unlocking,
         intake::IntakePhase::Succeeded => BatchItemState::Succeeded,
         intake::IntakePhase::Refused if task.cancel_requested => {
@@ -2173,11 +2230,10 @@ impl ManagedCatalog {
                                 saved.wait_reason(&tr, &key, pos, "source_unavailable")?;
                                 return Ok(None);
                             }
-                            match inbound_still_bound(&tr, ns, task).await {
-                                Ok(true) => (),
-                                Ok(false) => {
-                                    saved.items[pos] =
-                                        BatchItemResult::reject("original_handoff_ended");
+                            match inbound_change_reason(&tr, ns, task).await {
+                                Ok(None) => (),
+                                Ok(Some(reason)) => {
+                                    saved.items[pos] = BatchItemResult::reject(reason);
                                     write(&tr, &key, &saved)?;
                                     tr.clear(&queue);
                                     return Ok(None);

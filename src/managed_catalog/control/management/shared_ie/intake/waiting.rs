@@ -416,6 +416,7 @@ impl ManagedCatalog {
                                         err.domain(),
                                         CatalogError::Invalid(_)
                                             | CatalogError::IntakeLibraryMismatch
+                                            | CatalogError::HomeConflict
                                     ) =>
                                 {
                                     return Err(err);

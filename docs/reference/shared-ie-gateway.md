@@ -121,7 +121,11 @@ ltfsctl -e unix:/run/tape-rs/ie.sock -l SERIAL library shared-ie
 
 CLI 的 `--management-domain UUID` 选择认证批次接口，`-e` 使用部署的认证网关。用 `tape move BARCODE -l LIBRARY -L ieslot --request FILE` 准备并保存原回执，加入 `--async` 可在持久受理后返回。带原请求文件的重试沿用原批次。查询和取消分别使用 `task show BATCH_ID` 和 `task cancel BATCH_ID`，可附 `--item ITEM_ID`。Rust SDK 使用 `FdbClient` 的同名批次方法和 `PreparedMoveBatch` 保存原准备回执。
 
+共享 I/E 命令的 `-l / --library`、`-p / --pool`、`--management-domain` 各只能显式指定一次。跨层重复、混用长短写法或相同值重复均在域发现、联网和写入请求文件前拒绝。环境变量默认值不计为一次显式指定。
+
 **回执核对。** 批次提交和每次同步查询都要按原准备文件核对请求号、批次号、全部项目号、顺序和条码。汇总必须与逐项状态相符。单盘收回按原操作号、物理库、逻辑库、条码及交接代次核对，入向回执的 `deposit_generation` 对应请求的 `handoff_generation`。仅指定物理库时，首份有效回执按原交接解析逻辑库。之后轮询必须保持同一逻辑库，包括未分库时的空值。无法核验时保留请求文件并返回非零。同步成功要求原项全部成功。
+
+单盘收回和入库的取消回执必须与请求文件中的原操作、物理库、条码、交接或放入代次以及已指定的逻辑库相符。已准备的入库还需核对原放入槽。仅指定物理库的收回允许网关从原交接解析逻辑库。只有 `execution.phase=cancelled` 才报告取消成功。已过期或已终止时显示实际结果并返回非零，回执矛盾时保留请求文件并报告无法核验。
 
 出库项成功后 `state` 保持 `succeeded`。同槽同代次收回期间，`handoff` 随库存显示 `waiting_resource`、`dispatching`、`outcome_unconfirmed` 或 `unlocking`。隔离优先显示 `needs_reconciliation`。原交接结束后不追踪同槽下一盘。单项历史归属或 home 冲突以 `home_conflict` 拒绝，继续检查后续可派发项。
 
@@ -210,6 +214,8 @@ CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape inta
 使用 `POST /libraries/{serial}/admin/ie-reconciliations?management_domain={uuid}`，先检查物理库的 `reconcile_shared_ie` 权限，再用 `verify_export` 核验独立证据。授权范围包含 `library_serial` 和完整 `request`。授权方必须核实原执行者已停止、原命令终止、原条码和实物身份一致、位置结论可靠。证据不全时拒绝。
 
 正文包括新 `request_id`、一次性 `evidence_id`、`barcode`、`media_identity`、解除争议时返回的 `expected_revision`（取 `confirm` 回执的 `revision`）、`original_generation`、`command` 和 `outcome`。从物理库槽位的 `reservation.move_operation` 和 `reservation.command` 取得原操作和命令，收回时原操作与交接代次不同。
+
+待核对期间，批次项和槽位保留 `outcome_unconfirmed` 及原命令号。仅有发令意图时不显示拒绝原因。证明未发令后显示 `reason=move_not_issued`，设备明确拒绝后显示 `reason=device_rejected`。受控收回批次的命令号位于 `execution.command`，出库和纯机械收回位于 `command`。这些原因不释放占用，仍须完成核对和清理。
 
 - `export_device_rejected` 仅用于原命令已有设备拒绝证明、争议核验后需要更新身份修订的情形。更新后仍要核实原位、预约和站锁才能结清。
 - `export_not_issued` 要求 FDB 已保存原执行者的未发令证明。未知结果不能按未发令处理。

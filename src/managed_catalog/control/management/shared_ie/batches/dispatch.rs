@@ -67,6 +67,7 @@ pub(crate) enum CleanupReason {
     IssuanceRevoked,
     IssuanceUnavailable,
     OriginalSourceChanged,
+    HomeConflict,
     QueueDeadlineExceeded,
     OriginalOwnerChanged,
     DeviceRejected,
@@ -82,6 +83,7 @@ impl CleanupReason {
             Self::IssuanceRevoked => "issuance_revoked",
             Self::QueueDeadlineExceeded => "queue_deadline_exceeded",
             Self::OriginalSourceChanged => "source_proof_stale",
+            Self::HomeConflict => "home_conflict",
             Self::DeviceRejected => "device_rejected",
             Self::NotIssued => "move_not_issued",
             Self::OriginalOwnerChanged => "source_owner_changed",
@@ -204,6 +206,30 @@ async fn command_history_matches(
 }
 
 impl ExportDispatch {
+    pub(in super::super) fn show_pending_command(&self, row: &mut Value) {
+        let (command, reason) = match self.phase {
+            DispatchPhase::Moving { command } | DispatchPhase::VerifiedArrival { command } => {
+                (command, None)
+            }
+            DispatchPhase::DeviceRejected { command } => {
+                (command, Some(CleanupReason::DeviceRejected))
+            }
+            DispatchPhase::NotIssued { command } => (command, Some(CleanupReason::NotIssued)),
+            _ => return,
+        };
+        row["command"] = json!(command);
+        if let Some(reason) = reason {
+            row["reason"] = json!(reason.code());
+        }
+    }
+
+    pub(super) fn matches_item(&self, batch: &PreparedBatch, id: Uuid) -> bool {
+        self.index.batch == batch.batch_id
+            && self.index.item == id
+            && self.index.principal == batch.principal
+            && self.index.domain == batch.request.management_domain
+    }
+
     pub(crate) fn name(&self) -> Uuid {
         self.binding.operation
     }
@@ -397,13 +423,13 @@ async fn library_available(tr: &Transaction, ns: Uuid, serial: &str) -> Result<b
     }
 }
 
-async fn source_still_valid(
+async fn recheck_source(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     batch: &AcceptedBatch,
     pos: usize,
-) -> Result<bool> {
+) -> Result<Option<CleanupReason>> {
     let (scope, source, barcode) = fields(batch, pos)?;
     if scope.library_serial != serial || source.namespace != ns {
         return Err(CatalogError::OwnerFenced);
@@ -417,7 +443,7 @@ async fn source_still_valid(
         scope.logical_library,
     )
     .await?;
-    Ok(fresh.as_ref().and_then(|item| item.source.as_ref()) == Some(source))
+    Ok(source_change_reason(fresh.as_ref(), source))
 }
 
 impl ManagedCatalog {
@@ -583,10 +609,10 @@ impl ManagedCatalog {
                         {
                             saved.wait_reason(&tr, &key, pos, "source_unavailable")?;
                             return Ok(None);
-                        } else if !source_still_valid(&tr, ns, serial, &saved, pos).await? {
-                            Some("source_proof_stale")
                         } else {
-                            None
+                            recheck_source(&tr, ns, serial, &saved, pos)
+                                .await?
+                                .map(CleanupReason::code)
                         };
                         if let Some(reason) = reason {
                             tr.clear(&queued_key);
@@ -758,8 +784,14 @@ impl ManagedCatalog {
                         {
                             return Err(CatalogError::PoolBusy);
                         }
-                        if !source_still_valid(&tr, ns, serial, &saved, pos).await?
-                            || gate.robot_only != source.placement.robot_map.is_some()
+                        if let Some(reason) = recheck_source(&tr, ns, serial, &saved, pos).await? {
+                            return Err(if reason == CleanupReason::HomeConflict {
+                                CatalogError::HomeConflict
+                            } else {
+                                CatalogError::Incomplete
+                            });
+                        }
+                        if gate.robot_only != source.placement.robot_map.is_some()
                             || gate.returning != source.returning.map(|(op, _)| op)
                         {
                             return Err(CatalogError::Incomplete);
@@ -824,7 +856,7 @@ impl ManagedCatalog {
                         let mut next = gate.clone();
                         next.history_revision = history_revision;
                         if let Some(original) = gate.returning {
-                            // source_still_valid checked the original reservation in this transaction.
+                            // recheck_source checked the original reservation in this transaction.
                             let mut record = read_export(&tr, serial, original)
                                 .await?
                                 .ok_or(CatalogError::Incomplete)?;
@@ -1068,6 +1100,7 @@ impl ManagedCatalog {
                 CleanupReason::AuthorizationRevoked
                     | CleanupReason::AuthorizationUnavailable
                     | CleanupReason::OriginalSourceChanged
+                    | CleanupReason::HomeConflict
                     | CleanupReason::QueueDeadlineExceeded
                     | CleanupReason::OriginalOwnerChanged
             ) | (

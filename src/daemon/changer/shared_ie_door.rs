@@ -481,6 +481,36 @@ fn rejected_robot_moves_settle_and_release() {
 
 #[test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn controlled_home_conflict_after_arming_releases_gate() {
+    check_station(Scenario::ArmedControlledConflict);
+}
+
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn robot_home_conflict_after_arming_releases_gate() {
+    check_station(Scenario::ArmedRobotConflict);
+}
+
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn robot_home_conflict_when_history_marks_tape_inside() {
+    check_station(Scenario::HistoryInside);
+}
+
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn controlled_home_conflict_does_not_block_later_export() {
+    check_station(Scenario::ControlledReturnConflict);
+}
+
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn robot_home_conflict_does_not_block_later_export() {
+    check_station(Scenario::ReturnConflict);
+}
+
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
 fn native_home_conflict_does_not_block_later_return() {
     check_station(Scenario::NativeHomeConflict);
 }
@@ -547,6 +577,11 @@ enum Scenario {
     IntakeCrossed,
     IntakeProof,
     RobotGap,
+    ReturnConflict,
+    ControlledReturnConflict,
+    ArmedRobotConflict,
+    ArmedControlledConflict,
+    HistoryInside,
     FrozenOpen,
     Frozen,
     MissingIdentity,
@@ -599,16 +634,27 @@ async fn station_scenario(fault: Scenario) {
     } else {
         2
     };
+    let return_conflict = matches!(
+        fault,
+        Scenario::ControlledReturnConflict
+            | Scenario::ReturnConflict
+            | Scenario::ArmedControlledConflict
+            | Scenario::ArmedRobotConflict
+            | Scenario::HistoryInside
+    );
+    let robot_only = matches!(
+        fault,
+        Scenario::ReturnConflict
+            | Scenario::ArmedRobotConflict
+            | Scenario::HistoryInside
+            | Scenario::RobotGap
+            | Scenario::RejectRobot
+    );
     let sim = SimLibrary::new(1, storage, 2);
     let operator = Uuid::new_v4();
     let export = Uuid::new_v4();
     let (serial, domain, route, claim) = catalog
-        .two_slot_pickup_fixture(
-            &sim,
-            operator,
-            export,
-            matches!(fault, Scenario::RobotGap | Scenario::RejectRobot),
-        )
+        .two_slot_pickup_fixture(&sim, operator, export, robot_only)
         .await;
     let permit = Arc::new(Permission::default());
     assert!(permit.renew(
@@ -633,7 +679,8 @@ async fn station_scenario(fault: Scenario) {
             | Scenario::IntakeProof
             | Scenario::IntakeExpired
             | Scenario::IntakeCrossed
-    ) {
+    ) || return_conflict
+    {
         sim.insert_cartridge(SimCartridge::blank("NEXT01L8", 1 << 20), 1)
             .unwrap();
         if matches!(
@@ -706,7 +753,8 @@ async fn station_scenario(fault: Scenario) {
             | Scenario::IntakeProof
             | Scenario::IntakeExpired
             | Scenario::IntakeCrossed
-    ) {
+    ) || return_conflict
+    {
         use crate::managed_catalog::PrepareMoveBatch;
         let routes = std::collections::BTreeMap::from([(serial.clone(), route)]);
         let submit = async |barcode: &str, location: &str| {
@@ -744,7 +792,7 @@ async fn station_scenario(fault: Scenario) {
                 .parse::<Uuid>()
                 .unwrap()
         };
-        let (export, intake) = if fault == Scenario::RobotGap {
+        let (export, intake) = if return_conflict || fault == Scenario::RobotGap {
             let intake = submit("TAKE01L8", "homeslot").await;
             (submit("NEXT01L8", "ieslot").await, intake)
         } else {
@@ -816,6 +864,26 @@ async fn station_scenario(fault: Scenario) {
                             ),
                             "{err}"
                         );
+                        let (batch, slot) = if checked_rejection {
+                            (intake, 0)
+                        } else {
+                            (export, 1)
+                        };
+                        let pending = item(batch).await;
+                        assert_eq!(pending["state"], "outcome_unconfirmed", "{pending}");
+                        assert_eq!(pending["reason"], "device_rejected", "{pending}");
+                        let view = catalog
+                            .shared_ie_physical_view(&serial, route, domain)
+                            .await
+                            .unwrap();
+                        let held = &view["slots"][slot]["reservation"];
+                        assert_eq!(held["state"], "outcome_unconfirmed", "{held}");
+                        assert_eq!(held["reason"], "device_rejected", "{held}");
+                        assert!(held["command"].is_string(), "{held}");
+                        let pending_command = pending
+                            .get("command")
+                            .unwrap_or(&pending["execution"]["command"]);
+                        assert_eq!(*pending_command, held["command"]);
                         if !checked_rejection {
                             let crate::managed_catalog::ExportWork::Pending(gate) = catalog
                                 .shared_export_work(&serial, route, claim, domain)
@@ -914,6 +982,84 @@ async fn station_scenario(fault: Scenario) {
                 );
             }
             assert!(!sim.managed_station_locked());
+            return;
+        }
+        if return_conflict {
+            if matches!(
+                fault,
+                Scenario::ArmedControlledConflict | Scenario::ArmedRobotConflict
+            ) {
+                catalog
+                    .arm_return_fixture(&serial, route, claim, domain)
+                    .await;
+                assert_eq!(item(intake).await["state"], "dispatching");
+            }
+            catalog
+                .conflict_return_owner_fixture(
+                    &serial,
+                    "TAKE01L8",
+                    fault == Scenario::HistoryInside,
+                )
+                .await;
+            for _ in 0..16 {
+                active.shared_export_due = Instant::now();
+                active.inventory_due = Instant::now();
+                Box::pin(worker.tick(&mut active, &permit)).await.unwrap();
+                if item(export).await["state"] == "succeeded" {
+                    break;
+                }
+            }
+            let rejected = item(intake).await;
+            assert_eq!(rejected["state"], "rejected", "{rejected}");
+            assert_eq!(rejected["reason"], "home_conflict");
+            assert_eq!(item(export).await["state"], "succeeded");
+            let view = catalog
+                .shared_ie_physical_view(&serial, route, domain)
+                .await
+                .unwrap();
+            assert_eq!(
+                view["slots"][0]["reservation"]["state"],
+                if robot_only {
+                    "at_ie"
+                } else {
+                    "awaiting_pickup"
+                },
+                "{view}"
+            );
+            assert_eq!(view["slots"][0]["reservation"]["barcode"], "TAKE01L8");
+            assert!(!sim.managed_station_locked());
+            assert_eq!(
+                command_log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|&&op| op == crate::scsi::cdb::opcode::MOVE_MEDIUM)
+                    .count(),
+                1
+            );
+            let req = PrepareMoveBatch {
+                management_domain: domain,
+                request_id: Uuid::new_v4(),
+                barcodes: vec!["TAKE01L8".into()],
+                library: Some(serial.clone()),
+                location: "homeslot".into(),
+                pool: None,
+            };
+            let preview = catalog
+                .preview_move_batch(&routes, operator, &req)
+                .await
+                .unwrap();
+            let prepared = catalog
+                .prepare_move_batch(&routes, operator, &req, &preview, &Default::default())
+                .await
+                .unwrap();
+            let denied = &prepared["items"][0];
+            assert_eq!(denied["reason"], "home_conflict", "{denied}");
+            assert_eq!(
+                denied.get("pool"),
+                Some(&serde_json::Value::Null),
+                "{denied}"
+            );
             return;
         }
         if fault == Scenario::RobotGap {

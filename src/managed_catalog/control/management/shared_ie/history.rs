@@ -172,6 +172,27 @@ fn barcode_key(serial: &str, barcode: &str) -> Vec<u8> {
     physical_key(serial, b'H', barcode.as_bytes())
 }
 
+#[cfg(test)]
+impl ManagedCatalog {
+    pub(crate) async fn conflict_return_owner_fixture(
+        &self,
+        serial: &str,
+        barcode: &str,
+        inside: bool,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        let key = barcode_key(serial, barcode);
+        let mut history = read::<MediaHistory>(&tr, &key).await.unwrap().unwrap();
+        if inside {
+            history.outside = false;
+        } else {
+            history.logical_library = Some(Uuid::new_v4());
+        }
+        write(&tr, &key, &history).unwrap();
+        tr.commit().await.unwrap();
+    }
+}
+
 fn home_key(serial: &str, address: u16) -> Vec<u8> {
     physical_key(serial, b'K', &address.to_be_bytes())
 }
@@ -631,13 +652,13 @@ async fn checked_home(
     let Some(saved) = read::<MediaHistory>(tr, &barcode_key(serial, barcode)).await? else {
         return Ok(None);
     };
-    if outside
-        && saved.outside
-        && saved.namespace == namespace
-        && saved.barcode == barcode
-        && saved.logical_library != logical
-    {
-        return Err(CatalogError::IntakeLibraryMismatch);
+    if outside && saved.namespace == namespace && saved.barcode == barcode {
+        if !saved.outside {
+            return Err(CatalogError::HomeConflict);
+        }
+        if saved.logical_library != logical {
+            return Err(CatalogError::IntakeLibraryMismatch);
+        }
     }
     if saved.outside != outside
         || saved.barcode != barcode

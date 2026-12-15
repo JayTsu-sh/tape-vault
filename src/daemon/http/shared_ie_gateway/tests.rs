@@ -4732,7 +4732,18 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
             2
         );
     }).await;
-    let (gate, command, lock, _) = start_export().await;
+    let (gate, command, lock, original_request) = start_export().await;
+    let check_pending = async |reason: Option<&str>| {
+        let (status, batch) = send("POST", "/admin/move-batches", original_request.clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{batch}");
+        let (_, view) = query_gateway(&listener, &serial, domain, &[operator]).await;
+        for row in [&batch["items"][0], &view["slots"][0]["reservation"]] {
+            assert_eq!(row["state"], "outcome_unconfirmed", "{row}");
+            assert_eq!(row["command"], json!(command));
+            assert_eq!(row["reason"], json!(reason), "{row}");
+        }
+    };
+    check_pending(None).await;
     let identity = device.element_media_identity(source).unwrap();
     let (_, view) = query_gateway(&listener, &serial, domain, &[operator]).await;
     let reservation = &view["slots"][0]["reservation"];
@@ -4777,6 +4788,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
     assert!(
         matches!(pending_export().await.phase,crate::managed_catalog::DispatchPhase::NotIssued{command:id} if id==command)
     );
+    check_pending(Some("move_not_issued")).await;
     let clean = async || {
         let pending = pending_export().await;
         let observed = SharedIeObservation::capture(&device, address, source).unwrap();

@@ -1735,6 +1735,42 @@ impl ManagedCatalog {
         tr.commit().await.unwrap();
     }
 
+    pub(crate) async fn arm_return_fixture(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        domain: Uuid,
+    ) {
+        let ExportWork::Waiting(jobs) = self
+            .shared_export_work(serial, route, claim, domain)
+            .await
+            .unwrap()
+        else {
+            panic!("缺少收回队列")
+        };
+        match &jobs[0] {
+            QueuedMove::Intake { order, operation } => {
+                self.try_arm_queued_return(route, serial, claim, *order, *operation)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            QueuedMove::Export(job) => {
+                let tr = self.db.create_trx().unwrap();
+                let original = export_at_address(&tr, serial, IE_START)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                self.arm_shared_export(route, claim, job, Ok(&original.binding.plan))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            _ => panic!("收回项必须位于队首"),
+        }
+    }
+
     pub(crate) async fn conflict_export_home_fixture(
         &self,
         serial: &str,

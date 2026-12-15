@@ -227,6 +227,8 @@ pub enum CatalogError {
     Client(#[from] foundationdb::FdbError),
     #[error("入库目标与介质的原逻辑库不符")]
     IntakeLibraryMismatch,
+    #[error("共享 I/E 原交接与介质归槽历史冲突")]
+    HomeConflict,
     #[error("无效目录参数: {0}")]
     Invalid(&'static str),
     #[error("FDB 目录记录损坏: {0}")]

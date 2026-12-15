@@ -511,6 +511,11 @@ impl Worker {
                         active.inventory_due = Instant::now();
                         return Box::pin(self.refresh_inventory(active, permit)).await;
                     }
+                    Err(error) if matches!(error.domain(), CatalogError::HomeConflict) => {
+                        return self
+                            .stop_export(active, gate, lock, CleanupReason::HomeConflict)
+                            .await;
+                    }
                     Err(error)
                         if matches!(
                             error.domain(),

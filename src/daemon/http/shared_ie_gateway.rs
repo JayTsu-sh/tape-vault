@@ -1162,7 +1162,7 @@ fn door_error(serial: &str, id: Uuid, stage: &str, failure: CatalogError) -> Res
         CatalogError::IdempotencyMismatch => ("shared_ie_request_conflict", false),
         CatalogError::OwnerFenced => ("shared_ie_owner_unverified", true),
         CatalogError::PoolBusy => ("shared_ie_busy", true),
-        CatalogError::Invalid(_) => ("shared_ie_door_conflict", false),
+        CatalogError::Invalid(_) | CatalogError::HomeConflict => ("shared_ie_door_conflict", false),
         _ => {
             return error(
                 StatusCode::SERVICE_UNAVAILABLE,
