@@ -1093,6 +1093,10 @@ fn project_drive_return(item: &mut Value, task: &Value) {
             BatchItemState::Rejected
         }
         Some("cancelled") => BatchItemState::Cancelled,
+        Some("running") if task["execution"]["preflight_rejection"].is_string() => {
+            item["reason"] = json!("preflight_stopping");
+            BatchItemState::Dispatching
+        }
         Some("running") if task["execution"]["cancel_requested"] == true => {
             item["reason"] = json!("cancel_requested");
             BatchItemState::Dispatching
@@ -1121,9 +1125,11 @@ fn project_drive_return(item: &mut Value, task: &Value) {
             if matches!(
                 task["execution"]["error"].as_str(),
                 Some("authorization_revoked" | "move_not_issued")
-            ) || ((task["execution"]["unload"]["settled"] == true
-                || task["execution"]["unload"]["unissued"] == true)
-                && task["execution"]["error"] == "identity_unverified") =>
+            ) || (task["execution"]["unload"]["unissued"] == true
+                && task["execution"]["error"] == "unload_not_issued")
+                || ((task["execution"]["unload"]["settled"] == true
+                    || task["execution"]["unload"]["unissued"] == true)
+                    && task["execution"]["error"] == "identity_unverified") =>
         {
             item["reason"] = task["execution"]["error"].clone();
             BatchItemState::Dispatching

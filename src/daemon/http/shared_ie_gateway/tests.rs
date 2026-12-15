@@ -3475,7 +3475,18 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     // Nominate a command but withhold drive-side UUID so the actor cannot
     // consume it. An unrelated unreadable element invalidates the grant,
     // and must not prevent expiry of a never-issued command.
-    for (cancel, changed) in [(true, false), (true, true), (false, false)] {
+    #[derive(Clone, Copy)]
+    enum PreflightExit {
+        Cancel { changed: bool },
+        Refuse,
+        Expire,
+    }
+    for exit in [
+        PreflightExit::Cancel { changed: false },
+        PreflightExit::Cancel { changed: true },
+        PreflightExit::Refuse,
+        PreflightExit::Expire,
+    ] {
         Box::pin(async {
             let (mut input, proof) = prepare_drive_return().await;
             input["source_proofs"] = proof["source_proofs"].clone();
@@ -3515,7 +3526,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
                     .await
                     .unwrap()
             };
-            if cancel {
+            if matches!(exit, PreflightExit::Cancel { .. }) {
                 decision.store(OCCUPY_HOME, Ordering::SeqCst);
             }
             assert!(!start(UnloadAdmission::Nominate).await);
@@ -3535,14 +3546,14 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
                 assert!(Instant::now() < deadline, "{held}");
                 tokio::time::sleep(Duration::from_millis(80)).await;
             };
-            if cancel {
+            if matches!(exit, PreflightExit::Cancel { .. }) {
                 wait_check(Some("storage_unavailable")).await;
                 assert!(!start(UnloadAdmission::Checked(None)).await);
                 sim.remove_test_storage(1, "BLOCKL8");
             }
             wait_check(None).await;
             assert!(!start(UnloadAdmission::Nominate).await);
-            if cancel {
+            if let PreflightExit::Cancel { changed } = exit {
                 let url = format!(
                     "{}/cancel?management_domain={domain}",
                     batch["status_url"].as_str().unwrap()
@@ -3581,44 +3592,75 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
                 sim.set_inventory_fault(None);
                 return;
             }
-            sim.hide_identity(Some((map.dt_start, false)));
-            sim.set_inventory_fault(Some(InventoryFault::ChangerPrUnavailable));
-            tokio::time::sleep(Duration::from_millis(2500)).await;
-            assert!(pending().await["unload_check"]["verified_by"].is_null());
-            assert!(!start(UnloadAdmission::Checked(None)).await);
-            sim.set_inventory_fault(Some(InventoryFault::MissingDriveIdentity));
-            sim.hide_identity(None);
-            wait_check(None).await;
-            let other = executor::management::capture_changer(
-                &device,
-                &serial,
-                &drives,
-                4,
-                reacquired_changer.round + 5,
-            )
-            .unwrap()
-            .barcode("REUSEL8")
-            .unwrap()
-            .address;
-            sim.hide_identity(Some((map.dt_start, false)));
-            sim.set_inventory_fault(Some(InventoryFault::UnreadableTag(other)));
-            loop {
-                let held = pending().await;
-                if held["error"] == "source_unavailable"
-                    && held["unload_check"]["verified_by"].is_null()
-                {
-                    break;
+            if matches!(exit, PreflightExit::Refuse) {
+                // A refusal must revoke the grant, even if the drive cannot
+                // acknowledge exit yet. Restoring identity cannot undo it.
+                sim.set_inventory_fault(Some(InventoryFault::DrivePrUnavailable));
+                sim.change_cartridge_identity("T001L8", Uuid::new_v4());
+                loop {
+                    let held = pending().await;
+                    assert_eq!(held["phase"], "prepared", "{held}");
+                    if held["preflight_rejection"].is_string() {
+                        assert_eq!(held["unload_check"]["command"], json!(command));
+                        assert!(held["unload_check"]["verified_by"].is_null());
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "{held}");
+                    tokio::time::sleep(Duration::from_millis(80)).await;
                 }
-                assert!(Instant::now() < deadline, "{held}");
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                sim.change_cartridge_identity("T001L8", original_uuid);
+                let url = format!(
+                    "{}/cancel?management_domain={domain}",
+                    batch["status_url"].as_str().unwrap()
+                );
+                let (_, receipt) = send("POST", &url, Value::Null).await;
+                assert_eq!(receipt["items"][0]["state"], "dispatching", "{receipt}");
+                assert_eq!(receipt["items"][0]["reason"], "preflight_stopping");
+                assert!(!start(UnloadAdmission::Checked(None)).await);
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                assert_eq!(pending().await["unload_check"]["command"], json!(command));
+                sim.set_inventory_fault(None);
+            } else {
+                sim.hide_identity(Some((map.dt_start, false)));
+                sim.set_inventory_fault(Some(InventoryFault::ChangerPrUnavailable));
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                assert!(pending().await["unload_check"]["verified_by"].is_null());
+                assert!(!start(UnloadAdmission::Checked(None)).await);
+                sim.set_inventory_fault(Some(InventoryFault::MissingDriveIdentity));
+                sim.hide_identity(None);
+                wait_check(None).await;
+                let other = executor::management::capture_changer(
+                    &device,
+                    &serial,
+                    &drives,
+                    4,
+                    reacquired_changer.round + 5,
+                )
+                .unwrap()
+                .barcode("REUSEL8")
+                .unwrap()
+                .address;
+                sim.hide_identity(Some((map.dt_start, false)));
+                sim.set_inventory_fault(Some(InventoryFault::UnreadableTag(other)));
+                loop {
+                    let held = pending().await;
+                    if held["error"] == "source_unavailable"
+                        && held["unload_check"]["verified_by"].is_null()
+                    {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "{held}");
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                assert!(!start(UnloadAdmission::Checked(None)).await);
+                catalog
+                    .expire_prepared_drive_fixture(&serial, operation)
+                    .await;
             }
-            assert!(!start(UnloadAdmission::Checked(None)).await);
-            catalog
-                .expire_prepared_drive_fixture(&serial, operation)
-                .await;
             loop {
                 let (_, status) = send("POST", "/admin/move-batches", input.clone()).await;
                 if status["items"][0]["state"] == "rejected" {
+                    assert_eq!(status["items"][0]["reason"], "drive_return_refused");
                     break;
                 }
                 assert!(Instant::now() < deadline, "{status}");
@@ -3630,6 +3672,16 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             sim.set_inventory_fault(None);
         })
         .await;
+    }
+    for (permission, round) in [
+        (&drive_permission, reacquired_drive.round + 5),
+        (&changer_permission, reacquired_changer.round + 5),
+    ] {
+        assert!(permission.renew(
+            round,
+            Phase::Serving,
+            Instant::now() + Duration::from_secs(90)
+        ));
     }
     let media = sim
         .changer_as(4)
@@ -3855,7 +3907,49 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
     decision.store(DENY_STAGED_MOVE, Ordering::SeqCst);
+    // Slow the identity check after Dispatch consumed the grant. A new
+    // owner must be able to distinguish this from an unknown device call.
+    sim.set_inventory_fault(Some(InventoryFault::DelayDriveIdentity { skip: 1 }));
     sim.remove_test_storage(1, "BLOCKL8");
+    loop {
+        let held = catalog
+            .pending_move_execution_fixture(namespace, &serial)
+            .await;
+        assert_eq!(counts(), initial, "{held}");
+        if held["error"] == "unload_not_issued" {
+            assert_eq!(
+                held["unload"]["command"],
+                checkpoint["execution"]["unload"]["command"]
+            );
+            assert_eq!(held["unload"]["unissued"], true);
+            assert!(held["unload_check"].is_null());
+            let resumed = catalog
+                .interrupted_unload_fixture(namespace, &serial, false)
+                .await;
+            assert_eq!(resumed["execution"]["unload"]["unissued"], true);
+            let (_, receipt) = send("GET", &status_url, Value::Null).await;
+            assert_eq!(receipt["items"][0]["state"], "dispatching", "{receipt}");
+            assert_eq!(
+                receipt["items"][0]["reason"], "unload_not_issued",
+                "{receipt}"
+            );
+            sim.set_inventory_fault(Some(InventoryFault::MissingDriveIdentity));
+            break;
+        }
+        assert!(Instant::now() < deadline, "{held}");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    loop {
+        let (_, receipt) = send("GET", &status_url, Value::Null).await;
+        assert_eq!(counts(), initial);
+        if receipt["items"][0]["reason"] == "identity_unverified" {
+            assert_eq!(receipt["items"][0]["state"], "dispatching");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{receipt}");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    sim.set_inventory_fault(None);
     loop {
         let (_, receipt) = send("GET", &status_url, Value::Null).await;
         if receipt["items"][0]["reason"] == "authorization_revoked" {
@@ -4001,6 +4095,77 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         assert_eq!(pending["command"], held["command"]);
         assert!(pending["command"].is_string());
         assert_eq!(counts(), (initial.0 + 1, initial.1 + 1));
+        // A good UUID alone must not pin an uncommittable observation
+        // in the worker. The next complete inventory can settle this MOVE.
+        sim.set_inventory_fault(Some(InventoryFault::MissingInventoryRevision));
+        let device = sim.changer_as(4);
+        assert!(device.changer_inventory_revision().is_none());
+        assert_eq!(device.element_media_identity(actual_home), Some(media));
+        let until = Instant::now() + Duration::from_secs(8);
+        loop {
+            let current = catalog
+                .pending_move_execution_fixture(namespace, &serial)
+                .await;
+            assert_eq!(current["command"], held["command"]);
+            assert_eq!(current["phase"], "moving");
+            assert_eq!(counts(), (initial.0 + 1, initial.1 + 1));
+            if current["error"] != held["error"] {
+                break;
+            }
+            assert!(Instant::now() < until, "{current}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // An inventory version does not guarantee a proof for every slot.
+        let storage_proof = device.storage_placement(actual_home).unwrap();
+        sim.set_inventory_fault(Some(InventoryFault::MissingStoragePlacement(actual_home)));
+        let mut sample = executor::management::capture_changer(
+            &device,
+            &serial,
+            &drives,
+            claim.node,
+            claim.round,
+        )
+        .unwrap();
+        let placements = &mut sample.element_placements.as_mut().unwrap().slots;
+        assert!(!placements.contains_key(&actual_home));
+        assert_eq!(device.element_media_identity(actual_home), Some(media));
+        for missing_slot in [true, false] {
+            if !missing_slot {
+                // Even a subsequent good identity probe cannot repair a
+                // conflicting UUID inside the original inventory.
+                placements.insert(actual_home, storage_proof);
+                let row = sample.observation["volumes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|v| v["address"] == actual_home)
+                    .unwrap();
+                row["media_identity"] = json!(Uuid::new_v4());
+            }
+            let blocked = catalog
+                .complete_changer_move(
+                    &serial,
+                    route,
+                    claim,
+                    &job.request,
+                    &sample.observation,
+                    (Some(placements), Some(media)),
+                )
+                .await;
+            assert!(matches!(
+                blocked.unwrap_err().domain(),
+                crate::managed_catalog::CatalogError::Invalid(_)
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            catalog
+                .pending_move_execution_fixture(namespace, &serial)
+                .await["command"],
+            held["command"]
+        );
+        let (_, receipt) = send("GET", &status_url, Value::Null).await;
+        assert_eq!(receipt["items"][0]["state"], "outcome_unconfirmed");
     })
     .await;
     sim.set_inventory_fault(None);

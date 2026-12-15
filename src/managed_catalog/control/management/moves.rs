@@ -3,7 +3,7 @@ use super::*;
 use crate::managed_catalog::DeviceClaim;
 use crate::managed_catalog::drive_ownership::recall::{pending, ready_changer_at};
 mod drive;
-pub(crate) use drive::UnloadAdmission;
+pub(crate) use drive::{UnloadAdmission, UnloadHold};
 mod legacy_reconciliation;
 pub(crate) use legacy_reconciliation::LegacyMoveReconciliation;
 mod plan;
@@ -403,17 +403,11 @@ pub(super) async fn request_prepared_drive_cancel(
 ) -> Result<()> {
     let mut task = require_gate(tr, request.namespace(), serial, request).await?;
     let mut execution = MoveExecution::parse(task["execution"].clone(), request)?;
-    if execution.phase == MovePhase::Prepared && !execution.cancel_requested {
+    if execution.phase == MovePhase::Prepared && !execution.stopping_preflight() {
         if execution.plan != *plan {
             return Err(CatalogError::Corrupt("归槽取消与原计划不符"));
         }
-        execution.cancel_requested = true;
-        // The drive clears its nomination after leaving any label/writer
-        // preflight. No cancellation may release the gate before that ack.
-        execution.unload_check = execution
-            .unload_check_command()
-            .map(plan::UnloadCheck::pending);
-        execution.error = None;
+        execution.stop_preflight(None);
         save(tr, request, &mut task, &execution).await?;
     }
     Ok(())
@@ -427,6 +421,9 @@ async fn fail_unissued_at(
     detail: &str,
     unload: Option<Uuid>,
 ) -> Result<()> {
+    if !task["execution"]["unload_check"].is_null() {
+        return Err(CatalogError::PoolBusy);
+    }
     task["status"] = json!("failed");
     task["result"] = json!({"error":detail,"effects":"not_started"});
     if let Some(command) = unload {
@@ -971,9 +968,17 @@ impl ManagedCatalog {
                         if task["status"] != "running" || task["owner_epoch"] != claim.round {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        let execution = MoveExecution::parse(task["execution"].clone(), request)?;
+                        let mut execution =
+                            MoveExecution::parse(task["execution"].clone(), request)?;
                         if execution.phase != MovePhase::Prepared || execution.cancel_requested {
                             return Ok(false);
+                        }
+                        if let Some(detail) = &execution.preflight_rejection {
+                            if execution.unload_check.is_none() {
+                                fail_unissued_at(&tr, serial, request, &mut task, detail, None)
+                                    .await?;
+                            }
+                            return Ok(true);
                         }
                         let detail = if let Some(detail) = bound_drive_detail {
                             if execution.unload.is_some()
@@ -997,7 +1002,12 @@ impl ManagedCatalog {
                                 Err(error) => return Err(error),
                             }
                         };
-                        fail_unissued_at(&tr, serial, request, &mut task, detail, None).await?;
+                        if execution.unload_check.is_some() {
+                            execution.stop_preflight(Some(detail));
+                            save(&tr, request, &mut task, &execution).await?;
+                        } else {
+                            fail_unissued_at(&tr, serial, request, &mut task, detail, None).await?;
+                        }
                         Ok(true)
                     }
                     .await
@@ -1145,7 +1155,7 @@ impl ManagedCatalog {
                 }
                 task["status"] = json!("running");
                 task["owner_epoch"] = json!(owner);
-                save(&tr, request, &mut task, &MoveExecution { version:1, plan:plan.clone(), phase:MovePhase::Prepared, error:None, command:None, unissued_move:None, unload:None, unload_check:None, cancel_requested:false }).await?;
+                save(&tr, request, &mut task, &MoveExecution { version:1, plan:plan.clone(), phase:MovePhase::Prepared, error:None, command:None, unissued_move:None, unload:None, unload_check:None, cancel_requested:false, preflight_rejection:None }).await?;
                 tr.set(&native_device::library_gate(ns, serial), &encode(&json!({"version":1,"epoch":request.epoch(),"operation":request.operation().to_string(),"fingerprint":request.fingerprint()})));
                 Ok(task)
             }.await;
@@ -1497,8 +1507,8 @@ impl ManagedCatalog {
                             shared_ie::drive_return_binding_at(&tr, serial, request).await?
                             && (!execution.unload_settled()
                                 || execution.phase != MovePhase::Moving
-                                || !matches!(sample, MoveObservation::Changer { placements: Some(_), arrival: Some(identity), .. }
-                                    if identity == binding.media_identity()))
+                                || !matches!(sample, MoveObservation::Changer { placements, arrival, .. }
+                                    if binding.confirms_arrival(&inventory, placements, arrival)))
                         {
                             return Err(CatalogError::Invalid("归槽目标缺少原装载介质的到位证明"));
                         }

@@ -1,6 +1,6 @@
 //! The source drive unthreads a cartridge under its own permit and PR.
 use super::*;
-use crate::managed_catalog::{MovePhase, UnloadAdmission};
+use crate::managed_catalog::{MovePhase, UnloadAdmission, UnloadHold};
 use uuid::Uuid;
 
 impl Worker {
@@ -33,7 +33,7 @@ impl Worker {
             .filter(|(id, _)| *id == operation)
             .map_or_else(Uuid::new_v4, |(_, id)| id);
         let owns_prepared_intent = active.move_command == Some((operation, command));
-        if work.cancel_requested {
+        if work.stop_preflight {
             if let Some(command) = work.nominated {
                 let _activity = permit.begin_device_activity(claim.round)?;
                 reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
@@ -44,7 +44,7 @@ impl Worker {
                         route,
                         (&self.drive, claim),
                         (operation, command),
-                        UnloadAdmission::AcknowledgeCancel,
+                        UnloadAdmission::AcknowledgePreflightExit,
                         None,
                     )
                     .await
@@ -118,7 +118,7 @@ impl Worker {
                             (&self.drive, claim),
                             (operation, command),
                             binding.generation(),
-                            false,
+                            None,
                         )
                         .await
                         .map_err(catalog)?;
@@ -178,7 +178,7 @@ impl Worker {
                 next.request.operation() == operation
                     && next.nominated == Some(command)
                     && next.verified
-                    && !next.cancel_requested
+                    && !next.stop_preflight
             }) {
                 active.move_command = Some((operation, command));
                 return Ok(true);
@@ -263,7 +263,7 @@ impl Worker {
             }
             // Authorization can wait on an external service. Revalidate the
             // staged intent and identity after it, before unthreading.
-            let hold_unissued = async || -> Result<()> {
+            let hold_unissued = async |reason: UnloadHold| -> Result<()> {
                 reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
                 if mount() == Some(binding.generation()) {
                     control
@@ -274,7 +274,7 @@ impl Worker {
                             (&self.drive, claim),
                             (operation, command),
                             binding.generation(),
-                            true,
+                            Some(reason),
                         )
                         .await
                         .map_err(catalog)?;
@@ -282,7 +282,7 @@ impl Worker {
                 Ok(())
             };
             if !verify_original() {
-                hold_unissued().await?;
+                hold_unissued(UnloadHold::IdentityUnverified).await?;
                 return Ok(true);
             }
             let dispatch_started = std::time::Instant::now();
@@ -314,7 +314,7 @@ impl Worker {
                         log::warn!(
                             "保留原归槽意图，任务 {operation}，未下发 UNLOAD {command}，{error}"
                         );
-                        hold_unissued().await?;
+                        hold_unissued(UnloadHold::IdentityUnverified).await?;
                         return Ok(true);
                     }
                     Err(error) => return Err(catalog(error)),
@@ -331,57 +331,69 @@ impl Worker {
                             (&self.drive, claim),
                             (operation, command),
                             binding.generation(),
-                            false,
+                            None,
                         )
                         .await
                         .map_err(catalog)?;
                     active.move_command = None;
                     active.refused_unload = None;
                 } else {
-                    hold_unissued().await?;
+                    hold_unissued(UnloadHold::IdentityUnverified).await?;
                 }
                 return Ok(true);
             }
             reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
             if !verify_original() {
-                hold_unissued().await?;
+                hold_unissued(UnloadHold::IdentityUnverified).await?;
                 return Ok(true);
             }
             if dispatch_started.elapsed() >= std::time::Duration::from_secs(1) {
                 // A slow or retried FDB commit cannot authorize a late device
-                // call. The local owner must request a fresh check.
+                // call. Prove non-submission before requesting a fresh check.
+                hold_unissued(UnloadHold::DispatchExpired).await?;
                 return Ok(true);
             }
         } else {
             reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
         }
+        // Do not block on logging or release sessions between the final
+        // dispatch check and submission to the transport.
+        active.move_command = None;
+        let submitted = if already_unthreaded {
+            Ok(())
+        } else {
+            tape.set_threaded_once(false)
+        };
         active.owner = None;
         active.session = None;
         active.read_session = None;
         active.recalled_at = None;
         active.yielded = active.writer.take().zip(work.volume);
-        active.move_command = None;
-        if !already_unthreaded {
-            log::info!("驱动器 {} 执行原搬带任务 {} 的卸载", self.drive, operation);
-            if let Err(error) = tape.set_threaded_once(false) {
-                if reservation::ownership_lost(&error) {
-                    return Err(error);
-                }
-                let mut detail = error.to_string();
-                detail.truncate(detail.floor_char_boundary(2048));
-                control
-                    .catalog
-                    .record_drive_unload(serial, route, &self.drive, claim, operation, Err(&detail))
-                    .await
-                    .map_err(catalog)?;
-                return Ok(true);
+        if let Err(error) = submitted {
+            if reservation::ownership_lost(&error) {
+                return Err(error);
             }
+            let mut detail = error.to_string();
+            detail.truncate(detail.floor_char_boundary(2048));
+            control
+                .catalog
+                .record_drive_unload(serial, route, &self.drive, claim, operation, Err(&detail))
+                .await
+                .map_err(catalog)?;
+            return Ok(true);
         }
         control
             .catalog
             .record_drive_unload(serial, route, &self.drive, claim, operation, verify_after())
             .await
             .map_err(catalog)?;
+        if !already_unthreaded {
+            log::info!(
+                "驱动器 {} 的原搬带任务 {} 已收到卸载命令回执",
+                self.drive,
+                operation
+            );
+        }
         Ok(true)
     }
 }

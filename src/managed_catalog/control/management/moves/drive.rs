@@ -11,7 +11,22 @@ pub(crate) enum UnloadAdmission {
     Checked(Option<ActiveIndexIdentity>),
     RequestDispatch,
     Dispatch,
-    AcknowledgeCancel,
+    AcknowledgePreflightExit,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum UnloadHold {
+    IdentityUnverified,
+    DispatchExpired,
+}
+
+impl UnloadHold {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::IdentityUnverified => "identity_unverified",
+            Self::DispatchExpired => "unload_not_issued",
+        }
+    }
 }
 
 pub(crate) struct DriveUnloadWork {
@@ -25,7 +40,7 @@ pub(crate) struct DriveUnloadWork {
     pub(crate) unissued: Option<Uuid>,
     pub(crate) nominated: Option<Uuid>,
     pub(crate) verified: bool,
-    pub(crate) cancel_requested: bool,
+    pub(crate) stop_preflight: bool,
     pub(crate) refused: bool,
 }
 
@@ -252,7 +267,7 @@ impl ManagedCatalog {
         let writer_epoch = match execution.unload {
             // A fenced successor can acknowledge that preflight has stopped
             // even when the original volume is no longer loaded.
-            None if execution.cancel_requested => None,
+            None if execution.stopping_preflight() => None,
             Some(step) if step.claim == claim && record.phase == drained_phase(volume) => {
                 step.writer_epoch
             }
@@ -276,7 +291,7 @@ impl ManagedCatalog {
                 .unload_check
                 .and_then(|check| check.current_owner(version))
                 .is_some(),
-            cancel_requested: execution.cancel_requested,
+            stop_preflight: execution.stopping_preflight(),
             refused: execution.error.as_deref() == Some("authorization_revoked"),
             unissued: execution
                 .unload
@@ -314,8 +329,8 @@ impl ManagedCatalog {
                             return Ok(false);
                         }
                         let version = tr.get_read_version().await?;
-                        if matches!(admission, UnloadAdmission::AcknowledgeCancel) {
-                            if execution.cancel_requested
+                        if matches!(admission, UnloadAdmission::AcknowledgePreflightExit) {
+                            if execution.stopping_preflight()
                                 && execution.unload_check_command() == Some(command)
                             {
                                 current(&tr, &owner_key(ns, serial, drive))
@@ -396,7 +411,8 @@ impl ManagedCatalog {
                                 _ => return Ok(false),
                             }
                         }
-                        if execution.phase != MovePhase::Prepared || execution.cancel_requested {
+                        if execution.phase != MovePhase::Prepared || execution.stopping_preflight()
+                        {
                             return Ok(false);
                         }
                         let volume = volume_for(&request);
@@ -484,7 +500,7 @@ impl ManagedCatalog {
         owner: (&str, DeviceClaim),
         identity: (Uuid, Uuid),
         generation: DriveMountGeneration,
-        disputed: bool,
+        hold: Option<UnloadHold>,
     ) -> Result<()> {
         let (drive, claim) = owner;
         let (operation, command) = identity;
@@ -520,15 +536,20 @@ impl ManagedCatalog {
                             .await?
                             .filter(|r| r.claim == claim && r.phase == drained_phase(step.volume))
                             .ok_or(CatalogError::OwnerFenced)?;
-                        if disputed {
+                        if let Some(hold) = hold {
                             binding.require_drive(claim)?;
+                            let reason = hold.reason();
+                            // A temporary hold must never replace a final refusal.
+                            if execution.error.as_deref() == Some("authorization_revoked") {
+                                return Ok(());
+                            }
                             if !step.unissued
                                 || execution.unload_check.is_some()
-                                || execution.error.is_none()
+                                || execution.error.as_deref() != Some(reason)
                             {
                                 execution.unload_check = None;
                                 execution.unload.as_mut().unwrap().unissued = true;
-                                execution.error = Some("identity_unverified".into());
+                                execution.error = Some(reason.into());
                                 save(&tr, &request, &mut task, &execution).await?;
                             }
                             return Ok(());
@@ -696,7 +717,7 @@ impl ManagedCatalog {
                         {
                             return Ok(());
                         }
-                        if execution.cancel_requested {
+                        if execution.stopping_preflight() {
                             return Ok(());
                         }
                         let before = execution.unload_check;

@@ -425,6 +425,10 @@ pub(crate) enum InventoryFault {
     MissingDriveIdentity,
     MissingChangerGeneration,
     ChangerPrUnavailable,
+    MissingInventoryRevision,
+    MissingStoragePlacement(u16),
+    DrivePrUnavailable,
+    DelayDriveIdentity { skip: u8 },
 }
 
 impl SimLibrary {
@@ -980,6 +984,13 @@ impl SimTransport {
             return Err(TapeError::NotReady("模拟换带器 PR IN 失败".into()));
         }
         #[cfg(all(test, feature = "fdb"))]
+        if op == opcode::PERSISTENT_RESERVE_IN
+            && matches!(self.target, Target::Drive(_))
+            && lock(&self.lib).inventory_fault == Some(InventoryFault::DrivePrUnavailable)
+        {
+            return Err(TapeError::NotReady("模拟驱动器 PR IN 失败".into()));
+        }
+        #[cfg(all(test, feature = "fdb"))]
         if op == opcode::MODE_SENSE_10 && matches!(self.target, Target::Changer) {
             let mut state = lock(&self.lib);
             if state.ie_station_locked
@@ -1065,6 +1076,10 @@ impl ScsiTransport for SimTransport {
             return None;
         }
         let state = lock(&self.lib);
+        #[cfg(all(test, feature = "fdb"))]
+        if state.inventory_fault == Some(InventoryFault::MissingInventoryRevision) {
+            return None;
+        }
         let mut proof = [0; 24];
         proof[..16].copy_from_slice(&state.change_scope);
         proof[16..].copy_from_slice(&state.change_revision?.to_be_bytes());
@@ -1074,7 +1089,9 @@ impl ScsiTransport for SimTransport {
     fn storage_placement(&self, address: u16) -> Option<[u8; 24]> {
         let state = lock(&self.lib);
         #[cfg(all(test, feature = "fdb"))]
-        if state.missing_identity == Some((address, true)) && state.ie_station_locked {
+        if state.inventory_fault == Some(InventoryFault::MissingStoragePlacement(address))
+            || state.missing_identity == Some((address, true)) && state.ie_station_locked
+        {
             return None;
         }
         let Some(ElemRef::Storage(slot)) = state.resolve(address) else {
@@ -1205,6 +1222,19 @@ impl ScsiTransport for SimTransport {
     }
 
     fn element_media_identity(&self, address: u16) -> Option<uuid::Uuid> {
+        #[cfg(all(test, feature = "fdb"))]
+        if matches!(self.target, Target::Drive(_)) {
+            let mut state = lock(&self.lib);
+            if let Some(InventoryFault::DelayDriveIdentity { skip }) = state.inventory_fault {
+                state.inventory_fault = skip
+                    .checked_sub(1)
+                    .map(|skip| InventoryFault::DelayDriveIdentity { skip });
+                if skip == 0 {
+                    drop(state);
+                    std::thread::sleep(std::time::Duration::from_millis(1100));
+                }
+            }
+        }
         let state = lock(&self.lib);
         #[cfg(all(test, feature = "fdb"))]
         if matches!(self.target, Target::Drive(_))

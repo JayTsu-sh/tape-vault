@@ -67,7 +67,9 @@ mod volume_write_binding;
 pub(crate) use control::management::handoff::drive::{
     DeviceAcquireEvidence, DeviceAcquireWork, DeviceReleaseWork,
 };
-pub(crate) use control::management::moves::{LegacyMoveReconciliation, UnloadAdmission};
+pub(crate) use control::management::moves::{
+    ChangerMove, LegacyMoveReconciliation, UnloadAdmission, UnloadHold,
+};
 pub(crate) use control::management::shared_ie::{
     CleanupReason, DispatchPhase, DoorDecision, DoorPhase, DoorRequest, DoorScope, ExportDispatch,
     ExportPickupPreview, ExportPickupReconciliation, ExportPositionReview, ExportWork,

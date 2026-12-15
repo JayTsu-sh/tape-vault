@@ -99,6 +99,8 @@ pub struct MoveExecution {
     pub(super) unload_check: Option<UnloadCheck>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) cancel_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) preflight_rejection: Option<String>,
 }
 fn contains(start: u16, count: u16, address: u16) -> bool {
     (u32::from(start)..u32::from(start) + u32::from(count)).contains(&u32::from(address))
@@ -207,6 +209,19 @@ impl MovePlan {
     }
 }
 impl MoveExecution {
+    pub(super) fn stopping_preflight(&self) -> bool {
+        self.cancel_requested || self.preflight_rejection.is_some()
+    }
+
+    pub(super) fn stop_preflight(&mut self, rejection: Option<&str>) {
+        self.cancel_requested = rejection.is_none();
+        self.preflight_rejection = rejection.map(str::to_owned);
+        // Revoke the grant now. Only the drive can acknowledge that it
+        // has left the label/writer checks for this nominated command.
+        self.unload_check = self.unload_check_command().map(UnloadCheck::pending);
+        self.error = None;
+    }
+
     pub(crate) fn unload_verified_by(&self, claim: DeviceClaim) -> bool {
         self.unload_check
             .is_some_and(|check| check.verified_by == Some(claim))
@@ -259,7 +274,13 @@ impl MoveExecution {
             }
         }
         if execution.version != 1
-            || execution.cancel_requested
+            || execution
+                .preflight_rejection
+                .as_ref()
+                .is_some_and(|reason| {
+                    execution.cancel_requested || reason.is_empty() || reason.len() > 2048
+                })
+            || execution.stopping_preflight()
                 && (execution.phase != MovePhase::Prepared
                     || execution.plan.source.kind != MoveLocationKind::Drive
                     || execution.plan.destination.kind != MoveLocationKind::Storage

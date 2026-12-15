@@ -285,6 +285,27 @@ impl DriveReturnBinding {
         self.path.mount.media_identity
     }
 
+    pub(crate) fn confirms_arrival(
+        &self,
+        inventory: &Value,
+        placements: Option<&BTreeMap<u16, [u8; 24]>>,
+        arrival: Option<Uuid>,
+    ) -> bool {
+        let plan = self.plan();
+        let address = plan.destination.address;
+        arrival == Some(self.media_identity())
+            && placements.is_some_and(|slots| slots.contains_key(&address))
+            && inventory["volumes"].as_array().is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["address"] == address
+                        && row["barcode"] == plan.barcode
+                        && row["element_type"]
+                            == crate::changer::element::ElementType::Storage as u8
+                        && row["media_identity"] == json!(self.media_identity())
+                })
+            })
+    }
+
     pub(crate) fn plan(&self) -> &MovePlan {
         &self.path.plan
     }

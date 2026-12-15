@@ -1,7 +1,7 @@
 //! Explicit slot moves use the changer's claim and the original mechanical gate.
 use super::*;
 use crate::daemon::executor::management::changer_snapshot::ElementPlacementSample;
-use crate::managed_catalog::{MoveLocationKind, MovePhase};
+use crate::managed_catalog::{ChangerMove, MoveLocationKind, MovePhase};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -105,12 +105,15 @@ impl Worker {
                 // A policy change can invalidate an in-place Prepared move
                 // before the inventory receipt commits. Moving still needs
                 // its original outcome and inventory for reconciliation.
-                if !matches!(error.domain(), CatalogError::Invalid(_))
-                    || !catalog
-                        .reject_obsolete_prepared_move(serial, route, claim, request)
-                        .await
-                        .map_err(super::catalog)?
+                if !matches!(error.domain(), CatalogError::Invalid(_)) {
+                    return Err(super::catalog(error));
+                }
+                if !catalog
+                    .reject_obsolete_prepared_move(serial, route, claim, request)
+                    .await
+                    .map_err(super::catalog)?
                 {
+                    active.moves.completion = None;
                     return Err(super::catalog(error));
                 }
             }
@@ -441,34 +444,12 @@ impl Worker {
         }
         match snapshot.reconcile(&plan) {
             Ok(true) => {
-                let arrival = job.drive_return.as_ref().and_then(|_| {
-                    active
-                        .device
-                        .element_media_identity(plan.destination.address)
+                let moving = job.execution.as_ref().is_some_and(|execution| {
+                    execution.phase == MovePhase::Moving && execution.unload_settled()
                 });
-                if let Some(binding) = &job.drive_return
-                    && (job
-                        .execution
-                        .as_ref()
-                        .is_none_or(|execution| execution.phase != MovePhase::Moving)
-                        || arrival != Some(binding.media_identity()))
-                {
-                    self.note_move_failure(
-                        active,
-                        request,
-                        true,
-                        unavailable("归槽目标缺少原装载介质的到位证明"),
-                    )
-                    .await?;
-                    return Ok(true);
-                }
-                active.moves.completion = Some(MoveCompletion {
-                    request: job.request,
-                    observation: snapshot.observation,
-                    placements: snapshot.element_placements,
-                    arrival,
-                });
-                return Ok(true);
+                return self
+                    .cache_move_completion(active, job, snapshot, moving)
+                    .await;
             }
             Ok(false) => {}
             Err(error) => {
@@ -621,31 +602,7 @@ impl Worker {
         let fresh = self.capture_inventory(active, permit)?;
         match fresh.reconcile(&plan) {
             Ok(true) => {
-                let arrival = job.drive_return.as_ref().and_then(|_| {
-                    active
-                        .device
-                        .element_media_identity(plan.destination.address)
-                });
-                active.moves.command = None;
-                if let Some(binding) = &job.drive_return
-                    && arrival != Some(binding.media_identity())
-                {
-                    self.note_move_failure(
-                        active,
-                        request,
-                        true,
-                        unavailable("归槽目标缺少原装载介质的到位证明"),
-                    )
-                    .await?;
-                    return Ok(true);
-                }
-                active.moves.completion = Some(MoveCompletion {
-                    request: job.request,
-                    observation: fresh.observation,
-                    placements: fresh.element_placements,
-                    arrival,
-                });
-                return Ok(true);
+                return self.cache_move_completion(active, job, fresh, true).await;
             }
             Ok(false) => {}
             Err(error) => {
@@ -676,7 +633,7 @@ impl Worker {
         if job.drive_return.is_some() && revision.is_none() {
             let latest = self.capture_inventory(active, permit)?;
             if latest.reconcile(&plan)? {
-                return Ok(true);
+                return self.cache_move_completion(active, job, latest, true).await;
             }
             latest.require_move_capabilities(&plan)?;
             Snapshot::enabled(latest.at(plan.source.address)?, true)?;
@@ -748,6 +705,48 @@ impl Worker {
             }
             Ok(()) => active.moves.command = None,
         }
+        Ok(true)
+    }
+
+    async fn cache_move_completion(
+        &self,
+        active: &mut Active,
+        job: ChangerMove,
+        sample: Snapshot,
+        moving: bool,
+    ) -> Result<bool> {
+        // Arrival ends local permission to send. The original command and
+        // gate remain in FDB until a complete observation commits.
+        active.moves.command = None;
+        let request = job.request;
+        let arrival = job.drive_return.as_ref().and_then(|binding| {
+            active
+                .device
+                .element_media_identity(binding.plan().destination.address)
+        });
+        if let Some(binding) = &job.drive_return
+            && (!moving
+                || !binding.confirms_arrival(
+                    &sample.observation,
+                    sample.element_placements.as_ref().map(|p| &p.slots),
+                    arrival,
+                ))
+        {
+            self.note_move_failure(
+                active,
+                &request,
+                true,
+                unavailable("归槽目标缺少原装载介质的到位证明"),
+            )
+            .await?;
+            return Ok(true);
+        }
+        active.moves.completion = Some(MoveCompletion {
+            request,
+            observation: sample.observation,
+            placements: sample.element_placements,
+            arrival,
+        });
         Ok(true)
     }
 
