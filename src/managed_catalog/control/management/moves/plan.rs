@@ -61,6 +61,25 @@ pub(super) struct DriveUnload {
 pub(super) struct UnloadCheck {
     pub(super) command: Uuid,
     pub(super) verified_by: Option<DeviceClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) verified_version: Option<i64>,
+}
+
+impl UnloadCheck {
+    pub(super) fn pending(command: Uuid) -> Self {
+        Self {
+            command,
+            verified_by: None,
+            verified_version: None,
+        }
+    }
+
+    // Both actors use the same FDB version domain. No cross-node wall clock
+    // can cause an expired grant to become valid again.
+    pub(super) fn current_owner(self, version: i64) -> Option<DeviceClaim> {
+        let age = version.checked_sub(self.verified_version?)?;
+        self.verified_by.filter(|_| (0..1_000_000).contains(&age))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +97,8 @@ pub struct MoveExecution {
     pub(super) unload: Option<DriveUnload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) unload_check: Option<UnloadCheck>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) cancel_requested: bool,
 }
 fn contains(start: u16, count: u16, address: u16) -> bool {
     (u32::from(start)..u32::from(start) + u32::from(count)).contains(&u32::from(address))
@@ -238,11 +259,23 @@ impl MoveExecution {
             }
         }
         if execution.version != 1
+            || execution.cancel_requested
+                && (execution.phase != MovePhase::Prepared
+                    || execution.plan.source.kind != MoveLocationKind::Drive
+                    || execution.plan.destination.kind != MoveLocationKind::Storage
+                    || execution
+                        .unload_check
+                        .is_some_and(|c| c.verified_by.is_some()))
             || execution.unload_check.is_some_and(|check| {
-                execution.phase != MovePhase::Prepared
+                !(execution.phase == MovePhase::Prepared
+                    || (execution.phase == MovePhase::Unloading
+                        && execution
+                            .unload
+                            .is_some_and(|step| step.unissued && step.command == check.command)))
                     || execution.plan.source.kind != MoveLocationKind::Drive
                     || execution.plan.destination.kind != MoveLocationKind::Storage
                     || check.command.is_nil()
+                    || check.verified_version.is_some() && check.verified_by.is_none()
                     || check
                         .verified_by
                         .is_some_and(|owner| owner.validate().is_err() || execution.error.is_some())
@@ -277,6 +310,22 @@ impl MoveExecution {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn offline_changer_cannot_leave_a_permanent_unload_grant() {
+        let owner = DeviceClaim { node: 1, round: 2 };
+        let mut check = UnloadCheck {
+            command: Uuid::new_v4(),
+            verified_by: Some(owner),
+            verified_version: Some(2000),
+        };
+        assert_eq!(check.current_owner(1999), None);
+        assert_eq!(check.current_owner(2000), Some(owner));
+        assert_eq!(check.current_owner(1_001_999), Some(owner));
+        assert_eq!(check.current_owner(1_002_000), None);
+        check.verified_version = None;
+        assert_eq!(check.current_owner(2000), None);
+    }
+
     fn plan() -> MovePlan {
         MovePlan {
             version: 1,

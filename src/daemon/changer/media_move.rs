@@ -12,6 +12,7 @@ pub(super) struct MoveProgress {
     // A successor can confirm placement but cannot inherit permission to send.
     command: Option<(Uuid, Uuid)>,
     refused: Option<(Uuid, Uuid, &'static str)>,
+    denied_unload: Option<(Uuid, Uuid)>,
     completion: Option<MoveCompletion>,
 }
 
@@ -32,6 +33,7 @@ enum DriveReadiness {
 // A definite mount conflict takes precedence over another missing proof.
 // None means there is no complete inventory. Never publish partial rows.
 fn drive_readiness(
+    operation: Uuid,
     device: &dyn ScsiTransport,
     snapshot: Option<&Snapshot>,
     plan: &crate::managed_catalog::MovePlan,
@@ -51,20 +53,23 @@ fn drive_readiness(
     let Some(snapshot) = snapshot else {
         return DriveReadiness::Waiting("source_unavailable");
     };
-    if generation.is_none()
-        || identity.is_none()
-        || !snapshot.at(address).is_ok_and(|row| {
-            !row.disabled
-                && !row.exception
-                && row.drive_serial() == plan.source.drive_serial.as_deref()
-        })
-    {
+    if generation.is_none() || identity.is_none() {
         return DriveReadiness::Waiting("source_unavailable");
     }
     if snapshot.storage_unavailable(plan.destination.address) {
         return DriveReadiness::Waiting("storage_unavailable");
     }
-    DriveReadiness::Ready
+    match snapshot
+        .require_move_capabilities(plan)
+        .and_then(|_| snapshot.reconcile(plan))
+    {
+        Ok(false) => DriveReadiness::Ready,
+        Ok(true) => DriveReadiness::Changed,
+        Err(error) => {
+            log::warn!("归槽 {operation} 暂不可执行：{error}");
+            DriveReadiness::Waiting("source_unavailable")
+        }
+    }
 }
 
 impl Worker {
@@ -128,10 +133,16 @@ impl Worker {
         };
         let request = &job.request;
         let operation = request.operation();
+        let dispatch = job
+            .execution
+            .as_ref()
+            .is_some_and(|e| e.phase == MovePhase::Unloading && e.unload_check_command().is_some());
         let before_unload = job.drive_return.as_ref().filter(|_| {
-            job.execution
-                .as_ref()
-                .is_none_or(|execution| execution.phase == MovePhase::Prepared)
+            dispatch
+                || job
+                    .execution
+                    .as_ref()
+                    .is_none_or(|execution| execution.phase == MovePhase::Prepared)
         });
         // Revoke any unconsumed grant before sampling again. The drive's
         // transaction must either have advanced the phase or see no grant,
@@ -141,35 +152,19 @@ impl Worker {
             .as_ref()
             .is_some_and(|e| e.unload_verified_by(claim))
         {
-            reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+            // Withdrawing our own grant can only remove authority. Doing
+            // this after PR IN would leave it usable on a failed probe.
             catalog
                 .record_unload_check(serial, route, claim, request, None, None)
                 .await
                 .map_err(super::catalog)?;
         }
-        // Ownership errors must reach the actor before adoption or expiry.
-        let snapshot = match self.capture_inventory(active, permit) {
-            Ok(snapshot) => Some(snapshot),
-            Err(error) if reservation::ownership_lost(&error) => return Err(error),
-            Err(error) if before_unload.is_some() && job.execution.is_some() => {
-                // Even unrelated strict inventory failures must not strand
-                // a never-issued Prepared task beyond its deadline.
-                reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
-                log::warn!("驱动器归槽 {operation} 缺少完整盘点，保留原计划：{error}");
-                None
-            }
-            Err(crate::error::TapeError::UnreadableDriveBarcode { addresses })
-                if before_unload.is_some_and(|b| addresses.contains(&b.address())) =>
-            {
-                reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
-                None
-            }
-            Err(error) => return Err(error),
-        };
-        if let Some(binding) = before_unload {
+        let snapshot = if let Some(binding) = before_unload {
             let plan = binding.plan();
             let prepared = job.execution.as_ref();
+            let cancelling = prepared.is_some_and(|execution| execution.cancel_requested);
             if prepared.is_some() {
+                reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
                 catalog
                     .prepare_changer_move(serial, route, claim, request, plan)
                     .await
@@ -189,7 +184,15 @@ impl Worker {
                     .map_err(super::catalog)?;
                 Ok(false)
             };
-            let authorized = if binding.queue_expired() {
+            let dispatch_id = prepared
+                .filter(|_| dispatch)
+                .and_then(|execution| execution.unload_check_command())
+                .map(|command| (operation, command));
+            let authorized = if cancelling {
+                true
+            } else if dispatch_id.is_some() && active.moves.denied_unload == dispatch_id {
+                false
+            } else if !dispatch && binding.queue_expired() {
                 if prepared.is_none() {
                     return Ok(false);
                 }
@@ -220,7 +223,61 @@ impl Worker {
                     }
                 }
             };
+            if dispatch && !authorized {
+                // Withdrawal is safe even if the next PR IN or inventory
+                // fails. A failed commit may only retry this refusal.
+                active.moves.denied_unload = dispatch_id;
+                catalog
+                    .record_unload_check(
+                        serial,
+                        route,
+                        claim,
+                        request,
+                        None,
+                        Some("authorization_revoked"),
+                    )
+                    .await
+                    .map_err(super::catalog)?;
+                active.moves.denied_unload = None;
+                return Ok(true);
+            }
+            let eligible = cancelling
+                || dispatch
+                || (authorized
+                    && (prepared.is_none()
+                        || catalog
+                            .bound_drive_can_unload(serial, route, request, plan)
+                            .await
+                            .map_err(super::catalog)?));
+            // Authorization and FDB checks can block. Sample both ends only
+            // afterwards, including on transports without a revision token.
+            let revision = active.device.changer_inventory_revision();
+            let snapshot = match self.capture_inventory(active, permit) {
+                Ok(snapshot) => Some(snapshot),
+                Err(error) if reservation::ownership_lost(&error) => return Err(error),
+                Err(error) if prepared.is_some() => {
+                    // Even unrelated strict inventory failures must not strand
+                    // a never-issued Prepared task beyond its deadline.
+                    reservation::verify_holder_without_ua_retry(
+                        &active.device,
+                        claim.reservation(),
+                    )?;
+                    log::warn!("驱动器归槽 {operation} 缺少完整盘点，保留原计划：{error}");
+                    None
+                }
+                Err(crate::error::TapeError::UnreadableDriveBarcode { addresses })
+                    if addresses.contains(&binding.address()) =>
+                {
+                    reservation::verify_holder_without_ua_retry(
+                        &active.device,
+                        claim.reservation(),
+                    )?;
+                    None
+                }
+                Err(error) => return Err(error),
+            };
             let readiness = drive_readiness(
+                operation,
                 &active.device,
                 snapshot.as_ref(),
                 plan,
@@ -228,14 +285,27 @@ impl Worker {
                 binding.media_identity(),
             );
             reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+            if revision != active.device.changer_inventory_revision() {
+                return Ok(true);
+            }
             if let Some(execution) = prepared {
-                if !authorized
-                    || readiness == DriveReadiness::Changed
-                    || !catalog
-                        .bound_drive_can_unload(serial, route, request, plan)
-                        .await
-                        .map_err(super::catalog)?
-                {
+                if cancelling {
+                    if !matches!(readiness, DriveReadiness::Waiting(_))
+                        && execution.unload_check_command().is_none()
+                    {
+                        catalog
+                            .finish_prepared_drive_cancel(
+                                serial,
+                                route,
+                                claim,
+                                request,
+                                plan,
+                                readiness == DriveReadiness::Changed,
+                            )
+                            .await
+                            .map_err(super::catalog)?;
+                    }
+                } else if !dispatch && (!eligible || readiness == DriveReadiness::Changed) {
                     catalog
                         .reject_bound_drive_before_unload(
                             serial,
@@ -249,7 +319,8 @@ impl Worker {
                 } else {
                     let wait = match readiness {
                         DriveReadiness::Waiting(reason) => Some(reason),
-                        _ => None,
+                        DriveReadiness::Changed => Some("identity_unverified"),
+                        DriveReadiness::Ready => None,
                     };
                     catalog
                         .record_unload_check(
@@ -257,7 +328,9 @@ impl Worker {
                             route,
                             claim,
                             request,
-                            execution.unload_check_command(),
+                            execution
+                                .unload_check_command()
+                                .map(|id| (execution.phase, id)),
                             wait,
                         )
                         .await
@@ -265,24 +338,25 @@ impl Worker {
                 }
                 return Ok(true);
             }
+            if readiness == DriveReadiness::Changed {
+                catalog
+                    .end_queued_drive_mount(serial, route, claim, request)
+                    .await
+                    .map_err(super::catalog)?;
+                return Ok(true);
+            }
             if !authorized {
                 self.note_move_failure(active, request, false, unavailable("MOVE 授权已经失效"))
                     .await?;
                 return Ok(true);
             }
-            match readiness {
-                DriveReadiness::Changed => {
-                    catalog
-                        .end_queued_drive_mount(serial, route, claim, request)
-                        .await
-                        .map_err(super::catalog)?;
-                    return Ok(true);
-                }
-                DriveReadiness::Waiting(reason) => return defer(reason).await,
-                DriveReadiness::Ready => {}
+            if let DriveReadiness::Waiting(reason) = readiness {
+                return defer(reason).await;
             }
-        }
-        let snapshot = snapshot.expect("unreadable drive deferred before planning");
+            snapshot.expect("unreadable drive deferred before planning")
+        } else {
+            self.capture_inventory(active, permit)?
+        };
         let plan = if let Some(execution) = &job.execution {
             execution.plan.clone()
         } else if let Some(binding) = &job.drive_return {
@@ -302,14 +376,6 @@ impl Worker {
                 }
             }
         };
-        if job.drive_return.is_some()
-            && job.execution.is_none()
-            && let Err(error) = snapshot.reconcile(&plan)
-        {
-            self.note_move_failure(active, request, false, error)
-                .await?;
-            return Ok(true);
-        }
         match catalog
             .prepare_changer_move(serial, route, claim, request, &plan)
             .await
@@ -551,6 +617,7 @@ impl Worker {
 
         // The checkpoint commit may have waited. Confirm the exact positions
         // again under this claim before entering the single physical command.
+        let revision = active.device.changer_inventory_revision();
         let fresh = self.capture_inventory(active, permit)?;
         match fresh.reconcile(&plan) {
             Ok(true) => {
@@ -606,11 +673,21 @@ impl Worker {
             .await?;
             return Ok(true);
         }
+        if job.drive_return.is_some() && revision.is_none() {
+            let latest = self.capture_inventory(active, permit)?;
+            if latest.reconcile(&plan)? {
+                return Ok(true);
+            }
+            latest.require_move_capabilities(&plan)?;
+            Snapshot::enabled(latest.at(plan.source.address)?, true)?;
+        }
         let submission = super::shared_ie::MovePreflight::default();
         let verify_source = |cdb: &[u8]| {
             if cdb.first() == Some(&crate::scsi::cdb::opcode::MOVE_MEDIUM)
                 && let Some(binding) = &job.drive_return
-                && (active.device.drive_mount_generation(binding.address()) != unloaded_generation
+                && (revision != active.device.changer_inventory_revision()
+                    || active.device.drive_mount_generation(binding.address())
+                        != unloaded_generation
                     || active.device.element_media_identity(binding.address())
                         != Some(binding.media_identity()))
             {

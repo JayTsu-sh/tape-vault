@@ -1,6 +1,6 @@
 //! The source drive unthreads a cartridge under its own permit and PR.
 use super::*;
-use crate::managed_catalog::MovePhase;
+use crate::managed_catalog::{MovePhase, UnloadAdmission};
 use uuid::Uuid;
 
 impl Worker {
@@ -33,6 +33,29 @@ impl Worker {
             .filter(|(id, _)| *id == operation)
             .map_or_else(Uuid::new_v4, |(_, id)| id);
         let owns_prepared_intent = active.move_command == Some((operation, command));
+        if work.cancel_requested {
+            if let Some(command) = work.nominated {
+                let _activity = permit.begin_device_activity(claim.round)?;
+                reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+                control
+                    .catalog
+                    .start_drive_unload(
+                        serial,
+                        route,
+                        (&self.drive, claim),
+                        (operation, command),
+                        UnloadAdmission::AcknowledgeCancel,
+                        None,
+                    )
+                    .await
+                    .map_err(catalog)?;
+            }
+            active.move_command = None;
+            return Ok(true);
+        }
+        if work.nominated == Some(command) && !work.verified {
+            return Ok(true);
+        }
         let _activity = permit.begin_device_activity(claim.round)?;
         reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
         let tape = TapeDrive::new(&active.device);
@@ -129,6 +152,7 @@ impl Worker {
                 return Ok(true);
             };
             if config.management_domain() != binding.domain
+                || !verify_original()
                 || !config
                     .authorize_move(binding.principal, &binding.scope)
                     .await?
@@ -137,13 +161,43 @@ impl Worker {
                 return Ok(true);
             }
         }
-        let already_unthreaded = if work.drive_return.is_some() {
+        // Nomination only binds the mount. Do not position or read tape
+        // until the changer has confirmed this exact command.
+        let nominating = work.phase == MovePhase::Prepared
+            && work.drive_return.is_some()
+            && work.nominated != Some(command);
+        if work.phase == MovePhase::Prepared && work.nominated == Some(command) {
+            // Authorization can block. A cancellation now must stop here,
+            // before positioning or reading the tape.
+            let next = control
+                .catalog
+                .pending_drive_unload(serial, route, &self.drive, claim)
+                .await
+                .map_err(catalog)?;
+            if !next.is_some_and(|next| {
+                next.request.operation() == operation
+                    && next.nominated == Some(command)
+                    && next.verified
+                    && !next.cancel_requested
+            }) {
+                active.move_command = Some((operation, command));
+                return Ok(true);
+            }
+            reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+            if !verify_original() {
+                return Ok(true);
+            }
+        }
+        let already_unthreaded = if nominating {
+            false
+        } else if work.drive_return.is_some() {
             observed_media_unthreaded(&tape)?
         } else {
             no_medium(&active.device)?
         };
         let mut index = None;
         if work.phase == MovePhase::Prepared
+            && !nominating
             && let Some(volume) = work.volume
         {
             if active
@@ -172,7 +226,11 @@ impl Worker {
                     route,
                     (&self.drive, claim),
                     (operation, command),
-                    index,
+                    if nominating {
+                        UnloadAdmission::Nominate
+                    } else {
+                        UnloadAdmission::Checked(index)
+                    },
                     mount(),
                 )
                 .await
@@ -187,15 +245,18 @@ impl Worker {
         }
 
         if let Some(binding) = &work.drive_return {
-            let refused = active.refused_unload == Some((operation, command))
-                || match &self.shared_ie {
-                    Some(config) if config.management_domain() == binding.domain => {
-                        !config
-                            .authorize_move(binding.principal, &binding.scope)
-                            .await?
-                    }
-                    _ => true,
-                };
+            let dispatch = work.phase == MovePhase::Unloading && work.nominated == Some(command);
+            let refused = work.refused
+                || active.refused_unload == Some((operation, command))
+                || !dispatch
+                    && match &self.shared_ie {
+                        Some(config) if config.management_domain() == binding.domain => {
+                            !config
+                                .authorize_move(binding.principal, &binding.scope)
+                                .await?
+                        }
+                        _ => true,
+                    };
             if refused {
                 // Keep the refusal even if a missing UUID delays cleanup.
                 active.refused_unload = Some((operation, command));
@@ -224,6 +285,7 @@ impl Worker {
                 hold_unissued().await?;
                 return Ok(true);
             }
+            let dispatch_started = std::time::Instant::now();
             if !refused {
                 match control
                     .catalog
@@ -232,7 +294,11 @@ impl Worker {
                         route,
                         (&self.drive, claim),
                         (operation, command),
-                        None,
+                        if dispatch {
+                            UnloadAdmission::Dispatch
+                        } else {
+                            UnloadAdmission::RequestDispatch
+                        },
                         mount(),
                     )
                     .await
@@ -279,6 +345,11 @@ impl Worker {
             reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
             if !verify_original() {
                 hold_unissued().await?;
+                return Ok(true);
+            }
+            if dispatch_started.elapsed() >= std::time::Duration::from_secs(1) {
+                // A slow or retried FDB commit cannot authorize a late device
+                // call. The local owner must request a fresh check.
                 return Ok(true);
             }
         } else {

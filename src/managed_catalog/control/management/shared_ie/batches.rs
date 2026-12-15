@@ -140,7 +140,9 @@ impl ManagedCatalog {
     }
 
     pub(crate) async fn assert_interrupted_unload(&self, ns: Uuid, serial: &str) {
-        let task = self.interrupted_unload_fixture(ns, serial).await;
+        let before = self.interrupted_unload_fixture(ns, serial, false).await;
+        assert_eq!(before["execution"]["unload"]["unissued"], true);
+        let task = self.interrupted_unload_fixture(ns, serial, true).await;
         let mut item = json!({});
         project_drive_return(&mut item, &task);
         assert_eq!(item["state"], "outcome_unconfirmed", "{task}");
@@ -1083,10 +1085,18 @@ fn project_drive_return(item: &mut Value, task: &Value) {
     item["state"] = json!(match task["status"].as_str() {
         Some("succeeded") => BatchItemState::Succeeded,
         Some("failed") => {
-            item["reason"] = json!("drive_return_refused");
+            item["reason"] = if task["execution"]["cancel_requested"] == true {
+                json!("original_drive_mount_ended")
+            } else {
+                json!("drive_return_refused")
+            };
             BatchItemState::Rejected
         }
         Some("cancelled") => BatchItemState::Cancelled,
+        Some("running") if task["execution"]["cancel_requested"] == true => {
+            item["reason"] = json!("cancel_requested");
+            BatchItemState::Dispatching
+        }
         Some("running")
             if task["execution"]["unload"]["recheck_required"] == true
                 && task["execution"]["phase"] != "moving" =>
@@ -1095,7 +1105,8 @@ fn project_drive_return(item: &mut Value, task: &Value) {
             BatchItemState::Dispatching
         }
         Some("running")
-            if task["execution"]["phase"] == "prepared"
+            if (task["execution"]["phase"] == "prepared"
+                || task["execution"]["unload_check"].is_object())
                 && matches!(
                     task["execution"]["error"].as_str(),
                     Some(

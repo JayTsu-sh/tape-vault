@@ -424,9 +424,19 @@ pub(crate) enum InventoryFault {
     ExceptionalEmptyDrive(u16),
     MissingDriveIdentity,
     MissingChangerGeneration,
+    ChangerPrUnavailable,
 }
 
 impl SimLibrary {
+    #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn remove_test_storage(&self, slot: usize, barcode: &str) {
+        let mut state = lock(&self.state);
+        assert_eq!(state.storage[slot].as_deref(), Some(barcode));
+        state.invalidate_change_evidence();
+        state.replace_storage(slot, None);
+        state.cartridges.remove(barcode).unwrap();
+    }
+
     #[cfg(all(test, feature = "fdb"))]
     pub(crate) fn set_inventory_fault(&self, fault: Option<InventoryFault>) {
         lock(&self.state).inventory_fault = fault;
@@ -962,6 +972,13 @@ impl SimTransport {
             actual: 0,
         })?;
         self.log.lock().unwrap_or_else(|e| e.into_inner()).push(op);
+        #[cfg(all(test, feature = "fdb"))]
+        if op == opcode::PERSISTENT_RESERVE_IN
+            && matches!(self.target, Target::Changer)
+            && lock(&self.lib).inventory_fault == Some(InventoryFault::ChangerPrUnavailable)
+        {
+            return Err(TapeError::NotReady("模拟换带器 PR IN 失败".into()));
+        }
         #[cfg(all(test, feature = "fdb"))]
         if op == opcode::MODE_SENSE_10 && matches!(self.target, Target::Changer) {
             let mut state = lock(&self.lib);

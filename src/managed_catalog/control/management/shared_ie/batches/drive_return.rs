@@ -677,10 +677,14 @@ pub(super) async fn cancel(
     let Some((task, _)) = receipt(tr, serial, path, operation).await? else {
         return Ok(false);
     };
+    let request = ManagementRequest::parse(task["request"].clone())?;
+    if task["status"] == "running" && task["execution"]["phase"] == "prepared" {
+        moves::request_prepared_drive_cancel(tr, serial, &request, &path.plan).await?;
+        return Ok(false);
+    }
     if task["status"] != "queued" {
         return Ok(false);
     }
-    let request = ManagementRequest::parse(task["request"].clone())?;
     cancel_queued_at(tr, serial, path.mount.changer_claim.round, &request, task).await?;
     Ok(true)
 }
