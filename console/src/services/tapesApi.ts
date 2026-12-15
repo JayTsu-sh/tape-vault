@@ -1,0 +1,655 @@
+import { apiRequest } from './http';
+import type { SubmitStatefulActionParams } from './pendingIntents';
+import { buildManagementRequest, generateOperationUuid } from './tasksApi';
+import type { ManagementRequestEnvelope } from './tasksApi';
+
+export type CapacityUnit = 'decimal' | 'binary';
+
+export type TapeDestination = 'homeslot' | 'ieslot';
+
+export interface TapePoolSummary {
+  id: string;
+  name: string;
+  library_serial?: string;
+  file_limit?: number;
+  revision?: number;
+}
+
+export interface TapeLogicalLibrarySummary {
+  id: string;
+  name: string;
+  revision?: number;
+}
+
+export interface TapeAssignment {
+  library?: string;
+  namespace?: string;
+  pool: string;
+  barcode: string;
+  volume: string;
+  revision: number;
+  online?: boolean;
+  blacklisted?: boolean;
+  offline_message?: string | null;
+}
+
+export interface EnrichedTape {
+  barcode: string;
+  tapeid?: string | null;
+  library?: string | null;
+  library_serial?: string | null;
+  namespace?: string | null;
+  pool_id?: string | null;
+  pool_name?: string | null;
+  poolname?: string | null;
+  pool?: TapePoolSummary | null;
+  volume_uuid?: string | null;
+  assignment?: TapeAssignment | null;
+  presence?: string | null;
+  status?: string | null;
+  state?: string | null;
+  online?: boolean | null;
+  offline?: boolean | null;
+  blacklisted?: boolean | null;
+  offline_message?: string | null;
+  cleaning?: boolean | null;
+  cleaning_source?: string | null;
+  location?: Record<string, unknown> | null;
+  location_kind?: string | null;
+  address?: number | null;
+  usable?: number | null;
+  used?: number | null;
+  available?: number | null;
+  capacity_unit?: string | null;
+  capacity_source?: string | null;
+  reclaimable?: number | null;
+  reclaimable_unit?: string | null;
+  reclaimable_bytes?: number | null;
+  live_bytes?: number | null;
+  live_data_objects?: number | null;
+  statistics?: Record<string, unknown> | null;
+  monitor?: Record<string, unknown> | null;
+  library_monitor?: Record<string, unknown> | null;
+  observation?: Record<string, unknown> | null;
+  inventory_observation?: Record<string, unknown> | null;
+  task_id?: string | null;
+  task_progress?: Record<string, unknown> | null;
+}
+
+export interface TapeListResponse {
+  version?: number;
+  library_serial: string;
+  namespace: string;
+  owner_epoch?: number | null;
+  inventory_available?: boolean;
+  pool?: string | null;
+  items: EnrichedTape[];
+  next: string | null;
+}
+
+export interface SingleTapeResponse {
+  version?: number;
+  library_serial: string;
+  namespace: string;
+  tape: EnrichedTape;
+}
+
+export interface TapePolicyResponse {
+  library_serial: string;
+  namespace: string;
+  kind: 'tape';
+  target: string;
+  policy: Record<string, unknown>;
+}
+
+export interface FilterPoolsResponse {
+  library_serial: string;
+  namespace: string;
+  logical_library?: string;
+  items: TapePoolSummary[];
+  next: string | null;
+}
+
+export interface FilterLogicalLibrariesResponse {
+  version?: number;
+  library_serial: string;
+  namespace: string;
+  items: TapeLogicalLibrarySummary[];
+}
+
+export interface ListTapesOptions {
+  logicalLibrary?: string;
+  pool?: string;
+  limit?: number;
+  after?: string;
+  unit?: CapacityUnit;
+  signal?: AbortSignal;
+}
+
+export interface ListPoolTapesOptions {
+  logicalLibrary?: string;
+  limit?: number;
+  after?: string;
+  unit?: CapacityUnit;
+  signal?: AbortSignal;
+}
+
+/**
+ * URL-safe Base64 without padding (RFC 4648 Section 5, matching Rust URL_SAFE_NO_PAD).
+ */
+export function encodeBase64UrlNoPad(input: string): string {
+  const bytes =
+    typeof TextEncoder !== 'undefined'
+      ? new TextEncoder().encode(input)
+      : Uint8Array.from(unescape(encodeURIComponent(input)), (ch) => ch.charCodeAt(0));
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  const base64 =
+    typeof btoa === 'function' ? btoa(binary) : Buffer.from(bytes).toString('base64');
+  return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+const DECIMAL_UNITS = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'] as const;
+const BINARY_UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'] as const;
+
+export function formatCapacityBytes(
+  bytes: number | null | undefined,
+  unit: CapacityUnit = 'decimal',
+): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) {
+    return '-';
+  }
+  if (bytes === 0) {
+    return '0 B';
+  }
+  const sign = bytes < 0 ? '-' : '';
+  const abs = Math.abs(bytes);
+  const base = unit === 'binary' ? 1024 : 1000;
+  const units = unit === 'binary' ? BINARY_UNITS : DECIMAL_UNITS;
+
+  let idx = 0;
+  let value = abs;
+  while (value >= base && idx < units.length - 1) {
+    value /= base;
+    idx += 1;
+  }
+  if (idx === 0) {
+    return `${sign}${Math.round(value)} B`;
+  }
+  return `${sign}${value.toFixed(2)} ${units[idx]}`;
+}
+
+export function resolveTapePoolId(tape: EnrichedTape): string | null {
+  return tape.pool_id ?? tape.assignment?.pool ?? tape.pool?.id ?? null;
+}
+
+export function resolveTapePoolName(tape: EnrichedTape): string | null {
+  return tape.pool_name ?? tape.poolname ?? tape.pool?.name ?? null;
+}
+
+export function resolveTapeVolumeUuid(tape: EnrichedTape): string | null {
+  return tape.volume_uuid ?? tape.assignment?.volume ?? null;
+}
+
+export function resolveTapeRevision(tape: EnrichedTape): number | null {
+  if (typeof tape.assignment?.revision === 'number' && tape.assignment.revision >= 1) {
+    return tape.assignment.revision;
+  }
+  return null;
+}
+
+export async function listLibraryTapes(
+  serial: string,
+  namespace: string,
+  options?: ListTapesOptions,
+): Promise<TapeListResponse> {
+  const query = new URLSearchParams();
+  if (options?.pool) {
+    query.set('pool', options.pool);
+  }
+  if (options?.limit !== undefined) {
+    query.set('limit', String(options.limit));
+  }
+  if (options?.after) {
+    query.set('after', options.after);
+  }
+  const qs = query.toString();
+  const path = `/libraries/${encodeURIComponent(serial)}/admin/tapes${qs ? `?${qs}` : ''}`;
+  const res = await apiRequest<TapeListResponse>(path, {
+    namespace,
+    logicalLibrary: options?.logicalLibrary,
+    signal: options?.signal,
+  });
+  return res.data;
+}
+
+export async function listPoolTapes(
+  serial: string,
+  namespace: string,
+  pool: string,
+  options?: ListPoolTapesOptions,
+): Promise<TapeListResponse> {
+  const query = new URLSearchParams();
+  if (options?.limit !== undefined) {
+    query.set('limit', String(options.limit));
+  }
+  if (options?.after) {
+    query.set('after', options.after);
+  }
+  const qs = query.toString();
+  const path = `/libraries/${encodeURIComponent(serial)}/admin/pools/${encodeURIComponent(pool)}/tapes${qs ? `?${qs}` : ''}`;
+  const res = await apiRequest<TapeListResponse>(path, {
+    namespace,
+    logicalLibrary: options?.logicalLibrary,
+    signal: options?.signal,
+  });
+  return res.data;
+}
+
+export async function getLibraryTape(
+  serial: string,
+  namespace: string,
+  barcode: string,
+  logicalLibrary?: string,
+  signal?: AbortSignal,
+): Promise<SingleTapeResponse> {
+  const path = `/libraries/${encodeURIComponent(serial)}/admin/tapes/${encodeURIComponent(barcode)}`;
+  const res = await apiRequest<SingleTapeResponse>(path, {
+    namespace,
+    logicalLibrary,
+    signal,
+  });
+  return res.data;
+}
+
+export async function getPoolTape(
+  serial: string,
+  namespace: string,
+  pool: string,
+  barcode: string,
+  logicalLibrary?: string,
+  signal?: AbortSignal,
+): Promise<SingleTapeResponse> {
+  const path = `/libraries/${encodeURIComponent(serial)}/admin/pools/${encodeURIComponent(pool)}/tapes/${encodeURIComponent(barcode)}`;
+  const res = await apiRequest<SingleTapeResponse>(path, {
+    namespace,
+    logicalLibrary,
+    signal,
+  });
+  return res.data;
+}
+
+export async function getTapePolicy(
+  serial: string,
+  barcode: string,
+  signal?: AbortSignal,
+): Promise<TapePolicyResponse> {
+  const target = encodeBase64UrlNoPad(barcode);
+  const path = `/libraries/${encodeURIComponent(serial)}/admin/policy?kind=tape&target=${encodeURIComponent(target)}`;
+  const res = await apiRequest<TapePolicyResponse>(path, {
+    signal,
+    silent: true,
+  });
+  return res.data;
+}
+
+export async function listFilterPools(
+  serial: string,
+  namespace: string,
+  logicalLibrary?: string,
+  signal?: AbortSignal,
+): Promise<FilterPoolsResponse> {
+  const res = await apiRequest<FilterPoolsResponse>(
+    `/libraries/${encodeURIComponent(serial)}/admin/pools?limit=100`,
+    {
+      namespace,
+      logicalLibrary,
+      signal,
+    },
+  );
+  return res.data;
+}
+
+export async function listFilterLogicalLibraries(
+  serial: string,
+  namespace: string,
+  signal?: AbortSignal,
+): Promise<FilterLogicalLibrariesResponse> {
+  const res = await apiRequest<FilterLogicalLibrariesResponse>(
+    `/libraries/${encodeURIComponent(serial)}/admin/logical-libraries`,
+    {
+      namespace,
+      signal,
+      silent: true,
+    },
+  );
+  return res.data;
+}
+
+// ---------------------------------------------------------------------------
+// Strict Route Hierarchy & Canonical ManagementRequest Mutation Builders
+// ---------------------------------------------------------------------------
+
+export interface BaseTapeMutationParams {
+  serial: string;
+  namespace: string;
+  epoch: number;
+  barcode: string;
+  operation?: string;
+  logicalLibrary?: string;
+}
+
+export interface MoveTapeParams extends BaseTapeMutationParams {
+  destination: TapeDestination;
+  pool: string | null;
+  volume?: string | null;
+  revision?: number | null;
+}
+
+export interface AssignTapeParams extends BaseTapeMutationParams {
+  /** Target pool UUID to assign the tape into. */
+  targetPool: string;
+  /** Existing pool UUID if the tape is already pooled (selects pooled vs unassigned route). */
+  currentPool?: string | null;
+  volume?: string;
+  forceFormat?: boolean;
+}
+
+export interface PooledTapeSimpleActionParams extends BaseTapeMutationParams {
+  pool: string;
+  volume: string;
+  revision: number;
+}
+
+export interface OfflineTapeParams extends PooledTapeSimpleActionParams {
+  offlineMessage?: string;
+}
+
+export interface TapeSetPatch {
+  /** Only false is accepted by ltfsd; bringing a tape online MUST use media-online. */
+  online?: false;
+  blacklisted?: boolean;
+  offline_message?: string;
+}
+
+export interface SetTapeParams extends PooledTapeSimpleActionParams {
+  patch: TapeSetPatch;
+}
+
+export interface ImportTapeParams extends BaseTapeMutationParams {
+  pool: string;
+  volume?: string | null;
+  path: string;
+  mergeTapes: boolean;
+}
+
+export interface ReclaimTapeParams extends PooledTapeSimpleActionParams {
+  unassign: boolean;
+}
+
+function withOptionalLogicalLibrary<T extends Record<string, unknown>>(
+  change: T,
+  logicalLibrary?: string,
+): T & { logical_library?: string } {
+  if (logicalLibrary) {
+    return { ...change, logical_library: logicalLibrary };
+  }
+  return change;
+}
+
+function buildMutationSpec(
+  params: BaseTapeMutationParams,
+  kind: string,
+  summary: string,
+  path: string,
+  change: Record<string, unknown>,
+): SubmitStatefulActionParams & { body: ManagementRequestEnvelope } {
+  const operation = params.operation ?? generateOperationUuid();
+  const body = buildManagementRequest({
+    library: params.serial,
+    namespace: params.namespace,
+    epoch: params.epoch,
+    operation,
+    change: withOptionalLogicalLibrary(change, params.logicalLibrary),
+  });
+  return {
+    operation,
+    librarySerial: params.serial,
+    namespace: params.namespace,
+    epoch: params.epoch,
+    kind,
+    summary,
+    method: 'POST',
+    path,
+    body,
+    logicalLibrary: params.logicalLibrary,
+  };
+}
+
+export function buildMoveTapeMutation(
+  params: MoveTapeParams,
+): SubmitStatefulActionParams & { body: ManagementRequestEnvelope } {
+  const isPooled = Boolean(params.pool);
+  const path = isPooled
+    ? `/libraries/${encodeURIComponent(params.serial)}/admin/pools/${encodeURIComponent(params.pool!)}/tapes/${encodeURIComponent(params.barcode)}/move`
+    : `/libraries/${encodeURIComponent(params.serial)}/admin/tapes/${encodeURIComponent(params.barcode)}/move`;
+
+  const change: Record<string, unknown> = isPooled
+    ? {
+        barcode: params.barcode,
+        destination: params.destination,
+        kind: 'media-move',
+        pool: params.pool,
+        revision: params.revision ?? 1,
+        volume: params.volume ?? null,
+      }
+    : {
+        barcode: params.barcode,
+        destination: params.destination,
+        kind: 'media-move',
+        pool: null,
+        revision: null,
+        volume: null,
+      };
+
+  const destLabel = params.destination === 'ieslot' ? 'I/E 槽' : '存储槽';
+  return buildMutationSpec(
+    params,
+    'media-move',
+    `移动磁带 ${params.barcode} 至 ${destLabel}`,
+    path,
+    change,
+  );
+}
+
+export function buildAssignTapeMutation(
+  params: AssignTapeParams,
+): SubmitStatefulActionParams & { body: ManagementRequestEnvelope } {
+  const isPooled = Boolean(params.currentPool);
+  const path = isPooled
+    ? `/libraries/${encodeURIComponent(params.serial)}/admin/pools/${encodeURIComponent(params.currentPool!)}/tapes/${encodeURIComponent(params.barcode)}/assign`
+    : `/libraries/${encodeURIComponent(params.serial)}/admin/tapes/${encodeURIComponent(params.barcode)}/assign`;
+
+  const change: Record<string, unknown> = {
+    barcode: params.barcode,
+    confirm_format: true,
+    force_format: Boolean(params.forceFormat),
+    kind: 'media-assign',
+    pool: params.targetPool,
+    volume: params.volume ?? generateOperationUuid(),
+  };
+
+  return buildMutationSpec(
+    params,
+    'media-assign',
+    `分配磁带 ${params.barcode} 至存储池`,
+    path,
+    change,
+  );
+}
+
+export function buildUnassignTapeMutation(
+  params: PooledTapeSimpleActionParams,
+): SubmitStatefulActionParams & { body: ManagementRequestEnvelope } {
+  const path = `/libraries/${encodeURIComponent(params.serial)}/admin/pools/${encodeURIComponent(params.pool)}/tapes/${encodeURIComponent(params.barcode)}/unassign`;
+  const change: Record<string, unknown> = {
+    barcode: params.barcode,
+    kind: 'media-unassign',
+    pool: params.pool,
+    revision: params.revision,
+    volume: params.volume,
+  };
+  return buildMutationSpec(
+    params,
+    'media-unassign',
+    `退池磁带 ${params.barcode}`,
+    path,
+    change,
+  );
+}
+
+export function buildValidateTapeMutation(
+  params: PooledTapeSimpleActionParams,
+): SubmitStatefulActionParams & { body: ManagementRequestEnvelope } {
+  const path = `/libraries/${encodeURIComponent(params.serial)}/admin/pools/${encodeURIComponent(params.pool)}/tapes/${encodeURIComponent(params.barcode)}/validate`;
+  const change: Record<string, unknown> = {
+    barcode: params.barcode,
+    kind: 'media-validate',
+    pool: params.pool,
+    revision: params.revision,
+    volume: params.volume,
+  };
+  return buildMutationSpec(
+    params,
+    'media-validate',
+    `校验磁带 ${params.barcode}`,
+    path,
+    change,
+  );
+}
+
+export function buildOnlineTapeMutation(
+  params: PooledTapeSimpleActionParams,
+): SubmitStatefulActionParams & { body: ManagementRequestEnvelope } {
+  const path = `/libraries/${encodeURIComponent(params.serial)}/admin/pools/${encodeURIComponent(params.pool)}/tapes/${encodeURIComponent(params.barcode)}/online`;
+  const change: Record<string, unknown> = {
+    barcode: params.barcode,
+    kind: 'media-online',
+    pool: params.pool,
+    revision: params.revision,
+    volume: params.volume,
+  };
+  return buildMutationSpec(
+    params,
+    'media-online',
+    `上线磁带 ${params.barcode}`,
+    path,
+    change,
+  );
+}
+
+export function buildOfflineTapeMutation(
+  params: OfflineTapeParams,
+): SubmitStatefulActionParams & { body: ManagementRequestEnvelope } {
+  const path = `/libraries/${encodeURIComponent(params.serial)}/admin/pools/${encodeURIComponent(params.pool)}/tapes/${encodeURIComponent(params.barcode)}/offline`;
+  const patch: Record<string, unknown> = {
+    online: false,
+  };
+  const trimmedMsg = params.offlineMessage?.trim();
+  if (trimmedMsg) {
+    patch.offline_message = trimmedMsg;
+  }
+  const change: Record<string, unknown> = {
+    barcode: params.barcode,
+    kind: 'tape',
+    patch,
+    pool: params.pool,
+    revision: params.revision,
+    volume: params.volume,
+  };
+  return buildMutationSpec(
+    params,
+    'tape',
+    `下线磁带 ${params.barcode}`,
+    path,
+    change,
+  );
+}
+
+export function buildSetTapeMutation(
+  params: SetTapeParams,
+): SubmitStatefulActionParams & { body: ManagementRequestEnvelope } {
+  const path = `/libraries/${encodeURIComponent(params.serial)}/admin/pools/${encodeURIComponent(params.pool)}/tapes/${encodeURIComponent(params.barcode)}/set`;
+  const patch: Record<string, unknown> = {};
+  if (params.patch.online === false) {
+    patch.online = false;
+  }
+  if (typeof params.patch.blacklisted === 'boolean') {
+    patch.blacklisted = params.patch.blacklisted;
+  }
+  const trimmedMsg = params.patch.offline_message?.trim();
+  if (trimmedMsg) {
+    patch.offline_message = trimmedMsg;
+  }
+
+  const change: Record<string, unknown> = {
+    barcode: params.barcode,
+    kind: 'tape',
+    patch,
+    pool: params.pool,
+    revision: params.revision,
+    volume: params.volume,
+  };
+  return buildMutationSpec(
+    params,
+    'tape',
+    `更新磁带属性 ${params.barcode}`,
+    path,
+    change,
+  );
+}
+
+export function buildImportTapeMutation(
+  params: ImportTapeParams,
+): SubmitStatefulActionParams & { body: ManagementRequestEnvelope } {
+  const path = `/libraries/${encodeURIComponent(params.serial)}/admin/pools/${encodeURIComponent(params.pool)}/tapes/${encodeURIComponent(params.barcode)}/import`;
+  const change: Record<string, unknown> = {
+    barcode: params.barcode,
+    kind: 'media-import',
+    merge_tapes: Boolean(params.mergeTapes),
+    path: params.path.trim() || '/',
+    pool: params.pool,
+    volume: params.volume ?? null,
+  };
+  return buildMutationSpec(
+    params,
+    'media-import',
+    `导入磁带 ${params.barcode}`,
+    path,
+    change,
+  );
+}
+
+export function buildReclaimTapeMutation(
+  params: ReclaimTapeParams,
+): SubmitStatefulActionParams & { body: ManagementRequestEnvelope } {
+  const path = `/libraries/${encodeURIComponent(params.serial)}/admin/pools/${encodeURIComponent(params.pool)}/tapes/${encodeURIComponent(params.barcode)}/reclaim`;
+  const change: Record<string, unknown> = {
+    barcode: params.barcode,
+    confirm_format: true,
+    kind: 'media-reclaim',
+    pool: params.pool,
+    revision: params.revision,
+    unassign: Boolean(params.unassign),
+    volume: params.volume,
+  };
+  return buildMutationSpec(
+    params,
+    'media-reclaim',
+    `回收磁带 ${params.barcode}`,
+    path,
+    change,
+  );
+}
