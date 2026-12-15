@@ -12,6 +12,7 @@ pub(crate) struct DriveUnloadWork {
     pub(crate) writer_epoch: Option<u64>,
     pub(crate) phase: MovePhase,
     pub(crate) settled: bool,
+    pub(crate) recheck_required: bool,
     pub(crate) unissued: Option<Uuid>,
 }
 
@@ -126,8 +127,7 @@ pub(in crate::managed_catalog::control::management) async fn require_prepare_at(
         .ok_or(CatalogError::PoolBusy)?;
     if let Some(binding) = binding {
         let mount =
-            library_observations::current_drive_mount_at(tr, ns, serial, &plan.barcode, volume)
-                .await?;
+            library_observations::current_drive_mount_at(tr, ns, serial, &plan.barcode).await?;
         if binding.plan() != plan || !mount.is_some_and(|(mount, _)| binding.matches_mount(&mount))
         {
             return Err(CatalogError::Invalid("原驱动器装载已结束"));
@@ -156,6 +156,20 @@ pub(super) async fn require_unloaded_at(
     serial: &str,
     execution: &MoveExecution,
 ) -> Result<Record> {
+    if execution.unload.is_some_and(|step| step.recheck_required) {
+        return Err(CatalogError::PoolBusy);
+    }
+    settled_owner_at(tr, ns, serial, execution).await
+}
+
+// Closing a proven arrival or recording non-submission is safe even
+// when the successor cannot attest a cartridge at the old source.
+pub(super) async fn settled_owner_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    execution: &MoveExecution,
+) -> Result<Record> {
     let step = execution
         .unload
         .filter(|step| step.settled)
@@ -178,7 +192,7 @@ pub(super) async fn settle_source_at(
     serial: &str,
     execution: &MoveExecution,
 ) -> Result<()> {
-    let record = require_unloaded_at(tr, ns, serial, execution).await?;
+    let record = settled_owner_at(tr, ns, serial, execution).await?;
     let step = execution.unload.expect("confirmed unload");
     let drive = execution
         .plan
@@ -244,6 +258,7 @@ impl ManagedCatalog {
                 .filter(|step| step.unissued)
                 .map(|step| step.command),
             settled: execution.unload.is_some_and(|step| step.settled),
+            recheck_required: execution.unload.is_some_and(|step| step.recheck_required),
         }))
     }
 
@@ -338,6 +353,7 @@ impl ManagedCatalog {
                             writer_epoch,
                             unissued: false,
                             settled: false,
+                            recheck_required: false,
                             generation: None,
                         });
                         execution.error = None;
@@ -491,6 +507,10 @@ impl ManagedCatalog {
                             return Err(CatalogError::OwnerFenced);
                         }
                         if step.settled {
+                            if step.recheck_required && observation == Ok(step.generation) {
+                                step.recheck_required = false;
+                                save(&tr, &request, &mut task, &execution).await?;
+                            }
                             return Ok(());
                         }
                         if let Err(detail) = observation {
@@ -693,7 +713,10 @@ fn recover_unload(
                 execution.error = None;
             }
             step.settled = true;
-        } else if taken_over && !step.settled && execution.error.is_none() {
+            step.recheck_required = false;
+        } else if step.settled {
+            step.recheck_required = true;
+        } else if taken_over && execution.error.is_none() {
             execution.error = Some("接管后无法确认原 UNLOAD 结果，禁止重发".into());
         }
     } else {
@@ -712,6 +735,60 @@ impl ManagedCatalog {
             .await
             .unwrap()
             .unwrap();
+        // A durable UNLOAD receipt survives takeover but does not by
+        // itself prove identity to the new owner. Exercise the actual FDB
+        // precondition with a successor record in this uncommitted transaction.
+        let step = execution.unload.unwrap();
+        let next = DeviceClaim {
+            round: step.claim.round + 1,
+            ..step.claim
+        };
+        let key = owner_key(
+            ns,
+            serial,
+            execution.plan.source.drive_serial.as_deref().unwrap(),
+        );
+        let mut owner = current(&tr, &key).await.unwrap().unwrap();
+        owner.claim = next;
+        store(&tr, &key, owner).unwrap();
+        let generation = step.generation.unwrap();
+        let valid = (binding.address(), generation, binding.media_identity());
+        let mut wrong_generation = generation;
+        wrong_generation.0[0] ^= 1;
+        for (empty, sample) in [
+            (true, None),
+            (true, Some((valid.0, valid.1, Uuid::new_v4()))),
+            (true, Some((valid.0, wrong_generation, valid.2))),
+            (false, Some(valid)),
+        ] {
+            let mut adopted = execution.clone();
+            recover_unload(&mut adopted, Some(&binding), next, empty, sample);
+            assert!(adopted.unload_settled());
+            assert_eq!(adopted.unloaded_generation(), Some(generation));
+            assert_eq!(adopted.unissued_move, execution.unissued_move);
+            assert!(
+                require_unloaded_at(&tr, ns, serial, &adopted)
+                    .await
+                    .is_err()
+            );
+            recover_unload(&mut adopted, Some(&binding), next, true, Some(valid));
+            require_unloaded_at(&tr, ns, serial, &adopted)
+                .await
+                .unwrap();
+        }
+        // An in-flight command can still settle on a proven arrival.
+        let mut issued = execution.clone();
+        issued.phase = MovePhase::Moving;
+        issued.command = Some(Uuid::new_v4());
+        issued.unissued_move = None;
+        recover_unload(&mut issued, Some(&binding), next, true, None);
+        assert!(require_unloaded_at(&tr, ns, serial, &issued).await.is_err());
+        settle_source_at(&tr, ns, serial, &issued).await.unwrap();
+        assert_eq!(
+            current(&tr, &key).await.unwrap().unwrap().phase,
+            Phase::Idle
+        );
+
         // Replay the observed post-UNLOAD generation against a lost receipt.
         let step = execution.unload.as_mut().unwrap();
         let generation = step.generation.take().unwrap();
@@ -736,6 +813,23 @@ impl ManagedCatalog {
                 identity == binding.media_identity()
             );
         }
+    }
+
+    // Commit only the recheck marker so the live worker can resume under
+    // its actual permit and prove it does not issue another UNLOAD.
+    pub(crate) async fn require_unload_recheck_fixture(&self, ns: Uuid, serial: &str) {
+        let tr = self.db.create_trx().unwrap();
+        let mut task = pending_at(&tr, ns, serial).await.unwrap().unwrap();
+        let request = ManagementRequest::parse(task["request"].clone()).unwrap();
+        let mut execution = MoveExecution::parse(task["execution"].clone(), &request).unwrap();
+        let binding = shared_ie::drive_return_binding_at(&tr, serial, &request)
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = execution.unload.unwrap().claim;
+        recover_unload(&mut execution, Some(&binding), claim, true, None);
+        save(&tr, &request, &mut task, &execution).await.unwrap();
+        tr.commit().await.unwrap();
     }
 
     pub(crate) async fn interrupted_unload_fixture(&self, ns: Uuid, serial: &str) -> Value {

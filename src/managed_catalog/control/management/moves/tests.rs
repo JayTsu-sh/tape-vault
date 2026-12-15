@@ -368,6 +368,7 @@ async fn legacy_drive_export_closes_only_without_a_command_intent() {
                 volume: None,
                 writer_epoch: None,
                 settled: true,
+                recheck_required: false,
                 generation: None,
             }),
         };

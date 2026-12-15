@@ -44,6 +44,10 @@ pub(super) struct DriveUnload {
     pub(super) volume: Option<Uuid>,
     pub(super) writer_epoch: Option<u64>,
     pub(super) settled: bool,
+    // Historical UNLOAD success survives takeover. A new MOVE also
+    // needs the current drive owner's observation of this exact mount.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) recheck_required: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) unissued: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,6 +202,7 @@ impl MoveExecution {
                 .as_str()
                 .and_then(|value| Uuid::parse_str(value).ok());
             if step.unissued && (step.settled || execution.phase != MovePhase::Unloading)
+                || (step.recheck_required && (!step.settled || step.generation.is_none()))
                 || step.claim.validate().is_err()
                 || step.command.is_nil()
                 || step.volume != original_volume

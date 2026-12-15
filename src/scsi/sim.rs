@@ -209,6 +209,8 @@ struct LibState {
     #[cfg(all(test, feature = "fdb"))]
     fail_mount_sample: bool,
     #[cfg(all(test, feature = "fdb"))]
+    drive_identity_reads_until_miss: std::cell::Cell<u8>,
+    #[cfg(all(test, feature = "fdb"))]
     missing_generation: Option<u16>,
     #[cfg(all(test, feature = "fdb"))]
     missing_identity: Option<(u16, bool)>,
@@ -419,6 +421,11 @@ impl SimLibrary {
     }
 
     #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn miss_second_drive_identity(&self) {
+        lock(&self.state).drive_identity_reads_until_miss.set(2);
+    }
+
+    #[cfg(all(test, feature = "fdb"))]
     pub(crate) fn fail_next_changer_mount_sample(&self) {
         lock(&self.state).fail_mount_sample = true;
     }
@@ -547,6 +554,8 @@ impl SimLibrary {
                 fail_lock_status: false,
                 #[cfg(all(test, feature = "fdb"))]
                 fail_mount_sample: false,
+                #[cfg(all(test, feature = "fdb"))]
+                drive_identity_reads_until_miss: std::cell::Cell::new(0),
                 #[cfg(all(test, feature = "fdb"))]
                 missing_generation: None,
                 #[cfg(all(test, feature = "fdb"))]
@@ -1159,6 +1168,15 @@ impl ScsiTransport for SimTransport {
             && !matches!(state.resolve(address), Some(ElemRef::Drive(slot)) if slot == own)
         {
             return None;
+        }
+        #[cfg(all(test, feature = "fdb"))]
+        if matches!(self.target, Target::Drive(_))
+            && let Some(left) = state.drive_identity_reads_until_miss.get().checked_sub(1)
+        {
+            state.drive_identity_reads_until_miss.set(left);
+            if left == 0 {
+                return None;
+            }
         }
         #[cfg(all(test, feature = "fdb"))]
         if state.missing_identity.is_some_and(|(slot, locked_only)| {

@@ -22,7 +22,7 @@ impl Worker {
             active.move_command = None;
             return Ok(false);
         };
-        if work.settled || work.phase == MovePhase::Moving {
+        if !work.recheck_required && (work.settled || work.phase == MovePhase::Moving) {
             active.move_command = None;
             return Ok(true);
         }
@@ -62,6 +62,27 @@ impl Worker {
                 .ok_or("卸载后无法证明原装载连续性"),
             None => Ok(None),
         };
+        if work.recheck_required {
+            // Observation only. Never replay UNLOAD or replace its generation.
+            active.move_command = None;
+            if observed_media_unthreaded(&tape)?
+                && let Ok(Some(generation)) = verify_after()
+            {
+                control
+                    .catalog
+                    .record_drive_unload(
+                        serial,
+                        route,
+                        &self.drive,
+                        claim,
+                        operation,
+                        Ok(Some(generation)),
+                    )
+                    .await
+                    .map_err(catalog)?;
+            }
+            return Ok(true);
+        }
         if work.phase == MovePhase::Unloading && !owns_prepared_intent {
             if let (Some(command), Some(binding)) = (work.unissued, &work.drive_return) {
                 reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
@@ -243,6 +264,8 @@ impl Worker {
                         .map_err(catalog)?;
                     active.move_command = None;
                     active.refused_unload = None;
+                } else {
+                    hold_unissued().await?;
                 }
                 return Ok(true);
             }

@@ -130,6 +130,8 @@ struct ElementSample {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     unavailable_storage: BTreeSet<u16>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unavailable_drives: BTreeSet<u16>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     deposit_slots: BTreeSet<u16>,
     observed_at: String,
     map: crate::changer::element::ElementAddressMap,
@@ -337,7 +339,7 @@ fn input(serial: &str, owner: u64, value: &Value) -> Result<Observation> {
         {
             return Err(CatalogError::Invalid("带库库存搬带布局无效"));
         }
-        for field in ["unavailable_storage", "deposit_slots"] {
+        for field in ["unavailable_storage", "unavailable_drives", "deposit_slots"] {
             if let Some(addresses) = value.get(field) {
                 if !addresses
                     .as_array()
@@ -407,7 +409,12 @@ fn input(serial: &str, owner: u64, value: &Value) -> Result<Observation> {
     // Keep the inventory/event encoding readable by existing owners. The
     // sample-only evidence is published in its own key in the same transaction.
     let mut inventory = value.clone();
-    for field in ["move_map", "unavailable_storage", "deposit_slots"] {
+    for field in [
+        "move_map",
+        "unavailable_storage",
+        "unavailable_drives",
+        "deposit_slots",
+    ] {
         inventory
             .as_object_mut()
             .expect("validated inventory")
@@ -681,6 +688,10 @@ pub(super) fn write_element_placements_at(
             deposit_slots: value
                 .get("deposit_slots")
                 .map(|v| serde_json::from_value(v.clone()).expect("validated deposit slots"))
+                .unwrap_or_default(),
+            unavailable_drives: value
+                .get("unavailable_drives")
+                .map(|v| serde_json::from_value(v.clone()).expect("validated drive addresses"))
                 .unwrap_or_default(),
             unavailable_storage: value
                 .get("unavailable_storage")
@@ -1240,14 +1251,15 @@ pub(super) async fn observed_barcode_drive_at(
         }))
 }
 
+// The mount and its owners can stay unchanged while the read session
+// is temporarily unavailable. MOVE readiness is checked separately.
 pub(super) async fn current_drive_mount_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     barcode: &str,
-    volume: Option<Uuid>,
 ) -> Result<Option<(DriveMountProof, String)>> {
-    use crate::managed_catalog::drive_ownership::{Phase, current, owner_key};
+    use crate::managed_catalog::drive_ownership::{current, owner_key};
     let Some((changer_claim, inventory)) = current_changer_inventory_at(tr, ns, serial).await?
     else {
         return Ok(None);
@@ -1270,11 +1282,7 @@ pub(super) async fn current_drive_mount_at(
     else {
         return Ok(None);
     };
-    let phase = volume.map_or(Phase::Idle, |volume| Phase::Reading { volume });
-    let Some(device) = current(tr, &owner_key(ns, serial, &drive.serial))
-        .await?
-        .filter(|record| record.phase == phase)
-    else {
+    let Some(device) = current(tr, &owner_key(ns, serial, &drive.serial)).await? else {
         return Ok(None);
     };
     let Some(generation) =
@@ -1355,14 +1363,23 @@ pub(super) async fn source_evidence_at(
         return Ok(SourceEvidence::Missing);
     };
     let observed = inventory.observation;
-    let Some(volume) = observed
-        .volumes
-        .iter()
-        .find(|v| v.address == address && v.barcode == barcode)
-    else {
+    let sample = element_sample_at(tr, ns, serial, &observed.observed_at).await?;
+    let Some(volume) = observed.volumes.iter().find(|v| v.barcode == barcode) else {
+        // No volume row is not proof of departure when the source drive
+        // descriptor was unreliable. A positive location elsewhere still wins.
+        if observed.drives.iter().any(|d| d.address == address)
+            && sample
+                .as_ref()
+                .is_none_or(|s| s.unavailable_drives.contains(&address))
+        {
+            return Ok(SourceEvidence::Missing);
+        }
         return Ok(SourceEvidence::Changed);
     };
-    let Some(sample) = element_sample_at(tr, ns, serial, &observed.observed_at).await? else {
+    if volume.address != address {
+        return Ok(SourceEvidence::Changed);
+    }
+    let Some(sample) = sample else {
         return Ok(SourceEvidence::Missing);
     };
     let observed_identity = match volume.element_type {

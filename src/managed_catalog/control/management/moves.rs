@@ -710,7 +710,7 @@ impl ManagedCatalog {
                         {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        drive::require_unloaded_at(&tr, ns, serial, &execution).await?;
+                        drive::settled_owner_at(&tr, ns, serial, &execution).await?;
                         let (command, reason) = refusal;
                         if let Some(command) = command {
                             if execution.unissued_move == Some(command) {

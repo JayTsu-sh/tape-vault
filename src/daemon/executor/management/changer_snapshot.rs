@@ -44,6 +44,21 @@ impl Snapshot {
         }
         Ok(source)
     }
+    pub(in crate::daemon) fn drive_mount_ended(&self, address: u16, barcode: &str) -> bool {
+        self.at(address).is_ok_and(|source| {
+            source.element_type == ElementType::DataTransfer
+                && !source.exception
+                && !source.disabled
+                && (!source.full
+                    || source
+                        .volume_tag
+                        .as_deref()
+                        .is_some_and(|tag| tag != barcode))
+        }) || self
+            .barcode(barcode)
+            .is_ok_and(|medium| medium.address != address)
+    }
+
     pub(in crate::daemon) fn enabled(element: &ElementStatus, access: bool) -> Result<()> {
         if element.exception || element.disabled || access && element.accessible != Some(true) {
             return Err(refused(format!(
@@ -226,6 +241,37 @@ mod tests {
     use crate::scsi::sim::{SimCartridge, SimLibrary};
     use serde_json::json;
     use uuid::Uuid;
+
+    #[test]
+    fn drive_mount_ends_on_positive_evidence_even_without_a_new_location() {
+        let library = SimLibrary::new(1, 2, 2);
+        let device = library.changer();
+        let mut changer = MediumChanger::new(&device);
+        let map = changer.load_address_map().unwrap().clone();
+        let address = map.dt_start;
+        let mut snapshot = Snapshot {
+            element_placements: None,
+            map,
+            rows: changer.read_all_status().unwrap(),
+            observation: Value::Null,
+        };
+        let slot = snapshot
+            .rows
+            .iter()
+            .position(|e| e.address == address)
+            .unwrap();
+        let ended = |snapshot: &Snapshot| snapshot.drive_mount_ended(address, "TEST01L8");
+        assert!(ended(&snapshot));
+        snapshot.rows[slot].exception = true;
+        assert!(!ended(&snapshot));
+        snapshot.rows[slot].exception = false;
+        snapshot.rows[slot].full = true;
+        assert!(!ended(&snapshot));
+        snapshot.rows[slot].volume_tag = Some("TEST01L8".into());
+        assert!(!ended(&snapshot));
+        snapshot.rows[slot].volume_tag = Some("OTHER1L8".into());
+        assert!(ended(&snapshot));
+    }
 
     #[test]
     fn move_planning_rejects_duplicate_media_and_unproven_ie_directions() {

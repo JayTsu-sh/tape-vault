@@ -1088,6 +1088,13 @@ fn project_drive_return(item: &mut Value, task: &Value) {
         }
         Some("cancelled") => BatchItemState::Cancelled,
         Some("running")
+            if task["execution"]["unload"]["recheck_required"] == true
+                && task["execution"]["phase"] != "moving" =>
+        {
+            item["reason"] = json!("identity_unverified");
+            BatchItemState::Dispatching
+        }
+        Some("running")
             if matches!(
                 task["execution"]["error"].as_str(),
                 Some("authorization_revoked" | "move_not_issued")
@@ -1146,7 +1153,17 @@ impl AcceptedBatch {
             {
                 item["queue_deadline"] = json!(self.queue_deadline);
             }
-            if let Some(reason) = &result.reason {
+            if result.state == BatchItemState::WaitingResource
+                && let Some(path) = &original.resolution.drive
+                && let Some(scope) = &original.resolution.scope
+            {
+                if let Some(reason) = path
+                    .waiting_reason(tr, &scope.library_serial, original.item_id)
+                    .await?
+                {
+                    item["reason"] = json!(reason);
+                }
+            } else if let Some(reason) = &result.reason {
                 item["reason"] = json!(reason);
             }
             if let Some(source) = &original.resolution.source {
@@ -1188,7 +1205,13 @@ impl AcceptedBatch {
                 {
                     if task["status"] == "queued"
                         && let Some(reason) = binding
-                            .wait_reason(tr, &scope.library_serial, now, &mut timeouts)
+                            .wait_reason(
+                                tr,
+                                &scope.library_serial,
+                                original.item_id,
+                                now,
+                                &mut timeouts,
+                            )
                             .await?
                     {
                         item["reason"] = json!(reason);
@@ -1446,7 +1469,15 @@ async fn accept_item(
             .ok_or(CatalogError::Incomplete)?;
         let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
         if !drive_return::still_bound(tr, ns, serial, &prepared.request, path).await? {
-            return Ok(BatchItemResult::reject("original_drive_mount_ended"));
+            let reason = if path.namespace == ns
+                && path.source_evidence(tr, serial).await?
+                    == library_observations::SourceEvidence::Missing
+            {
+                "source_unverified"
+            } else {
+                "original_drive_mount_ended"
+            };
+            return Ok(BatchItemResult::reject(reason));
         }
         let queued = QueuedItem {
             domain: prepared.request.management_domain,
@@ -1812,6 +1843,70 @@ pub(super) async fn project_inbound_phase(
     write(tr, &key, &saved)
 }
 
+enum WaiterCheck {
+    Inventory,
+    MountEnded,
+}
+
+// Live and published source conflicts settle the same original queued
+// child, both indexes and the parent. A running child has no queue index.
+async fn reconcile_waiter(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    queue: Vec<u8>,
+    idx: &QueuedItem,
+    now: i64,
+    check: WaiterCheck,
+) -> Result<()> {
+    let (key, mut batch, pos) = dispatch::indexed(tr, idx).await?;
+    let item = &mut batch.items[pos];
+    // A second return may have finished this mount while
+    // the first child was backing off. The physical index
+    // exists only until the child acquires the gate.
+    let reason = if now >= batch.queue_deadline {
+        "queue_deadline_exceeded"
+    } else if item.state == BatchItemState::Dispatching
+        && let Some(path) = &batch.prepared.items[pos].resolution.drive
+        && path.namespace == ns
+        && (matches!(check, WaiterCheck::MountEnded)
+            || path.source_evidence(tr, serial).await?
+                == library_observations::SourceEvidence::Changed)
+    {
+        "original_drive_mount_ended"
+    } else {
+        return Ok(());
+    };
+    if item
+        .queue_order
+        .is_none_or(|n| queue_key(serial, n) != queue)
+        || batch.prepared.items[pos]
+            .resolution
+            .scope
+            .as_ref()
+            .is_none_or(|s| s.library_serial != serial)
+    {
+        return Err(CatalogError::Corrupt("等待队列与原任务不符"));
+    }
+    require_management_domain(tr, idx.domain).await?;
+    if item.state == BatchItemState::Dispatching {
+        let path = batch.prepared.items[pos]
+            .resolution
+            .drive
+            .as_ref()
+            .ok_or(CatalogError::Corrupt("排队归槽缺少原驱动器路径"))?;
+        if !drive_return::cancel(tr, serial, path, idx.item).await? {
+            return Err(CatalogError::Corrupt("排队归槽子任务不在等待队列"));
+        }
+    } else if item.state != BatchItemState::WaitingResource {
+        return Err(CatalogError::Corrupt("等待队列与原任务状态不符"));
+    }
+    *item = BatchItemResult::reject(reason);
+    write(tr, &key, &batch)?;
+    tr.clear(&queue);
+    Ok(())
+}
+
 impl ManagedCatalog {
     #[cfg(test)]
     pub(crate) async fn expire_batch_fixture(&self, domain: Uuid, principal: Uuid, batch: Uuid) {
@@ -1863,52 +1958,16 @@ impl ManagedCatalog {
                         for (queue, raw) in page.items {
                             let idx: QueuedItem = serde_json::from_slice(&raw)
                                 .map_err(|_| CatalogError::Corrupt("归槽队列索引无效"))?;
-                            let (key, mut batch, pos) = dispatch::indexed(&tr, &idx).await?;
-                            let item = &mut batch.items[pos];
-                            // A second return may have finished this mount while
-                            // the first child was backing off. The physical index
-                            // exists only until the child acquires the gate.
-                            let reason = if now >= batch.queue_deadline {
-                                "queue_deadline_exceeded"
-                            } else if item.state == BatchItemState::Dispatching
-                                && let Some(path) = &batch.prepared.items[pos].resolution.drive
-                                && path.namespace == ns
-                                && path.source_evidence(&tr, serial).await?
-                                    == library_observations::SourceEvidence::Changed
-                            {
-                                "original_drive_mount_ended"
-                            } else {
-                                continue;
-                            };
-                            if item
-                                .queue_order
-                                .is_none_or(|n| queue_key(serial, n) != queue)
-                                || batch.prepared.items[pos]
-                                    .resolution
-                                    .scope
-                                    .as_ref()
-                                    .is_none_or(|s| s.library_serial != serial)
-                            {
-                                return Err(CatalogError::Corrupt("过期队列与原任务不符"));
-                            }
-                            require_management_domain(&tr, idx.domain).await?;
-                            if item.state == BatchItemState::Dispatching {
-                                let path = batch.prepared.items[pos]
-                                    .resolution
-                                    .drive
-                                    .as_ref()
-                                    .ok_or(CatalogError::Corrupt("过期归槽缺少原驱动器路径"))?;
-                                if !drive_return::cancel(&tr, serial, path, idx.item).await? {
-                                    return Err(CatalogError::Corrupt(
-                                        "过期归槽子任务不在等待队列",
-                                    ));
-                                }
-                            } else if item.state != BatchItemState::WaitingResource {
-                                return Err(CatalogError::Corrupt("过期队列与原任务状态不符"));
-                            }
-                            *item = BatchItemResult::reject(reason);
-                            write(&tr, &key, &batch)?;
-                            tr.clear(&queue);
+                            reconcile_waiter(
+                                &tr,
+                                ns,
+                                serial,
+                                queue,
+                                &idx,
+                                now,
+                                WaiterCheck::Inventory,
+                            )
+                            .await?;
                         }
                         Ok(())
                     }

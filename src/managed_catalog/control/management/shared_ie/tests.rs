@@ -1532,13 +1532,16 @@ fn maintenance_does_not_accept_manual_ie_assignments() {
 
 impl ManagedCatalog {
     // Simulate a tape physically present in a different logical library.
-    pub(crate) async fn idle_drive_fixture(&self, ns: Uuid, serial: &str) {
+    pub(crate) async fn set_reading_fixture(&self, ns: Uuid, serial: &str, volume: Option<Uuid>) {
         use crate::managed_catalog::drive_ownership::{self, Phase};
         let tr = self.db.create_trx().unwrap();
         let key = drive_ownership::owner_key(ns, serial, "SIMDRV0000");
         let mut owner = drive_ownership::current(&tr, &key).await.unwrap().unwrap();
-        assert!(matches!(owner.phase, Phase::Reading { .. }));
-        owner.phase = Phase::Idle;
+        owner.phase = match (owner.phase, volume) {
+            (Phase::Reading { .. }, None) => Phase::Idle,
+            (Phase::Idle, Some(volume)) => Phase::Reading { volume },
+            _ => panic!("expected an idle/reading transition"),
+        };
         drive_ownership::store(&tr, &key, owner).unwrap();
         tr.commit().await.unwrap();
     }

@@ -143,6 +143,16 @@ pub(in crate::daemon) fn build_snapshot(
     if !unavailable.is_empty() {
         observation["unavailable_storage"] = json!(unavailable);
     }
+    let unavailable_drives: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row.element_type == ElementType::DataTransfer && (row.disabled || row.exception)
+        })
+        .map(|row| row.address)
+        .collect();
+    if !unavailable_drives.is_empty() {
+        observation["unavailable_drives"] = json!(unavailable_drives);
+    }
     let deposit_slots: Vec<_> = rows
         .iter()
         .filter(|row| {

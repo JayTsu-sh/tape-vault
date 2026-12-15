@@ -126,41 +126,41 @@ impl Worker {
                     return defer("authorization_unavailable").await;
                 }
             };
-            let generation = active.device.drive_mount_generation(binding.address());
-            let identity = active.device.element_media_identity(binding.address());
-            if !authorized
-                || generation.is_some_and(|g| g != binding.generation())
-                || identity.is_some_and(|id| id != binding.media_identity())
-            {
-                self.note_move_failure(
-                    active,
-                    request,
-                    false,
-                    unavailable("原驱动器装载或 MOVE 授权已经失效"),
-                )
-                .await?;
+            if !authorized {
+                self.note_move_failure(active, request, false, unavailable("MOVE 授权已经失效"))
+                    .await?;
                 return Ok(true);
             }
-            match snapshot.reconcile(&plan) {
-                Ok(false) if generation.is_none() || identity.is_none() => {
-                    return defer("source_unavailable").await;
-                }
-                Ok(false) => {}
-                Ok(true) => {
-                    self.note_move_failure(
-                        active,
-                        request,
-                        false,
-                        unavailable("原驱动器介质已离开"),
-                    )
+            let generation = active.device.drive_mount_generation(binding.address());
+            let identity = active.device.element_media_identity(binding.address());
+            if generation.is_some_and(|g| g != binding.generation())
+                || identity.is_some_and(|id| id != binding.media_identity())
+                || (snapshot.map == plan.map
+                    && snapshot.drive_mount_ended(binding.address(), &plan.barcode))
+            {
+                reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+                catalog
+                    .end_queued_drive_mount(serial, route, claim, request)
+                    .await
+                    .map_err(super::catalog)?;
+                return Ok(true);
+            }
+            if snapshot.map == plan.map
+                && snapshot.at(binding.address()).is_ok_and(|source| {
+                    source.disabled || source.exception || source.volume_tag.is_none()
+                })
+            {
+                return defer("source_unavailable").await;
+            }
+            // A successful arrival is already covered by the unique barcode
+            // at a different address above. No gate has been acquired yet.
+            if let Err(error) = snapshot.reconcile(&plan) {
+                self.note_move_failure(active, request, false, error)
                     .await?;
-                    return Ok(true);
-                }
-                Err(error) => {
-                    self.note_move_failure(active, request, false, error)
-                        .await?;
-                    return Ok(true);
-                }
+                return Ok(true);
+            }
+            if generation.is_none() || identity.is_none() {
+                return defer("source_unavailable").await;
             }
         }
         match catalog

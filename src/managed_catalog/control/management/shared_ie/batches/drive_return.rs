@@ -26,7 +26,7 @@ impl DriveReturn {
         tr: &Transaction,
         serial: &str,
     ) -> Result<SourceEvidence> {
-        library_observations::source_evidence_at(
+        let evidence = library_observations::source_evidence_at(
             tr,
             self.namespace,
             serial,
@@ -35,7 +35,15 @@ impl DriveReturn {
             Some(self.mount.generation.0),
             Some(self.mount.media_identity),
         )
-        .await
+        .await?;
+        if evidence == SourceEvidence::Current
+            && current_drive_mount_at(tr, self.namespace, serial, &self.plan.barcode)
+                .await?
+                .is_none()
+        {
+            return Ok(SourceEvidence::Missing);
+        }
+        Ok(evidence)
     }
 
     // Repeat the ordinary MOVE check both at admission and when deciding
@@ -70,13 +78,36 @@ impl DriveReturn {
         {
             return Ok(false);
         }
-        let barcode = &self.plan.barcode;
-        let volume = ManagedCatalog::verified_assignment(tr, serial, barcode)
-            .await?
-            .and_then(|a| a.volume_id);
-        Ok(current_drive_mount_at(tr, ns, serial, barcode, volume)
+        Ok(current_drive_mount_at(tr, ns, serial, &self.plan.barcode)
             .await?
             .is_some_and(|(mount, _)| mount == self.mount))
+    }
+
+    // Before handoff there is no child or retry record. Use the current
+    // inventory and the same readiness check as admission, even on the 202.
+    pub(super) async fn waiting_reason(
+        &self,
+        tr: &Transaction,
+        serial: &str,
+        operation: Uuid,
+    ) -> Result<Option<&'static str>> {
+        match self.source_evidence(tr, serial).await? {
+            SourceEvidence::Missing => return Ok(Some("source_unavailable")),
+            SourceEvidence::Changed => return Ok(None),
+            SourceEvidence::Current => {}
+        }
+        if self.waiting_for_home(tr, self.namespace, serial).await? {
+            return Ok(Some("storage_unavailable"));
+        }
+        let child = self.request(
+            serial,
+            window(tr, self.namespace).await?.accepting,
+            operation,
+        )?;
+        Ok(self
+            .drive_busy(tr, serial, &child)
+            .await?
+            .then_some("drive_busy"))
     }
 
     pub(super) async fn bind_mount(&self, tr: &Transaction, serial: &str) -> Result<()> {
@@ -192,6 +223,7 @@ impl DriveReturnBinding {
         &self,
         tr: &Transaction,
         serial: &str,
+        operation: Uuid,
         now: i64,
         timeouts: &mut BTreeMap<(Uuid, String), i64>,
     ) -> Result<Option<String>> {
@@ -213,10 +245,27 @@ impl DriveReturnBinding {
                 return Ok(Some(retry.reason.clone()));
             }
         }
-        Ok(
-            (self.source_evidence(tr, serial).await? == SourceEvidence::Missing)
-                .then(|| "source_unavailable".into()),
-        )
+        if self.source_evidence(tr, serial).await? == SourceEvidence::Missing {
+            return Ok(Some("source_unavailable".into()));
+        }
+        let child = self.path.request(serial, self.epoch, operation)?;
+        Ok(self
+            .queued_busy(tr, serial, &child)
+            .await?
+            .then(|| "drive_busy".into()))
+    }
+
+    async fn queued_busy(
+        &self,
+        tr: &Transaction,
+        serial: &str,
+        child: &ManagementRequest,
+    ) -> Result<bool> {
+        match self.path.drive_busy(tr, serial, child).await {
+            // Invalid tasks still need a turn to record their terminal result.
+            Err(e) if matches!(e.domain(), CatalogError::Invalid(_)) => Ok(false),
+            other => other,
+        }
     }
 
     pub(crate) fn media_identity(&self) -> Uuid {
@@ -273,6 +322,17 @@ pub(in crate::managed_catalog::control::management) async fn leave_drive_queue(
     let Some(binding) = binding_at(tr, serial, request).await? else {
         return Ok(());
     };
+    let (key, _) = drive_queue_entry(tr, serial, request, &binding).await?;
+    tr.clear(&key);
+    Ok(())
+}
+
+async fn drive_queue_entry(
+    tr: &Transaction,
+    serial: &str,
+    request: &ManagementRequest,
+    binding: &DriveReturnBinding,
+) -> Result<(Vec<u8>, QueuedItem)> {
     let key = queue_key(serial, binding.queue_order);
     let idx = read::<QueuedItem>(tr, &key)
         .await?
@@ -290,8 +350,7 @@ pub(in crate::managed_catalog::control::management) async fn leave_drive_queue(
     {
         return Err(CatalogError::Corrupt("驱动器归槽等待索引与批次不符"));
     }
-    tr.clear(&key);
-    Ok(())
+    Ok((key, idx))
 }
 
 async fn queued_bindings_at(
@@ -352,12 +411,8 @@ pub(in crate::managed_catalog::control::management) async fn queued_child_at(
             continue;
         }
         let (child, _) = task_for_identity(tr, serial, ns, binding.epoch, operation).await?;
-        match binding.path.drive_busy(tr, serial, &child).await {
-            Ok(true) => continue,
-            Ok(false) => (),
-            // The ordinary actor must finish obsolete tasks.
-            Err(e) if matches!(e.domain(), CatalogError::Invalid(_)) => (),
-            Err(e) => return Err(e),
+        if binding.queued_busy(tr, serial, &child).await? {
+            continue;
         }
         return Ok(Some(child));
     }
@@ -468,10 +523,7 @@ pub(super) async fn resolve(
     if request.location == "ieslot" {
         return Ok(Some(reject("source_in_drive")));
     }
-    let volume = assignment.as_ref().and_then(|a| a.volume_id);
-    let Some((mount, observed_at)) =
-        current_drive_mount_at(tr, ns, serial, barcode, volume).await?
-    else {
+    let Some((mount, observed_at)) = current_drive_mount_at(tr, ns, serial, barcode).await? else {
         return Ok(Some(reject("source_unverified")));
     };
     let history_revision =
@@ -621,6 +673,42 @@ pub(super) async fn cancel(
 }
 
 impl ManagedCatalog {
+    #[cfg(test)]
+    pub(crate) async fn queued_drive_fixture(&self, ns: Uuid, serial: &str) -> bool {
+        let tr = self.db.create_trx().unwrap();
+        queued_child_at(&tr, ns, serial).await.unwrap().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn assert_closed_drive_child(
+        &self,
+        serial: &str,
+        operation: Uuid,
+        mount_ended: bool,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        let binding = read::<DriveReturnBinding>(&tr, &binding_key(serial, operation))
+            .await
+            .unwrap()
+            .unwrap();
+        let request = binding
+            .path
+            .request(serial, binding.epoch, operation)
+            .unwrap();
+        if mount_ended {
+            self.assert_drive_queue_released(serial, binding.queue_order, &request)
+                .await;
+        } else {
+            let task = read_task(&tr, serial, &request).await.unwrap();
+            assert_eq!(task["status"], "failed");
+            assert_eq!(task["execution"]["unload"]["unissued"], true, "{task}");
+            assert_eq!(
+                task["result"]["unload_not_issued"],
+                task["execution"]["unload"]["command"]
+            );
+        }
+    }
+
     #[cfg(test)]
     pub(crate) async fn assert_drive_queue_released(
         &self,
@@ -773,6 +861,41 @@ impl ManagedCatalog {
         assert_eq!(receipt().await["reason"], "source_unavailable");
     }
 
+    pub(crate) async fn end_queued_drive_mount(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        request: &ManagementRequest,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
+                        handoff::drive::require_admitting(&tr, ns, serial).await?;
+                        if request.namespace() != ns
+                            || read_task(&tr, serial, request).await?["status"] != "queued"
+                        {
+                            return Ok(());
+                        }
+                        let binding = binding_at(&tr, serial, request)
+                            .await?
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        let (queue, idx) =
+                            drive_queue_entry(&tr, serial, request, &binding).await?;
+                        reconcile_waiter(&tr, ns, serial, queue, &idx, now, WaiterCheck::MountEnded)
+                            .await
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
     // A slow scope cannot monopolize the physical queue. Freeze the
     // retry time outside the FDB callback, including commit-unknown retries.
     pub(crate) async fn defer_drive_return(
@@ -875,11 +998,8 @@ impl ManagedCatalog {
                             Some("queue_deadline_exceeded")
                         } else if path.source_evidence(&tr, serial).await?
                             == SourceEvidence::Missing
+                            || path.waiting_for_home(&tr, ns, serial).await?
                         {
-                            saved.wait_reason(&tr, &key, pos, "source_unavailable")?;
-                            return Ok(false);
-                        } else if path.waiting_for_home(&tr, ns, serial).await? {
-                            saved.wait_reason(&tr, &key, pos, "storage_unavailable")?;
                             return Ok(false);
                         } else if !still_bound(&tr, ns, serial, &saved.prepared.request, path)
                             .await?
