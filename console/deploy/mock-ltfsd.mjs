@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
  * Stateful in-memory Mock ltfsd server for Tape Vault Management Console UI preview.
+ * Showcases Section 7 AC01-AC16 scenarios out of the box.
  * Zero external dependencies (Node 22 built-in http/crypto). Not for production use.
  */
 import http from 'node:http';
@@ -9,13 +10,16 @@ import crypto from 'node:crypto';
 const PORT = Number(process.env.MOCK_LTFSD_PORT || 17400);
 const HOST = process.env.MOCK_LTFSD_HOST || '0.0.0.0';
 
-const NS_1 = '11111111-1111-4111-8111-111111111111';
-const NS_2 = '22222222-2222-4222-8222-222222222222';
-const LL_ARCHIVE = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
-const LL_STAGING = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2';
-const POOL_COLD = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1';
-const POOL_HOT = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2';
-const POOL_SCRATCH = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb3';
+const NS_A = '11111111-1111-4111-8111-111111111111';
+const NS_B = '22222222-2222-4222-8222-222222222222';
+const LL_A1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
+const LL_A2 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2';
+const POOL_PA = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1';
+const POOL_PA2 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2';
+const POOL_PB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb3';
+const REPLICATED_POOL_R = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1';
+
+const TB = 1_000_000_000_000;
 
 function nowMs() {
   return Date.now();
@@ -30,39 +34,131 @@ function b64UrlDecode(s) {
   return Buffer.from(s.replace(/-/g, '+').replace(/_/g, '/') + pad, 'base64').toString('utf8');
 }
 
+function makeFingerprint(seed) {
+  return crypto.createHash('sha256').update(String(seed)).digest('hex');
+}
+
+function makeTaskRecord({
+  library_serial,
+  namespace,
+  epoch,
+  operation,
+  change,
+  status,
+  created_at_millis,
+  completed_at_millis = null,
+  owner_epoch = 1,
+  result = null,
+  stage = null,
+  blocking_reason = null,
+  waiting_shared_ie = false,
+  logical_library = null,
+  logical_library_name = null,
+  progress = null,
+}) {
+  const request = {
+    version: 1,
+    library: library_serial,
+    namespace,
+    epoch,
+    operation,
+    change,
+  };
+  return {
+    version: 1,
+    library_serial,
+    namespace,
+    operation,
+    epoch,
+    request,
+    fingerprint: makeFingerprint(`${library_serial}:${epoch}:${operation}`),
+    status,
+    created_at_millis,
+    completed_at_millis,
+    owner_epoch,
+    result,
+    stage,
+    blocking_reason,
+    waiting_shared_ie,
+    logical_library,
+    logical_library_name,
+    progress,
+  };
+}
+
+const DEFAULT_POOL_POLICY = {
+  media_restriction: 'L8',
+  mount_limit: 0,
+  low_space_warning_enabled: true,
+  low_space_warning_threshold: 0,
+  no_space_warning_enabled: true,
+};
+
+const initialCollectedAt = new Date(nowMs() - 120_000).toISOString();
+
 const state = {
+  replicatedPools: [
+    {
+      id: REPLICATED_POOL_R,
+      name: 'R',
+      status: 'active',
+      conflict_summary: null,
+      created_at: new Date(nowMs() - 86400_000 * 5).toISOString(),
+      members: [
+        {
+          pool_id: POOL_PA,
+          pool_name: 'PA',
+          library_serial: 'LIB-A',
+          status: 'healthy',
+          detail: null,
+        },
+        {
+          pool_id: POOL_PB,
+          pool_name: 'PB',
+          library_serial: 'LIB-B',
+          status: 'healthy',
+          detail: null,
+        },
+      ],
+    },
+  ],
   libraries: {
-    'IBM-TS4300-001': {
-      changer_serial: 'IBM-TS4300-001',
-      namespace: NS_1,
+    'LIB-A': {
+      library_serial: 'LIB-A',
+      changer_serial: 'LIB-A',
+      name: '库 A',
+      namespace: NS_A,
       epoch: 3,
       model: 'IBM 3555-L3A TS4300',
-      drive_serials: ['DRV-LTO9-001', 'DRV-LTO9-002', 'DRV-LTO9-003', 'DRV-LTO9-004'],
-      all_storage_slots: [1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012],
-      all_ie_slots: [16, 17, 18, 19],
+      firmware: 'J4K0',
+      logical_partitioning_enabled: true,
+      inventory_state: 'current',
+      inventory_collected_at: initialCollectedAt,
+      layout_complete: true,
+      drive_serials: ['D1', 'D2', 'D3'],
+      all_storage_slots: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+      all_ie_slots: [1, 2],
       handoff: null,
       handoffs: {},
       logicalLibraries: [
         {
-          id: LL_ARCHIVE,
-          name: 'll-archive',
+          id: LL_A1,
+          name: 'A1',
           revision: 2,
           resources: {
-            drives: ['DRV-LTO9-001', 'DRV-LTO9-002'],
-            storage_slots: [1001, 1002, 1003, 1004, 1005],
-            ie_slots: [16, 17],
+            drives: ['D1'],
+            storage_slots: [1, 2, 3, 4],
           },
           created_at_ms: nowMs() - 86400_000 * 10,
           updated_at_ms: nowMs() - 3600_000 * 5,
         },
         {
-          id: LL_STAGING,
-          name: 'll-staging',
+          id: LL_A2,
+          name: 'A2',
           revision: 1,
           resources: {
-            drives: ['DRV-LTO9-003'],
-            storage_slots: [1006, 1007, 1008],
-            ie_slots: [18],
+            drives: ['D2'],
+            storage_slots: [5, 6, 7, 8],
           },
           created_at_ms: nowMs() - 86400_000 * 6,
           updated_at_ms: nowMs() - 86400_000 * 2,
@@ -70,184 +166,494 @@ const state = {
       ],
       logicalChanges: {},
       drives: [
-        { serial: 'DRV-LTO9-001', owner: 1, owner_epoch: 12, state: 'ready', volume: 'L90001L9', recall: null },
-        { serial: 'DRV-LTO9-002', owner: 2, owner_epoch: 12, state: 'idle', volume: null, recall: null },
-        { serial: 'DRV-LTO9-003', owner: 1, owner_epoch: 12, state: 'ready', volume: 'L90004L9', recall: null },
-        { serial: 'DRV-LTO9-004', owner: 3, owner_epoch: 12, state: 'idle', volume: null, recall: null },
+        {
+          serial: 'D1',
+          library_serial: 'LIB-A',
+          address: 256,
+          mount_state: 'loaded',
+          service_state: 'ready',
+          state: 'ready',
+          barcode: 'AA003L8',
+          loaded_barcode: 'AA003L8',
+          volume: 'AA003L8',
+          logical_library_id: LL_A1,
+          logical_library_name: 'A1',
+          observed_at: initialCollectedAt,
+          handoff_phase: null,
+          recall: null,
+        },
+        {
+          serial: 'D2',
+          library_serial: 'LIB-A',
+          address: 257,
+          mount_state: 'empty',
+          service_state: 'idle',
+          state: 'idle',
+          barcode: null,
+          loaded_barcode: null,
+          volume: null,
+          logical_library_id: LL_A2,
+          logical_library_name: 'A2',
+          observed_at: initialCollectedAt,
+          handoff_phase: null,
+          recall: null,
+        },
+        {
+          serial: 'D3',
+          library_serial: 'LIB-A',
+          address: 258,
+          mount_state: 'empty',
+          service_state: 'idle',
+          state: 'idle',
+          barcode: null,
+          loaded_barcode: null,
+          volume: null,
+          logical_library_id: null,
+          logical_library_name: null,
+          observed_at: initialCollectedAt,
+          handoff_phase: null,
+          recall: null,
+        },
       ],
       drivePolicies: {
-        'DRV-LTO9-001': { revision: 2, enabled: true, role: 'mrg' },
-        'DRV-LTO9-002': { revision: 1, enabled: true, role: 'mr' },
-        'DRV-LTO9-003': { revision: 1, enabled: true, role: 'g' },
-        'DRV-LTO9-004': { revision: 0, enabled: false, role: 'r' },
+        D1: { revision: 2, enabled: true, role: 'mrg' },
+        D2: { revision: 1, enabled: true, role: 'mrg' },
+        D3: { revision: 0, enabled: true, role: 'mr' },
       },
-      nodes: [
-        { id: 1, name: 'ltfs-node-01', role: 'Leader', state: 'ready', endpoint: '10.131.6.187:7401', drives: ['DRV-LTO9-001', 'DRV-LTO9-003'] },
-        { id: 2, name: 'ltfs-node-02', role: 'Follower', state: 'ready', endpoint: '10.131.6.188:7401', drives: ['DRV-LTO9-002'] },
-        { id: 3, name: 'ltfs-node-03', role: 'Follower', state: 'ready', endpoint: '10.131.6.189:7401', drives: ['DRV-LTO9-004'] },
-      ],
       pools: [
         {
-          id: POOL_COLD,
-          name: 'cold-archive-01',
-          logical_library: LL_ARCHIVE,
+          id: POOL_PA,
+          library_serial: 'LIB-A',
+          name: 'PA',
+          logical_library: LL_A1,
+          logical_library_id: LL_A1,
+          logical_library_name: 'A1',
           file_limit: 200000,
           revision: 3,
-          policy: { media_restriction: 'L9', reclaim_threshold_percent: 30 },
-          created_at_ms: nowMs() - 86400_000 * 9,
+          policy: { ...DEFAULT_POOL_POLICY },
+          created_at_millis: nowMs() - 86400_000 * 9,
+          created_at: new Date(nowMs() - 86400_000 * 9).toISOString(),
           updated_at_ms: nowMs() - 3600_000 * 3,
         },
         {
-          id: POOL_HOT,
-          name: 'staging-ingest-01',
-          logical_library: LL_STAGING,
+          id: POOL_PA2,
+          library_serial: 'LIB-A',
+          name: 'PA2',
+          logical_library: LL_A2,
+          logical_library_id: LL_A2,
+          logical_library_name: 'A2',
           file_limit: 100000,
           revision: 1,
-          policy: { media_restriction: 'L9' },
-          created_at_ms: nowMs() - 86400_000 * 5,
+          policy: { ...DEFAULT_POOL_POLICY },
+          created_at_millis: nowMs() - 86400_000 * 5,
+          created_at: new Date(nowMs() - 86400_000 * 5).toISOString(),
           updated_at_ms: nowMs() - 86400_000,
-        },
-        {
-          id: POOL_SCRATCH,
-          name: 'empty-scratch',
-          logical_library: null,
-          file_limit: 50000,
-          revision: 1,
-          policy: {},
-          created_at_ms: nowMs() - 86400_000 * 2,
-          updated_at_ms: nowMs() - 86400_000 * 2,
         },
       ],
       poolCreates: {},
       tapes: [
         {
-          barcode: 'L90001L9',
+          barcode: 'AA001L8',
+          library_serial: 'LIB-A',
+          purpose: 'data',
+          presence: 'observed',
+          media_type: 'LTO-8',
           status: 'online',
-          location: { kind: 'drive', address: 256, drive_serial: 'DRV-LTO9-001' },
-          assignment: { pool: POOL_COLD, volume: '99999999-1111-4111-8111-000000000001', revision: 4 },
-          capacity: { total_bytes: 18_000_000_000_000, used_bytes: 6_400_000_000_000, remaining_bytes: 11_600_000_000_000 },
+          online: true,
+          blacklisted: false,
+          location: { kind: 'shared_ie', slot_number: 1, address: 1, label: '共享 I/E · 01' },
+          location_kind: 'shared_ie',
+          address: 1,
+          pool_id: POOL_PA,
+          pool_name: 'PA',
+          logical_library_id: LL_A1,
+          logical_library_name: 'A1',
+          assignment: {
+            library: 'LIB-A',
+            namespace: NS_A,
+            pool: POOL_PA,
+            barcode: 'AA001L8',
+            volume: '99999999-1111-4111-8111-000000000001',
+            revision: 4,
+            online: true,
+            blacklisted: false,
+          },
+          usable: 10 * TB,
+          used: 4 * TB,
+          available: 6 * TB,
+          capacity_source: 'mam',
+          capacity: { total_bytes: 10 * TB, used_bytes: 4 * TB, remaining_bytes: 6 * TB },
+          reclaimable_bytes: 500_000_000_000,
           policy: { revision: 1, online: true, blacklisted: false },
+          observation: { observed_at: initialCollectedAt },
         },
         {
-          barcode: 'L90002L9',
+          barcode: 'AA002L8',
+          library_serial: 'LIB-A',
+          purpose: 'data',
+          presence: 'observed',
+          media_type: 'LTO-8',
           status: 'online',
-          location: { kind: 'homeslot', address: 1001 },
-          assignment: { pool: POOL_COLD, volume: '99999999-1111-4111-8111-000000000002', revision: 2 },
-          capacity: { total_bytes: 18_000_000_000_000, used_bytes: 14_200_000_000_000, remaining_bytes: 3_800_000_000_000 },
+          online: true,
+          blacklisted: false,
+          location: { kind: 'shared_ie', slot_number: 2, address: 2, label: '共享 I/E · 02' },
+          location_kind: 'shared_ie',
+          address: 2,
+          pool_id: POOL_PA,
+          pool_name: 'PA',
+          logical_library_id: LL_A1,
+          logical_library_name: 'A1',
+          assignment: {
+            library: 'LIB-A',
+            namespace: NS_A,
+            pool: POOL_PA,
+            barcode: 'AA002L8',
+            volume: '99999999-1111-4111-8111-000000000002',
+            revision: 2,
+            online: true,
+            blacklisted: false,
+          },
+          usable: 10 * TB,
+          used: 6 * TB,
+          available: 4 * TB,
+          capacity_source: 'mam',
+          capacity: { total_bytes: 10 * TB, used_bytes: 6 * TB, remaining_bytes: 4 * TB },
+          reclaimable_bytes: 1_200_000_000_000,
           policy: { revision: 1, online: true, blacklisted: false },
+          observation: { observed_at: initialCollectedAt },
         },
         {
-          barcode: 'L90003L9',
+          // Capacity unknown -> PA coverage is 2/3, 20 TB total per AC08
+          barcode: 'AA003L8',
+          library_serial: 'LIB-A',
+          purpose: 'data',
+          presence: 'observed',
+          media_type: 'LTO-8',
+          status: 'online',
+          online: true,
+          blacklisted: false,
+          location: { kind: 'drive', address: 256, drive_serial: 'D1', label: '驱动器 D1' },
+          location_kind: 'drive',
+          address: 256,
+          pool_id: POOL_PA,
+          pool_name: 'PA',
+          logical_library_id: LL_A1,
+          logical_library_name: 'A1',
+          assignment: {
+            library: 'LIB-A',
+            namespace: NS_A,
+            pool: POOL_PA,
+            barcode: 'AA003L8',
+            volume: '99999999-1111-4111-8111-000000000003',
+            revision: 3,
+            online: true,
+            blacklisted: false,
+          },
+          usable: null,
+          used: null,
+          available: null,
+          capacity_source: null,
+          capacity: null,
+          reclaimable_bytes: null,
+          policy: { revision: 1, online: true, blacklisted: false },
+          observation: { observed_at: initialCollectedAt },
+        },
+        {
+          // not_observed (本次未发现) but still pooled in PA per AC07
+          barcode: 'AA004L8',
+          library_serial: 'LIB-A',
+          purpose: 'data',
+          presence: 'not_observed',
+          media_type: 'LTO-8',
           status: 'offline',
-          location: { kind: 'homeslot', address: 1002 },
-          assignment: { pool: POOL_COLD, volume: '99999999-1111-4111-8111-000000000003', revision: 3 },
-          capacity: { total_bytes: 18_000_000_000_000, used_bytes: 17_100_000_000_000, remaining_bytes: 900_000_000_000 },
-          policy: { revision: 2, online: false, blacklisted: false, offline_message: '计划维护离线' },
+          online: false,
+          blacklisted: false,
+          offline_message: '本次盘点未发现该介质，保留原磁带池归属',
+          disabled_reason: '本次盘点未发现',
+          location: { kind: 'unknown', label: '未知' },
+          location_kind: 'unknown',
+          address: null,
+          pool_id: POOL_PA,
+          pool_name: 'PA',
+          logical_library_id: LL_A1,
+          logical_library_name: 'A1',
+          assignment: {
+            library: 'LIB-A',
+            namespace: NS_A,
+            pool: POOL_PA,
+            barcode: 'AA004L8',
+            volume: '99999999-1111-4111-8111-000000000004',
+            revision: 2,
+            online: false,
+            blacklisted: false,
+          },
+          usable: null,
+          used: null,
+          available: null,
+          capacity_source: null,
+          capacity: null,
+          reclaimable_bytes: null,
+          policy: { revision: 2, online: false, blacklisted: false, offline_message: '本次盘点未发现' },
+          observation: { observed_at: initialCollectedAt },
         },
         {
-          barcode: 'L90004L9',
+          // Cleaning tape per AC07
+          barcode: 'CLN001L8',
+          library_serial: 'LIB-A',
+          purpose: 'cleaning',
+          cleaning: true,
+          presence: 'observed',
+          media_type: 'CLN',
+          status: 'unassigned',
+          online: true,
+          blacklisted: false,
+          location: { kind: 'slot', slot_number: 4, address: 4, label: '存储槽 04' },
+          location_kind: 'slot',
+          address: 4,
+          pool_id: null,
+          pool_name: null,
+          logical_library_id: LL_A1,
+          logical_library_name: 'A1',
+          assignment: null,
+          usable: null,
+          used: null,
+          available: null,
+          capacity_source: null,
+          capacity: null,
+          reclaimable_bytes: null,
+          policy: { revision: 0, online: true, blacklisted: false },
+          observation: { observed_at: initialCollectedAt },
+        },
+        {
+          barcode: 'AA005L8',
+          library_serial: 'LIB-A',
+          purpose: 'data',
+          presence: 'observed',
+          media_type: 'LTO-8',
           status: 'online',
-          location: { kind: 'drive', address: 258, drive_serial: 'DRV-LTO9-003' },
-          assignment: { pool: POOL_HOT, volume: '99999999-1111-4111-8111-000000000004', revision: 1 },
-          capacity: { total_bytes: 18_000_000_000_000, used_bytes: 2_100_000_000_000, remaining_bytes: 15_900_000_000_000 },
+          online: true,
+          blacklisted: false,
+          location: { kind: 'slot', slot_number: 5, address: 5, label: '存储槽 05' },
+          location_kind: 'slot',
+          address: 5,
+          pool_id: POOL_PA2,
+          pool_name: 'PA2',
+          logical_library_id: LL_A2,
+          logical_library_name: 'A2',
+          assignment: {
+            library: 'LIB-A',
+            namespace: NS_A,
+            pool: POOL_PA2,
+            barcode: 'AA005L8',
+            volume: '99999999-1111-4111-8111-000000000005',
+            revision: 1,
+            online: true,
+            blacklisted: false,
+          },
+          usable: 18 * TB,
+          used: 2 * TB,
+          available: 16 * TB,
+          capacity_source: 'mam',
+          capacity: { total_bytes: 18 * TB, used_bytes: 2 * TB, remaining_bytes: 16 * TB },
+          reclaimable_bytes: 0,
           policy: { revision: 1, online: true, blacklisted: false },
+          observation: { observed_at: initialCollectedAt },
         },
         {
-          barcode: 'L90005L9',
-          status: 'blacklisted',
-          location: { kind: 'homeslot', address: 1006 },
-          assignment: { pool: POOL_HOT, volume: '99999999-1111-4111-8111-000000000005', revision: 2 },
-          capacity: { total_bytes: 18_000_000_000_000, used_bytes: 900_000_000_000, remaining_bytes: 17_100_000_000_000 },
-          policy: { revision: 3, online: false, blacklisted: true, offline_message: '磁道校验告警隔离' },
-        },
-        {
-          barcode: 'L90006L9',
+          barcode: 'AA006L8',
+          library_serial: 'LIB-A',
+          purpose: 'data',
+          presence: 'observed',
+          media_type: 'LTO-8',
           status: 'unassigned',
-          location: { kind: 'homeslot', address: 1009 },
+          online: true,
+          blacklisted: false,
+          location: { kind: 'slot', slot_number: 9, address: 9, label: '存储槽 09' },
+          location_kind: 'slot',
+          address: 9,
+          pool_id: null,
+          pool_name: null,
+          logical_library_id: null,
+          logical_library_name: null,
           assignment: null,
-          capacity: { total_bytes: 18_000_000_000_000, used_bytes: 0, remaining_bytes: 18_000_000_000_000 },
+          usable: 18 * TB,
+          used: 0,
+          available: 18 * TB,
+          capacity_source: 'mam',
+          capacity: { total_bytes: 18 * TB, used_bytes: 0, remaining_bytes: 18 * TB },
+          reclaimable_bytes: 0,
           policy: { revision: 0, online: true, blacklisted: false },
-        },
-        {
-          barcode: 'L90007L9',
-          status: 'unassigned',
-          location: { kind: 'homeslot', address: 1010 },
-          assignment: null,
-          capacity: { total_bytes: 18_000_000_000_000, used_bytes: 0, remaining_bytes: 18_000_000_000_000 },
-          policy: { revision: 0, online: true, blacklisted: false },
-        },
-        {
-          barcode: 'L90008L9',
-          status: 'unassigned',
-          location: { kind: 'ieslot', address: 19 },
-          assignment: null,
-          capacity: { total_bytes: 18_000_000_000_000, used_bytes: 0, remaining_bytes: 18_000_000_000_000 },
-          policy: { revision: 0, online: true, blacklisted: false },
+          observation: { observed_at: initialCollectedAt },
         },
       ],
       tasks: [
-        {
-          library: 'IBM-TS4300-001',
-          namespace: NS_1,
+        // AC14: Waiting task for AA005L8 (logical A2) blocked because 库 A shared I/E slots are both occupied
+        makeTaskRecord({
+          library_serial: 'LIB-A',
+          namespace: NS_A,
           epoch: 3,
           operation: 'cccccccc-cccc-4ccc-8ccc-000000000001',
-          kind: 'library-rescan',
-          status: 'succeeded',
-          created_at_ms: nowMs() - 600_000,
-          updated_at_ms: nowMs() - 585_000,
-          receipt: { scanned_slots: 12, scanned_drives: 4, observed_tapes: 8 },
-        },
-        {
-          library: 'IBM-TS4300-001',
-          namespace: NS_1,
+          change: {
+            kind: 'media-move',
+            barcode: 'AA005L8',
+            destination: 'ieslot',
+            logical_library: LL_A2,
+            pool: POOL_PA2,
+          },
+          status: 'running',
+          created_at_millis: nowMs() - 180_000,
+          completed_at_millis: null,
+          owner_epoch: 1,
+          result: null,
+          stage: '等待可用位置',
+          blocking_reason: '库 A 的共享进出口暂无空位',
+          waiting_shared_ie: true,
+          logical_library: LL_A2,
+          logical_library_name: 'A2',
+          progress: {
+            stage: '等待可用位置',
+            blocking_reason: '库 A 的共享进出口暂无空位',
+            waiting_shared_ie: true,
+          },
+        }),
+        makeTaskRecord({
+          library_serial: 'LIB-A',
+          namespace: NS_A,
           epoch: 3,
           operation: 'cccccccc-cccc-4ccc-8ccc-000000000002',
-          kind: 'media-validate',
+          change: { kind: 'media-validate', barcode: 'AA001L8', pool: POOL_PA },
+          status: 'queued',
+          created_at_millis: nowMs() - 90_000,
+          completed_at_millis: null,
+          owner_epoch: 0,
+          result: null,
+          stage: '排队等待执行',
+        }),
+        makeTaskRecord({
+          library_serial: 'LIB-A',
+          namespace: NS_A,
+          epoch: 3,
+          operation: 'cccccccc-cccc-4ccc-8ccc-000000000003',
+          change: { kind: 'library-rescan' },
           status: 'succeeded',
-          created_at_ms: nowMs() - 300_000,
-          updated_at_ms: nowMs() - 270_000,
-          change: { kind: 'media-validate', barcode: 'L90001L9', pool: POOL_COLD },
-          receipt: { barcode: 'L90001L9', label_ok: true, index_ok: true },
-        },
+          created_at_millis: nowMs() - 600_000,
+          completed_at_millis: nowMs() - 585_000,
+          owner_epoch: 1,
+          result: { scanned_slots: 12, scanned_drives: 3, observed_tapes: 6 },
+          stage: '已完成',
+        }),
       ],
     },
-    'IBM-TS4300-002': {
-      changer_serial: 'IBM-TS4300-002',
-      namespace: NS_2,
+    'LIB-B': {
+      library_serial: 'LIB-B',
+      changer_serial: 'LIB-B',
+      name: '库 B',
+      namespace: NS_B,
       epoch: 1,
-      model: 'IBM 3555-L3A TS4300 (Backup)',
-      drive_serials: ['DRV-BKP-001', 'DRV-BKP-002'],
-      all_storage_slots: [2001, 2002, 2003, 2004],
-      all_ie_slots: [32, 33],
+      model: 'IBM 3555-L3A TS4300',
+      firmware: 'J4K0',
+      logical_partitioning_enabled: false,
+      inventory_state: 'current',
+      inventory_collected_at: initialCollectedAt,
+      layout_complete: true,
+      drive_serials: ['DB1'],
+      all_storage_slots: [1, 2, 3, 4],
+      all_ie_slots: [1],
       handoff: null,
       handoffs: {},
       logicalLibraries: [],
       logicalChanges: {},
       drives: [
-        { serial: 'DRV-BKP-001', owner: 1, owner_epoch: 5, state: 'idle', volume: null, recall: null },
-        { serial: 'DRV-BKP-002', owner: 2, owner_epoch: 5, state: 'idle', volume: null, recall: null },
+        {
+          serial: 'DB1',
+          library_serial: 'LIB-B',
+          address: 256,
+          mount_state: 'empty',
+          service_state: 'idle',
+          state: 'idle',
+          barcode: null,
+          loaded_barcode: null,
+          volume: null,
+          logical_library_id: null,
+          logical_library_name: null,
+          observed_at: initialCollectedAt,
+          handoff_phase: null,
+          recall: null,
+        },
       ],
       drivePolicies: {
-        'DRV-BKP-001': { revision: 0, enabled: true, role: 'mrg' },
-        'DRV-BKP-002': { revision: 0, enabled: true, role: 'mrg' },
+        DB1: { revision: 0, enabled: true, role: 'mrg' },
       },
-      nodes: [
-        { id: 1, name: 'ltfs-node-01', role: 'Leader', state: 'ready', endpoint: '10.131.6.187:7401', drives: ['DRV-BKP-001'] },
-        { id: 2, name: 'ltfs-node-02', role: 'Follower', state: 'ready', endpoint: '10.131.6.188:7401', drives: ['DRV-BKP-002'] },
+      pools: [
+        {
+          id: POOL_PB,
+          library_serial: 'LIB-B',
+          name: 'PB',
+          logical_library: null,
+          logical_library_id: null,
+          logical_library_name: null,
+          file_limit: 200000,
+          revision: 1,
+          policy: { ...DEFAULT_POOL_POLICY },
+          created_at_millis: nowMs() - 86400_000 * 7,
+          created_at: new Date(nowMs() - 86400_000 * 7).toISOString(),
+          updated_at_ms: nowMs() - 86400_000,
+        },
       ],
-      pools: [],
       poolCreates: {},
       tapes: [
         {
-          barcode: 'B90001L9',
-          status: 'unassigned',
-          location: { kind: 'homeslot', address: 2001 },
-          assignment: null,
-          capacity: { total_bytes: 18_000_000_000_000, used_bytes: 0, remaining_bytes: 18_000_000_000_000 },
-          policy: { revision: 0, online: true, blacklisted: false },
+          // Same barcode as in 库 A -> independent record in 库 B per AC02
+          barcode: 'AA001L8',
+          library_serial: 'LIB-B',
+          purpose: 'data',
+          presence: 'observed',
+          media_type: 'LTO-8',
+          status: 'online',
+          online: true,
+          blacklisted: false,
+          location: { kind: 'slot', slot_number: 1, address: 1, label: '存储槽 01' },
+          location_kind: 'slot',
+          address: 1,
+          pool_id: POOL_PB,
+          pool_name: 'PB',
+          logical_library_id: null,
+          logical_library_name: null,
+          assignment: {
+            library: 'LIB-B',
+            namespace: NS_B,
+            pool: POOL_PB,
+            barcode: 'AA001L8',
+            volume: '99999999-2222-4222-8222-000000000001',
+            revision: 1,
+            online: true,
+            blacklisted: false,
+          },
+          usable: 18 * TB,
+          used: 5 * TB,
+          available: 13 * TB,
+          capacity_source: 'mam',
+          capacity: { total_bytes: 18 * TB, used_bytes: 5 * TB, remaining_bytes: 13 * TB },
+          reclaimable_bytes: 0,
+          policy: { revision: 1, online: true, blacklisted: false },
+          observation: { observed_at: initialCollectedAt },
         },
       ],
-      tasks: [],
+      tasks: [
+        makeTaskRecord({
+          library_serial: 'LIB-B',
+          namespace: NS_B,
+          epoch: 1,
+          operation: 'cccccccc-cccc-4ccc-8ccc-000000000010',
+          change: { kind: 'library-rescan' },
+          status: 'succeeded',
+          created_at_millis: nowMs() - 540_000,
+          completed_at_millis: nowMs() - 530_000,
+          owner_epoch: 1,
+          result: { scanned_slots: 4, scanned_drives: 1, observed_tapes: 1 },
+          stage: '已完成',
+        }),
+      ],
     },
   },
 };
@@ -255,16 +661,112 @@ const state = {
 function computeUnallocated(lib) {
   const usedDrives = new Set();
   const usedStorage = new Set();
-  const usedIe = new Set();
   for (const ll of lib.logicalLibraries) {
-    ll.resources.drives.forEach((d) => usedDrives.add(d));
-    ll.resources.storage_slots.forEach((s) => usedStorage.add(s));
-    ll.resources.ie_slots.forEach((s) => usedIe.add(s));
+    (ll.resources?.drives || []).forEach((d) => usedDrives.add(d));
+    (ll.resources?.storage_slots || []).forEach((s) => usedStorage.add(s));
   }
   return {
     drives: lib.drive_serials.filter((d) => !usedDrives.has(d)),
     storage_slots: lib.all_storage_slots.filter((s) => !usedStorage.has(s)),
-    ie_slots: lib.all_ie_slots.filter((s) => !usedIe.has(s)),
+  };
+}
+
+function buildStorageSlots(lib) {
+  const llBySlot = new Map();
+  for (const ll of lib.logicalLibraries) {
+    for (const s of ll.resources?.storage_slots || []) {
+      llBySlot.set(s, { id: ll.id, name: ll.name });
+    }
+  }
+  const tapeBySlot = new Map();
+  for (const t of lib.tapes) {
+    if (
+      t.presence === 'observed' &&
+      (t.location_kind === 'slot' || t.location?.kind === 'slot' || t.location?.kind === 'homeslot') &&
+      typeof t.address === 'number'
+    ) {
+      tapeBySlot.set(t.address, t);
+    }
+  }
+  return lib.all_storage_slots.map((addr, idx) => {
+    const ll = llBySlot.get(addr) || null;
+    const tape = tapeBySlot.get(addr) || null;
+    const status = tape ? (tape.purpose === 'cleaning' ? 'cleaning' : 'data') : 'empty';
+    return {
+      address: addr,
+      display_index: idx + 1,
+      status,
+      barcode: tape ? tape.barcode : null,
+      logical_library_id: ll ? ll.id : null,
+      logical_library_name: ll ? ll.name : null,
+    };
+  });
+}
+
+function buildSharedIeSlots(lib) {
+  const tapeByIe = new Map();
+  for (const t of lib.tapes) {
+    if (
+      t.presence === 'observed' &&
+      (t.location_kind === 'shared_ie' ||
+        t.location?.kind === 'shared_ie' ||
+        t.location?.kind === 'ieslot') &&
+      typeof t.address === 'number'
+    ) {
+      tapeByIe.set(t.address, t);
+    }
+  }
+  return lib.all_ie_slots.map((addr, idx) => {
+    const tape = tapeByIe.get(addr) || null;
+    const status = tape ? (tape.purpose === 'cleaning' ? 'cleaning' : 'data') : 'empty';
+    return {
+      address: addr,
+      display_index: idx + 1,
+      status,
+      barcode: tape ? tape.barcode : null,
+      pool_id: tape ? tape.pool_id || tape.assignment?.pool || null : null,
+      pool_name: tape ? tape.pool_name || null : null,
+      logical_library_id: tape ? tape.logical_library_id || null : null,
+      logical_library_name: tape ? tape.logical_library_name || null : null,
+    };
+  });
+}
+
+function buildLibrarySummary(lib) {
+  const storageSlots = buildStorageSlots(lib);
+  const sharedIeSlots = buildSharedIeSlots(lib);
+  const observedTapeCount = lib.tapes.filter((t) => t.presence === 'observed').length;
+  return {
+    version: 1,
+    library_serial: lib.library_serial,
+    changer_serial: lib.changer_serial,
+    serial: lib.library_serial,
+    name: lib.name,
+    model: lib.model,
+    firmware_version: lib.firmware,
+    scsi_firmware_revision: lib.firmware,
+    namespace: lib.namespace,
+    epoch: lib.epoch,
+    logical_partitioning_enabled: lib.logical_partitioning_enabled,
+    logical_library_count: lib.logicalLibraries.length,
+    inventory_state: lib.inventory_state,
+    inventory_collected_at: lib.inventory_collected_at,
+    inventory_observation: { observed_at: lib.inventory_collected_at },
+    layout_complete: lib.layout_complete,
+    drive_serials: lib.drive_serials,
+    num_of_drives: lib.drive_serials.length,
+    drive_count: lib.drive_serials.length,
+    num_of_slots: lib.all_storage_slots.length,
+    storage_slot_count: lib.all_storage_slots.length,
+    num_of_ieslots: lib.all_ie_slots.length,
+    ie_slot_count: lib.all_ie_slots.length,
+    num_of_volumes: observedTapeCount,
+    tape_count: observedTapeCount,
+    pool_count: lib.pools.length,
+    storage_slots: storageSlots,
+    shared_ie_slots: sharedIeSlots,
+    robot_media: [],
+    handoff: lib.handoff,
   };
 }
 
@@ -272,20 +774,25 @@ function scheduleTaskProgress(lib, task, onComplete) {
   setTimeout(() => {
     if (task.status === 'queued') {
       task.status = 'running';
-      task.updated_at_ms = nowMs();
+      task.stage = '执行中';
     }
   }, 1200);
   setTimeout(() => {
     if (task.status === 'queued' || task.status === 'running') {
       try {
-        const receipt = onComplete ? onComplete() : { ok: true };
+        const result = onComplete ? onComplete() : { ok: true };
         task.status = 'succeeded';
-        task.receipt = receipt;
-        task.updated_at_ms = nowMs();
+        task.stage = '已完成';
+        task.result = result;
+        task.completed_at_millis = nowMs();
       } catch (err) {
         task.status = 'failed';
-        task.error = err instanceof Error ? err.message : String(err);
-        task.updated_at_ms = nowMs();
+        task.stage = '执行失败';
+        task.result = {
+          error: 'operation_failed',
+          detail: err instanceof Error ? err.message : String(err),
+        };
+        task.completed_at_millis = nowMs();
       }
     }
   }, 3200);
@@ -317,26 +824,69 @@ function readBody(req) {
 
 function handleAdmitTask(lib, envelope, res) {
   const op = envelope.operation || crypto.randomUUID();
-  const existing = lib.tasks.find((t) => t.operation === op && t.epoch === envelope.epoch);
+  const epoch = envelope.epoch ?? lib.epoch;
+  const existing = lib.tasks.find((t) => t.operation === op && t.epoch === epoch);
   if (existing) {
     return sendJson(res, existing.status === 'queued' ? 202 : 200, existing);
   }
   const change = envelope.change || {};
   const kind = change.kind || 'library-rescan';
-  const task = {
-    library: lib.changer_serial,
+
+  // If moving to ieslot and all shared I/E slots are occupied, keep task waiting (AC14)
+  if (kind === 'media-move' && (change.destination === 'ieslot' || change.destination === 'shared_ie')) {
+    const sharedIe = buildSharedIeSlots(lib);
+    const freeIe = sharedIe.find((s) => s.status === 'empty');
+    if (!freeIe) {
+      const waitingTask = makeTaskRecord({
+        library_serial: lib.library_serial,
+        namespace: lib.namespace,
+        epoch,
+        operation: op,
+        change,
+        status: 'running',
+        created_at_millis: nowMs(),
+        completed_at_millis: null,
+        owner_epoch: 1,
+        result: null,
+        stage: '等待可用位置',
+        blocking_reason: `${lib.name} 的共享进出口暂无空位`,
+        waiting_shared_ie: true,
+        progress: {
+          stage: '等待可用位置',
+          blocking_reason: `${lib.name} 的共享进出口暂无空位`,
+          waiting_shared_ie: true,
+        },
+      });
+      lib.tasks.unshift(waitingTask);
+      return sendJson(res, 202, waitingTask);
+    }
+  }
+
+  const task = makeTaskRecord({
+    library_serial: lib.library_serial,
     namespace: lib.namespace,
-    epoch: envelope.epoch ?? lib.epoch,
+    epoch,
     operation: op,
-    kind,
-    status: 'queued',
     change,
-    created_at_ms: nowMs(),
-    updated_at_ms: nowMs(),
-  };
+    status: 'queued',
+    created_at_millis: nowMs(),
+    completed_at_millis: null,
+    owner_epoch: 0,
+    result: null,
+    stage: '排队等待执行',
+  });
   lib.tasks.unshift(task);
 
   scheduleTaskProgress(lib, task, () => {
+    if (kind === 'library-rescan') {
+      lib.inventory_collected_at = nowIso();
+      lib.inventory_state = 'current';
+      return {
+        scanned_slots: lib.all_storage_slots.length,
+        scanned_drives: lib.drive_serials.length,
+        observed_tapes: lib.tapes.filter((t) => t.presence === 'observed').length,
+      };
+    }
     if (kind === 'drive' && change.serial) {
       const prev = lib.drivePolicies[change.serial] || { revision: 0, enabled: true, role: 'mrg' };
       const patch = change.patch || {};
@@ -347,8 +897,9 @@ function handleAdmitTask(lib, envelope, res) {
       };
       return { serial: change.serial, policy: lib.drivePolicies[change.serial] };
     }
-    if (kind === 'pool' && change.pool) {
-      const pool = lib.pools.find((p) => p.id === change.pool);
+    if (kind === 'pool' && (change.pool || change.id)) {
+      const targetId = change.pool || change.id;
+      const pool = lib.pools.find((p) => p.id === targetId);
       if (pool) {
         const patch = change.patch || {};
         if (patch.name) pool.name = patch.name;
@@ -361,36 +912,64 @@ function handleAdmitTask(lib, envelope, res) {
         return { pool };
       }
     }
-    if (kind === 'pool-delete' && change.pool) {
-      const idx = lib.pools.findIndex((p) => p.id === change.pool);
-      const hasTapes = lib.tapes.some((t) => t.assignment?.pool === change.pool);
-      if (hasTapes) throw new Error('存储池仍有归属磁带，禁止删除');
+    if (kind === 'pool-delete' && (change.pool || change.id)) {
+      const targetId = change.pool || change.id;
+      const idx = lib.pools.findIndex((p) => p.id === targetId);
+      const hasTapes = lib.tapes.some((t) => (t.pool_id || t.assignment?.pool) === targetId);
+      if (hasTapes) throw new Error('磁带池仍有归属磁带，禁止删除');
       if (idx >= 0) lib.pools.splice(idx, 1);
-      return { deleted_pool: change.pool };
+      return { deleted_pool: targetId };
     }
     if (kind === 'media-move' && change.barcode) {
       const tape = lib.tapes.find((t) => t.barcode === change.barcode);
       if (tape) {
         const dest = change.destination || 'homeslot';
-        tape.location = { kind: dest, address: dest === 'ieslot' ? lib.all_ie_slots[0] : lib.all_storage_slots[0] };
+        if (dest === 'ieslot' || dest === 'shared_ie') {
+          const freeIe = buildSharedIeSlots(lib).find((s) => s.status === 'empty');
+          const addr = freeIe ? freeIe.address : lib.all_ie_slots[0];
+          const idxStr = String(addr).padStart(2, '0');
+          tape.location = { kind: 'shared_ie', slot_number: addr, address: addr, label: `共享 I/E · ${idxStr}` };
+          tape.location_kind = 'shared_ie';
+          tape.address = addr;
+        } else {
+          const freeSlot = buildStorageSlots(lib).find((s) => s.status === 'empty');
+          const addr = freeSlot ? freeSlot.address : lib.all_storage_slots[0];
+          const idxStr = String(addr).padStart(2, '0');
+          tape.location = { kind: 'slot', slot_number: addr, address: addr, label: `存储槽 ${idxStr}` };
+          tape.location_kind = 'slot';
+          tape.address = addr;
+        }
       }
       return { barcode: change.barcode, destination: change.destination };
     }
     if (kind === 'media-assign' && change.barcode && change.pool) {
       const tape = lib.tapes.find((t) => t.barcode === change.barcode);
+      const pool = lib.pools.find((p) => p.id === change.pool);
       if (tape) {
+        tape.pool_id = change.pool;
+        tape.pool_name = pool ? pool.name : change.pool;
+        tape.logical_library_id = pool?.logical_library_id ?? tape.logical_library_id ?? null;
+        tape.logical_library_name = pool?.logical_library_name ?? tape.logical_library_name ?? null;
         tape.assignment = {
+          library: lib.library_serial,
+          namespace: lib.namespace,
           pool: change.pool,
+          barcode: change.barcode,
           volume: tape.assignment?.volume || crypto.randomUUID(),
           revision: (tape.assignment?.revision || 0) + 1,
+          online: true,
+          blacklisted: false,
         };
         tape.status = 'online';
+        tape.online = true;
       }
       return { barcode: change.barcode, pool: change.pool };
     }
     if (kind === 'media-unassign' && change.barcode) {
       const tape = lib.tapes.find((t) => t.barcode === change.barcode);
       if (tape) {
+        tape.pool_id = null;
+        tape.pool_name = null;
         tape.assignment = null;
         tape.status = 'unassigned';
       }
@@ -400,6 +979,7 @@ function handleAdmitTask(lib, envelope, res) {
       const tape = lib.tapes.find((t) => t.barcode === change.barcode);
       if (tape) {
         tape.status = 'online';
+        tape.online = true;
         tape.policy = { ...tape.policy, online: true, revision: (tape.policy?.revision || 0) + 1 };
       }
       return { barcode: change.barcode, online: true };
@@ -413,17 +993,30 @@ function handleAdmitTask(lib, envelope, res) {
           ...patch,
           revision: (tape.policy?.revision || 0) + 1,
         };
-        if (patch.blacklisted === true) tape.status = 'blacklisted';
-        else if (patch.online === false) tape.status = 'offline';
-        else if (patch.online === true) tape.status = 'online';
+        if (patch.blacklisted === true) {
+          tape.status = 'blacklisted';
+          tape.blacklisted = true;
+          tape.online = false;
+        } else if (patch.online === false) {
+          tape.status = 'offline';
+          tape.online = false;
+        } else if (patch.online === true) {
+          tape.status = 'online';
+          tape.online = true;
+        }
       }
       return { barcode: change.barcode, policy: tape?.policy };
     }
+    if (kind === 'media-validate' && change.barcode) {
+      return { barcode: change.barcode, label_ok: true, index_ok: true };
+    }
     if (kind === 'media-reclaim' && change.barcode) {
       const tape = lib.tapes.find((t) => t.barcode === change.barcode);
-      if (tape) {
-        tape.capacity.used_bytes = 0;
-        tape.capacity.remaining_bytes = tape.capacity.total_bytes;
+      if (tape && typeof tape.usable === 'number') {
+        tape.used = 0;
+        tape.available = tape.usable;
+        tape.capacity = { total_bytes: tape.usable, used_bytes: 0, remaining_bytes: tape.usable };
+        tape.reclaimable_bytes = 0;
       }
       return { barcode: change.barcode, reclaimed: true };
     }
@@ -446,11 +1039,14 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && pathname === '/cluster') {
       const libraries = Object.values(state.libraries).map((lib) => ({
         changer_serial: lib.changer_serial,
+        serial: lib.library_serial,
+        name: lib.name,
+        model: lib.model,
+        scsi_firmware_revision: lib.firmware,
         drive_serials: lib.drive_serials,
-        applied_index: 128,
-        leader: 1,
-        role: 'Leader',
-        term: 5,
+        num_of_drives: lib.drive_serials.length,
+        num_of_slots: lib.all_storage_slots.length,
+        num_of_ieslots: lib.all_ie_slots.length,
       }));
       return sendJson(res, 200, {
         id: 1,
@@ -458,35 +1054,44 @@ const server = http.createServer(async (req, res) => {
         leader: 1,
         term: 5,
         applied_index: 128,
-        default_library: 'IBM-TS4300-001',
-        gateway: { executor: { node: 1, round: 5, fenced: false }, executor_ready: true },
-        vips: [{ address: '10.131.6.187', token: 'vip-primary', holder: { node: 1, round: 5 } }],
+        default_library: 'LIB-A',
         libraries,
       });
     }
 
     if (method === 'GET' && pathname === '/admin/libraries') {
-      const items = Object.values(state.libraries).map((lib) => ({
-        changer_serial: lib.changer_serial,
-        serial: lib.changer_serial,
-        model: lib.model,
-        namespace: lib.namespace,
-        epoch: lib.epoch,
-        drive_count: lib.drive_serials.length,
-        drive_serials: lib.drive_serials,
-        tape_count: lib.tapes.length,
-        pool_count: lib.pools.length,
-        logical_library_count: lib.logicalLibraries.length,
-        handoff: lib.handoff,
-      }));
-      return sendJson(res, 200, { libraries: items, items });
+      const filterSerial = urlObj.searchParams.get('library');
+      const libs = filterSerial
+        ? Object.values(state.libraries).filter((l) => l.library_serial === filterSerial)
+        : Object.values(state.libraries);
+      const items = libs.map(buildLibrarySummary);
+      return sendJson(res, 200, { version: 1, libraries: items, items });
     }
 
     if (method === 'GET' && pathname === '/admin/tapes') {
       const items = Object.values(state.libraries).flatMap((lib) =>
-        lib.tapes.map((t) => ({ ...t, library_serial: lib.changer_serial })),
+        lib.tapes.map((t) => ({ ...t, library_serial: lib.library_serial })),
       );
-      return sendJson(res, 200, { tapes: items, items });
+      return sendJson(res, 200, { version: 1, tapes: items, items, next: null });
+    }
+
+    // Replicated Pools (AC08)
+    if (method === 'GET' && pathname === '/admin/replicated-pools') {
+      return sendJson(res, 200, {
+        version: 1,
+        items: state.replicatedPools,
+        replicated_pools: state.replicatedPools,
+      });
+    }
+
+    const repPoolMatch = pathname.match(/^\/admin\/replicated-pools\/([^/]+)$/);
+    if (method === 'GET' && repPoolMatch) {
+      const targetId = decodeURIComponent(repPoolMatch[1]);
+      const found = state.replicatedPools.find((r) => r.id === targetId || r.name === targetId);
+      if (!found) {
+        return sendJson(res, 404, { error: 'replicated_pool_not_found', detail: '未找到指定的多副本池' });
+      }
+      return sendJson(res, 200, found);
     }
 
     // Library-scoped routes: /libraries/{serial}/admin/...
@@ -503,28 +1108,35 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'GET' && sub === '/context') {
       return sendJson(res, 200, {
+        version: 1,
         library_serial: serial,
         namespace: lib.namespace,
         epoch: lib.epoch,
         accepting_epoch: lib.epoch,
-        window: { accepting: lib.epoch },
+        window: { first_retained: 1, accepting: lib.epoch },
       });
     }
 
     if (method === 'GET' && sub === '/library') {
+      const summary = buildLibrarySummary(lib);
+      const detailObj = {
+        ...summary,
+        inventory: {
+          observed_at: lib.inventory_collected_at,
+          drives: lib.drives,
+          volumes: lib.tapes,
+          slot_layout: {
+            storage_slots: summary.storage_slots,
+            shared_ie_slots: summary.shared_ie_slots,
+          },
+        },
+      };
       return sendJson(res, 200, {
-        changer_serial: serial,
-        serial,
-        model: lib.model,
+        version: 1,
+        library_serial: serial,
         namespace: lib.namespace,
-        epoch: lib.epoch,
-        drive_serials: lib.drive_serials,
-        drive_count: lib.drive_serials.length,
-        storage_slot_count: lib.all_storage_slots.length,
-        ie_slot_count: lib.all_ie_slots.length,
-        tape_count: lib.tapes.length,
-        pool_count: lib.pools.length,
-        handoff: lib.handoff,
+        library: detailObj,
+        ...detailObj,
       });
     }
 
@@ -538,7 +1150,7 @@ const server = http.createServer(async (req, res) => {
       const op = handoffMatch[1];
       if (method === 'GET') {
         const rec = lib.handoffs[op];
-        if (!rec) return sendJson(res, 404, { error: '带库交还或加载请求不存在' });
+        if (!rec) return sendJson(res, 404, { error: '带库交还或接管请求不存在' });
         return sendJson(res, 200, rec);
       }
       if (method === 'PUT') {
@@ -556,19 +1168,21 @@ const server = http.createServer(async (req, res) => {
         lib.handoffs[op] = rec;
         lib.handoff = rec;
         setTimeout(() => {
-          rec.phase = isRelease ? 'released' : 'acquired';
+          rec.phase = isRelease ? 'released' : 'online';
           rec.updated_at_ms = nowMs();
         }, 2500);
         return sendJson(res, 202, rec);
       }
     }
 
-    // Logical Libraries
+    // Logical Libraries (ONLY drives and storage_slots — NEVER ie_slots per Section 1 & AC13/AC16)
     if (sub === '/logical-libraries') {
       if (method === 'GET') {
         return sendJson(res, 200, {
+          version: 1,
           library_serial: serial,
           namespace: lib.namespace,
+          logical_partitioning_enabled: lib.logical_partitioning_enabled,
           logical_libraries: lib.logicalLibraries,
           items: lib.logicalLibraries,
           unallocated: computeUnallocated(lib),
@@ -581,7 +1195,12 @@ const server = http.createServer(async (req, res) => {
           id,
           name: body.name,
           revision: 1,
-          resources: body.resources || { drives: [], storage_slots: [], ie_slots: [] },
+          resources: {
+            drives: Array.isArray(body.resources?.drives) ? body.resources.drives : [],
+            storage_slots: Array.isArray(body.resources?.storage_slots)
+              ? body.resources.storage_slots
+              : [],
+          },
           created_at_ms: nowMs(),
           updated_at_ms: nowMs(),
         };
@@ -593,7 +1212,12 @@ const server = http.createServer(async (req, res) => {
     const llActivationMatch = sub.match(/^\/logical-libraries\/activation\/([^/]+)$/);
     if (method === 'GET' && llActivationMatch) {
       const op = llActivationMatch[1];
-      const rec = lib.logicalChanges[op] || { operation: op, status: 'succeeded', phase: 'active', updated_at_ms: nowMs() };
+      const rec = lib.logicalChanges[op] || {
+        operation: op,
+        status: 'succeeded',
+        phase: 'active',
+        updated_at_ms: nowMs(),
+      };
       return sendJson(res, 200, rec);
     }
 
@@ -616,22 +1240,44 @@ const server = http.createServer(async (req, res) => {
           ...ll,
           library_serial: serial,
           namespace: lib.namespace,
-          observations: { observed_at_ms: nowMs(), owner: 1, round: 5, reconciled: true },
+          observations: { observed_at: lib.inventory_collected_at, reconciled: true },
         });
       }
       if (method === 'PATCH') {
         const body = await readBody(req);
         const rep = body.replacement || body;
         ll.name = rep.name ?? ll.name;
-        ll.resources = rep.resources ?? ll.resources;
+        if (rep.resources) {
+          ll.resources = {
+            drives: Array.isArray(rep.resources.drives)
+              ? rep.resources.drives
+              : ll.resources.drives,
+            storage_slots: Array.isArray(rep.resources.storage_slots)
+              ? rep.resources.storage_slots
+              : ll.resources.storage_slots,
+          };
+        }
         ll.revision += 1;
         ll.updated_at_ms = nowMs();
         const op = body.operation || crypto.randomUUID();
-        const receipt = { operation: op, id: ll.id, status: 'succeeded', revision: ll.revision, logical_library: ll };
+        const receipt = {
+          operation: op,
+          id: ll.id,
+          status: 'succeeded',
+          revision: ll.revision,
+          logical_library: ll,
+        };
         lib.logicalChanges[op] = receipt;
         return sendJson(res, 200, receipt);
       }
       if (method === 'DELETE') {
+        const hasPools = lib.pools.some((p) => p.logical_library === ll.id);
+        if (hasPools) {
+          return sendJson(res, 409, {
+            error: 'logical_library_has_pools',
+            detail: '该逻辑带库下仍有普通磁带池，请先处理后再删除',
+          });
+        }
         const body = await readBody(req);
         lib.logicalLibraries.splice(idx, 1);
         const op = body.operation || crypto.randomUUID();
@@ -641,26 +1287,29 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // Drives, Nodes & Policy
+    // Drives & Policy
     if (method === 'GET' && sub === '/drives') {
-      return sendJson(res, 200, { library_serial: serial, namespace: lib.namespace, drives: lib.drives, items: lib.drives });
+      return sendJson(res, 200, {
+        version: 1,
+        library_serial: serial,
+        namespace: lib.namespace,
+        inventory_observation: { observed_at: lib.inventory_collected_at },
+        drives: lib.drives,
+        items: lib.drives,
+      });
     }
     const driveMatch = sub.match(/^\/drives\/([^/]+)$/);
     if (method === 'GET' && driveMatch) {
       const target = decodeURIComponent(driveMatch[1]);
       const drv = lib.drives.find((d) => d.serial === target);
       if (!drv) return sendJson(res, 404, { error: '驱动器不存在' });
-      return sendJson(res, 200, drv);
-    }
-    if (method === 'GET' && sub === '/nodes') {
-      return sendJson(res, 200, { library_serial: serial, namespace: lib.namespace, nodes: lib.nodes, items: lib.nodes });
-    }
-    const nodeMatch = sub.match(/^\/nodes\/([^/]+)$/);
-    if (method === 'GET' && nodeMatch) {
-      const target = decodeURIComponent(nodeMatch[1]);
-      const node = lib.nodes.find((n) => String(n.id) === target || n.name === target);
-      if (!node) return sendJson(res, 404, { error: '节点不存在' });
-      return sendJson(res, 200, node);
+      return sendJson(res, 200, {
+        version: 1,
+        library_serial: serial,
+        namespace: lib.namespace,
+        item: drv,
+        ...drv,
+      });
     }
     if (method === 'GET' && sub === '/policy') {
       const kind = urlObj.searchParams.get('kind');
@@ -668,12 +1317,26 @@ const server = http.createServer(async (req, res) => {
       const target = b64UrlDecode(targetRaw);
       if (kind === 'drive') {
         const policy = lib.drivePolicies[target] || { revision: 0, enabled: true, role: 'mrg' };
-        return sendJson(res, 200, { kind: 'drive', target, policy, ...policy });
+        return sendJson(res, 200, {
+          library_serial: serial,
+          namespace: lib.namespace,
+          kind: 'drive',
+          target,
+          policy,
+          ...policy,
+        });
       }
       if (kind === 'tape') {
         const tape = lib.tapes.find((t) => t.barcode === target);
         const policy = tape?.policy || { revision: 0, online: true, blacklisted: false };
-        return sendJson(res, 200, { kind: 'tape', target, policy, ...policy });
+        return sendJson(res, 200, {
+          library_serial: serial,
+          namespace: lib.namespace,
+          kind: 'tape',
+          target,
+          policy,
+          ...policy,
+        });
       }
       return sendJson(res, 404, { error: '策略不存在' });
     }
@@ -681,12 +1344,40 @@ const server = http.createServer(async (req, res) => {
     // Pools
     if (method === 'POST' && sub === '/pool-create/preview') {
       const body = await readBody(req);
-      const barcodes = body.tapes || [];
+      const barcodes = Array.isArray(body.tapes) ? body.tapes : [];
+      const tapeResults = barcodes.map((b) => {
+        const found = lib.tapes.find((t) => t.barcode === b);
+        if (!found) {
+          return { barcode: b, status: 'blocked', eligible: false, reason: '当前带库未找到该条码' };
+        }
+        if (found.purpose === 'cleaning') {
+          return { barcode: b, status: 'blocked', eligible: false, reason: '清洗带不可加入普通磁带池' };
+        }
+        if (found.pool_id || found.assignment?.pool) {
+          return { barcode: b, status: 'blocked', eligible: false, reason: '该磁带已归属其他磁带池' };
+        }
+        return {
+          barcode: b,
+          status: 'eligible',
+          eligible: true,
+          format_required: true,
+          detail: '未分池数据带，满足建池条件',
+        };
+      });
+      const allEligible = tapeResults.every((t) => t.status === 'eligible');
       return sendJson(res, 200, {
-        ok: true,
+        version: 1,
+        library_serial: serial,
+        namespace: lib.namespace,
+        status: allEligible ? 'eligible' : 'blocked',
         name: body.name,
-        tapes: barcodes.map((b) => ({ barcode: b, eligible: true, action: 'format_and_assign' })),
-        summary: `预检通过：共 ${barcodes.length} 盘磁带可用于建池`,
+        name_available: !lib.pools.some((p) => p.name === body.name),
+        file_limit: body.file_limit || 200000,
+        inventory_observed_at: lib.inventory_collected_at,
+        tapes: tapeResults,
+        detail: allEligible
+          ? `预检通过：共 ${barcodes.length} 盘磁带可用于建池`
+          : '部分所选磁带不满足建池条件，请核对原因',
       });
     }
 
@@ -705,6 +1396,7 @@ const server = http.createServer(async (req, res) => {
           ? lib.pools.filter((p) => p.logical_library === llHeader)
           : lib.pools;
         return sendJson(res, 200, {
+          version: 1,
           library_serial: serial,
           namespace: lib.namespace,
           pools: filtered,
@@ -715,41 +1407,83 @@ const server = http.createServer(async (req, res) => {
       if (method === 'POST') {
         const body = await readBody(req);
         const id = body.id || crypto.randomUUID();
+        const llId = llHeader || body.logical_library || null;
+        const llObj = llId ? lib.logicalLibraries.find((x) => x.id === llId) : null;
         const pool = {
           id,
+          library_serial: serial,
           name: body.name,
-          logical_library: llHeader || body.logical_library || null,
+          logical_library: llId,
+          logical_library_id: llId,
+          logical_library_name: llObj ? llObj.name : null,
           file_limit: body.file_limit || 200000,
           revision: 1,
-          policy: body.policy || {},
-          created_at_ms: nowMs(),
+          policy: { ...DEFAULT_POOL_POLICY, ...(body.policy || {}) },
+          created_at_millis: nowMs(),
+          created_at: nowIso(),
           updated_at_ms: nowMs(),
         };
         if (Array.isArray(body.tapes) && body.tapes.length > 0) {
-          const rec = { id, name: body.name, status: 'running', tapes: body.tapes, updated_at_ms: nowMs() };
+          const rec = {
+            version: 1,
+            library_serial: serial,
+            namespace: lib.namespace,
+            logical_library: llId,
+            id,
+            name: body.name,
+            file_limit: pool.file_limit,
+            status: 'running',
+            confirm_format: Boolean(body.confirm_format),
+            tapes: body.tapes.map((b) => ({ barcode: b, status: 'running' })),
+            pool: null,
+            updated_at_ms: nowMs(),
+          };
           lib.poolCreates[id] = rec;
           setTimeout(() => {
             lib.pools.push(pool);
             for (const b of body.tapes) {
               const t = lib.tapes.find((x) => x.barcode === b);
               if (t) {
-                t.assignment = { pool: id, volume: crypto.randomUUID(), revision: 1 };
+                t.pool_id = id;
+                t.pool_name = pool.name;
+                t.logical_library_id = llId;
+                t.logical_library_name = llObj ? llObj.name : null;
+                t.assignment = {
+                  library: serial,
+                  namespace: lib.namespace,
+                  pool: id,
+                  barcode: b,
+                  volume: crypto.randomUUID(),
+                  revision: 1,
+                  online: true,
+                  blacklisted: false,
+                };
                 t.status = 'online';
+                t.online = true;
               }
             }
             rec.status = 'succeeded';
+            rec.tapes = body.tapes.map((b) => ({ barcode: b, status: 'succeeded' }));
             rec.pool = pool;
             rec.updated_at_ms = nowMs();
           }, 2500);
           return sendJson(res, 202, rec);
         }
         lib.pools.push(pool);
-        return sendJson(res, 200, { pool, ...pool });
+        return sendJson(res, 200, {
+          library_serial: serial,
+          namespace: lib.namespace,
+          created: true,
+          pool,
+          ...pool,
+        });
       }
     }
 
     // Pool tapes & pool tape lifecycle
-    const poolTapeActionMatch = sub.match(/^\/pools\/([^/]+)\/tapes\/([^/]+)\/(move|assign|unassign|import|online|offline|set|validate|reclaim)$/);
+    const poolTapeActionMatch = sub.match(
+      /^\/pools\/([^/]+)\/tapes\/([^/]+)\/(move|assign|unassign|import|online|offline|set|validate|reclaim)$/,
+    );
     if (method === 'POST' && poolTapeActionMatch) {
       const body = await readBody(req);
       return handleAdmitTask(lib, body, res);
@@ -758,26 +1492,53 @@ const server = http.createServer(async (req, res) => {
     const poolTapeItemMatch = sub.match(/^\/pools\/([^/]+)\/tapes\/([^/]+)$/);
     if (method === 'GET' && poolTapeItemMatch) {
       const [, poolId, barcode] = poolTapeItemMatch;
-      const tape = lib.tapes.find((t) => t.barcode === decodeURIComponent(barcode) && t.assignment?.pool === poolId);
+      const tape = lib.tapes.find(
+        (t) =>
+          t.barcode === decodeURIComponent(barcode) &&
+          (t.pool_id === poolId || t.assignment?.pool === poolId),
+      );
       if (!tape) return sendJson(res, 404, { error: '池内磁带不存在' });
-      return sendJson(res, 200, tape);
+      return sendJson(res, 200, {
+        version: 1,
+        library_serial: serial,
+        namespace: lib.namespace,
+        tape,
+        ...tape,
+      });
     }
 
     const poolTapesMatch = sub.match(/^\/pools\/([^/]+)\/tapes$/);
     if (method === 'GET' && poolTapesMatch) {
       const poolId = decodeURIComponent(poolTapesMatch[1]);
-      const tapes = lib.tapes.filter((t) => t.assignment?.pool === poolId);
-      return sendJson(res, 200, { library_serial: serial, namespace: lib.namespace, pool_id: poolId, tapes, items: tapes, next: null });
+      const tapes = lib.tapes.filter((t) => t.pool_id === poolId || t.assignment?.pool === poolId);
+      return sendJson(res, 200, {
+        version: 1,
+        library_serial: serial,
+        namespace: lib.namespace,
+        pool: poolId,
+        pool_id: poolId,
+        tapes,
+        items: tapes,
+        next: null,
+      });
     }
 
     const poolItemMatch = sub.match(/^\/pools\/([^/]+)$/);
     if (poolItemMatch) {
       const sel = decodeURIComponent(poolItemMatch[1]);
       const pool = lib.pools.find((p) => p.id === sel || p.name === sel);
-      if (!pool) return sendJson(res, 404, { error: '存储池不存在' });
+      if (!pool) return sendJson(res, 404, { error: '磁带池不存在' });
       if (method === 'GET') {
-        const tapeCount = lib.tapes.filter((t) => t.assignment?.pool === pool.id).length;
-        return sendJson(res, 200, { ...pool, tape_count: tapeCount, library_serial: serial, namespace: lib.namespace });
+        const tapeCount = lib.tapes.filter(
+          (t) => t.pool_id === pool.id || t.assignment?.pool === pool.id,
+        ).length;
+        return sendJson(res, 200, {
+          library_serial: serial,
+          namespace: lib.namespace,
+          pool: { ...pool, tape_count: tapeCount },
+          ...pool,
+          tape_count: tapeCount,
+        });
       }
       if (method === 'PATCH' || method === 'DELETE') {
         const body = await readBody(req);
@@ -786,14 +1547,31 @@ const server = http.createServer(async (req, res) => {
     }
 
     // Library tapes & unassigned tape actions
-    const tapeActionMatch = sub.match(/^\/tapes\/([^/]+)\/(move|assign)$/);
+    const tapeActionMatch = sub.match(/^\/tapes\/([^/]+)\/(move|assign|import)$/);
     if (method === 'POST' && tapeActionMatch) {
       const body = await readBody(req);
       return handleAdmitTask(lib, body, res);
     }
 
     if (method === 'GET' && sub === '/tapes') {
-      return sendJson(res, 200, { library_serial: serial, namespace: lib.namespace, tapes: lib.tapes, items: lib.tapes, next: null });
+      const llHeader = req.headers['x-tapers-logical-library'];
+      const poolParam = urlObj.searchParams.get('pool');
+      let items = lib.tapes;
+      if (llHeader) {
+        items = items.filter((t) => t.logical_library_id === llHeader);
+      }
+      if (poolParam) {
+        items = items.filter((t) => t.pool_id === poolParam || t.assignment?.pool === poolParam);
+      }
+      return sendJson(res, 200, {
+        version: 1,
+        library_serial: serial,
+        namespace: lib.namespace,
+        inventory_available: lib.inventory_state !== 'uncollected',
+        tapes: items,
+        items,
+        next: null,
+      });
     }
 
     const tapeItemMatch = sub.match(/^\/tapes\/([^/]+)$/);
@@ -801,12 +1579,24 @@ const server = http.createServer(async (req, res) => {
       const barcode = decodeURIComponent(tapeItemMatch[1]);
       const tape = lib.tapes.find((t) => t.barcode === barcode);
       if (!tape) return sendJson(res, 404, { error: '磁带不存在' });
-      return sendJson(res, 200, tape);
+      return sendJson(res, 200, {
+        version: 1,
+        library_serial: serial,
+        namespace: lib.namespace,
+        tape,
+        ...tape,
+      });
     }
 
     // Tasks & Unified Requests
     if (method === 'GET' && sub === '/tasks') {
-      return sendJson(res, 200, { library_serial: serial, namespace: lib.namespace, tasks: lib.tasks, items: lib.tasks, next: null });
+      return sendJson(res, 200, {
+        library_serial: serial,
+        namespace: lib.namespace,
+        tasks: lib.tasks,
+        items: lib.tasks,
+        next: null,
+      });
     }
 
     const taskCancelMatch = sub.match(/^\/tasks\/(\d+)\/([^/]+)\/cancel$/);
@@ -817,10 +1607,15 @@ const server = http.createServer(async (req, res) => {
       if (!task) return sendJson(res, 404, { error: '管理任务不存在' });
       if (task.status === 'queued') {
         task.status = 'cancelled';
-        task.updated_at_ms = nowMs();
+        task.stage = '已取消';
+        task.completed_at_millis = nowMs();
+        task.result = { cancelled: true };
         return sendJson(res, 200, task);
       }
-      return sendJson(res, 409, { error: 'task_not_cancellable', detail: `当前状态 ${task.status} 不可取消` });
+      return sendJson(res, 409, {
+        error: 'task_not_cancellable',
+        detail: `当前状态 ${task.status} 不可取消`,
+      });
     }
 
     const taskItemMatch = sub.match(/^\/tasks\/(\d+)\/([^/]+)$/);
@@ -844,7 +1639,10 @@ const server = http.createServer(async (req, res) => {
 
     return sendJson(res, 404, { error: 'not_found', detail: `未匹配的带库接口: ${method} ${sub}` });
   } catch (err) {
-    return sendJson(res, 400, { error: 'bad_request', detail: err instanceof Error ? err.message : String(err) });
+    return sendJson(res, 400, {
+      error: 'bad_request',
+      detail: err instanceof Error ? err.message : String(err),
+    });
   }
 });
 

@@ -1,3 +1,4 @@
+import type { TapePresence, TapePurpose } from './types';
 import { apiRequest } from './http';
 import type { SubmitStatefulActionParams } from './pendingIntents';
 import { buildManagementRequest, generateOperationUuid } from './tasksApi';
@@ -59,6 +60,11 @@ export interface EnrichedTape {
   offline_message?: string | null;
   cleaning?: boolean | null;
   cleaning_source?: string | null;
+  purpose?: TapePurpose | null;
+  media_type?: string | null;
+  disabled_reason?: string | null;
+  logical_library_id?: string | null;
+  logical_library_name?: string | null;
   location?: Record<string, unknown> | null;
   location_kind?: string | null;
   address?: number | null;
@@ -182,6 +188,174 @@ export function formatCapacityBytes(
     return `${sign}${Math.round(value)} B`;
   }
   return `${sign}${value.toFixed(2)} ${units[idx]}`;
+}
+
+export function formatCapacityDisplay(
+  bytes: number | null | undefined,
+  unit: CapacityUnit = 'decimal',
+): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) {
+    return '—';
+  }
+  return formatCapacityBytes(bytes, unit);
+}
+
+export function getTapeLibrarySerial(
+  tape: EnrichedTape,
+  fallbackLibrary?: string | null,
+): string {
+  return (
+    tape.library_serial ||
+    tape.library ||
+    tape.assignment?.library ||
+    tape.pool?.library_serial ||
+    fallbackLibrary ||
+    ''
+  );
+}
+
+export function getTapeRowKey(tape: EnrichedTape, fallbackLibrary?: string | null): string {
+  const serial = getTapeLibrarySerial(tape, fallbackLibrary) || 'unknown';
+  return `${serial}:${tape.barcode}`;
+}
+
+export function resolveTapePurpose(tape: EnrichedTape): TapePurpose {
+  if (tape.purpose === 'cleaning' || tape.cleaning === true) {
+    return 'cleaning';
+  }
+  return 'data';
+}
+
+export function resolveTapePresence(tape: EnrichedTape): TapePresence {
+  const raw = (tape.presence ?? '').toLowerCase();
+  if (raw === 'observed' || raw === 'present') {
+    return 'observed';
+  }
+  if (raw === 'not_observed' || raw === 'missing' || raw === 'absent') {
+    return 'not_observed';
+  }
+  return 'unknown';
+}
+
+export type NormalizedTapeLocationKind = 'homeslot' | 'ieslot' | 'drive' | 'robot' | 'unknown';
+
+export function resolveTapeLocationKind(tape: EnrichedTape): NormalizedTapeLocationKind {
+  const raw =
+    (typeof tape.location_kind === 'string' && tape.location_kind) ||
+    (tape.location && typeof tape.location.kind === 'string' ? tape.location.kind : '');
+  const normalized = raw.toLowerCase();
+  if (normalized === 'homeslot' || normalized === 'slot' || normalized === 'storage_slot') {
+    return 'homeslot';
+  }
+  if (normalized === 'ieslot' || normalized === 'shared_ie' || normalized === 'ie_slot') {
+    return 'ieslot';
+  }
+  if (normalized === 'drive') {
+    return 'drive';
+  }
+  if (normalized === 'robot' || normalized === 'gripper') {
+    return 'robot';
+  }
+  return 'unknown';
+}
+
+export function resolveTapeLocationAddress(tape: EnrichedTape): number | null {
+  if (typeof tape.address === 'number' && Number.isFinite(tape.address)) {
+    return tape.address;
+  }
+  if (tape.location) {
+    if (typeof tape.location.slot_number === 'number' && Number.isFinite(tape.location.slot_number)) {
+      return tape.location.slot_number;
+    }
+    if (typeof tape.location.address === 'number' && Number.isFinite(tape.location.address)) {
+      return tape.location.address;
+    }
+  }
+  return null;
+}
+
+export function isTapeInSharedIe(tape: EnrichedTape): boolean {
+  return resolveTapeLocationKind(tape) === 'ieslot';
+}
+
+export function resolveTapeLogicalLibraryId(tape: EnrichedTape): string | null {
+  return tape.logical_library_id ?? null;
+}
+
+export function resolveTapeLogicalLibraryName(tape: EnrichedTape): string | null {
+  return tape.logical_library_name ?? null;
+}
+
+export function isTapeOwnedByOtherLogicalLibrary(
+  tape: EnrichedTape,
+  activeLogicalLibraryId?: string | null,
+  activeLogicalLibraryPoolIds?: ReadonlySet<string> | null,
+): boolean {
+  if (!activeLogicalLibraryId) {
+    return false;
+  }
+  const explicitLl = resolveTapeLogicalLibraryId(tape);
+  if (explicitLl) {
+    return explicitLl !== activeLogicalLibraryId;
+  }
+  const poolId = resolveTapePoolId(tape);
+  if (poolId && activeLogicalLibraryPoolIds && activeLogicalLibraryPoolIds.size > 0) {
+    return !activeLogicalLibraryPoolIds.has(poolId);
+  }
+  return false;
+}
+
+export interface CrossLibraryTapesTarget {
+  library_serial: string;
+  namespace: string;
+}
+
+export interface CrossLibraryTapesResult {
+  items: EnrichedTape[];
+  loadedLibraries: string[];
+  failedLibraries: Array<{ library_serial: string; error: unknown }>;
+  hasMore: boolean;
+}
+
+export async function listTapesAcrossLibraries(
+  targets: CrossLibraryTapesTarget[],
+  options?: { limit?: number; signal?: AbortSignal },
+): Promise<CrossLibraryTapesResult> {
+  const settled = await Promise.allSettled(
+    targets.map((target) =>
+      listLibraryTapes(target.library_serial, target.namespace, {
+        limit: options?.limit ?? 100,
+        signal: options?.signal,
+      }).then((res) => ({
+        serial: target.library_serial,
+        res,
+      })),
+    ),
+  );
+
+  const items: EnrichedTape[] = [];
+  const loadedLibraries: string[] = [];
+  const failedLibraries: Array<{ library_serial: string; error: unknown }> = [];
+  let hasMore = false;
+
+  settled.forEach((result, idx) => {
+    const serial = targets[idx].library_serial;
+    if (result.status === 'fulfilled') {
+      loadedLibraries.push(serial);
+      if (result.value.res.next) {
+        hasMore = true;
+      }
+      const tagged = (result.value.res.items ?? []).map((item) => ({
+        ...item,
+        library_serial: item.library_serial || item.library || serial,
+      }));
+      items.push(...tagged);
+    } else {
+      failedLibraries.push({ library_serial: serial, error: result.reason });
+    }
+  });
+
+  return { items, loadedLibraries, failedLibraries, hasMore };
 }
 
 export function resolveTapePoolId(tape: EnrichedTape): string | null {

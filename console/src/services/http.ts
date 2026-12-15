@@ -63,6 +63,79 @@ export function formatApiError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+const FORBIDDEN_TOPOLOGY_PATTERN =
+  /\b(?:fdb|foundationdb|raft|leader|follower|vip|owner_epoch|owner\s*epoch|quorum|ltfsd|ltfsd_upstream|readyz|cluster|node(?:_id|\s+\d+)?)\b|<(?:!doctype|html|head|body|h1|title)\b|节点|集群|执行权|主节点|从节点|选主/i;
+
+function isRawHtmlString(text: string): boolean {
+  const trimmed = text.trimStart();
+  return trimmed.startsWith('<') && /<(?:!doctype|html|head|body|h1|title)\b/i.test(trimmed);
+}
+
+function sanitizeUserErrorText(text: string, fallback: string): string {
+  const trimmed = text.trim();
+  if (!trimmed || isRawHtmlString(trimmed)) {
+    return fallback;
+  }
+  if (FORBIDDEN_TOPOLOGY_PATTERN.test(trimmed)) {
+    return fallback;
+  }
+  return trimmed;
+}
+
+/**
+ * Formats an error into a clean Simplified Chinese user-facing message that
+ * never exposes internal topology jargon (FDB, Raft, Leader, VIP, owner_epoch,
+ * node, cluster, raw Nginx HTML).
+ */
+export function formatUserFacingError(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.isNetworkError || err.status === 0) {
+      return '网络连接异常，暂时无法获取最新数据，请稍后重试';
+    }
+    if (isReadOnlyError(err)) {
+      return '当前暂不支持变更操作，请稍后再试';
+    }
+    if (isContextStaleError(err)) {
+      return '当前资源状态已更新，请刷新后重新核对';
+    }
+    if (isQueueFullError(err)) {
+      return '当前任务队列繁忙，请稍后重试';
+    }
+    if (err.status === 502 || err.status === 503 || err.status === 504) {
+      return '服务暂时不可用，请稍后刷新重试';
+    }
+    if (err.status === 404) {
+      return '未找到请求的资源或记录';
+    }
+    if (err.status >= 500) {
+      const candidate = err.detail || err.error || '';
+      return sanitizeUserErrorText(candidate, '服务处理请求时发生异常，请稍后重试');
+    }
+
+    const detail = err.detail ? sanitizeUserErrorText(err.detail, '') : '';
+    const code = err.error ? sanitizeUserErrorText(err.error, '') : '';
+    if (detail) {
+      return detail;
+    }
+    if (code && !/^[a-z0-9_.-]+$/i.test(code)) {
+      return code;
+    }
+    if (err.status === 400) {
+      return '请求参数无效，请核对输入后重试';
+    }
+    if (err.status === 409) {
+      return '资源状态冲突，请刷新后重新核对';
+    }
+    return '操作未能完成，请稍后重试';
+  }
+
+  if (err instanceof Error) {
+    return sanitizeUserErrorText(err.message, '操作未能完成，请稍后重试');
+  }
+
+  return sanitizeUserErrorText(String(err), '操作未能完成，请稍后重试');
+}
+
 function isAbortError(err: unknown): boolean {
   if (err instanceof Error && err.name === 'AbortError') {
     return true;

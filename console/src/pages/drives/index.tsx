@@ -3,165 +3,154 @@ import {
   Alert,
   Button,
   Card,
-  Checkbox,
   Descriptions,
   Drawer,
   Input,
   Select,
   Space,
   Spin,
-  Switch,
   Table,
-  Tooltip,
   Typography,
-  message,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { ReloadOutlined } from '@ant-design/icons';
-import { useLibraryContext } from '@/context/LibraryContext';
-import { useTaskTracker } from '@/context/TaskTrackerContext';
+import {
+  CheckCircleOutlined,
+  CloseCircleOutlined,
+  InboxOutlined,
+  MinusCircleOutlined,
+  QuestionCircleOutlined,
+  SearchOutlined,
+  SyncOutlined,
+  SwapOutlined,
+} from '@ant-design/icons';
 import { MonoText } from '@/components/MonoText';
+import { PageHeaderBar, formatDisplayTime } from '@/components/PageHeaderBar';
 import { StatusPill } from '@/components/StatusPill';
 import type { StatusPillTone } from '@/components/StatusPill';
-import { formatApiError } from '@/services/http';
-import { generateOperationUuid } from '@/services/tasksApi';
+import { useLibraryContext } from '@/context/LibraryContext';
+import { formatUserFacingError } from '@/services/http';
 import {
-  DEFAULT_DRIVE_POLICY,
-  buildDrivePolicyRequest,
   getDrive,
-  getDrivePolicy,
   listDrives,
   listLogicalLibraryOptions,
-  normalizeDriveRole,
-  parseDriveRole,
+  normalizeDriveItem,
 } from '@/services/drivesApi';
 import type {
-  DriveItem,
-  DrivePolicy,
-  DriveRoleFlag,
   LogicalLibraryOption,
+  NormalizedDriveRecord,
 } from '@/services/drivesApi';
+import type { DriveMountState, DriveServiceState, LibrarySummary } from '@/services/types';
 
-const DRIVE_STATE_META: Record<string, { label: string; tone: StatusPillTone }> = {
-  ready: { label: '就绪 (ready)', tone: 'ok' },
-  idle: { label: '空闲 (idle)', tone: 'ok' },
-  recovering: { label: '恢复中 (recovering)', tone: 'warning' },
-  unavailable: { label: '不可用 (unavailable)', tone: 'error' },
-  releasing: { label: '交还中 (releasing)', tone: 'warning' },
-  released: { label: '已交还 (released)', tone: 'neutral' },
-  loading: { label: '接管中 (loading)', tone: 'warning' },
-  blocked: { label: '受阻 (blocked)', tone: 'error' },
-  failed: { label: '异常 (failed)', tone: 'error' },
+interface DriveRow extends NormalizedDriveRecord {
+  _libraryName: string;
+  _namespace: string;
+}
+
+const MOUNT_STATE_META: Record<
+  DriveMountState,
+  { label: string; tone: StatusPillTone; icon: React.ReactNode }
+> = {
+  loaded: { label: '已装带', tone: 'warning', icon: <InboxOutlined /> },
+  empty: { label: '空闲', tone: 'ok', icon: <MinusCircleOutlined /> },
+  unknown: { label: '未知', tone: 'neutral', icon: <QuestionCircleOutlined /> },
 };
 
-const ROLE_OPTIONS: Array<{ label: string; value: DriveRoleFlag }> = [
-  { label: '写入 (m)', value: 'm' },
-  { label: '读取 (r)', value: 'r' },
-  { label: '维护 (g)', value: 'g' },
-];
-
-const ROLE_LABELS: Record<DriveRoleFlag, string> = {
-  m: '写入',
-  r: '读取',
-  g: '维护',
+const SERVICE_STATE_META: Record<
+  DriveServiceState,
+  { label: string; tone: StatusPillTone; icon: React.ReactNode }
+> = {
+  idle: { label: '空闲', tone: 'ok', icon: <CheckCircleOutlined /> },
+  ready: { label: '就绪', tone: 'ok', icon: <CheckCircleOutlined /> },
+  recovering: { label: '恢复中', tone: 'warning', icon: <SyncOutlined /> },
+  unavailable: { label: '不可用', tone: 'error', icon: <CloseCircleOutlined /> },
+  unknown: { label: '未知', tone: 'neutral', icon: <QuestionCircleOutlined /> },
 };
 
-function getDriveStateMeta(state: string | undefined): { label: string; tone: StatusPillTone } {
-  if (!state) {
-    return { label: '未知', tone: 'neutral' };
-  }
-  return DRIVE_STATE_META[state] ?? { label: state, tone: 'neutral' };
+const HANDOFF_PHASE_META: Record<string, { label: string; tone: StatusPillTone }> = {
+  releasing: { label: '交还中', tone: 'warning' },
+  released: { label: '已交还', tone: 'neutral' },
+  loading: { label: '接管中', tone: 'warning' },
+  blocked: { label: '交还受阻', tone: 'error' },
+  failed: { label: '交还失败', tone: 'error' },
+};
+
+function getHandoffMeta(phase: string): { label: string; tone: StatusPillTone } {
+  const normalized = phase.trim().toLowerCase();
+  return HANDOFF_PHASE_META[normalized] ?? { label: `交还阶段：${phase}`, tone: 'warning' };
 }
 
-function extractLoadedBarcode(drive: DriveItem): string | null {
-  const candidates = [drive.barcode, drive.loaded_barcode, drive.tape, drive.media];
-  for (const candidate of candidates) {
-    if (typeof candidate === 'string' && candidate.trim().length > 0) {
-      return candidate;
-    }
+function getLibraryDisplayName(lib?: LibrarySummary | null, fallbackSerial?: string): string {
+  if (!lib) {
+    return fallbackSerial ?? '—';
   }
-  return null;
-}
-
-function extractLoadedDisplay(drive: DriveItem): string | null {
-  return extractLoadedBarcode(drive) ?? (drive.volume || null);
-}
-
-function describeRole(role: string): string {
-  const flags = parseDriveRole(role);
-  if (flags.length === 0) {
-    return '-';
-  }
-  return flags.map((flag) => ROLE_LABELS[flag]).join(' / ');
-}
-
-function formatIso(iso: string | null | undefined): string {
-  if (!iso) {
-    return '-';
-  }
-  try {
-    return new Date(iso).toLocaleString('zh-CN', { hour12: false });
-  } catch {
-    return iso;
-  }
+  return lib.name && lib.name.trim() ? lib.name : lib.library_serial;
 }
 
 const DrivesPage: React.FC = () => {
-  const { selectedLibrary, namespace, epoch, contextLoading, isReadOnly } = useLibraryContext();
-  const { submitManagedMutation, subscribeTaskTerminal } = useTaskTracker();
-  const [msgApi, msgContextHolder] = message.useMessage();
+  const {
+    libraries,
+    selectedLibrary,
+    isAllLibraries,
+    selectedLibrarySerial,
+    activeLibrary,
+    namespace,
+    contextsByLibrary,
+    contextLoading,
+    getContextForLibrary,
+    navigateWithScope,
+  } = useLibraryContext();
 
-  // Drives state
-  const [drives, setDrives] = useState<DriveItem[]>([]);
-  const [policyMap, setPolicyMap] = useState<Record<string, DrivePolicy>>({});
-  const [policyErrorMap, setPolicyErrorMap] = useState<Record<string, string>>({});
+  const [drives, setDrives] = useState<DriveRow[]>([]);
   const [logicalLibraries, setLogicalLibraries] = useState<LogicalLibraryOption[]>([]);
   const [selectedLogicalLibrary, setSelectedLogicalLibrary] = useState<string | undefined>(
     undefined,
   );
-  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [mountStatusFilter, setMountStatusFilter] = useState<string>('all');
+  const [serviceStatusFilter, setServiceStatusFilter] = useState<string>('all');
   const [serialSearch, setSerialSearch] = useState<string>('');
   const [drivesLoading, setDrivesLoading] = useState<boolean>(false);
   const [drivesError, setDrivesError] = useState<string | null>(null);
-  const [policyUnknownWarning, setPolicyUnknownWarning] = useState<string | null>(null);
+  const [failedLibraries, setFailedLibraries] = useState<string[]>([]);
+  const [loadedLibraryCount, setLoadedLibraryCount] = useState<number>(0);
+  const [pageRefreshedAt, setPageRefreshedAt] = useState<string | null>(null);
 
-  // Drive Detail Drawer state
-  const [detailDrive, setDetailDrive] = useState<DriveItem | null>(null);
-  const [detailPolicy, setDetailPolicy] = useState<DrivePolicy | null>(null);
-  const [detailPolicyError, setDetailPolicyError] = useState<string | null>(null);
+  // Read-only Drive Detail Drawer state
+  const [detailDrive, setDetailDrive] = useState<DriveRow | null>(null);
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
   const [detailError, setDetailError] = useState<string | null>(null);
 
-  // Drive Policy Edit Drawer state
-  const [editDrive, setEditDrive] = useState<DriveItem | null>(null);
-  const [editPolicyLoading, setEditPolicyLoading] = useState<boolean>(false);
-  const [editRevision, setEditRevision] = useState<number>(0);
-  const [editEnabled, setEditEnabled] = useState<boolean>(true);
-  const [editRoles, setEditRoles] = useState<DriveRoleFlag[]>(['m', 'r', 'g']);
-  const [editSubmitting, setEditSubmitting] = useState<boolean>(false);
-  const [editError, setEditError] = useState<string | null>(null);
-
   const drivesReqIdRef = useRef(0);
+  const detailReqIdRef = useRef(0);
+  const contextsByLibraryRef = useRef(contextsByLibrary);
+  contextsByLibraryRef.current = contextsByLibrary;
 
-  // Reset filters and drawers when active physical library changes
+  const libraryMap = useMemo(() => {
+    const map = new Map<string, LibrarySummary>();
+    for (const lib of libraries) {
+      map.set(lib.library_serial, lib);
+    }
+    return map;
+  }, [libraries]);
+
+  // Reset filters and detail drawer when active physical library scope changes (AC02)
   useEffect(() => {
     setSelectedLogicalLibrary(undefined);
-    setStatusFilter('all');
+    setMountStatusFilter('all');
+    setServiceStatusFilter('all');
     setSerialSearch('');
     setDetailDrive(null);
-    setEditDrive(null);
-    setPolicyErrorMap({});
-    setPolicyUnknownWarning(null);
+    setDetailError(null);
   }, [selectedLibrary]);
 
-  // Fetch logical library options for filter dropdown
+  // Fetch logical library options for single-library filter dropdown
   useEffect(() => {
-    if (!selectedLibrary || !namespace) {
+    if (isAllLibraries || !selectedLibrarySerial || !namespace) {
       setLogicalLibraries([]);
       return;
     }
+    const controller = new AbortController();
     let cancelled = false;
-    void listLogicalLibraryOptions(selectedLibrary, namespace)
+    void listLogicalLibraryOptions(selectedLibrarySerial, namespace, controller.signal)
       .then((options) => {
         if (!cancelled) {
           setLogicalLibraries(options);
@@ -174,671 +163,652 @@ const DrivesPage: React.FC = () => {
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [selectedLibrary, namespace]);
+  }, [isAllLibraries, selectedLibrarySerial, namespace]);
 
-  const fetchDrivesData = useCallback(async () => {
-    if (!selectedLibrary || !namespace) {
-      setDrives([]);
-      setPolicyMap({});
-      setPolicyErrorMap({});
-      return;
-    }
-    const reqId = ++drivesReqIdRef.current;
-    setDrivesLoading(true);
-    setDrivesError(null);
-    try {
-      const res = await listDrives(selectedLibrary, namespace, selectedLogicalLibrary);
-      if (drivesReqIdRef.current !== reqId) {
-        return;
-      }
-      const items = res.items ?? [];
-      setDrives(items);
+  const fetchDrivesForLibrary = useCallback(
+    async (
+      serial: string,
+      ns: string,
+      logicalLibraryFilter?: string,
+      signal?: AbortSignal,
+    ): Promise<DriveRow[]> => {
+      const [drivesRes, llOptions] = await Promise.all([
+        listDrives(serial, ns, logicalLibraryFilter, signal),
+        listLogicalLibraryOptions(serial, ns, signal).catch(() => [] as LogicalLibraryOption[]),
+      ]);
 
-      // Hydrate policy for each drive: Drive-HA mode omits policy on /drives, so fetch /admin/policy
-      const initialMap: Record<string, DrivePolicy> = {};
-      const needPolicyFetch: DriveItem[] = [];
-      for (const item of items) {
-        if (item.policy) {
-          initialMap[item.serial] = item.policy;
-        } else {
-          needPolicyFetch.push(item);
+      const llByDrive = new Map<string, { id: string; name: string }>();
+      for (const ll of llOptions) {
+        for (const driveSerial of ll.drives) {
+          llByDrive.set(driveSerial, { id: ll.id, name: ll.name });
         }
       }
 
-      if (needPolicyFetch.length === 0) {
-        setPolicyMap(initialMap);
-        setPolicyErrorMap({});
-      } else {
-        const settled = await Promise.allSettled(
-          needPolicyFetch.map((item) =>
-            getDrivePolicy(selectedLibrary, item.serial, { silent: true }).then((p) => ({
-              serial: item.serial,
-              policy: p.policy,
-            })),
-          ),
-        );
-        if (drivesReqIdRef.current !== reqId) {
-          return;
-        }
-        const merged: Record<string, DrivePolicy> = { ...initialMap };
-        const errMap: Record<string, string> = {};
-        settled.forEach((result, idx) => {
-          const serial = needPolicyFetch[idx].serial;
-          if (result.status === 'fulfilled') {
-            merged[serial] = result.value.policy;
-          } else {
-            errMap[serial] = formatApiError(result.reason);
-          }
-        });
-        setPolicyMap(merged);
-        setPolicyErrorMap(errMap);
-      }
-    } catch (err) {
-      if (drivesReqIdRef.current !== reqId) {
-        return;
-      }
-      setDrivesError(formatApiError(err));
-      setDrives([]);
-    } finally {
-      if (drivesReqIdRef.current === reqId) {
-        setDrivesLoading(false);
-      }
-    }
-  }, [selectedLibrary, namespace, selectedLogicalLibrary]);
+      const lib = libraryMap.get(serial);
+      const displayName = getLibraryDisplayName(lib, serial);
+      const fallbackObservedAt =
+        drivesRes.inventory_observation?.observed_at ??
+        lib?.inventory_collected_at ??
+        lib?.inventory_observation?.observed_at ??
+        null;
 
-  useEffect(() => {
-    void fetchDrivesData();
-  }, [fetchDrivesData]);
-
-  // Refresh drives automatically when a drive policy task completes
-  useEffect(() => {
-    return subscribeTaskTerminal((task) => {
-      if (
-        task.library_serial === selectedLibrary &&
-        task.request?.change?.kind === 'drive' &&
-        task.status === 'succeeded'
-      ) {
-        void fetchDrivesData();
-      }
-    });
-  }, [selectedLibrary, subscribeTaskTerminal, fetchDrivesData]);
-
-  const openDriveDetail = useCallback(
-    async (drive: DriveItem) => {
-      setDetailDrive(drive);
-      setDetailPolicy(policyMap[drive.serial] ?? drive.policy ?? null);
-      setDetailPolicyError(policyErrorMap[drive.serial] ?? null);
-      setDetailError(null);
-      if (!selectedLibrary || !namespace) {
-        return;
-      }
-      setDetailLoading(true);
-      try {
-        const [driveResult, policyResult] = await Promise.allSettled([
-          getDrive(selectedLibrary, namespace, drive.serial, selectedLogicalLibrary),
-          getDrivePolicy(selectedLibrary, drive.serial),
-        ]);
-        if (driveResult.status === 'fulfilled' && driveResult.value.item) {
-          setDetailDrive(driveResult.value.item);
-        }
-        if (policyResult.status === 'fulfilled') {
-          setDetailPolicy(policyResult.value.policy);
-          setDetailPolicyError(null);
-          setPolicyMap((prev) => ({ ...prev, [drive.serial]: policyResult.value.policy }));
-          setPolicyErrorMap((prev) => {
-            if (!(drive.serial in prev)) {
-              return prev;
-            }
-            const next = { ...prev };
-            delete next[drive.serial];
-            return next;
-          });
-        } else {
-          setDetailPolicyError(formatApiError(policyResult.reason));
-        }
-        if (driveResult.status === 'rejected' && policyResult.status === 'rejected') {
-          setDetailError(formatApiError(driveResult.reason));
-        }
-      } finally {
-        setDetailLoading(false);
-      }
+      return (drivesRes.items ?? []).map((raw) => ({
+        ...normalizeDriveItem(raw, serial, fallbackObservedAt, llByDrive),
+        _libraryName: displayName,
+        _namespace: ns,
+      }));
     },
-    [selectedLibrary, namespace, selectedLogicalLibrary, policyMap, policyErrorMap],
+    [libraryMap],
   );
 
-  const openPolicyEdit = useCallback(
-    async (drive: DriveItem) => {
-      const currentPolicy = policyMap[drive.serial] ?? drive.policy ?? DEFAULT_DRIVE_POLICY;
-      setEditDrive(drive);
-      setEditRevision(currentPolicy.revision);
-      setEditEnabled(currentPolicy.enabled);
-      setEditRoles(parseDriveRole(currentPolicy.role));
-      setEditError(null);
+  const fetchDrivesData = useCallback(
+    async (signal?: AbortSignal) => {
+      const reqId = ++drivesReqIdRef.current;
 
       if (!selectedLibrary) {
+        setDrives([]);
+        setDrivesError(null);
+        setFailedLibraries([]);
+        setLoadedLibraryCount(0);
         return;
       }
-      setEditPolicyLoading(true);
-      try {
-        const latest = await getDrivePolicy(selectedLibrary, drive.serial);
-        setEditRevision(latest.policy.revision);
-        setEditEnabled(latest.policy.enabled);
-        setEditRoles(parseDriveRole(latest.policy.role));
-        setPolicyMap((prev) => ({ ...prev, [drive.serial]: latest.policy }));
-      } catch (err) {
-        setEditError(`拉取最新策略失败（将使用当前缓存值）：${formatApiError(err)}`);
-      } finally {
-        setEditPolicyLoading(false);
+
+      if (!isAllLibraries && selectedLibrarySerial) {
+        if (!namespace) {
+          setDrives([]);
+          return;
+        }
+        setDrivesLoading(true);
+        setDrivesError(null);
+        setFailedLibraries([]);
+        try {
+          const rows = await fetchDrivesForLibrary(
+            selectedLibrarySerial,
+            namespace,
+            selectedLogicalLibrary,
+            signal,
+          );
+          if (drivesReqIdRef.current !== reqId || signal?.aborted) {
+            return;
+          }
+          setDrives(rows);
+          setLoadedLibraryCount(1);
+          setPageRefreshedAt(new Date().toISOString());
+        } catch (err) {
+          if (drivesReqIdRef.current !== reqId || signal?.aborted) {
+            return;
+          }
+          setDrivesError(formatUserFacingError(err));
+          setDrives([]);
+          setLoadedLibraryCount(0);
+        } finally {
+          if (drivesReqIdRef.current === reqId && !signal?.aborted) {
+            setDrivesLoading(false);
+          }
+        }
+        return;
       }
+
+      // ALL_LIBRARIES mode: aggregate across all physical libraries
+      if (libraries.length === 0) {
+        setDrives([]);
+        setDrivesError(null);
+        setFailedLibraries([]);
+        setLoadedLibraryCount(0);
+        return;
+      }
+
+      setDrivesLoading(true);
+      setDrivesError(null);
+      setFailedLibraries([]);
+
+      const settled = await Promise.allSettled(
+        libraries.map(async (lib) => {
+          const cachedCtx = contextsByLibraryRef.current[lib.library_serial];
+          const ctx = cachedCtx ?? (await getContextForLibrary(lib.library_serial));
+          if (!ctx?.namespace) {
+            throw new Error('物理带库上下文未就绪');
+          }
+          return fetchDrivesForLibrary(lib.library_serial, ctx.namespace, undefined, signal);
+        }),
+      );
+
+      if (drivesReqIdRef.current !== reqId || signal?.aborted) {
+        return;
+      }
+
+      const nextRows: DriveRow[] = [];
+      const nextFailed: string[] = [];
+      let okCount = 0;
+      let firstErr: unknown = null;
+
+      settled.forEach((result, idx) => {
+        const serial = libraries[idx].library_serial;
+        if (result.status === 'fulfilled') {
+          okCount += 1;
+          nextRows.push(...result.value);
+        } else {
+          nextFailed.push(serial);
+          if (!firstErr) {
+            firstErr = result.reason;
+          }
+        }
+      });
+
+      setDrives(nextRows);
+      setFailedLibraries(nextFailed);
+      setLoadedLibraryCount(okCount);
+      if (okCount === 0 && firstErr) {
+        setDrivesError(formatUserFacingError(firstErr));
+      }
+      setPageRefreshedAt(new Date().toISOString());
+      setDrivesLoading(false);
     },
-    [selectedLibrary, policyMap],
+    [
+      selectedLibrary,
+      isAllLibraries,
+      selectedLibrarySerial,
+      namespace,
+      selectedLogicalLibrary,
+      libraries,
+      getContextForLibrary,
+      fetchDrivesForLibrary,
+    ],
   );
 
-  const handlePolicySubmit = useCallback(async () => {
-    if (!editDrive || !selectedLibrary || !namespace || epoch === null) {
-      setEditError('当前物理带库上下文未就绪，请稍后重试');
-      return;
-    }
-    const normalizedRole = normalizeDriveRole(editRoles);
-    if (!normalizedRole) {
-      setEditError('请至少选择一个驱动器角色（m / r / g）');
-      return;
-    }
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchDrivesData(controller.signal);
+    return () => {
+      controller.abort();
+    };
+  }, [fetchDrivesData]);
 
-    setEditSubmitting(true);
-    setEditError(null);
-
-    const operation = generateOperationUuid();
-    try {
-      const request = buildDrivePolicyRequest({
-        library: selectedLibrary,
-        namespace,
-        epoch,
-        operation,
-        serial: editDrive.serial,
-        revision: editRevision,
-        enabled: editEnabled,
-        role: normalizedRole,
-      });
-
-      const outcome = await submitManagedMutation({
-        operation,
-        librarySerial: selectedLibrary,
-        namespace,
-        epoch,
-        kind: 'drive',
-        summary: `更新驱动器 ${editDrive.serial} 策略（${editEnabled ? '启用' : '禁用'} / ${normalizedRole}）`,
-        method: 'POST',
-        path: `/libraries/${encodeURIComponent(selectedLibrary)}/admin/requests`,
-        body: request,
-        statusPath: `/libraries/${encodeURIComponent(selectedLibrary)}/admin/tasks/${epoch}/${encodeURIComponent(operation)}`,
-      });
-
-      if (outcome.outcome === 'confirmed') {
-        msgApi.success(`驱动器 ${editDrive.serial} 策略变更任务已受理`);
-        setEditDrive(null);
-      } else {
-        setPolicyUnknownWarning(
-          `驱动器 ${editDrive.serial} 策略变更请求结果未知（${formatApiError(outcome.error)}），已按原操作 ID（${operation}）保存为待核对意图。请前往「管理任务」页核对状态或按原 ID 重试。`,
+  const openDriveDetail = useCallback(
+    async (row: DriveRow) => {
+      const reqId = ++detailReqIdRef.current;
+      setDetailDrive(row);
+      setDetailError(null);
+      setDetailLoading(true);
+      try {
+        const res = await getDrive(
+          row.library_serial,
+          row._namespace,
+          row.serial,
+          selectedLogicalLibrary,
         );
-        setEditDrive(null);
+        if (detailReqIdRef.current !== reqId) {
+          return;
+        }
+        if (res.item) {
+          const fallbackObservedAt = res.inventory_observation?.observed_at ?? row.observed_at;
+          const normalized = normalizeDriveItem(res.item, row.library_serial, fallbackObservedAt);
+          setDetailDrive({
+            ...normalized,
+            logical_library_id: normalized.logical_library_id ?? row.logical_library_id,
+            logical_library_name: normalized.logical_library_name ?? row.logical_library_name,
+            _libraryName: row._libraryName,
+            _namespace: row._namespace,
+          });
+        }
+      } catch (err) {
+        if (detailReqIdRef.current !== reqId) {
+          return;
+        }
+        setDetailError(formatUserFacingError(err));
+      } finally {
+        if (detailReqIdRef.current === reqId) {
+          setDetailLoading(false);
+        }
       }
-    } catch (err) {
-      setEditError(formatApiError(err));
-    } finally {
-      setEditSubmitting(false);
-    }
-  }, [
-    editDrive,
-    selectedLibrary,
-    namespace,
-    epoch,
-    editRoles,
-    editRevision,
-    editEnabled,
-    submitManagedMutation,
-    msgApi,
-  ]);
+    },
+    [selectedLogicalLibrary],
+  );
 
-  const statusOptions = useMemo(() => {
-    const base = ['ready', 'idle', 'recovering', 'unavailable'];
-    const observed = drives
-      .map((d) => d.state)
-      .filter((s): s is string => typeof s === 'string' && s.length > 0);
-    const unique = Array.from(new Set([...base, ...observed]));
-    return [
-      { value: 'all', label: '全部状态' },
-      ...unique.map((state) => ({
-        value: state,
-        label: getDriveStateMeta(state).label,
-      })),
-    ];
-  }, [drives]);
+  const handleJumpToTape = useCallback(
+    (librarySerial: string, barcode: string) => {
+      navigateWithScope(`/tapes?barcode=${encodeURIComponent(barcode)}`, {
+        librarySerial,
+      });
+    },
+    [navigateWithScope],
+  );
+
+  const handleJumpToLibraryHandoff = useCallback(
+    (librarySerial: string) => {
+      navigateWithScope('/libraries', { librarySerial });
+    },
+    [navigateWithScope],
+  );
 
   const filteredDrives = useMemo(() => {
-    const activeLL = selectedLogicalLibrary
-      ? logicalLibraries.find((ll) => ll.id === selectedLogicalLibrary)
-      : undefined;
-    const allowedSerials = activeLL ? new Set(activeLL.drives) : null;
-    const keyword = serialSearch.trim().toLowerCase();
-
+    const q = serialSearch.trim().toLowerCase();
     return drives.filter((drive) => {
-      if (allowedSerials && !allowedSerials.has(drive.serial)) {
+      if (mountStatusFilter !== 'all' && drive.mount_state !== mountStatusFilter) {
         return false;
       }
-      if (statusFilter !== 'all' && drive.state !== statusFilter) {
-        return false;
+      if (serviceStatusFilter !== 'all') {
+        if (serviceStatusFilter === 'handoff') {
+          if (!drive.handoff_phase) {
+            return false;
+          }
+        } else if (drive.service_state !== serviceStatusFilter) {
+          return false;
+        }
       }
-      if (keyword && !drive.serial.toLowerCase().includes(keyword)) {
-        return false;
+      if (q) {
+        const matchesSerial = drive.serial.toLowerCase().includes(q);
+        const matchesBarcode = drive.barcode?.toLowerCase().includes(q) ?? false;
+        const matchesLib =
+          drive.library_serial.toLowerCase().includes(q) ||
+          drive._libraryName.toLowerCase().includes(q);
+        if (!matchesSerial && !matchesBarcode && !matchesLib) {
+          return false;
+        }
       }
       return true;
     });
-  }, [drives, logicalLibraries, selectedLogicalLibrary, statusFilter, serialSearch]);
+  }, [drives, mountStatusFilter, serviceStatusFilter, serialSearch]);
 
-  const driveColumns: ColumnsType<DriveItem> = useMemo(
-    () => [
-      {
-        title: '驱动器序列号',
-        dataIndex: 'serial',
-        key: 'serial',
-        render: (serial: string) => <MonoText copyable>{serial}</MonoText>,
-      },
-      {
-        title: '状态',
-        dataIndex: 'state',
-        key: 'state',
-        width: 160,
-        render: (state: string | undefined) => {
-          const meta = getDriveStateMeta(state);
-          return <StatusPill tone={meta.tone}>{meta.label}</StatusPill>;
-        },
-      },
-      {
-        title: '在载磁带 / Volume',
-        key: 'loaded',
-        render: (_: unknown, record: DriveItem) => {
-          const display = extractLoadedDisplay(record);
-          return <MonoText copyable={Boolean(display)}>{display}</MonoText>;
-        },
-      },
-      {
-        title: '所属节点',
-        dataIndex: 'owner',
-        key: 'owner',
-        width: 120,
-        render: (owner: number | null | undefined) =>
-          owner !== null && owner !== undefined ? `节点 ${owner}` : '-',
-      },
-      {
-        title: '启用状态',
-        key: 'enabled',
-        width: 130,
-        render: (_: unknown, record: DriveItem) => {
-          const policy = policyMap[record.serial] ?? record.policy;
-          if (!policy) {
-            const errMsg = policyErrorMap[record.serial];
-            if (errMsg) {
-              return (
-                <Tooltip title={errMsg}>
-                  <StatusPill tone="warning">策略读取失败</StatusPill>
-                </Tooltip>
-              );
-            }
-            return <StatusPill tone="neutral">-</StatusPill>;
-          }
-          return policy.enabled ? (
-            <StatusPill tone="ok">已启用</StatusPill>
-          ) : (
-            <StatusPill tone="error">已禁用</StatusPill>
-          );
-        },
-      },
-      {
-        title: '角色策略',
-        key: 'role',
-        width: 160,
-        render: (_: unknown, record: DriveItem) => {
-          const policy = policyMap[record.serial] ?? record.policy;
-          if (!policy) {
-            const errMsg = policyErrorMap[record.serial];
-            if (errMsg) {
-              return (
-                <Tooltip title={errMsg}>
-                  <Typography.Text type="warning">策略读取失败</Typography.Text>
-                </Tooltip>
-              );
-            }
-            return '-';
-          }
-          return (
-            <Space size={6}>
-              <MonoText>{policy.role}</MonoText>
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                ({describeRole(policy.role)})
-              </Typography.Text>
-            </Space>
-          );
-        },
-      },
-      {
-        title: '操作',
-        key: 'actions',
-        width: 160,
-        render: (_: unknown, record: DriveItem) => (
-          <Space size={4}>
-            <Button type="link" size="small" onClick={() => void openDriveDetail(record)}>
-              详情
-            </Button>
-            <Button
-              type="link"
-              size="small"
-              disabled={isReadOnly}
-              onClick={() => void openPolicyEdit(record)}
-            >
-              编辑策略
-            </Button>
-          </Space>
-        ),
-      },
-    ],
-    [policyMap, policyErrorMap, isReadOnly, openDriveDetail, openPolicyEdit],
-  );
-
-  const drivesTabContent = (
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      <div
-        style={{
-          display: 'flex',
-          flexWrap: 'wrap',
-          gap: 12,
-          alignItems: 'center',
-          justifyContent: 'space-between',
-        }}
-      >
-        <Space wrap size={12}>
-          <Select
-            aria-label="逻辑带库筛选"
-            allowClear
-            placeholder="全部逻辑带库"
-            style={{ width: 220 }}
-            value={selectedLogicalLibrary}
-            onChange={(val) => setSelectedLogicalLibrary(val)}
-            options={logicalLibraries.map((ll) => ({
-              value: ll.id,
-              label: ll.name,
-            }))}
-          />
-          <Select
-            aria-label="驱动器状态筛选"
-            style={{ width: 180 }}
-            value={statusFilter}
-            onChange={(val) => setStatusFilter(val)}
-            options={statusOptions}
-          />
-          <Input
-            allowClear
-            placeholder="按驱动器序列号搜索"
-            style={{ width: 220 }}
-            value={serialSearch}
-            onChange={(e) => setSerialSearch(e.target.value)}
-          />
+  const renderMountState = (state: DriveMountState) => {
+    const meta = MOUNT_STATE_META[state];
+    return (
+      <StatusPill tone={meta.tone}>
+        <Space size={4}>
+          {meta.icon}
+          <span>{meta.label}</span>
         </Space>
+      </StatusPill>
+    );
+  };
+
+  const renderServiceState = (record: DriveRow) => {
+    if (record.handoff_phase) {
+      const handoff = getHandoffMeta(record.handoff_phase);
+      return (
+        <Space size={6} wrap>
+          <StatusPill tone={handoff.tone}>
+            <Space size={4}>
+              <SwapOutlined />
+              <span>{handoff.label}</span>
+            </Space>
+          </StatusPill>
+          <Button
+            type="link"
+            size="small"
+            style={{ padding: 0, height: 'auto' }}
+            onClick={() => handleJumpToLibraryHandoff(record.library_serial)}
+          >
+            查看交还
+          </Button>
+        </Space>
+      );
+    }
+    const meta = SERVICE_STATE_META[record.service_state];
+    return (
+      <StatusPill tone={meta.tone}>
+        <Space size={4}>
+          {meta.icon}
+          <span>{meta.label}</span>
+        </Space>
+      </StatusPill>
+    );
+  };
+
+  const columns: ColumnsType<DriveRow> = [
+    {
+      title: '序列号',
+      dataIndex: 'serial',
+      key: 'serial',
+      render: (serial: string, record) => (
         <Button
-          icon={<ReloadOutlined />}
-          onClick={() => void fetchDrivesData()}
-          loading={drivesLoading}
+          type="link"
+          style={{ padding: 0, fontWeight: 500 }}
+          onClick={() => {
+            void openDriveDetail(record);
+          }}
         >
-          刷新
+          <MonoText>{serial}</MonoText>
         </Button>
-      </div>
+      ),
+    },
+    {
+      title: '物理库',
+      key: 'library_serial',
+      render: (_, record) => (
+        <Space size={4} wrap>
+          <span>{record._libraryName}</span>
+          {record._libraryName !== record.library_serial && (
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              (<MonoText>{record.library_serial}</MonoText>)
+            </Typography.Text>
+          )}
+        </Space>
+      ),
+    },
+    {
+      title: '逻辑库',
+      key: 'logical_library',
+      render: (_, record) =>
+        record.logical_library_name ? (
+          <span>{record.logical_library_name}</span>
+        ) : (
+          <Typography.Text type="secondary">—</Typography.Text>
+        ),
+    },
+    {
+      title: '库内地址',
+      dataIndex: 'address',
+      key: 'address',
+      width: 100,
+      render: (address: number | null) =>
+        address !== null ? (
+          <MonoText>{String(address)}</MonoText>
+        ) : (
+          <Typography.Text type="secondary">—</Typography.Text>
+        ),
+    },
+    {
+      title: '装载状态',
+      dataIndex: 'mount_state',
+      key: 'mount_state',
+      width: 110,
+      render: (state: DriveMountState) => renderMountState(state),
+    },
+    {
+      title: '磁带条码',
+      dataIndex: 'barcode',
+      key: 'barcode',
+      render: (barcode: string | null, record) =>
+        barcode ? (
+          <Button
+            type="link"
+            size="small"
+            style={{ padding: 0, height: 'auto' }}
+            onClick={() => handleJumpToTape(record.library_serial, barcode)}
+          >
+            <MonoText>{barcode}</MonoText>
+          </Button>
+        ) : (
+          <Typography.Text type="secondary">—</Typography.Text>
+        ),
+    },
+    {
+      title: '服务状态',
+      key: 'service_state',
+      render: (_, record) => renderServiceState(record),
+    },
+    {
+      title: '观测时间',
+      dataIndex: 'observed_at',
+      key: 'observed_at',
+      render: (observedAt: string | null) => (
+        <MonoText>{formatDisplayTime(observedAt)}</MonoText>
+      ),
+    },
+    {
+      title: '操作',
+      key: 'actions',
+      width: 90,
+      render: (_, record) => (
+        <Button
+          size="small"
+          type="link"
+          onClick={() => {
+            void openDriveDetail(record);
+          }}
+        >
+          详情
+        </Button>
+      ),
+    },
+  ];
 
-      {drivesError && (
-        <Alert type="error" showIcon message="加载驱动器列表失败" description={drivesError} />
-      )}
-
-      {policyUnknownWarning && (
-        <Alert
-          type="warning"
-          showIcon
-          closable
-          onClose={() => setPolicyUnknownWarning(null)}
-          message="驱动器策略提交结果未知"
-          description={policyUnknownWarning}
-        />
-      )}
-
-      {Object.keys(policyErrorMap).length > 0 && (
-        <Alert
-          type="warning"
-          showIcon
-          message="部分驱动器策略读取失败"
-          description={`以下驱动器未能获取策略配置：${Object.keys(policyErrorMap).join('、')}，请稍后刷新或进入详情核对。`}
-        />
-      )}
-
-      <div className="tv-table-card">
-        <Table<DriveItem>
-          rowKey="serial"
-          columns={driveColumns}
-          dataSource={filteredDrives}
-          loading={drivesLoading || contextLoading}
-          pagination={false}
-          size="middle"
-          locale={{ emptyText: '当前筛选条件下暂无驱动器' }}
-        />
-      </div>
-    </Space>
-  );
-
-  const effectiveDetailPolicy = detailPolicy ?? detailDrive?.policy ?? null;
+  const headerInventoryState =
+    !isAllLibraries && selectedLibrarySerial ? activeLibrary?.inventory_state ?? null : null;
+  const headerInventoryCollectedAt =
+    !isAllLibraries && selectedLibrarySerial
+      ? activeLibrary?.inventory_collected_at ??
+        activeLibrary?.inventory_observation?.observed_at ??
+        null
+      : null;
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      {msgContextHolder}
+      <PageHeaderBar
+        title="驱动器"
+        breadcrumbs={[{ title: '带库管理' }, { title: '驱动器' }]}
+        subtitle="查看驱动器所在位置、磁带装载状态与服务状态（当前页面仅提供只读查看）。"
+        inventoryCollectedAt={headerInventoryCollectedAt}
+        inventoryState={headerInventoryState}
+        pageRefreshedAt={pageRefreshedAt}
+        refreshing={drivesLoading}
+        onRefresh={() => {
+          void fetchDrivesData();
+        }}
+      />
+
+      {isAllLibraries && failedLibraries.length > 0 && loadedLibraryCount > 0 && (
+        <Alert
+          type="warning"
+          showIcon
+          message={`已获取 ${loadedLibraryCount}/${libraries.length} 座带库，统计仅含已加载的带库`}
+          description={`加载失败的物理带库：${failedLibraries.join('、')}`}
+          action={
+            <Button
+              size="small"
+              onClick={() => {
+                void fetchDrivesData();
+              }}
+            >
+              重新加载
+            </Button>
+          }
+        />
+      )}
+
+      {drivesError && (
+        <Alert
+          type="error"
+          showIcon
+          message="驱动器列表加载失败"
+          description={drivesError}
+          closable
+          onClose={() => setDrivesError(null)}
+        />
+      )}
+
       <Card
         style={{ borderColor: '#e0e7ef', borderRadius: 6 }}
-        title="驱动器管理"
+        title="驱动器列表"
         extra={
-          <Typography.Text type="secondary">
-            物理带库：<MonoText>{selectedLibrary ?? '-'}</MonoText>
-          </Typography.Text>
+          <Space wrap>
+            <Input
+              allowClear
+              prefix={<SearchOutlined />}
+              placeholder="搜索驱动器序列号或磁带条码"
+              value={serialSearch}
+              onChange={(e) => setSerialSearch(e.target.value)}
+              style={{ width: 220 }}
+            />
+            {!isAllLibraries && logicalLibraries.length > 0 && (
+              <Select
+                allowClear
+                placeholder="筛选逻辑带库"
+                value={selectedLogicalLibrary}
+                onChange={(val) => setSelectedLogicalLibrary(val)}
+                style={{ width: 160 }}
+                options={logicalLibraries.map((ll) => ({
+                  value: ll.id,
+                  label: ll.name,
+                }))}
+              />
+            )}
+            <Select
+              value={mountStatusFilter}
+              onChange={(val) => setMountStatusFilter(val)}
+              style={{ width: 140 }}
+              options={[
+                { value: 'all', label: '全部装载状态' },
+                { value: 'loaded', label: '已装带' },
+                { value: 'empty', label: '空闲' },
+                { value: 'unknown', label: '未知' },
+              ]}
+            />
+            <Select
+              value={serviceStatusFilter}
+              onChange={(val) => setServiceStatusFilter(val)}
+              style={{ width: 140 }}
+              options={[
+                { value: 'all', label: '全部服务状态' },
+                { value: 'ready', label: '就绪' },
+                { value: 'idle', label: '空闲' },
+                { value: 'recovering', label: '恢复中' },
+                { value: 'unavailable', label: '不可用' },
+                { value: 'handoff', label: '整库交还中' },
+                { value: 'unknown', label: '未知' },
+              ]}
+            />
+          </Space>
         }
       >
-        {drivesTabContent}
+        <Table<DriveRow>
+          rowKey={(row) => `${row.library_serial}:${row.serial}`}
+          columns={columns}
+          dataSource={filteredDrives}
+          loading={drivesLoading || contextLoading}
+          pagination={{ pageSize: 20, showSizeChanger: false }}
+          locale={{ emptyText: '暂无驱动器记录' }}
+        />
       </Card>
 
-      {/* Drive Detail Drawer */}
+      {/* Read-Only Drive Detail Drawer (NO node/owner/authority/policy edit) */}
       <Drawer
         title={detailDrive ? `驱动器详情 · ${detailDrive.serial}` : '驱动器详情'}
         open={Boolean(detailDrive)}
-        onClose={() => setDetailDrive(null)}
-        width={520}
-        extra={
-          detailDrive && (
-            <Button
-              type="primary"
-              size="small"
-              disabled={isReadOnly}
-              onClick={() => {
-                const target = detailDrive;
-                setDetailDrive(null);
-                void openPolicyEdit(target);
-              }}
-            >
-              编辑策略
-            </Button>
-          )
-        }
+        destroyOnHidden
+        onClose={() => {
+          setDetailDrive(null);
+          setDetailError(null);
+        }}
+        width={560}
       >
         {detailDrive && (
           <Spin spinning={detailLoading}>
             <Space direction="vertical" size={16} style={{ width: '100%' }}>
               {detailError && (
-                <Alert type="warning" showIcon message="部分详情刷新失败" description={detailError} />
+                <Alert
+                  type="error"
+                  showIcon
+                  message="加载驱动器详情失败"
+                  description={detailError}
+                />
               )}
 
-              <Descriptions title="实时状态" bordered size="small" column={1}>
-                <Descriptions.Item label="物理带库">
-                  <MonoText>{selectedLibrary}</MonoText>
-                </Descriptions.Item>
-                <Descriptions.Item label="驱动器序列号">
-                  <MonoText copyable>{detailDrive.serial}</MonoText>
-                </Descriptions.Item>
-                <Descriptions.Item label="状态">
-                  <StatusPill tone={getDriveStateMeta(detailDrive.state).tone}>
-                    {getDriveStateMeta(detailDrive.state).label}
-                  </StatusPill>
-                </Descriptions.Item>
-                <Descriptions.Item label="在载磁带条码">
-                  <MonoText copyable={Boolean(extractLoadedBarcode(detailDrive))}>
-                    {extractLoadedBarcode(detailDrive)}
-                  </MonoText>
-                </Descriptions.Item>
-                <Descriptions.Item label="在载磁带 Volume UUID">
-                  <MonoText copyable={Boolean(detailDrive.volume)}>{detailDrive.volume}</MonoText>
-                </Descriptions.Item>
-                <Descriptions.Item label="所属节点">
-                  {detailDrive.owner !== null && detailDrive.owner !== undefined
-                    ? `节点 ${detailDrive.owner}`
-                    : '-'}
-                </Descriptions.Item>
-                <Descriptions.Item label="Owner Epoch">
-                  {detailDrive.owner_epoch !== null && detailDrive.owner_epoch !== undefined
-                    ? String(detailDrive.owner_epoch)
-                    : '-'}
-                </Descriptions.Item>
-                {detailDrive.operation && (
-                  <Descriptions.Item label="带库交还操作 ID">
-                    <MonoText copyable>{detailDrive.operation}</MonoText>
-                  </Descriptions.Item>
-                )}
-                {detailDrive.recall && (
-                  <Descriptions.Item label="活跃回迁任务">
-                    <Space direction="vertical" size={2}>
-                      <MonoText copyable>{detailDrive.recall.operation}</MonoText>
-                      <Typography.Text type="secondary">
-                        状态：{detailDrive.recall.state} / Volume：{detailDrive.recall.volume}
-                      </Typography.Text>
-                    </Space>
-                  </Descriptions.Item>
-                )}
-              </Descriptions>
-
-              {effectiveDetailPolicy ? (
-                <Descriptions title="驱动器策略" bordered size="small" column={1}>
-                  <Descriptions.Item label="启用状态">
-                    {effectiveDetailPolicy.enabled ? (
-                      <StatusPill tone="ok">已启用</StatusPill>
-                    ) : (
-                      <StatusPill tone="error">已禁用</StatusPill>
-                    )}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="角色">
-                    <Space size={8}>
-                      <MonoText>{effectiveDetailPolicy.role}</MonoText>
-                      <Typography.Text type="secondary">
-                        ({describeRole(effectiveDetailPolicy.role)})
-                      </Typography.Text>
-                    </Space>
-                  </Descriptions.Item>
-                  <Descriptions.Item label="修订版本">
-                    <MonoText>{String(effectiveDetailPolicy.revision)}</MonoText>
-                  </Descriptions.Item>
-                </Descriptions>
-              ) : (
+              {detailDrive.handoff_phase && (
                 <Alert
                   type="warning"
                   showIcon
-                  message="策略读取失败"
-                  description={detailPolicyError || '未能获取当前驱动器策略'}
+                  message={`当前处于整库交还阶段：${getHandoffMeta(detailDrive.handoff_phase).label}`}
+                  description="整库交还期间请前往物理带库页面查看交还进度与相关回执。"
+                  action={
+                    <Button
+                      size="small"
+                      type="primary"
+                      ghost
+                      onClick={() => handleJumpToLibraryHandoff(detailDrive.library_serial)}
+                    >
+                      查看交还
+                    </Button>
+                  }
                 />
               )}
-            </Space>
-          </Spin>
-        )}
-      </Drawer>
 
-      {/* Drive Policy Edit Drawer */}
-      <Drawer
-        title={editDrive ? `编辑驱动器策略 · ${editDrive.serial}` : '编辑驱动器策略'}
-        open={Boolean(editDrive)}
-        destroyOnHidden
-        onClose={() => {
-          if (!editSubmitting) {
-            setEditDrive(null);
-          }
-        }}
-        width={480}
-        footer={
-          <Space style={{ display: 'flex', justifyContent: 'flex-end' }}>
-            <Button onClick={() => setEditDrive(null)} disabled={editSubmitting}>
-              取消
-            </Button>
-            <Button
-              type="primary"
-              onClick={() => void handlePolicySubmit()}
-              loading={editSubmitting}
-              disabled={isReadOnly || editPolicyLoading || editRoles.length === 0}
-            >
-              提交策略变更
-            </Button>
-          </Space>
-        }
-      >
-        {editDrive && (
-          <Spin spinning={editPolicyLoading}>
-            <Space direction="vertical" size={16} style={{ width: '100%' }}>
-              {editError && (
-                <Alert type="error" showIcon message="策略提交失败" description={editError} />
-              )}
-
-              <Descriptions bordered size="small" column={1}>
-                <Descriptions.Item label="物理带库">
-                  <MonoText>{selectedLibrary}</MonoText>
-                </Descriptions.Item>
+              <Descriptions title="基本信息" bordered size="small" column={1}>
                 <Descriptions.Item label="驱动器序列号">
-                  <MonoText>{editDrive.serial}</MonoText>
+                  <MonoText copyable>{detailDrive.serial}</MonoText>
                 </Descriptions.Item>
-                <Descriptions.Item label="当前策略修订版本">
-                  <MonoText>{String(editRevision)}</MonoText>
+                <Descriptions.Item label="所属物理带库">
+                  <Space size={6}>
+                    <span>{detailDrive._libraryName}</span>
+                    {detailDrive._libraryName !== detailDrive.library_serial && (
+                      <MonoText>({detailDrive.library_serial})</MonoText>
+                    )}
+                  </Space>
                 </Descriptions.Item>
-                <Descriptions.Item label="管理代次 (Epoch)">
-                  <MonoText>{epoch !== null ? String(epoch) : '-'}</MonoText>
+                <Descriptions.Item label="所属逻辑带库">
+                  {detailDrive.logical_library_name ?? '—'}
+                </Descriptions.Item>
+                <Descriptions.Item label="库内地址">
+                  {detailDrive.address !== null ? (
+                    <MonoText>{String(detailDrive.address)}</MonoText>
+                  ) : (
+                    '—'
+                  )}
+                </Descriptions.Item>
+                <Descriptions.Item label="装载状态">
+                  {renderMountState(detailDrive.mount_state)}
+                </Descriptions.Item>
+                <Descriptions.Item label="磁带条码">
+                  {detailDrive.barcode ? (
+                    <Button
+                      type="link"
+                      size="small"
+                      style={{ padding: 0, height: 'auto' }}
+                      onClick={() =>
+                        handleJumpToTape(detailDrive.library_serial, detailDrive.barcode!)
+                      }
+                    >
+                      <MonoText>{detailDrive.barcode}</MonoText>
+                    </Button>
+                  ) : (
+                    '—'
+                  )}
+                </Descriptions.Item>
+                <Descriptions.Item label="服务状态">
+                  {renderServiceState(detailDrive)}
+                </Descriptions.Item>
+                {detailDrive.handoff_phase && (
+                  <Descriptions.Item label="交还阶段">
+                    <StatusPill tone={getHandoffMeta(detailDrive.handoff_phase).tone}>
+                      {getHandoffMeta(detailDrive.handoff_phase).label}
+                    </StatusPill>
+                  </Descriptions.Item>
+                )}
+                <Descriptions.Item label="观测时间">
+                  <MonoText>{formatDisplayTime(detailDrive.observed_at)}</MonoText>
                 </Descriptions.Item>
               </Descriptions>
 
               <div>
-                <Typography.Text strong style={{ display: 'block', marginBottom: 8 }}>
-                  启用状态 (enabled)
-                </Typography.Text>
-                <Space>
-                  <Switch
-                    checked={editEnabled}
-                    onChange={(checked) => setEditEnabled(checked)}
-                    disabled={editSubmitting}
-                  />
-                  <Typography.Text type="secondary">
-                    {editEnabled ? '已启用（参与调度）' : '已禁用（停止新任务调度）'}
-                  </Typography.Text>
-                </Space>
-              </div>
-
-              <div>
-                <Typography.Text strong style={{ display: 'block', marginBottom: 8 }}>
-                  驱动器角色 (role)
-                </Typography.Text>
-                <Checkbox.Group
-                  options={ROLE_OPTIONS}
-                  value={editRoles}
-                  onChange={(vals) => setEditRoles(vals as DriveRoleFlag[])}
-                  disabled={editSubmitting}
-                />
-                {editRoles.length === 0 && (
-                  <Typography.Text type="danger" style={{ display: 'block', marginTop: 6 }}>
-                    须至少选择一个角色（m / r / g）
-                  </Typography.Text>
+                <Typography.Title level={5} style={{ marginTop: 0, marginBottom: 8 }}>
+                  已确认的关联操作
+                </Typography.Title>
+                {detailDrive.related_operations.length === 0 ? (
+                  <Typography.Text type="secondary">暂无已确认的关联操作</Typography.Text>
+                ) : (
+                  <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                    {detailDrive.related_operations.map((op) => (
+                      <Descriptions key={op.operation} bordered size="small" column={1}>
+                        <Descriptions.Item label="操作编号">
+                          <MonoText copyable>{op.operation}</MonoText>
+                        </Descriptions.Item>
+                        {op.kind && (
+                          <Descriptions.Item label="操作类型">{op.kind}</Descriptions.Item>
+                        )}
+                        {op.state && (
+                          <Descriptions.Item label="当前状态">{op.state}</Descriptions.Item>
+                        )}
+                        {op.volume && (
+                          <Descriptions.Item label="关联磁带">
+                            <MonoText>{op.volume}</MonoText>
+                          </Descriptions.Item>
+                        )}
+                      </Descriptions>
+                    ))}
+                  </Space>
                 )}
               </div>
             </Space>

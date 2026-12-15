@@ -1,12 +1,19 @@
 import { ApiError } from '../http';
 import {
   buildRescanRequest,
+  computeSharedIeSummary,
+  extractRobotMedia,
+  extractSharedIeSlots,
+  extractStorageSlots,
   getLibraryDetail,
+  getLibraryDisplayName,
   getLibraryHandoff,
   handoffPath,
   isHandoffInProgress,
+  isSlotLayoutComplete,
   rescanLibrary,
   rescanLibraryPath,
+  resolveInventoryState,
   submitLibraryHandoff,
 } from '../librariesApi';
 
@@ -241,5 +248,84 @@ describe('librariesApi', () => {
       expect((err as ApiError).status).toBe(405);
       expect((err as ApiError).error).toBe('带库交还与加载需要逐驱动器 FDB writer');
     }
+  });
+
+  it('resolves display name fallback, inventory_state (AC03), slot layout completeness (AC04), and deduplicated shared I/E (AC13)', () => {
+    expect(getLibraryDisplayName({ library_serial: 'LIB01' })).toBe('LIB01');
+    expect(getLibraryDisplayName({ library_serial: 'LIB01', name: '库 A' })).toBe('库 A');
+
+    // AC03: uncollected vs current empty
+    expect(resolveInventoryState({ inventory_state: 'uncollected' })).toBe('uncollected');
+    expect(
+      resolveInventoryState({
+        inventory_state: 'current',
+        inventory_collected_at: '2026-12-15T10:00:00Z',
+        num_of_volumes: 0,
+      }),
+    ).toBe('current');
+
+    // AC04: missing full layout never fabricates slots
+    const partialSlots = extractStorageSlots({
+      num_of_slots: 10,
+      layout_complete: false,
+      storage_slots: [{ address: 1001, status: 'data', barcode: 'AA001L8' }],
+    });
+    expect(partialSlots).toHaveLength(1);
+    expect(isSlotLayoutComplete({ num_of_slots: 10, layout_complete: false }, partialSlots)).toBe(
+      false,
+    );
+
+    const completeSlots = extractStorageSlots({
+      num_of_slots: 2,
+      layout_complete: true,
+      storage_slots: [
+        { address: 1001, status: 'empty' },
+        { address: 1002, status: 'reserved', reserved: true },
+      ],
+    });
+    expect(completeSlots).toHaveLength(2);
+    expect(completeSlots?.[1].status).toBe('reserved');
+    expect(isSlotLayoutComplete({ num_of_slots: 2, layout_complete: true }, completeSlots)).toBe(
+      true,
+    );
+
+    // Robot media extraction
+    const robot = extractRobotMedia({
+      robot_media: [{ address: 1, barcode: 'AA009L8', status: 'data' }],
+    });
+    expect(robot).toEqual([{ address: 1, barcode: 'AA009L8', status: 'data' }]);
+
+    // AC13: shared I/E deduplicated per physical library and uncollected returns collected=false
+    expect(
+      extractSharedIeSlots({
+        inventory_state: 'uncollected',
+        shared_ie_slots: [{ address: 16, status: 'empty' }],
+      }),
+    ).toBeNull();
+
+    const deduped = computeSharedIeSummary([
+      {
+        library_serial: 'LIB-A',
+        inventory_state: 'current',
+        shared_ie_slots: [
+          { address: 16, status: 'data', barcode: 'AA001L8' },
+          { address: 17, status: 'empty' },
+        ],
+      },
+      // Duplicate physical library entry must not double-count shared I/E
+      {
+        library_serial: 'LIB-A',
+        inventory_state: 'current',
+        shared_ie_slots: [
+          { address: 16, status: 'data', barcode: 'AA001L8' },
+          { address: 17, status: 'empty' },
+        ],
+      },
+    ]);
+    expect(deduped).toEqual({ collected: true, occupied: 1, total: 2 });
+
+    expect(
+      computeSharedIeSummary([{ library_serial: 'LIB-U', inventory_state: 'uncollected' }]),
+    ).toEqual({ collected: false, occupied: null, total: null });
   });
 });

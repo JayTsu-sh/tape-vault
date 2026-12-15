@@ -1,7 +1,7 @@
 import { defineConfig } from 'umi';
 
 export default defineConfig({
-  title: 'Tape Vault 磁带库管理控制台',
+  title: 'Tape Vault 磁带库管理平台',
   base: '/console/',
   publicPath: '/console/',
   history: {
@@ -10,13 +10,14 @@ export default defineConfig({
   hash: true,
   npmClient: 'npm',
   routes: [
-    { path: '/', redirect: '/resources' },
-    { path: '/resources', component: '@/pages/resources' },
+    { path: '/', redirect: '/overview' },
+    { path: '/resources', redirect: '/overview' },
+    { path: '/overview', component: '@/pages/overview' },
     { path: '/libraries', component: '@/pages/libraries' },
     { path: '/logical-libraries', component: '@/pages/logical-libraries' },
     { path: '/drives', component: '@/pages/drives' },
-    { path: '/pools', component: '@/pages/pools' },
     { path: '/tapes', component: '@/pages/tapes' },
+    { path: '/pools', component: '@/pages/pools' },
     { path: '/tasks', component: '@/pages/tasks' },
   ],
   proxy: {

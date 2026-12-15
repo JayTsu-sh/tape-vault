@@ -2,6 +2,7 @@ import {
   ApiError,
   apiRequest,
   formatApiError,
+  formatUserFacingError,
   isContextStaleError,
   isEpochChangedError,
   isNamespaceChangedError,
@@ -246,5 +247,33 @@ describe('http transport layer', () => {
       detail: expect.stringContaining('后端 ltfsd 服务不可达（HTTP 502 Bad Gateway）'),
       rawBody: nginxHtml,
     });
+  });
+
+  it('sanitizes internal topology jargon and raw HTML in formatUserFacingError (AC01)', () => {
+    const fdbErr = new ApiError({
+      status: 500,
+      error: 'fdb_unavailable',
+      detail: 'FDB Leader VIP owner_epoch=7 node 2 cluster raft lost',
+      rawBody: '',
+    });
+    const sanitized = formatUserFacingError(fdbErr);
+    expect(sanitized).not.toMatch(/fdb|raft|leader|vip|owner_epoch|node|cluster/i);
+    expect(sanitized).toBe('服务处理请求时发生异常，请稍后重试');
+
+    const htmlErr = new ApiError({
+      status: 502,
+      error: 'Bad Gateway',
+      detail: '<html><title>502 Bad Gateway</title></html>',
+      rawBody: '<html><title>502 Bad Gateway</title></html>',
+    });
+    expect(formatUserFacingError(htmlErr)).toBe('服务暂时不可用，请稍后刷新重试');
+
+    const domainErr = new ApiError({
+      status: 400,
+      error: 'invalid_request',
+      detail: '目标存储槽已被占用',
+      rawBody: '',
+    });
+    expect(formatUserFacingError(domainErr)).toBe('目标存储槽已被占用');
   });
 });

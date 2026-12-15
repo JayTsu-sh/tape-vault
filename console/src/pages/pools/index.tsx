@@ -3,34 +3,36 @@ import {
   Alert,
   Button,
   Card,
-  Checkbox,
   Descriptions,
-  Divider,
   Drawer,
-  Form,
   Input,
   InputNumber,
+  Modal,
+  Segmented,
   Select,
   Space,
   Switch,
   Table,
+  Tabs,
   Tag,
+  Tooltip,
   Typography,
   message,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { PlusOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
-import { DestructiveConfirmModal } from '@/components/DestructiveConfirmModal';
 import { MonoText } from '@/components/MonoText';
+import { PageHeaderBar } from '@/components/PageHeaderBar';
 import { StatusPill } from '@/components/StatusPill';
 import type { StatusPillTone } from '@/components/StatusPill';
-import { useLibraryContext } from '@/context/LibraryContext';
+import { ALL_LIBRARIES, useLibraryContext } from '@/context/LibraryContext';
 import { useTaskTracker } from '@/context/TaskTrackerContext';
-import { ApiError, formatApiError } from '@/services/http';
+import { ApiError, formatUserFacingError } from '@/services/http';
 import {
-  DEFAULT_POOL_POLICY,
   buildDeletePoolRequest,
   buildUpdatePoolRequest,
+  computePoolCapacityStats,
+  computePoolDiff,
   getPool,
   getPoolCreateStatus,
   isPoolCreateStatusResponse,
@@ -38,22 +40,30 @@ import {
   listLogicalLibraryOptions,
   listPoolTapesSummary,
   listPools,
-  previewCreatePool,
+  listPoolsAcrossLibraries,
+  loadPoolCreateReceipts,
+  savePoolCreateReceipt,
 } from '@/services/poolsApi';
 import type {
   CreatePoolPayload,
   CreatePoolResponse,
   LogicalLibraryOption,
-  PoolCreatePreviewResponse,
+  PoolCapacityStats,
   PoolCreatePreviewTape,
   PoolCreateStatus,
   PoolCreateStatusResponse,
+  PoolDiffItem,
   PoolPatch,
   PoolRecord,
   PoolTapeSummaryItem,
+  SavedPoolCreateReceipt,
 } from '@/services/poolsApi';
-import { generateOperationUuid } from '@/services/tasksApi';
+import { formatCapacityDisplay } from '@/services/tapesApi';
+import type { CapacityUnit } from '@/services/tapesApi';
 import type { ManagementTask } from '@/services/tasksApi';
+import { PoolCreateWizardDrawer } from './PoolCreateWizardDrawer';
+import { PoolDetailDrawer } from './PoolDetailDrawer';
+import { ReplicatedPoolsTab } from './ReplicatedPoolsTab';
 
 const PAGE_LIMIT = 100;
 const POOL_CREATE_POLL_INTERVAL_MS = 3000;
@@ -67,96 +77,52 @@ function isPermanentPollError(err: unknown): boolean {
   );
 }
 
-function formatMillis(ms: number | null | undefined): string {
-  if (!ms) {
-    return '-';
-  }
-  try {
-    return new Date(ms).toLocaleString('zh-CN', { hour12: false });
-  } catch {
-    return String(ms);
-  }
-}
-
-function parseBarcodes(raw: string): string[] {
-  const seen = new Set<string>();
-  const result: string[] = [];
-  raw
-    .split(/[\s,，;；]+/)
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0)
-    .forEach((barcode) => {
-      if (!seen.has(barcode)) {
-        seen.add(barcode);
-        result.push(barcode);
-      }
-    });
-  return result;
-}
-
 function getPoolCreateStatusMeta(status: PoolCreateStatus | string): {
   label: string;
   tone: StatusPillTone;
 } {
   switch (status) {
     case 'queued':
-      return { label: '建池排队中', tone: 'neutral' };
+      return { label: '排队中', tone: 'neutral' };
     case 'running':
-      return { label: '建池执行中', tone: 'warning' };
+      return { label: '执行中', tone: 'warning' };
     case 'succeeded':
-      return { label: '建池已完成', tone: 'ok' };
+      return { label: '已完成', tone: 'ok' };
     case 'blocked':
-      return { label: '建池受阻', tone: 'error' };
+      return { label: '受阻', tone: 'error' };
     case 'failed':
-      return { label: '建池失败', tone: 'error' };
+      return { label: '失败', tone: 'error' };
     case 'cancelled':
-      return { label: '建池已取消', tone: 'neutral' };
+      return { label: '已取消', tone: 'neutral' };
     default:
       return { label: status, tone: 'neutral' };
   }
 }
 
-function getTapeStatusTone(status?: string | null): StatusPillTone {
-  switch (status) {
-    case 'ok':
-    case 'eligible':
-    case 'succeeded':
-      return 'ok';
-    case 'warning':
-    case 'degraded':
-    case 'running':
-      return 'warning';
-    case 'error':
-    case 'blocked':
-    case 'failed':
-      return 'error';
-    default:
-      return 'neutral';
-  }
-}
-
-function extractTaskResultError(task: ManagementTask): string | null {
-  if (!task.result || typeof task.result !== 'object') {
-    return null;
-  }
-  const err = task.result.error;
-  const detail = task.result.detail;
-  if (typeof err === 'string' && typeof detail === 'string' && detail !== err) {
-    return `${err}：${detail}`;
-  }
-  if (typeof detail === 'string') {
-    return detail;
-  }
-  if (typeof err === 'string') {
-    return err;
-  }
-  return null;
+function getPoolKey(pool: Pick<PoolRecord, 'library_serial' | 'id'>): string {
+  return `${pool.library_serial}:${pool.id}`;
 }
 
 const PoolsPage: React.FC = () => {
-  const { selectedLibrary, namespace, epoch, isReadOnly } = useLibraryContext();
-  const { submitManagedMutation, subscribeTaskTerminal } = useTaskTracker();
+  const {
+    libraries,
+    selectedLibrary,
+    isAllLibraries,
+    selectedLibrarySerial,
+    activeLibrary,
+    namespace,
+    epoch,
+    contextsByLibrary,
+    isReadOnly,
+    selectLibrary,
+    getContextForLibrary,
+  } = useLibraryContext();
+  const { trackedTasks, activeTasks, submitManagedMutation, subscribeTaskTerminal } =
+    useTaskTracker();
   const [msgApi, msgContextHolder] = message.useMessage();
+
+  const [activeTab, setActiveTab] = useState<'standard' | 'replicated'>('standard');
+  const [unit, setUnit] = useState<CapacityUnit>('decimal');
 
   // Logical library options & active filter
   const [logicalLibraries, setLogicalLibraries] = useState<LogicalLibraryOption[]>([]);
@@ -164,14 +130,21 @@ const PoolsPage: React.FC = () => {
     undefined,
   );
 
-  // Pool list & cursor pagination
+  // Pool list & pagination
   const [pools, setPools] = useState<PoolRecord[]>([]);
+  const [statsByPoolKey, setStatsByPoolKey] = useState<Record<string, PoolCapacityStats>>({});
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [cursorStack, setCursorStack] = useState<(string | undefined)[]>([undefined]);
   const [searchText, setSearchText] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [partialFailureInfo, setPartialFailureInfo] = useState<{
+    loadedCount: number;
+    totalCount: number;
+    failedSerials: string[];
+  } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [pageRefreshedAt, setPageRefreshedAt] = useState<string | null>(null);
 
   // Detail drawer state
   const [detailOpen, setDetailOpen] = useState(false);
@@ -182,49 +155,30 @@ const PoolsPage: React.FC = () => {
   const [detailTapesLoading, setDetailTapesLoading] = useState(false);
   const [detailTapesError, setDetailTapesError] = useState<string | null>(null);
 
-  // Create pool drawer state
+  // Create wizard state
   const [createOpen, setCreateOpen] = useState(false);
-  const [createName, setCreateName] = useState('');
-  const [createFileLimit, setCreateFileLimit] = useState<number>(1000000);
-  const [createMediaRestriction, setCreateMediaRestriction] = useState<string>(
-    DEFAULT_POOL_POLICY.media_restriction,
-  );
-  const [createMountLimit, setCreateMountLimit] = useState<number>(
-    DEFAULT_POOL_POLICY.mount_limit,
-  );
-  const [createLowSpaceEnabled, setCreateLowSpaceEnabled] = useState<boolean>(
-    DEFAULT_POOL_POLICY.low_space_warning_enabled,
-  );
-  const [createLowSpaceThreshold, setCreateLowSpaceThreshold] = useState<number>(
-    DEFAULT_POOL_POLICY.low_space_warning_threshold,
-  );
-  const [createNoSpaceEnabled, setCreateNoSpaceEnabled] = useState<boolean>(
-    DEFAULT_POOL_POLICY.no_space_warning_enabled,
-  );
-  const [createTapesText, setCreateTapesText] = useState('');
-  const [createConfirmFormat, setCreateConfirmFormat] = useState(false);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewResult, setPreviewResult] = useState<PoolCreatePreviewResponse | null>(null);
-  const [previewError, setPreviewError] = useState<string | null>(null);
   const [createSubmitting, setCreateSubmitting] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
-  const [pendingFormatPayload, setPendingFormatPayload] = useState<CreatePoolPayload | null>(null);
 
-  // Active tape-backed pool creation tracker
+  // Active tape-backed pool creation tracker + session receipts (AC10)
   const [activeCreation, setActiveCreation] = useState<PoolCreateStatusResponse | null>(null);
   const [creationRefreshing, setCreationRefreshing] = useState(false);
   const [creationPollStopped, setCreationPollStopped] = useState(false);
   const [creationPollWarning, setCreationPollWarning] = useState<string | null>(null);
+  const [savedReceipts, setSavedReceipts] = useState<SavedPoolCreateReceipt[]>(() =>
+    loadPoolCreateReceipts(),
+  );
   const creationPollFailuresRef = useRef(0);
 
-  // Pool creation UUID lookup drawer state (US 28)
+  // Pool creation UUID lookup drawer
   const [lookupOpen, setLookupOpen] = useState(false);
+  const [lookupLibrarySerial, setLookupLibrarySerial] = useState<string>('');
   const [lookupUuid, setLookupUuid] = useState('');
   const [lookupLoading, setLookupLoading] = useState(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
   const [lookupResult, setLookupResult] = useState<PoolCreateStatusResponse | null>(null);
 
-  // Edit pool policy drawer state
+  // Edit pool policy drawer (with diff preview)
   const [editingPool, setEditingPool] = useState<PoolRecord | null>(null);
   const [editName, setEditName] = useState('');
   const [editFileLimit, setEditFileLimit] = useState<number>(1000000);
@@ -236,93 +190,289 @@ const PoolsPage: React.FC = () => {
   const [editSubmitting, setEditSubmitting] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
 
-  // Delete pool modal state
+  // Delete pool confirmation modal
   const [deletingPool, setDeletingPool] = useState<PoolRecord | null>(null);
   const [deleteSubmitting, setDeleteSubmitting] = useState(false);
 
   const currentCursor = cursorStack[cursorStack.length - 1];
   const fetchSeqRef = useRef(0);
+  const llSeqRef = useRef(0);
 
-  const loadPools = useCallback(
-    async (cursor?: string, llOverride?: string | null) => {
-      if (!selectedLibrary || !namespace) {
-        setPools([]);
-        setNextCursor(null);
+  const libraryNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    libraries.forEach((lib) => {
+      map.set(
+        lib.library_serial,
+        lib.name && lib.name !== lib.library_serial
+          ? `${lib.name} (${lib.library_serial})`
+          : lib.library_serial,
+      );
+    });
+    return map;
+  }, [libraries]);
+
+  const getLibraryDisplay = useCallback(
+    (serial?: string | null): string => {
+      if (!serial) {
+        return '—';
+      }
+      return libraryNameMap.get(serial) ?? serial;
+    },
+    [libraryNameMap],
+  );
+
+  const getNamespaceForLibrary = useCallback(
+    async (serial: string): Promise<string | null> => {
+      if (serial === selectedLibrarySerial && namespace) {
+        return namespace;
+      }
+      const cached = contextsByLibrary[serial]?.namespace;
+      if (cached) {
+        return cached;
+      }
+      const fromLib = libraries.find((l) => l.library_serial === serial)?.namespace;
+      if (fromLib) {
+        return fromLib;
+      }
+      const ctx = await getContextForLibrary(serial);
+      return ctx?.namespace ?? null;
+    },
+    [selectedLibrarySerial, namespace, contextsByLibrary, libraries, getContextForLibrary],
+  );
+
+  const getEpochForLibrary = useCallback(
+    async (serial: string): Promise<number | null> => {
+      if (serial === selectedLibrarySerial && epoch !== null) {
+        return epoch;
+      }
+      const cached = contextsByLibrary[serial]?.window?.accepting;
+      if (typeof cached === 'number') {
+        return cached;
+      }
+      const ctx = await getContextForLibrary(serial);
+      return ctx?.window?.accepting ?? null;
+    },
+    [selectedLibrarySerial, epoch, contextsByLibrary, getContextForLibrary],
+  );
+
+  const hydratePoolStats = useCallback(
+    async (poolList: PoolRecord[], seq: number, signal?: AbortSignal) => {
+      if (poolList.length === 0) {
+        setStatsByPoolKey({});
         return;
       }
-      const ll = llOverride === null ? undefined : (llOverride ?? selectedLogicalLibrary);
+      const settled = await Promise.allSettled(
+        poolList.map(async (pool) => {
+          const ns = await getNamespaceForLibrary(pool.library_serial);
+          if (!ns) {
+            return null;
+          }
+          const res = await listPoolTapesSummary(pool.library_serial, ns, pool.id, {
+            limit: 100,
+            signal,
+          });
+          return {
+            key: getPoolKey(pool),
+            stats: computePoolCapacityStats(res.items ?? []),
+          };
+        }),
+      );
+      if (signal?.aborted || fetchSeqRef.current !== seq) {
+        return;
+      }
+      const nextStats: Record<string, PoolCapacityStats> = {};
+      settled.forEach((res) => {
+        if (res.status === 'fulfilled' && res.value) {
+          nextStats[res.value.key] = res.value.stats;
+        }
+      });
+      setStatsByPoolKey(nextStats);
+    },
+    [getNamespaceForLibrary],
+  );
+
+  const loadPools = useCallback(
+    async (cursor?: string, llOverride?: string | null, signal?: AbortSignal) => {
       const seq = ++fetchSeqRef.current;
       setLoading(true);
       setError(null);
+      setPartialFailureInfo(null);
+
       try {
-        const res = await listPools(selectedLibrary, namespace, {
+        if (isAllLibraries) {
+          if (libraries.length === 0) {
+            if (!signal?.aborted && fetchSeqRef.current === seq) {
+              setPools([]);
+              setStatsByPoolKey({});
+              setNextCursor(null);
+              setPageRefreshedAt(new Date().toISOString());
+            }
+            return;
+          }
+
+          const failedContextSerials: string[] = [];
+          const targets: Array<{ library_serial: string; namespace: string }> = [];
+
+          const ctxResults = await Promise.allSettled(
+            libraries.map(async (lib) => {
+              const ns = await getNamespaceForLibrary(lib.library_serial);
+              if (!ns) {
+                throw new Error('无法获取物理带库上下文');
+              }
+              return { library_serial: lib.library_serial, namespace: ns };
+            }),
+          );
+
+          if (signal?.aborted || fetchSeqRef.current !== seq) {
+            return;
+          }
+
+          ctxResults.forEach((res, idx) => {
+            const serial = libraries[idx].library_serial;
+            if (res.status === 'fulfilled') {
+              targets.push(res.value);
+            } else {
+              failedContextSerials.push(serial);
+            }
+          });
+
+          if (targets.length === 0) {
+            if (!signal?.aborted && fetchSeqRef.current === seq) {
+              setPools([]);
+              setError('所有物理带库均加载失败，请稍后刷新重试');
+            }
+            return;
+          }
+
+          const crossResult = await listPoolsAcrossLibraries(targets, {
+            limit: PAGE_LIMIT,
+            signal,
+          });
+
+          if (signal?.aborted || fetchSeqRef.current !== seq) {
+            return;
+          }
+
+          const allFailed = [
+            ...failedContextSerials,
+            ...crossResult.failedLibraries.map((f) => f.library_serial),
+          ];
+          if (allFailed.length > 0) {
+            setPartialFailureInfo({
+              loadedCount: crossResult.loadedLibraries.length,
+              totalCount: libraries.length,
+              failedSerials: allFailed,
+            });
+          }
+
+          setPools(crossResult.items);
+          setNextCursor(null);
+          setPageRefreshedAt(new Date().toISOString());
+          void hydratePoolStats(crossResult.items, seq, signal);
+          return;
+        }
+
+        if (!selectedLibrarySerial || !namespace) {
+          if (!signal?.aborted && fetchSeqRef.current === seq) {
+            setPools([]);
+            setStatsByPoolKey({});
+            setNextCursor(null);
+          }
+          return;
+        }
+
+        const ll = llOverride === null ? undefined : (llOverride ?? selectedLogicalLibrary);
+        const res = await listPools(selectedLibrarySerial, namespace, {
           logicalLibrary: ll,
           after: cursor,
           limit: PAGE_LIMIT,
+          signal,
         });
-        if (seq !== fetchSeqRef.current) {
+
+        if (signal?.aborted || fetchSeqRef.current !== seq) {
           return;
         }
-        setPools(res.items ?? []);
+
+        const tagged = (res.items ?? []).map((p) => ({
+          ...p,
+          library_serial: p.library_serial || selectedLibrarySerial,
+          logical_library_id: p.logical_library_id ?? res.logical_library ?? ll ?? null,
+        }));
+        setPools(tagged);
         setNextCursor(res.next ?? null);
+        setPageRefreshedAt(new Date().toISOString());
+        void hydratePoolStats(tagged, seq, signal);
       } catch (err) {
-        if (seq !== fetchSeqRef.current) {
-          return;
+        if (!signal?.aborted && fetchSeqRef.current === seq) {
+          setError(formatUserFacingError(err));
         }
-        setError(formatApiError(err));
       } finally {
-        if (seq === fetchSeqRef.current) {
+        if (!signal?.aborted && fetchSeqRef.current === seq) {
           setLoading(false);
         }
       }
     },
-    [namespace, selectedLibrary, selectedLogicalLibrary],
+    [
+      isAllLibraries,
+      libraries,
+      getNamespaceForLibrary,
+      hydratePoolStats,
+      selectedLibrarySerial,
+      namespace,
+      selectedLogicalLibrary,
+    ],
   );
 
-  // Reset scope and pagination when physical library or namespace changes
+  // Reset scope and pagination when physical library changes (AC02)
   useEffect(() => {
+    fetchSeqRef.current += 1;
+    llSeqRef.current += 1;
     setSelectedLogicalLibrary(undefined);
+    setLogicalLibraries([]);
+    setPools([]);
+    setStatsByPoolKey({});
     setCursorStack([undefined]);
     setNextCursor(null);
     setSearchText('');
     setActionError(null);
+    setPartialFailureInfo(null);
     setDetailOpen(false);
     setDetailPool(null);
-    setActiveCreation(null);
-    setCreationPollStopped(false);
-    setCreationPollWarning(null);
-    creationPollFailuresRef.current = 0;
+  }, [selectedLibrary]);
 
-    if (!selectedLibrary || !namespace) {
+  // Load logical library options for concrete physical library
+  useEffect(() => {
+    if (!selectedLibrarySerial || !namespace) {
       setLogicalLibraries([]);
-      setPools([]);
-      return;
+      return undefined;
     }
-
-    let cancelled = false;
-    void listLogicalLibraryOptions(selectedLibrary, namespace)
+    const seq = ++llSeqRef.current;
+    const controller = new AbortController();
+    void listLogicalLibraryOptions(selectedLibrarySerial, namespace, controller.signal)
       .then((items) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted && llSeqRef.current === seq) {
           setLogicalLibraries(items);
         }
       })
       .catch(() => {
-        if (!cancelled) {
+        if (!controller.signal.aborted && llSeqRef.current === seq) {
           setLogicalLibraries([]);
         }
       });
+    return () => controller.abort();
+  }, [selectedLibrarySerial, namespace]);
 
-    void loadPools(undefined, null);
-
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedLibrary, namespace]);
+  // Fetch pools when scope/cursor changes
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadPools(currentCursor, selectedLogicalLibrary ?? null, controller.signal);
+    return () => controller.abort();
+  }, [loadPools, currentCursor, selectedLogicalLibrary]);
 
   // Subscribe to management task completions (pool policy edit / pool delete)
   useEffect(() => {
     return subscribeTaskTerminal((task) => {
-      if (task.library_serial !== selectedLibrary) {
+      if (!isAllLibraries && task.library_serial !== selectedLibrarySerial) {
         return;
       }
       const kind = task.request?.change?.kind;
@@ -332,18 +482,24 @@ const PoolsPage: React.FC = () => {
       if (task.status === 'succeeded') {
         void loadPools(currentCursor);
       } else if (task.status === 'failed' && kind === 'pool-delete') {
-        const reason = extractTaskResultError(task);
-        if (reason) {
-          setActionError(`删除存储池失败：${reason}`);
-        }
+        // Keep pool record in list on delete failure!
+        const detail =
+          task.result && typeof task.result === 'object' && typeof task.result.detail === 'string'
+            ? task.result.detail
+            : '请确认池内无归属磁带且无活动写入后重试';
+        setActionError(`删除磁带池失败（原记录已保留）：${detail}`);
       }
     });
-  }, [currentCursor, loadPools, selectedLibrary, subscribeTaskTerminal]);
+  }, [currentCursor, isAllLibraries, loadPools, selectedLibrarySerial, subscribeTaskTerminal]);
 
-  // Poll active tape-backed pool creation status with bounded retries & backoff
+  // Poll active tape-backed pool creation status by pool UUID
   const refreshCreationStatus = useCallback(
     async (silent = false): Promise<'ok' | 'stop' | 'retry'> => {
-      if (!activeCreation || !selectedLibrary || !namespace) {
+      if (!activeCreation) {
+        return 'stop';
+      }
+      const ns = await getNamespaceForLibrary(activeCreation.library_serial);
+      if (!ns) {
         return 'stop';
       }
       if (!silent) {
@@ -354,34 +510,44 @@ const PoolsPage: React.FC = () => {
       }
       try {
         const updated = await getPoolCreateStatus(
-          selectedLibrary,
-          namespace,
+          activeCreation.library_serial,
+          ns,
           activeCreation.id,
-          activeCreation.logical_library ?? selectedLogicalLibrary,
+          activeCreation.logical_library ?? undefined,
           { silent },
         );
         creationPollFailuresRef.current = 0;
         setCreationPollWarning(null);
         setActiveCreation(updated);
+        setSavedReceipts(
+          savePoolCreateReceipt({
+            id: updated.id,
+            name: updated.name,
+            library_serial: updated.library_serial,
+            logical_library: updated.logical_library,
+            status: updated.status,
+            created_at: new Date().toISOString(),
+          }),
+        );
         if (updated.status === 'succeeded') {
           void loadPools(currentCursor);
         }
         return isTerminalPoolCreateStatus(updated.status) ? 'stop' : 'ok';
       } catch (err) {
         if (!silent) {
-          msgApi.error(`查询建池状态失败：${formatApiError(err)}`);
+          msgApi.error(`查询建池进度失败：${formatUserFacingError(err)}`);
           return 'retry';
         }
         if (isPermanentPollError(err)) {
           setCreationPollStopped(true);
-          setCreationPollWarning(`建池进度轮询已停止（服务端返回不可恢复错误）：${formatApiError(err)}`);
+          setCreationPollWarning(`建池进度查询已停止：${formatUserFacingError(err)}`);
           return 'stop';
         }
         creationPollFailuresRef.current += 1;
         if (creationPollFailuresRef.current >= MAX_POOL_CREATE_POLL_FAILURES) {
           setCreationPollStopped(true);
           setCreationPollWarning(
-            `建池进度轮询连续失败 ${creationPollFailuresRef.current} 次，已暂停自动刷新（${formatApiError(err)}）。请稍后点击「刷新建池状态」手动核对。`,
+            `建池进度连续查询失败，已暂停自动刷新。请稍后按原建池 UUID（${activeCreation.id}）手动查询进度，切勿重复创建。`,
           );
           return 'stop';
         }
@@ -392,15 +558,7 @@ const PoolsPage: React.FC = () => {
         }
       }
     },
-    [
-      activeCreation,
-      currentCursor,
-      loadPools,
-      msgApi,
-      namespace,
-      selectedLibrary,
-      selectedLogicalLibrary,
-    ],
+    [activeCreation, currentCursor, getNamespaceForLibrary, loadPools, msgApi],
   );
 
   useEffect(() => {
@@ -442,23 +600,33 @@ const PoolsPage: React.FC = () => {
     };
   }, [activeCreation, creationPollStopped, refreshCreationStatus]);
 
-  const handleLookupPoolCreate = async () => {
-    if (!selectedLibrary || !namespace) {
-      setLookupError('请先选择有效的物理带库');
+  const handleLookupPoolCreate = async (overrideSerial?: string, overrideUuid?: string) => {
+    const targetSerial =
+      overrideSerial ||
+      lookupLibrarySerial ||
+      selectedLibrarySerial ||
+      (libraries.length === 1 ? libraries[0].library_serial : '');
+    const targetUuid = (overrideUuid ?? lookupUuid).trim();
+    if (!targetSerial) {
+      setLookupError('请先选择所属物理带库');
       return;
     }
-    const trimmed = lookupUuid.trim();
-    if (!trimmed) {
+    if (!targetUuid) {
       setLookupError('请输入建池 UUID');
       return;
     }
     setLookupLoading(true);
     setLookupError(null);
     try {
+      const ns = await getNamespaceForLibrary(targetSerial);
+      if (!ns) {
+        setLookupError('当前物理带库上下文未就绪，请稍后重试');
+        return;
+      }
       const res = await getPoolCreateStatus(
-        selectedLibrary,
-        namespace,
-        trimmed,
+        targetSerial,
+        ns,
+        targetUuid,
         selectedLogicalLibrary,
       );
       setLookupResult(res);
@@ -466,41 +634,111 @@ const PoolsPage: React.FC = () => {
       setCreationPollStopped(false);
       setCreationPollWarning(null);
       setActiveCreation(res);
+      setSavedReceipts(
+        savePoolCreateReceipt({
+          id: res.id,
+          name: res.name,
+          library_serial: res.library_serial || targetSerial,
+          logical_library: res.logical_library,
+          status: res.status,
+          created_at: new Date().toISOString(),
+        }),
+      );
       if (res.status === 'succeeded') {
         void loadPools(currentCursor);
       }
     } catch (err) {
       setLookupResult(null);
-      setLookupError(formatApiError(err));
+      setLookupError(formatUserFacingError(err));
     } finally {
       setLookupLoading(false);
     }
   };
 
-  const handleLogicalLibraryChange = (value?: string) => {
-    const nextLL = value || undefined;
-    setSelectedLogicalLibrary(nextLL);
-    setCursorStack([undefined]);
-    setNextCursor(null);
-    void loadPools(undefined, nextLL ?? null);
-  };
+  const handleWizardSubmit = async (params: {
+    librarySerial: string;
+    namespace: string;
+    logicalLibrary?: string;
+    payload: CreatePoolPayload;
+  }) => {
+    const { librarySerial, namespace: ns, logicalLibrary: ll, payload } = params;
+    setCreateSubmitting(true);
+    setCreateError(null);
+    setActionError(null);
+    const isTapeBacked = payload.tapes.length > 0;
+    const statusPath = isTapeBacked
+      ? `/libraries/${encodeURIComponent(librarySerial)}/admin/pool-create/${encodeURIComponent(payload.id)}`
+      : `/libraries/${encodeURIComponent(librarySerial)}/admin/pools/${encodeURIComponent(payload.id)}`;
 
-  const handleNextPage = () => {
-    if (!nextCursor) {
-      return;
+    // Save receipt immediately before submitting so even if timeout/reopen occurs, user can query by UUID without creating a 2nd pool (AC10)
+    if (isTapeBacked) {
+      setSavedReceipts(
+        savePoolCreateReceipt({
+          id: payload.id,
+          name: payload.name,
+          library_serial: librarySerial,
+          logical_library: ll ?? null,
+          status: 'submitted',
+          created_at: new Date().toISOString(),
+        }),
+      );
     }
-    setCursorStack((prev) => [...prev, nextCursor]);
-    void loadPools(nextCursor);
-  };
 
-  const handlePrevPage = () => {
-    if (cursorStack.length <= 1) {
-      return;
+    try {
+      const outcome = await submitManagedMutation<CreatePoolResponse>({
+        operation: payload.id,
+        librarySerial,
+        namespace: ns,
+        kind: isTapeBacked ? 'pool-create' : 'pool-create-empty',
+        summary: isTapeBacked
+          ? `创建磁带池 ${payload.name}（${payload.tapes.length} 盘磁带）`
+          : `创建空磁带池 ${payload.name}`,
+        method: 'POST',
+        path: `/libraries/${encodeURIComponent(librarySerial)}/admin/pools`,
+        body: payload,
+        logicalLibrary: ll,
+        statusPath,
+      });
+
+      if (outcome.outcome === 'unknown') {
+        setCreateOpen(false);
+        setActionError(
+          `暂时无法确认建池结果，已保留原建池 UUID（${payload.id}）。请点击「按建池 UUID 查询进度」核对原任务，切勿重复发起第二个建池请求。`,
+        );
+        return;
+      }
+
+      setCreateOpen(false);
+      if (isPoolCreateStatusResponse(outcome.data)) {
+        creationPollFailuresRef.current = 0;
+        setCreationPollStopped(false);
+        setCreationPollWarning(null);
+        setActiveCreation(outcome.data);
+        setSavedReceipts(
+          savePoolCreateReceipt({
+            id: outcome.data.id,
+            name: outcome.data.name,
+            library_serial: outcome.data.library_serial || librarySerial,
+            logical_library: outcome.data.logical_library,
+            status: outcome.data.status,
+            created_at: new Date().toISOString(),
+          }),
+        );
+        if (outcome.data.status === 'succeeded') {
+          msgApi.success(`磁带池 ${payload.name} 创建完成`);
+          void loadPools(currentCursor);
+        } else {
+          msgApi.info(`已受理选带建池，建池 UUID：${payload.id}`);
+        }
+      } else {
+        msgApi.success(`空磁带池 ${payload.name} 创建完成`);
+        void loadPools(currentCursor);
+      }
+    } catch (err) {
+      setCreateError(formatUserFacingError(err));
+    } finally {
+      setCreateSubmitting(false);
     }
-    const nextStack = cursorStack.slice(0, -1);
-    const prevCursor = nextStack[nextStack.length - 1];
-    setCursorStack(nextStack);
-    void loadPools(prevCursor);
   };
 
   const openDetailDrawer = async (pool: PoolRecord) => {
@@ -509,181 +747,46 @@ const PoolsPage: React.FC = () => {
     setDetailTapes([]);
     setDetailError(null);
     setDetailTapesError(null);
-    if (!selectedLibrary || !namespace) {
+
+    const ns = await getNamespaceForLibrary(pool.library_serial);
+    if (!ns) {
       return;
     }
+
     setDetailLoading(true);
     setDetailTapesLoading(true);
     try {
-      const detailRes = await getPool(selectedLibrary, namespace, pool.id, selectedLogicalLibrary);
-      setDetailPool(detailRes.pool);
+      const detailRes = await getPool(
+        pool.library_serial,
+        ns,
+        pool.id,
+        pool.logical_library_id ?? selectedLogicalLibrary,
+      );
+      setDetailPool({
+        ...pool,
+        ...detailRes.pool,
+        library_serial: detailRes.pool.library_serial || pool.library_serial,
+      });
     } catch (err) {
-      setDetailError(`刷新最新存储池详情失败（当前显示列表快照）：${formatApiError(err)}`);
+      setDetailError(formatUserFacingError(err));
     } finally {
       setDetailLoading(false);
     }
+
     try {
-      const tapesRes = await listPoolTapesSummary(selectedLibrary, namespace, pool.id);
-      setDetailTapes(tapesRes.items ?? []);
+      const tapesRes = await listPoolTapesSummary(pool.library_serial, ns, pool.id);
+      const items = tapesRes.items ?? [];
+      setDetailTapes(items);
+      setStatsByPoolKey((prev) => ({
+        ...prev,
+        [getPoolKey(pool)]: computePoolCapacityStats(items),
+      }));
     } catch (err) {
       setDetailTapes([]);
-      setDetailTapesError(`加载池内磁带列表失败：${formatApiError(err)}`);
+      setDetailTapesError(formatUserFacingError(err));
     } finally {
       setDetailTapesLoading(false);
     }
-  };
-
-  const resetCreateForm = () => {
-    setCreateName('');
-    setCreateFileLimit(1000000);
-    setCreateMediaRestriction(DEFAULT_POOL_POLICY.media_restriction);
-    setCreateMountLimit(DEFAULT_POOL_POLICY.mount_limit);
-    setCreateLowSpaceEnabled(DEFAULT_POOL_POLICY.low_space_warning_enabled);
-    setCreateLowSpaceThreshold(DEFAULT_POOL_POLICY.low_space_warning_threshold);
-    setCreateNoSpaceEnabled(DEFAULT_POOL_POLICY.no_space_warning_enabled);
-    setCreateTapesText('');
-    setCreateConfirmFormat(false);
-    setPreviewResult(null);
-    setPreviewError(null);
-    setCreateError(null);
-    setPendingFormatPayload(null);
-  };
-
-  const parsedCreateTapes = useMemo(() => parseBarcodes(createTapesText), [createTapesText]);
-
-  const handlePreviewCreate = async () => {
-    if (!selectedLibrary || !namespace) {
-      return;
-    }
-    const trimmedName = createName.trim();
-    if (!trimmedName) {
-      setPreviewError('请先填写存储池名称');
-      return;
-    }
-    if (parsedCreateTapes.length === 0) {
-      setPreviewError('预检仅适用于指定磁带条码建池');
-      return;
-    }
-    setPreviewLoading(true);
-    setPreviewError(null);
-    try {
-      const res = await previewCreatePool(
-        selectedLibrary,
-        namespace,
-        {
-          version: 1,
-          name: trimmedName,
-          file_limit: createFileLimit,
-          tapes: parsedCreateTapes,
-        },
-        selectedLogicalLibrary,
-      );
-      setPreviewResult(res);
-    } catch (err) {
-      setPreviewResult(null);
-      setPreviewError(formatApiError(err));
-    } finally {
-      setPreviewLoading(false);
-    }
-  };
-
-  const executeCreatePool = async (payload: CreatePoolPayload) => {
-    if (!selectedLibrary || !namespace) {
-      return;
-    }
-    setCreateSubmitting(true);
-    setCreateError(null);
-    setActionError(null);
-    const isTapeBacked = payload.tapes.length > 0;
-    const statusPath = isTapeBacked
-      ? `/libraries/${encodeURIComponent(selectedLibrary)}/admin/pool-create/${encodeURIComponent(payload.id)}`
-      : `/libraries/${encodeURIComponent(selectedLibrary)}/admin/pools/${encodeURIComponent(payload.id)}`;
-
-    try {
-      const outcome = await submitManagedMutation<CreatePoolResponse>({
-        operation: payload.id,
-        librarySerial: selectedLibrary,
-        namespace,
-        kind: isTapeBacked ? 'pool-create' : 'pool-create-empty',
-        summary: isTapeBacked
-          ? `创建存储池 ${payload.name}（${payload.tapes.length} 盘磁带）`
-          : `创建空存储池 ${payload.name}`,
-        method: 'POST',
-        path: `/libraries/${encodeURIComponent(selectedLibrary)}/admin/pools`,
-        body: payload,
-        logicalLibrary: selectedLogicalLibrary,
-        statusPath,
-      });
-
-      if (outcome.outcome === 'unknown') {
-        setPendingFormatPayload(null);
-        setCreateOpen(false);
-        setActionError(
-          `创建存储池请求结果未知，已保留原建池 UUID（${payload.id}）为待核对意图，请前往「管理任务」页核对状态或按原 ID 重试。`,
-        );
-        return;
-      }
-
-      setPendingFormatPayload(null);
-      setCreateOpen(false);
-      if (isPoolCreateStatusResponse(outcome.data)) {
-        creationPollFailuresRef.current = 0;
-        setCreationPollStopped(false);
-        setCreationPollWarning(null);
-        setActiveCreation(outcome.data);
-        if (outcome.data.status === 'succeeded') {
-          msgApi.success(`存储池 ${payload.name} 创建成功`);
-          void loadPools(currentCursor);
-        } else {
-          msgApi.info(`已提交选带建池任务（UUID：${payload.id}）`);
-        }
-      } else {
-        msgApi.success(`空存储池 ${payload.name} 创建成功`);
-        void loadPools(currentCursor);
-      }
-    } catch (err) {
-      setPendingFormatPayload(null);
-      setCreateError(formatApiError(err));
-    } finally {
-      setCreateSubmitting(false);
-    }
-  };
-
-  const handleSubmitCreate = () => {
-    const trimmedName = createName.trim();
-    if (!trimmedName) {
-      setCreateError('请填写存储池名称');
-      return;
-    }
-    if (!createFileLimit || createFileLimit <= 0) {
-      setCreateError('文件数上限必须为正整数');
-      return;
-    }
-
-    const tapes = parsedCreateTapes;
-    const effectiveConfirmFormat = tapes.length > 0 ? createConfirmFormat : false;
-    const payload: CreatePoolPayload = {
-      version: 1,
-      id: generateOperationUuid(),
-      name: trimmedName,
-      file_limit: createFileLimit,
-      created_at_millis: Date.now(),
-      policy: {
-        media_restriction: createMediaRestriction.trim() || 'none',
-        mount_limit: createMountLimit,
-        low_space_warning_enabled: createLowSpaceEnabled,
-        low_space_warning_threshold: createLowSpaceThreshold,
-        no_space_warning_enabled: createNoSpaceEnabled,
-      },
-      tapes,
-      confirm_format: effectiveConfirmFormat,
-    };
-
-    if (tapes.length > 0 && effectiveConfirmFormat) {
-      setPendingFormatPayload(payload);
-      return;
-    }
-    void executeCreatePool(payload);
   };
 
   const openEditDrawer = (pool: PoolRecord) => {
@@ -698,11 +801,47 @@ const PoolsPage: React.FC = () => {
     setEditError(null);
   };
 
+  const editDiffs: PoolDiffItem[] = useMemo(() => {
+    if (!editingPool) {
+      return [];
+    }
+    return computePoolDiff(editingPool, {
+      name: editName,
+      file_limit: editFileLimit,
+      policy: {
+        media_restriction: editMediaRestriction,
+        mount_limit: editMountLimit,
+        low_space_warning_enabled: editLowSpaceEnabled,
+        low_space_warning_threshold: editLowSpaceThreshold,
+        no_space_warning_enabled: editNoSpaceEnabled,
+      },
+    });
+  }, [
+    editingPool,
+    editName,
+    editFileLimit,
+    editMediaRestriction,
+    editMountLimit,
+    editLowSpaceEnabled,
+    editLowSpaceThreshold,
+    editNoSpaceEnabled,
+  ]);
+
   const handleSubmitEdit = async () => {
-    if (!editingPool || !selectedLibrary || !namespace || !epoch) {
-      setEditError('缺少有效的物理带库上下文或管理代次');
+    if (!editingPool) {
       return;
     }
+    if (editDiffs.length === 0) {
+      setEditError('未检测到任何属性或策略变更');
+      return;
+    }
+    const ns = await getNamespaceForLibrary(editingPool.library_serial);
+    const activeEpoch = await getEpochForLibrary(editingPool.library_serial);
+    if (!ns || activeEpoch === null) {
+      setEditError('当前物理带库操作环境尚未就绪，请稍后重试');
+      return;
+    }
+
     const patch: PoolPatch = {};
     const trimmedName = editName.trim();
     if (trimmedName && trimmedName !== editingPool.name) {
@@ -728,19 +867,15 @@ const PoolsPage: React.FC = () => {
       patch.no_space_warning_enabled = editNoSpaceEnabled;
     }
 
-    if (Object.keys(patch).length === 0) {
-      setEditError('未检测到任何策略变更');
-      return;
-    }
-
+    const llScope = editingPool.logical_library_id ?? selectedLogicalLibrary;
     const requestEnvelope = buildUpdatePoolRequest({
-      library: selectedLibrary,
-      namespace,
-      epoch,
+      library: editingPool.library_serial,
+      namespace: ns,
+      epoch: activeEpoch,
       poolId: editingPool.id,
       revision: editingPool.revision,
       patch,
-      logicalLibrary: selectedLogicalLibrary,
+      logicalLibrary: llScope || undefined,
     });
 
     setEditSubmitting(true);
@@ -748,40 +883,74 @@ const PoolsPage: React.FC = () => {
     try {
       const outcome = await submitManagedMutation<ManagementTask>({
         operation: requestEnvelope.operation,
-        librarySerial: selectedLibrary,
-        namespace,
-        epoch,
+        librarySerial: editingPool.library_serial,
+        namespace: ns,
+        epoch: activeEpoch,
         kind: 'pool',
-        summary: `更新存储池策略 ${editingPool.name}`,
+        summary: `编辑磁带池 ${editingPool.name}`,
         method: 'PATCH',
-        path: `/libraries/${encodeURIComponent(selectedLibrary)}/admin/pools/${encodeURIComponent(editingPool.id)}`,
+        path: `/libraries/${encodeURIComponent(editingPool.library_serial)}/admin/pools/${encodeURIComponent(editingPool.id)}`,
         body: requestEnvelope,
-        logicalLibrary: selectedLogicalLibrary,
+        logicalLibrary: llScope || undefined,
       });
 
       if (outcome.outcome === 'confirmed') {
-        msgApi.success(`已提交存储池策略修改任务（操作 ID：${requestEnvelope.operation}）`);
+        msgApi.success('已提交磁带池修改任务，可前往任务中心查看进度');
       }
       setEditingPool(null);
     } catch (err) {
-      setEditError(formatApiError(err));
+      setEditError(formatUserFacingError(err));
     } finally {
       setEditSubmitting(false);
     }
   };
 
+  const getDeleteBlockReason = useCallback(
+    (pool: PoolRecord): string | null => {
+      const stats = statsByPoolKey[getPoolKey(pool)];
+      if (stats && stats.memberCount > 0) {
+        return `该磁带池当前仍有 ${stats.memberCount} 盘归属磁带，不允许直接删除；请先取消分配所有成员磁带。`;
+      }
+      const hasActiveTaskForPool = activeTasks.some((t) => {
+        const change = t.request?.change;
+        return (
+          t.library_serial === pool.library_serial &&
+          (change?.pool === pool.id || change?.id === pool.id)
+        );
+      });
+      if (hasActiveTaskForPool) {
+        return '该磁带池存在进行中的写入或管理任务，请等待任务完成后再尝试删除。';
+      }
+      return null;
+    },
+    [statsByPoolKey, activeTasks],
+  );
+
   const handleConfirmDelete = async () => {
-    if (!deletingPool || !selectedLibrary || !namespace || !epoch) {
+    if (!deletingPool) {
       return;
     }
-    const targetPool = deletingPool;
+    const blockReason = getDeleteBlockReason(deletingPool);
+    if (blockReason) {
+      setActionError(blockReason);
+      setDeletingPool(null);
+      return;
+    }
+    const ns = await getNamespaceForLibrary(deletingPool.library_serial);
+    const activeEpoch = await getEpochForLibrary(deletingPool.library_serial);
+    if (!ns || activeEpoch === null) {
+      setActionError('当前物理带库操作环境尚未就绪，请稍后重试');
+      return;
+    }
+
+    const llScope = deletingPool.logical_library_id ?? selectedLogicalLibrary;
     const requestEnvelope = buildDeletePoolRequest({
-      library: selectedLibrary,
-      namespace,
-      epoch,
-      poolId: targetPool.id,
-      revision: targetPool.revision,
-      logicalLibrary: selectedLogicalLibrary,
+      library: deletingPool.library_serial,
+      namespace: ns,
+      epoch: activeEpoch,
+      poolId: deletingPool.id,
+      revision: deletingPool.revision,
+      logicalLibrary: llScope || undefined,
     });
 
     setDeleteSubmitting(true);
@@ -789,140 +958,210 @@ const PoolsPage: React.FC = () => {
     try {
       const outcome = await submitManagedMutation<ManagementTask>({
         operation: requestEnvelope.operation,
-        librarySerial: selectedLibrary,
-        namespace,
-        epoch,
+        librarySerial: deletingPool.library_serial,
+        namespace: ns,
+        epoch: activeEpoch,
         kind: 'pool-delete',
-        summary: `删除存储池 ${targetPool.name}`,
+        summary: `删除磁带池 ${deletingPool.name}`,
         method: 'DELETE',
-        path: `/libraries/${encodeURIComponent(selectedLibrary)}/admin/pools/${encodeURIComponent(targetPool.id)}`,
+        path: `/libraries/${encodeURIComponent(deletingPool.library_serial)}/admin/pools/${encodeURIComponent(deletingPool.id)}`,
         body: requestEnvelope,
-        logicalLibrary: selectedLogicalLibrary,
+        logicalLibrary: llScope || undefined,
       });
-      setDeletingPool(null);
-      if (detailPool?.id === targetPool.id) {
-        setDetailOpen(false);
-      }
       if (outcome.outcome === 'confirmed') {
-        msgApi.success(`已提交删除存储池任务（操作 ID：${requestEnvelope.operation}）`);
+        msgApi.info('已提交删除磁带池任务，可前往任务中心查看进度');
       }
-    } catch (err) {
       setDeletingPool(null);
-      setActionError(`删除存储池「${targetPool.name}」被拒绝：${formatApiError(err)}`);
+    } catch (err) {
+      // Deletion failed: keep pool record in list and display error
+      setActionError(`删除磁带池失败（原记录已保留）：${formatUserFacingError(err)}`);
+      setDeletingPool(null);
     } finally {
       setDeleteSubmitting(false);
     }
   };
 
+  const resolveLogicalLibraryLabel = useCallback(
+    (pool: PoolRecord): string => {
+      if (pool.logical_library_name) {
+        return pool.logical_library_name;
+      }
+      if (pool.logical_library_id) {
+        const match = logicalLibraries.find((ll) => ll.id === pool.logical_library_id);
+        return match ? match.name : pool.logical_library_id;
+      }
+      const lib = libraries.find((l) => l.library_serial === pool.library_serial);
+      if (lib && lib.logical_partitioning_enabled === false) {
+        return '物理库直管';
+      }
+      return '物理库直管';
+    },
+    [logicalLibraries, libraries],
+  );
+
   const filteredPools = useMemo(() => {
-    const q = searchText.trim().toLowerCase();
-    if (!q) {
+    const keyword = searchText.trim().toLowerCase();
+    if (!keyword) {
       return pools;
     }
     return pools.filter(
-      (pool) => pool.name.toLowerCase().includes(q) || pool.id.toLowerCase().includes(q),
+      (p) =>
+        p.name.toLowerCase().includes(keyword) ||
+        p.id.toLowerCase().includes(keyword) ||
+        p.library_serial.toLowerCase().includes(keyword),
     );
   }, [pools, searchText]);
 
-  const detailTapeStats = useMemo(() => {
-    let online = 0;
-    let offline = 0;
-    let blacklisted = 0;
-    detailTapes.forEach((tape) => {
-      if (tape.blacklisted) {
-        blacklisted += 1;
-      }
-      if (tape.online === true) {
-        online += 1;
-      } else if (tape.online === false || tape.offline === true) {
-        offline += 1;
-      }
+  const columns: ColumnsType<PoolRecord> = useMemo(
+    () => [
+      {
+        title: '名称',
+        key: 'name',
+        width: 210,
+        render: (_, record) => (
+          <Space direction="vertical" size={0}>
+            <Button
+              type="link"
+              style={{ padding: 0, height: 'auto', fontWeight: 500 }}
+              onClick={() => void openDetailDrawer(record)}
+            >
+              {record.name}
+            </Button>
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+              <MonoText>{record.id.slice(0, 8)}…</MonoText>
+            </Typography.Text>
+          </Space>
+        ),
+      },
+      {
+        title: '所属物理库',
+        key: 'library',
+        width: 160,
+        render: (_, record) => <span>{getLibraryDisplay(record.library_serial)}</span>,
+      },
+      {
+        title: '逻辑库',
+        key: 'logical_library',
+        width: 140,
+        render: (_, record) => {
+          const label = resolveLogicalLibraryLabel(record);
+          return label === '物理库直管' ? (
+            <Tag color="default">物理库直管</Tag>
+          ) : (
+            <Tag color="geekblue">{label}</Tag>
+          );
+        },
+      },
+      {
+        title: '成员盘数',
+        key: 'memberCount',
+        width: 100,
+        render: (_, record) => {
+          const stats = statsByPoolKey[getPoolKey(record)];
+          return stats ? <span>{stats.memberCount} 盘</span> : <span>—</span>;
+        },
+      },
+      {
+        title: '有效容量覆盖率',
+        key: 'coverage',
+        width: 140,
+        render: (_, record) => {
+          const stats = statsByPoolKey[getPoolKey(record)];
+          if (!stats) {
+            return <span>—</span>;
+          }
+          return (
+            <Tooltip
+              title={
+                stats.memberCount > 0
+                  ? `已采集 ${stats.validCount}/${stats.memberCount} 盘有效容量，仅统计这 ${stats.validCount} 盘（不含清洗带）`
+                  : '当前池内无数据带'
+              }
+            >
+              <MonoText>{stats.coverageLabel}</MonoText>
+            </Tooltip>
+          );
+        },
+      },
+      {
+        title: `已用 / 剩余空间（${unit === 'binary' ? 'GiB/TiB' : 'GB/TB'}）`,
+        key: 'capacity',
+        width: 240,
+        render: (_, record) => {
+          const stats = statsByPoolKey[getPoolKey(record)];
+          if (!stats || stats.validCount === 0) {
+            return <Typography.Text type="secondary">—</Typography.Text>;
+          }
+          return (
+            <Space direction="vertical" size={0}>
+              <MonoText>
+                已用 {formatCapacityDisplay(stats.totalUsed, unit)} / 总计{' '}
+                {formatCapacityDisplay(stats.totalUsable, unit)}
+              </MonoText>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                剩余 {formatCapacityDisplay(stats.totalAvailable, unit)}
+              </Typography.Text>
+            </Space>
+          );
+        },
+      },
+      {
+        title: '操作',
+        key: 'actions',
+        width: 200,
+        render: (_, record) => {
+          const deleteBlockReason = getDeleteBlockReason(record);
+          return (
+            <Space size={4}>
+              <Button size="small" onClick={() => void openDetailDrawer(record)}>
+                详情
+              </Button>
+              <Button
+                size="small"
+                disabled={isReadOnly}
+                onClick={() => openEditDrawer(record)}
+              >
+                编辑
+              </Button>
+              <Tooltip title={deleteBlockReason ?? undefined}>
+                <Button
+                  size="small"
+                  danger
+                  disabled={isReadOnly || Boolean(deleteBlockReason)}
+                  onClick={() => setDeletingPool(record)}
+                >
+                  删除
+                </Button>
+              </Tooltip>
+            </Space>
+          );
+        },
+      },
+    ],
+    [
+      unit,
+      isReadOnly,
+      statsByPoolKey,
+      getLibraryDisplay,
+      resolveLogicalLibraryLabel,
+      getDeleteBlockReason,
+    ],
+  );
+
+  const detailRelatedTasks = useMemo(() => {
+    if (!detailPool) {
+      return [];
+    }
+    return trackedTasks.filter((t) => {
+      const change = t.request?.change;
+      return (
+        t.library_serial === detailPool.library_serial &&
+        (change?.id === detailPool.id || change?.pool === detailPool.id)
+      );
     });
-    return { total: detailTapes.length, online, offline, blacklisted };
-  }, [detailTapes]);
+  }, [detailPool, trackedTasks]);
 
-  const columns: ColumnsType<PoolRecord> = [
-    {
-      title: '存储池名称',
-      dataIndex: 'name',
-      key: 'name',
-      render: (name: string, record) => (
-        <Button
-          type="link"
-          style={{ padding: 0, fontWeight: 500 }}
-          onClick={() => void openDetailDrawer(record)}
-        >
-          {name}
-        </Button>
-      ),
-    },
-    {
-      title: '池 UUID',
-      dataIndex: 'id',
-      key: 'id',
-      render: (id: string) => <MonoText copyable>{id}</MonoText>,
-    },
-    {
-      title: '文件数上限',
-      dataIndex: 'file_limit',
-      key: 'file_limit',
-      render: (val: number) => <MonoText>{val.toLocaleString()}</MonoText>,
-    },
-    {
-      title: '介质约束',
-      key: 'media_restriction',
-      render: (_, record) => <Tag>{record.policy?.media_restriction || 'none'}</Tag>,
-    },
-    {
-      title: '挂载上限',
-      key: 'mount_limit',
-      render: (_, record) => <MonoText>{record.policy?.mount_limit ?? 0}</MonoText>,
-    },
-    {
-      title: '修订号',
-      dataIndex: 'revision',
-      key: 'revision',
-      width: 90,
-      render: (rev: number) => <MonoText>{rev}</MonoText>,
-    },
-    {
-      title: '创建时间',
-      dataIndex: 'created_at_millis',
-      key: 'created_at_millis',
-      render: (ms: number) => formatMillis(ms),
-    },
-    {
-      title: '操作',
-      key: 'actions',
-      width: 200,
-      render: (_, record) => (
-        <Space size={4}>
-          <Button type="link" size="small" onClick={() => void openDetailDrawer(record)}>
-            详情
-          </Button>
-          <Button
-            type="link"
-            size="small"
-            disabled={isReadOnly}
-            onClick={() => openEditDrawer(record)}
-          >
-            编辑策略
-          </Button>
-          <Button
-            type="link"
-            size="small"
-            danger
-            disabled={isReadOnly}
-            onClick={() => setDeletingPool(record)}
-          >
-            删除
-          </Button>
-        </Space>
-      ),
-    },
-  ];
-
-  const previewTapeColumns: ColumnsType<PoolCreatePreviewTape> = [
+  const creationTapeColumns: ColumnsType<PoolCreatePreviewTape> = [
     {
       title: '条码',
       dataIndex: 'barcode',
@@ -933,632 +1172,367 @@ const PoolsPage: React.FC = () => {
       title: '状态',
       dataIndex: 'status',
       key: 'status',
-      render: (s: string) => <StatusPill tone={getTapeStatusTone(s)}>{s}</StatusPill>,
-    },
-    {
-      title: '需格式化',
-      dataIndex: 'format_required',
-      key: 'format_required',
-      render: (req?: boolean) => (req === true ? '是' : req === false ? '否' : '-'),
+      render: (s: string) => {
+        const meta = getPoolCreateStatusMeta(s);
+        return <StatusPill tone={meta.tone}>{meta.label}</StatusPill>;
+      },
     },
     {
       title: '说明',
       key: 'detail',
-      render: (_, row) => row.detail || row.reason || '-',
+      render: (_, rec) => rec.detail || rec.reason || '—',
     },
   ];
 
-  const detailTapeColumns: ColumnsType<PoolTapeSummaryItem> = [
-    {
-      title: '磁带条码',
-      dataIndex: 'barcode',
-      key: 'barcode',
-      render: (b: string) => <MonoText>{b}</MonoText>,
-    },
-    {
-      title: '状态',
-      key: 'state',
-      render: (_, row) => (
-        <StatusPill tone={getTapeStatusTone(row.status)}>
-          {row.state || row.status || 'unknown'}
-        </StatusPill>
-      ),
-    },
-    {
-      title: '在线',
-      key: 'online',
-      render: (_, row) =>
-        row.blacklisted ? (
-          <StatusPill tone="error">黑名单</StatusPill>
-        ) : row.online === true ? (
-          <StatusPill tone="ok">在线</StatusPill>
-        ) : row.online === false ? (
-          <StatusPill tone="warning">离线</StatusPill>
-        ) : (
-          '-'
-        ),
-    },
-  ];
+  const handleLogicalLibraryChange = (value?: string) => {
+    const nextLL = value || undefined;
+    setSelectedLogicalLibrary(nextLL);
+    setCursorStack([undefined]);
+    setNextCursor(null);
+  };
 
-  const activeCreationMeta = activeCreation
-    ? getPoolCreateStatusMeta(activeCreation.status)
-    : null;
+  const handleNextPage = () => {
+    if (!nextCursor) {
+      return;
+    }
+    setCursorStack((prev) => [...prev, nextCursor]);
+  };
+
+  const handlePrevPage = () => {
+    if (cursorStack.length <= 1) {
+      return;
+    }
+    setCursorStack((prev) => prev.slice(0, -1));
+  };
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       {msgContextHolder}
 
-      {actionError && (
-        <Alert
-          type="error"
-          showIcon
-          closable
-          onClose={() => setActionError(null)}
-          message="存储池操作未完成或被拒绝"
-          description={actionError}
-        />
-      )}
-
-      {activeCreation && activeCreationMeta && (
-        <Card
-          size="small"
-          style={{ borderColor: '#e0e7ef', borderRadius: 6 }}
-          title={
-            <Space>
-              <span>选带建池进度追踪</span>
-              <StatusPill tone={activeCreationMeta.tone}>{activeCreationMeta.label}</StatusPill>
-            </Space>
-          }
-          extra={
-            <Space>
-              <Button
-                size="small"
-                loading={creationRefreshing}
-                onClick={() => void refreshCreationStatus(false)}
-              >
-                刷新建池状态
-              </Button>
-              {(isTerminalPoolCreateStatus(activeCreation.status) || creationPollStopped) && (
-                <Button
-                  size="small"
-                  type="text"
-                  onClick={() => {
-                    setActiveCreation(null);
-                    setCreationPollStopped(false);
-                    setCreationPollWarning(null);
-                  }}
-                >
-                  关闭提示
-                </Button>
-              )}
-            </Space>
-          }
-        >
-          {creationPollWarning && (
-            <Alert
-              type="warning"
-              showIcon
-              style={{ marginBottom: 12 }}
-              message="自动轮询已停止"
-              description={creationPollWarning}
-            />
-          )}
-          <Descriptions size="small" column={3}>
-            <Descriptions.Item label="存储池名称">{activeCreation.name}</Descriptions.Item>
-            <Descriptions.Item label="建池 UUID">
-              <MonoText copyable>{activeCreation.id}</MonoText>
-            </Descriptions.Item>
-            <Descriptions.Item label="确认格式化">
-              {activeCreation.confirm_format ? '是' : '否'}
-            </Descriptions.Item>
-            {activeCreation.active_tape && (
-              <Descriptions.Item label="当前处理磁带">
-                <MonoText>{activeCreation.active_tape.barcode}</MonoText>（
-                {activeCreation.active_tape.status || '-'}）
-              </Descriptions.Item>
-            )}
-            {activeCreation.detail && (
-              <Descriptions.Item label="后端说明" span={3}>
-                {activeCreation.detail}
-              </Descriptions.Item>
-            )}
-          </Descriptions>
-        </Card>
-      )}
-
-      <Card
-        style={{ borderColor: '#e0e7ef', borderRadius: 6 }}
-        title={
-          <Space>
-            <span>存储池</span>
-            {selectedLibrary && (
-              <Typography.Text type="secondary" style={{ fontSize: 13, fontWeight: 400 }}>
-                物理带库：<MonoText>{selectedLibrary}</MonoText>
-              </Typography.Text>
-            )}
-          </Space>
+      <PageHeaderBar
+        title="磁带池"
+        breadcrumbs={[{ title: '介质管理' }, { title: '磁带池' }]}
+        subtitle="管理普通磁带池的成员、有效容量覆盖率与访问策略，并按 ID 查看多副本池关系"
+        inventoryCollectedAt={
+          activeLibrary?.inventory_collected_at ??
+          activeLibrary?.inventory_observation?.observed_at ??
+          null
         }
+        inventoryState={activeLibrary?.inventory_state ?? null}
+        pageRefreshedAt={pageRefreshedAt}
+        refreshing={loading}
+        onRefresh={() => void loadPools(currentCursor)}
         extra={
           <Space wrap>
-            <Select
-              aria-label="逻辑带库筛选"
-              allowClear
-              placeholder="全部逻辑带库"
-              style={{ width: 200 }}
-              value={selectedLogicalLibrary}
-              onChange={handleLogicalLibraryChange}
-              options={logicalLibraries.map((ll) => ({
-                value: ll.id,
-                label: ll.name,
-              }))}
-            />
-            <Input
-              allowClear
-              prefix={<SearchOutlined />}
-              placeholder="按存储池名称或 UUID 搜索"
-              style={{ width: 220 }}
-              value={searchText}
-              onChange={(e) => setSearchText(e.target.value)}
+            <Segmented
+              value={unit}
+              onChange={(val) => setUnit(val as CapacityUnit)}
+              options={[
+                { label: '十进制 (GB/TB)', value: 'decimal' },
+                { label: '二进制 (GiB/TiB)', value: 'binary' },
+              ]}
             />
             <Button
               icon={<SearchOutlined />}
-              disabled={!selectedLibrary || !namespace}
               onClick={() => {
-                setLookupUuid(activeCreation?.id ?? '');
+                setLookupLibrarySerial(
+                  selectedLibrarySerial ||
+                    (libraries.length === 1 ? libraries[0].library_serial : ''),
+                );
                 setLookupError(null);
-                setLookupResult(null);
                 setLookupOpen(true);
               }}
             >
               按建池 UUID 查询进度
             </Button>
-            <Button
-              icon={<ReloadOutlined />}
-              onClick={() => void loadPools(currentCursor)}
-              loading={loading}
-            >
-              刷新
-            </Button>
+          </Space>
+        }
+        primaryAction={
+          activeTab === 'standard' ? (
             <Button
               type="primary"
               icon={<PlusOutlined />}
-              disabled={isReadOnly || !selectedLibrary || !namespace}
+              disabled={isReadOnly}
               onClick={() => {
-                resetCreateForm();
+                setCreateError(null);
                 setCreateOpen(true);
               }}
             >
-              新建存储池
+              创建磁带池
             </Button>
-          </Space>
+          ) : undefined
         }
-      >
-        {error && (
-          <Alert
-            type="error"
-            showIcon
-            message="加载存储池列表失败"
-            description={error}
-            style={{ marginBottom: 16 }}
-          />
-        )}
+      />
 
-        <Table<PoolRecord>
-          rowKey="id"
-          columns={columns}
-          dataSource={filteredPools}
-          loading={loading}
-          pagination={false}
-          size="middle"
-          locale={{ emptyText: '当前作用域下暂无存储池' }}
+      <Card style={{ borderColor: '#e0e7ef', borderRadius: 6 }}>
+        <Tabs
+          activeKey={activeTab}
+          onChange={(key) => setActiveTab(key as 'standard' | 'replicated')}
+          items={[
+            {
+              key: 'standard',
+              label: '普通磁带池',
+              children: (
+                <Space direction="vertical" size={14} style={{ width: '100%' }}>
+                  {partialFailureInfo && (
+                    <Alert
+                      type="warning"
+                      showIcon
+                      message={`已获取 ${partialFailureInfo.loadedCount}/${partialFailureInfo.totalCount} 座带库，统计仅含已加载的带库`}
+                      description={`加载失败的物理带库：${partialFailureInfo.failedSerials.map((s) => getLibraryDisplay(s)).join('、')}。`}
+                      action={
+                        <Button size="small" onClick={() => void loadPools(currentCursor)}>
+                          重新加载
+                        </Button>
+                      }
+                    />
+                  )}
+
+                  {activeCreation && (
+                    <Card
+                      size="small"
+                      style={{ background: '#fafafa', borderColor: '#d9d9d9' }}
+                      title={
+                        <Space wrap>
+                          <span>选带建池进度追踪：{activeCreation.name}</span>
+                          <MonoText copyable>{activeCreation.id}</MonoText>
+                          <StatusPill tone={getPoolCreateStatusMeta(activeCreation.status).tone}>
+                            {getPoolCreateStatusMeta(activeCreation.status).label}
+                          </StatusPill>
+                        </Space>
+                      }
+                      extra={
+                        <Space>
+                          <Button
+                            size="small"
+                            icon={<ReloadOutlined />}
+                            loading={creationRefreshing}
+                            onClick={() => void refreshCreationStatus(false)}
+                          >
+                            刷新建池状态
+                          </Button>
+                          <Button size="small" onClick={() => setActiveCreation(null)}>
+                            收起
+                          </Button>
+                        </Space>
+                      }
+                    >
+                      <Space direction="vertical" size={10} style={{ width: '100%' }}>
+                        {creationPollWarning && (
+                          <Alert type="warning" showIcon message={creationPollWarning} />
+                        )}
+                        {activeCreation.detail && (
+                          <Alert
+                            type={
+                              activeCreation.status === 'failed' ||
+                              activeCreation.status === 'blocked'
+                                ? 'error'
+                                : 'info'
+                            }
+                            showIcon
+                            message={activeCreation.detail}
+                          />
+                        )}
+                        {activeCreation.tapes && activeCreation.tapes.length > 0 && (
+                          <Table<PoolCreatePreviewTape>
+                            rowKey="barcode"
+                            size="small"
+                            columns={creationTapeColumns}
+                            dataSource={activeCreation.tapes}
+                            pagination={false}
+                          />
+                        )}
+                      </Space>
+                    </Card>
+                  )}
+
+                  {/* Filter toolbar */}
+                  <Space wrap size={10} style={{ width: '100%' }}>
+                    <Select
+                      aria-label="按物理带库筛选"
+                      style={{ minWidth: 170 }}
+                      value={selectedLibrary ?? ALL_LIBRARIES}
+                      onChange={(val) => selectLibrary(val)}
+                      options={[
+                        { value: ALL_LIBRARIES, label: '全部物理带库' },
+                        ...libraries.map((lib) => ({
+                          value: lib.library_serial,
+                          label: getLibraryDisplay(lib.library_serial),
+                        })),
+                      ]}
+                    />
+                    <Select
+                      aria-label="按逻辑带库筛选"
+                      allowClear
+                      style={{ minWidth: 170 }}
+                      value={selectedLogicalLibrary}
+                      disabled={isAllLibraries}
+                      placeholder={
+                        logicalLibraries.length > 0 ? '全部逻辑带库' : '物理库直管（无逻辑划分）'
+                      }
+                      onChange={handleLogicalLibraryChange}
+                      options={logicalLibraries.map((ll) => ({
+                        value: ll.id,
+                        label: ll.name,
+                      }))}
+                    />
+                    <Input
+                      allowClear
+                      aria-label="搜索磁带池"
+                      style={{ width: 240 }}
+                      value={searchText}
+                      onChange={(e) => setSearchText(e.target.value)}
+                      placeholder="搜索磁带池名称或 UUID..."
+                    />
+                  </Space>
+
+                  {error && (
+                    <Alert
+                      type="error"
+                      showIcon
+                      message="加载磁带池列表失败"
+                      description={error}
+                      closable
+                      onClose={() => setError(null)}
+                    />
+                  )}
+
+                  {actionError && (
+                    <Alert
+                      type="error"
+                      showIcon
+                      message="磁带池操作提示"
+                      description={actionError}
+                      closable
+                      onClose={() => setActionError(null)}
+                    />
+                  )}
+
+                  <Table<PoolRecord>
+                    rowKey={(record) => getPoolKey(record)}
+                    columns={columns}
+                    dataSource={filteredPools}
+                    loading={loading}
+                    pagination={false}
+                    size="middle"
+                    scroll={{ x: 1120 }}
+                    locale={{
+                      emptyText: loading ? '正在加载磁带池…' : '当前范围内暂无普通磁带池',
+                    }}
+                  />
+
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      paddingTop: 4,
+                    }}
+                  >
+                    <Typography.Text type="secondary">
+                      当前显示 {filteredPools.length} / {pools.length} 个普通磁带池
+                      {!isAllLibraries ? `（第 ${cursorStack.length} 页）` : '（跨库汇总视图）'}
+                    </Typography.Text>
+                    {!isAllLibraries && (
+                      <Space>
+                        <Button
+                          disabled={cursorStack.length <= 1 || loading}
+                          onClick={handlePrevPage}
+                        >
+                          上一页
+                        </Button>
+                        <Button disabled={!nextCursor || loading} onClick={handleNextPage}>
+                          下一页
+                        </Button>
+                      </Space>
+                    )}
+                  </div>
+                </Space>
+              ),
+            },
+            {
+              key: 'replicated',
+              label: '多副本池',
+              children: (
+                <ReplicatedPoolsTab
+                  libraries={libraries}
+                  selectedLibrarySerial={selectedLibrarySerial}
+                />
+              ),
+            },
+          ]}
         />
-
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            marginTop: 16,
-          }}
-        >
-          <Typography.Text type="secondary">
-            当前第 {cursorStack.length} 页（本页 {filteredPools.length} 项）
-          </Typography.Text>
-          <Space>
-            <Button disabled={cursorStack.length <= 1 || loading} onClick={handlePrevPage}>
-              上一页
-            </Button>
-            <Button disabled={!nextCursor || loading} onClick={handleNextPage}>
-              下一页
-            </Button>
-          </Space>
-        </div>
       </Card>
 
-      {/* Right-side Detail Drawer */}
-      <Drawer
-        title={detailPool ? `存储池详情：${detailPool.name}` : '存储池详情'}
+      {/* Detail Drawer */}
+      <PoolDetailDrawer
         open={detailOpen}
+        pool={detailPool}
+        libraryDisplayName={detailPool ? getLibraryDisplay(detailPool.library_serial) : undefined}
+        logicalLibraryLabel={detailPool ? resolveLogicalLibraryLabel(detailPool) : '物理库直管'}
+        capacityStats={detailPool ? (statsByPoolKey[getPoolKey(detailPool)] ?? null) : null}
+        unit={unit}
+        loading={detailLoading}
+        error={detailError}
+        tapes={detailTapes}
+        tapesLoading={detailTapesLoading}
+        tapesError={detailTapesError}
+        relatedTasks={detailRelatedTasks}
         onClose={() => setDetailOpen(false)}
-        width={600}
-        extra={
-          detailPool && (
-            <Space>
-              <Button
-                size="small"
-                disabled={isReadOnly}
-                onClick={() => {
-                  setDetailOpen(false);
-                  openEditDrawer(detailPool);
-                }}
-              >
-                编辑策略
-              </Button>
-              <Button
-                size="small"
-                danger
-                disabled={isReadOnly}
-                onClick={() => setDeletingPool(detailPool)}
-              >
-                删除存储池
-              </Button>
-            </Space>
-          )
-        }
-      >
-        {detailPool && (
-          <Space direction="vertical" size={16} style={{ width: '100%' }}>
-            {detailError && (
-              <Alert type="warning" showIcon message="存储池详情刷新失败" description={detailError} />
-            )}
-            <Descriptions bordered size="small" column={1} title="基础信息">
-              <Descriptions.Item label="池 UUID">
-                <MonoText copyable>{detailPool.id}</MonoText>
-              </Descriptions.Item>
-              <Descriptions.Item label="名称">{detailPool.name}</Descriptions.Item>
-              <Descriptions.Item label="物理带库">
-                <MonoText>{detailPool.library_serial}</MonoText>
-              </Descriptions.Item>
-              {selectedLogicalLibrary && (
-                <Descriptions.Item label="逻辑带库作用域">
-                  <MonoText>{selectedLogicalLibrary}</MonoText>
-                </Descriptions.Item>
-              )}
-              <Descriptions.Item label="文件数上限">
-                <MonoText>{detailPool.file_limit.toLocaleString()}</MonoText>
-              </Descriptions.Item>
-              <Descriptions.Item label="修订号">
-                <MonoText>{detailPool.revision}</MonoText>
-              </Descriptions.Item>
-              <Descriptions.Item label="创建时间">
-                {detailPool.created_at || formatMillis(detailPool.created_at_millis)}
-              </Descriptions.Item>
-            </Descriptions>
+      />
 
-            <Descriptions bordered size="small" column={1} title="策略属性">
-              <Descriptions.Item label="介质约束 (media_restriction)">
-                {detailPool.policy.media_restriction}
-              </Descriptions.Item>
-              <Descriptions.Item label="挂载上限 (mount_limit)">
-                <MonoText>{detailPool.policy.mount_limit}</MonoText>
-              </Descriptions.Item>
-              <Descriptions.Item label="低空间告警">
-                {detailPool.policy.low_space_warning_enabled ? '已启用' : '未启用'}（阈值：
-                {detailPool.policy.low_space_warning_threshold}）
-              </Descriptions.Item>
-              <Descriptions.Item label="无空间告警">
-                {detailPool.policy.no_space_warning_enabled ? '已启用' : '未启用'}
-              </Descriptions.Item>
-            </Descriptions>
-
-            <div>
-              <Typography.Title level={5} style={{ marginBottom: 8 }}>
-                池内磁带概况（共 {detailTapeStats.total} 盘：在线 {detailTapeStats.online} / 离线{' '}
-                {detailTapeStats.offline} / 黑名单 {detailTapeStats.blacklisted}）
-              </Typography.Title>
-              {detailTapesError && (
-                <Alert
-                  type="error"
-                  showIcon
-                  style={{ marginBottom: 8 }}
-                  message="加载池内磁带失败"
-                  description={detailTapesError}
-                />
-              )}
-              <Table<PoolTapeSummaryItem>
-                rowKey="barcode"
-                size="small"
-                loading={detailLoading || detailTapesLoading}
-                columns={detailTapeColumns}
-                dataSource={detailTapes}
-                pagination={false}
-                locale={{ emptyText: '当前池内无归属磁带' }}
-              />
-            </div>
-          </Space>
-        )}
-      </Drawer>
-
-      {/* Create Pool Drawer */}
-      <Drawer
-        title="新建存储池"
+      {/* 5-Step Creation Wizard Drawer */}
+      <PoolCreateWizardDrawer
         open={createOpen}
+        libraries={libraries}
+        initialLibrarySerial={selectedLibrarySerial}
+        initialLogicalLibrary={selectedLogicalLibrary}
+        getNamespaceForLibrary={getNamespaceForLibrary}
+        submitting={createSubmitting}
+        submitError={createError}
         onClose={() => setCreateOpen(false)}
-        width={600}
-        destroyOnHidden
-        footer={
-          <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-            <Button
-              onClick={() => void handlePreviewCreate()}
-              loading={previewLoading}
-              disabled={parsedCreateTapes.length === 0 || !createName.trim() || createSubmitting}
-            >
-              预检（Preview）
-            </Button>
-            <Space>
-              <Button onClick={() => setCreateOpen(false)} disabled={createSubmitting}>
-                取消
-              </Button>
-              <Button type="primary" loading={createSubmitting} onClick={handleSubmitCreate}>
-                提交创建
-              </Button>
-            </Space>
-          </div>
-        }
-      >
-        <Space direction="vertical" size={14} style={{ width: '100%' }}>
-          {selectedLogicalLibrary && (
-            <Alert
-              type="info"
-              showIcon
-              message={
-                <span>
-                  将在当前逻辑带库作用域下创建：<MonoText>{selectedLogicalLibrary}</MonoText>
-                </span>
-              }
-            />
-          )}
+        onSubmit={handleWizardSubmit}
+      />
 
-          {createError && (
-            <Alert type="error" showIcon message="创建存储池失败" description={createError} />
-          )}
-
-          <Form layout="vertical">
-            <Form.Item label="存储池名称" required>
-              <Input
-                value={createName}
-                onChange={(e) => {
-                  setCreateName(e.target.value);
-                  setPreviewResult(null);
-                }}
-                placeholder="例如：archive-pool"
-              />
-            </Form.Item>
-
-            <Form.Item label="文件数上限 (file_limit)" required>
-              <InputNumber
-                style={{ width: '100%' }}
-                min={1}
-                value={createFileLimit}
-                onChange={(v) => setCreateFileLimit(typeof v === 'number' ? v : 1000000)}
-              />
-            </Form.Item>
-
-            <Form.Item
-              label="目标磁带条码（可选）"
-              extra="留空则创建空存储池；填写条码则执行选带建池，支持先点击左下角「预检（Preview）」"
-            >
-              <Input.TextArea
-                rows={3}
-                value={createTapesText}
-                onChange={(e) => {
-                  setCreateTapesText(e.target.value);
-                  setPreviewResult(null);
-                  if (parseBarcodes(e.target.value).length === 0) {
-                    setCreateConfirmFormat(false);
-                  }
-                }}
-                placeholder="输入磁带条码（多个条码用逗号、空格或换行分隔，留空则创建空池）"
-              />
-            </Form.Item>
-
-            <Form.Item>
-              <Checkbox
-                checked={createConfirmFormat}
-                disabled={parsedCreateTapes.length === 0}
-                onChange={(e) => setCreateConfirmFormat(e.target.checked)}
-              >
-                确认格式化目标磁带（confirm_format，提交前需通过高危二次确认）
-              </Checkbox>
-            </Form.Item>
-
-            <Divider orientation="left" plain style={{ margin: '12px 0' }}>
-              初始策略配置
-            </Divider>
-
-            <Form.Item label="介质约束 (media_restriction)">
-              <Input
-                value={createMediaRestriction}
-                onChange={(e) => setCreateMediaRestriction(e.target.value)}
-                placeholder="none"
-              />
-            </Form.Item>
-
-            <Form.Item label="挂载上限 (mount_limit)">
-              <InputNumber
-                style={{ width: '100%' }}
-                min={0}
-                max={32767}
-                value={createMountLimit}
-                onChange={(v) => setCreateMountLimit(typeof v === 'number' ? v : 0)}
-              />
-            </Form.Item>
-
-            <Space size={24}>
-              <Form.Item label="低空间告警">
-                <Switch checked={createLowSpaceEnabled} onChange={setCreateLowSpaceEnabled} />
-              </Form.Item>
-              <Form.Item label="低空间告警阈值">
-                <InputNumber
-                  min={0}
-                  max={32767}
-                  value={createLowSpaceThreshold}
-                  onChange={(v) => setCreateLowSpaceThreshold(typeof v === 'number' ? v : 0)}
-                />
-              </Form.Item>
-              <Form.Item label="无空间告警">
-                <Switch checked={createNoSpaceEnabled} onChange={setCreateNoSpaceEnabled} />
-              </Form.Item>
-            </Space>
-          </Form>
-
-          {previewError && (
-            <Alert type="error" showIcon message="建池预检失败" description={previewError} />
-          )}
-
-          {previewResult && (
-            <Card
-              size="small"
-              title={
-                <Space>
-                  <span>预检结果</span>
-                  <StatusPill tone={previewResult.status === 'eligible' ? 'ok' : 'error'}>
-                    {previewResult.status === 'eligible'
-                      ? '可创建 (eligible)'
-                      : `受阻 (${previewResult.status})`}
-                  </StatusPill>
-                </Space>
-              }
-            >
-              <Space direction="vertical" size={8} style={{ width: '100%' }}>
-                <Typography.Text>
-                  池名称可用：{previewResult.name_available ? '是' : '否'}
-                  {previewResult.detail ? `；说明：${previewResult.detail}` : ''}
-                </Typography.Text>
-                <Table<PoolCreatePreviewTape>
-                  rowKey="barcode"
-                  size="small"
-                  columns={previewTapeColumns}
-                  dataSource={previewResult.tapes ?? []}
-                  pagination={false}
-                />
-              </Space>
-            </Card>
-          )}
-        </Space>
-      </Drawer>
-
-      {/* Edit Pool Policy Drawer */}
+      {/* Lookup Pool Create by UUID Drawer (AC10) */}
       <Drawer
-        title={editingPool ? `编辑存储池策略：${editingPool.name}` : '编辑存储池策略'}
-        open={Boolean(editingPool)}
-        onClose={() => setEditingPool(null)}
-        width={520}
-        destroyOnHidden
-        footer={
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-            <Button onClick={() => setEditingPool(null)} disabled={editSubmitting}>
-              取消
-            </Button>
-            <Button
-              type="primary"
-              loading={editSubmitting}
-              onClick={() => void handleSubmitEdit()}
-            >
-              保存策略
-            </Button>
-          </div>
-        }
-      >
-        {editingPool && (
-          <Space direction="vertical" size={14} style={{ width: '100%' }}>
-            <Descriptions size="small" column={1} bordered>
-              <Descriptions.Item label="池 UUID">
-                <MonoText>{editingPool.id}</MonoText>
-              </Descriptions.Item>
-              <Descriptions.Item label="当前修订号">
-                <MonoText>{editingPool.revision}</MonoText>
-              </Descriptions.Item>
-            </Descriptions>
-
-            {editError && (
-              <Alert type="error" showIcon message="提交策略修改失败" description={editError} />
-            )}
-
-            <Form layout="vertical">
-              <Form.Item label="存储池名称">
-                <Input
-                  aria-label="存储池名称"
-                  value={editName}
-                  onChange={(e) => setEditName(e.target.value)}
-                />
-              </Form.Item>
-              <Form.Item label="文件数上限 (file_limit)">
-                <InputNumber
-                  aria-label="文件数上限 (file_limit)"
-                  style={{ width: '100%' }}
-                  min={1}
-                  value={editFileLimit}
-                  onChange={(v) => setEditFileLimit(typeof v === 'number' ? v : 1)}
-                />
-              </Form.Item>
-              <Form.Item label="介质约束 (media_restriction)">
-                <Input
-                  aria-label="介质约束 (media_restriction)"
-                  value={editMediaRestriction}
-                  onChange={(e) => setEditMediaRestriction(e.target.value)}
-                />
-              </Form.Item>
-              <Form.Item label="挂载上限 (mount_limit)">
-                <InputNumber
-                  aria-label="挂载上限 (mount_limit)"
-                  style={{ width: '100%' }}
-                  min={0}
-                  max={32767}
-                  value={editMountLimit}
-                  onChange={(v) => setEditMountLimit(typeof v === 'number' ? v : 0)}
-                />
-              </Form.Item>
-              <Space size={24}>
-                <Form.Item label="低空间告警">
-                  <Switch checked={editLowSpaceEnabled} onChange={setEditLowSpaceEnabled} />
-                </Form.Item>
-                <Form.Item label="低空间告警阈值">
-                  <InputNumber
-                    min={0}
-                    max={32767}
-                    value={editLowSpaceThreshold}
-                    onChange={(v) => setEditLowSpaceThreshold(typeof v === 'number' ? v : 0)}
-                  />
-                </Form.Item>
-                <Form.Item label="无空间告警">
-                  <Switch checked={editNoSpaceEnabled} onChange={setEditNoSpaceEnabled} />
-                </Form.Item>
-              </Space>
-            </Form>
-          </Space>
-        )}
-      </Drawer>
-
-      {/* Lookup Pool Creation Progress Drawer (US 28) */}
-      <Drawer
-        title="按建池 UUID 查询进度"
         open={lookupOpen}
         onClose={() => setLookupOpen(false)}
-        width={520}
+        width={580}
         destroyOnHidden
+        title="按建池 UUID 查询进度"
       >
-        <Space direction="vertical" size={14} style={{ width: '100%' }}>
-          <Typography.Text type="secondary">
-            输入选带建池操作生成的 UUID，查询后端持久化建池进度（刷新页面后仍可追踪）。
-          </Typography.Text>
-          <Space.Compact style={{ width: '100%' }}>
+        <Space direction="vertical" size={16} style={{ width: '100%' }}>
+          <Alert
+            type="info"
+            showIcon
+            message="超时或页面重开后请按原建池 UUID 回看进度"
+            description="使用原建池 UUID 查询执行状态，不会发起第二个建池请求。"
+          />
+          <div>
+            <Typography.Text strong style={{ display: 'block', marginBottom: 6 }}>
+              所属物理带库
+            </Typography.Text>
+            <Select
+              aria-label="选择查询物理带库"
+              style={{ width: '100%' }}
+              value={lookupLibrarySerial || undefined}
+              placeholder="请选择物理带库"
+              onChange={(val) => setLookupLibrarySerial(val)}
+              options={libraries.map((lib) => ({
+                value: lib.library_serial,
+                label: getLibraryDisplay(lib.library_serial),
+              }))}
+            />
+          </div>
+          <Space style={{ width: '100%' }}>
             <Input
-              aria-label="建池 UUID"
-              placeholder="例如：aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+              aria-label="输入建池 UUID"
+              style={{ width: 380 }}
               value={lookupUuid}
               onChange={(e) => setLookupUuid(e.target.value)}
               onPressEnter={() => void handleLookupPoolCreate()}
+              placeholder="请输入原建池 UUID"
             />
             <Button
               type="primary"
@@ -1567,70 +1541,225 @@ const PoolsPage: React.FC = () => {
             >
               查询进度
             </Button>
-          </Space.Compact>
+          </Space>
 
-          {lookupError && (
-            <Alert type="error" showIcon message="查询建池进度失败" description={lookupError} />
-          )}
+          {lookupError && <Alert type="error" showIcon message={lookupError} />}
 
           {lookupResult && (
-            <Descriptions bordered size="small" column={1} title="建池进度回执">
+            <Descriptions bordered size="small" column={1} title="查询结果">
               <Descriptions.Item label="建池 UUID">
                 <MonoText copyable>{lookupResult.id}</MonoText>
               </Descriptions.Item>
-              <Descriptions.Item label="存储池名称">{lookupResult.name}</Descriptions.Item>
-              <Descriptions.Item label="状态">
+              <Descriptions.Item label="磁带池名称">{lookupResult.name}</Descriptions.Item>
+              <Descriptions.Item label="当前状态">
                 <StatusPill tone={getPoolCreateStatusMeta(lookupResult.status).tone}>
                   {getPoolCreateStatusMeta(lookupResult.status).label}
                 </StatusPill>
               </Descriptions.Item>
-              <Descriptions.Item label="确认格式化">
-                {lookupResult.confirm_format ? '是' : '否'}
-              </Descriptions.Item>
-              {lookupResult.active_tape && (
-                <Descriptions.Item label="当前处理磁带">
-                  <MonoText>{lookupResult.active_tape.barcode}</MonoText>（
-                  {lookupResult.active_tape.status || '-'}）
-                </Descriptions.Item>
-              )}
               {lookupResult.detail && (
-                <Descriptions.Item label="后端说明">{lookupResult.detail}</Descriptions.Item>
+                <Descriptions.Item label="详情说明">{lookupResult.detail}</Descriptions.Item>
               )}
             </Descriptions>
+          )}
+
+          {savedReceipts.length > 0 && (
+            <div>
+              <Typography.Text strong style={{ display: 'block', marginBottom: 8 }}>
+                本会话已提交的建池回执（点击快速查询）
+              </Typography.Text>
+              <Space direction="vertical" size={6} style={{ width: '100%' }}>
+                {savedReceipts.map((rec) => (
+                  <Card key={rec.id} size="small">
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 8,
+                      }}
+                    >
+                      <Space direction="vertical" size={0}>
+                        <Typography.Text strong>{rec.name}</Typography.Text>
+                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                          {getLibraryDisplay(rec.library_serial)} · <MonoText>{rec.id}</MonoText>
+                        </Typography.Text>
+                      </Space>
+                      <Button
+                        size="small"
+                        onClick={() => {
+                          setLookupLibrarySerial(rec.library_serial);
+                          setLookupUuid(rec.id);
+                          void handleLookupPoolCreate(rec.library_serial, rec.id);
+                        }}
+                      >
+                        查询进度
+                      </Button>
+                    </div>
+                  </Card>
+                ))}
+              </Space>
+            </div>
           )}
         </Space>
       </Drawer>
 
-      {/* Destructive Gate: confirm_format Create Pool */}
-      <DestructiveConfirmModal
-        open={Boolean(pendingFormatPayload)}
-        title="确认格式化磁带并创建存储池"
-        actionLabel="格式化建池 (confirm_format)"
-        librarySerial={selectedLibrary ?? '-'}
-        targetLabel={pendingFormatPayload ? pendingFormatPayload.tapes.join(', ') : '-'}
-        impactSummary="启用 confirm_format 将对列出的目标磁带执行不可逆初始化与格式化操作，磁带上原有数据将被永久清除。"
-        loading={createSubmitting}
-        onConfirm={() => {
-          if (pendingFormatPayload) {
-            void executeCreatePool(pendingFormatPayload);
-          }
-        }}
-        onCancel={() => setPendingFormatPayload(null)}
-      />
+      {/* Edit Pool Policy Drawer (with Change Diff Preview) */}
+      <Drawer
+        open={Boolean(editingPool)}
+        onClose={() => setEditingPool(null)}
+        width={560}
+        destroyOnHidden
+        title={
+          <Space>
+            <span>编辑磁带池</span>
+            {editingPool && <Tag color="blue">{editingPool.name}</Tag>}
+          </Space>
+        }
+        footer={
+          <Space style={{ float: 'right' }}>
+            <Button onClick={() => setEditingPool(null)} disabled={editSubmitting}>
+              取消
+            </Button>
+            <Button
+              type="primary"
+              loading={editSubmitting}
+              disabled={editDiffs.length === 0}
+              onClick={() => void handleSubmitEdit()}
+            >
+              确认修改
+            </Button>
+          </Space>
+        }
+      >
+        {editingPool && (
+          <Space direction="vertical" size={14} style={{ width: '100%' }}>
+            {editError && <Alert type="error" showIcon message={editError} />}
 
-      {/* Destructive Gate: Delete Pool */}
-      <DestructiveConfirmModal
+            <div>
+              <Typography.Text strong style={{ display: 'block', marginBottom: 6 }}>
+                磁带池名称
+              </Typography.Text>
+              <Input
+                aria-label="编辑磁带池名称"
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+              />
+            </div>
+            <div>
+              <Typography.Text strong style={{ display: 'block', marginBottom: 6 }}>
+                文件上限
+              </Typography.Text>
+              <InputNumber
+                aria-label="编辑文件上限"
+                style={{ width: '100%' }}
+                min={1}
+                value={editFileLimit}
+                onChange={(v) => setEditFileLimit(Number(v ?? editingPool.file_limit))}
+              />
+            </div>
+            <div>
+              <Typography.Text strong style={{ display: 'block', marginBottom: 6 }}>
+                介质限制
+              </Typography.Text>
+              <Input
+                aria-label="编辑介质限制"
+                value={editMediaRestriction}
+                onChange={(e) => setEditMediaRestriction(e.target.value)}
+              />
+            </div>
+            <div>
+              <Typography.Text strong style={{ display: 'block', marginBottom: 6 }}>
+                挂载限制
+              </Typography.Text>
+              <InputNumber
+                aria-label="编辑挂载限制"
+                style={{ width: '100%' }}
+                min={0}
+                value={editMountLimit}
+                onChange={(v) => setEditMountLimit(Number(v ?? 0))}
+              />
+            </div>
+            <Space size={20} wrap>
+              <Space>
+                <Switch checked={editLowSpaceEnabled} onChange={setEditLowSpaceEnabled} />
+                <span>低空间提醒</span>
+              </Space>
+              <Space>
+                <span>阈值 (GiB)：</span>
+                <InputNumber
+                  min={0}
+                  disabled={!editLowSpaceEnabled}
+                  value={editLowSpaceThreshold}
+                  onChange={(v) => setEditLowSpaceThreshold(Number(v ?? 0))}
+                />
+              </Space>
+              <Space>
+                <Switch checked={editNoSpaceEnabled} onChange={setEditNoSpaceEnabled} />
+                <span>无空间提醒</span>
+              </Space>
+            </Space>
+
+            <div>
+              <Typography.Text strong style={{ display: 'block', marginBottom: 8 }}>
+                变更差异预览
+              </Typography.Text>
+              {editDiffs.length === 0 ? (
+                <Typography.Text type="secondary">尚未修改任何配置项</Typography.Text>
+              ) : (
+                <Table<PoolDiffItem>
+                  rowKey="field"
+                  size="small"
+                  pagination={false}
+                  dataSource={editDiffs}
+                  columns={[
+                    { title: '配置项', dataIndex: 'label', key: 'label' },
+                    { title: '原值', dataIndex: 'before', key: 'before' },
+                    {
+                      title: '修改后',
+                      dataIndex: 'after',
+                      key: 'after',
+                      render: (v: string) => <Typography.Text strong>{v}</Typography.Text>,
+                    },
+                  ]}
+                />
+              )}
+            </div>
+          </Space>
+        )}
+      </Drawer>
+
+      {/* Delete Pool Confirmation Modal */}
+      <Modal
         open={Boolean(deletingPool)}
-        title="确认删除存储池"
-        actionLabel="删除存储池 (pool-delete)"
-        librarySerial={selectedLibrary ?? '-'}
-        targetLabel={deletingPool ? `${deletingPool.name} (${deletingPool.id})` : '-'}
-        requireTypedTarget={deletingPool?.name}
-        impactSummary="删除存储池为不可逆操作。仅允许删除不包含磁带且无目录项的空池；若池内仍有磁带或目录项，后端将拒绝本次删除并返回具体原因。"
-        loading={deleteSubmitting}
-        onConfirm={handleConfirmDelete}
+        title={`确认删除磁带池：${deletingPool?.name ?? ''}`}
+        okText="确认删除"
+        cancelText="取消"
+        okButtonProps={{ danger: true, loading: deleteSubmitting }}
+        cancelButtonProps={{ disabled: deleteSubmitting }}
+        onOk={() => void handleConfirmDelete()}
         onCancel={() => setDeletingPool(null)}
-      />
+        destroyOnHidden
+      >
+        {deletingPool && (
+          <Space direction="vertical" size={12} style={{ width: '100%' }}>
+            <Alert
+              type="warning"
+              showIcon
+              message="删除前将核对成员与写入状态"
+              description="仅允许删除不含归属磁带且无活动写入的空磁带池。若删除失败，原磁带池记录将保留在列表中。"
+            />
+            <Descriptions bordered size="small" column={1}>
+              <Descriptions.Item label="所属物理带库">
+                {getLibraryDisplay(deletingPool.library_serial)}
+              </Descriptions.Item>
+              <Descriptions.Item label="磁带池名称">{deletingPool.name}</Descriptions.Item>
+              <Descriptions.Item label="磁带池 UUID">
+                <MonoText>{deletingPool.id}</MonoText>
+              </Descriptions.Item>
+            </Descriptions>
+          </Space>
+        )}
+      </Modal>
     </Space>
   );
 };

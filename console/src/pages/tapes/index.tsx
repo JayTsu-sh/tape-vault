@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Button,
@@ -10,29 +10,39 @@ import {
   Space,
   Table,
   Tag,
+  Tooltip,
   Typography,
+  message,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import type { MenuProps } from 'antd';
-import { DownOutlined, ReloadOutlined } from '@ant-design/icons';
+import { DownOutlined } from '@ant-design/icons';
 import { MonoText } from '@/components/MonoText';
+import { PageHeaderBar } from '@/components/PageHeaderBar';
 import { StatusPill } from '@/components/StatusPill';
-import { useLibraryContext } from '@/context/LibraryContext';
+import { ALL_LIBRARIES, useLibraryContext } from '@/context/LibraryContext';
 import { useTaskTracker } from '@/context/TaskTrackerContext';
-import { formatApiError } from '@/services/http';
+import { formatUserFacingError } from '@/services/http';
 import type { SubmitStatefulActionParams } from '@/services/pendingIntents';
 import {
-  buildOnlineTapeMutation,
-  buildValidateTapeMutation,
-  formatCapacityBytes,
+  formatCapacityDisplay,
+  getTapeLibrarySerial,
+  getTapeRowKey,
+  isTapeInSharedIe,
+  isTapeOwnedByOtherLogicalLibrary,
   listFilterLogicalLibraries,
   listFilterPools,
   listLibraryTapes,
   listPoolTapes,
+  listTapesAcrossLibraries,
+  resolveTapeLocationAddress,
+  resolveTapeLocationKind,
+  resolveTapeLogicalLibraryId,
+  resolveTapeLogicalLibraryName,
   resolveTapePoolId,
   resolveTapePoolName,
-  resolveTapeRevision,
-  resolveTapeVolumeUuid,
+  resolveTapePresence,
+  resolveTapePurpose,
 } from '@/services/tapesApi';
 import type {
   CapacityUnit,
@@ -43,142 +53,310 @@ import type {
 import { TapeActionDrawers } from './TapeActionDrawers';
 import {
   formatTapeLocation,
-  getTapeStatusMeta,
+  getTapeOnlineMeta,
+  getTapePresenceMeta,
   TapeDetailDrawer,
 } from './TapeDetailDrawer';
 import type { TapeActionType } from './TapeDetailDrawer';
 
-type StatusFilterValue = 'all' | 'ok' | 'warning_error' | 'offline' | 'blacklisted' | 'unassigned';
+type PurposeFilterValue = 'all' | 'data' | 'cleaning';
+type PooledFilterValue = 'all' | 'pooled' | 'unpooled';
+type OnlineFilterValue = 'all' | 'online' | 'offline' | 'blacklisted';
+type LocationFilterValue = 'all' | 'homeslot' | 'drive' | 'ieslot' | 'unknown';
+
+interface ActionTargetState {
+  type: TapeActionType;
+  tape: EnrichedTape;
+  librarySerial: string;
+  namespace: string;
+  epoch: number | null;
+  pools: TapePoolSummary[];
+}
 
 const TapesPage: React.FC = () => {
-  const { selectedLibrary, namespace, epoch, contextLoading, isReadOnly } = useLibraryContext();
+  const {
+    libraries,
+    selectedLibrary,
+    isAllLibraries,
+    selectedLibrarySerial,
+    activeLibrary,
+    namespace,
+    epoch,
+    contextsByLibrary,
+    contextLoading,
+    isReadOnly,
+    selectLibrary,
+    getContextForLibrary,
+    openSharedIeDrawer,
+  } = useLibraryContext();
   const { submitManagedMutation, subscribeTaskTerminal } = useTaskTracker();
+  const [msgApi, msgContextHolder] = message.useMessage();
 
-  // Filter & display state
-  const [selectedPool, setSelectedPool] = useState<string>('');
+  // 8 Filters state
   const [selectedLogicalLibrary, setSelectedLogicalLibrary] = useState<string>('');
-  const [statusFilter, setStatusFilter] = useState<StatusFilterValue>('all');
+  const [selectedPool, setSelectedPool] = useState<string>('');
   const [searchText, setSearchText] = useState<string>('');
+  const [purposeFilter, setPurposeFilter] = useState<PurposeFilterValue>('all');
+  const [pooledFilter, setPooledFilter] = useState<PooledFilterValue>('all');
+  const [onlineFilter, setOnlineFilter] = useState<OnlineFilterValue>('all');
+  const [locationFilter, setLocationFilter] = useState<LocationFilterValue>('all');
   const [unit, setUnit] = useState<CapacityUnit>('decimal');
 
-  // Filter dropdown options
+  // Filter dropdown options (scoped to selected physical library)
   const [pools, setPools] = useState<TapePoolSummary[]>([]);
   const [logicalLibraries, setLogicalLibraries] = useState<TapeLogicalLibrarySummary[]>([]);
 
-  // Inventory list & cursor pagination state
+  // Inventory list & pagination state
   const [tapes, setTapes] = useState<EnrichedTape[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
   const [listError, setListError] = useState<string | null>(null);
+  const [partialFailureInfo, setPartialFailureInfo] = useState<{
+    loadedCount: number;
+    totalCount: number;
+    failedSerials: string[];
+  } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [cursorStack, setCursorStack] = useState<Array<string | undefined>>([undefined]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [pageRefreshedAt, setPageRefreshedAt] = useState<string | null>(null);
 
   // Detail drawer & action drawers state
   const [detailTape, setDetailTape] = useState<EnrichedTape | null>(null);
-  const [activeAction, setActiveAction] = useState<{
-    type: TapeActionType;
-    tape: EnrichedTape;
-  } | null>(null);
+  const [activeAction, setActiveAction] = useState<ActionTargetState | null>(null);
   const [submitting, setSubmitting] = useState<boolean>(false);
 
   const currentCursor = cursorStack[cursorStack.length - 1];
+  const fetchSeqRef = useRef<number>(0);
+  const llSeqRef = useRef<number>(0);
+  const poolSeqRef = useRef<number>(0);
 
-  // Reset filters and pagination when active physical library changes
+  const libraryNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    libraries.forEach((lib) => {
+      const display =
+        lib.name && lib.name !== lib.library_serial ? `${lib.name} (${lib.library_serial})` : lib.library_serial;
+      map.set(lib.library_serial, display);
+    });
+    return map;
+  }, [libraries]);
+
+  const getLibraryDisplay = useCallback(
+    (serial?: string | null): string => {
+      if (!serial) {
+        return '—';
+      }
+      return libraryNameMap.get(serial) ?? serial;
+    },
+    [libraryNameMap],
+  );
+
+  // Reset filters, cursors, and drawers when active physical library changes (AC02)
   useEffect(() => {
+    fetchSeqRef.current += 1;
+    llSeqRef.current += 1;
+    poolSeqRef.current += 1;
     setSelectedPool('');
     setSelectedLogicalLibrary('');
+    setLogicalLibraries([]);
+    setPools([]);
+    setTapes([]);
     setCursorStack([undefined]);
     setNextCursor(null);
+    setListError(null);
+    setPartialFailureInfo(null);
     setDetailTape(null);
     setActiveAction(null);
     setActionError(null);
   }, [selectedLibrary]);
 
-  // Load logical libraries dropdown
+  // Load logical libraries dropdown for concrete physical library (discarding stale responses)
   useEffect(() => {
-    if (!selectedLibrary || !namespace) {
+    if (!selectedLibrarySerial || !namespace) {
       setLogicalLibraries([]);
       return undefined;
     }
+    const seq = ++llSeqRef.current;
     const controller = new AbortController();
-    void listFilterLogicalLibraries(selectedLibrary, namespace, controller.signal)
+    void listFilterLogicalLibraries(selectedLibrarySerial, namespace, controller.signal)
       .then((res) => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && llSeqRef.current === seq) {
           setLogicalLibraries(res.items ?? []);
         }
       })
       .catch(() => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && llSeqRef.current === seq) {
           setLogicalLibraries([]);
         }
       });
     return () => controller.abort();
-  }, [selectedLibrary, namespace]);
+  }, [selectedLibrarySerial, namespace]);
 
-  // Load pools dropdown (scoped by logical library when selected)
+  // Load pools dropdown for concrete physical library & optional logical library
   useEffect(() => {
-    if (!selectedLibrary || !namespace) {
+    if (!selectedLibrarySerial || !namespace) {
       setPools([]);
       return undefined;
     }
+    const seq = ++poolSeqRef.current;
     const controller = new AbortController();
     void listFilterPools(
-      selectedLibrary,
+      selectedLibrarySerial,
       namespace,
       selectedLogicalLibrary || undefined,
       controller.signal,
     )
       .then((res) => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && poolSeqRef.current === seq) {
           setPools(res.items ?? []);
         }
       })
       .catch(() => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && poolSeqRef.current === seq) {
           setPools([]);
         }
       });
     return () => controller.abort();
-  }, [selectedLibrary, namespace, selectedLogicalLibrary]);
+  }, [selectedLibrarySerial, namespace, selectedLogicalLibrary]);
 
   const fetchTapes = useCallback(
     async (signal?: AbortSignal) => {
-      if (!selectedLibrary || !namespace) {
-        setTapes([]);
-        setNextCursor(null);
-        return;
-      }
+      const seq = ++fetchSeqRef.current;
       setLoading(true);
       setListError(null);
+      setPartialFailureInfo(null);
+
       try {
+        if (isAllLibraries) {
+          if (libraries.length === 0) {
+            if (!signal?.aborted && fetchSeqRef.current === seq) {
+              setTapes([]);
+              setNextCursor(null);
+              setPageRefreshedAt(new Date().toISOString());
+            }
+            return;
+          }
+
+          // Resolve namespaces across all physical libraries
+          const failedContextSerials: string[] = [];
+          const targets: Array<{ library_serial: string; namespace: string }> = [];
+
+          const ctxResults = await Promise.allSettled(
+            libraries.map(async (lib) => {
+              const existingNs =
+                contextsByLibrary[lib.library_serial]?.namespace ?? lib.namespace ?? null;
+              if (existingNs) {
+                return { library_serial: lib.library_serial, namespace: existingNs };
+              }
+              const ctx = await getContextForLibrary(lib.library_serial);
+              if (!ctx?.namespace) {
+                throw new Error('未能获取物理带库上下文');
+              }
+              return { library_serial: lib.library_serial, namespace: ctx.namespace };
+            }),
+          );
+
+          if (signal?.aborted || fetchSeqRef.current !== seq) {
+            return;
+          }
+
+          ctxResults.forEach((res, idx) => {
+            const serial = libraries[idx].library_serial;
+            if (res.status === 'fulfilled') {
+              targets.push(res.value);
+            } else {
+              failedContextSerials.push(serial);
+            }
+          });
+
+          if (targets.length === 0) {
+            if (!signal?.aborted && fetchSeqRef.current === seq) {
+              setTapes([]);
+              setListError('所有物理带库均加载失败，请稍后刷新重试');
+            }
+            return;
+          }
+
+          const crossResult = await listTapesAcrossLibraries(targets, {
+            limit: 100,
+            signal,
+          });
+
+          if (signal?.aborted || fetchSeqRef.current !== seq) {
+            return;
+          }
+
+          const allFailed = [
+            ...failedContextSerials,
+            ...crossResult.failedLibraries.map((f) => f.library_serial),
+          ];
+          if (allFailed.length > 0) {
+            setPartialFailureInfo({
+              loadedCount: crossResult.loadedLibraries.length,
+              totalCount: libraries.length,
+              failedSerials: allFailed,
+            });
+          }
+
+          setTapes(crossResult.items);
+          setNextCursor(null);
+          setPageRefreshedAt(new Date().toISOString());
+          return;
+        }
+
+        if (!selectedLibrarySerial || !namespace) {
+          if (!signal?.aborted && fetchSeqRef.current === seq) {
+            setTapes([]);
+            setNextCursor(null);
+          }
+          return;
+        }
+
         const res = selectedPool
-          ? await listPoolTapes(selectedLibrary, namespace, selectedPool, {
+          ? await listPoolTapes(selectedLibrarySerial, namespace, selectedPool, {
               logicalLibrary: selectedLogicalLibrary || undefined,
               after: currentCursor,
               limit: 100,
               signal,
             })
-          : await listLibraryTapes(selectedLibrary, namespace, {
+          : await listLibraryTapes(selectedLibrarySerial, namespace, {
               logicalLibrary: selectedLogicalLibrary || undefined,
               after: currentCursor,
               limit: 100,
               signal,
             });
-        if (!signal?.aborted) {
-          setTapes(res.items ?? []);
-          setNextCursor(res.next ?? null);
+
+        if (signal?.aborted || fetchSeqRef.current !== seq) {
+          return;
         }
+
+        const taggedItems = (res.items ?? []).map((item) => ({
+          ...item,
+          library_serial: item.library_serial || item.library || selectedLibrarySerial,
+        }));
+        setTapes(taggedItems);
+        setNextCursor(res.next ?? null);
+        setPageRefreshedAt(new Date().toISOString());
       } catch (err) {
-        if (!signal?.aborted) {
-          setListError(formatApiError(err));
+        if (!signal?.aborted && fetchSeqRef.current === seq) {
+          setListError(formatUserFacingError(err));
         }
       } finally {
-        if (!signal?.aborted) {
+        if (!signal?.aborted && fetchSeqRef.current === seq) {
           setLoading(false);
         }
       }
     },
-    [selectedLibrary, namespace, selectedPool, selectedLogicalLibrary, currentCursor],
+    [
+      isAllLibraries,
+      libraries,
+      contextsByLibrary,
+      getContextForLibrary,
+      selectedLibrarySerial,
+      namespace,
+      selectedPool,
+      selectedLogicalLibrary,
+      currentCursor,
+    ],
   );
 
   useEffect(() => {
@@ -190,75 +368,108 @@ const TapesPage: React.FC = () => {
   // Auto-refresh list when a tracked management task reaches terminal state
   useEffect(() => {
     return subscribeTaskTerminal((task) => {
-      if (task.library_serial === selectedLibrary) {
+      if (isAllLibraries || task.library_serial === selectedLibrarySerial) {
         void fetchTapes();
       }
     });
-  }, [subscribeTaskTerminal, selectedLibrary, fetchTapes]);
+  }, [subscribeTaskTerminal, isAllLibraries, selectedLibrarySerial, fetchTapes]);
 
   const handleSubmitMutation = useCallback(
     async (params: SubmitStatefulActionParams) => {
       setSubmitting(true);
       setActionError(null);
       try {
-        await submitManagedMutation(params);
+        const outcome = await submitManagedMutation(params);
+        if (outcome.outcome === 'confirmed') {
+          msgApi.info('已提交，可前往任务中心查看进度');
+        }
       } catch (err) {
-        setActionError(formatApiError(err));
+        setActionError(formatUserFacingError(err));
       } finally {
         setSubmitting(false);
       }
     },
-    [submitManagedMutation],
+    [submitManagedMutation, msgApi],
   );
 
   const handleTriggerAction = useCallback(
-    (action: TapeActionType, tape: EnrichedTape) => {
-      if (!selectedLibrary || !namespace) {
+    async (action: TapeActionType, tape: EnrichedTape) => {
+      if (resolveTapePurpose(tape) === 'cleaning') {
+        setActionError('清洗带不支持数据带操作');
         return;
       }
-      if (epoch === null) {
-        setActionError('当前物理带库管理代次未就绪，请等待上下文加载完成后重试');
-        return;
-      }
-      const poolId = resolveTapePoolId(tape);
-      const volumeUuid = resolveTapeVolumeUuid(tape);
-      const revision = resolveTapeRevision(tape);
 
-      if (action === 'online' || action === 'validate') {
-        if (!poolId || !volumeUuid || revision === null) {
-          setActionError('该操作仅支持已分池且具备卷 UUID 与有效修订号的磁带');
+      const targetSerial = getTapeLibrarySerial(tape, selectedLibrarySerial);
+      if (!targetSerial) {
+        setActionError('无法识别该磁带所属物理带库，请刷新后重试');
+        return;
+      }
+
+      let targetNamespace =
+        targetSerial === selectedLibrarySerial
+          ? namespace
+          : (contextsByLibrary[targetSerial]?.namespace ?? null);
+      let targetEpoch =
+        targetSerial === selectedLibrarySerial
+          ? epoch
+          : (contextsByLibrary[targetSerial]?.window?.accepting ?? null);
+
+      if (!targetNamespace || targetEpoch === null) {
+        try {
+          const ctx = await getContextForLibrary(targetSerial);
+          targetNamespace = ctx?.namespace ?? targetNamespace;
+          targetEpoch = ctx?.window?.accepting ?? targetEpoch;
+        } catch (err) {
+          setActionError(formatUserFacingError(err));
           return;
         }
-        const spec =
-          action === 'online'
-            ? buildOnlineTapeMutation({
-                serial: selectedLibrary,
-                namespace,
-                epoch,
-                barcode: tape.barcode,
-                pool: poolId,
-                volume: volumeUuid,
-                revision,
-                logicalLibrary: selectedLogicalLibrary || undefined,
-              })
-            : buildValidateTapeMutation({
-                serial: selectedLibrary,
-                namespace,
-                epoch,
-                barcode: tape.barcode,
-                pool: poolId,
-                volume: volumeUuid,
-                revision,
-                logicalLibrary: selectedLogicalLibrary || undefined,
-              });
-        void handleSubmitMutation(spec);
+      }
+
+      if (!targetNamespace) {
+        setActionError('当前物理带库操作环境尚未就绪，请稍后重试');
         return;
       }
 
-      setActiveAction({ type: action, tape });
+      let targetPools = pools;
+      if (
+        (action === 'assign' || action === 'import') &&
+        (isAllLibraries || targetSerial !== selectedLibrarySerial)
+      ) {
+        try {
+          const poolRes = await listFilterPools(targetSerial, targetNamespace);
+          targetPools = poolRes.items ?? [];
+        } catch {
+          targetPools = [];
+        }
+      }
+
+      setActionError(null);
+      setActiveAction({
+        type: action,
+        tape,
+        librarySerial: targetSerial,
+        namespace: targetNamespace,
+        epoch: targetEpoch,
+        pools: targetPools,
+      });
     },
-    [selectedLibrary, namespace, epoch, selectedLogicalLibrary, handleSubmitMutation],
+    [
+      selectedLibrarySerial,
+      namespace,
+      epoch,
+      contextsByLibrary,
+      getContextForLibrary,
+      pools,
+      isAllLibraries,
+    ],
   );
+
+  const allowedPoolIdsForActiveLL = useMemo(() => {
+    if (!selectedLogicalLibrary) {
+      return null;
+    }
+    return new Set(pools.map((p) => p.id));
+  }, [selectedLogicalLibrary, pools]);
 
   const filteredTapes = useMemo(() => {
     const keyword = searchText.trim().toLowerCase();
@@ -266,30 +477,33 @@ const TapesPage: React.FC = () => {
       selectedLogicalLibrary && !selectedPool
         ? logicalLibraries.find((ll) => ll.id === selectedLogicalLibrary)
         : undefined;
-    const allowedPoolIds =
-      selectedLogicalLibrary && !selectedPool ? new Set(pools.map((p) => p.id)) : null;
     const allowedStorageSlots = activeLL?.resources?.storage_slots
       ? new Set(activeLL.resources.storage_slots)
       : null;
-    const allowedIeSlots = activeLL?.resources?.ie_slots
-      ? new Set(activeLL.resources.ie_slots)
-      : null;
-    const allowedDrives = activeLL?.resources?.drives
-      ? new Set(activeLL.resources.drives)
-      : null;
+    const allowedDrives = activeLL?.resources?.drives ? new Set(activeLL.resources.drives) : null;
 
     return tapes.filter((tape) => {
       const poolId = resolveTapePoolId(tape);
       const poolName = resolveTapePoolName(tape) ?? '';
+      const purpose = resolveTapePurpose(tape);
+      const locKind = resolveTapeLocationKind(tape);
+      const inSharedIe = locKind === 'ieslot';
 
-      if (selectedLogicalLibrary && !selectedPool) {
-        if (poolId) {
-          if (allowedPoolIds && !allowedPoolIds.has(poolId)) {
+      // Logical library filter:
+      // Keep tapes in Shared I/E visible (with original A1 ownership preserved, AC15!),
+      // and keep tapes belonging to this logical library's pools, storage slots, or drives.
+      if (selectedLogicalLibrary && !selectedPool && !inSharedIe) {
+        const explicitLl = resolveTapeLogicalLibraryId(tape);
+        if (explicitLl) {
+          if (explicitLl !== selectedLogicalLibrary) {
+            return false;
+          }
+        } else if (poolId) {
+          if (allowedPoolIdsForActiveLL && !allowedPoolIdsForActiveLL.has(poolId)) {
             return false;
           }
         } else {
-          const kind = tape.location_kind;
-          const addr = tape.address;
+          const addr = resolveTapeLocationAddress(tape);
           const locDrive =
             tape.location && typeof tape.location.drive_serial === 'string'
               ? tape.location.drive_serial
@@ -297,52 +511,83 @@ const TapesPage: React.FC = () => {
                 ? tape.location.serial
                 : null;
           const inStorageSlot =
-            kind === 'homeslot' &&
+            locKind === 'homeslot' &&
             typeof addr === 'number' &&
             Boolean(allowedStorageSlots?.has(addr));
-          const inIeSlot =
-            kind === 'ieslot' && typeof addr === 'number' && Boolean(allowedIeSlots?.has(addr));
-          const inDrive =
-            kind === 'drive' && Boolean(locDrive && allowedDrives?.has(locDrive));
-          if (!inStorageSlot && !inIeSlot && !inDrive) {
+          const inDrive = locKind === 'drive' && Boolean(locDrive && allowedDrives?.has(locDrive));
+          if ((allowedStorageSlots || allowedDrives) && !inStorageSlot && !inDrive) {
             return false;
           }
         }
       }
 
+      // Purpose filter
+      if (purposeFilter !== 'all' && purpose !== purposeFilter) {
+        return false;
+      }
+
+      // Pooled filter
+      if (pooledFilter === 'pooled' && !poolId) {
+        return false;
+      }
+      if (pooledFilter === 'unpooled' && poolId) {
+        return false;
+      }
+
+      // Online status filter
       const isBlacklisted = Boolean(tape.blacklisted || tape.assignment?.blacklisted);
       const isOffline =
         tape.offline === true || tape.online === false || tape.assignment?.online === false;
-      const status = (tape.status ?? '').toLowerCase();
+      const isOnline =
+        !isBlacklisted &&
+        !isOffline &&
+        (tape.online === true || tape.assignment?.online === true);
 
-      if (statusFilter === 'ok' && (status !== 'ok' || isBlacklisted || isOffline)) {
+      if (onlineFilter === 'online' && !isOnline) {
         return false;
       }
-      if (
-        statusFilter === 'warning_error' &&
-        !['warning', 'degraded', 'error'].includes(status)
-      ) {
+      if (onlineFilter === 'offline' && !isOffline) {
         return false;
       }
-      if (statusFilter === 'offline' && !isOffline) {
-        return false;
-      }
-      if (statusFilter === 'blacklisted' && !isBlacklisted) {
-        return false;
-      }
-      if (statusFilter === 'unassigned' && poolId) {
+      if (onlineFilter === 'blacklisted' && !isBlacklisted) {
         return false;
       }
 
+      // Location filter
+      if (locationFilter !== 'all' && locKind !== locationFilter) {
+        return false;
+      }
+
+      // Barcode / pool keyword search
       if (keyword) {
-        const hay = `${tape.barcode} ${poolName} ${poolId ?? ''}`.toLowerCase();
+        const libSerial = getTapeLibrarySerial(tape, selectedLibrarySerial);
+        const hay = `${tape.barcode} ${poolName} ${poolId ?? ''} ${libSerial}`.toLowerCase();
         if (!hay.includes(keyword)) {
           return false;
         }
       }
       return true;
     });
-  }, [tapes, statusFilter, searchText, selectedLogicalLibrary, selectedPool, logicalLibraries, pools]);
+  }, [
+    tapes,
+    searchText,
+    selectedLogicalLibrary,
+    selectedPool,
+    logicalLibraries,
+    allowedPoolIdsForActiveLL,
+    purposeFilter,
+    pooledFilter,
+    onlineFilter,
+    locationFilter,
+    selectedLibrarySerial,
+  ]);
+
+  const hasClientFilterActive =
+    Boolean(searchText.trim()) ||
+    purposeFilter !== 'all' ||
+    pooledFilter !== 'all' ||
+    onlineFilter !== 'all' ||
+    locationFilter !== 'all';
 
   const columns: ColumnsType<EnrichedTape> = useMemo(
     () => [
@@ -350,7 +595,7 @@ const TapesPage: React.FC = () => {
         title: '条码',
         dataIndex: 'barcode',
         key: 'barcode',
-        width: 150,
+        width: 140,
         render: (barcode: string, record) => (
           <Button
             type="link"
@@ -362,136 +607,266 @@ const TapesPage: React.FC = () => {
         ),
       },
       {
-        title: '位置 / 槽位',
-        key: 'location',
-        width: 140,
-        render: (_, record) => <span>{formatTapeLocation(record)}</span>,
+        title: '物理库',
+        key: 'library',
+        width: 150,
+        render: (_, record) => {
+          const serial = getTapeLibrarySerial(record, selectedLibrarySerial);
+          return <span>{getLibraryDisplay(serial)}</span>;
+        },
       },
       {
-        title: '所属存储池',
+        title: '磁带池',
         key: 'pool',
         width: 180,
         render: (_, record) => {
           const poolId = resolveTapePoolId(record);
           const poolName = resolveTapePoolName(record);
+          const llName = resolveTapeLogicalLibraryName(record);
+          const llId = resolveTapeLogicalLibraryId(record);
           if (!poolId) {
-            return <Tag>未分池</Tag>;
+            return (
+              <Space direction="vertical" size={2}>
+                <Tag style={{ marginInlineEnd: 0 }}>未分池</Tag>
+                {(llName || llId) && (
+                  <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                    逻辑库：{llName ?? llId}
+                  </Typography.Text>
+                )}
+              </Space>
+            );
           }
           return (
             <Space direction="vertical" size={0}>
-              <span>{poolName ?? '-'}</span>
+              <span>{poolName ?? '—'}</span>
               <Typography.Text type="secondary" style={{ fontSize: 11 }}>
                 <MonoText>{poolId.slice(0, 8)}…</MonoText>
+                {(llName || llId) && ` · ${llName ?? llId}`}
               </Typography.Text>
             </Space>
           );
         },
       },
       {
-        title: '状态',
-        key: 'status',
+        title: '用途',
+        key: 'purpose',
+        width: 90,
+        render: (_, record) => {
+          const purpose = resolveTapePurpose(record);
+          return purpose === 'cleaning' ? (
+            <Tag color="purple">清洗带</Tag>
+          ) : (
+            <Tag color="blue">数据带</Tag>
+          );
+        },
+      },
+      {
+        title: '库存状态',
+        key: 'presence',
         width: 120,
         render: (_, record) => {
-          const meta = getTapeStatusMeta(record);
+          const meta = getTapePresenceMeta(record);
+          const isPooledNotObserved =
+            Boolean(resolveTapePoolId(record)) && resolveTapePresence(record) === 'not_observed';
+          return (
+            <Space direction="vertical" size={0}>
+              <StatusPill tone={meta.tone}>{meta.label}</StatusPill>
+              {isPooledNotObserved && (
+                <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                  保留原归属
+                </Typography.Text>
+              )}
+            </Space>
+          );
+        },
+      },
+      {
+        title: '当前位置',
+        key: 'location',
+        width: 150,
+        render: (_, record) => {
+          const inIe = isTapeInSharedIe(record);
+          const serial = getTapeLibrarySerial(record, selectedLibrarySerial);
+          return (
+            <Space size={4} wrap>
+              <span>{formatTapeLocation(record)}</span>
+              {inIe && serial && (
+                <Button
+                  type="link"
+                  size="small"
+                  style={{ padding: 0, height: 'auto', fontSize: 12 }}
+                  onClick={() => openSharedIeDrawer(serial)}
+                >
+                  共享区
+                </Button>
+              )}
+            </Space>
+          );
+        },
+      },
+      {
+        title: '在线状态',
+        key: 'online',
+        width: 100,
+        render: (_, record) => {
+          if (resolveTapePurpose(record) === 'cleaning') {
+            return <Typography.Text type="secondary">—</Typography.Text>;
+          }
+          const meta = getTapeOnlineMeta(record);
           return <StatusPill tone={meta.tone}>{meta.label}</StatusPill>;
         },
       },
       {
-        title: `容量（${unit === 'binary' ? 'TiB/GiB' : 'TB/GB'}）`,
-        key: 'capacity',
-        width: 220,
-        render: (_, record) => (
-          <Space direction="vertical" size={0}>
-            <MonoText>
-              {formatCapacityBytes(record.used, unit)} / {formatCapacityBytes(record.usable, unit)}
-            </MonoText>
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              剩余 {formatCapacityBytes(record.available, unit)}
-            </Typography.Text>
-          </Space>
-        ),
+        title: `剩余容量（${unit === 'binary' ? 'GiB/TiB' : 'GB/TB'}）`,
+        key: 'available',
+        width: 150,
+        render: (_, record) => {
+          if (resolveTapePurpose(record) === 'cleaning') {
+            return <Typography.Text type="secondary">—</Typography.Text>;
+          }
+          return <MonoText>{formatCapacityDisplay(record.available, unit)}</MonoText>;
+        },
       },
       {
         title: '操作',
         key: 'actions',
-        width: 320,
+        width: 310,
         render: (_, record) => {
+          const isCleaning = resolveTapePurpose(record) === 'cleaning';
           const isPooled = Boolean(resolveTapePoolId(record));
+          const inSharedIe = isTapeInSharedIe(record);
+          const ownedByOtherLL = isTapeOwnedByOtherLogicalLibrary(
+            record,
+            selectedLogicalLibrary || null,
+            allowedPoolIdsForActiveLL,
+          );
+
+          if (isCleaning) {
+            return (
+              <Space size={6} wrap>
+                <Button size="small" onClick={() => setDetailTape(record)}>
+                  详情
+                </Button>
+                <Tooltip title="清洗带仅用于驱动器清洁，不支持数据带操作">
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    清洗带（无数据带操作）
+                  </Typography.Text>
+                </Tooltip>
+              </Space>
+            );
+          }
+
+          if (ownedByOtherLL) {
+            const ownerLabel =
+              resolveTapeLogicalLibraryName(record) ??
+              resolveTapeLogicalLibraryId(record) ??
+              '其他逻辑库';
+            return (
+              <Space size={6} wrap>
+                <Button size="small" onClick={() => setDetailTape(record)}>
+                  详情
+                </Button>
+                <Tooltip title={`该磁带归属「${ownerLabel}」，当前逻辑库视图不可移动或纳管`}>
+                  <Tag color="default" style={{ marginInlineEnd: 0 }}>
+                    归属 {ownerLabel}
+                  </Tag>
+                </Tooltip>
+              </Space>
+            );
+          }
+
           const moreItems: MenuProps['items'] = isPooled
             ? [
                 {
-                  key: 'online',
-                  label: '上线 (Online)',
-                  onClick: () => handleTriggerAction('online', record),
-                },
-                {
-                  key: 'set',
-                  label: '属性设置 (Set)',
-                  onClick: () => handleTriggerAction('set', record),
-                },
-                {
                   key: 'import',
-                  label: '导入索引 (Import)',
-                  onClick: () => handleTriggerAction('import', record),
+                  label: '导入已有数据',
+                  onClick: () => void handleTriggerAction('import', record),
                 },
                 {
                   key: 'assign',
-                  label: '重新分配/格式化 (Assign)',
-                  onClick: () => handleTriggerAction('assign', record),
+                  label: '初始化并分配',
+                  onClick: () => void handleTriggerAction('assign', record),
+                },
+                {
+                  key: 'online',
+                  label: '上线',
+                  onClick: () => void handleTriggerAction('online', record),
+                },
+                {
+                  key: 'offline',
+                  label: '下线',
+                  onClick: () => void handleTriggerAction('offline', record),
+                },
+                {
+                  key: 'set',
+                  label: '黑名单设置',
+                  onClick: () => void handleTriggerAction('set', record),
+                },
+                {
+                  key: 'validate',
+                  label: '校验磁带',
+                  onClick: () => void handleTriggerAction('validate', record),
                 },
                 { type: 'divider' },
                 {
                   key: 'unassign',
-                  label: '退池 (Unassign)',
-                  onClick: () => handleTriggerAction('unassign', record),
+                  label: '取消分配',
+                  onClick: () => void handleTriggerAction('unassign', record),
+                },
+                {
+                  key: 'reclaim',
+                  label: '空间回收',
+                  danger: true,
+                  onClick: () => void handleTriggerAction('reclaim', record),
                 },
               ]
-            : [];
+            : [
+                {
+                  key: inSharedIe ? 'move_home' : 'move_ie',
+                  label: inSharedIe ? '移回归位槽' : '移至进出口',
+                  onClick: () =>
+                    void handleTriggerAction(inSharedIe ? 'move_home' : 'move_ie', record),
+                },
+              ];
 
           return (
             <Space size={4} wrap>
               <Button size="small" onClick={() => setDetailTape(record)}>
                 详情
               </Button>
-              <Button
-                size="small"
-                disabled={isReadOnly}
-                onClick={() => handleTriggerAction('move', record)}
-              >
-                移动
-              </Button>
               {!isPooled ? (
-                <Button
-                  size="small"
-                  type="primary"
-                  disabled={isReadOnly}
-                  onClick={() => handleTriggerAction('assign', record)}
-                >
-                  入池
-                </Button>
+                <>
+                  <Button
+                    size="small"
+                    type="primary"
+                    disabled={isReadOnly}
+                    onClick={() => void handleTriggerAction('assign', record)}
+                  >
+                    初始化并分配
+                  </Button>
+                  <Button
+                    size="small"
+                    disabled={isReadOnly}
+                    onClick={() => void handleTriggerAction('import', record)}
+                  >
+                    导入已有数据
+                  </Button>
+                  <Dropdown menu={{ items: moreItems }} trigger={['click']} disabled={isReadOnly}>
+                    <Button size="small" disabled={isReadOnly}>
+                      更多 <DownOutlined />
+                    </Button>
+                  </Dropdown>
+                </>
               ) : (
                 <>
                   <Button
                     size="small"
                     disabled={isReadOnly}
-                    onClick={() => handleTriggerAction('offline', record)}
+                    onClick={() =>
+                      void handleTriggerAction(inSharedIe ? 'move_home' : 'move_ie', record)
+                    }
                   >
-                    下线
-                  </Button>
-                  <Button
-                    size="small"
-                    disabled={isReadOnly}
-                    onClick={() => handleTriggerAction('validate', record)}
-                  >
-                    校验
-                  </Button>
-                  <Button
-                    size="small"
-                    danger
-                    disabled={isReadOnly}
-                    onClick={() => handleTriggerAction('reclaim', record)}
-                  >
-                    回收
+                    {inSharedIe ? '移回归位槽' : '移至进出口'}
                   </Button>
                   <Dropdown menu={{ items: moreItems }} trigger={['click']} disabled={isReadOnly}>
                     <Button size="small" disabled={isReadOnly}>
@@ -505,7 +880,16 @@ const TapesPage: React.FC = () => {
         },
       },
     ],
-    [unit, isReadOnly, handleTriggerAction],
+    [
+      unit,
+      isReadOnly,
+      selectedLibrarySerial,
+      selectedLogicalLibrary,
+      allowedPoolIdsForActiveLL,
+      getLibraryDisplay,
+      openSharedIeDrawer,
+      handleTriggerAction,
+    ],
   );
 
   const handlePoolFilterChange = (val: string) => {
@@ -529,45 +913,86 @@ const TapesPage: React.FC = () => {
     setCursorStack((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
   };
 
+  const detailSerial = detailTape ? getTapeLibrarySerial(detailTape, selectedLibrarySerial) : null;
+  const detailNamespace =
+    detailSerial && detailSerial === selectedLibrarySerial
+      ? namespace
+      : detailSerial
+        ? (contextsByLibrary[detailSerial]?.namespace ?? null)
+        : null;
+  const detailOwnedByOtherLL = detailTape
+    ? isTapeOwnedByOtherLogicalLibrary(
+        detailTape,
+        selectedLogicalLibrary || null,
+        allowedPoolIdsForActiveLL,
+      )
+    : false;
+
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      <Card
-        style={{ borderColor: '#e0e7ef', borderRadius: 6 }}
-        title={
-          <Space>
-            <span>磁带管理</span>
-            <Typography.Text type="secondary" style={{ fontSize: 13, fontWeight: 400 }}>
-              物理带库：<MonoText>{selectedLibrary ?? '-'}</MonoText>
-            </Typography.Text>
-          </Space>
+      {msgContextHolder}
+
+      <PageHeaderBar
+        title="磁带"
+        breadcrumbs={[{ title: '介质管理' }, { title: '磁带' }]}
+        subtitle="查看每盘磁带的位置、用途、分池归属与剩余容量，并执行生命周期维护操作"
+        inventoryCollectedAt={
+          activeLibrary?.inventory_collected_at ??
+          activeLibrary?.inventory_observation?.observed_at ??
+          null
         }
+        inventoryState={activeLibrary?.inventory_state ?? null}
+        pageRefreshedAt={pageRefreshedAt}
+        refreshing={loading}
+        onRefresh={() => void fetchTapes()}
         extra={
-          <Space wrap>
-            <Segmented
-              value={unit}
-              onChange={(val) => setUnit(val as CapacityUnit)}
+          <Segmented
+            value={unit}
+            onChange={(val) => setUnit(val as CapacityUnit)}
+            options={[
+              { label: '十进制 (GB/TB)', value: 'decimal' },
+              { label: '二进制 (GiB/TiB)', value: 'binary' },
+            ]}
+          />
+        }
+      />
+
+      {partialFailureInfo && (
+        <Alert
+          type="warning"
+          showIcon
+          message={`已获取 ${partialFailureInfo.loadedCount}/${partialFailureInfo.totalCount} 座带库，统计仅含已加载的带库`}
+          description={`加载失败的物理带库：${partialFailureInfo.failedSerials.map((s) => getLibraryDisplay(s)).join('、')}。`}
+          action={
+            <Button size="small" onClick={() => void fetchTapes()}>
+              重新加载
+            </Button>
+          }
+        />
+      )}
+
+      <Card style={{ borderColor: '#e0e7ef', borderRadius: 6 }}>
+        <Space direction="vertical" size={14} style={{ width: '100%' }}>
+          {/* 8 Filters toolbar */}
+          <Space wrap size={10} style={{ width: '100%' }}>
+            <Select
+              aria-label="按物理带库筛选"
+              style={{ minWidth: 160 }}
+              value={selectedLibrary ?? ALL_LIBRARIES}
+              onChange={(val) => selectLibrary(val)}
               options={[
-                { label: '十进制 (TB/GB)', value: 'decimal' },
-                { label: '二进制 (TiB/GiB)', value: 'binary' },
+                { value: ALL_LIBRARIES, label: '全部物理带库' },
+                ...libraries.map((lib) => ({
+                  value: lib.library_serial,
+                  label: getLibraryDisplay(lib.library_serial),
+                })),
               ]}
             />
-            <Button
-              icon={<ReloadOutlined />}
-              onClick={() => void fetchTapes()}
-              loading={loading}
-            >
-              刷新
-            </Button>
-          </Space>
-        }
-      >
-        <Space direction="vertical" size={14} style={{ width: '100%' }}>
-          {/* Filter toolbar */}
-          <Space wrap size={12} style={{ width: '100%' }}>
             <Select
               aria-label="按逻辑带库筛选"
-              style={{ minWidth: 180 }}
+              style={{ minWidth: 150 }}
               value={selectedLogicalLibrary}
+              disabled={isAllLibraries}
               onChange={handleLogicalLibraryChange}
               options={[
                 { value: '', label: '全部逻辑带库' },
@@ -575,36 +1000,78 @@ const TapesPage: React.FC = () => {
               ]}
             />
             <Select
-              aria-label="按存储池筛选"
-              style={{ minWidth: 180 }}
+              aria-label="按普通磁带池筛选"
+              style={{ minWidth: 150 }}
               value={selectedPool}
+              disabled={isAllLibraries}
               onChange={handlePoolFilterChange}
               options={[
-                { value: '', label: '全部存储池' },
+                { value: '', label: '全部普通池' },
                 ...pools.map((p) => ({ value: p.id, label: p.name })),
               ]}
             />
             <Select
-              aria-label="按状态筛选"
-              style={{ minWidth: 150 }}
-              value={statusFilter}
-              onChange={(val) => setStatusFilter(val as StatusFilterValue)}
+              aria-label="按用途筛选"
+              style={{ minWidth: 120 }}
+              value={purposeFilter}
+              onChange={(val) => setPurposeFilter(val as PurposeFilterValue)}
               options={[
-                { value: 'all', label: '全部状态' },
-                { value: 'ok', label: '正常' },
-                { value: 'warning_error', label: '告警 / 异常' },
-                { value: 'offline', label: '已下线' },
-                { value: 'blacklisted', label: '已拉黑' },
-                { value: 'unassigned', label: '未分池' },
+                { value: 'all', label: '全部用途' },
+                { value: 'data', label: '数据带' },
+                { value: 'cleaning', label: '清洗带' },
               ]}
             />
-            <Input
-              allowClear
-              style={{ width: 220 }}
-              value={searchText}
-              onChange={(e) => setSearchText(e.target.value)}
-              placeholder="搜索条码或存储池..."
+            <Select
+              aria-label="按是否分池筛选"
+              style={{ minWidth: 130 }}
+              value={pooledFilter}
+              onChange={(val) => setPooledFilter(val as PooledFilterValue)}
+              options={[
+                { value: 'all', label: '全部分池状态' },
+                { value: 'pooled', label: '已分池' },
+                { value: 'unpooled', label: '未分池' },
+              ]}
             />
+            <Select
+              aria-label="按在线状态筛选"
+              style={{ minWidth: 130 }}
+              value={onlineFilter}
+              onChange={(val) => setOnlineFilter(val as OnlineFilterValue)}
+              options={[
+                { value: 'all', label: '全部在线状态' },
+                { value: 'online', label: '在线' },
+                { value: 'offline', label: '离线' },
+                { value: 'blacklisted', label: '已拉黑' },
+              ]}
+            />
+            <Select
+              aria-label="按位置筛选"
+              style={{ minWidth: 130 }}
+              value={locationFilter}
+              onChange={(val) => setLocationFilter(val as LocationFilterValue)}
+              options={[
+                { value: 'all', label: '全部位置' },
+                { value: 'homeslot', label: '存储槽' },
+                { value: 'drive', label: '驱动器' },
+                { value: 'ieslot', label: '共享 I/E' },
+                { value: 'unknown', label: '位置未知' },
+              ]}
+            />
+            <Space size={6} align="center">
+              <Input
+                allowClear
+                aria-label="按条码搜索"
+                style={{ width: 200 }}
+                value={searchText}
+                onChange={(e) => setSearchText(e.target.value)}
+                placeholder="搜索条码或磁带池..."
+              />
+              {(hasClientFilterActive || nextCursor || tapes.length > 0) && (
+                <Tag color="default" style={{ marginInlineEnd: 0 }}>
+                  仅筛选已加载结果
+                </Tag>
+              )}
+            </Space>
           </Space>
 
           {listError && (
@@ -622,7 +1089,7 @@ const TapesPage: React.FC = () => {
             <Alert
               type="error"
               showIcon
-              message="磁带生命周期操作失败"
+              message="磁带操作未能提交"
               description={actionError}
               closable
               onClose={() => setActionError(null)}
@@ -630,13 +1097,16 @@ const TapesPage: React.FC = () => {
           )}
 
           <Table<EnrichedTape>
-            rowKey="barcode"
+            rowKey={(record) => getTapeRowKey(record, selectedLibrarySerial)}
             columns={columns}
             dataSource={filteredTapes}
             loading={loading || contextLoading}
             pagination={false}
             size="middle"
-            scroll={{ x: 1080 }}
+            scroll={{ x: 1260 }}
+            locale={{
+              emptyText: loading ? '正在加载磁带库存…' : '当前筛选条件下无磁带记录',
+            }}
           />
 
           <div
@@ -648,16 +1118,19 @@ const TapesPage: React.FC = () => {
             }}
           >
             <Typography.Text type="secondary">
-              当前页显示 {filteredTapes.length} / {tapes.length} 盘磁带（第 {cursorStack.length} 页）
+              当前已加载 {tapes.length} 盘，筛选后显示 {filteredTapes.length} 盘
+              {!isAllLibraries ? `（第 ${cursorStack.length} 页）` : '（跨库汇总视图）'}
             </Typography.Text>
-            <Space>
-              <Button disabled={cursorStack.length <= 1 || loading} onClick={handlePrevPage}>
-                上一页
-              </Button>
-              <Button disabled={!nextCursor || loading} onClick={handleNextPage}>
-                下一页
-              </Button>
-            </Space>
+            {!isAllLibraries && (
+              <Space>
+                <Button disabled={cursorStack.length <= 1 || loading} onClick={handlePrevPage}>
+                  上一页
+                </Button>
+                <Button disabled={!nextCursor || loading} onClick={handleNextPage}>
+                  下一页
+                </Button>
+              </Space>
+            )}
           </div>
         </Space>
       </Card>
@@ -665,26 +1138,30 @@ const TapesPage: React.FC = () => {
       <TapeDetailDrawer
         open={Boolean(detailTape)}
         tape={detailTape}
-        librarySerial={selectedLibrary}
-        namespace={namespace}
+        librarySerial={detailSerial}
+        libraryDisplayName={getLibraryDisplay(detailSerial)}
+        namespace={detailNamespace}
         logicalLibrary={selectedLogicalLibrary || undefined}
+        ownedByOtherLogicalLibrary={detailOwnedByOtherLL}
         unit={unit}
         isReadOnly={isReadOnly}
         onClose={() => setDetailTape(null)}
+        onOpenSharedIe={(serial) => openSharedIeDrawer(serial)}
         onTriggerAction={(action, tape) => {
           setDetailTape(null);
-          handleTriggerAction(action, tape);
+          void handleTriggerAction(action, tape);
         }}
       />
 
       <TapeActionDrawers
         action={activeAction?.type ?? null}
         tape={activeAction?.tape ?? null}
-        librarySerial={selectedLibrary}
-        namespace={namespace}
-        epoch={epoch}
+        librarySerial={activeAction?.librarySerial ?? null}
+        libraryDisplayName={getLibraryDisplay(activeAction?.librarySerial)}
+        namespace={activeAction?.namespace ?? null}
+        epoch={activeAction?.epoch ?? null}
         logicalLibrary={selectedLogicalLibrary || undefined}
-        pools={pools}
+        pools={activeAction?.pools ?? pools}
         submitting={submitting}
         onClose={() => setActiveAction(null)}
         onSubmitMutation={handleSubmitMutation}

@@ -12,13 +12,20 @@ import {
   buildValidateTapeMutation,
   encodeBase64UrlNoPad,
   formatCapacityBytes,
+  formatCapacityDisplay,
   getLibraryTape,
   getPoolTape,
   getTapePolicy,
+  getTapeRowKey,
+  isTapeInSharedIe,
+  isTapeOwnedByOtherLogicalLibrary,
   listFilterLogicalLibraries,
   listFilterPools,
   listLibraryTapes,
   listPoolTapes,
+  listTapesAcrossLibraries,
+  resolveTapePresence,
+  resolveTapePurpose,
 } from '../tapesApi';
 
 function jsonResponse(status: number, body: unknown) {
@@ -445,6 +452,64 @@ describe('tapesApi', () => {
       expect(serializeCanonicalJson(reclaimMutation.body)).toBe(
         `{"change":{"barcode":"${BARCODE}","confirm_format":true,"kind":"media-reclaim","pool":"${POOL_ID}","revision":7,"unassign":true,"volume":"${VOL_ID}"},"epoch":6,"library":"${SERIAL}","namespace":"${NS}","operation":"${OP_ID}","version":1}`,
       );
+    });
+  });
+
+  describe('P05 domain helpers & cross-library loading (AC02, AC07, AC12, AC15)', () => {
+    it('keys same barcode across libraries independently via library_serial:barcode (AC02)', () => {
+      expect(getTapeRowKey({ barcode: 'AA001L8', library_serial: 'LIB-A' })).toBe('LIB-A:AA001L8');
+      expect(getTapeRowKey({ barcode: 'AA001L8', library_serial: 'LIB-B' })).toBe('LIB-B:AA001L8');
+      expect(formatCapacityDisplay(null, 'decimal')).toBe('—');
+      expect(formatCapacityDisplay(10_000_000_000_000, 'decimal')).toBe('10.00 TB');
+    });
+
+    it('resolves cleaning purpose, presence states, and cross-logical-library Shared I/E ownership (AC07, AC15)', () => {
+      expect(resolveTapePurpose({ barcode: 'CLN001L8', purpose: 'cleaning' })).toBe('cleaning');
+      expect(resolveTapePurpose({ barcode: 'CLN002L8', cleaning: true })).toBe('cleaning');
+      expect(resolveTapePurpose({ barcode: 'T00001L8' })).toBe('data');
+
+      expect(resolveTapePresence({ barcode: 'T1', presence: 'observed' })).toBe('observed');
+      expect(resolveTapePresence({ barcode: 'T2', presence: 'not_observed' })).toBe('not_observed');
+      expect(resolveTapePresence({ barcode: 'T3', presence: undefined })).toBe('unknown');
+
+      const sharedIeTape = {
+        barcode: 'AA001L8',
+        library_serial: 'LIB-A',
+        location_kind: 'ieslot',
+        address: 1,
+        pool_id: 'pool-pa',
+        logical_library_id: 'll-a1',
+        logical_library_name: 'A1',
+      };
+      expect(isTapeInSharedIe(sharedIeTape)).toBe(true);
+      expect(isTapeOwnedByOtherLogicalLibrary(sharedIeTape, 'll-a2')).toBe(true);
+      expect(isTapeOwnedByOtherLogicalLibrary(sharedIeTape, 'll-a1')).toBe(false);
+    });
+
+    it('aggregates tapes across libraries and reports partial failure without dropping loaded libraries (AC12)', async () => {
+      const fetchMock = jest
+        .fn()
+        .mockResolvedValueOnce(
+          jsonResponse(200, {
+            library_serial: 'LIB-A',
+            namespace: NS,
+            items: [{ barcode: 'SAME01L8', status: 'ok' }],
+            next: null,
+          }),
+        )
+        .mockResolvedValueOnce(jsonResponse(503, { error: 'unavailable' }));
+      global.fetch = fetchMock as unknown as typeof fetch;
+
+      const res = await listTapesAcrossLibraries([
+        { library_serial: 'LIB-A', namespace: NS },
+        { library_serial: 'LIB-B', namespace: NS },
+      ]);
+
+      expect(res.loadedLibraries).toEqual(['LIB-A']);
+      expect(res.failedLibraries).toHaveLength(1);
+      expect(res.failedLibraries[0].library_serial).toBe('LIB-B');
+      expect(res.items).toHaveLength(1);
+      expect(res.items[0].library_serial).toBe('LIB-A');
     });
   });
 });

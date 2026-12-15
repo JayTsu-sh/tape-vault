@@ -146,8 +146,9 @@ describe('logicalLibrariesApi', () => {
     expect(url).toBe('/api/libraries/LIB01/admin/logical-libraries');
     expect(init.method).toBe('POST');
     expect((init.headers as Record<string, string>)['x-tapers-catalog-namespace']).toBe(NS);
+    // Shared I/E rule (AC13, AC16): always submits ie_slots: []
     expect(init.body).toBe(
-      `{"id":"${LL_ID}","name":"ll-prod","resources":{"drives":["DRV1"],"ie_slots":[16],"storage_slots":[1001]},"version":1}`,
+      `{"id":"${LL_ID}","name":"ll-prod","resources":{"drives":["DRV1"],"ie_slots":[],"storage_slots":[1001]},"version":1}`,
     );
     expect(created.logical_library.id).toBe(LL_ID);
   });
@@ -168,7 +169,7 @@ describe('logicalLibrariesApi', () => {
           resources: {
             drives: ['DRV1'],
             storage_slots: [1001, 1002],
-            ie_slots: [16],
+            ie_slots: [],
           },
         },
         fingerprint: 'a'.repeat(64),
@@ -184,7 +185,6 @@ describe('logicalLibrariesApi', () => {
         resources: {
           drives: ['DRV1'],
           storage_slots: [1001, 1002],
-          ie_slots: [16],
         },
       },
     });
@@ -193,8 +193,9 @@ describe('logicalLibrariesApi', () => {
     expect(url).toBe(`/api/libraries/LIB01/admin/logical-libraries/${LL_ID}`);
     expect(init.method).toBe('PATCH');
     expect((init.headers as Record<string, string>)['x-tapers-catalog-namespace']).toBe(NS);
+    // Shared I/E rule (AC13, AC16): always submits ie_slots: []
     expect(init.body).toBe(
-      `{"operation":"${OP_ID}","replacement":{"name":"ll-prod-v2","resources":{"drives":["DRV1"],"ie_slots":[16],"storage_slots":[1001,1002]}},"revision":1,"version":1}`,
+      `{"operation":"${OP_ID}","replacement":{"name":"ll-prod-v2","resources":{"drives":["DRV1"],"ie_slots":[],"storage_slots":[1001,1002]}},"revision":1,"version":1}`,
     );
     expect(receipt.deleted).toBe(false);
     expect(receipt.logical_library.revision).toBe(2);

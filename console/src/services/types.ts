@@ -77,6 +77,110 @@ export interface ReadyzResponse {
   error?: string;
 }
 
+export type InventoryState = 'current' | 'stale' | 'uncollected';
+
+export type SlotItemStatus = 'empty' | 'data' | 'cleaning' | 'reserved' | 'unknown';
+
+export interface StorageSlotItem {
+  address: number;
+  display_index?: number;
+  status: SlotItemStatus;
+  barcode?: string | null;
+  logical_library_id?: string | null;
+  logical_library_name?: string | null;
+  reserved?: boolean;
+}
+
+export interface SharedIeSlotItem {
+  address: number;
+  display_index?: number;
+  status: SlotItemStatus;
+  barcode?: string | null;
+  pool_id?: string | null;
+  pool_name?: string | null;
+  logical_library_id?: string | null;
+  logical_library_name?: string | null;
+}
+
+export interface RobotMediaItem {
+  address?: number;
+  barcode?: string | null;
+  status?: SlotItemStatus;
+}
+
+export type DriveMountState = 'loaded' | 'empty' | 'unknown';
+
+export type DriveServiceState =
+  | 'idle'
+  | 'ready'
+  | 'recovering'
+  | 'unavailable'
+  | 'unknown';
+
+export interface DriveDomainInfo {
+  serial: string;
+  library_serial?: string;
+  address?: number | null;
+  mount_state?: DriveMountState;
+  service_state?: DriveServiceState;
+  handoff_phase?: string | null;
+  barcode?: string | null;
+  observed_at?: string | null;
+  logical_library_id?: string | null;
+  logical_library_name?: string | null;
+}
+
+export type TapePurpose = 'data' | 'cleaning';
+
+export type TapePresence = 'observed' | 'not_observed' | 'unknown';
+
+export type TapeLocationKind = 'slot' | 'drive' | 'shared_ie' | 'robot' | 'unknown';
+
+export interface TapeLocationInfo {
+  kind: TapeLocationKind;
+  slot_number?: number | null;
+  address?: number | null;
+  drive_serial?: string | null;
+  label?: string | null;
+}
+
+export interface TapeDomainInfo {
+  barcode: string;
+  library_serial?: string;
+  purpose?: TapePurpose;
+  presence?: TapePresence;
+  location?: TapeLocationInfo | Record<string, unknown> | null;
+  capacity_source?: string | null;
+  reclaimable_bytes?: number | null;
+  media_type?: string | null;
+  disabled_reason?: string | null;
+  logical_library_id?: string | null;
+  logical_library_name?: string | null;
+}
+
+export interface ReplicatedPoolMember {
+  pool_id: string;
+  pool_name?: string;
+  library_serial: string;
+  status?: string;
+  detail?: string | null;
+}
+
+export interface ReplicatedPoolRecord {
+  id: string;
+  name: string;
+  members: ReplicatedPoolMember[];
+  status: string;
+  conflict_summary?: string | null;
+  created_at?: string | null;
+}
+
+export interface ConsoleScopeFilter {
+  librarySerial: string;
+  logicalLibraryId?: string;
+  poolId?: string;
+}
+
 export interface LibrarySummary {
   version?: number;
   library_serial: string;
@@ -92,6 +196,15 @@ export interface LibrarySummary {
   } | null;
   inventory_age_seconds?: number | null;
   inventory_observation?: InventoryObservation | null;
+  inventory_state?: InventoryState;
+  inventory_collected_at?: string | null;
+  logical_partitioning_enabled?: boolean | null;
+  logical_library_count?: number;
+  storage_slots?: StorageSlotItem[] | null;
+  shared_ie_slots?: SharedIeSlotItem[] | null;
+  robot_media?: RobotMediaItem[] | null;
+  layout_complete?: boolean;
+  firmware_version?: string | null;
   num_of_volumes?: number;
   num_of_drives?: number;
   nodes?: ClusterNodeInfo[];

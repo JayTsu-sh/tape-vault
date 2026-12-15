@@ -1,14 +1,18 @@
 import {
   buildDeletePoolRequest,
   buildUpdatePoolRequest,
+  computePoolCapacityStats,
+  computePoolDiff,
   createPool,
   deletePool,
   getPool,
   getPoolCreateStatus,
+  getReplicatedPool,
   isPoolCreateStatusResponse,
   isTerminalPoolCreateStatus,
   listLogicalLibraryOptions,
   listPools,
+  listPoolsAcrossLibraries,
   listPoolTapesSummary,
   previewCreatePool,
   updatePool,
@@ -403,5 +407,77 @@ describe('poolsApi', () => {
         headers: expect.objectContaining({ 'x-tapers-catalog-namespace': NS }),
       }),
     );
+  });
+
+  it('computes pool capacity coverage excluding cleaning and unknown-capacity tapes (AC08)', () => {
+    const stats = computePoolCapacityStats([
+      { barcode: 'T1', usable: 10_000_000_000_000, used: 2_000_000_000_000, available: 8_000_000_000_000 },
+      { barcode: 'T2', usable: 10_000_000_000_000, used: 3_000_000_000_000, available: 7_000_000_000_000 },
+      { barcode: 'T3', usable: null, used: null, available: null },
+      { barcode: 'CLN1', purpose: 'cleaning', usable: 1_000_000_000_000 },
+    ]);
+
+    expect(stats.memberCount).toBe(3);
+    expect(stats.validCount).toBe(2);
+    expect(stats.coverageLabel).toBe('2/3');
+    expect(stats.totalUsable).toBe(20_000_000_000_000);
+    expect(stats.totalUsed).toBe(5_000_000_000_000);
+    expect(stats.totalAvailable).toBe(15_000_000_000_000);
+  });
+
+  it('computes human-readable diff items for pool edits and fetches replicated pool by ID (AC08)', async () => {
+    const diffs = computePoolDiff(SAMPLE_POOL, {
+      name: 'archive-v2',
+      file_limit: 2000000,
+      policy: { ...DEFAULT_POLICY, media_restriction: 'LTO8' },
+    });
+    expect(diffs.map((d) => d.field)).toEqual(['name', 'file_limit', 'media_restriction']);
+
+    const fetchMock = jest.fn(async () =>
+      jsonResponse(200, {
+        replicated_pool: {
+          id: 'rep-uuid-1',
+          name: 'R',
+          status: 'succeeded',
+          members: [
+            { pool_id: 'pa', pool_name: 'PA', library_serial: 'LIB-A', status: 'ok' },
+            { pool_id: 'pb', pool_name: 'PB', library_serial: 'LIB-B', status: 'ok' },
+          ],
+          conflict_summary: null,
+        },
+      }),
+    );
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const rep = await getReplicatedPool('rep-uuid-1');
+    expect(rep.id).toBe('rep-uuid-1');
+    expect(rep.members).toHaveLength(2);
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/admin/replicated-pools/rep-uuid-1',
+      expect.objectContaining({ method: 'GET' }),
+    );
+  });
+
+  it('lists pools across libraries and tracks partial failures', async () => {
+    const fetchMock = jest
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse(200, {
+          library_serial: 'LIB01',
+          namespace: NS,
+          items: [SAMPLE_POOL],
+          next: null,
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse(503, { error: 'unavailable' }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const res = await listPoolsAcrossLibraries([
+      { library_serial: 'LIB01', namespace: NS },
+      { library_serial: 'LIB02', namespace: NS },
+    ]);
+    expect(res.loadedLibraries).toEqual(['LIB01']);
+    expect(res.failedLibraries).toHaveLength(1);
+    expect(res.items).toHaveLength(1);
   });
 });

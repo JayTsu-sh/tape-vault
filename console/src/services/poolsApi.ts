@@ -2,6 +2,9 @@ import { apiRequest } from './http';
 import type { ApiResponse } from './http';
 import { buildManagementRequest } from './tasksApi';
 import type { ManagementRequestEnvelope, ManagementTask } from './tasksApi';
+import type { ReplicatedPoolMember, ReplicatedPoolRecord, TapePurpose } from './types';
+
+export type { ReplicatedPoolMember, ReplicatedPoolRecord };
 
 export interface PoolPolicy {
   media_restriction: string;
@@ -27,6 +30,8 @@ export interface PoolRecord {
   revision: number;
   created_at_millis: number;
   created_at?: string;
+  logical_library_id?: string | null;
+  logical_library_name?: string | null;
   policy: PoolPolicy;
 }
 
@@ -172,6 +177,8 @@ interface LogicalLibrariesListResponse {
 
 export interface PoolTapeSummaryItem {
   barcode: string;
+  purpose?: TapePurpose | null;
+  cleaning?: boolean | null;
   state?: string | null;
   status?: string | null;
   online?: boolean | null;
@@ -434,4 +441,286 @@ export async function listPoolTapesSummary(
     },
   );
   return res.data;
+}
+
+export interface PoolCapacityStats {
+  memberCount: number;
+  validCount: number;
+  coverageLabel: string;
+  totalUsable: number | null;
+  totalUsed: number | null;
+  totalAvailable: number | null;
+}
+
+/**
+ * Computes capacity stats for a pool's member tapes.
+ * Excludes cleaning tapes. Only sums data tapes with valid finite usable capacity (AC08).
+ */
+export function computePoolCapacityStats(tapes: PoolTapeSummaryItem[]): PoolCapacityStats {
+  const dataTapes = tapes.filter(
+    (t) => t.purpose !== 'cleaning' && t.cleaning !== true,
+  );
+  const memberCount = dataTapes.length;
+  let validCount = 0;
+  let totalUsable = 0;
+  let totalUsed = 0;
+  let totalAvailable = 0;
+
+  for (const t of dataTapes) {
+    const hasUsable =
+      typeof t.usable === 'number' && Number.isFinite(t.usable) && t.usable > 0;
+    if (!hasUsable) {
+      continue;
+    }
+    const usable = t.usable as number;
+    const used =
+      typeof t.used === 'number' && Number.isFinite(t.used) && t.used >= 0 ? t.used : 0;
+    const available =
+      typeof t.available === 'number' && Number.isFinite(t.available) && t.available >= 0
+        ? t.available
+        : Math.max(0, usable - used);
+
+    validCount += 1;
+    totalUsable += usable;
+    totalUsed += used;
+    totalAvailable += available;
+  }
+
+  return {
+    memberCount,
+    validCount,
+    coverageLabel: `${validCount}/${memberCount}`,
+    totalUsable: validCount > 0 ? totalUsable : null,
+    totalUsed: validCount > 0 ? totalUsed : null,
+    totalAvailable: validCount > 0 ? totalAvailable : null,
+  };
+}
+
+export interface PoolDiffItem {
+  field: string;
+  label: string;
+  before: string;
+  after: string;
+}
+
+export function computePoolDiff(
+  original: PoolRecord,
+  draft: { name: string; file_limit: number; policy: PoolPolicy },
+): PoolDiffItem[] {
+  const diffs: PoolDiffItem[] = [];
+  const trimmedName = draft.name.trim();
+  if (trimmedName && trimmedName !== original.name) {
+    diffs.push({
+      field: 'name',
+      label: '磁带池名称',
+      before: original.name,
+      after: trimmedName,
+    });
+  }
+  if (draft.file_limit !== original.file_limit) {
+    diffs.push({
+      field: 'file_limit',
+      label: '文件数上限',
+      before: String(original.file_limit),
+      after: String(draft.file_limit),
+    });
+  }
+  const trimmedMedia = draft.policy.media_restriction.trim();
+  if (trimmedMedia !== original.policy.media_restriction) {
+    diffs.push({
+      field: 'media_restriction',
+      label: '介质限制',
+      before: original.policy.media_restriction,
+      after: trimmedMedia,
+    });
+  }
+  if (draft.policy.mount_limit !== original.policy.mount_limit) {
+    diffs.push({
+      field: 'mount_limit',
+      label: '挂载限制',
+      before: String(original.policy.mount_limit),
+      after: String(draft.policy.mount_limit),
+    });
+  }
+  if (draft.policy.low_space_warning_enabled !== original.policy.low_space_warning_enabled) {
+    diffs.push({
+      field: 'low_space_warning_enabled',
+      label: '低空间提醒',
+      before: original.policy.low_space_warning_enabled ? '开启' : '关闭',
+      after: draft.policy.low_space_warning_enabled ? '开启' : '关闭',
+    });
+  }
+  if (draft.policy.low_space_warning_threshold !== original.policy.low_space_warning_threshold) {
+    diffs.push({
+      field: 'low_space_warning_threshold',
+      label: '低空间阈值 (GiB)',
+      before: String(original.policy.low_space_warning_threshold),
+      after: String(draft.policy.low_space_warning_threshold),
+    });
+  }
+  if (draft.policy.no_space_warning_enabled !== original.policy.no_space_warning_enabled) {
+    diffs.push({
+      field: 'no_space_warning_enabled',
+      label: '无空间提醒',
+      before: original.policy.no_space_warning_enabled ? '开启' : '关闭',
+      after: draft.policy.no_space_warning_enabled ? '开启' : '关闭',
+    });
+  }
+  return diffs;
+}
+
+export interface CrossLibraryPoolsTarget {
+  library_serial: string;
+  namespace: string;
+}
+
+export interface CrossLibraryPoolsResult {
+  items: PoolRecord[];
+  loadedLibraries: string[];
+  failedLibraries: Array<{ library_serial: string; error: unknown }>;
+}
+
+export async function listPoolsAcrossLibraries(
+  targets: CrossLibraryPoolsTarget[],
+  options?: { limit?: number; signal?: AbortSignal },
+): Promise<CrossLibraryPoolsResult> {
+  const settled = await Promise.allSettled(
+    targets.map((target) =>
+      listPools(target.library_serial, target.namespace, {
+        limit: options?.limit ?? 100,
+        signal: options?.signal,
+      }).then((res) => ({
+        serial: target.library_serial,
+        res,
+      })),
+    ),
+  );
+
+  const items: PoolRecord[] = [];
+  const loadedLibraries: string[] = [];
+  const failedLibraries: Array<{ library_serial: string; error: unknown }> = [];
+
+  settled.forEach((result, idx) => {
+    const serial = targets[idx].library_serial;
+    if (result.status === 'fulfilled') {
+      loadedLibraries.push(serial);
+      const tagged = (result.value.res.items ?? []).map((pool) => ({
+        ...pool,
+        library_serial: pool.library_serial || serial,
+      }));
+      items.push(...tagged);
+    } else {
+      failedLibraries.push({ library_serial: serial, error: result.reason });
+    }
+  });
+
+  return { items, loadedLibraries, failedLibraries };
+}
+
+interface ReplicatedPoolEnvelope {
+  replicated_pool?: ReplicatedPoolRecord;
+  pool?: ReplicatedPoolRecord;
+}
+
+export async function getReplicatedPool(
+  id: string,
+  signal?: AbortSignal,
+): Promise<ReplicatedPoolRecord> {
+  const res = await apiRequest<ReplicatedPoolRecord | ReplicatedPoolEnvelope>(
+    `/admin/replicated-pools/${encodeURIComponent(id)}`,
+    {
+      method: 'GET',
+      signal,
+    },
+  );
+  const data = res.data;
+  if (data && typeof data === 'object') {
+    if ('replicated_pool' in data && data.replicated_pool) {
+      return data.replicated_pool;
+    }
+    if ('pool' in data && data.pool) {
+      return data.pool;
+    }
+  }
+  return data as ReplicatedPoolRecord;
+}
+
+const POOL_CREATE_RECEIPTS_KEY = 'tv_pool_create_receipts_v1';
+const REPLICATED_POOL_RECEIPTS_KEY = 'tv_replicated_pool_receipts_v1';
+
+export interface SavedPoolCreateReceipt {
+  id: string;
+  name: string;
+  library_serial: string;
+  logical_library?: string | null;
+  status: string;
+  created_at: string;
+}
+
+export function loadPoolCreateReceipts(storage?: Storage): SavedPoolCreateReceipt[] {
+  const store = storage ?? (typeof window !== 'undefined' ? window.sessionStorage : undefined);
+  if (!store) {
+    return [];
+  }
+  try {
+    const raw = store.getItem(POOL_CREATE_RECEIPTS_KEY);
+    if (!raw) {
+      return [];
+    }
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as SavedPoolCreateReceipt[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function savePoolCreateReceipt(
+  receipt: SavedPoolCreateReceipt,
+  storage?: Storage,
+): SavedPoolCreateReceipt[] {
+  const store = storage ?? (typeof window !== 'undefined' ? window.sessionStorage : undefined);
+  const existing = loadPoolCreateReceipts(store).filter((r) => r.id !== receipt.id);
+  const next = [receipt, ...existing].slice(0, 20);
+  if (store) {
+    try {
+      store.setItem(POOL_CREATE_RECEIPTS_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+  return next;
+}
+
+export function loadReplicatedPoolReceipts(storage?: Storage): ReplicatedPoolRecord[] {
+  const store = storage ?? (typeof window !== 'undefined' ? window.sessionStorage : undefined);
+  if (!store) {
+    return [];
+  }
+  try {
+    const raw = store.getItem(REPLICATED_POOL_RECEIPTS_KEY);
+    if (!raw) {
+      return [];
+    }
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as ReplicatedPoolRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveReplicatedPoolReceipt(
+  record: ReplicatedPoolRecord,
+  storage?: Storage,
+): ReplicatedPoolRecord[] {
+  const store = storage ?? (typeof window !== 'undefined' ? window.sessionStorage : undefined);
+  const existing = loadReplicatedPoolReceipts(store).filter((r) => r.id !== record.id);
+  const next = [record, ...existing].slice(0, 20);
+  if (store) {
+    try {
+      store.setItem(REPLICATED_POOL_RECEIPTS_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+  return next;
 }

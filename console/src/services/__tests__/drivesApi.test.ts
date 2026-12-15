@@ -9,6 +9,7 @@ import {
   listDrives,
   listLogicalLibraryOptions,
   listNodes,
+  normalizeDriveItem,
   normalizeDriveRole,
 } from '../drivesApi';
 
@@ -263,5 +264,55 @@ describe('drivesApi', () => {
         role: '',
       }),
     ).toThrow();
+  });
+
+  it('normalizes inventory-only, runtime-only, and handoff drive responses while stripping topology fields (AC06)', () => {
+    // 1. Inventory-only response: has address & barcode, no service_state -> service_state = unknown
+    const invOnly = normalizeDriveItem(
+      {
+        serial: 'DRV-INV',
+        address: 256,
+        barcode: 'AA001L8',
+        owner: 1,
+        owner_epoch: 9,
+      },
+      'LIB-A',
+      '2026-12-15T01:00:00Z',
+    );
+    expect(invOnly.address).toBe(256);
+    expect(invOnly.barcode).toBe('AA001L8');
+    expect(invOnly.mount_state).toBe('loaded');
+    expect(invOnly.service_state).toBe('unknown');
+    expect(invOnly.handoff_phase).toBeNull();
+    expect('owner' in invOnly).toBe(false);
+    expect('owner_epoch' in invOnly).toBe(false);
+
+    // 2. Runtime-only response: has service_state/state, no mount_state/address/barcode -> mount_state = unknown
+    const runtimeOnly = normalizeDriveItem(
+      {
+        serial: 'DRV-RT',
+        state: 'ready',
+      },
+      'LIB-A',
+    );
+    expect(runtimeOnly.mount_state).toBe('unknown');
+    expect(runtimeOnly.service_state).toBe('ready');
+    expect(runtimeOnly.address).toBeNull();
+    expect(runtimeOnly.barcode).toBeNull();
+
+    // 3. Handoff-phase response: preserves handoff_phase prominently
+    const handoff = normalizeDriveItem(
+      {
+        serial: 'DRV-HO',
+        address: 257,
+        mount_state: 'empty',
+        handoff_phase: 'releasing',
+        service_state: 'unavailable',
+      },
+      'LIB-A',
+    );
+    expect(handoff.mount_state).toBe('empty');
+    expect(handoff.handoff_phase).toBe('releasing');
+    expect(handoff.service_state).toBe('unavailable');
   });
 });

@@ -3,34 +3,7 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { LibraryProvider } from '@/context/LibraryContext';
 import { TaskTrackerProvider } from '@/context/TaskTrackerContext';
-import { PENDING_INTENTS_STORAGE_KEY } from '@/services/pendingIntents';
-import type { PendingIntent } from '@/services/pendingIntents';
-import type { PoolRecord } from '@/services/poolsApi';
 import PoolsPage from '../index';
-
-function createMemoryStorage(initial?: Record<string, string>): Storage {
-  const store = new Map<string, string>(Object.entries(initial ?? {}));
-  return {
-    get length() {
-      return store.size;
-    },
-    clear() {
-      store.clear();
-    },
-    getItem(key: string) {
-      return store.has(key) ? store.get(key)! : null;
-    },
-    key(index: number) {
-      return Array.from(store.keys())[index] ?? null;
-    },
-    removeItem(key: string) {
-      store.delete(key);
-    },
-    setItem(key: string, value: string) {
-      store.set(key, value);
-    },
-  };
-}
 
 function jsonResponse(status: number, body: unknown) {
   const raw = JSON.stringify(body);
@@ -43,533 +16,275 @@ function jsonResponse(status: number, body: unknown) {
   };
 }
 
-const NS1 = '11111111-1111-4111-8111-111111111111';
-const LL1 = '22222222-2222-4222-8222-222222222222';
-const POOL_A_ID = '33333333-3333-4333-8333-333333333331';
-const POOL_B_ID = '33333333-3333-4333-8333-333333333332';
-const POOL_LL_ID = '33333333-3333-4333-8333-333333333333';
+const NS_A = '11111111-1111-4111-8111-111111111111';
+const NS_B = '22222222-2222-4222-8222-222222222222';
+const POOL_PA = 'aaaa1111-1111-4111-8111-111111111111';
+const POOL_EMPTY = 'eeee1111-1111-4111-8111-111111111111';
+const REP_ID = '99999999-9999-4999-8999-999999999999';
+const CREATE_UUID = '77777777-7777-4777-8777-777777777777';
 
-const POOL_A: PoolRecord = {
-  id: POOL_A_ID,
-  library_serial: 'LIB01',
-  name: 'archive-pool',
-  file_limit: 1000000,
-  revision: 3,
-  created_at_millis: 1700000000000,
-  created_at: '2023-11-14T22:13:20.000Z',
-  policy: {
-    media_restriction: 'LTO8',
-    mount_limit: 2,
-    low_space_warning_enabled: true,
-    low_space_warning_threshold: 10,
-    no_space_warning_enabled: true,
-  },
+const DEFAULT_POLICY = {
+  media_restriction: 'none',
+  mount_limit: 0,
+  low_space_warning_enabled: true,
+  low_space_warning_threshold: 0,
+  no_space_warning_enabled: true,
 };
 
-const POOL_B: PoolRecord = {
-  id: POOL_B_ID,
-  library_serial: 'LIB01',
-  name: 'cold-pool',
-  file_limit: 500000,
-  revision: 1,
-  created_at_millis: 1700000005000,
-  created_at: '2023-11-14T22:13:25.000Z',
-  policy: {
-    media_restriction: 'none',
-    mount_limit: 0,
-    low_space_warning_enabled: true,
-    low_space_warning_threshold: 0,
-    no_space_warning_enabled: true,
-  },
-};
-
-const POOL_LL: PoolRecord = {
-  id: POOL_LL_ID,
-  library_serial: 'LIB01',
-  name: 'll-prod-pool',
-  file_limit: 250000,
-  revision: 1,
-  created_at_millis: 1700000010000,
-  created_at: '2023-11-14T22:13:30.000Z',
-  policy: {
-    media_restriction: 'LTO9',
-    mount_limit: 1,
-    low_space_warning_enabled: false,
-    low_space_warning_threshold: 5,
-    no_space_warning_enabled: true,
-  },
-};
-
-function handleCommonBootstrap(url: string) {
-  if (url === '/api/cluster') {
-    return jsonResponse(200, {
-      id: 1,
-      role: 'Leader',
-      leader: 1,
-      term: 1,
-      applied_index: 1,
-      default_library: 'LIB01',
-      libraries: [],
-    });
-  }
-  if (url === '/api/readyz') {
-    return jsonResponse(200, { ready: true, mode: 'fdb-owner-writable' });
-  }
-  if (url === '/api/admin/libraries') {
-    return jsonResponse(200, {
-      version: 1,
-      items: [{ library_serial: 'LIB01', name: 'LIB01' }],
-    });
-  }
-  if (url === '/api/libraries/LIB01/admin/context') {
-    return jsonResponse(200, {
-      version: 1,
-      library_serial: 'LIB01',
-      namespace: NS1,
-      window: { first_retained: 1, accepting: 4 },
-    });
-  }
-  if (url === '/api/libraries/LIB01/admin/logical-libraries') {
-    return jsonResponse(200, {
-      version: 1,
-      library_serial: 'LIB01',
-      namespace: NS1,
-      items: [{ id: LL1, name: 'll-prod', revision: 1 }],
-    });
-  }
-  return null;
+function renderPoolsPage() {
+  return render(
+    <LibraryProvider>
+      <TaskTrackerProvider>
+        <PoolsPage />
+      </TaskTrackerProvider>
+    </LibraryProvider>,
+  );
 }
 
-describe('PoolsPage', () => {
+describe('P06 PoolsPage', () => {
   const originalFetch = global.fetch;
+
+  beforeEach(() => {
+    window.sessionStorage.clear();
+  });
 
   afterEach(() => {
     global.fetch = originalFetch;
-    jest.useRealTimers();
     jest.restoreAllMocks();
   });
 
-  it('supports logical-library filter with header & cursor reset, name search, pagination, and detail drawer with tape summary', async () => {
-    const poolListCalls: Array<{ url: string; ll?: string }> = [];
-
-    global.fetch = jest.fn(async (url: string, init?: RequestInit) => {
-      const common = handleCommonBootstrap(url);
-      if (common) {
-        return common;
-      }
-      const headers = (init?.headers ?? {}) as Record<string, string>;
-      if (url.startsWith('/api/libraries/LIB01/admin/pools?')) {
-        const ll = headers['x-tapers-logical-library'];
-        poolListCalls.push({ url, ll });
-        if (ll === LL1) {
-          return jsonResponse(200, {
-            library_serial: 'LIB01',
-            namespace: NS1,
-            logical_library: LL1,
-            items: [POOL_LL],
-            next: null,
-          });
-        }
-        if (url.includes('after=cursor-p2')) {
-          return jsonResponse(200, {
-            library_serial: 'LIB01',
-            namespace: NS1,
-            items: [POOL_B],
-            next: null,
-          });
-        }
-        return jsonResponse(200, {
-          library_serial: 'LIB01',
-          namespace: NS1,
-          items: [POOL_A],
-          next: 'cursor-p2',
-        });
-      }
-      if (url === `/api/libraries/LIB01/admin/pools/${POOL_A_ID}`) {
-        return jsonResponse(200, {
-          library_serial: 'LIB01',
-          namespace: NS1,
-          pool: POOL_A,
-        });
-      }
-      if (url.startsWith(`/api/libraries/LIB01/admin/pools/${POOL_A_ID}/tapes`)) {
+  it('displays 2/3 capacity coverage, 20.00 TB total, and supports Replicated Pools lookup by ID without double-counting (AC08)', async () => {
+    global.fetch = jest.fn(async (url: string) => {
+      if (url === '/api/admin/libraries') {
         return jsonResponse(200, {
           version: 1,
-          library_serial: 'LIB01',
-          namespace: NS1,
-          pool: POOL_A_ID,
           items: [
-            { barcode: 'T00001L8', state: 'appendable', status: 'ok', online: true },
-            { barcode: 'T00002L8', state: 'appendable', status: 'warning', online: false },
+            { library_serial: 'LIB-A', name: '库 A', namespace: NS_A },
+            { library_serial: 'LIB-B', name: '库 B', namespace: NS_B, logical_partitioning_enabled: false },
+          ],
+        });
+      }
+      if (url.startsWith('/api/libraries/LIB-A/admin/pools?')) {
+        return jsonResponse(200, {
+          library_serial: 'LIB-A',
+          namespace: NS_A,
+          items: [
+            {
+              id: POOL_PA,
+              library_serial: 'LIB-A',
+              name: 'PA',
+              file_limit: 1000000,
+              revision: 1,
+              created_at_millis: 1700000000000,
+              policy: DEFAULT_POLICY,
+            },
           ],
           next: null,
         });
       }
+      if (url.startsWith('/api/libraries/LIB-B/admin/pools?')) {
+        return jsonResponse(200, {
+          library_serial: 'LIB-B',
+          namespace: NS_B,
+          items: [],
+          next: null,
+        });
+      }
+      if (url.startsWith(`/api/libraries/LIB-A/admin/pools/${POOL_PA}/tapes`)) {
+        return jsonResponse(200, {
+          library_serial: 'LIB-A',
+          namespace: NS_A,
+          pool: POOL_PA,
+          items: [
+            { barcode: 'T1', usable: 10_000_000_000_000, used: 2_000_000_000_000, available: 8_000_000_000_000 },
+            { barcode: 'T2', usable: 10_000_000_000_000, used: 3_000_000_000_000, available: 7_000_000_000_000 },
+            { barcode: 'T3', usable: null, used: null, available: null },
+          ],
+          next: null,
+        });
+      }
+      if (url === `/api/admin/replicated-pools/${REP_ID}`) {
+        return jsonResponse(200, {
+          replicated_pool: {
+            id: REP_ID,
+            name: 'R',
+            status: 'succeeded',
+            conflict_summary: null,
+            members: [
+              { pool_id: POOL_PA, pool_name: 'PA', library_serial: 'LIB-A', status: 'ok' },
+              { pool_id: 'pool-pb', pool_name: 'PB', library_serial: 'LIB-B', status: 'ok' },
+            ],
+          },
+        });
+      }
       return jsonResponse(404, { error: 'not_found' });
     }) as unknown as typeof fetch;
 
     const user = userEvent.setup();
-    render(
-      <LibraryProvider>
-        <TaskTrackerProvider storage={createMemoryStorage()}>
-          <PoolsPage />
-        </TaskTrackerProvider>
-      </LibraryProvider>,
-    );
+    renderPoolsPage();
 
-    // Page 1 loads
-    expect(await screen.findByText('archive-pool')).toBeInTheDocument();
-
-    // Open Detail Drawer
-    await user.click(screen.getByRole('button', { name: '详情' }));
-    const drawer = await screen.findByRole('dialog');
-    expect(within(drawer).getByText(POOL_A_ID)).toBeInTheDocument();
-    expect(within(drawer).getByText('LTO8')).toBeInTheDocument();
-    expect(await within(drawer).findByText('T00001L8')).toBeInTheDocument();
-    expect(within(drawer).getByText('T00002L8')).toBeInTheDocument();
-
-    // Close drawer
-    await user.click(within(drawer).getByRole('button', { name: 'Close' }));
-
-    // Next page uses cursor
-    await user.click(screen.getByRole('button', { name: /下一页/ }));
-    expect(await screen.findByText('cold-pool')).toBeInTheDocument();
-    expect(poolListCalls.some((c) => c.url.includes('after=cursor-p2'))).toBe(true);
-
-    // Switch Logical Library filter -> sends x-tapers-logical-library AND resets cursor (no after=)
-    const llSelect = screen.getByRole('combobox', { name: '逻辑带库筛选' });
-    await user.click(llSelect);
-    const llOption = await screen.findByText('ll-prod');
-    await user.click(llOption);
-
-    expect(await screen.findByText('ll-prod-pool')).toBeInTheDocument();
-    const lastCall = poolListCalls[poolListCalls.length - 1];
-    expect(lastCall.ll).toBe(LL1);
-    expect(lastCall.url).not.toContain('after=');
-
-    // Name search filters displayed rows
-    const searchInput = screen.getByPlaceholderText('按存储池名称或 UUID 搜索');
-    await user.type(searchInput, 'non-existent');
+    // Standard pool row shows 2/3 coverage and 20.00 TB total
     await waitFor(() => {
-      expect(screen.queryByText('ll-prod-pool')).not.toBeInTheDocument();
+      expect(screen.getByText('PA')).toBeInTheDocument();
+      expect(screen.getByText('2/3')).toBeInTheDocument();
     });
-  }, 15000);
+    expect(screen.getByText(/20\.00 TB/)).toBeInTheDocument();
 
-  it('supports create pool preview, requires DestructiveConfirmModal for confirm_format, polls creation status, and persists PendingIntent on disconnect', async () => {
-    const storage = createMemoryStorage();
-    let createCalls = 0;
-    let statusCalls = 0;
-    const capturedCreateBodies: Array<Record<string, unknown>> = [];
-    let failCreateWithNetwork = false;
+    // Delete button is disabled because PA has 3 member tapes
+    const paRow = screen.getByText('PA').closest('tr')!;
+    expect(within(paRow).getByRole('button', { name: /删\s*除/ })).toBeDisabled();
+
+    // Switch to 2nd tab: 多副本池
+    await user.click(screen.getByRole('tab', { name: '多副本池' }));
+    expect(screen.getByText(/多副本池（按 ID 查询）/)).toBeInTheDocument();
+    expect(screen.getByText(/不重复计算物理容量/)).toBeInTheDocument();
+
+    // Look up replicated pool R by UUID
+    await user.type(screen.getByLabelText('按 ID 查询多副本池'), REP_ID);
+    await user.click(screen.getByRole('button', { name: /按 ID 查询/ }));
+
+    await waitFor(() => {
+      expect(screen.getByText('R')).toBeInTheDocument();
+      expect(screen.getByText('2 个底层池')).toBeInTheDocument();
+    });
+    expect(screen.getByText('PB')).toBeInTheDocument();
+  });
+
+  it('runs 5-step creation wizard with blocked precheck reason, non-preselected format auth, and UUID status lookup without duplicate POST (AC10)', async () => {
+    const postCreateCalls: string[] = [];
 
     global.fetch = jest.fn(async (url: string, init?: RequestInit) => {
-      const common = handleCommonBootstrap(url);
-      if (common) {
-        return common;
-      }
-      if (url.startsWith('/api/libraries/LIB01/admin/pools?')) {
+      if (url === '/api/admin/libraries') {
         return jsonResponse(200, {
-          library_serial: 'LIB01',
-          namespace: NS1,
-          items: [POOL_A],
+          version: 1,
+          items: [{ library_serial: 'LIB-A', name: '库 A', namespace: NS_A }],
+        });
+      }
+      if (url === '/api/libraries/LIB-A/admin/logical-libraries') {
+        return jsonResponse(200, { library_serial: 'LIB-A', namespace: NS_A, items: [] });
+      }
+      if (url.startsWith('/api/libraries/LIB-A/admin/pools?') && (!init?.method || init.method === 'GET')) {
+        return jsonResponse(200, {
+          library_serial: 'LIB-A',
+          namespace: NS_A,
+          items: [
+            {
+              id: POOL_EMPTY,
+              library_serial: 'LIB-A',
+              name: 'empty-pool',
+              file_limit: 1000000,
+              revision: 1,
+              created_at_millis: 1700000000000,
+              policy: DEFAULT_POLICY,
+            },
+          ],
           next: null,
         });
       }
-      if (url === '/api/libraries/LIB01/admin/pool-create/preview' && init?.method === 'POST') {
+      if (url.startsWith(`/api/libraries/LIB-A/admin/pools/${POOL_EMPTY}/tapes`)) {
         return jsonResponse(200, {
-          version: 1,
-          library_serial: 'LIB01',
-          namespace: NS1,
-          status: 'eligible',
-          name: 'new-tape-pool',
-          name_available: true,
-          file_limit: 1000000,
-          tapes: [{ barcode: 'T00001L8', status: 'eligible', format_required: true }],
+          library_serial: 'LIB-A',
+          namespace: NS_A,
+          pool: POOL_EMPTY,
+          items: [],
+          next: null,
         });
       }
-      if (url === '/api/libraries/LIB01/admin/pools' && init?.method === 'POST') {
-        createCalls += 1;
-        const parsedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
-        capturedCreateBodies.push(parsedBody);
-        if (failCreateWithNetwork) {
-          throw new Error('socket hang up');
-        }
-        return jsonResponse(202, {
+      if (url === '/api/libraries/LIB-A/admin/pool-create/preview') {
+        return jsonResponse(200, {
           version: 1,
-          library_serial: 'LIB01',
-          namespace: NS1,
-          id: parsedBody.id,
-          name: parsedBody.name,
-          file_limit: parsedBody.file_limit,
+          library_serial: 'LIB-A',
+          namespace: NS_A,
+          status: 'blocked',
+          name: 'new-pool',
+          name_available: true,
+          file_limit: 1000000,
+          tapes: [
+            { barcode: 'T00001L8', status: 'eligible' },
+            { barcode: 'T00002L8', status: 'blocked', detail: '该磁带已归属其他磁带池' },
+          ],
+        });
+      }
+      if (url === '/api/libraries/LIB-A/admin/pools' && init?.method === 'POST') {
+        postCreateCalls.push(url);
+        return jsonResponse(202, {
+          id: CREATE_UUID,
+          name: 'new-pool',
           status: 'running',
-          confirm_format: true,
-          tapes: [{ barcode: 'T00001L8', status: 'running' }],
-          detail: null,
+          library_serial: 'LIB-A',
+          namespace: NS_A,
+          tapes: [],
           pool: null,
         });
       }
-      if (url.startsWith('/api/libraries/LIB01/admin/pool-create/')) {
-        statusCalls += 1;
-        const id = url.split('/').pop()!;
+      if (url === `/api/libraries/LIB-A/admin/pool-create/${CREATE_UUID}`) {
         return jsonResponse(200, {
           version: 1,
-          library_serial: 'LIB01',
-          namespace: NS1,
-          id,
-          name: 'new-tape-pool',
-          file_limit: 1000000,
-          status: 'succeeded',
-          confirm_format: true,
-          tapes: [{ barcode: 'T00001L8', status: 'succeeded' }],
-          detail: null,
-          pool: { ...POOL_B, id, name: 'new-tape-pool' },
-        });
-      }
-      return jsonResponse(404, { error: 'not_found' });
-    }) as unknown as typeof fetch;
-
-    const user = userEvent.setup();
-    render(
-      <LibraryProvider>
-        <TaskTrackerProvider storage={storage}>
-          <PoolsPage />
-        </TaskTrackerProvider>
-      </LibraryProvider>,
-    );
-
-    expect(await screen.findByText('archive-pool')).toBeInTheDocument();
-
-    // Open Create Pool drawer
-    await user.click(screen.getByRole('button', { name: /新建存储池/ }));
-    const drawer = await screen.findByRole('dialog');
-
-    await user.type(within(drawer).getByPlaceholderText('例如：archive-pool'), 'new-tape-pool');
-    await user.type(
-      within(drawer).getByPlaceholderText(/输入磁带条码/),
-      'T00001L8',
-    );
-
-    // Click read-only Preview
-    await user.click(within(drawer).getByRole('button', { name: /预检/ }));
-    expect(await within(drawer).findByText('可创建 (eligible)')).toBeInTheDocument();
-    expect(within(drawer).getAllByText('T00001L8').length).toBeGreaterThanOrEqual(2);
-
-    // Enable confirm_format and click submit -> must open DestructiveConfirmModal
-    await user.click(within(drawer).getByLabelText(/确认格式化/));
-    await user.click(within(drawer).getByRole('button', { name: '提交创建' }));
-
-    expect(createCalls).toBe(0);
-    const confirmModal = await screen.findByText('高危操作警告');
-    const modalRoot = confirmModal.closest('.ant-modal') as HTMLElement;
-    expect(within(modalRoot).getByText('T00001L8')).toBeInTheDocument();
-
-    // Confirm modal
-    await user.click(
-      within(modalRoot).getByLabelText('我已充分了解上述不可逆影响，并确认执行此操作'),
-    );
-    await user.click(within(modalRoot).getByRole('button', { name: /确\s*认\s*执\s*行/ }));
-
-    await waitFor(() => {
-      expect(createCalls).toBe(1);
-    });
-    expect(capturedCreateBodies[0]?.confirm_format).toBe(true);
-    expect(capturedCreateBodies[0]?.tapes).toEqual(['T00001L8']);
-
-    // Manual refresh button on active creation tracker polls status to succeeded
-    const refreshStatusBtn = await screen.findByRole('button', { name: '刷新建池状态' });
-    await user.click(refreshStatusBtn);
-    await waitFor(() => {
-      expect(statusCalls).toBeGreaterThanOrEqual(1);
-    });
-    expect(await screen.findByText('建池已完成')).toBeInTheDocument();
-
-    // Now test network disconnect -> PendingIntent persisted with original pool creation UUID
-    failCreateWithNetwork = true;
-    await user.click(screen.getByRole('button', { name: /新建存储池/ }));
-    const drawer2 = await screen.findByRole('dialog');
-    await user.type(within(drawer2).getByPlaceholderText('例如：archive-pool'), 'timeout-pool');
-    await user.type(within(drawer2).getByPlaceholderText(/输入磁带条码/), 'T00009L8');
-    await user.click(within(drawer2).getByRole('button', { name: '提交创建' }));
-
-    await waitFor(() => {
-      expect(createCalls).toBe(2);
-    });
-    const rawSaved = storage.getItem(PENDING_INTENTS_STORAGE_KEY);
-    expect(rawSaved).not.toBeNull();
-    const intents = JSON.parse(rawSaved!) as PendingIntent[];
-    expect(intents).toHaveLength(1);
-    expect(intents[0].status).toBe('result_unknown');
-    expect(intents[0].operation).toBe(capturedCreateBodies[1]?.id);
-    expect(intents[0].statusPath).toBe(
-      `/libraries/LIB01/admin/pool-create/${String(capturedCreateBodies[1]?.id)}`,
-    );
-  }, 20000);
-
-  it('edits pool policy via PATCH and enforces destructive gate & verbatim refusal error on delete', async () => {
-    const patchCalls: Array<{ url: string; body: string }> = [];
-    const deleteCalls: Array<{ url: string; body: string }> = [];
-
-    global.fetch = jest.fn(async (url: string, init?: RequestInit) => {
-      const common = handleCommonBootstrap(url);
-      if (common) {
-        return common;
-      }
-      if (url.startsWith('/api/libraries/LIB01/admin/pools?')) {
-        return jsonResponse(200, {
-          library_serial: 'LIB01',
-          namespace: NS1,
-          items: [POOL_A],
-          next: null,
-        });
-      }
-      if (url === `/api/libraries/LIB01/admin/pools/${POOL_A_ID}` && init?.method === 'PATCH') {
-        const body = String(init.body);
-        patchCalls.push({ url, body });
-        const parsed = JSON.parse(body);
-        return jsonResponse(202, {
-          version: 1,
-          library_serial: 'LIB01',
-          namespace: NS1,
-          operation: parsed.operation,
-          epoch: parsed.epoch,
-          request: parsed,
-          fingerprint: 'a'.repeat(64),
-          status: 'queued',
-          created_at_millis: 1700000000000,
-          completed_at_millis: null,
-          owner_epoch: 0,
-          result: null,
-        });
-      }
-      if (url === `/api/libraries/LIB01/admin/pools/${POOL_A_ID}` && init?.method === 'DELETE') {
-        const body = String(init.body);
-        deleteCalls.push({ url, body });
-        return jsonResponse(409, {
-          error: 'pool_conflict',
-          detail: '存储池仍包含 2 盘磁带，无法删除',
-        });
-      }
-      return jsonResponse(404, { error: 'not_found' });
-    }) as unknown as typeof fetch;
-
-    const user = userEvent.setup();
-    render(
-      <LibraryProvider>
-        <TaskTrackerProvider storage={createMemoryStorage()}>
-          <PoolsPage />
-        </TaskTrackerProvider>
-      </LibraryProvider>,
-    );
-
-    expect(await screen.findByText('archive-pool')).toBeInTheDocument();
-
-    // Edit Pool Policy
-    await user.click(screen.getByRole('button', { name: '编辑策略' }));
-    const editDrawer = await screen.findByRole('dialog');
-    const mediaInput = within(editDrawer).getByLabelText('介质约束 (media_restriction)');
-    await user.clear(mediaInput);
-    await user.type(mediaInput, 'LTO9');
-    await user.click(within(editDrawer).getByRole('button', { name: '保存策略' }));
-
-    await waitFor(() => {
-      expect(patchCalls).toHaveLength(1);
-    });
-    const sentPatch = JSON.parse(patchCalls[0].body);
-    expect(sentPatch.change.kind).toBe('pool');
-    expect(sentPatch.change.id).toBe(POOL_A_ID);
-    expect(sentPatch.change.revision).toBe(3);
-    expect(sentPatch.change.patch).toEqual({ media_restriction: 'LTO9' });
-    expect('logical_library' in sentPatch.change).toBe(false);
-
-    // Delete Pool -> must open DestructiveConfirmModal first
-    await user.click(screen.getByRole('button', { name: '删除' }));
-    expect(deleteCalls).toHaveLength(0);
-
-    const warnTitle = await screen.findByText('高危操作警告');
-    const modalRoot = warnTitle.closest('.ant-modal') as HTMLElement;
-    await user.type(
-      within(modalRoot).getByPlaceholderText('请输入 archive-pool 以确认'),
-      'archive-pool',
-    );
-    await user.click(
-      within(modalRoot).getByLabelText('我已充分了解上述不可逆影响，并确认执行此操作'),
-    );
-    await user.click(within(modalRoot).getByRole('button', { name: /确\s*认\s*执\s*行/ }));
-
-    await waitFor(() => {
-      expect(deleteCalls).toHaveLength(1);
-    });
-    const sentDelete = JSON.parse(deleteCalls[0].body);
-    expect(sentDelete.change.kind).toBe('pool-delete');
-    expect(sentDelete.change.id).toBe(POOL_A_ID);
-    expect(sentDelete.change.revision).toBe(3);
-
-    // Verbatim backend refusal reason is displayed
-    expect(await screen.findByText(/存储池仍包含 2 盘磁带，无法删除/)).toBeInTheDocument();
-  }, 20000);
-
-  it('supports looking up tape-backed pool creation progress by UUID and surfaces detail drawer fetch errors', async () => {
-    const CREATE_UUID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
-    global.fetch = jest.fn(async (url: string) => {
-      const common = handleCommonBootstrap(url);
-      if (common) {
-        return common;
-      }
-      if (url.startsWith('/api/libraries/LIB01/admin/pools?')) {
-        return jsonResponse(200, {
-          library_serial: 'LIB01',
-          namespace: NS1,
-          items: [POOL_A],
-          next: null,
-        });
-      }
-      if (url === `/api/libraries/LIB01/admin/pool-create/${CREATE_UUID}`) {
-        return jsonResponse(200, {
+          library_serial: 'LIB-A',
+          namespace: NS_A,
           id: CREATE_UUID,
-          name: 'restored-pool',
-          status: 'succeeded',
-          confirm_format: true,
-          detail: '已完成 2 盘磁带初始化',
+          name: 'new-pool',
+          file_limit: 1000000,
+          status: 'running',
+          confirm_format: false,
+          tapes: [{ barcode: 'T00001L8', status: 'running' }],
+          pool: null,
         });
-      }
-      if (url === `/api/libraries/LIB01/admin/pools/${POOL_A_ID}`) {
-        return jsonResponse(503, { error: 'detail_unavailable', detail: '存储池详情暂不可用' });
-      }
-      if (url.startsWith(`/api/libraries/LIB01/admin/pools/${POOL_A_ID}/tapes`)) {
-        return jsonResponse(503, { error: 'tapes_unavailable', detail: '池内磁带列表暂不可用' });
       }
       return jsonResponse(404, { error: 'not_found' });
     }) as unknown as typeof fetch;
 
     const user = userEvent.setup();
-    render(
-      <LibraryProvider>
-        <TaskTrackerProvider storage={createMemoryStorage()}>
-          <PoolsPage />
-        </TaskTrackerProvider>
-      </LibraryProvider>,
-    );
+    renderPoolsPage();
 
-    expect(await screen.findByText('archive-pool')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText('empty-pool')).toBeInTheDocument();
+    });
 
-    // Lookup pool creation progress by UUID
+    // Open Edit drawer and verify change diff preview
+    const emptyRow = screen.getByText('empty-pool').closest('tr')!;
+    await user.click(within(emptyRow).getByRole('button', { name: /编\s*辑/ }));
+    const editNameInput = await screen.findByLabelText('编辑磁带池名称');
+    await user.clear(editNameInput);
+    await user.type(editNameInput, 'empty-pool-renamed');
+    expect(screen.getByText('变更差异预览')).toBeInTheDocument();
+    expect(screen.getByText('empty-pool-renamed')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /取\s*消/ }));
+
+    // Open 5-step creation wizard
+    await user.click(screen.getByRole('button', { name: /创建磁带池/ }));
+
+    // Step 1 -> Step 2 (LIB-A auto-selected since only 1 library)
+    await user.click(screen.getByRole('button', { name: '下一步' }));
+
+    // Step 2: enter pool name
+    await user.type(screen.getByLabelText('磁带池名称'), 'new-pool');
+    await user.click(screen.getByRole('button', { name: '下一步' }));
+
+    // Step 3: enter 2 tapes
+    await user.type(screen.getByLabelText('选带条码输入'), 'T00001L8, T00002L8');
+    await user.click(screen.getByRole('button', { name: '下一步' }));
+
+    // Step 4: precheck shows blocked barcode & reason, format auth NOT pre-selected
+    await waitFor(() => {
+      expect(screen.getByText('T00002L8')).toBeInTheDocument();
+      expect(screen.getByText('该磁带已归属其他磁带池')).toBeInTheDocument();
+    });
+    const formatCheckbox = screen.getByRole('checkbox', { name: /授权初始化空介质/ });
+    expect(formatCheckbox).not.toBeChecked();
+    expect(screen.getByText(/保留已有卷/)).toBeInTheDocument();
+    // Next button blocked because precheck returned blocked
+    expect(screen.getByRole('button', { name: '下一步' })).toBeDisabled();
+
+    // Close wizard and verify UUID progress lookup does NOT trigger a 2nd POST create
+    await user.click(screen.getByRole('button', { name: /取\s*消/ }));
     await user.click(screen.getByRole('button', { name: /按建池 UUID 查询进度/ }));
-    const lookupDrawer = await screen.findByRole('dialog');
-    await user.type(within(lookupDrawer).getByLabelText('建池 UUID'), CREATE_UUID);
-    await user.click(within(lookupDrawer).getByRole('button', { name: '查询进度' }));
+    await user.type(screen.getByLabelText('输入建池 UUID'), CREATE_UUID);
+    await user.click(screen.getByRole('button', { name: '查询进度' }));
 
     await waitFor(() => {
-      expect(within(lookupDrawer).getByText('restored-pool')).toBeInTheDocument();
-      expect(within(lookupDrawer).getByText('已完成 2 盘磁带初始化')).toBeInTheDocument();
+      expect(screen.getByText(/选带建池进度追踪：new-pool/)).toBeInTheDocument();
     });
-    await user.click(within(lookupDrawer).getByRole('button', { name: /close/i }));
-
-    // Open detail drawer when getPool + listPoolTapesSummary fail -> errors MUST be surfaced
-    await user.click(screen.getByRole('button', { name: '详情' }));
-    const detailDrawer = await screen.findByRole('dialog');
-    await waitFor(() => {
-      expect(within(detailDrawer).getByText(/存储池详情暂不可用/)).toBeInTheDocument();
-      expect(within(detailDrawer).getByText(/池内磁带列表暂不可用/)).toBeInTheDocument();
-    });
-  });
+    expect(postCreateCalls).toHaveLength(0);
+  }, 15000);
 });

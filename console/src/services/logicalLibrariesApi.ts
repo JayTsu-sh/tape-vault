@@ -1,10 +1,21 @@
 import { apiRequest } from './http';
 import type { SubmitStatefulActionParams } from './pendingIntents';
+import type { InventoryState, LibrarySummary } from './types';
 
 export interface LogicalLibraryResources {
   drives: string[];
   storage_slots: number[];
-  ie_slots: number[];
+  /**
+   * Shared I/E rule (AC13, AC16): logical libraries never allocate I/E slots.
+   * Kept optional for backward compatibility with backend responses; write
+   * payloads always serialize `ie_slots: []`.
+   */
+  ie_slots?: number[];
+}
+
+export interface LogicalLibraryPoolRef {
+  id?: string;
+  name?: string;
 }
 
 export interface LogicalLibraryRecord {
@@ -13,7 +24,22 @@ export interface LogicalLibraryRecord {
   name: string;
   revision: number;
   resources: LogicalLibraryResources;
+  library_serial?: string;
+  pool_count?: number;
+  pools?: LogicalLibraryPoolRef[];
+  conflict_summary?: string | null;
+  conflicts?: string[] | null;
   reconciliation?: Record<string, unknown> | null;
+}
+
+export interface LogicalLibraryEligibilityMap {
+  drives?: string[];
+  storage_slots?: number[];
+}
+
+export interface LogicalLibraryIneligibleReasons {
+  drives?: Record<string, string>;
+  storage_slots?: Record<string, string>;
 }
 
 export interface LogicalLibraryListResponse {
@@ -22,7 +48,12 @@ export interface LogicalLibraryListResponse {
   namespace: string;
   items: LogicalLibraryRecord[];
   inventory?: Record<string, unknown> | null;
+  inventory_state?: InventoryState;
+  inventory_collected_at?: string | null;
+  logical_partitioning_enabled?: boolean | null;
   unallocated_resources?: LogicalLibraryResources | null;
+  eligible_resources?: LogicalLibraryEligibilityMap | null;
+  ineligible_reasons?: LogicalLibraryIneligibleReasons | null;
 }
 
 export interface LogicalLibraryDetailResponse {
@@ -31,6 +62,9 @@ export interface LogicalLibraryDetailResponse {
   namespace: string;
   logical_library: LogicalLibraryRecord;
   inventory?: Record<string, unknown> | null;
+  inventory_state?: InventoryState;
+  inventory_collected_at?: string | null;
+  unallocated_resources?: LogicalLibraryResources | null;
   reconciliation?: Record<string, unknown> | null;
 }
 
@@ -38,7 +72,11 @@ export interface CreateLogicalLibraryPayload {
   version?: 1;
   id: string;
   name: string;
-  resources: LogicalLibraryResources;
+  resources: {
+    drives: string[];
+    storage_slots: number[];
+    ie_slots?: number[];
+  };
 }
 
 export interface CreateLogicalLibraryResponse {
@@ -50,7 +88,11 @@ export interface CreateLogicalLibraryResponse {
 
 export interface LogicalLibraryReplacement {
   name: string;
-  resources: LogicalLibraryResources;
+  resources: {
+    drives: string[];
+    storage_slots: number[];
+    ie_slots?: number[];
+  };
 }
 
 export interface ReplaceLogicalLibraryPayload {
@@ -105,6 +147,93 @@ export function logicalLibraryActivationPath(serial: string, operation: string):
   return `${logicalLibrariesBasePath(serial)}/activation/${encodeURIComponent(operation)}`;
 }
 
+export function resolveInventoryState(
+  listData?: Pick<
+    LogicalLibraryListResponse,
+    'inventory_state' | 'inventory' | 'inventory_collected_at' | 'unallocated_resources'
+  > | null,
+  librarySummary?: Pick<
+    LibrarySummary,
+    'inventory_state' | 'inventory_collected_at' | 'inventory_observation' | 'inventory'
+  > | null,
+): InventoryState {
+  if (listData?.inventory_state) {
+    return listData.inventory_state;
+  }
+  if (librarySummary?.inventory_state) {
+    return librarySummary.inventory_state;
+  }
+  const hasObserved = Boolean(
+    listData?.inventory_collected_at ||
+      (listData?.inventory && typeof listData.inventory.observed_at === 'string') ||
+      listData?.unallocated_resources ||
+      librarySummary?.inventory_collected_at ||
+      librarySummary?.inventory_observation?.observed_at ||
+      librarySummary?.inventory?.observed_at,
+  );
+  return hasObserved ? 'current' : 'uncollected';
+}
+
+export function resolveInventoryCollectedAt(
+  listData?: Pick<LogicalLibraryListResponse, 'inventory_collected_at' | 'inventory'> | null,
+  librarySummary?: Pick<
+    LibrarySummary,
+    'inventory_collected_at' | 'inventory_observation' | 'inventory'
+  > | null,
+): string | null {
+  if (listData?.inventory_collected_at) {
+    return listData.inventory_collected_at;
+  }
+  if (listData?.inventory && typeof listData.inventory.observed_at === 'string') {
+    return listData.inventory.observed_at;
+  }
+  if (librarySummary?.inventory_collected_at) {
+    return librarySummary.inventory_collected_at;
+  }
+  if (librarySummary?.inventory_observation?.observed_at) {
+    return librarySummary.inventory_observation.observed_at;
+  }
+  if (librarySummary?.inventory?.observed_at) {
+    return librarySummary.inventory.observed_at;
+  }
+  return null;
+}
+
+export function extractConflictSummary(record: LogicalLibraryRecord): string | null {
+  if (typeof record.conflict_summary === 'string' && record.conflict_summary.trim()) {
+    return record.conflict_summary.trim();
+  }
+  if (Array.isArray(record.conflicts) && record.conflicts.length > 0) {
+    return record.conflicts.filter((c) => typeof c === 'string' && c.trim()).join('；') || null;
+  }
+  if (record.reconciliation && typeof record.reconciliation === 'object') {
+    const rec = record.reconciliation;
+    if (typeof rec.summary === 'string' && rec.summary.trim()) {
+      return rec.summary.trim();
+    }
+    if (typeof rec.reason === 'string' && rec.reason.trim()) {
+      return rec.reason.trim();
+    }
+    if (typeof rec.status === 'string' && rec.status.trim() && rec.status !== 'ok') {
+      return '存在资源对账差异，请核对已分配资源';
+    }
+    if (Object.keys(rec).length > 0) {
+      return '存在资源对账差异，请核对已分配资源';
+    }
+  }
+  return null;
+}
+
+export function getLogicalLibraryPoolCount(record: LogicalLibraryRecord): number | null {
+  if (typeof record.pool_count === 'number' && Number.isFinite(record.pool_count)) {
+    return record.pool_count;
+  }
+  if (Array.isArray(record.pools)) {
+    return record.pools.length;
+  }
+  return null;
+}
+
 export async function listLogicalLibraries(
   serial: string,
   namespace: string,
@@ -135,6 +264,10 @@ export async function getLogicalLibrary(
   return res.data;
 }
 
+/**
+ * Shared I/E rule (AC13, AC16): always submit `ie_slots: []` so logical
+ * libraries only partition drives and storage slots.
+ */
 export function buildCreateLogicalLibraryBody(payload: CreateLogicalLibraryPayload) {
   return {
     version: 1 as const,
@@ -143,7 +276,7 @@ export function buildCreateLogicalLibraryBody(payload: CreateLogicalLibraryPaylo
     resources: {
       drives: [...payload.resources.drives],
       storage_slots: [...payload.resources.storage_slots],
-      ie_slots: [...payload.resources.ie_slots],
+      ie_slots: [] as number[],
     },
   };
 }
@@ -161,6 +294,9 @@ export async function createLogicalLibrary(
   return res.data;
 }
 
+/**
+ * Shared I/E rule (AC13, AC16): always submit `ie_slots: []` on edit/replace.
+ */
 export function buildReplaceLogicalLibraryBody(payload: ReplaceLogicalLibraryPayload) {
   return {
     version: 1 as const,
@@ -171,7 +307,7 @@ export function buildReplaceLogicalLibraryBody(payload: ReplaceLogicalLibraryPay
       resources: {
         drives: [...payload.replacement.resources.drives],
         storage_slots: [...payload.replacement.resources.storage_slots],
-        ie_slots: [...payload.replacement.resources.ie_slots],
+        ie_slots: [] as number[],
       },
     },
   };
@@ -278,7 +414,7 @@ export function buildReplaceLogicalLibraryAction(
     librarySerial: serial,
     namespace,
     kind: 'logical-library-replace',
-    summary: `更新逻辑带库 ${payload.replacement.name}（rev ${payload.revision}）`,
+    summary: `更新逻辑带库 ${payload.replacement.name}`,
     method: 'PATCH',
     path: logicalLibraryItemPath(serial, id),
     body: buildReplaceLogicalLibraryBody(payload),
@@ -298,7 +434,7 @@ export function buildDeleteLogicalLibraryAction(
     librarySerial: serial,
     namespace,
     kind: 'logical-library-delete',
-    summary: `删除逻辑带库 ${name}（rev ${payload.revision}）`,
+    summary: `删除逻辑带库 ${name}`,
     method: 'DELETE',
     path: logicalLibraryItemPath(serial, id),
     body: buildDeleteLogicalLibraryBody(payload),

@@ -2,11 +2,18 @@ import {
   admitManagementRequest,
   buildManagementRequest,
   cancelTask,
+  extractReliableProgressPercent,
+  extractTaskBlockingReason,
+  extractTaskStageText,
+  extractTaskTarget,
   getTask,
+  getTaskKindLabel,
   isTerminalTaskStatus,
+  isWaitingForSharedIe,
   listTasks,
   prepareManagementRequest,
 } from '../tasksApi';
+import type { ManagementTask } from '../tasksApi';
 
 function jsonResponse(status: number, body: unknown) {
   const raw = JSON.stringify(body);
@@ -213,5 +220,63 @@ describe('tasksApi', () => {
     expect(isTerminalTaskStatus('succeeded')).toBe(true);
     expect(isTerminalTaskStatus('failed')).toBe(true);
     expect(isTerminalTaskStatus('cancelled')).toBe(true);
+  });
+
+  it('extracts Chinese kind labels, target objects, reliable progress only, and shared I/E waiting signals (AC11, AC14)', () => {
+    expect(getTaskKindLabel('media-move')).toBe('移动磁带');
+    expect(getTaskKindLabel('library-rescan')).toBe('重新盘点');
+    expect(getTaskKindLabel('unknown-internal-op')).toBe('管理操作');
+
+    const waitingTask: ManagementTask = {
+      version: 1,
+      library_serial: 'LIB-A',
+      namespace: NS,
+      operation: OP,
+      epoch: 3,
+      request: buildManagementRequest({
+        library: 'LIB-A',
+        namespace: NS,
+        epoch: 3,
+        operation: OP,
+        change: { kind: 'media-move', barcode: 'AA005L8', destination: 'ieslot' },
+      }),
+      fingerprint: 'a'.repeat(64),
+      status: 'running',
+      created_at_millis: 1700000000000,
+      completed_at_millis: null,
+      owner_epoch: 1,
+      result: null,
+      stage: '等待可用位置',
+      blocking_reason: '库 A 的共享进出口暂无空位',
+      waiting_shared_ie: true,
+    };
+
+    expect(extractTaskTarget(waitingTask)).toBe('AA005L8');
+    // No reliable numeric progress -> must return null (AC11)
+    expect(extractReliableProgressPercent(waitingTask)).toBeNull();
+    expect(extractTaskStageText(waitingTask)).toBe('等待可用位置');
+    expect(extractTaskBlockingReason(waitingTask)).toBe('库 A 的共享进出口暂无空位');
+    expect(isWaitingForSharedIe(waitingTask)).toBe(true);
+
+    // Explicit percent in [0, 100] -> returns rounded percentage
+    const withPercent: ManagementTask = {
+      ...waitingTask,
+      progress: { percent: 62.6 },
+    };
+    expect(extractReliableProgressPercent(withPercent)).toBe(63);
+
+    // Explicit completed/total -> returns percentage
+    const withRatio: ManagementTask = {
+      ...waitingTask,
+      progress: { completed: 3, total: 4 },
+    };
+    expect(extractReliableProgressPercent(withRatio)).toBe(75);
+
+    // Invalid / zero denominator -> null
+    const invalidRatio: ManagementTask = {
+      ...waitingTask,
+      progress: { completed: 1, total: 0 },
+    };
+    expect(extractReliableProgressPercent(invalidRatio)).toBeNull();
   });
 });

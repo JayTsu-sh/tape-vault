@@ -13,7 +13,7 @@ import {
 import { MonoText } from '@/components/MonoText';
 import { StatusPill } from '@/components/StatusPill';
 import type { StatusPillTone } from '@/components/StatusPill';
-import { ApiError } from '@/services/http';
+import { formatUserFacingError } from '@/services/http';
 import {
   getLogicalLibraryActivationStatus,
   getLogicalLibraryChangeStatus,
@@ -34,16 +34,6 @@ export interface LogicalLibraryReceiptDrawerProps {
   onClose: () => void;
 }
 
-function formatApiError(err: unknown): string {
-  if (err instanceof ApiError) {
-    if (err.detail && err.detail !== err.error) {
-      return `${err.error}：${err.detail}`;
-    }
-    return err.error || err.rawBody || `HTTP ${err.status}`;
-  }
-  return err instanceof Error ? err.message : String(err);
-}
-
 function activationTone(status: string): StatusPillTone {
   const lower = status.toLowerCase();
   if (lower === 'enabled' || lower === 'succeeded' || lower === 'completed') {
@@ -56,6 +46,29 @@ function activationTone(status: string): StatusPillTone {
     return 'warning';
   }
   return 'neutral';
+}
+
+function activationLabel(status: string): string {
+  const lower = status.toLowerCase();
+  switch (lower) {
+    case 'enabled':
+      return '已启用';
+    case 'succeeded':
+    case 'completed':
+      return '已完成';
+    case 'failed':
+    case 'error':
+      return '失败';
+    case 'blocked':
+      return '已受阻';
+    case 'pending':
+    case 'activating':
+    case 'running':
+    case 'in_progress':
+      return '执行中';
+    default:
+      return status;
+  }
 }
 
 export const LogicalLibraryReceiptDrawer: React.FC<LogicalLibraryReceiptDrawerProps> = ({
@@ -104,7 +117,7 @@ export const LogicalLibraryReceiptDrawer: React.FC<LogicalLibraryReceiptDrawerPr
       const receipt = await getLogicalLibraryChangeStatus(librarySerial, namespace, id, op);
       setChangeReceipt(receipt);
     } catch (err) {
-      setError(formatApiError(err));
+      setError(formatUserFacingError(err));
     } finally {
       setLoadingMode(null);
     }
@@ -123,7 +136,7 @@ export const LogicalLibraryReceiptDrawer: React.FC<LogicalLibraryReceiptDrawerPr
       const receipt = await getLogicalLibraryActivationStatus(librarySerial, namespace, op);
       setActivationReceipt(receipt);
     } catch (err) {
-      setError(formatApiError(err));
+      setError(formatUserFacingError(err));
     } finally {
       setLoadingMode(null);
     }
@@ -220,7 +233,7 @@ export const LogicalLibraryReceiptDrawer: React.FC<LogicalLibraryReceiptDrawerPr
                   {changeReceipt.deleted ? '已删除' : '已生效'}
                 </StatusPill>
               </Descriptions.Item>
-              <Descriptions.Item label="操作 UUID">
+              <Descriptions.Item label="操作编号">
                 <MonoText copyable>{changeReceipt.operation}</MonoText>
               </Descriptions.Item>
               <Descriptions.Item label="逻辑带库名称">
@@ -229,10 +242,10 @@ export const LogicalLibraryReceiptDrawer: React.FC<LogicalLibraryReceiptDrawerPr
               <Descriptions.Item label="逻辑带库 ID">
                 <MonoText copyable>{changeReceipt.logical_library.id}</MonoText>
               </Descriptions.Item>
-              <Descriptions.Item label="修订号 (revision)">
+              <Descriptions.Item label="修订号">
                 <MonoText>{String(changeReceipt.logical_library.revision)}</MonoText>
               </Descriptions.Item>
-              <Descriptions.Item label="指纹 (fingerprint)">
+              <Descriptions.Item label="回执指纹">
                 <MonoText copyable>{changeReceipt.fingerprint}</MonoText>
               </Descriptions.Item>
             </Descriptions>
@@ -245,25 +258,25 @@ export const LogicalLibraryReceiptDrawer: React.FC<LogicalLibraryReceiptDrawerPr
             <Descriptions bordered size="small" column={1} title="激活状态结果">
               <Descriptions.Item label="激活状态">
                 <StatusPill tone={activationTone(activationReceipt.status)}>
-                  {activationReceipt.status}
+                  {activationLabel(activationReceipt.status)}
                 </StatusPill>
               </Descriptions.Item>
-              <Descriptions.Item label="操作 UUID">
+              <Descriptions.Item label="操作编号">
                 <MonoText copyable>{activationReceipt.operation}</MonoText>
               </Descriptions.Item>
               {activationReceipt.release && (
-                <Descriptions.Item label="关联交还 UUID (release)">
+                <Descriptions.Item label="关联交还编号">
                   <MonoText copyable>{activationReceipt.release}</MonoText>
                 </Descriptions.Item>
               )}
               {activationReceipt.plan_sha256 && (
-                <Descriptions.Item label="计划摘要 (plan_sha256)">
+                <Descriptions.Item label="计划摘要">
                   <MonoText copyable>{activationReceipt.plan_sha256}</MonoText>
                 </Descriptions.Item>
               )}
               {activationReceipt.logical_library && (
                 <Descriptions.Item label="目标逻辑带库">
-                  {activationReceipt.logical_library.name}（rev{' '}
+                  {activationReceipt.logical_library.name}（修订号{' '}
                   {activationReceipt.logical_library.revision}）
                 </Descriptions.Item>
               )}

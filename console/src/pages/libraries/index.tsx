@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Button,
@@ -6,87 +6,197 @@ import {
   Descriptions,
   Divider,
   Drawer,
+  Dropdown,
+  Empty,
   Form,
   Input,
   Space,
   Spin,
   Table,
+  Tabs,
   Tag,
-  Tooltip,
   Typography,
 } from 'antd';
+import type { MenuProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
+  DownOutlined,
   ExportOutlined,
   EyeOutlined,
   ImportOutlined,
   ReloadOutlined,
+  RightOutlined,
   SearchOutlined,
   SyncOutlined,
 } from '@ant-design/icons';
 import { DestructiveConfirmModal } from '@/components/DestructiveConfirmModal';
 import { MonoText } from '@/components/MonoText';
+import { PageHeaderBar, formatDisplayTime } from '@/components/PageHeaderBar';
 import { StatusPill } from '@/components/StatusPill';
 import type { StatusPillTone } from '@/components/StatusPill';
 import { useLibraryContext } from '@/context/LibraryContext';
 import { useTaskTracker } from '@/context/TaskTrackerContext';
 import { fetchLibraryContext } from '@/services/api';
-import { ApiError } from '@/services/http';
+import { listDrives } from '@/services/drivesApi';
+import type { DriveItem } from '@/services/drivesApi';
+import { formatUserFacingError } from '@/services/http';
 import {
   buildRescanRequest,
+  extractRobotMedia,
+  extractSharedIeSlots,
+  extractStorageSlots,
   getLibraryDetail,
+  getLibraryDisplayName,
   getLibraryHandoff,
   handoffPath,
+  isSlotLayoutComplete,
   rescanLibraryPath,
+  resolveInventoryCollectedAt,
+  resolveInventoryState,
 } from '@/services/librariesApi';
 import type {
   LibraryDetailResponse,
   LibraryHandoff,
   LibraryHandoffPhase,
 } from '@/services/librariesApi';
-import { generateOperationUuid } from '@/services/tasksApi';
-import type { ManagementTask } from '@/services/tasksApi';
-import type { LibraryContextResponse, LibrarySummary } from '@/services/types';
+import { listLogicalLibraries } from '@/services/logicalLibrariesApi';
+import type { LogicalLibraryRecord } from '@/services/logicalLibrariesApi';
+import {
+  formatCapacityBytes,
+  listLibraryTapes,
+  resolveTapePoolName,
+} from '@/services/tapesApi';
+import type { EnrichedTape } from '@/services/tapesApi';
+import { generateOperationUuid, listTasks } from '@/services/tasksApi';
+import type { ManagementTask, ManagementTaskStatus } from '@/services/tasksApi';
+import type { InventoryState, LibraryContextResponse, LibrarySummary } from '@/services/types';
+import { LibrarySlotViewTab } from './LibrarySlotViewTab';
 
-function formatBackendError(err: unknown): string {
-  if (err instanceof ApiError) {
-    if (err.detail && err.detail !== err.error) {
-      return `[HTTP ${err.status}] ${err.error}：${err.detail}`;
-    }
-    return err.status > 0 ? `[HTTP ${err.status}] ${err.error}` : err.error;
+function isAbortError(err: unknown): boolean {
+  if (err instanceof Error && err.name === 'AbortError') {
+    return true;
   }
-  return err instanceof Error ? err.message : String(err);
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as { name?: unknown }).name === 'AbortError'
+  );
 }
 
 function handoffPhaseMeta(phase: LibraryHandoffPhase): { tone: StatusPillTone; label: string } {
   switch (phase) {
     case 'online':
-      return { tone: 'ok', label: '在线 (online)' };
+      return { tone: 'ok', label: '在线' };
     case 'releasing':
-      return { tone: 'warning', label: '交还中 (releasing)' };
+      return { tone: 'warning', label: '交还中' };
     case 'released':
-      return { tone: 'neutral', label: '已交还 (released)' };
+      return { tone: 'neutral', label: '已交还' };
     case 'loading':
-      return { tone: 'warning', label: '接管中 (loading)' };
+      return { tone: 'warning', label: '接管中' };
     case 'blocked':
-      return { tone: 'error', label: '已阻塞 (blocked)' };
+      return { tone: 'error', label: '已阻塞' };
     case 'failed':
-      return { tone: 'error', label: '失败 (failed)' };
+      return { tone: 'error', label: '失败' };
     default:
-      return { tone: 'neutral', label: String(phase) };
+      return { tone: 'neutral', label: '状态未知' };
   }
+}
+
+const DRIVE_SERVICE_LABELS: Record<string, { label: string; tone: StatusPillTone }> = {
+  idle: { label: '空闲', tone: 'ok' },
+  ready: { label: '就绪', tone: 'ok' },
+  recovering: { label: '恢复中', tone: 'warning' },
+  unavailable: { label: '不可用', tone: 'error' },
+};
+
+const TASK_STATUS_LABELS: Record<ManagementTaskStatus, { label: string; tone: StatusPillTone }> = {
+  queued: { label: '排队中', tone: 'neutral' },
+  running: { label: '执行中', tone: 'warning' },
+  succeeded: { label: '成功', tone: 'ok' },
+  failed: { label: '失败', tone: 'error' },
+  cancelled: { label: '已取消', tone: 'neutral' },
+};
+
+const TASK_KIND_LABELS: Record<string, string> = {
+  'library-rescan': '重新盘点',
+  'media-move': '磁带位置移动',
+  'media-assign': '初始化并分配',
+  'media-import': '导入已有数据',
+  'media-unassign': '取消分配',
+  'media-validate': '校验磁带',
+  'media-online': '上线磁带',
+  'media-reclaim': '空间回收',
+  tape: '更新磁带状态',
+  pool: '更新磁带池',
+  'pool-delete': '删除磁带池',
+};
+
+function formatVendorModel(record: Pick<LibrarySummary, 'scsi_vendor_id' | 'model' | 'scsi_product_id'>): string {
+  const vendor = record.scsi_vendor_id?.trim() ?? '';
+  const model = (record.model ?? record.scsi_product_id ?? '').trim();
+  if (vendor && model) {
+    return model.toLowerCase().startsWith(vendor.toLowerCase()) ? model : `${vendor} ${model}`;
+  }
+  return model || vendor || '—';
+}
+
+function formatTapePresence(presence?: string | null): string {
+  switch (presence) {
+    case 'observed':
+      return '已发现';
+    case 'not_observed':
+      return '本次未发现';
+    case 'unknown':
+      return '库存未知';
+    default:
+      return '已发现';
+  }
+}
+
+function formatTapeLocation(tape: EnrichedTape): string {
+  const loc = tape.location as Record<string, unknown> | null | undefined;
+  const kind = (typeof loc?.kind === 'string' ? loc.kind : tape.location_kind) ?? '';
+  const slotNum =
+    typeof loc?.slot_number === 'number'
+      ? loc.slot_number
+      : typeof loc?.address === 'number'
+        ? loc.address
+        : tape.address;
+  if (kind === 'shared_ie' || kind === 'ieslot') {
+    return slotNum !== null && slotNum !== undefined
+      ? `共享 I/E · ${String(slotNum).padStart(2, '0')}`
+      : '共享 I/E';
+  }
+  if (kind === 'drive') {
+    const drv = typeof loc?.drive_serial === 'string' ? loc.drive_serial : '';
+    return drv ? `驱动器 · ${drv}` : '驱动器';
+  }
+  if (kind === 'slot' || kind === 'homeslot') {
+    return slotNum !== null && slotNum !== undefined ? `存储槽 ${slotNum}` : '存储槽';
+  }
+  if (kind === 'robot') {
+    return '机械手';
+  }
+  if (typeof loc?.label === 'string' && loc.label) {
+    return loc.label;
+  }
+  return '—';
 }
 
 const LibrariesPage: React.FC = () => {
   const {
     libraries,
     selectedLibrary,
+    activeLibrary,
     libraryContext,
+    contextsByLibrary,
     namespace: activeNamespace,
     epoch: activeEpoch,
     isReadOnly,
     loading,
+    pageRefreshedAt,
     refreshAll,
+    navigateWithScope,
   } = useLibraryContext();
   const { submitManagedMutation, subscribeTaskTerminal } = useTaskTracker();
 
@@ -104,10 +214,16 @@ const LibrariesPage: React.FC = () => {
 
   // Detail Drawer state
   const [detailSerial, setDetailSerial] = useState<string | null>(null);
+  const [detailTab, setDetailTab] = useState<string>('basic');
   const [detailData, setDetailData] = useState<LibraryDetailResponse | null>(null);
-  const [detailContext, setDetailContext] = useState<LibraryContextResponse | null>(null);
+  const [detailDrives, setDetailDrives] = useState<DriveItem[]>([]);
+  const [detailTapes, setDetailTapes] = useState<EnrichedTape[]>([]);
+  const [detailLogicalLibraries, setDetailLogicalLibraries] = useState<LogicalLibraryRecord[]>([]);
+  const [detailTasks, setDetailTasks] = useState<ManagementTask[]>([]);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+  const detailReqSeqRef = useRef<number>(0);
+  const detailAbortRef = useRef<AbortController | null>(null);
 
   // Rescan loading state per serial
   const [rescanLoadingSerial, setRescanLoadingSerial] = useState<string | null>(null);
@@ -129,6 +245,52 @@ const LibrariesPage: React.FC = () => {
   const [lookupLoading, setLookupLoading] = useState(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
 
+  const scopedLibraries = useMemo(
+    () => (activeLibrary ? [activeLibrary] : libraries),
+    [activeLibrary, libraries],
+  );
+
+  const headerInventoryMeta = useMemo<{
+    collectedAt: string | null;
+    state: InventoryState | null;
+  }>(() => {
+    if (scopedLibraries.length === 0) {
+      return { collectedAt: null, state: null };
+    }
+    let collectedCount = 0;
+    let anyStale = false;
+    let latestMs = -1;
+    let latestIso: string | null = null;
+
+    for (const lib of scopedLibraries) {
+      const st = resolveInventoryState(lib);
+      if (st !== 'uncollected') {
+        collectedCount += 1;
+        if (st === 'stale') {
+          anyStale = true;
+        }
+        const iso = resolveInventoryCollectedAt(lib);
+        if (iso) {
+          const ms = Date.parse(iso);
+          if (Number.isFinite(ms) && ms > latestMs) {
+            latestMs = ms;
+            latestIso = iso;
+          } else if (!latestIso) {
+            latestIso = iso;
+          }
+        }
+      }
+    }
+
+    if (collectedCount === 0) {
+      return { collectedAt: null, state: 'uncollected' };
+    }
+    return {
+      collectedAt: latestIso,
+      state: anyStale ? 'stale' : 'current',
+    };
+  }, [scopedLibraries]);
+
   const resolveLibraryContext = useCallback(
     async (record: LibrarySummary): Promise<{ namespace: string; epoch: number }> => {
       if (
@@ -138,7 +300,8 @@ const LibrariesPage: React.FC = () => {
       ) {
         return { namespace: activeNamespace, epoch: activeEpoch };
       }
-      const cached = contextCache[record.library_serial];
+      const cached =
+        contextCache[record.library_serial] ?? contextsByLibrary[record.library_serial];
       if (cached) {
         return { namespace: cached.namespace, epoch: cached.window.accepting };
       }
@@ -146,7 +309,7 @@ const LibrariesPage: React.FC = () => {
       setContextCache((prev) => ({ ...prev, [record.library_serial]: fetched }));
       return { namespace: fetched.namespace, epoch: fetched.window.accepting };
     },
-    [activeEpoch, activeNamespace, contextCache, selectedLibrary],
+    [activeEpoch, activeNamespace, contextCache, contextsByLibrary, selectedLibrary],
   );
 
   const resolveNamespace = useCallback(
@@ -182,32 +345,96 @@ const LibrariesPage: React.FC = () => {
   }, []);
 
   const loadDetail = useCallback(
-    async (record: LibrarySummary) => {
+    async (record: LibrarySummary, initialTab?: string) => {
+      detailAbortRef.current?.abort();
+      const controller = new AbortController();
+      detailAbortRef.current = controller;
+      const seq = detailReqSeqRef.current + 1;
+      detailReqSeqRef.current = seq;
+
       setDetailSerial(record.library_serial);
+      if (initialTab) {
+        setDetailTab(initialTab);
+      }
       setDetailData(null);
+      setDetailDrives([]);
+      setDetailTapes([]);
+      setDetailLogicalLibraries([]);
+      setDetailTasks([]);
       setDetailError(null);
       setDetailLoading(true);
+
       try {
         const ctx =
           record.library_serial === selectedLibrary && libraryContext
             ? libraryContext
-            : await fetchLibraryContext(record.library_serial);
-        setDetailContext(ctx);
+            : contextCache[record.library_serial] ??
+              contextsByLibrary[record.library_serial] ??
+              (await fetchLibraryContext(record.library_serial, controller.signal));
+
+        if (detailReqSeqRef.current !== seq) {
+          return;
+        }
         setContextCache((prev) => ({ ...prev, [record.library_serial]: ctx }));
 
-        const detail = await getLibraryDetail(record.library_serial, ctx.namespace);
+        const detail = await getLibraryDetail(
+          record.library_serial,
+          ctx.namespace,
+          controller.signal,
+        );
+        if (detailReqSeqRef.current !== seq) {
+          return;
+        }
         setDetailData(detail);
         if (detail.library.handoff) {
           recordHandoffReceipt(detail.library.handoff);
         }
+
+        const [drivesRes, tapesRes, logicalRes, tasksRes] = await Promise.allSettled([
+          listDrives(record.library_serial, ctx.namespace, undefined, controller.signal),
+          listLibraryTapes(record.library_serial, ctx.namespace, {
+            limit: 100,
+            signal: controller.signal,
+          }),
+          listLogicalLibraries(record.library_serial, ctx.namespace, controller.signal),
+          listTasks(record.library_serial, ctx.namespace, undefined, 20, controller.signal),
+        ]);
+
+        if (detailReqSeqRef.current !== seq) {
+          return;
+        }
+
+        if (drivesRes.status === 'fulfilled' && Array.isArray(drivesRes.value.items)) {
+          setDetailDrives(drivesRes.value.items);
+        }
+        if (tapesRes.status === 'fulfilled' && Array.isArray(tapesRes.value.items)) {
+          setDetailTapes(tapesRes.value.items);
+        }
+        if (logicalRes.status === 'fulfilled' && Array.isArray(logicalRes.value.items)) {
+          setDetailLogicalLibraries(logicalRes.value.items);
+        }
+        if (tasksRes.status === 'fulfilled' && Array.isArray(tasksRes.value.items)) {
+          setDetailTasks(tasksRes.value.items);
+        }
       } catch (err) {
-        setDetailError(formatBackendError(err));
+        if (detailReqSeqRef.current !== seq || isAbortError(err)) {
+          return;
+        }
+        setDetailError(formatUserFacingError(err));
       } finally {
-        setDetailLoading(false);
+        if (detailReqSeqRef.current === seq) {
+          setDetailLoading(false);
+        }
       }
     },
-    [libraryContext, recordHandoffReceipt, selectedLibrary],
+    [contextCache, contextsByLibrary, libraryContext, recordHandoffReceipt, selectedLibrary],
   );
+
+  useEffect(() => {
+    return () => {
+      detailAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     return subscribeTaskTerminal((task) => {
@@ -238,7 +465,7 @@ const LibrariesPage: React.FC = () => {
           namespace,
           epoch,
           kind: 'library-rescan',
-          summary: `物理带库库存重扫 (${record.library_serial})`,
+          summary: `物理带库重新盘点 (${getLibraryDisplayName(record)})`,
           method: 'POST',
           path: rescanLibraryPath(record.library_serial),
           statusPath: `/libraries/${encodeURIComponent(record.library_serial)}/admin/tasks/${epoch}/${encodeURIComponent(operation)}`,
@@ -248,18 +475,18 @@ const LibrariesPage: React.FC = () => {
         if (outcome.outcome === 'confirmed') {
           setPageNotice({
             type: 'info',
-            message: `已提交库存重扫任务（${record.library_serial}）`,
-            description: `操作 ID：${outcome.data.operation}，当前状态：${outcome.data.status}`,
+            message: `已提交重新盘点任务（${getLibraryDisplayName(record)}）`,
+            description: `任务编号：${outcome.data.operation}，可前往「任务中心」查看进度。`,
           });
         } else {
           setPageNotice({
             type: 'warning',
-            message: `库存重扫请求结果未知，已记录为待核对意图（${record.library_serial}）`,
-            description: `原操作 ID：${outcome.intent.operation}。请前往「管理任务」页核对状态或按原 ID 重试。`,
+            message: `暂时无法确认重新盘点结果，请查看原任务（${getLibraryDisplayName(record)}）`,
+            description: `原任务编号：${outcome.intent.operation}。已保留为待核对意图，请勿重复提交。`,
           });
         }
       } catch (err) {
-        setPageError(formatBackendError(err));
+        setPageError(formatUserFacingError(err));
       } finally {
         setRescanLoadingSerial(null);
       }
@@ -284,7 +511,7 @@ const LibrariesPage: React.FC = () => {
         librarySerial: target.library_serial,
         namespace,
         kind: 'library-handoff-release',
-        summary: `带库交还 Release (${target.library_serial})`,
+        summary: `整库交还 (${getLibraryDisplayName(target)})`,
         method: 'PUT',
         path,
         statusPath: path,
@@ -302,13 +529,13 @@ const LibrariesPage: React.FC = () => {
       } else {
         setPageNotice({
           type: 'warning',
-          message: `带库交还（Release）结果未知，已保留为待核对意图（${target.library_serial}）`,
-          description: `原操作 ID：${outcome.intent.operation}。刷新后仍可凭此操作 ID 查询交还状态或幂等重试。`,
+          message: `暂时无法确认整库交还结果，请查看原回执（${getLibraryDisplayName(target)}）`,
+          description: `原操作编号：${outcome.intent.operation}。刷新后仍可凭此编号查询交还状态。`,
         });
       }
     } catch (err) {
       setReleaseTarget(null);
-      setPageError(formatBackendError(err));
+      setPageError(formatUserFacingError(err));
     } finally {
       setReleaseSubmitting(false);
     }
@@ -337,7 +564,7 @@ const LibrariesPage: React.FC = () => {
     }
     const trimmedRelease = acquireReleaseUuid.trim();
     if (!trimmedRelease) {
-      setAcquireError('请输入原交还回执 UUID（release）');
+      setAcquireError('请输入原交还回执编号');
       return;
     }
     const target = acquireTarget;
@@ -354,7 +581,7 @@ const LibrariesPage: React.FC = () => {
         librarySerial: target.library_serial,
         namespace,
         kind: 'library-handoff-acquire',
-        summary: `带库接管 Acquire (${target.library_serial})`,
+        summary: `重新接管 (${getLibraryDisplayName(target)})`,
         method: 'PUT',
         path,
         statusPath: path,
@@ -372,12 +599,12 @@ const LibrariesPage: React.FC = () => {
         setAcquireTarget(null);
         setPageNotice({
           type: 'warning',
-          message: `带库接管（Acquire）结果未知，已保留为待核对意图（${target.library_serial}）`,
-          description: `原操作 ID：${outcome.intent.operation}。刷新后仍可凭此操作 ID 查询接管状态或幂等重试。`,
+          message: `暂时无法确认重新接管结果，请查看原回执（${getLibraryDisplayName(target)}）`,
+          description: `原操作编号：${outcome.intent.operation}。刷新后仍可凭此编号查询接管状态。`,
         });
       }
     } catch (err) {
-      const formatted = formatBackendError(err);
+      const formatted = formatUserFacingError(err);
       setAcquireError(formatted);
       setPageError(formatted);
     } finally {
@@ -408,7 +635,7 @@ const LibrariesPage: React.FC = () => {
     }
     const op = lookupOperation.trim();
     if (!op) {
-      setLookupError('请输入要查询的带库交还操作 UUID');
+      setLookupError('请输入要查询的带库交还操作编号');
       return;
     }
     setLookupLoading(true);
@@ -420,162 +647,299 @@ const LibrariesPage: React.FC = () => {
       setLookupResult(receipt);
     } catch (err) {
       setLookupResult(null);
-      setLookupError(formatBackendError(err));
+      setLookupError(formatUserFacingError(err));
     } finally {
       setLookupLoading(false);
     }
   }, [lookupOperation, recordHandoffReceipt, resolveNamespace, statusTarget]);
 
+  const handleOpenTapeFromDetail = useCallback(
+    (barcode: string) => {
+      if (!detailSerial) {
+        return;
+      }
+      navigateWithScope(`/tapes?barcode=${encodeURIComponent(barcode)}`, {
+        librarySerial: detailSerial,
+      });
+    },
+    [detailSerial, navigateWithScope],
+  );
+
+  const renderCountCell = (record: LibrarySummary, count: number | undefined | null) => {
+    const invState = resolveInventoryState(record);
+    if (invState === 'uncollected' && (count === undefined || count === null)) {
+      return <Typography.Text type="secondary">未采集</Typography.Text>;
+    }
+    if (typeof count === 'number') {
+      return <MonoText>{count}</MonoText>;
+    }
+    return '—';
+  };
+
   const columns: ColumnsType<LibrarySummary> = [
     {
-      title: '物理带库序列号',
+      title: '名称或序列号',
       dataIndex: 'library_serial',
-      key: 'library_serial',
-      render: (serial: string) => (
-        <Space size={6}>
-          <MonoText copyable>{serial}</MonoText>
-          {selectedLibrary === serial && <Tag color="geekblue">当前</Tag>}
-        </Space>
-      ),
+      key: 'name_or_serial',
+      render: (serial: string, record: LibrarySummary) => {
+        const displayName = getLibraryDisplayName(record);
+        const hasAlias = displayName !== serial;
+        return (
+          <Space direction="vertical" size={0}>
+            <Space size={6}>
+              <Typography.Link
+                strong
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void loadDetail(record, 'basic');
+                }}
+              >
+                {hasAlias ? displayName : <MonoText>{serial}</MonoText>}
+              </Typography.Link>
+              {selectedLibrary === serial && <Tag color="geekblue">当前</Tag>}
+            </Space>
+            {hasAlias && (
+              <MonoText copyable>{serial}</MonoText>
+            )}
+          </Space>
+        );
+      },
     },
     {
-      title: '型号',
-      dataIndex: 'model',
-      key: 'model',
-      render: (model?: string) => model || '-',
+      title: '厂商型号',
+      key: 'vendor_model',
+      render: (_, record) => formatVendorModel(record),
+    },
+    {
+      title: '管理状态',
+      key: 'management_status',
+      render: (_, record) => {
+        const knownHandoff = handoffByLibrary[record.library_serial];
+        if (knownHandoff) {
+          const meta = handoffPhaseMeta(knownHandoff.phase);
+          return <StatusPill tone={meta.tone}>{meta.label}</StatusPill>;
+        }
+        const invState = resolveInventoryState(record);
+        if (invState === 'uncollected') {
+          return <StatusPill tone="neutral">未采集</StatusPill>;
+        }
+        if (invState === 'stale') {
+          return <StatusPill tone="warning">库存已过期</StatusPill>;
+        }
+        if (record.executor_ready === true) {
+          return <StatusPill tone="ok">正常</StatusPill>;
+        }
+        if (record.executor_ready === false) {
+          return <StatusPill tone="warning">暂不可用</StatusPill>;
+        }
+        return <StatusPill tone="neutral">状态未知</StatusPill>;
+      },
+    },
+    {
+      title: '逻辑库数',
+      key: 'logical_library_count',
+      render: (_, record) => {
+        if (record.logical_partitioning_enabled === false) {
+          return <Typography.Text type="secondary">未启用</Typography.Text>;
+        }
+        if (typeof record.logical_library_count === 'number') {
+          return <MonoText>{record.logical_library_count}</MonoText>;
+        }
+        return '—';
+      },
     },
     {
       title: '驱动器数',
       dataIndex: 'num_of_drives',
       key: 'num_of_drives',
-      render: (count?: number, record?: LibrarySummary) => (
-        <span>
-          <MonoText>{count ?? 0}</MonoText>
-          {record?.num_of_volumes !== undefined ? (
-            <Typography.Text type="secondary" style={{ marginLeft: 8 }}>
-              ({record.num_of_volumes} 磁带)
-            </Typography.Text>
-          ) : null}
-        </span>
-      ),
+      render: (count: number | undefined, record: LibrarySummary) =>
+        renderCountCell(record, count),
     },
     {
-      title: '活动目录命名空间',
-      dataIndex: 'namespace',
-      key: 'namespace',
-      render: (ns?: string | null) =>
-        ns ? (
-          <Tooltip title={ns}>
-            <MonoText>{ns.length > 18 ? `${ns.slice(0, 8)}...${ns.slice(-6)}` : ns}</MonoText>
-          </Tooltip>
-        ) : (
-          '-'
-        ),
+      title: '存储槽数',
+      dataIndex: 'num_of_slots',
+      key: 'num_of_slots',
+      render: (count: number | undefined, record: LibrarySummary) =>
+        renderCountCell(record, count),
     },
     {
-      title: '交还状态',
-      key: 'handoff_status',
+      title: '共享 I/E 槽数',
+      key: 'shared_ie_slots',
       render: (_, record) => {
-        const known = handoffByLibrary[record.library_serial];
-        if (known) {
-          const meta = handoffPhaseMeta(known.phase);
-          return <StatusPill tone={meta.tone}>{meta.label}</StatusPill>;
+        const invState = resolveInventoryState(record);
+        if (invState === 'uncollected') {
+          return <Typography.Text type="secondary">未采集</Typography.Text>;
         }
-        if (record.executor_ready === true) {
-          return <StatusPill tone="ok">在线 (online)</StatusPill>;
+        if (Array.isArray(record.shared_ie_slots)) {
+          return <MonoText>{record.shared_ie_slots.length}</MonoText>;
         }
-        if (record.executor_ready === false) {
-          return <StatusPill tone="warning">未就绪</StatusPill>;
+        if (typeof record.num_of_ieslots === 'number') {
+          return <MonoText>{record.num_of_ieslots}</MonoText>;
         }
-        return <StatusPill tone="neutral">{record.execution_readiness || '未知'}</StatusPill>;
+        return '—';
+      },
+    },
+    {
+      title: '库存磁带数',
+      dataIndex: 'num_of_volumes',
+      key: 'num_of_volumes',
+      render: (count: number | undefined, record: LibrarySummary) =>
+        renderCountCell(record, count),
+    },
+    {
+      title: '最近采集时间',
+      key: 'collected_at',
+      render: (_, record) => {
+        const invState = resolveInventoryState(record);
+        if (invState === 'uncollected') {
+          return <Typography.Text type="secondary">未采集</Typography.Text>;
+        }
+        return formatDisplayTime(resolveInventoryCollectedAt(record));
       },
     },
     {
       title: '操作',
       key: 'actions',
-      render: (_, record) => (
-        <Space size={4} wrap onClick={(e) => e.stopPropagation()}>
-          <Button
-            size="small"
-            type="link"
-            icon={<EyeOutlined />}
-            onClick={() => void loadDetail(record)}
-          >
-            详情
-          </Button>
-          <Button
-            size="small"
-            type="link"
-            icon={<SyncOutlined />}
-            disabled={isReadOnly}
-            loading={rescanLoadingSerial === record.library_serial}
-            onClick={() => void handleRescan(record)}
-          >
-            重扫
-          </Button>
-          <Button
-            size="small"
-            type="link"
-            danger
-            icon={<ExportOutlined />}
-            disabled={isReadOnly}
-            onClick={() => {
-              setPageError(null);
-              setReleaseTarget(record);
-            }}
-          >
-            交还
-          </Button>
-          <Button
-            size="small"
-            type="link"
-            icon={<ImportOutlined />}
-            disabled={isReadOnly}
-            onClick={() => openAcquireDrawer(record)}
-          >
-            接管
-          </Button>
-          <Button
-            size="small"
-            type="link"
-            icon={<SearchOutlined />}
-            onClick={() => openStatusDrawer(record)}
-          >
-            查询交还状态
-          </Button>
-        </Space>
-      ),
+      render: (_, record) => {
+        const menuItems: MenuProps['items'] = [
+          {
+            type: 'group',
+            label: '维护区',
+            children: [
+              {
+                key: 'release',
+                label: '整库交还 (Release)',
+                icon: <ExportOutlined />,
+                danger: true,
+                disabled: isReadOnly,
+                onClick: () => {
+                  setPageError(null);
+                  setReleaseTarget(record);
+                },
+              },
+              {
+                key: 'acquire',
+                label: '重新接管 (Acquire)',
+                icon: <ImportOutlined />,
+                disabled: isReadOnly,
+                onClick: () => openAcquireDrawer(record),
+              },
+              {
+                key: 'handoff-status',
+                label: '查询交还状态',
+                icon: <SearchOutlined />,
+                onClick: () => openStatusDrawer(record),
+              },
+            ],
+          },
+        ];
+
+        return (
+          <Space size={4} wrap onClick={(e) => e.stopPropagation()}>
+            <Button
+              size="small"
+              type="link"
+              icon={<EyeOutlined />}
+              onClick={() => void loadDetail(record, 'basic')}
+            >
+              详情
+            </Button>
+            <Button
+              size="small"
+              type="link"
+              icon={<SyncOutlined />}
+              disabled={isReadOnly}
+              loading={rescanLoadingSerial === record.library_serial}
+              onClick={() => void handleRescan(record)}
+            >
+              重新盘点
+            </Button>
+            <Dropdown menu={{ items: menuItems }} trigger={['click']}>
+              <Button size="small" type="link">
+                更多 <DownOutlined />
+              </Button>
+            </Dropdown>
+          </Space>
+        );
+      },
     },
   ];
 
-  const activeDetailHandoff = detailSerial
-    ? detailData?.library.handoff ?? handoffByLibrary[detailSerial] ?? null
-    : null;
   const activeDetailRecord = detailSerial
     ? libraries.find((item) => item.library_serial === detailSerial) ?? null
     : null;
 
+  const mergedDetailLib = useMemo(() => {
+    if (!activeDetailRecord && !detailData?.library) {
+      return null;
+    }
+    return {
+      ...(activeDetailRecord ?? {}),
+      ...(detailData?.library ?? {}),
+      library_serial:
+        detailData?.library_serial ?? activeDetailRecord?.library_serial ?? '',
+    };
+  }, [activeDetailRecord, detailData]);
+
+  const activeDetailHandoff = detailSerial
+    ? detailData?.library.handoff ?? handoffByLibrary[detailSerial] ?? null
+    : null;
+
+  const detailDisplayName = mergedDetailLib
+    ? getLibraryDisplayName(mergedDetailLib)
+    : detailSerial ?? '';
+
+  const detailInvState: InventoryState = mergedDetailLib
+    ? resolveInventoryState(mergedDetailLib)
+    : 'uncollected';
+  const detailCollectedAt = mergedDetailLib
+    ? resolveInventoryCollectedAt(mergedDetailLib)
+    : null;
+  const detailStorageSlots = useMemo(
+    () => extractStorageSlots(mergedDetailLib),
+    [mergedDetailLib],
+  );
+  const detailSharedIeSlots = useMemo(
+    () => extractSharedIeSlots(mergedDetailLib),
+    [mergedDetailLib],
+  );
+  const detailRobotMedia = useMemo(
+    () => extractRobotMedia(mergedDetailLib),
+    [mergedDetailLib],
+  );
+  const detailLayoutComplete = useMemo(
+    () => isSlotLayoutComplete(mergedDetailLib, detailStorageSlots),
+    [detailStorageSlots, mergedDetailLib],
+  );
+
+  // Fallback drives from drive_serials if listDrives returned empty
+  const effectiveDetailDrives = useMemo<DriveItem[]>(() => {
+    if (detailDrives.length > 0) {
+      return detailDrives;
+    }
+    const serials = mergedDetailLib?.drive_serials;
+    if (Array.isArray(serials) && serials.length > 0 && detailInvState !== 'uncollected') {
+      return serials.map((serial) => ({
+        serial,
+        library_serial: detailSerial ?? undefined,
+        mount_state: 'unknown',
+      }));
+    }
+    return [];
+  }, [detailDrives, detailInvState, detailSerial, mergedDetailLib]);
+
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-        }}
-      >
-        <div>
-          <Typography.Title level={4} style={{ margin: 0 }}>
-            物理带库
-          </Typography.Title>
-          <Typography.Text type="secondary">
-            查看物理带库库存与管理代次，触发库存重扫（Rescan）以及执行带库交还（Release / Acquire）
-          </Typography.Text>
-        </div>
-        <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void refreshAll()}>
-          刷新
-        </Button>
-      </div>
+      <PageHeaderBar
+        title="物理带库"
+        breadcrumbs={[{ title: '首页概览', path: '/overview' }, { title: '物理带库' }]}
+        subtitle="查看物理带库设备、库存与槽位分布，提交重新盘点或执行整库交还与重新接管"
+        inventoryCollectedAt={headerInventoryMeta.collectedAt}
+        inventoryState={headerInventoryMeta.state}
+        pageRefreshedAt={pageRefreshedAt}
+        refreshing={loading}
+        onRefresh={() => void refreshAll()}
+      />
 
       {pageError && (
         <Alert
@@ -609,33 +973,37 @@ const LibrariesPage: React.FC = () => {
           rowKey="library_serial"
           loading={loading}
           columns={columns}
-          dataSource={libraries}
+          dataSource={scopedLibraries}
           pagination={false}
           size="middle"
           locale={{ emptyText: '暂无已配置的物理带库' }}
           onRow={(record) => ({
-            onClick: () => void loadDetail(record),
+            onClick: () => void loadDetail(record, 'basic'),
             style: { cursor: 'pointer' },
           })}
         />
       </Card>
 
-      {/* Detail Drawer */}
+      {/* Detail Drawer with 6 Tabs */}
       <Drawer
         title={
           detailSerial ? (
             <Space>
               <span>物理带库详情</span>
-              <MonoText>{detailSerial}</MonoText>
+              <Typography.Text strong>{detailDisplayName}</Typography.Text>
+              {detailDisplayName !== detailSerial && <MonoText>{detailSerial}</MonoText>}
             </Space>
           ) : (
             '物理带库详情'
           )
         }
-        width={620}
+        width={860}
         open={detailSerial !== null}
         destroyOnClose
-        onClose={() => setDetailSerial(null)}
+        onClose={() => {
+          detailAbortRef.current?.abort();
+          setDetailSerial(null);
+        }}
         extra={
           activeDetailRecord ? (
             <Space size={8}>
@@ -654,7 +1022,7 @@ const LibrariesPage: React.FC = () => {
                 loading={rescanLoadingSerial === activeDetailRecord.library_serial}
                 onClick={() => void handleRescan(activeDetailRecord)}
               >
-                重扫
+                重新盘点
               </Button>
             </Space>
           ) : null
@@ -666,157 +1034,460 @@ const LibrariesPage: React.FC = () => {
           </div>
         ) : detailError ? (
           <Alert type="error" showIcon message="加载物理带库详情失败" description={detailError} />
-        ) : detailData ? (
-          <Space direction="vertical" size={16} style={{ width: '100%' }}>
-            <Descriptions title="基本信息与上下文" bordered size="small" column={1}>
-              <Descriptions.Item label="物理带库序列号">
-                <MonoText copyable>{detailData.library_serial}</MonoText>
-              </Descriptions.Item>
-              <Descriptions.Item label="活动目录命名空间">
-                <MonoText copyable>{detailData.namespace}</MonoText>
-              </Descriptions.Item>
-              <Descriptions.Item label="当前管理代次 (accepting)">
-                <MonoText>{detailContext?.window?.accepting ?? '-'}</MonoText>
-                {detailContext?.window?.first_retained !== undefined && (
-                  <Typography.Text type="secondary" style={{ marginLeft: 8 }}>
-                    (最早保留代次: {detailContext.window.first_retained})
-                  </Typography.Text>
-                )}
-              </Descriptions.Item>
-              <Descriptions.Item label="所有权代次 (owner_epoch)">
-                <MonoText>{detailData.library.owner_epoch ?? '-'}</MonoText>
-              </Descriptions.Item>
-              <Descriptions.Item label="型号 / 厂商">
-                {detailData.library.model || '-'}{' '}
-                {detailData.library.scsi_vendor_id ? `(${detailData.library.scsi_vendor_id})` : ''}
-              </Descriptions.Item>
-              <Descriptions.Item label="固件版本">
-                <MonoText>{detailData.library.scsi_firmware_revision ?? '-'}</MonoText>
-              </Descriptions.Item>
-              <Descriptions.Item label="活动节点 / 驱动器级 HA">
-                {detailData.library.active_node !== null &&
-                detailData.library.active_node !== undefined
-                  ? `Node ${detailData.library.active_node}`
-                  : '-'}{' '}
-                /{' '}
-                {detailData.library.drive_level_ha ? (
-                  <StatusPill tone="ok">已启用</StatusPill>
-                ) : (
-                  <StatusPill tone="neutral">未启用</StatusPill>
-                )}
-              </Descriptions.Item>
-            </Descriptions>
+        ) : mergedDetailLib ? (
+          <Tabs
+            activeKey={detailTab}
+            onChange={(key) => setDetailTab(key)}
+            items={[
+              {
+                key: 'basic',
+                label: '基本信息',
+                children: (
+                  <Space direction="vertical" size={16} style={{ width: '100%' }}>
+                    <Descriptions title="设备与库存信息" bordered size="small" column={2}>
+                      <Descriptions.Item label="名称或序列号">
+                        {detailDisplayName}
+                      </Descriptions.Item>
+                      <Descriptions.Item label="物理带库序列号">
+                        <MonoText copyable>{mergedDetailLib.library_serial}</MonoText>
+                      </Descriptions.Item>
+                      <Descriptions.Item label="厂商 / 型号">
+                        {formatVendorModel(mergedDetailLib)}
+                      </Descriptions.Item>
+                      <Descriptions.Item label="固件版本">
+                        <MonoText>
+                          {mergedDetailLib.firmware_version ??
+                            mergedDetailLib.scsi_firmware_revision ??
+                            '—'}
+                        </MonoText>
+                      </Descriptions.Item>
+                      <Descriptions.Item label="最近采集时间">
+                        {detailInvState === 'uncollected'
+                          ? '未采集'
+                          : formatDisplayTime(detailCollectedAt)}
+                      </Descriptions.Item>
+                      <Descriptions.Item label="逻辑划分">
+                        {mergedDetailLib.logical_partitioning_enabled === true
+                          ? `已启用（${detailLogicalLibraries.length || mergedDetailLib.logical_library_count || 0} 个逻辑带库）`
+                          : mergedDetailLib.logical_partitioning_enabled === false
+                            ? '未启用'
+                            : detailLogicalLibraries.length > 0
+                              ? `已启用（${detailLogicalLibraries.length} 个逻辑带库）`
+                              : '未知'}
+                      </Descriptions.Item>
+                      <Descriptions.Item label="驱动器数">
+                        {detailInvState === 'uncollected' &&
+                        mergedDetailLib.num_of_drives === undefined
+                          ? '未采集'
+                          : mergedDetailLib.num_of_drives ?? effectiveDetailDrives.length}
+                      </Descriptions.Item>
+                      <Descriptions.Item label="存储槽数">
+                        {detailInvState === 'uncollected' &&
+                        mergedDetailLib.num_of_slots === undefined
+                          ? '未采集'
+                          : mergedDetailLib.num_of_slots ?? detailStorageSlots?.length ?? '—'}
+                      </Descriptions.Item>
+                      <Descriptions.Item label="共享 I/E 槽数">
+                        {detailInvState === 'uncollected'
+                          ? '未采集'
+                          : detailSharedIeSlots !== null
+                            ? detailSharedIeSlots.length
+                            : mergedDetailLib.num_of_ieslots ?? '—'}
+                      </Descriptions.Item>
+                      <Descriptions.Item label="库存磁带数">
+                        {detailInvState === 'uncollected' &&
+                        mergedDetailLib.num_of_volumes === undefined
+                          ? '未采集'
+                          : mergedDetailLib.num_of_volumes ?? detailTapes.length}
+                      </Descriptions.Item>
+                    </Descriptions>
 
-            <Descriptions title="物理库存汇总" bordered size="small" column={2}>
-              <Descriptions.Item label="驱动器数">
-                <MonoText>{detailData.library.num_of_drives ?? 0}</MonoText>
-              </Descriptions.Item>
-              <Descriptions.Item label="磁带数">
-                <MonoText>{detailData.library.num_of_volumes ?? 0}</MonoText>
-              </Descriptions.Item>
-              <Descriptions.Item label="存储槽数">
-                <MonoText>{detailData.library.num_of_slots ?? '-'}</MonoText>
-              </Descriptions.Item>
-              <Descriptions.Item label="I/E 槽数">
-                <MonoText>{detailData.library.num_of_ieslots ?? '-'}</MonoText>
-              </Descriptions.Item>
-              <Descriptions.Item label="驱动器序列号" span={2}>
-                {detailData.library.drive_serials && detailData.library.drive_serials.length > 0 ? (
-                  <Space wrap size={4}>
-                    {detailData.library.drive_serials.map((drv) => (
-                      <Tag key={drv}>
-                        <MonoText>{drv}</MonoText>
-                      </Tag>
-                    ))}
+                    <div>
+                      <Typography.Title level={5} style={{ marginTop: 0 }}>
+                        整库交还与重新接管（维护区）
+                      </Typography.Title>
+                      <Alert
+                        type="info"
+                        showIcon
+                        style={{ marginBottom: 12 }}
+                        message="维护影响说明"
+                        description="整库交还（Release）和重新接管（Acquire）影响整座物理带库；执行期间已有目录保留，驱动器内介质原位保留。重新接管须关联原交还回执编号。"
+                      />
+
+                      {activeDetailHandoff ? (
+                        <Descriptions bordered size="small" column={1}>
+                          <Descriptions.Item label="当前阶段">
+                            <StatusPill tone={handoffPhaseMeta(activeDetailHandoff.phase).tone}>
+                              {handoffPhaseMeta(activeDetailHandoff.phase).label}
+                            </StatusPill>
+                          </Descriptions.Item>
+                          <Descriptions.Item label="操作编号">
+                            <MonoText copyable>{activeDetailHandoff.operation}</MonoText>
+                          </Descriptions.Item>
+                          {activeDetailHandoff.release && (
+                            <Descriptions.Item label="关联交还回执编号">
+                              <MonoText copyable>{activeDetailHandoff.release}</MonoText>
+                            </Descriptions.Item>
+                          )}
+                          <Descriptions.Item label="说明">
+                            {activeDetailHandoff.detail || '—'}
+                          </Descriptions.Item>
+                        </Descriptions>
+                      ) : (
+                        <Alert
+                          type="warning"
+                          showIcon
+                          message="交还状态未知"
+                          description="当前无最新交还回执证据（不从库存存在推断整库交还状态）；可点击下方按钮发起交还或按操作编号查询交还回执。"
+                        />
+                      )}
+
+                      {activeDetailRecord && (
+                        <Space style={{ marginTop: 12 }} wrap>
+                          <Button
+                            danger
+                            size="small"
+                            icon={<ExportOutlined />}
+                            disabled={isReadOnly}
+                            onClick={() => setReleaseTarget(activeDetailRecord)}
+                          >
+                            整库交还 (Release)
+                          </Button>
+                          <Button
+                            size="small"
+                            icon={<ImportOutlined />}
+                            disabled={isReadOnly}
+                            onClick={() => openAcquireDrawer(activeDetailRecord)}
+                          >
+                            重新接管 (Acquire)
+                          </Button>
+                          <Button
+                            size="small"
+                            icon={<SearchOutlined />}
+                            onClick={() => openStatusDrawer(activeDetailRecord)}
+                          >
+                            查询交还状态
+                          </Button>
+                        </Space>
+                      )}
+                    </div>
                   </Space>
-                ) : (
-                  '-'
-                )}
-              </Descriptions.Item>
-              <Descriptions.Item label="最近库存观测时间" span={2}>
-                <MonoText>
-                  {detailData.library.inventory?.observed_at ??
-                    detailData.library.inventory_observation?.observed_at ??
-                    '-'}
-                </MonoText>
-              </Descriptions.Item>
-              <Descriptions.Item label="观测节点 / 轮次" span={2}>
-                Node {detailData.library.inventory?.owner ?? '-'} / Round{' '}
-                {detailData.library.inventory?.round ?? '-'}
-              </Descriptions.Item>
-            </Descriptions>
-
-            <div>
-              <Typography.Title level={5} style={{ marginTop: 0 }}>
-                带库交还状态与回执
-              </Typography.Title>
-              {activeDetailHandoff ? (
-                <Descriptions bordered size="small" column={1}>
-                  <Descriptions.Item label="当前阶段">
-                    <StatusPill tone={handoffPhaseMeta(activeDetailHandoff.phase).tone}>
-                      {handoffPhaseMeta(activeDetailHandoff.phase).label}
-                    </StatusPill>
-                  </Descriptions.Item>
-                  <Descriptions.Item label="操作 UUID">
-                    <MonoText copyable>{activeDetailHandoff.operation}</MonoText>
-                  </Descriptions.Item>
-                  {activeDetailHandoff.release && (
-                    <Descriptions.Item label="关联交还回执 UUID">
-                      <MonoText copyable>{activeDetailHandoff.release}</MonoText>
-                    </Descriptions.Item>
-                  )}
-                  <Descriptions.Item label="详情">
-                    {activeDetailHandoff.detail || '-'}
-                  </Descriptions.Item>
-                </Descriptions>
-              ) : (
-                <Typography.Text type="secondary">
-                  当前无进行中的带库交还回执；可点击下方入口发起交还或按操作 UUID 查询历史回执。
-                </Typography.Text>
-              )}
-
-              {activeDetailRecord && (
-                <Space style={{ marginTop: 12 }} wrap>
-                  <Button
-                    danger
-                    size="small"
-                    icon={<ExportOutlined />}
-                    disabled={isReadOnly}
-                    onClick={() => setReleaseTarget(activeDetailRecord)}
-                  >
-                    发起带库交还 (Release)
-                  </Button>
-                  <Button
-                    size="small"
-                    icon={<ImportOutlined />}
-                    disabled={isReadOnly}
-                    onClick={() => openAcquireDrawer(activeDetailRecord)}
-                  >
-                    发起带库接管 (Acquire)
-                  </Button>
-                  <Button
-                    size="small"
-                    icon={<SearchOutlined />}
-                    onClick={() => openStatusDrawer(activeDetailRecord)}
-                  >
-                    查询交还状态
-                  </Button>
-                </Space>
-              )}
-            </div>
-          </Space>
+                ),
+              },
+              {
+                key: 'slots',
+                label: '槽位视图',
+                children: (
+                  <LibrarySlotViewTab
+                    librarySerial={mergedDetailLib.library_serial}
+                    libraryDisplayName={detailDisplayName}
+                    inventoryState={detailInvState}
+                    drives={effectiveDetailDrives}
+                    storageSlots={detailStorageSlots}
+                    sharedIeSlots={detailSharedIeSlots}
+                    robotMedia={detailRobotMedia}
+                    layoutComplete={detailLayoutComplete}
+                    logicalLibraries={detailLogicalLibraries}
+                    onOpenTape={handleOpenTapeFromDetail}
+                  />
+                ),
+              },
+              {
+                key: 'drives',
+                label: `驱动器 (${effectiveDetailDrives.length})`,
+                children: (
+                  <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                      <Button
+                        type="link"
+                        size="small"
+                        onClick={() =>
+                          navigateWithScope('/drives', {
+                            librarySerial: mergedDetailLib.library_serial,
+                          })
+                        }
+                      >
+                        在驱动器页面查看全部 <RightOutlined />
+                      </Button>
+                    </div>
+                    <Table<DriveItem>
+                      rowKey="serial"
+                      size="small"
+                      pagination={false}
+                      dataSource={effectiveDetailDrives}
+                      locale={{ emptyText: '暂无驱动器数据' }}
+                      columns={[
+                        {
+                          title: '序列号',
+                          dataIndex: 'serial',
+                          key: 'serial',
+                          render: (s: string) => <MonoText copyable>{s}</MonoText>,
+                        },
+                        {
+                          title: '库内地址',
+                          dataIndex: 'address',
+                          key: 'address',
+                          render: (addr?: number | null) =>
+                            typeof addr === 'number' ? <MonoText>{addr}</MonoText> : '—',
+                        },
+                        {
+                          title: '装载状态',
+                          key: 'mount_state',
+                          render: (_, drv) =>
+                            drv.mount_state === 'loaded'
+                              ? '已装带'
+                              : drv.mount_state === 'empty'
+                                ? '空闲'
+                                : '未知',
+                        },
+                        {
+                          title: '磁带条码',
+                          key: 'barcode',
+                          render: (_, drv) => {
+                            const barcode =
+                              drv.barcode ?? drv.loaded_barcode ?? drv.tape ?? drv.media ?? null;
+                            if (!barcode) {
+                              return '—';
+                            }
+                            return (
+                              <Typography.Link onClick={() => handleOpenTapeFromDetail(barcode)}>
+                                <MonoText>{barcode}</MonoText>
+                              </Typography.Link>
+                            );
+                          },
+                        },
+                        {
+                          title: '服务状态',
+                          key: 'service_state',
+                          render: (_, drv) => {
+                            const key = drv.service_state ?? drv.state ?? '';
+                            const meta = DRIVE_SERVICE_LABELS[key] ?? {
+                              label: '未知',
+                              tone: 'neutral' as StatusPillTone,
+                            };
+                            return <StatusPill tone={meta.tone}>{meta.label}</StatusPill>;
+                          },
+                        },
+                      ]}
+                    />
+                  </Space>
+                ),
+              },
+              {
+                key: 'tapes',
+                label: `磁带 (${detailTapes.length})`,
+                children: (
+                  <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                      <Button
+                        type="link"
+                        size="small"
+                        onClick={() =>
+                          navigateWithScope('/tapes', {
+                            librarySerial: mergedDetailLib.library_serial,
+                          })
+                        }
+                      >
+                        在磁带页面查看全部 <RightOutlined />
+                      </Button>
+                    </div>
+                    <Table<EnrichedTape>
+                      rowKey="barcode"
+                      size="small"
+                      pagination={{ pageSize: 10, hideOnSinglePage: true }}
+                      dataSource={detailTapes}
+                      locale={{ emptyText: '暂无磁带记录' }}
+                      columns={[
+                        {
+                          title: '条码',
+                          dataIndex: 'barcode',
+                          key: 'barcode',
+                          render: (bc: string) => (
+                            <Typography.Link onClick={() => handleOpenTapeFromDetail(bc)}>
+                              <MonoText>{bc}</MonoText>
+                            </Typography.Link>
+                          ),
+                        },
+                        {
+                          title: '磁带池',
+                          key: 'pool',
+                          render: (_, tape) => resolveTapePoolName(tape) || '未分池',
+                        },
+                        {
+                          title: '用途',
+                          key: 'purpose',
+                          render: (_, tape) =>
+                            tape.purpose === 'cleaning' || tape.cleaning ? '清洗带' : '数据带',
+                        },
+                        {
+                          title: '库存状态',
+                          key: 'presence',
+                          render: (_, tape) => formatTapePresence(tape.presence),
+                        },
+                        {
+                          title: '当前位置',
+                          key: 'location',
+                          render: (_, tape) => formatTapeLocation(tape),
+                        },
+                        {
+                          title: '剩余容量',
+                          key: 'available',
+                          render: (_, tape) =>
+                            typeof tape.available === 'number'
+                              ? formatCapacityBytes(tape.available, 'decimal')
+                              : '—',
+                        },
+                      ]}
+                    />
+                  </Space>
+                ),
+              },
+              {
+                key: 'logical-libraries',
+                label: `逻辑带库 (${detailLogicalLibraries.length})`,
+                children: (
+                  <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                      }}
+                    >
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        逻辑带库仅划分驱动器和存储槽位；进出口由本物理带库内所有逻辑带库共用。
+                      </Typography.Text>
+                      <Button
+                        type="link"
+                        size="small"
+                        onClick={() =>
+                          navigateWithScope('/logical-libraries', {
+                            librarySerial: mergedDetailLib.library_serial,
+                          })
+                        }
+                      >
+                        在逻辑带库页面查看全部 <RightOutlined />
+                      </Button>
+                    </div>
+                    {detailLogicalLibraries.length === 0 ? (
+                      <Empty
+                        image={Empty.PRESENTED_IMAGE_SIMPLE}
+                        description="当前物理带库暂无逻辑带库"
+                      />
+                    ) : (
+                      <Table<LogicalLibraryRecord>
+                        rowKey="id"
+                        size="small"
+                        pagination={false}
+                        dataSource={detailLogicalLibraries}
+                        columns={[
+                          {
+                            title: '逻辑带库名称',
+                            dataIndex: 'name',
+                            key: 'name',
+                          },
+                          {
+                            title: '驱动器数',
+                            key: 'drives',
+                            render: (_, ll) => (
+                              <MonoText>{ll.resources?.drives?.length ?? 0}</MonoText>
+                            ),
+                          },
+                          {
+                            title: '存储槽数',
+                            key: 'storage_slots',
+                            render: (_, ll) => (
+                              <MonoText>{ll.resources?.storage_slots?.length ?? 0}</MonoText>
+                            ),
+                          },
+                        ]}
+                      />
+                    )}
+                  </Space>
+                ),
+              },
+              {
+                key: 'tasks',
+                label: `相关任务 (${detailTasks.length})`,
+                children: (
+                  <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                      <Button
+                        type="link"
+                        size="small"
+                        onClick={() =>
+                          navigateWithScope('/tasks', {
+                            librarySerial: mergedDetailLib.library_serial,
+                          })
+                        }
+                      >
+                        在任务中心查看全部 <RightOutlined />
+                      </Button>
+                    </div>
+                    <Table<ManagementTask>
+                      rowKey={(t) => `${t.epoch}-${t.operation}`}
+                      size="small"
+                      pagination={false}
+                      dataSource={detailTasks}
+                      locale={{ emptyText: '暂无相关任务' }}
+                      columns={[
+                        {
+                          title: '任务类型',
+                          key: 'kind',
+                          render: (_, t) => {
+                            const kind =
+                              typeof t.request?.change?.kind === 'string'
+                                ? t.request.change.kind
+                                : '';
+                            return TASK_KIND_LABELS[kind] ?? (kind || '管理任务');
+                          },
+                        },
+                        {
+                          title: '状态',
+                          dataIndex: 'status',
+                          key: 'status',
+                          render: (status: ManagementTaskStatus) => {
+                            const meta = TASK_STATUS_LABELS[status] ?? {
+                              label: String(status),
+                              tone: 'neutral' as StatusPillTone,
+                            };
+                            return <StatusPill tone={meta.tone}>{meta.label}</StatusPill>;
+                          },
+                        },
+                        {
+                          title: '提交时间',
+                          dataIndex: 'created_at_millis',
+                          key: 'created_at_millis',
+                          render: (ms?: number) =>
+                            typeof ms === 'number' && ms > 0
+                              ? formatDisplayTime(new Date(ms).toISOString())
+                              : '—',
+                        },
+                        {
+                          title: '任务编号',
+                          dataIndex: 'operation',
+                          key: 'operation',
+                          render: (op: string) => <MonoText copyable>{op}</MonoText>,
+                        },
+                      ]}
+                    />
+                  </Space>
+                ),
+              },
+            ]}
+          />
         ) : null}
       </Drawer>
 
       {/* High-risk Release Confirmation Modal */}
       <DestructiveConfirmModal
         open={releaseTarget !== null}
-        title="确认发起带库交还（Release）"
-        actionLabel="带库交还（Release）"
+        title="确认执行整库交还（Release）"
+        actionLabel="整库交还（Release）"
         librarySerial={releaseTarget?.library_serial ?? ''}
-        targetLabel={releaseTarget?.library_serial ?? ''}
+        targetLabel={releaseTarget ? getLibraryDisplayName(releaseTarget) : ''}
         requireTypedTarget={releaseTarget?.library_serial}
-        impactSummary="发起带库交还将把整座物理带库的控制权临时移交给外部应用，期间 Tape Vault 将暂停该带库的驱动器与机械手调度。请确认无进行中的业务读写后继续。"
+        impactSummary="整库交还将影响整座物理带库，期间将暂停该带库的驱动器与机械手调度。已有目录保留，驱动器内介质原位保留。请确认无进行中的业务读写后继续。"
         loading={releaseSubmitting}
         onConfirm={handleConfirmRelease}
         onCancel={() => {
@@ -831,11 +1502,11 @@ const LibrariesPage: React.FC = () => {
         title={
           acquireTarget ? (
             <Space>
-              <span>发起带库接管（Acquire）</span>
+              <span>重新接管（Acquire）</span>
               <MonoText>{acquireTarget.library_serial}</MonoText>
             </Space>
           ) : (
-            '发起带库接管（Acquire）'
+            '重新接管（Acquire）'
           )
         }
         width={520}
@@ -848,10 +1519,7 @@ const LibrariesPage: React.FC = () => {
         }}
         extra={
           <Space>
-            <Button
-              disabled={acquireSubmitting}
-              onClick={() => setAcquireTarget(null)}
-            >
+            <Button disabled={acquireSubmitting} onClick={() => setAcquireTarget(null)}>
               取消
             </Button>
             <Button
@@ -869,22 +1537,22 @@ const LibrariesPage: React.FC = () => {
             type="info"
             showIcon
             message="请确认外部应用已停用并释放物理带库"
-            description="带库接管需要提供原 Release 操作返回的回执 UUID。提交后将通过固定操作 UUID 执行幂等接管，断网或超时时会自动保存为待核对意图。"
+            description="重新接管影响整座物理带库，已有目录保留，驱动器内介质原位保留。须提供原整库交还返回的回执编号。"
           />
 
           {acquireError && (
-            <Alert type="error" showIcon message="接管请求失败" description={acquireError} />
+            <Alert type="error" showIcon message="重新接管失败" description={acquireError} />
           )}
 
           <Form layout="vertical">
             <Form.Item label="目标物理带库">
-              <MonoText>{acquireTarget?.library_serial ?? '-'}</MonoText>
+              <MonoText>{acquireTarget?.library_serial ?? '—'}</MonoText>
             </Form.Item>
             <Form.Item
-              label="原交还回执 UUID (release)"
+              label="原交还回执编号"
               htmlFor="acquire-release-uuid"
               required
-              extra="若当前会话已执行过 Release，将自动带入该回执 UUID，也可手动编辑。"
+              extra="若当前会话已执行过整库交还，将自动带入该回执编号，也可手动输入。"
             >
               <Input
                 id="acquire-release-uuid"
@@ -918,13 +1586,13 @@ const LibrariesPage: React.FC = () => {
       >
         <Space direction="vertical" size={16} style={{ width: '100%' }}>
           <Form layout="vertical">
-            <Form.Item label="交还操作 UUID" htmlFor="handoff-lookup-operation">
+            <Form.Item label="交还操作编号" htmlFor="handoff-lookup-operation">
               <Space.Compact style={{ width: '100%' }}>
                 <Input
                   id="handoff-lookup-operation"
                   value={lookupOperation}
                   onChange={(e) => setLookupOperation(e.target.value)}
-                  placeholder="输入 Release 或 Acquire 的操作 UUID"
+                  placeholder="输入整库交还或重新接管的操作编号"
                   disabled={lookupLoading}
                   autoComplete="off"
                 />
@@ -951,26 +1619,16 @@ const LibrariesPage: React.FC = () => {
                 <Descriptions.Item label="物理带库">
                   <MonoText>{lookupResult.library_serial}</MonoText>
                 </Descriptions.Item>
-                <Descriptions.Item label="目录命名空间">
-                  <MonoText copyable>{lookupResult.namespace}</MonoText>
-                </Descriptions.Item>
                 <Descriptions.Item label="当前阶段">
                   <StatusPill tone={handoffPhaseMeta(lookupResult.phase).tone}>
                     {handoffPhaseMeta(lookupResult.phase).label}
                   </StatusPill>
                 </Descriptions.Item>
-                <Descriptions.Item label="操作 UUID (回执)">
+                <Descriptions.Item label="操作编号（回执）">
                   <MonoText copyable>{lookupResult.operation}</MonoText>
                 </Descriptions.Item>
-                <Descriptions.Item label="关联交还回执 UUID (release)">
-                  {lookupResult.release ? (
-                    <MonoText copyable>{lookupResult.release}</MonoText>
-                  ) : (
-                    '-'
-                  )}
-                </Descriptions.Item>
-                <Descriptions.Item label="所有权代次 (owner_epoch)">
-                  <MonoText>{lookupResult.owner_epoch ?? '-'}</MonoText>
+                <Descriptions.Item label="关联交还回执编号">
+                  {lookupResult.release ? <MonoText copyable>{lookupResult.release}</MonoText> : '—'}
                 </Descriptions.Item>
                 <Descriptions.Item label="涉及设备">
                   {lookupResult.devices && lookupResult.devices.length > 0 ? (
@@ -982,11 +1640,11 @@ const LibrariesPage: React.FC = () => {
                       ))}
                     </Space>
                   ) : (
-                    '-'
+                    '—'
                   )}
                 </Descriptions.Item>
-                <Descriptions.Item label="后端详情">
-                  {lookupResult.detail || '-'}
+                <Descriptions.Item label="状态说明">
+                  {lookupResult.detail || '—'}
                 </Descriptions.Item>
               </Descriptions>
 
@@ -1002,7 +1660,7 @@ const LibrariesPage: React.FC = () => {
                     setAcquireError(null);
                   }}
                 >
-                  使用此回执发起带库接管 (Acquire)
+                  使用此回执发起重新接管 (Acquire)
                 </Button>
               )}
             </>

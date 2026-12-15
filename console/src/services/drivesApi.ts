@@ -1,7 +1,11 @@
 import { apiRequest } from './http';
 import { buildManagementRequest } from './tasksApi';
 import type { ManagementRequestEnvelope } from './tasksApi';
-import type { InventoryObservation } from './types';
+import type {
+  DriveMountState,
+  DriveServiceState,
+  InventoryObservation,
+} from './types';
 
 export const DRIVE_ROLE_FLAGS = ['m', 'r', 'g'] as const;
 export type DriveRoleFlag = (typeof DRIVE_ROLE_FLAGS)[number];
@@ -34,7 +38,14 @@ export interface DriveRecallInfo {
 
 export interface DriveItem {
   serial: string;
+  library_serial?: string;
   state?: string;
+  mount_state?: DriveMountState;
+  service_state?: DriveServiceState;
+  handoff_phase?: string | null;
+  observed_at?: string | null;
+  logical_library_id?: string | null;
+  logical_library_name?: string | null;
   owner?: number | null;
   owner_epoch?: number | null;
   volume?: string | null;
@@ -349,3 +360,143 @@ export function buildDrivePolicyRequest(
     },
   });
 }
+
+export interface DriveRelatedOperation {
+  operation: string;
+  kind?: string;
+  state?: string;
+  volume?: string;
+}
+
+/**
+ * User-facing Phase 1 read-only drive model (P04 / AC01 / AC06).
+ * Intentionally omits internal topology fields (node, owner, owner_epoch, FDB).
+ */
+export interface NormalizedDriveRecord {
+  serial: string;
+  library_serial: string;
+  logical_library_id: string | null;
+  logical_library_name: string | null;
+  address: number | null;
+  mount_state: DriveMountState;
+  barcode: string | null;
+  service_state: DriveServiceState;
+  handoff_phase: string | null;
+  observed_at: string | null;
+  related_operations: DriveRelatedOperation[];
+}
+
+const VALID_SERVICE_STATES = new Set<DriveServiceState>([
+  'idle',
+  'ready',
+  'recovering',
+  'unavailable',
+]);
+
+const HANDOFF_PHASE_STATES = new Set<string>(['releasing', 'released', 'loading', 'blocked']);
+
+export function extractDriveBarcode(raw: DriveItem): string | null {
+  const candidates = [raw.barcode, raw.loaded_barcode, raw.tape, raw.media];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate.trim();
+    }
+  }
+  return null;
+}
+
+export function resolveDriveMountState(raw: DriveItem): DriveMountState {
+  if (raw.mount_state === 'loaded' || raw.mount_state === 'empty' || raw.mount_state === 'unknown') {
+    return raw.mount_state;
+  }
+  const barcode = extractDriveBarcode(raw);
+  if (barcode || (typeof raw.volume === 'string' && raw.volume.trim().length > 0)) {
+    return 'loaded';
+  }
+  if (raw.empty === true) {
+    return 'empty';
+  }
+  // Inventory-only response with known address and explicit null barcode/empty media
+  if (
+    typeof raw.address === 'number' &&
+    ('barcode' in raw || 'loaded_barcode' in raw || 'tape' in raw || 'media' in raw)
+  ) {
+    return 'empty';
+  }
+  return 'unknown';
+}
+
+export function resolveDriveHandoffPhase(raw: DriveItem): string | null {
+  if (typeof raw.handoff_phase === 'string' && raw.handoff_phase.trim().length > 0) {
+    const normalized = raw.handoff_phase.trim().toLowerCase();
+    if (normalized !== 'online' && normalized !== 'none') {
+      return normalized;
+    }
+  }
+  if (typeof raw.state === 'string') {
+    const normalized = raw.state.trim().toLowerCase();
+    if (HANDOFF_PHASE_STATES.has(normalized)) {
+      return normalized;
+    }
+  }
+  return null;
+}
+
+export function resolveDriveServiceState(raw: DriveItem): DriveServiceState {
+  if (typeof raw.service_state === 'string') {
+    const normalized = raw.service_state.trim().toLowerCase() as DriveServiceState;
+    if (VALID_SERVICE_STATES.has(normalized)) {
+      return normalized;
+    }
+    if (normalized === 'unknown') {
+      return 'unknown';
+    }
+  }
+  if (typeof raw.state === 'string') {
+    const normalized = raw.state.trim().toLowerCase() as DriveServiceState;
+    if (VALID_SERVICE_STATES.has(normalized)) {
+      return normalized;
+    }
+  }
+  return 'unknown';
+}
+
+export function normalizeDriveItem(
+  raw: DriveItem,
+  librarySerial: string,
+  fallbackObservedAt?: string | null,
+  logicalLibraryByDrive?: Map<string, { id: string; name: string }>,
+): NormalizedDriveRecord {
+  const barcode = extractDriveBarcode(raw);
+  const mappedLl = logicalLibraryByDrive?.get(raw.serial);
+  const relatedOperations: DriveRelatedOperation[] = [];
+
+  if (raw.recall && typeof raw.recall.operation === 'string' && raw.recall.operation.trim()) {
+    relatedOperations.push({
+      operation: raw.recall.operation.trim(),
+      kind: '召回',
+      state: raw.recall.state,
+      volume: raw.recall.volume,
+    });
+  } else if (typeof raw.operation === 'string' && raw.operation.trim()) {
+    relatedOperations.push({
+      operation: raw.operation.trim(),
+    });
+  }
+
+  return {
+    serial: raw.serial,
+    library_serial: raw.library_serial || librarySerial,
+    logical_library_id: raw.logical_library_id ?? mappedLl?.id ?? null,
+    logical_library_name: raw.logical_library_name ?? mappedLl?.name ?? null,
+    address: typeof raw.address === 'number' ? raw.address : null,
+    mount_state: resolveDriveMountState(raw),
+    barcode,
+    service_state: resolveDriveServiceState(raw),
+    handoff_phase: resolveDriveHandoffPhase(raw),
+    observed_at:
+      (typeof raw.observed_at === 'string' && raw.observed_at) || fallbackObservedAt || null,
+    related_operations: relatedOperations,
+  };
+}
+

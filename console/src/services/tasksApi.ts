@@ -29,6 +29,145 @@ export interface ManagementTask {
   result: Record<string, unknown> | null;
   execution?: Record<string, unknown> | null;
   progress?: Record<string, unknown> | null;
+  stage?: string | null;
+  blocking_reason?: string | null;
+  waiting_shared_ie?: boolean;
+  logical_library?: string | null;
+  logical_library_name?: string | null;
+  target?: string | null;
+}
+
+export const TASK_KIND_LABELS: Record<string, string> = {
+  'library-rescan': '重新盘点',
+  'media-move': '移动磁带',
+  'media-assign': '初始化并分配',
+  'media-unassign': '取消分配',
+  'media-import': '导入已有数据',
+  'media-online': '磁带上线',
+  'media-offline': '磁带下线',
+  'media-validate': '校验磁带',
+  'media-reclaim': '空间回收',
+  tape: '磁带策略变更',
+  pool: '磁带池变更',
+  'pool-delete': '删除磁带池',
+  'pool-create': '创建磁带池',
+  drive: '驱动器变更',
+  'logical-library': '逻辑带库变更',
+  'library-handoff': '整库交还/接管',
+};
+
+export const TASK_STATUS_LABELS: Record<ManagementTaskStatus, string> = {
+  queued: '排队中',
+  running: '执行中',
+  succeeded: '成功',
+  failed: '失败',
+  cancelled: '已取消',
+};
+
+export function getTaskKind(task: ManagementTask): string {
+  const kind = task.request?.change?.kind;
+  return typeof kind === 'string' && kind.length > 0 ? kind : '';
+}
+
+export function getTaskKindLabel(kind: string | null | undefined): string {
+  if (!kind) {
+    return '管理操作';
+  }
+  return TASK_KIND_LABELS[kind] ?? '管理操作';
+}
+
+export function extractTaskTarget(task: ManagementTask): string {
+  if (typeof task.target === 'string' && task.target.trim().length > 0) {
+    return task.target.trim();
+  }
+  const change = task.request?.change;
+  if (change && typeof change === 'object') {
+    for (const key of ['barcode', 'pool_name', 'name', 'serial', 'pool', 'id'] as const) {
+      const val = change[key];
+      if (typeof val === 'string' && val.trim().length > 0) {
+        return val.trim();
+      }
+    }
+  }
+  if (getTaskKind(task) === 'library-rescan') {
+    return task.library_serial;
+  }
+  return '—';
+}
+
+/**
+ * Returns a reliable numeric percentage in [0, 100] ONLY when explicit numeric
+ * progress fields exist. Returns null when no reliable progress is available (AC11).
+ */
+export function extractReliableProgressPercent(task: ManagementTask): number | null {
+  const progress = task.progress;
+  if (!progress || typeof progress !== 'object') {
+    return null;
+  }
+  for (const key of ['percent', 'percentage'] as const) {
+    const raw = progress[key];
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 && raw <= 100) {
+      return Math.round(raw);
+    }
+  }
+  const completed = progress.completed;
+  const total = progress.total;
+  if (
+    typeof completed === 'number' &&
+    typeof total === 'number' &&
+    Number.isFinite(completed) &&
+    Number.isFinite(total) &&
+    total > 0 &&
+    completed >= 0 &&
+    completed <= total
+  ) {
+    return Math.round((completed / total) * 100);
+  }
+  return null;
+}
+
+export function extractTaskBlockingReason(task: ManagementTask): string | null {
+  const candidates = [
+    task.blocking_reason,
+    task.progress?.blocking_reason,
+    task.execution?.blocking_reason,
+    task.result?.blocking_reason,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate.trim();
+    }
+  }
+  return null;
+}
+
+export function isWaitingForSharedIe(task: ManagementTask): boolean {
+  if (
+    task.waiting_shared_ie === true ||
+    task.progress?.waiting_shared_ie === true ||
+    task.execution?.waiting_shared_ie === true
+  ) {
+    return true;
+  }
+  const reason = extractTaskBlockingReason(task);
+  if (!reason) {
+    return false;
+  }
+  return /共享进出口|共享\s*I\/E|shared[_\s-]?ie|ieslot/i.test(reason);
+}
+
+export function extractTaskStageText(task: ManagementTask): string {
+  const candidates = [
+    task.stage,
+    task.progress?.stage,
+    task.execution?.stage,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate.trim();
+    }
+  }
+  return TASK_STATUS_LABELS[task.status] ?? '未知';
 }
 
 export interface TaskListResponse {
