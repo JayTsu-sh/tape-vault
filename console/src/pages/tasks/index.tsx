@@ -9,6 +9,7 @@ import {
   Select,
   Space,
   Table,
+  Tag,
   Tooltip,
   Typography,
   message,
@@ -20,7 +21,7 @@ import { useTaskTracker } from '@/context/TaskTrackerContext';
 import { MonoText } from '@/components/MonoText';
 import { StatusPill } from '@/components/StatusPill';
 import type { StatusPillTone } from '@/components/StatusPill';
-import { ApiError } from '@/services/http';
+import { formatApiError } from '@/services/http';
 import type { PendingIntent } from '@/services/pendingIntents';
 import { cancelTask, listTasks } from '@/services/tasksApi';
 import type { ManagementTask, ManagementTaskStatus } from '@/services/tasksApi';
@@ -90,13 +91,6 @@ function extractBackendError(task: ManagementTask): string | null {
     return JSON.stringify(task.result);
   }
   return null;
-}
-
-function formatApiError(err: unknown): string {
-  if (err instanceof ApiError) {
-    return err.detail && err.detail !== err.error ? `${err.error}：${err.detail}` : err.error;
-  }
-  return err instanceof Error ? err.message : String(err);
 }
 
 const TasksPage: React.FC = () => {
@@ -233,7 +227,9 @@ const TasksPage: React.FC = () => {
           msgApi.success(`服务端已确认该操作到达终态，已自动清理待核对意图`);
           handleRefresh();
         } else if (res.state === 'active') {
-          msgApi.info(`服务端已接纳该操作，已转入活跃任务追踪`);
+          msgApi.info(
+            `服务端已接纳该操作（仍在执行中），已转入活跃任务追踪；到达终态前将继续保留待核对意图`,
+          );
           handleRefresh();
         } else if (res.state === 'not_found') {
           msgApi.warning(`服务端未找到该操作（404），可按原操作 ID 重试或显式移除`);
@@ -269,13 +265,6 @@ const TasksPage: React.FC = () => {
     [retryIntent, handleRefresh, msgApi],
   );
 
-  const libraryPendingIntents = useMemo(() => {
-    if (!selectedLibrary) {
-      return pendingIntents;
-    }
-    return pendingIntents.filter((item) => item.librarySerial === selectedLibrary);
-  }, [pendingIntents, selectedLibrary]);
-
   const filteredTasks = useMemo(() => {
     if (statusFilter === 'all') {
       return tasks;
@@ -284,6 +273,18 @@ const TasksPage: React.FC = () => {
   }, [tasks, statusFilter]);
 
   const pendingColumns: ColumnsType<PendingIntent> = [
+    {
+      title: '物理带库',
+      dataIndex: 'librarySerial',
+      key: 'librarySerial',
+      width: 150,
+      render: (serial: string) => (
+        <Space size={4}>
+          <MonoText>{serial}</MonoText>
+          {selectedLibrary === serial && <Tag color="geekblue">当前</Tag>}
+        </Space>
+      ),
+    },
     {
       title: '原操作 ID',
       dataIndex: 'operation',
@@ -468,13 +469,13 @@ const TasksPage: React.FC = () => {
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       {msgContextHolder}
 
-      {libraryPendingIntents.length > 0 && (
+      {pendingIntents.length > 0 && (
         <Card
           style={{ borderColor: '#ffd591', borderRadius: 6 }}
           title="待核对意图（结果未知）"
           extra={
             <Typography.Text type="secondary">
-              共 {libraryPendingIntents.length} 条本地持久化记录，重试将严格保留原操作 UUID 与规范请求体
+              共 {pendingIntents.length} 条本地持久化记录，重试将严格保留原操作 UUID 与规范请求体
             </Typography.Text>
           }
         >
@@ -483,7 +484,7 @@ const TasksPage: React.FC = () => {
             size="small"
             pagination={false}
             columns={pendingColumns}
-            dataSource={libraryPendingIntents}
+            dataSource={pendingIntents}
           />
         </Card>
       )}

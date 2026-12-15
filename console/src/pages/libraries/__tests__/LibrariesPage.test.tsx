@@ -477,4 +477,31 @@ describe('LibrariesPage', () => {
     },
     25000,
   );
+
+  it('disables rescan, release, and acquire buttons when cluster is in read-only mode', async () => {
+    const baseFetch = makeBaseBootstrapHandler();
+    global.fetch = jest.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/readyz') {
+        return jsonResponse(200, { ready: true, mode: 'fdb-readonly' });
+      }
+      return baseFetch(url, init);
+    }) as unknown as typeof fetch;
+
+    render(
+      <LibraryProvider>
+        <TaskTrackerProvider storage={createMemoryStorage()}>
+          <LibrariesPage />
+        </TaskTrackerProvider>
+      </LibraryProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('LIB01')).toBeInTheDocument();
+    });
+
+    const row = screen.getByText('LIB01').closest('tr')!;
+    expect(within(row).getByRole('button', { name: /重扫/ })).toBeDisabled();
+    expect(within(row).getByRole('button', { name: /交还$/ })).toBeDisabled();
+    expect(within(row).getByRole('button', { name: /接管/ })).toBeDisabled();
+  });
 });

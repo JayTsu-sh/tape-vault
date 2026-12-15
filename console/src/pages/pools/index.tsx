@@ -26,7 +26,7 @@ import { StatusPill } from '@/components/StatusPill';
 import type { StatusPillTone } from '@/components/StatusPill';
 import { useLibraryContext } from '@/context/LibraryContext';
 import { useTaskTracker } from '@/context/TaskTrackerContext';
-import { ApiError } from '@/services/http';
+import { ApiError, formatApiError } from '@/services/http';
 import {
   DEFAULT_POOL_POLICY,
   buildDeletePoolRequest,
@@ -57,12 +57,14 @@ import type { ManagementTask } from '@/services/tasksApi';
 
 const PAGE_LIMIT = 100;
 const POOL_CREATE_POLL_INTERVAL_MS = 3000;
+const MAX_POOL_CREATE_POLL_FAILURES = 5;
+const MAX_POOL_CREATE_POLL_BACKOFF_MS = 30000;
 
-function formatApiError(err: unknown): string {
-  if (err instanceof ApiError) {
-    return err.detail && err.detail !== err.error ? `${err.error}：${err.detail}` : err.error;
-  }
-  return err instanceof Error ? err.message : String(err);
+function isPermanentPollError(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    (err.status === 400 || err.status === 404 || err.status === 405 || err.status === 409)
+  );
 }
 
 function formatMillis(ms: number | null | undefined): string {
@@ -175,8 +177,10 @@ const PoolsPage: React.FC = () => {
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailPool, setDetailPool] = useState<PoolRecord | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [detailTapes, setDetailTapes] = useState<PoolTapeSummaryItem[]>([]);
   const [detailTapesLoading, setDetailTapesLoading] = useState(false);
+  const [detailTapesError, setDetailTapesError] = useState<string | null>(null);
 
   // Create pool drawer state
   const [createOpen, setCreateOpen] = useState(false);
@@ -209,6 +213,16 @@ const PoolsPage: React.FC = () => {
   // Active tape-backed pool creation tracker
   const [activeCreation, setActiveCreation] = useState<PoolCreateStatusResponse | null>(null);
   const [creationRefreshing, setCreationRefreshing] = useState(false);
+  const [creationPollStopped, setCreationPollStopped] = useState(false);
+  const [creationPollWarning, setCreationPollWarning] = useState<string | null>(null);
+  const creationPollFailuresRef = useRef(0);
+
+  // Pool creation UUID lookup drawer state (US 28)
+  const [lookupOpen, setLookupOpen] = useState(false);
+  const [lookupUuid, setLookupUuid] = useState('');
+  const [lookupLoading, setLookupLoading] = useState(false);
+  const [lookupError, setLookupError] = useState<string | null>(null);
+  const [lookupResult, setLookupResult] = useState<PoolCreateStatusResponse | null>(null);
 
   // Edit pool policy drawer state
   const [editingPool, setEditingPool] = useState<PoolRecord | null>(null);
@@ -275,6 +289,9 @@ const PoolsPage: React.FC = () => {
     setDetailOpen(false);
     setDetailPool(null);
     setActiveCreation(null);
+    setCreationPollStopped(false);
+    setCreationPollWarning(null);
+    creationPollFailuresRef.current = 0;
 
     if (!selectedLibrary || !namespace) {
       setLogicalLibraries([]);
@@ -323,14 +340,17 @@ const PoolsPage: React.FC = () => {
     });
   }, [currentCursor, loadPools, selectedLibrary, subscribeTaskTerminal]);
 
-  // Poll active tape-backed pool creation status every 3s until terminal
+  // Poll active tape-backed pool creation status with bounded retries & backoff
   const refreshCreationStatus = useCallback(
-    async (silent = false) => {
+    async (silent = false): Promise<'ok' | 'stop' | 'retry'> => {
       if (!activeCreation || !selectedLibrary || !namespace) {
-        return;
+        return 'stop';
       }
       if (!silent) {
         setCreationRefreshing(true);
+        setCreationPollStopped(false);
+        setCreationPollWarning(null);
+        creationPollFailuresRef.current = 0;
       }
       try {
         const updated = await getPoolCreateStatus(
@@ -340,14 +360,32 @@ const PoolsPage: React.FC = () => {
           activeCreation.logical_library ?? selectedLogicalLibrary,
           { silent },
         );
+        creationPollFailuresRef.current = 0;
+        setCreationPollWarning(null);
         setActiveCreation(updated);
         if (updated.status === 'succeeded') {
           void loadPools(currentCursor);
         }
+        return isTerminalPoolCreateStatus(updated.status) ? 'stop' : 'ok';
       } catch (err) {
         if (!silent) {
           msgApi.error(`查询建池状态失败：${formatApiError(err)}`);
+          return 'retry';
         }
+        if (isPermanentPollError(err)) {
+          setCreationPollStopped(true);
+          setCreationPollWarning(`建池进度轮询已停止（服务端返回不可恢复错误）：${formatApiError(err)}`);
+          return 'stop';
+        }
+        creationPollFailuresRef.current += 1;
+        if (creationPollFailuresRef.current >= MAX_POOL_CREATE_POLL_FAILURES) {
+          setCreationPollStopped(true);
+          setCreationPollWarning(
+            `建池进度轮询连续失败 ${creationPollFailuresRef.current} 次，已暂停自动刷新（${formatApiError(err)}）。请稍后点击「刷新建池状态」手动核对。`,
+          );
+          return 'stop';
+        }
+        return 'retry';
       } finally {
         if (!silent) {
           setCreationRefreshing(false);
@@ -366,16 +404,78 @@ const PoolsPage: React.FC = () => {
   );
 
   useEffect(() => {
-    if (!activeCreation || isTerminalPoolCreateStatus(activeCreation.status)) {
+    if (
+      !activeCreation ||
+      isTerminalPoolCreateStatus(activeCreation.status) ||
+      creationPollStopped
+    ) {
       return undefined;
     }
-    const timer = window.setInterval(() => {
-      void refreshCreationStatus(true);
-    }, POOL_CREATE_POLL_INTERVAL_MS);
-    return () => {
-      window.clearInterval(timer);
+    let disposed = false;
+    let timerId: number | undefined;
+
+    const scheduleNext = (delayMs: number) => {
+      timerId = window.setTimeout(() => {
+        void refreshCreationStatus(true).then((outcome) => {
+          if (disposed || outcome === 'stop') {
+            return;
+          }
+          const nextDelay =
+            outcome === 'retry'
+              ? Math.min(
+                  POOL_CREATE_POLL_INTERVAL_MS * 2 ** creationPollFailuresRef.current,
+                  MAX_POOL_CREATE_POLL_BACKOFF_MS,
+                )
+              : POOL_CREATE_POLL_INTERVAL_MS;
+          scheduleNext(nextDelay);
+        });
+      }, delayMs);
     };
-  }, [activeCreation, refreshCreationStatus]);
+
+    scheduleNext(POOL_CREATE_POLL_INTERVAL_MS);
+
+    return () => {
+      disposed = true;
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [activeCreation, creationPollStopped, refreshCreationStatus]);
+
+  const handleLookupPoolCreate = async () => {
+    if (!selectedLibrary || !namespace) {
+      setLookupError('请先选择有效的物理带库');
+      return;
+    }
+    const trimmed = lookupUuid.trim();
+    if (!trimmed) {
+      setLookupError('请输入建池 UUID');
+      return;
+    }
+    setLookupLoading(true);
+    setLookupError(null);
+    try {
+      const res = await getPoolCreateStatus(
+        selectedLibrary,
+        namespace,
+        trimmed,
+        selectedLogicalLibrary,
+      );
+      setLookupResult(res);
+      creationPollFailuresRef.current = 0;
+      setCreationPollStopped(false);
+      setCreationPollWarning(null);
+      setActiveCreation(res);
+      if (res.status === 'succeeded') {
+        void loadPools(currentCursor);
+      }
+    } catch (err) {
+      setLookupResult(null);
+      setLookupError(formatApiError(err));
+    } finally {
+      setLookupLoading(false);
+    }
+  };
 
   const handleLogicalLibraryChange = (value?: string) => {
     const nextLL = value || undefined;
@@ -407,6 +507,8 @@ const PoolsPage: React.FC = () => {
     setDetailPool(pool);
     setDetailOpen(true);
     setDetailTapes([]);
+    setDetailError(null);
+    setDetailTapesError(null);
     if (!selectedLibrary || !namespace) {
       return;
     }
@@ -415,16 +517,17 @@ const PoolsPage: React.FC = () => {
     try {
       const detailRes = await getPool(selectedLibrary, namespace, pool.id, selectedLogicalLibrary);
       setDetailPool(detailRes.pool);
-    } catch {
-      // Keep row snapshot if detail fetch fails
+    } catch (err) {
+      setDetailError(`刷新最新存储池详情失败（当前显示列表快照）：${formatApiError(err)}`);
     } finally {
       setDetailLoading(false);
     }
     try {
       const tapesRes = await listPoolTapesSummary(selectedLibrary, namespace, pool.id);
       setDetailTapes(tapesRes.items ?? []);
-    } catch {
+    } catch (err) {
       setDetailTapes([]);
+      setDetailTapesError(`加载池内磁带列表失败：${formatApiError(err)}`);
     } finally {
       setDetailTapesLoading(false);
     }
@@ -524,6 +627,9 @@ const PoolsPage: React.FC = () => {
       setPendingFormatPayload(null);
       setCreateOpen(false);
       if (isPoolCreateStatusResponse(outcome.data)) {
+        creationPollFailuresRef.current = 0;
+        setCreationPollStopped(false);
+        setCreationPollWarning(null);
         setActiveCreation(outcome.data);
         if (outcome.data.status === 'succeeded') {
           msgApi.success(`存储池 ${payload.name} 创建成功`);
@@ -912,14 +1018,31 @@ const PoolsPage: React.FC = () => {
               >
                 刷新建池状态
               </Button>
-              {isTerminalPoolCreateStatus(activeCreation.status) && (
-                <Button size="small" type="text" onClick={() => setActiveCreation(null)}>
+              {(isTerminalPoolCreateStatus(activeCreation.status) || creationPollStopped) && (
+                <Button
+                  size="small"
+                  type="text"
+                  onClick={() => {
+                    setActiveCreation(null);
+                    setCreationPollStopped(false);
+                    setCreationPollWarning(null);
+                  }}
+                >
                   关闭提示
                 </Button>
               )}
             </Space>
           }
         >
+          {creationPollWarning && (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message="自动轮询已停止"
+              description={creationPollWarning}
+            />
+          )}
           <Descriptions size="small" column={3}>
             <Descriptions.Item label="存储池名称">{activeCreation.name}</Descriptions.Item>
             <Descriptions.Item label="建池 UUID">
@@ -977,6 +1100,18 @@ const PoolsPage: React.FC = () => {
               value={searchText}
               onChange={(e) => setSearchText(e.target.value)}
             />
+            <Button
+              icon={<SearchOutlined />}
+              disabled={!selectedLibrary || !namespace}
+              onClick={() => {
+                setLookupUuid(activeCreation?.id ?? '');
+                setLookupError(null);
+                setLookupResult(null);
+                setLookupOpen(true);
+              }}
+            >
+              按建池 UUID 查询进度
+            </Button>
             <Button
               icon={<ReloadOutlined />}
               onClick={() => void loadPools(currentCursor)}
@@ -1073,6 +1208,9 @@ const PoolsPage: React.FC = () => {
       >
         {detailPool && (
           <Space direction="vertical" size={16} style={{ width: '100%' }}>
+            {detailError && (
+              <Alert type="warning" showIcon message="存储池详情刷新失败" description={detailError} />
+            )}
             <Descriptions bordered size="small" column={1} title="基础信息">
               <Descriptions.Item label="池 UUID">
                 <MonoText copyable>{detailPool.id}</MonoText>
@@ -1118,6 +1256,15 @@ const PoolsPage: React.FC = () => {
                 池内磁带概况（共 {detailTapeStats.total} 盘：在线 {detailTapeStats.online} / 离线{' '}
                 {detailTapeStats.offline} / 黑名单 {detailTapeStats.blacklisted}）
               </Typography.Title>
+              {detailTapesError && (
+                <Alert
+                  type="error"
+                  showIcon
+                  style={{ marginBottom: 8 }}
+                  message="加载池内磁带失败"
+                  description={detailTapesError}
+                />
+              )}
               <Table<PoolTapeSummaryItem>
                 rowKey="barcode"
                 size="small"
@@ -1391,6 +1538,67 @@ const PoolsPage: React.FC = () => {
             </Form>
           </Space>
         )}
+      </Drawer>
+
+      {/* Lookup Pool Creation Progress Drawer (US 28) */}
+      <Drawer
+        title="按建池 UUID 查询进度"
+        open={lookupOpen}
+        onClose={() => setLookupOpen(false)}
+        width={520}
+        destroyOnHidden
+      >
+        <Space direction="vertical" size={14} style={{ width: '100%' }}>
+          <Typography.Text type="secondary">
+            输入选带建池操作生成的 UUID，查询后端持久化建池进度（刷新页面后仍可追踪）。
+          </Typography.Text>
+          <Space.Compact style={{ width: '100%' }}>
+            <Input
+              aria-label="建池 UUID"
+              placeholder="例如：aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+              value={lookupUuid}
+              onChange={(e) => setLookupUuid(e.target.value)}
+              onPressEnter={() => void handleLookupPoolCreate()}
+            />
+            <Button
+              type="primary"
+              loading={lookupLoading}
+              onClick={() => void handleLookupPoolCreate()}
+            >
+              查询进度
+            </Button>
+          </Space.Compact>
+
+          {lookupError && (
+            <Alert type="error" showIcon message="查询建池进度失败" description={lookupError} />
+          )}
+
+          {lookupResult && (
+            <Descriptions bordered size="small" column={1} title="建池进度回执">
+              <Descriptions.Item label="建池 UUID">
+                <MonoText copyable>{lookupResult.id}</MonoText>
+              </Descriptions.Item>
+              <Descriptions.Item label="存储池名称">{lookupResult.name}</Descriptions.Item>
+              <Descriptions.Item label="状态">
+                <StatusPill tone={getPoolCreateStatusMeta(lookupResult.status).tone}>
+                  {getPoolCreateStatusMeta(lookupResult.status).label}
+                </StatusPill>
+              </Descriptions.Item>
+              <Descriptions.Item label="确认格式化">
+                {lookupResult.confirm_format ? '是' : '否'}
+              </Descriptions.Item>
+              {lookupResult.active_tape && (
+                <Descriptions.Item label="当前处理磁带">
+                  <MonoText>{lookupResult.active_tape.barcode}</MonoText>（
+                  {lookupResult.active_tape.status || '-'}）
+                </Descriptions.Item>
+              )}
+              {lookupResult.detail && (
+                <Descriptions.Item label="后端说明">{lookupResult.detail}</Descriptions.Item>
+              )}
+            </Descriptions>
+          )}
+        </Space>
       </Drawer>
 
       {/* Destructive Gate: confirm_format Create Pool */}

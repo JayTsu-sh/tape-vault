@@ -3,7 +3,7 @@ import { Alert, Button, Descriptions, Divider, Drawer, Space, Spin, Tag, Typogra
 import { MonoText } from '@/components/MonoText';
 import { StatusPill } from '@/components/StatusPill';
 import type { StatusPillTone } from '@/components/StatusPill';
-import { ApiError } from '@/services/http';
+import { formatApiError } from '@/services/http';
 import {
   formatCapacityBytes,
   getLibraryTape,
@@ -34,6 +34,7 @@ export interface TapeDetailDrawerProps {
   namespace: string | null;
   logicalLibrary?: string;
   unit: CapacityUnit;
+  isReadOnly?: boolean;
   onClose: () => void;
   onTriggerAction: (action: TapeActionType, tape: EnrichedTape) => void;
 }
@@ -80,13 +81,6 @@ export function formatTapeLocation(tape: EnrichedTape): string {
   return addr !== null && addr !== undefined ? `${label} #${addr}` : label;
 }
 
-function formatApiErr(err: unknown): string {
-  if (err instanceof ApiError) {
-    return err.detail && err.detail !== err.error ? `${err.error}：${err.detail}` : err.error;
-  }
-  return err instanceof Error ? err.message : String(err);
-}
-
 export const TapeDetailDrawer: React.FC<TapeDetailDrawerProps> = ({
   open,
   tape,
@@ -94,6 +88,7 @@ export const TapeDetailDrawer: React.FC<TapeDetailDrawerProps> = ({
   namespace,
   logicalLibrary,
   unit,
+  isReadOnly = false,
   onClose,
   onTriggerAction,
 }) => {
@@ -130,13 +125,13 @@ export const TapeDetailDrawer: React.FC<TapeDetailDrawerProps> = ({
       if (detailRes.status === 'fulfilled') {
         setDetailTape(detailRes.value.tape);
       } else {
-        setDetailError(formatApiErr(detailRes.reason));
+        setDetailError(formatApiError(detailRes.reason));
       }
 
       if (policyRes.status === 'fulfilled') {
         setPolicyResp(policyRes.value);
       } else {
-        setPolicyError(formatApiErr(policyRes.reason));
+        setPolicyError(formatApiError(policyRes.reason));
       }
       setLoading(false);
     });
@@ -169,15 +164,25 @@ export const TapeDetailDrawer: React.FC<TapeDetailDrawerProps> = ({
       extra={
         active ? (
           <Space size={8}>
-            <Button size="small" onClick={() => onTriggerAction('move', active)}>
+            <Button size="small" disabled={isReadOnly} onClick={() => onTriggerAction('move', active)}>
               移动
             </Button>
             {isPooled ? (
-              <Button size="small" danger onClick={() => onTriggerAction('reclaim', active)}>
+              <Button
+                size="small"
+                danger
+                disabled={isReadOnly}
+                onClick={() => onTriggerAction('reclaim', active)}
+              >
                 回收
               </Button>
             ) : (
-              <Button size="small" type="primary" onClick={() => onTriggerAction('assign', active)}>
+              <Button
+                size="small"
+                type="primary"
+                disabled={isReadOnly}
+                onClick={() => onTriggerAction('assign', active)}
+              >
                 入池
               </Button>
             )}

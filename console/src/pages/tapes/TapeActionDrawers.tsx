@@ -124,11 +124,10 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
     return null;
   }
 
-  const activeEpoch = epoch ?? 1;
   const poolId = resolveTapePoolId(tape);
   const poolName = resolveTapePoolName(tape);
   const volumeUuid = resolveTapeVolumeUuid(tape);
-  const revision = resolveTapeRevision(tape) ?? 1;
+  const revision = resolveTapeRevision(tape);
   const isPooled = Boolean(poolId);
 
   const selectedPoolObj = pools.find((p) => p.id === targetPool);
@@ -136,7 +135,23 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
     ? `${selectedPoolObj.name} (${selectedPoolObj.id})`
     : targetPool || '-';
 
+  const requireEpoch = (): number | null => {
+    if (epoch === null) {
+      setValidationError('当前物理带库管理代次未就绪，请等待上下文加载完成后重试');
+      return null;
+    }
+    return epoch;
+  };
+
   const handleMoveSubmit = async () => {
+    const activeEpoch = requireEpoch();
+    if (activeEpoch === null) {
+      return;
+    }
+    if (isPooled && revision === null) {
+      setValidationError('当前已分池磁带缺少有效修订号（revision），无法提交移动');
+      return;
+    }
     setValidationError(null);
     const spec = buildMoveTapeMutation({
       serial: librarySerial,
@@ -154,8 +169,15 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
   };
 
   const handleAssignNext = () => {
+    if (requireEpoch() === null) {
+      return;
+    }
     if (!targetPool.trim()) {
       setValidationError('请选择或填写目标存储池 UUID');
+      return;
+    }
+    if (isPooled && targetPool.trim() !== poolId) {
+      setValidationError('已分池磁带重新分配仅支持保持原存储池；如需跨池迁移请先退池');
       return;
     }
     setValidationError(null);
@@ -163,25 +185,42 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
   };
 
   const handleAssignConfirmed = async () => {
+    const activeEpoch = requireEpoch();
+    if (activeEpoch === null) {
+      setAssignConfirmOpen(false);
+      return;
+    }
+    const effectiveTargetPool = isPooled && poolId ? poolId : targetPool.trim();
     const spec = buildAssignTapeMutation({
       serial: librarySerial,
       namespace,
       epoch: activeEpoch,
       barcode: tape.barcode,
-      targetPool: targetPool.trim(),
+      targetPool: effectiveTargetPool,
       currentPool: poolId,
       volume: assignVolume.trim() || undefined,
       forceFormat,
       logicalLibrary,
     });
-    setAssignConfirmOpen(false);
-    await onSubmitMutation(spec);
-    onClose();
+    try {
+      await onSubmitMutation(spec);
+      onClose();
+    } finally {
+      setAssignConfirmOpen(false);
+    }
   };
 
   const handleUnassignConfirmed = async () => {
+    const activeEpoch = requireEpoch();
+    if (activeEpoch === null) {
+      return;
+    }
     if (!poolId || !volumeUuid) {
       setValidationError('当前磁带缺少所属存储池或卷 UUID，无法退池');
+      return;
+    }
+    if (revision === null) {
+      setValidationError('当前磁带缺少有效修订号（revision），无法退池');
       return;
     }
     const spec = buildUnassignTapeMutation({
@@ -199,6 +238,10 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
   };
 
   const handleImportSubmit = async () => {
+    const activeEpoch = requireEpoch();
+    if (activeEpoch === null) {
+      return;
+    }
     if (!poolId) {
       setValidationError('导入操作仅支持已分池磁带');
       return;
@@ -220,8 +263,16 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
   };
 
   const handleOfflineSubmit = async () => {
+    const activeEpoch = requireEpoch();
+    if (activeEpoch === null) {
+      return;
+    }
     if (!poolId || !volumeUuid) {
       setValidationError('下线操作仅支持已分池且具备卷 UUID 的磁带');
+      return;
+    }
+    if (revision === null) {
+      setValidationError('当前磁带缺少有效修订号（revision），无法下线');
       return;
     }
     setValidationError(null);
@@ -241,8 +292,16 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
   };
 
   const handleSetSubmit = async () => {
+    const activeEpoch = requireEpoch();
+    if (activeEpoch === null) {
+      return;
+    }
     if (!poolId || !volumeUuid) {
       setValidationError('属性设置仅支持已分池且具备卷 UUID 的磁带');
+      return;
+    }
+    if (revision === null) {
+      setValidationError('当前磁带缺少有效修订号（revision），无法更新属性');
       return;
     }
     const patch: TapeSetPatch = {
@@ -271,8 +330,15 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
   };
 
   const handleReclaimNext = () => {
+    if (requireEpoch() === null) {
+      return;
+    }
     if (!poolId || !volumeUuid) {
       setValidationError('回收操作仅支持已分池且具备卷 UUID 的磁带');
+      return;
+    }
+    if (revision === null) {
+      setValidationError('当前磁带缺少有效修订号（revision），无法回收');
       return;
     }
     setValidationError(null);
@@ -280,7 +346,9 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
   };
 
   const handleReclaimConfirmed = async () => {
-    if (!poolId || !volumeUuid) {
+    const activeEpoch = requireEpoch();
+    if (activeEpoch === null || !poolId || !volumeUuid || revision === null) {
+      setReclaimConfirmOpen(false);
       return;
     }
     const spec = buildReclaimTapeMutation({
@@ -294,9 +362,12 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
       unassign: reclaimUnassign,
       logicalLibrary,
     });
-    setReclaimConfirmOpen(false);
-    await onSubmitMutation(spec);
-    onClose();
+    try {
+      await onSubmitMutation(spec);
+      onClose();
+    } finally {
+      setReclaimConfirmOpen(false);
+    }
   };
 
   return (
@@ -397,6 +468,7 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
               <Select
                 style={{ width: '100%' }}
                 value={targetPool || undefined}
+                disabled={isPooled}
                 onChange={(val) => setTargetPool(val)}
                 placeholder="请选择目标存储池"
                 options={pools.map((p) => ({
@@ -407,9 +479,18 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
             ) : (
               <Input
                 value={targetPool}
+                disabled={isPooled}
                 onChange={(e) => setTargetPool(e.target.value)}
                 placeholder="请输入目标存储池 UUID"
               />
+            )}
+            {isPooled && (
+              <Typography.Text
+                type="secondary"
+                style={{ display: 'block', marginTop: 4, fontSize: 12 }}
+              >
+                已分池磁带重新分配/格式化已锁定为当前所属存储池；如需跨池迁移，请先执行「退池 (Unassign)」。
+              </Typography.Text>
             )}
           </div>
 

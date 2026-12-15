@@ -26,6 +26,7 @@ export interface LogicalLibraryDetailDrawerProps {
   detail: LogicalLibraryDetailResponse | null;
   loading: boolean;
   error: string | null;
+  isReadOnly?: boolean;
   onClose: () => void;
   onEdit: (record: LogicalLibraryRecord) => void;
   onDelete: (record: LogicalLibraryRecord) => void;
@@ -55,6 +56,7 @@ export const LogicalLibraryDetailDrawer: React.FC<LogicalLibraryDetailDrawerProp
   detail,
   loading,
   error,
+  isReadOnly = false,
   onClose,
   onEdit,
   onDelete,
@@ -82,10 +84,21 @@ export const LogicalLibraryDetailDrawer: React.FC<LogicalLibraryDetailDrawerProp
             <Button size="small" onClick={() => onLookupReceipt(active)}>
               查询回执
             </Button>
-            <Button size="small" type="primary" ghost onClick={() => onEdit(active)}>
+            <Button
+              size="small"
+              type="primary"
+              ghost
+              disabled={isReadOnly}
+              onClick={() => onEdit(active)}
+            >
               编辑
             </Button>
-            <Button size="small" danger onClick={() => onDelete(active)}>
+            <Button
+              size="small"
+              danger
+              disabled={isReadOnly}
+              onClick={() => onDelete(active)}
+            >
               删除
             </Button>
           </Space>

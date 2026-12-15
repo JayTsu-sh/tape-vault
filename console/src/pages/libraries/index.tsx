@@ -85,6 +85,7 @@ const LibrariesPage: React.FC = () => {
     libraryContext,
     namespace: activeNamespace,
     epoch: activeEpoch,
+    isReadOnly,
     loading,
     refreshAll,
   } = useLibraryContext();
@@ -508,6 +509,7 @@ const LibrariesPage: React.FC = () => {
             size="small"
             type="link"
             icon={<SyncOutlined />}
+            disabled={isReadOnly}
             loading={rescanLoadingSerial === record.library_serial}
             onClick={() => void handleRescan(record)}
           >
@@ -518,6 +520,7 @@ const LibrariesPage: React.FC = () => {
             type="link"
             danger
             icon={<ExportOutlined />}
+            disabled={isReadOnly}
             onClick={() => {
               setPageError(null);
               setReleaseTarget(record);
@@ -529,6 +532,7 @@ const LibrariesPage: React.FC = () => {
             size="small"
             type="link"
             icon={<ImportOutlined />}
+            disabled={isReadOnly}
             onClick={() => openAcquireDrawer(record)}
           >
             接管
@@ -648,6 +652,7 @@ const LibrariesPage: React.FC = () => {
               <Button
                 size="small"
                 icon={<SyncOutlined />}
+                disabled={isReadOnly}
                 loading={rescanLoadingSerial === activeDetailRecord.library_serial}
                 onClick={() => void handleRescan(activeDetailRecord)}
               >
@@ -778,6 +783,7 @@ const LibrariesPage: React.FC = () => {
                     danger
                     size="small"
                     icon={<ExportOutlined />}
+                    disabled={isReadOnly}
                     onClick={() => setReleaseTarget(activeDetailRecord)}
                   >
                     发起带库交还 (Release)
@@ -785,6 +791,7 @@ const LibrariesPage: React.FC = () => {
                   <Button
                     size="small"
                     icon={<ImportOutlined />}
+                    disabled={isReadOnly}
                     onClick={() => openAcquireDrawer(activeDetailRecord)}
                   >
                     发起带库接管 (Acquire)

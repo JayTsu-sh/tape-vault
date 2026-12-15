@@ -41,6 +41,39 @@ export function isNamespaceChangedError(err: unknown): boolean {
   return err.error === 'namespace_changed' || err.error.toLowerCase().includes('namespace');
 }
 
+export function isEpochChangedError(err: unknown): boolean {
+  if (!(err instanceof ApiError) || err.status !== 409) {
+    return false;
+  }
+  const combined = `${err.error} ${err.detail ?? ''}`.toLowerCase();
+  return combined.includes('epoch') || combined.includes('管理请求代次已改变');
+}
+
+export function isContextStaleError(err: unknown): boolean {
+  return isNamespaceChangedError(err) || isEpochChangedError(err);
+}
+
+export function formatApiError(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.detail && err.detail !== err.error) {
+      return `${err.error}：${err.detail}`;
+    }
+    return err.error || err.rawBody || `HTTP ${err.status}`;
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
+function isAbortError(err: unknown): boolean {
+  if (err instanceof Error && err.name === 'AbortError') {
+    return true;
+  }
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as { name?: unknown }).name === 'AbortError'
+  );
+}
+
 export function isReadOnlyError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 405;
 }
@@ -169,6 +202,7 @@ export async function apiRequest<T = unknown>(
   const url = buildUrl(path);
 
   let response: Response;
+  let rawBody: string;
   try {
     response = await fetch(url, {
       method,
@@ -176,7 +210,11 @@ export async function apiRequest<T = unknown>(
       body: serializedBody,
       signal: options.signal,
     });
+    rawBody = await response.text();
   } catch (err) {
+    if (isAbortError(err)) {
+      throw err;
+    }
     const message = err instanceof Error ? err.message : String(err);
     const apiErr = new ApiError({
       status: 0,
@@ -192,8 +230,6 @@ export async function apiRequest<T = unknown>(
     }
     throw apiErr;
   }
-
-  const rawBody = await response.text();
 
   if (!response.ok) {
     const apiErr = parseErrorPayload(response.status, response.statusText, rawBody, path);

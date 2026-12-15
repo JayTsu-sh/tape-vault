@@ -1,9 +1,13 @@
 import {
   ApiError,
   apiRequest,
+  formatApiError,
+  isContextStaleError,
+  isEpochChangedError,
   isNamespaceChangedError,
   isQueueFullError,
   isReadOnlyError,
+  subscribeApiError,
 } from '../http';
 
 function mockFetchResponse(status: number, body: unknown, headers?: Record<string, string>) {
@@ -164,5 +168,65 @@ describe('http transport layer', () => {
     expect(apiErr.status).toBe(0);
     expect(apiErr.isNetworkError).toBe(true);
     expect(apiErr.detail).toContain('Failed to fetch');
+  });
+
+  it('wraps mid-body response.text() stream failures as ApiError with isNetworkError=true', async () => {
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 202,
+      statusText: 'Accepted',
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () => {
+        throw new TypeError('body stream interrupted');
+      },
+    }) as unknown as typeof fetch;
+
+    let caught: unknown;
+    try {
+      await apiRequest('/libraries/LIB01/admin/requests', { method: 'POST', body: { a: 1 } });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(ApiError);
+    expect((caught as ApiError).isNetworkError).toBe(true);
+    expect((caught as ApiError).status).toBe(0);
+    expect((caught as ApiError).detail).toContain('body stream interrupted');
+  });
+
+  it('rethrows AbortError directly without wrapping as network_error or notifying error listeners', async () => {
+    const abortErr = new Error('The operation was aborted');
+    abortErr.name = 'AbortError';
+    global.fetch = jest.fn().mockRejectedValue(abortErr);
+
+    const listener = jest.fn();
+    const unsub = subscribeApiError(listener);
+    try {
+      let caught: unknown;
+      try {
+        await apiRequest('/cluster');
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBe(abortErr);
+      expect(caught).not.toBeInstanceOf(ApiError);
+      expect(listener).not.toHaveBeenCalled();
+    } finally {
+      unsub();
+    }
+  });
+
+  it('detects 409 epoch conflicts via isEpochChangedError and isContextStaleError, and formats errors via formatApiError', async () => {
+    const epochErr = new ApiError({
+      status: 409,
+      error: '管理请求代次已改变',
+      detail: 'expected epoch 5, got 4',
+      rawBody: '',
+    });
+    expect(isEpochChangedError(epochErr)).toBe(true);
+    expect(isContextStaleError(epochErr)).toBe(true);
+    expect(isNamespaceChangedError(epochErr)).toBe(false);
+    expect(formatApiError(epochErr)).toBe('管理请求代次已改变：expected epoch 5, got 4');
+    expect(formatApiError(new Error('plain failure'))).toBe('plain failure');
   });
 });

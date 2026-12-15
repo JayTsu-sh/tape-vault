@@ -46,6 +46,7 @@ function ContextProbe() {
       <div data-testid="banner-type">{ctx.banner?.type ?? 'none'}</div>
       <div data-testid="banner-message">{ctx.banner?.message ?? ''}</div>
       <div data-testid="banner-detail">{ctx.banner?.detail ?? ''}</div>
+      <div data-testid="context-error">{ctx.error ?? 'none'}</div>
       <button type="button" onClick={() => ctx.selectLibrary('LIB01')}>
         Switch to LIB01
       </button>
@@ -221,6 +222,72 @@ describe('LibraryContext', () => {
     await waitFor(() => {
       expect(screen.getByTestId('banner-type')).toHaveTextContent('read_only');
       expect(screen.getByTestId('banner-detail')).toHaveTextContent('read_only');
+    });
+  });
+
+  it('initializes ready to null before /readyz settles, captures /admin/libraries failure into error, and refreshes context on 409 epoch conflict', async () => {
+    let resolveReadyz!: (val: unknown) => void;
+    let contextCalls = 0;
+
+    global.fetch = jest.fn(async (url: string) => {
+      if (url === '/api/cluster') return jsonResponse(200, clusterPayload);
+      if (url === '/api/readyz') {
+        return new Promise((resolve) => {
+          resolveReadyz = resolve;
+        });
+      }
+      if (url === '/api/admin/libraries') {
+        return jsonResponse(500, { error: 'libraries_unavailable', detail: '带库列表读取失败' });
+      }
+      if (url === '/api/libraries/LIB02/admin/context') {
+        contextCalls += 1;
+        return jsonResponse(200, {
+          version: 1,
+          library_serial: 'LIB02',
+          namespace: '22222222-2222-4222-8222-222222222222',
+          window: { first_retained: 1, accepting: contextCalls === 1 ? 7 : 9 },
+        });
+      }
+      if (url === '/api/libraries/LIB02/admin/requests') {
+        return jsonResponse(409, {
+          error: '管理请求代次已改变',
+          detail: 'epoch 7 is stale',
+        });
+      }
+      return jsonResponse(404, { error: 'not_found' });
+    }) as unknown as typeof fetch;
+
+    render(
+      <LibraryProvider>
+        <ContextProbe />
+      </LibraryProvider>,
+    );
+
+    // Before /readyz resolves, ready MUST be null (loading), not optimistic true
+    expect(screen.getByTestId('ready')).toHaveTextContent('null');
+
+    await act(async () => {
+      resolveReadyz(jsonResponse(200, { ready: true, mode: 'fdb-owner-writable' }));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('ready')).toHaveTextContent('true');
+      expect(screen.getByTestId('context-error')).toHaveTextContent('带库列表读取失败');
+      expect(screen.getByTestId('epoch')).toHaveTextContent('7');
+    });
+
+    // Trigger 409 epoch conflict -> banner shown and /admin/context refreshed to epoch 9
+    await act(async () => {
+      await apiRequest('/libraries/LIB02/admin/requests', {
+        method: 'POST',
+        body: { a: 1 },
+      }).catch(() => {});
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('epoch')).toHaveTextContent('9');
+      expect(screen.getByTestId('banner-type')).toHaveTextContent('namespace_changed');
+      expect(screen.getByTestId('banner-message')).toHaveTextContent('管理请求代次已变化');
     });
   });
 });

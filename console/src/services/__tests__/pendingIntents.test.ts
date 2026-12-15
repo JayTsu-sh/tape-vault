@@ -303,4 +303,124 @@ describe('pendingIntents ledger', () => {
     expect(terminalResult.state).toBe('terminal');
     expect(loadPendingIntents(storage)).toEqual([]);
   });
+
+  it('keeps active non-terminal intents in Storage on status query and removes only when terminal', async () => {
+    const storage = createMemoryStorage();
+    const req = buildManagementRequest({
+      library: 'LIB01',
+      namespace: NS,
+      epoch: 5,
+      operation: OP,
+      change: { kind: 'library-rescan' },
+    });
+
+    // Seed unknown intent
+    global.fetch = jest.fn(async () => {
+      throw new TypeError('Failed to fetch');
+    }) as unknown as typeof fetch;
+    await submitStatefulAction(
+      {
+        operation: OP,
+        librarySerial: 'LIB01',
+        namespace: NS,
+        epoch: 5,
+        kind: 'library-rescan',
+        summary: '重新扫描 LIB01',
+        method: 'POST',
+        path: '/libraries/LIB01/admin/library/rescan',
+        body: req,
+      },
+      storage,
+    );
+
+    const [intent] = loadPendingIntents(storage);
+
+    // Task still running -> MUST remain in storage
+    global.fetch = jest.fn(async () =>
+      jsonResponse(200, {
+        version: 1,
+        library_serial: 'LIB01',
+        namespace: NS,
+        operation: OP,
+        epoch: 5,
+        request: req,
+        fingerprint: 'e'.repeat(64),
+        status: 'running',
+        created_at_millis: 1700000000000,
+        completed_at_millis: null,
+        owner_epoch: 1,
+        result: null,
+      }),
+    ) as unknown as typeof fetch;
+
+    const activeRes = await queryPendingIntentStatus(intent, storage);
+    expect(activeRes.state).toBe('active');
+    expect(loadPendingIntents(storage)).toHaveLength(1);
+
+    // Non-task handoff releasing -> MUST remain in storage; released -> removed
+    const handoffIntent = {
+      ...intent,
+      operation: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      kind: 'library-handoff-release',
+      statusPath: '/libraries/LIB01/admin/handoff/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    };
+    storage.setItem(PENDING_INTENTS_STORAGE_KEY, JSON.stringify([handoffIntent]));
+
+    global.fetch = jest.fn(async () =>
+      jsonResponse(200, { phase: 'releasing', operation: handoffIntent.operation }),
+    ) as unknown as typeof fetch;
+    const releasingRes = await queryPendingIntentStatus(handoffIntent, storage);
+    expect(releasingRes.state).toBe('active');
+    expect(loadPendingIntents(storage)).toHaveLength(1);
+
+    global.fetch = jest.fn(async () =>
+      jsonResponse(200, { phase: 'released', operation: handoffIntent.operation }),
+    ) as unknown as typeof fetch;
+    const releasedRes = await queryPendingIntentStatus(handoffIntent, storage);
+    expect(releasedRes.state).toBe('terminal');
+    expect(loadPendingIntents(storage)).toEqual([]);
+  });
+
+  it('catches Storage errors and reports persistenceError on unknown outcome', async () => {
+    const brokenStorage: Storage = {
+      length: 0,
+      clear: () => {},
+      key: () => null,
+      getItem: () => {
+        throw new Error('SecurityError');
+      },
+      setItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+      removeItem: () => {
+        throw new Error('SecurityError');
+      },
+    };
+
+    global.fetch = jest.fn(async () => {
+      throw new TypeError('Failed to fetch');
+    }) as unknown as typeof fetch;
+
+    const outcome = await submitStatefulAction(
+      {
+        operation: OP,
+        librarySerial: 'LIB01',
+        namespace: NS,
+        epoch: 5,
+        kind: 'library-rescan',
+        summary: '重新扫描 LIB01',
+        method: 'POST',
+        path: '/libraries/LIB01/admin/library/rescan',
+        body: { a: 1 },
+      },
+      brokenStorage,
+    );
+
+    expect(outcome.outcome).toBe('unknown');
+    if (outcome.outcome === 'unknown') {
+      expect(outcome.persistenceError).toContain('QuotaExceededError');
+      expect(outcome.intent.operation).toBe(OP);
+    }
+    expect(loadPendingIntents(brokenStorage)).toEqual([]);
+  });
 });

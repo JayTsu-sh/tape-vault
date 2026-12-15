@@ -203,7 +203,9 @@ const ResourcesPage: React.FC = () => {
           >
             <Space direction="vertical" size={6} style={{ width: '100%' }}>
               <div>
-                {ready ? (
+                {ready === null ? (
+                  <StatusPill tone="neutral">检测中</StatusPill>
+                ) : ready ? (
                   <StatusPill tone={isReadOnly ? 'warning' : 'ok'}>
                     {isReadOnly ? '只读就绪' : '就绪'}
                   </StatusPill>

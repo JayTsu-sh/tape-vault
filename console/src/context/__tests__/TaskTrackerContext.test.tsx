@@ -2,6 +2,7 @@ import React from 'react';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {
+  MAX_CONSECUTIVE_POLL_FAILURES,
   TASK_POLL_INTERVAL_MS,
   TaskTrackerProvider,
   useTaskTracker,
@@ -230,5 +231,93 @@ describe('TaskTrackerContext', () => {
 
     expect(sentBodies).toHaveLength(2);
     expect(sentBodies[1]).toBe(sentBodies[0]);
+  });
+
+  it('stops polling immediately on permanent 404 error', async () => {
+    const storage = createMemoryStorage();
+    let pollCount = 0;
+
+    global.fetch = jest.fn(async (url: string) => {
+      if (url.endsWith('/library/rescan')) {
+        return jsonResponse(202, makeTask('queued'));
+      }
+      if (url.endsWith(`/admin/tasks/2/${OP}`)) {
+        pollCount += 1;
+        return jsonResponse(404, { error: 'task_not_found', detail: '任务不存在' });
+      }
+      return jsonResponse(404, { error: 'not_found' });
+    }) as unknown as typeof fetch;
+
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+
+    render(
+      <TaskTrackerProvider storage={storage}>
+        <Harness />
+      </TaskTrackerProvider>,
+    );
+
+    await user.click(screen.getByText('submit-rescan'));
+    await waitFor(() => {
+      expect(screen.getByTestId('active-count')).toHaveTextContent('1');
+    });
+
+    await act(async () => {
+      jest.advanceTimersByTime(TASK_POLL_INTERVAL_MS);
+    });
+    await waitFor(() => {
+      expect(pollCount).toBe(1);
+    });
+
+    // Advance several more intervals -> MUST NOT poll again after permanent 404
+    await act(async () => {
+      jest.advanceTimersByTime(TASK_POLL_INTERVAL_MS * 5);
+    });
+    expect(pollCount).toBe(1);
+  });
+
+  it('applies backoff and stops polling after MAX_CONSECUTIVE_POLL_FAILURES transient errors', async () => {
+    const storage = createMemoryStorage();
+    let pollCount = 0;
+
+    global.fetch = jest.fn(async (url: string) => {
+      if (url.endsWith('/library/rescan')) {
+        return jsonResponse(202, makeTask('queued'));
+      }
+      if (url.endsWith(`/admin/tasks/2/${OP}`)) {
+        pollCount += 1;
+        return jsonResponse(503, { error: 'unavailable', detail: '后端暂不可用' });
+      }
+      return jsonResponse(404, { error: 'not_found' });
+    }) as unknown as typeof fetch;
+
+    const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+
+    render(
+      <TaskTrackerProvider storage={storage}>
+        <Harness />
+      </TaskTrackerProvider>,
+    );
+
+    await user.click(screen.getByText('submit-rescan'));
+    await waitFor(() => {
+      expect(screen.getByTestId('active-count')).toHaveTextContent('1');
+    });
+
+    // Advance time generously to exhaust backoff + cap (5 failures max)
+    for (let i = 0; i < 40; i += 1) {
+      await act(async () => {
+        jest.advanceTimersByTime(TASK_POLL_INTERVAL_MS);
+      });
+    }
+
+    expect(pollCount).toBe(MAX_CONSECUTIVE_POLL_FAILURES);
+
+    // Further time MUST NOT trigger additional polls
+    for (let i = 0; i < 20; i += 1) {
+      await act(async () => {
+        jest.advanceTimersByTime(TASK_POLL_INTERVAL_MS);
+      });
+    }
+    expect(pollCount).toBe(MAX_CONSECUTIVE_POLL_FAILURES);
   });
 });

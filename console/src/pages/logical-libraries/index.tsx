@@ -483,6 +483,7 @@ const LogicalLibrariesPage: React.FC = () => {
             detail={detailData}
             loading={detailLoading}
             error={detailError}
+            isReadOnly={isReadOnly}
             onClose={() => setDetailOpen(false)}
             onEdit={(rec) => {
               setDetailOpen(false);

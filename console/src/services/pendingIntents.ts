@@ -1,5 +1,5 @@
 import { serializeCanonicalJson } from './canonicalJson';
-import { ApiError, apiRequest } from './http';
+import { ApiError, apiRequest, formatApiError } from './http';
 import { isManagementTask, isTerminalTaskStatus } from './tasksApi';
 import type { ManagementTask } from './tasksApi';
 
@@ -54,6 +54,8 @@ export type StatefulActionOutcome<T = unknown> =
       outcome: 'unknown';
       intent: PendingIntent;
       error: ApiError;
+      /** Set when persisting the result_unknown intent to Storage failed. */
+      persistenceError?: string;
     };
 
 export type PendingIntentStatusCheckResult =
@@ -86,8 +88,12 @@ function resolveStorage(storage?: Storage): Storage | null {
   if (storage) {
     return storage;
   }
-  if (typeof window !== 'undefined' && window.localStorage) {
-    return window.localStorage;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    return null;
   }
   return null;
 }
@@ -99,19 +105,17 @@ export function isUnknownOutcomeError(err: unknown): err is ApiError {
   return err.isNetworkError || err.status === 0 || err.status === 408 || err.status >= 500;
 }
 
-function formatApiErrorSummary(err: ApiError): string {
-  if (err.detail && err.detail !== err.error) {
-    return `${err.error}：${err.detail}`;
-  }
-  return err.error || `HTTP ${err.status}`;
-}
-
 export function loadPendingIntents(storage?: Storage): PendingIntent[] {
   const store = resolveStorage(storage);
   if (!store) {
     return [];
   }
-  const raw = store.getItem(PENDING_INTENTS_STORAGE_KEY);
+  let raw: string | null;
+  try {
+    raw = store.getItem(PENDING_INTENTS_STORAGE_KEY);
+  } catch {
+    return [];
+  }
   if (!raw) {
     return [];
   }
@@ -135,16 +139,36 @@ export function loadPendingIntents(storage?: Storage): PendingIntent[] {
   }
 }
 
-export function savePendingIntents(intents: PendingIntent[], storage?: Storage): void {
+export interface SavePendingIntentsResult {
+  ok: boolean;
+  error?: string;
+}
+
+function trySavePendingIntents(
+  intents: PendingIntent[],
+  storage?: Storage,
+): SavePendingIntentsResult {
   const store = resolveStorage(storage);
   if (!store) {
-    return;
+    return { ok: false, error: '浏览器本地存储不可用' };
   }
-  if (intents.length === 0) {
-    store.removeItem(PENDING_INTENTS_STORAGE_KEY);
-  } else {
-    store.setItem(PENDING_INTENTS_STORAGE_KEY, JSON.stringify(intents));
+  try {
+    if (intents.length === 0) {
+      store.removeItem(PENDING_INTENTS_STORAGE_KEY);
+    } else {
+      store.setItem(PENDING_INTENTS_STORAGE_KEY, JSON.stringify(intents));
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
+}
+
+export function savePendingIntents(intents: PendingIntent[], storage?: Storage): boolean {
+  return trySavePendingIntents(intents, storage).ok;
 }
 
 export function upsertPendingIntent(intent: PendingIntent, storage?: Storage): PendingIntent[] {
@@ -154,14 +178,14 @@ export function upsertPendingIntent(intent: PendingIntent, storage?: Storage): P
     idx >= 0
       ? [...current.slice(0, idx), intent, ...current.slice(idx + 1)]
       : [intent, ...current];
-  savePendingIntents(next, storage);
+  trySavePendingIntents(next, storage);
   return next;
 }
 
 export function removePendingIntent(operation: string, storage?: Storage): PendingIntent[] {
   const current = loadPendingIntents(storage);
   const next = current.filter((item) => item.operation !== operation);
-  savePendingIntents(next, storage);
+  trySavePendingIntents(next, storage);
   return next;
 }
 
@@ -198,13 +222,20 @@ async function executeIntentRequest<T>(
       const unknownIntent: PendingIntent = {
         ...inFlight,
         status: 'result_unknown',
-        lastError: formatApiErrorSummary(err),
+        lastError: formatApiError(err),
       };
-      upsertPendingIntent(unknownIntent, storage);
+      const current = loadPendingIntents(storage);
+      const idx = current.findIndex((item) => item.operation === unknownIntent.operation);
+      const next =
+        idx >= 0
+          ? [...current.slice(0, idx), unknownIntent, ...current.slice(idx + 1)]
+          : [unknownIntent, ...current];
+      const saved = trySavePendingIntents(next, storage);
       return {
         outcome: 'unknown',
         intent: unknownIntent,
         error: err,
+        persistenceError: saved.ok ? undefined : saved.error,
       };
     }
     // Definite non-admission rejection (4xx other than 408) -> remove pending intent and rethrow
@@ -260,13 +291,20 @@ export function resolveIntentStatusPath(intent: PendingIntent): string | null {
 }
 
 function classifyNonTaskStatus(data: Record<string, unknown>): 'active' | 'terminal' {
-  // Library Handoff: phase = releasing | loading (active) vs released | blocked | online | failed (terminal)
+  // Library Handoff: phase = releasing | loading (active) vs released | acquired | blocked | online | failed (terminal)
   if (typeof data.phase === 'string') {
-    return data.phase === 'releasing' || data.phase === 'loading' ? 'active' : 'terminal';
+    const phase = data.phase.toLowerCase();
+    return phase === 'releasing' || phase === 'loading' ? 'active' : 'terminal';
   }
-  // Pool creation receipt: status = queued | running (active) vs succeeded | blocked | failed | cancelled (terminal)
+  // Pool creation / logical library receipt: queued | running | pending | in_progress (active) vs terminal
   if (typeof data.status === 'string') {
-    return data.status === 'queued' || data.status === 'running' ? 'active' : 'terminal';
+    const status = data.status.toLowerCase();
+    return status === 'queued' ||
+      status === 'running' ||
+      status === 'pending' ||
+      status === 'in_progress'
+      ? 'active'
+      : 'terminal';
   }
   return 'terminal';
 }
@@ -289,17 +327,30 @@ export async function queryPendingIntentStatus(
     });
 
     const data = res.data ?? {};
-    // Server confirmed the operation exists -> remove from pending ledger
-    removePendingIntent(intent.operation, storage);
 
     if (isManagementTask(data)) {
       if (isTerminalTaskStatus(data.status)) {
+        // Only remove from pending ledger once server confirms terminal state
+        removePendingIntent(intent.operation, storage);
         return { state: 'terminal', task: data, data: data as unknown as Record<string, unknown> };
       }
+      // Keep active non-terminal intent in Storage until terminal confirmation
+      upsertPendingIntent(
+        { ...intent, serverNotFound: false, lastError: undefined },
+        storage,
+      );
       return { state: 'active', task: data, data: data as unknown as Record<string, unknown> };
     }
 
     const kindState = classifyNonTaskStatus(data);
+    if (kindState === 'terminal') {
+      removePendingIntent(intent.operation, storage);
+    } else {
+      upsertPendingIntent(
+        { ...intent, serverNotFound: false, lastError: undefined },
+        storage,
+      );
+    }
     return { state: kindState, data };
   } catch (err) {
     if (err instanceof ApiError && err.status === 404) {
@@ -307,7 +358,7 @@ export async function queryPendingIntentStatus(
         ...intent,
         status: 'result_unknown',
         serverNotFound: true,
-        lastError: formatApiErrorSummary(err),
+        lastError: formatApiError(err),
       };
       upsertPendingIntent(updated, storage);
       return { state: 'not_found', intent: updated, error: err };
@@ -326,7 +377,7 @@ export async function queryPendingIntentStatus(
     const updated: PendingIntent = {
       ...intent,
       status: 'result_unknown',
-      lastError: formatApiErrorSummary(apiErr),
+      lastError: formatApiError(apiErr),
     };
     upsertPendingIntent(updated, storage);
     return { state: 'unknown', intent: updated, error: apiErr };

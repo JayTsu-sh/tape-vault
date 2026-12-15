@@ -472,4 +472,79 @@ describe('TapesPage', () => {
       expect(screen.getByText(/read_only/)).toBeInTheDocument();
     });
   });
+
+  it('locks targetPool to currentPool for pooled tape re-assign and blocks pooled mutations when revision is missing', async () => {
+    const { fetchMock, calls } = createBaseFetchMock();
+    global.fetch = jest.fn(async (url: string, init?: RequestInit) => {
+      if (url.startsWith(`/api/libraries/${SERIAL}/admin/tapes?`)) {
+        return jsonResponse(200, {
+          version: 1,
+          library_serial: SERIAL,
+          namespace: NS,
+          items: [
+            {
+              barcode: 'T00009L8',
+              pool_id: POOL_ID,
+              pool_name: 'pool-alpha',
+              volume_uuid: '77777777-7777-4777-8777-777777777777',
+              status: 'ok',
+              state: 'appendable',
+              online: true,
+              // Intentionally omit assignment.revision to verify no fabricated revision=1
+            },
+          ],
+          next: null,
+        });
+      }
+      return fetchMock(url, init);
+    }) as unknown as typeof fetch;
+
+    const user = userEvent.setup();
+    renderTapesPage(createMemoryStorage());
+
+    await waitFor(() => {
+      expect(screen.getByText('T00009L8')).toBeInTheDocument();
+    });
+
+    // Clicking Validate on pooled tape without revision must block submission with error
+    const row = screen.getByText('T00009L8').closest('tr')!;
+    await user.click(within(row).getByRole('button', { name: /校\s*验/ }));
+    await waitFor(() => {
+      expect(screen.getByText(/有效修订号/)).toBeInTheDocument();
+    });
+    expect(calls.filter((c) => c.method === 'POST')).toHaveLength(0);
+
+    // Open Assign via More dropdown -> targetPool selector must be disabled and hint visible
+    await user.click(within(row).getByRole('button', { name: /更\s*多/ }));
+    await user.click(await screen.findByText('重新分配/格式化 (Assign)'));
+
+    const drawer = await screen.findByRole('dialog');
+    expect(within(drawer).getByText(/已锁定为当前所属存储池/)).toBeInTheDocument();
+    expect(within(drawer).getByRole('combobox')).toBeDisabled();
+  });
+
+  it('disables write and destructive buttons when cluster is in read-only mode', async () => {
+    const { fetchMock } = createBaseFetchMock();
+    global.fetch = jest.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/readyz') {
+        return jsonResponse(200, { ready: true, mode: 'fdb-readonly' });
+      }
+      return fetchMock(url, init);
+    }) as unknown as typeof fetch;
+
+    renderTapesPage(createMemoryStorage());
+
+    await waitFor(() => {
+      expect(screen.getByText('T00001L8')).toBeInTheDocument();
+      expect(screen.getByText('T00002L8')).toBeInTheDocument();
+    });
+
+    const unassignedRow = screen.getByText('T00001L8').closest('tr')!;
+    expect(within(unassignedRow).getByRole('button', { name: /移\s*动/ })).toBeDisabled();
+    expect(within(unassignedRow).getByRole('button', { name: /入\s*池/ })).toBeDisabled();
+
+    const pooledRow = screen.getByText('T00002L8').closest('tr')!;
+    expect(within(pooledRow).getByRole('button', { name: /下\s*线/ })).toBeDisabled();
+    expect(within(pooledRow).getByRole('button', { name: /回\s*收/ })).toBeDisabled();
+  });
 });

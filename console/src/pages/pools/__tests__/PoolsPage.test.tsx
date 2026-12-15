@@ -507,4 +507,69 @@ describe('PoolsPage', () => {
     // Verbatim backend refusal reason is displayed
     expect(await screen.findByText(/存储池仍包含 2 盘磁带，无法删除/)).toBeInTheDocument();
   }, 20000);
+
+  it('supports looking up tape-backed pool creation progress by UUID and surfaces detail drawer fetch errors', async () => {
+    const CREATE_UUID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    global.fetch = jest.fn(async (url: string) => {
+      const common = handleCommonBootstrap(url);
+      if (common) {
+        return common;
+      }
+      if (url.startsWith('/api/libraries/LIB01/admin/pools?')) {
+        return jsonResponse(200, {
+          library_serial: 'LIB01',
+          namespace: NS1,
+          items: [POOL_A],
+          next: null,
+        });
+      }
+      if (url === `/api/libraries/LIB01/admin/pool-create/${CREATE_UUID}`) {
+        return jsonResponse(200, {
+          id: CREATE_UUID,
+          name: 'restored-pool',
+          status: 'succeeded',
+          confirm_format: true,
+          detail: '已完成 2 盘磁带初始化',
+        });
+      }
+      if (url === `/api/libraries/LIB01/admin/pools/${POOL_A_ID}`) {
+        return jsonResponse(503, { error: 'detail_unavailable', detail: '存储池详情暂不可用' });
+      }
+      if (url.startsWith(`/api/libraries/LIB01/admin/pools/${POOL_A_ID}/tapes`)) {
+        return jsonResponse(503, { error: 'tapes_unavailable', detail: '池内磁带列表暂不可用' });
+      }
+      return jsonResponse(404, { error: 'not_found' });
+    }) as unknown as typeof fetch;
+
+    const user = userEvent.setup();
+    render(
+      <LibraryProvider>
+        <TaskTrackerProvider storage={createMemoryStorage()}>
+          <PoolsPage />
+        </TaskTrackerProvider>
+      </LibraryProvider>,
+    );
+
+    expect(await screen.findByText('archive-pool')).toBeInTheDocument();
+
+    // Lookup pool creation progress by UUID
+    await user.click(screen.getByRole('button', { name: /按建池 UUID 查询进度/ }));
+    const lookupDrawer = await screen.findByRole('dialog');
+    await user.type(within(lookupDrawer).getByLabelText('建池 UUID'), CREATE_UUID);
+    await user.click(within(lookupDrawer).getByRole('button', { name: '查询进度' }));
+
+    await waitFor(() => {
+      expect(within(lookupDrawer).getByText('restored-pool')).toBeInTheDocument();
+      expect(within(lookupDrawer).getByText('已完成 2 盘磁带初始化')).toBeInTheDocument();
+    });
+    await user.click(within(lookupDrawer).getByRole('button', { name: /close/i }));
+
+    // Open detail drawer when getPool + listPoolTapesSummary fail -> errors MUST be surfaced
+    await user.click(screen.getByRole('button', { name: '详情' }));
+    const detailDrawer = await screen.findByRole('dialog');
+    await waitFor(() => {
+      expect(within(detailDrawer).getByText(/存储池详情暂不可用/)).toBeInTheDocument();
+      expect(within(detailDrawer).getByText(/池内磁带列表暂不可用/)).toBeInTheDocument();
+    });
+  });
 });

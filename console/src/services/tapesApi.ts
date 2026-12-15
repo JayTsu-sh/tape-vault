@@ -19,6 +19,11 @@ export interface TapeLogicalLibrarySummary {
   id: string;
   name: string;
   revision?: number;
+  resources?: {
+    drives?: string[];
+    storage_slots?: number[];
+    ie_slots?: number[];
+  };
 }
 
 export interface TapeAssignment {
@@ -122,7 +127,6 @@ export interface ListTapesOptions {
   pool?: string;
   limit?: number;
   after?: string;
-  unit?: CapacityUnit;
   signal?: AbortSignal;
 }
 
@@ -130,7 +134,6 @@ export interface ListPoolTapesOptions {
   logicalLibrary?: string;
   limit?: number;
   after?: string;
-  unit?: CapacityUnit;
   signal?: AbortSignal;
 }
 
@@ -442,7 +445,7 @@ export function buildMoveTapeMutation(
         destination: params.destination,
         kind: 'media-move',
         pool: params.pool,
-        revision: params.revision ?? 1,
+        revision: params.revision ?? null,
         volume: params.volume ?? null,
       }
     : {

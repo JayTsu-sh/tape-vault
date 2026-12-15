@@ -142,7 +142,9 @@ const ShellInner: React.FC = () => {
               </Button>
             </Tooltip>
           )}
-          {ready ? (
+          {ready === null ? (
+            <StatusPill tone="neutral">检测中</StatusPill>
+          ) : ready ? (
             <StatusPill tone={isReadOnly ? 'warning' : 'ok'}>
               {isReadOnly ? '只读' : '就绪'}
             </StatusPill>

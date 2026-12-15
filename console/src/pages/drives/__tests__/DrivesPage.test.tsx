@@ -487,15 +487,15 @@ describe('DrivesPage', () => {
     });
   });
 
-  it('displays verbatim backend error on 405 read-only and persists Pending Intent on network failure', async () => {
+  it('closes drawer and persists Pending Intent on network failure, and displays verbatim backend error + disables writes on 405 read-only', async () => {
     let attempt = 0;
     installMockServer({
       onPolicyPost: async () => {
         attempt += 1;
         if (attempt === 1) {
-          return jsonResponse(405, { error: '请求写入需要 FDB writer' });
+          throw new Error('Failed to fetch');
         }
-        throw new Error('Failed to fetch');
+        return jsonResponse(405, { error: '请求写入需要 FDB writer' });
       },
     });
     const storage = createMemoryStorage();
@@ -514,29 +514,61 @@ describe('DrivesPage', () => {
       expect(screen.getByText('DRV1')).toBeInTheDocument();
     });
 
+    // Attempt 1: network disconnect -> persists Pending Intent AND closes drawer to prevent duplicate UUID submission
     const drv1Row = screen.getByText('DRV1').closest('tr')!;
     await user.click(within(drv1Row).getByRole('button', { name: '编辑策略' }));
-    const drawer = await screen.findByRole('dialog');
+    const drawer1 = await screen.findByRole('dialog');
+    await user.click(within(drawer1).getByRole('button', { name: /提交策略变更/ }));
 
-    // Attempt 1: 405 read-only -> shows verbatim error and keeps drawer open, no active task
-    await user.click(within(drawer).getByRole('button', { name: /提交策略变更/ }));
-    await waitFor(() => {
-      expect(within(drawer).getByText(/请求写入需要 FDB writer/)).toBeInTheDocument();
-    });
-    expect(screen.getByTestId('active-task-count')).toHaveTextContent('0');
-    expect(screen.getByTestId('pending-intent-count')).toHaveTextContent('0');
-
-    // Attempt 2: network disconnect -> persists Pending Intent in Storage
-    await user.click(within(drawer).getByRole('button', { name: /提交策略变更/ }));
     await waitFor(() => {
       expect(screen.getByTestId('pending-intent-count')).toHaveTextContent('1');
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     });
+    expect(screen.getByText(/驱动器策略提交结果未知/)).toBeInTheDocument();
 
     const stored = JSON.parse(storage.getItem(PENDING_INTENTS_STORAGE_KEY) || '[]') as PendingIntent[];
     expect(stored).toHaveLength(1);
     expect(stored[0].status).toBe('result_unknown');
     expect(stored[0].kind).toBe('drive');
     expect(stored[0].path).toBe('/libraries/LIB01/admin/requests');
+
+    // Attempt 2: 405 read-only -> shows verbatim error and disables write buttons
+    await user.click(within(drv1Row).getByRole('button', { name: '编辑策略' }));
+    const drawer2 = await screen.findByRole('dialog');
+    await user.click(within(drawer2).getByRole('button', { name: /提交策略变更/ }));
+    await waitFor(() => {
+      expect(within(drawer2).getByText(/请求写入需要 FDB writer/)).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('active-task-count')).toHaveTextContent('0');
+    expect(within(drawer2).getByRole('button', { name: /提交策略变更/ })).toBeDisabled();
+  });
+
+  it('marks drive policy as fetch-failed (策略读取失败) with inline warning when /admin/policy fails', async () => {
+    const baseFetch = installMockServer();
+    global.fetch = jest.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('/admin/policy?kind=drive&target=RFJWMg')) {
+        return jsonResponse(503, { error: 'policy_unavailable', detail: '策略存储不可用' });
+      }
+      return baseFetch(url, init);
+    }) as unknown as typeof fetch;
+
+    const storage = createMemoryStorage();
+    render(
+      <LibraryProvider>
+        <TaskTrackerProvider storage={storage}>
+          <DrivesPage />
+        </TaskTrackerProvider>
+      </LibraryProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('DRV1')).toBeInTheDocument();
+      expect(screen.getByText('DRV2')).toBeInTheDocument();
+    });
+
+    expect(screen.getByText('部分驱动器策略读取失败')).toBeInTheDocument();
+    const drv2Row = screen.getByText('DRV2').closest('tr')!;
+    expect(within(drv2Row).getAllByText('策略读取失败').length).toBeGreaterThanOrEqual(1);
   });
 
   it('switches to Cluster Nodes tab and displays node details in right-side drawer', async () => {

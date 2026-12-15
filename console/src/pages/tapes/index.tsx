@@ -19,7 +19,7 @@ import { MonoText } from '@/components/MonoText';
 import { StatusPill } from '@/components/StatusPill';
 import { useLibraryContext } from '@/context/LibraryContext';
 import { useTaskTracker } from '@/context/TaskTrackerContext';
-import { ApiError } from '@/services/http';
+import { formatApiError } from '@/services/http';
 import type { SubmitStatefulActionParams } from '@/services/pendingIntents';
 import {
   buildOnlineTapeMutation,
@@ -50,18 +50,8 @@ import type { TapeActionType } from './TapeDetailDrawer';
 
 type StatusFilterValue = 'all' | 'ok' | 'warning_error' | 'offline' | 'blacklisted' | 'unassigned';
 
-function formatApiErrorText(err: unknown): string {
-  if (err instanceof ApiError) {
-    if (err.detail && err.detail !== err.error) {
-      return `${err.error}：${err.detail}`;
-    }
-    return err.error || `HTTP ${err.status}`;
-  }
-  return err instanceof Error ? err.message : String(err);
-}
-
 const TapesPage: React.FC = () => {
-  const { selectedLibrary, namespace, epoch, contextLoading } = useLibraryContext();
+  const { selectedLibrary, namespace, epoch, contextLoading, isReadOnly } = useLibraryContext();
   const { submitManagedMutation, subscribeTaskTerminal } = useTaskTracker();
 
   // Filter & display state
@@ -180,7 +170,7 @@ const TapesPage: React.FC = () => {
         }
       } catch (err) {
         if (!signal?.aborted) {
-          setListError(formatApiErrorText(err));
+          setListError(formatApiError(err));
         }
       } finally {
         if (!signal?.aborted) {
@@ -213,7 +203,7 @@ const TapesPage: React.FC = () => {
       try {
         await submitManagedMutation(params);
       } catch (err) {
-        setActionError(formatApiErrorText(err));
+        setActionError(formatApiError(err));
       } finally {
         setSubmitting(false);
       }
@@ -226,14 +216,17 @@ const TapesPage: React.FC = () => {
       if (!selectedLibrary || !namespace) {
         return;
       }
-      const activeEpoch = epoch ?? 1;
+      if (epoch === null) {
+        setActionError('当前物理带库管理代次未就绪，请等待上下文加载完成后重试');
+        return;
+      }
       const poolId = resolveTapePoolId(tape);
       const volumeUuid = resolveTapeVolumeUuid(tape);
-      const revision = resolveTapeRevision(tape) ?? 1;
+      const revision = resolveTapeRevision(tape);
 
       if (action === 'online' || action === 'validate') {
-        if (!poolId || !volumeUuid) {
-          setActionError('该操作仅支持已分池且具备卷 UUID 的磁带');
+        if (!poolId || !volumeUuid || revision === null) {
+          setActionError('该操作仅支持已分池且具备卷 UUID 与有效修订号的磁带');
           return;
         }
         const spec =
@@ -241,7 +234,7 @@ const TapesPage: React.FC = () => {
             ? buildOnlineTapeMutation({
                 serial: selectedLibrary,
                 namespace,
-                epoch: activeEpoch,
+                epoch,
                 barcode: tape.barcode,
                 pool: poolId,
                 volume: volumeUuid,
@@ -251,7 +244,7 @@ const TapesPage: React.FC = () => {
             : buildValidateTapeMutation({
                 serial: selectedLibrary,
                 namespace,
-                epoch: activeEpoch,
+                epoch,
                 barcode: tape.barcode,
                 pool: poolId,
                 volume: volumeUuid,
@@ -269,9 +262,54 @@ const TapesPage: React.FC = () => {
 
   const filteredTapes = useMemo(() => {
     const keyword = searchText.trim().toLowerCase();
+    const activeLL =
+      selectedLogicalLibrary && !selectedPool
+        ? logicalLibraries.find((ll) => ll.id === selectedLogicalLibrary)
+        : undefined;
+    const allowedPoolIds =
+      selectedLogicalLibrary && !selectedPool ? new Set(pools.map((p) => p.id)) : null;
+    const allowedStorageSlots = activeLL?.resources?.storage_slots
+      ? new Set(activeLL.resources.storage_slots)
+      : null;
+    const allowedIeSlots = activeLL?.resources?.ie_slots
+      ? new Set(activeLL.resources.ie_slots)
+      : null;
+    const allowedDrives = activeLL?.resources?.drives
+      ? new Set(activeLL.resources.drives)
+      : null;
+
     return tapes.filter((tape) => {
       const poolId = resolveTapePoolId(tape);
       const poolName = resolveTapePoolName(tape) ?? '';
+
+      if (selectedLogicalLibrary && !selectedPool) {
+        if (poolId) {
+          if (allowedPoolIds && !allowedPoolIds.has(poolId)) {
+            return false;
+          }
+        } else {
+          const kind = tape.location_kind;
+          const addr = tape.address;
+          const locDrive =
+            tape.location && typeof tape.location.drive_serial === 'string'
+              ? tape.location.drive_serial
+              : tape.location && typeof tape.location.serial === 'string'
+                ? tape.location.serial
+                : null;
+          const inStorageSlot =
+            kind === 'homeslot' &&
+            typeof addr === 'number' &&
+            Boolean(allowedStorageSlots?.has(addr));
+          const inIeSlot =
+            kind === 'ieslot' && typeof addr === 'number' && Boolean(allowedIeSlots?.has(addr));
+          const inDrive =
+            kind === 'drive' && Boolean(locDrive && allowedDrives?.has(locDrive));
+          if (!inStorageSlot && !inIeSlot && !inDrive) {
+            return false;
+          }
+        }
+      }
+
       const isBlacklisted = Boolean(tape.blacklisted || tape.assignment?.blacklisted);
       const isOffline =
         tape.offline === true || tape.online === false || tape.assignment?.online === false;
@@ -304,7 +342,7 @@ const TapesPage: React.FC = () => {
       }
       return true;
     });
-  }, [tapes, statusFilter, searchText]);
+  }, [tapes, statusFilter, searchText, selectedLogicalLibrary, selectedPool, logicalLibraries, pools]);
 
   const columns: ColumnsType<EnrichedTape> = useMemo(
     () => [
@@ -415,34 +453,48 @@ const TapesPage: React.FC = () => {
               <Button size="small" onClick={() => setDetailTape(record)}>
                 详情
               </Button>
-              <Button size="small" onClick={() => handleTriggerAction('move', record)}>
+              <Button
+                size="small"
+                disabled={isReadOnly}
+                onClick={() => handleTriggerAction('move', record)}
+              >
                 移动
               </Button>
               {!isPooled ? (
                 <Button
                   size="small"
                   type="primary"
+                  disabled={isReadOnly}
                   onClick={() => handleTriggerAction('assign', record)}
                 >
                   入池
                 </Button>
               ) : (
                 <>
-                  <Button size="small" onClick={() => handleTriggerAction('offline', record)}>
+                  <Button
+                    size="small"
+                    disabled={isReadOnly}
+                    onClick={() => handleTriggerAction('offline', record)}
+                  >
                     下线
                   </Button>
-                  <Button size="small" onClick={() => handleTriggerAction('validate', record)}>
+                  <Button
+                    size="small"
+                    disabled={isReadOnly}
+                    onClick={() => handleTriggerAction('validate', record)}
+                  >
                     校验
                   </Button>
                   <Button
                     size="small"
                     danger
+                    disabled={isReadOnly}
                     onClick={() => handleTriggerAction('reclaim', record)}
                   >
                     回收
                   </Button>
-                  <Dropdown menu={{ items: moreItems }} trigger={['click']}>
-                    <Button size="small">
+                  <Dropdown menu={{ items: moreItems }} trigger={['click']} disabled={isReadOnly}>
+                    <Button size="small" disabled={isReadOnly}>
                       更多 <DownOutlined />
                     </Button>
                   </Dropdown>
@@ -453,7 +505,7 @@ const TapesPage: React.FC = () => {
         },
       },
     ],
-    [unit, handleTriggerAction],
+    [unit, isReadOnly, handleTriggerAction],
   );
 
   const handlePoolFilterChange = (val: string) => {
@@ -617,6 +669,7 @@ const TapesPage: React.FC = () => {
         namespace={namespace}
         logicalLibrary={selectedLogicalLibrary || undefined}
         unit={unit}
+        isReadOnly={isReadOnly}
         onClose={() => setDetailTape(null)}
         onTriggerAction={(action, tape) => {
           setDetailTape(null);

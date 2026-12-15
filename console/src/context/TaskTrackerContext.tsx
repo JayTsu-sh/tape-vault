@@ -8,10 +8,12 @@ import React, {
   useState,
 } from 'react';
 import { Button, notification } from 'antd';
+import { ApiError, formatApiError } from '@/services/http';
 import {
   dismissPendingIntent,
   loadPendingIntents,
   queryPendingIntentStatus,
+  removePendingIntent,
   retryPendingIntent,
   submitStatefulAction,
 } from '@/services/pendingIntents';
@@ -25,6 +27,15 @@ import { getTask, isManagementTask, isTerminalTaskStatus } from '@/services/task
 import type { ManagementTask } from '@/services/tasksApi';
 
 export const TASK_POLL_INTERVAL_MS = 3000;
+export const MAX_CONSECUTIVE_POLL_FAILURES = 5;
+const MAX_POLL_BACKOFF_MS = 30000;
+
+function isPermanentPollError(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    (err.status === 400 || err.status === 404 || err.status === 405 || err.status === 409)
+  );
+}
 
 export interface TrackTaskOptions {
   silent?: boolean;
@@ -100,6 +111,10 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
   trackedTasksRef.current = trackedTasks;
 
   const pollingOpsRef = useRef<Set<string>>(new Set());
+  const stoppedPollingOpsRef = useRef<Set<string>>(new Set());
+  const pollFailureStateRef = useRef<
+    Map<string, { consecutiveFailures: number; nextPollAt: number }>
+  >(new Map());
   const terminalListenersRef = useRef<Set<TaskTerminalListener>>(new Set());
 
   const openDrawer = useCallback(() => setDrawerOpen(true), []);
@@ -178,6 +193,8 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
 
   const trackTask = useCallback(
     (task: ManagementTask, options?: TrackTaskOptions) => {
+      stoppedPollingOpsRef.current.delete(task.operation);
+      pollFailureStateRef.current.delete(task.operation);
       setTrackedTasks((prev) => {
         const idx = prev.findIndex((item) => item.operation === task.operation);
         if (idx >= 0) {
@@ -201,6 +218,16 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
     [api, renderJumpButton],
   );
 
+  const mergeInMemoryPendingIntent = useCallback((intent: PendingIntent) => {
+    setPendingIntents((prev) => {
+      const idx = prev.findIndex((item) => item.operation === intent.operation);
+      if (idx >= 0) {
+        return [...prev.slice(0, idx), intent, ...prev.slice(idx + 1)];
+      }
+      return [intent, ...prev];
+    });
+  }, []);
+
   const submitManagedMutation = useCallback(
     async <T = ManagementTask>(
       params: SubmitStatefulActionParams,
@@ -212,6 +239,14 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
           if (isManagementTask(result.data)) {
             trackTask(result.data, { summary: params.summary });
           }
+        } else if (result.persistenceError) {
+          mergeInMemoryPendingIntent(result.intent);
+          api.error({
+            message: '请求结果未知，且本地持久化待核对意图失败',
+            description: `原操作 ID：${params.operation}（${params.summary}）。浏览器本地存储写入失败（${result.persistenceError}），请立即记录该原操作 ID，切勿发起新操作。`,
+            btn: renderJumpButton(),
+            placement: 'topRight',
+          });
         } else {
           api.warning({
             message: '请求结果未知，已保留为待核对意图',
@@ -226,7 +261,7 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
         throw err;
       }
     },
-    [api, renderJumpButton, storage, syncPendingFromStorage, trackTask],
+    [api, mergeInMemoryPendingIntent, renderJumpButton, storage, syncPendingFromStorage, trackTask],
   );
 
   const retryIntent = useCallback(
@@ -236,6 +271,14 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
         syncPendingFromStorage();
         if (result.outcome === 'confirmed' && isManagementTask(result.data)) {
           trackTask(result.data, { summary: intent.summary });
+        } else if (result.outcome === 'unknown' && result.persistenceError) {
+          mergeInMemoryPendingIntent(result.intent);
+          api.error({
+            message: '重试结果仍未知，且本地持久化失败',
+            description: `原操作 ID：${intent.operation}（${intent.summary}）。本地存储写入失败（${result.persistenceError}），请手动记录原操作 ID。`,
+            btn: renderJumpButton(),
+            placement: 'topRight',
+          });
         }
         return result;
       } catch (err) {
@@ -243,7 +286,7 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
         throw err;
       }
     },
-    [storage, syncPendingFromStorage, trackTask],
+    [api, mergeInMemoryPendingIntent, renderJumpButton, storage, syncPendingFromStorage, trackTask],
   );
 
   const checkIntentStatus = useCallback(
@@ -287,11 +330,19 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
     let disposed = false;
 
     const pollOnce = () => {
+      const now = Date.now();
       const currentActive = trackedTasksRef.current.filter(
         (task) => !isTerminalTaskStatus(task.status),
       );
       currentActive.forEach((task) => {
-        if (pollingOpsRef.current.has(task.operation)) {
+        if (
+          pollingOpsRef.current.has(task.operation) ||
+          stoppedPollingOpsRef.current.has(task.operation)
+        ) {
+          return;
+        }
+        const failState = pollFailureStateRef.current.get(task.operation);
+        if (failState && now < failState.nextPollAt) {
           return;
         }
         pollingOpsRef.current.add(task.operation);
@@ -302,18 +353,55 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
             if (disposed) {
               return;
             }
+            pollFailureStateRef.current.delete(task.operation);
             const becameTerminal =
               !isTerminalTaskStatus(task.status) && isTerminalTaskStatus(updated.status);
             setTrackedTasks((prev) =>
               prev.map((item) => (item.operation === updated.operation ? updated : item)),
             );
             if (becameTerminal) {
+              removePendingIntent(updated.operation, storage);
+              syncPendingFromStorage();
               emitTerminalNotification(updated);
               notifyTerminalListeners(updated);
             }
           })
-          .catch(() => {
-            // Transient polling errors keep the task active for the next tick
+          .catch((err) => {
+            if (disposed) {
+              return;
+            }
+            if (isPermanentPollError(err)) {
+              stoppedPollingOpsRef.current.add(task.operation);
+              pollFailureStateRef.current.delete(task.operation);
+              api.error({
+                message: '管理任务状态轮询已停止',
+                description: `操作 ID：${task.operation}；服务端返回不可恢复错误：${formatApiError(err)}`,
+                btn: renderJumpButton(),
+                placement: 'topRight',
+              });
+              return;
+            }
+            const prevFailures = pollFailureStateRef.current.get(task.operation)?.consecutiveFailures ?? 0;
+            const consecutiveFailures = prevFailures + 1;
+            if (consecutiveFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {
+              stoppedPollingOpsRef.current.add(task.operation);
+              pollFailureStateRef.current.delete(task.operation);
+              api.warning({
+                message: '管理任务轮询连续失败，已暂停自动刷新',
+                description: `操作 ID：${task.operation}（连续失败 ${consecutiveFailures} 次）：${formatApiError(err)}`,
+                btn: renderJumpButton(),
+                placement: 'topRight',
+              });
+            } else {
+              const backoffMs = Math.min(
+                TASK_POLL_INTERVAL_MS * 2 ** consecutiveFailures,
+                MAX_POLL_BACKOFF_MS,
+              );
+              pollFailureStateRef.current.set(task.operation, {
+                consecutiveFailures,
+                nextPollAt: Date.now() + backoffMs,
+              });
+            }
           })
           .finally(() => {
             pollingOpsRef.current.delete(task.operation);
@@ -327,7 +415,15 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
       disposed = true;
       window.clearInterval(timer);
     };
-  }, [activeCount, emitTerminalNotification, notifyTerminalListeners]);
+  }, [
+    activeCount,
+    api,
+    emitTerminalNotification,
+    notifyTerminalListeners,
+    renderJumpButton,
+    storage,
+    syncPendingFromStorage,
+  ]);
 
   const value = useMemo<TaskTrackerContextValue>(
     () => ({

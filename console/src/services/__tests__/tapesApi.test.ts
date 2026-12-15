@@ -92,7 +92,6 @@ describe('tapesApi', () => {
 
       const res = await listLibraryTapes(SERIAL, NS, {
         logicalLibrary: LL_ID,
-        unit: 'binary',
         limit: 50,
       });
 

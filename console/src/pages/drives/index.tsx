@@ -13,6 +13,7 @@ import {
   Switch,
   Table,
   Tabs,
+  Tooltip,
   Typography,
   message,
 } from 'antd';
@@ -23,7 +24,7 @@ import { useTaskTracker } from '@/context/TaskTrackerContext';
 import { MonoText } from '@/components/MonoText';
 import { StatusPill } from '@/components/StatusPill';
 import type { StatusPillTone } from '@/components/StatusPill';
-import { ApiError } from '@/services/http';
+import { formatApiError } from '@/services/http';
 import { generateOperationUuid } from '@/services/tasksApi';
 import type { InventoryObservation } from '@/services/types';
 import {
@@ -70,13 +71,6 @@ const ROLE_LABELS: Record<DriveRoleFlag, string> = {
   g: '维护',
 };
 
-function formatApiError(err: unknown): string {
-  if (err instanceof ApiError) {
-    return err.detail && err.detail !== err.error ? `${err.error}：${err.detail}` : err.error;
-  }
-  return err instanceof Error ? err.message : String(err);
-}
-
 function getDriveStateMeta(state: string | undefined): { label: string; tone: StatusPillTone } {
   if (!state) {
     return { label: '未知', tone: 'neutral' };
@@ -118,7 +112,7 @@ function formatIso(iso: string | null | undefined): string {
 }
 
 const DrivesPage: React.FC = () => {
-  const { selectedLibrary, namespace, epoch, contextLoading } = useLibraryContext();
+  const { selectedLibrary, namespace, epoch, contextLoading, isReadOnly } = useLibraryContext();
   const { submitManagedMutation, subscribeTaskTerminal } = useTaskTracker();
   const [msgApi, msgContextHolder] = message.useMessage();
 
@@ -127,6 +121,7 @@ const DrivesPage: React.FC = () => {
   // Drives state
   const [drives, setDrives] = useState<DriveItem[]>([]);
   const [policyMap, setPolicyMap] = useState<Record<string, DrivePolicy>>({});
+  const [policyErrorMap, setPolicyErrorMap] = useState<Record<string, string>>({});
   const [logicalLibraries, setLogicalLibraries] = useState<LogicalLibraryOption[]>([]);
   const [selectedLogicalLibrary, setSelectedLogicalLibrary] = useState<string | undefined>(
     undefined,
@@ -135,10 +130,12 @@ const DrivesPage: React.FC = () => {
   const [serialSearch, setSerialSearch] = useState<string>('');
   const [drivesLoading, setDrivesLoading] = useState<boolean>(false);
   const [drivesError, setDrivesError] = useState<string | null>(null);
+  const [policyUnknownWarning, setPolicyUnknownWarning] = useState<string | null>(null);
 
   // Drive Detail Drawer state
   const [detailDrive, setDetailDrive] = useState<DriveItem | null>(null);
   const [detailPolicy, setDetailPolicy] = useState<DrivePolicy | null>(null);
+  const [detailPolicyError, setDetailPolicyError] = useState<string | null>(null);
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
   const [detailError, setDetailError] = useState<string | null>(null);
 
@@ -150,7 +147,6 @@ const DrivesPage: React.FC = () => {
   const [editRoles, setEditRoles] = useState<DriveRoleFlag[]>(['m', 'r', 'g']);
   const [editSubmitting, setEditSubmitting] = useState<boolean>(false);
   const [editError, setEditError] = useState<string | null>(null);
-  const [editUnknownWarning, setEditUnknownWarning] = useState<string | null>(null);
 
   // Nodes state
   const [nodes, setNodes] = useState<ClusterNodeRecord[]>([]);
@@ -175,6 +171,8 @@ const DrivesPage: React.FC = () => {
     setDetailDrive(null);
     setEditDrive(null);
     setDetailNode(null);
+    setPolicyErrorMap({});
+    setPolicyUnknownWarning(null);
   }, [selectedLibrary]);
 
   // Fetch logical library options for filter dropdown
@@ -204,6 +202,7 @@ const DrivesPage: React.FC = () => {
     if (!selectedLibrary || !namespace) {
       setDrives([]);
       setPolicyMap({});
+      setPolicyErrorMap({});
       return;
     }
     const reqId = ++drivesReqIdRef.current;
@@ -230,6 +229,7 @@ const DrivesPage: React.FC = () => {
 
       if (needPolicyFetch.length === 0) {
         setPolicyMap(initialMap);
+        setPolicyErrorMap({});
       } else {
         const settled = await Promise.allSettled(
           needPolicyFetch.map((item) =>
@@ -243,15 +243,17 @@ const DrivesPage: React.FC = () => {
           return;
         }
         const merged: Record<string, DrivePolicy> = { ...initialMap };
+        const errMap: Record<string, string> = {};
         settled.forEach((result, idx) => {
           const serial = needPolicyFetch[idx].serial;
           if (result.status === 'fulfilled') {
             merged[serial] = result.value.policy;
           } else {
-            merged[serial] = { ...DEFAULT_DRIVE_POLICY };
+            errMap[serial] = formatApiError(result.reason);
           }
         });
         setPolicyMap(merged);
+        setPolicyErrorMap(errMap);
       }
     } catch (err) {
       if (drivesReqIdRef.current !== reqId) {
@@ -322,6 +324,7 @@ const DrivesPage: React.FC = () => {
     async (drive: DriveItem) => {
       setDetailDrive(drive);
       setDetailPolicy(policyMap[drive.serial] ?? drive.policy ?? null);
+      setDetailPolicyError(policyErrorMap[drive.serial] ?? null);
       setDetailError(null);
       if (!selectedLibrary || !namespace) {
         return;
@@ -337,7 +340,18 @@ const DrivesPage: React.FC = () => {
         }
         if (policyResult.status === 'fulfilled') {
           setDetailPolicy(policyResult.value.policy);
+          setDetailPolicyError(null);
           setPolicyMap((prev) => ({ ...prev, [drive.serial]: policyResult.value.policy }));
+          setPolicyErrorMap((prev) => {
+            if (!(drive.serial in prev)) {
+              return prev;
+            }
+            const next = { ...prev };
+            delete next[drive.serial];
+            return next;
+          });
+        } else {
+          setDetailPolicyError(formatApiError(policyResult.reason));
         }
         if (driveResult.status === 'rejected' && policyResult.status === 'rejected') {
           setDetailError(formatApiError(driveResult.reason));
@@ -346,7 +360,7 @@ const DrivesPage: React.FC = () => {
         setDetailLoading(false);
       }
     },
-    [selectedLibrary, namespace, selectedLogicalLibrary, policyMap],
+    [selectedLibrary, namespace, selectedLogicalLibrary, policyMap, policyErrorMap],
   );
 
   const openPolicyEdit = useCallback(
@@ -357,7 +371,6 @@ const DrivesPage: React.FC = () => {
       setEditEnabled(currentPolicy.enabled);
       setEditRoles(parseDriveRole(currentPolicy.role));
       setEditError(null);
-      setEditUnknownWarning(null);
 
       if (!selectedLibrary) {
         return;
@@ -391,7 +404,6 @@ const DrivesPage: React.FC = () => {
 
     setEditSubmitting(true);
     setEditError(null);
-    setEditUnknownWarning(null);
 
     const operation = generateOperationUuid();
     try {
@@ -423,9 +435,10 @@ const DrivesPage: React.FC = () => {
         msgApi.success(`驱动器 ${editDrive.serial} 策略变更任务已受理`);
         setEditDrive(null);
       } else {
-        setEditUnknownWarning(
-          `请求结果未知（${formatApiError(outcome.error)}），已按原操作 ID（${operation}）保存为待核对意图。请前往「管理任务」页核对状态或按原 ID 重试。`,
+        setPolicyUnknownWarning(
+          `驱动器 ${editDrive.serial} 策略变更请求结果未知（${formatApiError(outcome.error)}），已按原操作 ID（${operation}）保存为待核对意图。请前往「管理任务」页核对状态或按原 ID 重试。`,
         );
+        setEditDrive(null);
       }
     } catch (err) {
       setEditError(formatApiError(err));
@@ -521,7 +534,7 @@ const DrivesPage: React.FC = () => {
         },
       },
       {
-        title: '在载磁带 / 卷',
+        title: '在载磁带 / Volume',
         key: 'loaded',
         render: (_: unknown, record: DriveItem) => {
           const display = extractLoadedDisplay(record);
@@ -539,9 +552,20 @@ const DrivesPage: React.FC = () => {
       {
         title: '启用状态',
         key: 'enabled',
-        width: 110,
+        width: 130,
         render: (_: unknown, record: DriveItem) => {
-          const policy = policyMap[record.serial] ?? record.policy ?? DEFAULT_DRIVE_POLICY;
+          const policy = policyMap[record.serial] ?? record.policy;
+          if (!policy) {
+            const errMsg = policyErrorMap[record.serial];
+            if (errMsg) {
+              return (
+                <Tooltip title={errMsg}>
+                  <StatusPill tone="warning">策略读取失败</StatusPill>
+                </Tooltip>
+              );
+            }
+            return <StatusPill tone="neutral">-</StatusPill>;
+          }
           return policy.enabled ? (
             <StatusPill tone="ok">已启用</StatusPill>
           ) : (
@@ -554,7 +578,18 @@ const DrivesPage: React.FC = () => {
         key: 'role',
         width: 160,
         render: (_: unknown, record: DriveItem) => {
-          const policy = policyMap[record.serial] ?? record.policy ?? DEFAULT_DRIVE_POLICY;
+          const policy = policyMap[record.serial] ?? record.policy;
+          if (!policy) {
+            const errMsg = policyErrorMap[record.serial];
+            if (errMsg) {
+              return (
+                <Tooltip title={errMsg}>
+                  <Typography.Text type="warning">策略读取失败</Typography.Text>
+                </Tooltip>
+              );
+            }
+            return '-';
+          }
           return (
             <Space size={6}>
               <MonoText>{policy.role}</MonoText>
@@ -574,14 +609,19 @@ const DrivesPage: React.FC = () => {
             <Button type="link" size="small" onClick={() => void openDriveDetail(record)}>
               详情
             </Button>
-            <Button type="link" size="small" onClick={() => void openPolicyEdit(record)}>
+            <Button
+              type="link"
+              size="small"
+              disabled={isReadOnly}
+              onClick={() => void openPolicyEdit(record)}
+            >
               编辑策略
             </Button>
           </Space>
         ),
       },
     ],
-    [policyMap, openDriveDetail, openPolicyEdit],
+    [policyMap, policyErrorMap, isReadOnly, openDriveDetail, openPolicyEdit],
   );
 
   const nodeColumns: ColumnsType<ClusterNodeRecord> = useMemo(
@@ -697,6 +737,26 @@ const DrivesPage: React.FC = () => {
         <Alert type="error" showIcon message="加载驱动器列表失败" description={drivesError} />
       )}
 
+      {policyUnknownWarning && (
+        <Alert
+          type="warning"
+          showIcon
+          closable
+          onClose={() => setPolicyUnknownWarning(null)}
+          message="驱动器策略提交结果未知"
+          description={policyUnknownWarning}
+        />
+      )}
+
+      {Object.keys(policyErrorMap).length > 0 && (
+        <Alert
+          type="warning"
+          showIcon
+          message="部分驱动器策略读取失败"
+          description={`以下驱动器未能获取策略配置：${Object.keys(policyErrorMap).join('、')}，请稍后刷新或进入详情核对。`}
+        />
+      )}
+
       <div className="tv-table-card">
         <Table<DriveItem>
           rowKey="serial"
@@ -761,7 +821,7 @@ const DrivesPage: React.FC = () => {
     </Space>
   );
 
-  const effectiveDetailPolicy = detailPolicy ?? detailDrive?.policy ?? DEFAULT_DRIVE_POLICY;
+  const effectiveDetailPolicy = detailPolicy ?? detailDrive?.policy ?? null;
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
@@ -796,6 +856,7 @@ const DrivesPage: React.FC = () => {
             <Button
               type="primary"
               size="small"
+              disabled={isReadOnly}
               onClick={() => {
                 const target = detailDrive;
                 setDetailDrive(null);
@@ -831,7 +892,7 @@ const DrivesPage: React.FC = () => {
                     {extractLoadedBarcode(detailDrive)}
                   </MonoText>
                 </Descriptions.Item>
-                <Descriptions.Item label="在载卷 UUID">
+                <Descriptions.Item label="在载磁带 Volume UUID">
                   <MonoText copyable={Boolean(detailDrive.volume)}>{detailDrive.volume}</MonoText>
                 </Descriptions.Item>
                 <Descriptions.Item label="所属节点">
@@ -854,33 +915,42 @@ const DrivesPage: React.FC = () => {
                     <Space direction="vertical" size={2}>
                       <MonoText copyable>{detailDrive.recall.operation}</MonoText>
                       <Typography.Text type="secondary">
-                        状态：{detailDrive.recall.state} / 卷：{detailDrive.recall.volume}
+                        状态：{detailDrive.recall.state} / Volume：{detailDrive.recall.volume}
                       </Typography.Text>
                     </Space>
                   </Descriptions.Item>
                 )}
               </Descriptions>
 
-              <Descriptions title="驱动器策略" bordered size="small" column={1}>
-                <Descriptions.Item label="启用状态">
-                  {effectiveDetailPolicy.enabled ? (
-                    <StatusPill tone="ok">已启用</StatusPill>
-                  ) : (
-                    <StatusPill tone="error">已禁用</StatusPill>
-                  )}
-                </Descriptions.Item>
-                <Descriptions.Item label="角色">
-                  <Space size={8}>
-                    <MonoText>{effectiveDetailPolicy.role}</MonoText>
-                    <Typography.Text type="secondary">
-                      ({describeRole(effectiveDetailPolicy.role)})
-                    </Typography.Text>
-                  </Space>
-                </Descriptions.Item>
-                <Descriptions.Item label="修订版本">
-                  <MonoText>{String(effectiveDetailPolicy.revision)}</MonoText>
-                </Descriptions.Item>
-              </Descriptions>
+              {effectiveDetailPolicy ? (
+                <Descriptions title="驱动器策略" bordered size="small" column={1}>
+                  <Descriptions.Item label="启用状态">
+                    {effectiveDetailPolicy.enabled ? (
+                      <StatusPill tone="ok">已启用</StatusPill>
+                    ) : (
+                      <StatusPill tone="error">已禁用</StatusPill>
+                    )}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="角色">
+                    <Space size={8}>
+                      <MonoText>{effectiveDetailPolicy.role}</MonoText>
+                      <Typography.Text type="secondary">
+                        ({describeRole(effectiveDetailPolicy.role)})
+                      </Typography.Text>
+                    </Space>
+                  </Descriptions.Item>
+                  <Descriptions.Item label="修订版本">
+                    <MonoText>{String(effectiveDetailPolicy.revision)}</MonoText>
+                  </Descriptions.Item>
+                </Descriptions>
+              ) : (
+                <Alert
+                  type="warning"
+                  showIcon
+                  message="策略读取失败"
+                  description={detailPolicyError || '未能获取当前驱动器策略'}
+                />
+              )}
             </Space>
           </Spin>
         )}
@@ -890,6 +960,7 @@ const DrivesPage: React.FC = () => {
       <Drawer
         title={editDrive ? `编辑驱动器策略 · ${editDrive.serial}` : '编辑驱动器策略'}
         open={Boolean(editDrive)}
+        destroyOnHidden
         onClose={() => {
           if (!editSubmitting) {
             setEditDrive(null);
@@ -905,7 +976,7 @@ const DrivesPage: React.FC = () => {
               type="primary"
               onClick={() => void handlePolicySubmit()}
               loading={editSubmitting}
-              disabled={editPolicyLoading || editRoles.length === 0}
+              disabled={isReadOnly || editPolicyLoading || editRoles.length === 0}
             >
               提交策略变更
             </Button>
@@ -917,14 +988,6 @@ const DrivesPage: React.FC = () => {
             <Space direction="vertical" size={16} style={{ width: '100%' }}>
               {editError && (
                 <Alert type="error" showIcon message="策略提交失败" description={editError} />
-              )}
-              {editUnknownWarning && (
-                <Alert
-                  type="warning"
-                  showIcon
-                  message="请求结果未知"
-                  description={editUnknownWarning}
-                />
               )}
 
               <Descriptions bordered size="small" column={1}>

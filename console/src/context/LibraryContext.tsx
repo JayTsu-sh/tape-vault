@@ -6,7 +6,8 @@ import {
   fetchReadyz,
 } from '@/services/api';
 import {
-  ApiError,
+  formatApiError,
+  isContextStaleError,
   isNamespaceChangedError,
   isQueueFullError,
   isReadOnlyError,
@@ -32,7 +33,7 @@ export interface LibraryContextValue {
   namespace: string | null;
   epoch: number | null;
   firstRetainedEpoch: number | null;
-  ready: boolean;
+  ready: boolean | null;
   readyMode: string | null;
   isReadOnly: boolean;
   banner: GlobalBanner | null;
@@ -47,19 +48,12 @@ export interface LibraryContextValue {
 
 const LibraryContext = createContext<LibraryContextValue | null>(null);
 
-function formatErrorDetail(err: ApiError): string {
-  if (err.detail && err.detail !== err.error) {
-    return `${err.error}：${err.detail}`;
-  }
-  return err.error || err.rawBody || `HTTP ${err.status}`;
-}
-
 export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [cluster, setCluster] = useState<ClusterStatus | null>(null);
   const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
   const [selectedLibrary, setSelectedLibrary] = useState<string | null>(null);
   const [libraryContext, setLibraryContext] = useState<LibraryContextResponse | null>(null);
-  const [ready, setReady] = useState<boolean>(true);
+  const [ready, setReady] = useState<boolean | null>(null);
   const [readyMode, setReadyMode] = useState<string | null>(null);
   const [readyBanner, setReadyBanner] = useState<GlobalBanner | null>(null);
   const [transientBanner, setTransientBanner] = useState<GlobalBanner | null>(null);
@@ -80,8 +74,7 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({ child
     } catch (err) {
       if (selectedLibraryRef.current === serial) {
         setLibraryContext(null);
-        const msg = err instanceof ApiError ? formatErrorDetail(err) : String(err);
-        setError(msg);
+        setError(formatApiError(err));
       }
     } finally {
       if (selectedLibraryRef.current === serial) {
@@ -111,13 +104,13 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({ child
       fetchAdminLibraries(),
     ]);
 
+    const errors: string[] = [];
     let loadedCluster: ClusterStatus | null = null;
     if (clusterResult.status === 'fulfilled') {
       loadedCluster = clusterResult.value;
       setCluster(loadedCluster);
     } else {
-      const err = clusterResult.reason;
-      setError(err instanceof ApiError ? formatErrorDetail(err) : String(err));
+      errors.push(formatApiError(clusterResult.reason));
     }
 
     if (readyzResult.status === 'fulfilled') {
@@ -147,7 +140,7 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const err = readyzResult.reason;
       setReady(false);
       setReadyMode(null);
-      const detail = err instanceof ApiError ? formatErrorDetail(err) : String(err);
+      const detail = formatApiError(err);
       setReadyBanner({
         type: 'degraded',
         severity: 'error',
@@ -160,6 +153,12 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (librariesResult.status === 'fulfilled') {
       loadedLibraries = librariesResult.value.items ?? [];
       setLibraries(loadedLibraries);
+    } else {
+      errors.push(formatApiError(librariesResult.reason));
+    }
+
+    if (errors.length > 0) {
+      setError(errors.join('；'));
     }
 
     const current = selectedLibraryRef.current;
@@ -207,12 +206,15 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   useEffect(() => {
     return subscribeApiError((err) => {
-      if (isNamespaceChangedError(err)) {
+      if (isContextStaleError(err)) {
+        const message = isNamespaceChangedError(err)
+          ? '目录命名空间已变化，已自动刷新当前带库上下文'
+          : '管理请求代次已变化，已自动刷新当前带库上下文';
         setTransientBanner({
           type: 'namespace_changed',
           severity: 'warning',
-          message: '目录命名空间已变化，已自动刷新当前带库上下文',
-          detail: formatErrorDetail(err),
+          message,
+          detail: formatApiError(err),
         });
         if (selectedLibraryRef.current) {
           void loadContextForLibrary(selectedLibraryRef.current);
@@ -222,14 +224,14 @@ export const LibraryProvider: React.FC<{ children: React.ReactNode }> = ({ child
           type: 'read_only',
           severity: 'warning',
           message: '当前节点为只读模式，无法执行写操作',
-          detail: formatErrorDetail(err),
+          detail: formatApiError(err),
         });
       } else if (isQueueFullError(err)) {
         setTransientBanner({
           type: 'queue_full',
           severity: 'warning',
           message: '管理任务队列已满，请稍后重试',
-          detail: formatErrorDetail(err),
+          detail: formatApiError(err),
         });
       }
     });

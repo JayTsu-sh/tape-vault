@@ -369,4 +369,98 @@ describe('TasksPage', () => {
       expect(screen.queryByText('待核对意图（结果未知）')).not.toBeInTheDocument();
     });
   });
+
+  it('displays pending intents across all physical libraries with library serial column', async () => {
+    const OP_OTHER_LIB = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1';
+    const persisted: PendingIntent[] = [
+      {
+        operation: OP_PENDING,
+        librarySerial: 'LIB01',
+        namespace: NS1,
+        epoch: 2,
+        kind: 'library-rescan',
+        summary: 'LIB01 重扫',
+        method: 'POST',
+        path: '/libraries/LIB01/admin/library/rescan',
+        body: '{}',
+        createdAt: '2026-12-15T04:00:00.000Z',
+        status: 'result_unknown',
+      },
+      {
+        operation: OP_OTHER_LIB,
+        librarySerial: 'LIB02',
+        namespace: NS2,
+        epoch: 4,
+        kind: 'media-move',
+        summary: 'LIB02 移动磁带',
+        method: 'POST',
+        path: '/libraries/LIB02/admin/tapes/T00001L8/move',
+        body: '{}',
+        createdAt: '2026-12-15T04:01:00.000Z',
+        status: 'result_unknown',
+      },
+    ];
+    const storage = createMemoryStorage({
+      [PENDING_INTENTS_STORAGE_KEY]: JSON.stringify(persisted),
+    });
+
+    global.fetch = jest.fn(async (url: string) => {
+      if (url === '/api/cluster') {
+        return jsonResponse(200, {
+          id: 1,
+          role: 'Leader',
+          leader: 1,
+          term: 1,
+          applied_index: 1,
+          default_library: 'LIB01',
+          libraries: [],
+        });
+      }
+      if (url === '/api/readyz') {
+        return jsonResponse(200, { ready: true, mode: 'fdb-owner-writable' });
+      }
+      if (url === '/api/admin/libraries') {
+        return jsonResponse(200, {
+          version: 1,
+          items: [
+            { library_serial: 'LIB01', name: 'LIB01' },
+            { library_serial: 'LIB02', name: 'LIB02' },
+          ],
+        });
+      }
+      if (url === '/api/libraries/LIB01/admin/context') {
+        return jsonResponse(200, {
+          version: 1,
+          library_serial: 'LIB01',
+          namespace: NS1,
+          window: { first_retained: 1, accepting: 2 },
+        });
+      }
+      if (url.startsWith('/api/libraries/LIB01/admin/tasks?')) {
+        return jsonResponse(200, {
+          library_serial: 'LIB01',
+          namespace: NS1,
+          items: [],
+          next: null,
+        });
+      }
+      return jsonResponse(404, { error: 'not_found' });
+    }) as unknown as typeof fetch;
+
+    render(
+      <LibraryProvider>
+        <TaskTrackerProvider storage={storage}>
+          <TasksPage />
+        </TaskTrackerProvider>
+      </LibraryProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('待核对意图（结果未知）')).toBeInTheDocument();
+      expect(screen.getByText(OP_PENDING)).toBeInTheDocument();
+      expect(screen.getByText(OP_OTHER_LIB)).toBeInTheDocument();
+      expect(screen.getByText('LIB02')).toBeInTheDocument();
+      expect(screen.getByText(/共 2 条本地持久化记录/)).toBeInTheDocument();
+    });
+  });
 });
