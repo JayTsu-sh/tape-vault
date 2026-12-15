@@ -44,6 +44,8 @@ pub struct IeDoorCycle {
     pub operation: uuid::Uuid,
     pub open: bool,
     pub changes: Vec<IeDoorChange>,
+    /// Controller evidence captured at closure, never reconstructed from a later inventory.
+    pub empty_generations: std::collections::BTreeMap<u16, [u8; 24]>,
     pub evidence_complete: bool,
 }
 
@@ -97,11 +99,15 @@ pub trait ScsiTransport {
         None
     }
 
-    /// Inspect the station lock without changing its state.
+    /// Inspect the station lock without changing its state. Locked and Released
+    /// must attest completion of the named acquisition or release, respectively.
+    /// Mere lock position, delayed execution or lost controller history must yield
+    /// Unavailable. Available alone never terminates a previously recorded command.
     fn ie_lock_state(&self, _address: u16, _operation: uuid::Uuid) -> Result<IeLockState> {
         Ok(IeLockState::Unsupported)
     }
 
+    /// Submit once without transport retries.
     fn acquire_ie_lock(
         &self,
         _address: u16,
@@ -111,6 +117,7 @@ pub trait ScsiTransport {
         Err(TapeError::NotReady("设备未验证 I/E 站互锁能力".into()))
     }
 
+    /// Submit once without transport retries.
     fn release_ie_lock(
         &self,
         _address: u16,

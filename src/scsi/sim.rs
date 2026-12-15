@@ -209,6 +209,12 @@ struct LibState {
     #[cfg(all(test, feature = "fdb"))]
     fail_lock_status: bool,
     #[cfg(all(test, feature = "fdb"))]
+    delay_station: bool,
+    #[cfg(all(test, feature = "fdb"))]
+    delayed: Option<(uuid::Uuid, Option<[u8; 24]>)>,
+    #[cfg(all(test, feature = "fdb"))]
+    reject_moves: bool,
+    #[cfg(all(test, feature = "fdb"))]
     fail_mount_sample: bool,
     #[cfg(all(test, feature = "fdb"))]
     drive_identity_reads_until_miss: std::cell::Cell<u8>,
@@ -461,6 +467,31 @@ impl SimLibrary {
         lock(&self.state).fail_mount_sample = true;
     }
     #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn reject_moves(&self, enabled: bool) {
+        lock(&self.state).reject_moves = enabled;
+    }
+    #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn delay_station(&self) {
+        lock(&self.state).delay_station = true;
+    }
+    #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn complete_station(&self) -> bool {
+        let mut state = lock(&self.state);
+        let (operation, release) = state.delayed.take().unwrap();
+        if let Some(token) = release {
+            assert_eq!(state.ie_lock_operation, Some(operation));
+            state.invalidate_ie_station_continuity();
+            state.ie_lock_release = Some((operation, token));
+        } else {
+            assert!(!state.ie_station_locked);
+            state.ie_station_locked = true;
+            state.managed_ie = true;
+            state.ie_lock_operation = Some(operation);
+            state.ie_lock_release = None;
+        }
+        release.is_some()
+    }
+    #[cfg(all(test, feature = "fdb"))]
     pub(crate) fn fail_next_lock_status(&self) {
         let mut state = lock(&self.state);
         assert!(state.ie_station_locked);
@@ -501,11 +532,28 @@ impl SimLibrary {
     }
 
     #[cfg(all(test, feature = "fdb"))]
-    pub(crate) fn change_removal_identity(&self, identity: uuid::Uuid) {
+    pub(crate) fn change_removal_event(&self, identity: uuid::Uuid, barcode: Option<&str>) {
         let mut state = lock(&self.state);
         let cycle = state.ie_door_cycle.as_mut().unwrap();
         assert!(cycle.open && cycle.changes.len() == 1 && !cycle.changes[0].inserted);
+        if let Some(label) = barcode {
+            cycle.changes[0].barcode = label.into();
+        }
         cycle.changes[0].media_identity = Some(identity);
+    }
+
+    #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn forget_close_generation(&self, address: u16) {
+        let mut state = lock(&self.state);
+        let cycle = state.ie_door_cycle.as_mut().unwrap();
+        assert!(!cycle.open && cycle.empty_generations.remove(&address).is_some());
+    }
+
+    #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn advance_empty_generation(&self, slot: usize) {
+        let mut state = lock(&self.state);
+        assert!(state.ie[slot].is_none());
+        state.replace_ie(slot, None, false);
     }
 
     #[cfg(all(test, feature = "fdb"))]
@@ -583,6 +631,12 @@ impl SimLibrary {
                 fail_locked_map: None,
                 #[cfg(all(test, feature = "fdb"))]
                 fail_lock_status: false,
+                #[cfg(all(test, feature = "fdb"))]
+                delay_station: false,
+                #[cfg(all(test, feature = "fdb"))]
+                delayed: None,
+                #[cfg(all(test, feature = "fdb"))]
+                reject_moves: false,
                 #[cfg(all(test, feature = "fdb"))]
                 fail_mount_sample: false,
                 #[cfg(all(test, feature = "fdb"))]
@@ -718,8 +772,25 @@ impl SimLibrary {
         }
         if state.ie_station_open != open {
             state.ie_station_open = open;
-            if let Some(cycle) = state.ie_door_cycle.as_mut() {
-                cycle.open = open;
+            if !open && state.ie_door_cycle.is_some() {
+                let empty_generations = state
+                    .ie
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, tape)| {
+                        if tape.is_some() {
+                            return None;
+                        }
+                        let mut token = [0; 24];
+                        token[..16].copy_from_slice(&state.change_scope);
+                        token[16..].copy_from_slice(&state.ie_placements[slot]?.to_be_bytes());
+                        Some((IE_START + slot as u16, token))
+                    })
+                    .collect();
+                if let Some(cycle) = state.ie_door_cycle.as_mut() {
+                    cycle.open = false;
+                    cycle.empty_generations = empty_generations;
+                }
             }
             state.invalidate_ie_station_continuity();
             state.invalidate_change_evidence();
@@ -1150,6 +1221,14 @@ impl ScsiTransport for SimTransport {
         {
             match state.station_lock_state(address, operation) {
                 IeLockState::Available => {
+                    #[cfg(all(test, feature = "fdb"))]
+                    if state.delay_station {
+                        assert!(
+                            state.delayed.replace((operation, None)).is_none(),
+                            "重复发站锁命令"
+                        );
+                        return Err(TapeError::NotReady("模拟站锁命令延迟".into()));
+                    }
                     state.ie_station_locked = true;
                     state.managed_ie = true;
                     state.ie_lock_operation = Some(operation);
@@ -1178,6 +1257,14 @@ impl ScsiTransport for SimTransport {
         {
             match state.station_lock_state(address, operation) {
                 IeLockState::Locked(original) if original == token => {
+                    #[cfg(all(test, feature = "fdb"))]
+                    if state.delay_station {
+                        assert!(
+                            state.delayed.replace((operation, Some(token))).is_none(),
+                            "重复发站锁命令"
+                        );
+                        return Err(TapeError::NotReady("模拟站锁命令延迟".into()));
+                    }
                     state.invalidate_ie_station_continuity();
                     state.ie_lock_release = Some((operation, token));
                     return Ok(());
@@ -1412,6 +1499,7 @@ impl ScsiTransport for SimTransport {
             operation,
             open: true,
             changes: Vec::new(),
+            empty_generations: Default::default(),
             evidence_complete: true,
         });
         Ok(())
@@ -1658,6 +1746,10 @@ fn changer_command(st: &mut LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
         }
         opcode::READ_ELEMENT_STATUS => read_element_status(st, cdb, out),
         opcode::MOVE_MEDIUM => {
+            #[cfg(all(test, feature = "fdb"))]
+            if st.reject_moves {
+                return illegal_request();
+            }
             let src = u16::from_be_bytes([cdb[4], cdb[5]]);
             let dst = u16::from_be_bytes([cdb[6], cdb[7]]);
             let (Some(s), Some(d)) = (st.resolve(src), st.resolve(dst)) else {

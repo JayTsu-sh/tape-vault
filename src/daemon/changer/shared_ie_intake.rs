@@ -1,6 +1,7 @@
 //! Move an explicitly claimed, verified historical deposit to its original home.
 use super::*;
 use crate::daemon::executor::operation_guard::Guard;
+use crate::managed_catalog::StationTask;
 use crate::managed_catalog::{CleanupReason, IntakePhase, IntakeProof, SharedIeObservation};
 use crate::scsi::transport::IeLockState;
 use uuid::Uuid;
@@ -40,10 +41,10 @@ impl Worker {
             Some((_, previous, _)) => shared_ie::cleanup_lock(previous, read)?,
             None => read()?,
         };
-        let record_unissued = async |command, original| {
+        let record_stop = async |command, original, rejection: Option<&[u8]>| {
             reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
             if read()? != IeLockState::Locked(original) {
-                return Err(unavailable("共享入库未发令证明的原站锁已变化"));
+                return Err(unavailable("共享入库停止证明的原站锁已变化"));
             }
             let mut moving = task.clone();
             moving.phase = IntakePhase::Moving {
@@ -52,13 +53,18 @@ impl Worker {
             };
             control
                 .catalog
-                .update_ie_intake(control.route, claim, &moving, IntakeProof::NotIssued)
+                .update_ie_intake(
+                    control.route,
+                    claim,
+                    &moving,
+                    rejection.map_or(IntakeProof::NotIssued, IntakeProof::DeviceRejected),
+                )
                 .await
                 .map_err(catalog)
         };
-        if let Some(proof) = active.unissued_intake {
-            if proof != (operation, task.phase) {
-                active.unissued_intake = None;
+        if let Some(proof) = &active.stopped_intake_move {
+            if proof.operation != operation || proof.phase != task.phase {
+                active.stopped_intake_move = None;
             } else if let IntakePhase::Moving {
                 command,
                 lock: original,
@@ -66,8 +72,8 @@ impl Worker {
                 && task.started_by(claim)
                 && lock == IeLockState::Locked(original)
             {
-                record_unissued(command, original).await?;
-                active.unissued_intake = None;
+                record_stop(command, original, proof.rejection.as_deref()).await?;
+                active.stopped_intake_move = None;
                 return Ok(true);
             }
         }
@@ -156,7 +162,19 @@ impl Worker {
                     return Ok(true);
                 }
                 let Some(observed) = observed else {
-                    reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
+                    if lock != IeLockState::Available {
+                        return Ok(true);
+                    }
+                    if !shared_ie::claim_station_command(
+                        control,
+                        device,
+                        claim,
+                        StationTask::Intake(&task),
+                    )
+                    .await?
+                    {
+                        return Ok(true);
+                    }
                     device.acquire_ie_lock(source, operation, claim.reservation())?;
                     return Ok(true);
                 };
@@ -233,33 +251,37 @@ impl Worker {
                     robot.move_medium_once(source, target)
                 };
                 if let Err(error) = issue() {
-                    if submission.unissued(&error)
-                        && let IeLockState::Locked(original) = lock
-                    {
-                        active.unissued_intake = Some((
+                    if let IeLockState::Locked(original) = lock
+                        && let Some(proof) = submission.stopped(
                             operation,
                             IntakePhase::Moving {
                                 command,
                                 lock: original,
                             },
-                        ));
+                            &error,
+                        )
+                    {
+                        let proof = active.stopped_intake_move.insert(proof);
                         #[cfg(test)]
                         tokio::task::yield_now().await;
-                        if let Err(write_error) = record_unissued(command, original).await {
+                        if let Err(write_error) =
+                            record_stop(command, original, proof.rejection.as_deref()).await
+                        {
                             log::warn!(
-                                "共享入库 {operation} 命令 {command} 未发令（{error}），未能记录证明：{write_error}"
+                                "共享入库 {operation} 命令 {command} 已停止（{error}），未能记录证明：{write_error}"
                             );
                             if reservation::ownership_lost(&write_error) {
                                 return Err(write_error);
                             }
                         } else {
-                            active.unissued_intake = None;
+                            active.stopped_intake_move = None;
                         }
                     }
                     return Err(error);
                 }
             }
             IntakePhase::Moving { lock: original, .. }
+            | IntakePhase::DeviceRejected { lock: original, .. }
             | IntakePhase::NotIssued { lock: original, .. }
                 if lock == IeLockState::Locked(original) =>
             {
@@ -273,6 +295,7 @@ impl Worker {
                         claim.node,
                         claim.round,
                     )?;
+                    inventory.robot()?;
                     reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
                     control
                         .catalog
@@ -295,6 +318,16 @@ impl Worker {
             }
             IntakePhase::Unlocking { lock: original, .. } => {
                 if lock == IeLockState::Locked(original) {
+                    if !shared_ie::claim_station_command(
+                        control,
+                        device,
+                        claim,
+                        StationTask::Intake(&task),
+                    )
+                    .await?
+                    {
+                        return Ok(true);
+                    }
                     device.release_ie_lock(source, operation, original, claim.reservation())?;
                 }
                 let released = device.ie_lock_state(source, operation)?;
@@ -312,7 +345,9 @@ impl Worker {
                         .map_err(catalog)?;
                 }
             }
-            IntakePhase::Moving { .. } | IntakePhase::NotIssued { .. } => {
+            IntakePhase::Moving { .. }
+            | IntakePhase::DeviceRejected { .. }
+            | IntakePhase::NotIssued { .. } => {
                 // No reliable lock continuity. Only refresh evidence for reconciliation.
                 self.refresh_inventory(active, permit).await?;
             }

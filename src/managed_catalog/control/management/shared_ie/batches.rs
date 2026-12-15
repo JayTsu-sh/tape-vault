@@ -125,6 +125,7 @@ impl ManagedCatalog {
         let tr = self.db.create_trx().unwrap();
         for n in 3..=101 {
             let item = QueuedItem {
+                handoff: None,
                 domain,
                 principal,
                 batch: Uuid::new_v4(),
@@ -1215,6 +1216,7 @@ impl AcceptedBatch {
         let mut items = Vec::new();
         let now = chrono::Utc::now().timestamp_millis();
         let mut timeouts = BTreeMap::new();
+        let mut stations = BTreeMap::new();
         for ((barcode, original), result) in prepared
             .request
             .barcodes
@@ -1337,6 +1339,40 @@ impl AcceptedBatch {
                     SharedExportPhase::NeedsReconciliation { .. } => "needs_reconciliation",
                     _ => return Err(CatalogError::Corrupt("成功的共享出库与原交接阶段不符")),
                 });
+                if matches!(
+                    saved.phase,
+                    SharedExportPhase::AwaitingPickup { .. } | SharedExportPhase::Returned { .. }
+                ) {
+                    let ns = saved.binding.namespace;
+                    let serial = &scope.library_serial;
+                    let address = saved.binding.plan.destination.address;
+                    let activity = match stations.entry((ns, serial)) {
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            e.insert(StationActivity::load(tr, ns, serial).await?)
+                        }
+                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    };
+                    let inbound = &activity.inbound;
+                    if matches!(saved.phase, SharedExportPhase::AwaitingPickup { .. })
+                        || inbound.as_ref().is_some_and(|task| {
+                            task.deposit == saved.binding.operation
+                                && task.plan.source.address == address
+                        })
+                    {
+                        let mut row = json!({"handoff_generation":saved.binding.operation,"state":item["handoff"]});
+                        project_station_activity(
+                            tr,
+                            ns,
+                            serial,
+                            address,
+                            activity,
+                            door::quarantine_case_at(tr, serial, address).await?,
+                            &mut row,
+                        )
+                        .await?;
+                        item["handoff"] = row["state"].take();
+                    }
+                }
             }
             items.push(item);
         }
@@ -1345,22 +1381,8 @@ impl AcceptedBatch {
                 .pop()
                 .ok_or(CatalogError::Invalid("MOVE 批次项不存在"));
         }
-        let status = if items.iter().any(|item| {
-            matches!(
-                item["state"].as_str(),
-                Some("waiting_resource" | "dispatching" | "outcome_unconfirmed" | "unlocking")
-            )
-        }) {
-            "in_progress"
-        } else if items.iter().all(|item| item["state"] == "succeeded") {
-            "succeeded"
-        } else if items.iter().all(|item| item["state"] == "cancelled") {
-            "cancelled"
-        } else if items.iter().all(|item| item["state"] == "rejected") {
-            "failed"
-        } else {
-            "mixed"
-        };
+        let status = crate::client::fdb::move_batch_status(&items)
+            .ok_or(CatalogError::Corrupt("MOVE 批次项状态无效"))?;
         Ok(
             json!({"batch_id":batch,"request_id":prepared.request.request_id,
             "status_url":status_url,"status":status,"items":items}),
@@ -1386,6 +1408,27 @@ struct QueuedItem {
     principal: Uuid,
     batch: Uuid,
     item: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handoff: Option<(u16, Uuid)>,
+}
+
+pub(super) async fn queued_returns(
+    tr: &Transaction,
+    serial: &str,
+) -> Result<BTreeMap<(u16, Uuid), Uuid>> {
+    let mut returns = BTreeMap::new();
+    let prefix = physical_key(serial, b'q', &[]);
+    for (_, raw) in read_page(tr, &prefix, None, MAX_WAITING_ITEMS, false)
+        .await?
+        .items
+    {
+        let queued: QueuedItem =
+            serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("MOVE 等待索引无效"))?;
+        if let Some(key) = queued.handoff {
+            returns.entry(key).or_insert(queued.item);
+        }
+    }
+    Ok(returns)
 }
 
 fn queue_key(serial: &str, order: u64) -> Vec<u8> {
@@ -1521,6 +1564,7 @@ async fn accept_item(
             return already_there(tr, ns, serial, task.plan.source.address, "already_at_ie").await;
         }
         let queued = QueuedItem {
+            handoff: Some((task.plan.source.address, task.deposit)),
             domain: prepared.request.management_domain,
             principal: prepared.principal,
             batch: prepared.batch_id,
@@ -1561,6 +1605,7 @@ async fn accept_item(
             return Ok(BatchItemResult::reject(reason));
         }
         let queued = QueuedItem {
+            handoff: None,
             domain: prepared.request.management_domain,
             principal: prepared.principal,
             batch: prepared.batch_id,
@@ -1613,6 +1658,9 @@ async fn accept_item(
         return already_there(tr, ns, serial, source.placement.address, "already_home").await;
     }
     let queued = QueuedItem {
+        handoff: source
+            .returning
+            .map(|(id, _)| (source.placement.address, id)),
         domain: prepared.request.management_domain,
         principal: prepared.principal,
         batch: prepared.batch_id,
@@ -1903,7 +1951,9 @@ pub(super) async fn project_inbound_phase(
     }
     result.state = match task.phase {
         intake::IntakePhase::Locking => BatchItemState::Dispatching,
-        intake::IntakePhase::Moving { .. } => BatchItemState::OutcomeUnconfirmed,
+        intake::IntakePhase::DeviceRejected { .. } | intake::IntakePhase::Moving { .. } => {
+            BatchItemState::OutcomeUnconfirmed
+        }
         intake::IntakePhase::NotIssued { .. } => {
             result.reason = Some("move_not_issued".into());
             BatchItemState::OutcomeUnconfirmed
@@ -2034,7 +2084,8 @@ impl ManagedCatalog {
                                 &tr,
                                 wait,
                                 intake::waiting::ClaimPhase::Expired,
-                            )?;
+                            )
+                            .await?;
                         }
                         for (queue, raw) in page.items {
                             let idx: QueuedItem = serde_json::from_slice(&raw)

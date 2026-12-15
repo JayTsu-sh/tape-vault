@@ -1,6 +1,7 @@
 //! Device side of authenticated shared-slot export.
 use super::*;
 use crate::daemon::executor::operation_guard::Guard;
+use crate::managed_catalog::StationTask;
 use crate::managed_catalog::{
     CleanupReason, DispatchPhase, ExportDispatch, ExportWork, MovePlan, QueuedMove,
     SharedIeObservation,
@@ -51,9 +52,25 @@ pub(super) fn cleanup_lock(
     read: impl FnOnce() -> Result<IeLockState>,
 ) -> Result<IeLockState> {
     match previous {
-        IeLockState::Available | IeLockState::Locked(_) => Ok(previous),
+        IeLockState::Locked(_) => Ok(previous),
         _ => read(),
     }
+}
+
+// The transport validates the reservation atomically with submission. Run
+// the fallible PR read before consuming the durable permission, never after.
+pub(super) async fn claim_station_command(
+    control: &DeviceCatalog,
+    device: &GuardedTransport,
+    claim: DeviceClaim,
+    task: StationTask<'_>,
+) -> Result<bool> {
+    reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
+    control
+        .catalog
+        .claim_station_command(control.route, claim, task)
+        .await
+        .map_err(catalog)
 }
 
 #[test]
@@ -81,6 +98,10 @@ fn cleanup_rechecks_after_door_closes_but_preserves_acquired_token() {
         IeLockState::Available
     );
     let held = IeLockState::Locked([1; 24]);
+    assert_eq!(
+        cleanup_lock(IeLockState::Available, || Ok(held)).unwrap(),
+        held
+    );
     assert_eq!(
         cleanup_lock(held, || panic!("must keep token")).unwrap(),
         held
@@ -447,13 +468,22 @@ impl Worker {
                 {
                     return self.stop_export(active, gate, lock, reason).await;
                 }
-                reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
                 if lock.is_some() && !matches!(lock, Some(IeLockState::Locked(_))) {
+                    if lock != Some(IeLockState::Available) {
+                        return Ok(());
+                    }
+                    if !claim_station_command(control, device, claim, StationTask::Export(gate))
+                        .await?
+                    {
+                        return Ok(());
+                    }
                     lock = Some(IeLockState::Locked(device.acquire_ie_lock(
                         target,
                         operation,
                         claim.reservation(),
                     )?));
+                } else {
+                    reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
                 }
                 let before = capture()?;
                 if !before.confirms(&gate.binding, returning) {
@@ -499,29 +529,41 @@ impl Worker {
                     gate,
                     command,
                     &before,
-                    &mut active.unissued_export,
+                    &mut active.stopped_export_move,
                 )
                 .await?;
                 active.pending_inventory = None;
                 active.inventory_due = Instant::now();
             }
-            DispatchPhase::NotIssued { .. } => {
-                active.unissued_export = None;
-                self.clean_shared_export(active, gate, CleanupReason::NotIssued)
-                    .await?;
+            DispatchPhase::DeviceRejected { .. } | DispatchPhase::NotIssued { .. } => {
+                active.stopped_export_move = None;
+                let reason = if matches!(gate.phase, DispatchPhase::DeviceRejected { .. }) {
+                    CleanupReason::DeviceRejected
+                } else {
+                    CleanupReason::NotIssued
+                };
+                self.clean_shared_export(active, gate, reason).await?;
                 active.pending_inventory = None;
                 active.inventory_due = Instant::now();
             }
             DispatchPhase::Moving { command }
-                if active.unissued_export == Some((operation, command)) =>
+                if let Some(proof) = &active.stopped_export_move
+                    && proof.operation == operation
+                    && proof.phase == command =>
             {
-                // Only this still-fenced actor observed the preflight rejection.
+                // Only this issuer observed the original response.
                 control
                     .catalog
-                    .record_unissued_export(control.route, claim, gate, command)
+                    .record_stopped_export(
+                        control.route,
+                        claim,
+                        gate,
+                        command,
+                        proof.rejection.as_deref(),
+                    )
                     .await
                     .map_err(catalog)?;
-                active.unissued_export = None;
+                active.stopped_export_move = None;
             }
             DispatchPhase::Moving { .. } | DispatchPhase::VerifiedArrival { .. } => {
                 if !gate.robot_only
@@ -572,6 +614,11 @@ impl Worker {
                 };
                 match (token, device.ie_lock_state(target, operation)?) {
                     (Some(token), IeLockState::Locked(original)) if original == token => {
+                        if !claim_station_command(control, device, claim, StationTask::Export(gate))
+                            .await?
+                        {
+                            return Ok(());
+                        }
                         device.release_ie_lock(target, operation, token, claim.reservation())?
                     }
                     (Some(token), IeLockState::Released(original)) if original == token => {}
@@ -629,7 +676,10 @@ impl Worker {
             Some(active.device.ie_lock_state(target, gate.name())?)
         };
         reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
-        let observed = if reason == CleanupReason::NotIssued {
+        let observed = if matches!(
+            reason,
+            CleanupReason::NotIssued | CleanupReason::DeviceRejected
+        ) {
             Some(SharedIeObservation::capture_move(
                 &active.device,
                 target,
@@ -639,17 +689,36 @@ impl Worker {
         } else {
             None
         };
+        let snapshot = if let Some(observed) = &observed {
+            let snapshot = crate::daemon::executor::management::capture_arrival(
+                observed,
+                &self.control.serial,
+                &self.drives,
+                claim.node,
+                claim.round,
+            )?;
+            snapshot.robot()?;
+            if !observed.matches_inventory(&snapshot.map, &snapshot.rows) {
+                return Ok(());
+            }
+            Some(snapshot)
+        } else {
+            None
+        };
+        let evidence = observed
+            .as_ref()
+            .zip(snapshot.as_ref())
+            .map(
+                |(observed, sample)| crate::managed_catalog::ExportCleanupEvidence {
+                    observed,
+                    inventory: &sample.observation,
+                    placements: sample.element_placements.as_ref().map(|p| &p.slots),
+                },
+            );
         reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
         self.control
             .catalog
-            .begin_shared_export_cleanup(
-                self.control.route,
-                claim,
-                gate,
-                lock,
-                reason,
-                observed.as_ref(),
-            )
+            .begin_shared_export_cleanup(self.control.route, claim, gate, lock, reason, evidence)
             .await
             .map_err(catalog)
     }
@@ -682,8 +751,15 @@ fn wait_reason_tracks_export_slot_evidence() {
     assert_eq!(export_blocker(&row, false), None);
 }
 
-// A policy rejection is not ownership loss. Latch it separately so Guard
-// still checks the holder but never forwards another command.
+// Retain the original response until the catalog records this stopped command.
+#[derive(Debug, PartialEq)]
+pub(in crate::daemon) struct StoppedMove<T> {
+    pub operation: Uuid,
+    pub phase: T,
+    pub rejection: Option<Vec<u8>>,
+}
+
+// Do not forward another command after policy denial.
 #[derive(Default)]
 pub(super) struct MovePreflight {
     policy_denied: std::cell::Cell<bool>,
@@ -705,8 +781,87 @@ impl MovePreflight {
         }
         Ok(())
     }
+    pub(super) fn stopped<T>(
+        &self,
+        operation: Uuid,
+        phase: T,
+        error: &crate::error::TapeError,
+    ) -> Option<StoppedMove<T>> {
+        let rejection = if self.unissued(error) {
+            None
+        } else {
+            // A hardware/medium error can mean partial transport. Only a current
+            // ILLEGAL REQUEST proves the device rejected this submitted MOVE.
+            if !self.submitted.get()
+                || reservation::ownership_lost(error)
+                || !crate::daemon::executor::operation_guard::confirmed_device_failure(error)
+            {
+                return None;
+            }
+            let crate::error::TapeError::ScsiCommand {
+                sense_key: 5,
+                sense: Some(sense),
+                ..
+            } = error
+            else {
+                return None;
+            };
+            Some(sense.raw_bytes().to_vec())
+        };
+        Some(StoppedMove {
+            operation,
+            phase,
+            rejection,
+        })
+    }
     pub(super) fn unissued(&self, error: &crate::error::TapeError) -> bool {
         !self.submitted.get() && !reservation::ownership_lost(error)
+    }
+}
+
+#[test]
+fn only_complete_current_illegal_request_proves_submitted_move_rejection() {
+    use crate::error::TapeError;
+    let submission = MovePreflight::default();
+    let operation = Uuid::new_v4();
+    submission
+        .check(&[crate::scsi::cdb::opcode::MOVE_MEDIUM])
+        .unwrap();
+    for (response, key, len) in [
+        (0x70, 5, 18),
+        (0x70, 5, 14),
+        (0x71, 5, 18),
+        (0x70, 4, 18),
+        (0x70, 6, 18),
+        (0x70, 2, 18),
+        (0x70, 11, 18),
+    ] {
+        let mut raw = vec![0; len];
+        raw[0] = response;
+        raw[2] = key;
+        raw[7] = 10;
+        raw[12] = 0x24;
+        let error = TapeError::ScsiCommand {
+            status: 2,
+            sense_key: key,
+            asc: 0x24,
+            ascq: 0,
+            sense: Some(Box::new(crate::scsi::sense::SenseInfo::from_bytes(&raw))),
+        };
+        let proof = submission.stopped(operation, (), &error);
+        assert_eq!(
+            proof.and_then(|p| p.rejection),
+            ((response, key, len) == (0x70, 5, 18)).then_some(raw)
+        );
+    }
+    for error in [
+        TapeError::Io(std::io::ErrorKind::TimedOut.into()),
+        TapeError::OwnershipLost {
+            device: "sim".into(),
+            detail: "fenced".into(),
+        },
+    ] {
+        assert!(submission.stopped(operation, (), &error).is_none());
     }
 }
 
@@ -732,7 +887,7 @@ pub(in crate::daemon) async fn issue_shared_export(
     gate: &ExportDispatch,
     command: Uuid,
     before: &SharedIeObservation<'_>,
-    unissued: &mut Option<(Uuid, Uuid)>,
+    stopped: &mut Option<StoppedMove<Uuid>>,
 ) -> Result<()> {
     let device = before.device();
     let operation = gate.name();
@@ -778,23 +933,29 @@ pub(in crate::daemon) async fn issue_shared_export(
     if let Err(error) = issue() {
         // Return loss to the actor synchronously. A fenced issuer
         // cannot attest non-submission, even if FDB is reachable.
-        if !submission.unissued(&error) {
+        let Some(proof) = submission.stopped(operation, command, &error) else {
             return Err(error);
-        }
-        *unissued = Some((operation, command));
+        };
+        let proof = stopped.insert(proof);
         #[cfg(test)]
         tokio::task::yield_now().await;
         reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
         if let Err(write_error) = control
             .catalog
-            .record_unissued_export(control.route, claim, gate, command)
+            .record_stopped_export(
+                control.route,
+                claim,
+                gate,
+                command,
+                proof.rejection.as_deref(),
+            )
             .await
         {
             log::warn!(
-                "共享出库 {operation} 命令 {command} 未发令（{error}），未能记录证明：{write_error}"
+                "共享出库 {operation} 命令 {command} 已停止（{error}），未能记录证明：{write_error}"
             );
         } else {
-            *unissued = None;
+            *stopped = None;
         }
         return Err(error);
     }
@@ -808,7 +969,7 @@ pub(in crate::daemon) async fn recover_export_fixture(
     drives: &[String],
     sim: &crate::scsi::sim::SimLibrary,
     gate: &ExportDispatch,
-    proof: Option<(Uuid, Uuid)>,
+    proof: Option<StoppedMove<Uuid>>,
 ) {
     let permit = Arc::new(Permission::default());
     assert!(permit.renew(
@@ -822,7 +983,7 @@ pub(in crate::daemon) async fn recover_export_fixture(
         claim.round,
     );
     let mut active = Active::new(claim, None, dev);
-    active.unissued_export = proof;
+    active.stopped_export_move = proof;
     let worker = Worker {
         control: control.clone(),
         drives: drives.to_vec(),
@@ -835,5 +996,5 @@ pub(in crate::daemon) async fn recover_export_fixture(
         .step_shared_export(&mut active, &permit, gate)
         .await
         .unwrap();
-    assert!(active.unissued_export.is_none());
+    assert!(active.stopped_export_move.is_none());
 }

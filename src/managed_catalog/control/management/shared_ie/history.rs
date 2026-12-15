@@ -211,16 +211,16 @@ async fn existing(
     Ok(found)
 }
 
-async fn require_matching_claims(
+async fn matching_claims(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     barcode: &str,
     home: u16,
     map: &ElementAddressMap,
-) -> Result<()> {
+) -> Result<bool> {
     let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
-    if moves::home_at(tr, ns, serial, barcode)
+    let conflicting_home = moves::home_at(tr, ns, serial, barcode)
         .await?
         .is_some_and(|p| p.home_address != Some(home) || &p.map != map)
         || tr
@@ -229,11 +229,8 @@ async fn require_matching_claims(
             .is_some()
             && ManagedCatalog::native_device_home_at(tr, ns, serial, barcode, assignment.as_ref())
                 .await?
-                != Some(home)
-    {
-        return Err(CatalogError::OwnerFenced);
-    }
-    Ok(())
+                != Some(home);
+    Ok(!conflicting_home)
 }
 
 pub(super) async fn require_home(
@@ -242,7 +239,7 @@ pub(super) async fn require_home(
     export: &SharedExport,
 ) -> Result<()> {
     existing(tr, serial, export).await?;
-    require_matching_claims(
+    if !matching_claims(
         tr,
         export.namespace,
         serial,
@@ -250,7 +247,11 @@ pub(super) async fn require_home(
         export.plan.home_address.ok_or(CatalogError::Incomplete)?,
         &export.plan.map,
     )
-    .await
+    .await?
+    {
+        return Err(CatalogError::Invalid("共享出库原 home 归属冲突"));
+    }
+    Ok(())
 }
 
 pub(super) async fn record(tr: &Transaction, serial: &str, export: &SharedExport) -> Result<()> {
@@ -285,7 +286,9 @@ pub(super) async fn record(tr: &Transaction, serial: &str, export: &SharedExport
 async fn release_home(tr: &Transaction, serial: &str, history: &mut MediaHistory) -> Result<()> {
     let ns = history.namespace;
     let barcode = &history.barcode;
-    require_matching_claims(tr, ns, serial, barcode, history.home, &history.map).await?;
+    if !matching_claims(tr, ns, serial, barcode, history.home, &history.map).await? {
+        return Err(CatalogError::OwnerFenced);
+    }
     if read::<String>(tr, &home_key(serial, history.home))
         .await?
         .as_deref()

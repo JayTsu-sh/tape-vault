@@ -266,22 +266,28 @@ async fn exchange(
 #[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，网关和授权服务仅使用本机 Unix socket"]
 fn unix_gateway_requires_peer_identity_and_current_authorization() {
-    run_gateway_scenario(false, false);
+    run_gateway_scenario(false, None);
 }
 
 #[test]
 #[ignore = "单独进程运行，需要全新隔离 FDB_TEST_CLUSTER 和 SimLibrary"]
 fn robot_only_roundtrip_without_controller_extensions() {
-    run_gateway_scenario(true, false);
+    run_gateway_scenario(true, None);
 }
 
 #[test]
 #[ignore = "需要全新隔离 FDB_TEST_CLUSTER 和 SimLibrary"]
 fn pickup_identity_conflict_preserves_the_original_reservation() {
-    run_gateway_scenario(false, true);
+    run_gateway_scenario(false, Some(false));
 }
 
-fn run_gateway_scenario(robot_only: bool, identity_conflict: bool) {
+#[test]
+#[ignore = "需要全新隔离 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn pickup_identity_and_barcode_conflict_preserves_original_reservation() {
+    run_gateway_scenario(false, Some(true));
+}
+
+fn run_gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
     // All paths instantiate the same large debug-build future, even when
     // the scenario returns early. Construct it on the dedicated test thread.
     std::thread::Builder::new()
@@ -296,7 +302,7 @@ fn run_gateway_scenario(robot_only: bool, identity_conflict: bool) {
         .unwrap();
 }
 
-async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
+async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
@@ -337,6 +343,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         management_domain: domain,
     };
     let logical = Uuid::new_v4();
+    let wrong_logical = Uuid::new_v4();
     let expected_serial = serial.clone();
     let expected_other = other_serial.clone();
     let requests = Arc::new(AtomicUsize::new(0));
@@ -577,6 +584,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             assert!(request["scopes"] == json!([{"library_serial":expected_serial}])
                 || request["scopes"] == json!([{"library_serial":expected_other}])
                 || request["scopes"] == json!([{"library_serial":expected_serial,"logical_library":logical}])
+                || (request["action"] == "intake" && request["scopes"] == json!([{"library_serial":expected_serial,"logical_library":wrong_logical}]))
                 || request["scopes"] == json!([{"library_serial":expected_serial,"lock_domain":"physical_station","ie_slots":[101]}]));
             let mode = behavior.load(Ordering::SeqCst);
             let allow = !(mode==QUERY_REVOKED && request["action"]=="query_move") && !(mode==6 && request["scopes"][0]["library_serial"] == expected_other) && mode != 1 && (mode != 3 || request["action"] == "inspect_shared_ie");
@@ -1712,15 +1720,15 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         tokio::time::sleep(Duration::from_millis(30)).await;
     };
     assert_eq!(cartridge.barcode, "T001L8");
-    if identity_conflict {
-        sim.change_removal_identity(Uuid::new_v4());
+    if let Some(changed_label) = identity_conflict {
+        sim.change_removal_event(Uuid::new_v4(), changed_label.then_some("OTHER9L8"));
     }
     sim.set_ie_station_open(false).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let (status, pickup) = send("GET", &pickup_url, Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{pickup}");
-        if identity_conflict && !pickup["result"].is_null() {
+        if identity_conflict.is_some() && !pickup["result"].is_null() {
             assert_eq!(pickup["result"], "pickup_identity_mismatch", "{pickup}");
             let (_, view) = query_gateway(&listener, &serial, domain, &[operator]).await;
             assert_eq!(
@@ -1744,6 +1752,13 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         assert!(Instant::now() < deadline, "{pickup}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // No verified station scope exists for an inconsistent replay.
+    let different = Uuid::new_v4();
+    let (status, hidden) = send("POST", &pickup_path, json!({
+        "request_id":pickup_request["request_id"],"export":different,"handoff_generation":different
+    })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{hidden}");
+    assert_eq!(hidden, json!({"error":"shared_ie_door_conflict"}));
     let (_, replay) = send("POST", &pickup_path, pickup_request).await;
     assert_eq!(replay["result"], "picked_up");
     assert!(
@@ -1916,12 +1931,14 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     };
     let intake_path =
         format!("/libraries/{serial}/admin/tapes/T001L8/intake?management_domain={domain}");
-    let (status, refused) = send(
-        "POST",
-        &intake_path,
-        json!({"request_id":Uuid::new_v4(),"logical_library":Uuid::new_v4(),"deposit_generation":deposit["door_id"]}),
-    )
-    .await;
+    let wrong_target = json!({"request_id":Uuid::new_v4(),"logical_library":wrong_logical,"deposit_generation":deposit["door_id"]});
+    decision.store(1, Ordering::SeqCst);
+    assert_eq!(
+        send("POST", &intake_path, wrong_target.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    decision.store(0, Ordering::SeqCst);
+    let (status, refused) = send("POST", &intake_path, wrong_target).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     let mut intake_request = json!({"request_id":Uuid::new_v4(),"logical_library":logical});
     assert_eq!(
@@ -2227,6 +2244,12 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         if conflict {
             assert_eq!(send("GET", &intake_url, Value::Null).await, original);
         } else {
+            let (_, pending) = send("GET", &out_url, Value::Null).await;
+            assert_eq!(pending["items"][0]["state"], "succeeded");
+            assert_eq!(
+                pending["items"][0]["handoff"], "waiting_resource",
+                "{pending}"
+            );
             let (_, cancelled) = send(
                 "POST",
                 &format!("{base}/cancel?management_domain={domain}"),
@@ -2253,6 +2276,14 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     let path = format!("/libraries/{serial}/admin/tapes/T003L8/return?management_domain={domain}");
     let mut body = json!({"request_id":Uuid::new_v4(),"physical_library":serial,
         "handoff_generation":direct["items"][0]["handoff_generation"]});
+    let mut missing = body.clone();
+    missing["handoff_generation"] = json!(Uuid::new_v4());
+    let (status, invalid) = send("POST", &path, missing).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{invalid}");
+    assert_eq!(
+        invalid,
+        json!({"error":"shared_ie_door_conflict","retryable":false})
+    );
     let cancel_url = |id: &Value| {
         format!(
             "/libraries/{serial}/admin/ie-intakes/{}/cancel?management_domain={domain}",
@@ -2308,11 +2339,11 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     let (status, accepted) = send("POST", &path, body.clone()).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
     assert_eq!(accepted["target"], 1003);
+    let (status, assigned) = send("POST", &cancel_url(&body["request_id"]), json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{assigned}");
     assert_eq!(
-        send("POST", &cancel_url(&body["request_id"]), json!({}))
-            .await
-            .0,
-        StatusCode::CONFLICT
+        assigned,
+        json!({"error":"shared_ie_door_conflict","retryable":false})
     );
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -4585,7 +4616,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     // Manually lose the lock after the batch return. Recover using only
     // the public item receipt, without looking up a single-tape child.
     Box::pin(async {
-        let (gate, _, lock, _) = start_export().await;
+        let (gate, _, lock, original_request) = start_export().await;
         let transport = sim.changer_as(4);
         let mut robot = crate::changer::commands::MediumChanger::new(&transport);
         robot.load_address_map().unwrap();
@@ -4610,6 +4641,12 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             )
             .await
             .unwrap();
+        let original_status = async |state:&str| {
+            let (status,batch)=send("POST","/admin/move-batches",original_request.clone()).await;
+            assert_eq!(status,StatusCode::ACCEPTED,"{batch}");
+            assert_eq!(batch["items"][0]["state"],"succeeded");
+            assert_eq!(batch["items"][0]["handoff"],state,"{batch}");
+        };
         let check_views = async |state: &str| {
             let logical = catalog.logical_library_view(&serial,route,Some("default")).await.unwrap().unwrap();
             let physical = catalog.shared_ie_physical_view(&serial,route,domain).await.unwrap();
@@ -4651,6 +4688,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             .await
             .unwrap()
             .unwrap();
+        original_status("dispatching").await;
         let operation = task.request.request_id;
         let target = task.plan.destination.address;
         let token = device
@@ -4678,11 +4716,13 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
         assert_eq!(row["state"],"outcome_unconfirmed","{view}");
         assert_eq!(row["move_operation"],item["operation"]);
         assert_eq!(row["command"],item["execution"]["command"]);
+        original_status("outcome_unconfirmed").await;
         let reconcile = json!({"request_id":Uuid::new_v4(),"operation":item["operation"],"original_generation":item["handoff_generation"],
             "command":item["execution"]["command"],"evidence_id":domain,"outcome":"inbound_arrived"});
         let (status, settled) = send("POST", &reconciliation_path, reconcile).await;
         assert_eq!(status, StatusCode::OK, "{settled}");
         assert_eq!(send("GET", &url, Value::Null).await.1["state"], "succeeded");
+        original_status("returned").await;
         assert_eq!(
             transport
                 .command_log()
@@ -4721,7 +4761,9 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
             .is_pending()
         );
     }
-    assert_eq!(proof, Some((gate.name(), command)));
+    assert!(proof.as_ref().is_some_and(|p| p.operation == gate.name()
+        && p.phase == command
+        && p.rejection.is_none()));
     let pending = pending_export().await;
     assert!(matches!(
         pending.phase,
@@ -4738,6 +4780,14 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
     let clean = async || {
         let pending = pending_export().await;
         let observed = SharedIeObservation::capture(&device, address, source).unwrap();
+        let sample = crate::daemon::executor::management::capture_arrival(
+            &observed,
+            &serial,
+            &drives,
+            claim.node,
+            claim.round,
+        )
+        .unwrap();
         catalog
             .begin_shared_export_cleanup(
                 route,
@@ -4745,7 +4795,11 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: bool) {
                 &pending,
                 Some(device.ie_lock_state(address, gate.name()).unwrap()),
                 crate::managed_catalog::CleanupReason::NotIssued,
-                Some(&observed),
+                Some(crate::managed_catalog::ExportCleanupEvidence {
+                    observed: &observed,
+                    inventory: &sample.observation,
+                    placements: sample.element_placements.as_ref().map(|p| &p.slots),
+                }),
             )
             .await
     };
@@ -5409,5 +5463,35 @@ async fn native_route(catalog: &ManagedCatalog) -> (String, ActiveLibraryRoute, 
 impl SharedIeGatewayConfig {
     pub(in crate::daemon) fn test_admin(domain: Uuid, operator: Uuid) -> Self {
         Self::local("/tmp/unused-ie-test.sock".into(), domain, operator).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn inbound_conflicts_describe_original_request_retry_policy() {
+    for (failure, code, retryable) in [
+        (CatalogError::PoolBusy, "shared_ie_busy", true),
+        (
+            CatalogError::OwnerFenced,
+            "shared_ie_owner_unverified",
+            true,
+        ),
+        (
+            CatalogError::IdempotencyMismatch,
+            "shared_ie_request_conflict",
+            false,
+        ),
+        (
+            CatalogError::Invalid("internal"),
+            "shared_ie_door_conflict",
+            false,
+        ),
+    ] {
+        let reply = door_error("LIB", Uuid::new_v4(), "request_intake", failure);
+        assert_eq!(reply.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(reply.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"error":code,"retryable":retryable})
+        );
     }
 }

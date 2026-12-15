@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod batches;
+mod station;
+pub(crate) use station::StationTask;
 mod door;
 pub(in crate::managed_catalog::control) use batches::dispatch::shared_export_gate_at;
 pub(crate) use batches::dispatch::{
@@ -40,6 +42,37 @@ pub(crate) use intake::{
 mod layout;
 pub(crate) use layout::SharedIeLayoutIntent;
 pub(in crate::managed_catalog) use layout::discover_at;
+
+// A terminal CHECK CONDITION is evidence about exactly one submitted MOVE.
+// Preserve it after the temporary gate and the source reservation are gone.
+fn record_move_rejection(
+    tr: &Transaction,
+    serial: &str,
+    operation: Uuid,
+    command: Uuid,
+    claim: DeviceClaim,
+    raw: &[u8],
+) -> Result<()> {
+    let (key, asc, ascq) = crate::scsi::sense::SenseInfo::from_bytes(raw)
+        .current_condition()
+        .filter(|(key, _, _)| *key == 5)
+        .ok_or(CatalogError::Incomplete)?;
+    write(
+        tr,
+        &physical_key(serial, 0x1e, command.as_bytes()),
+        &json!({
+            "operation":operation,"command":command,"claim":claim,"phase":"moving",
+            "status":2,"sense_key":key,"asc":asc,"ascq":ascq,"sense":raw
+        }),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ExportCleanupEvidence<'a> {
+    pub(crate) observed: &'a SharedIeObservation<'a>,
+    pub(crate) inventory: &'a Value,
+    pub(crate) placements: Option<&'a BTreeMap<u16, [u8; 24]>>,
+}
 
 const MAX_RECORD_BYTES: usize = 64 * 1024;
 
@@ -586,13 +619,82 @@ fn show_inbound(row: &mut Value, task: &intake::IntakeTask) -> Result<()> {
     row["move_operation"] = json!(task.request.request_id);
     row["state"] = json!(match task.phase {
         IntakePhase::Locking => "dispatching",
-        IntakePhase::Moving { command, .. } => {
+        IntakePhase::Moving { command, .. }
+        | IntakePhase::DeviceRejected { command, .. }
+        | IntakePhase::NotIssued { command, .. } => {
             row["command"] = json!(command);
             "outcome_unconfirmed"
         }
-        IntakePhase::NotIssued { .. } | IntakePhase::Unlocking { .. } => "unlocking",
+        IntakePhase::Unlocking { .. } => "unlocking",
         _ => return Err(CatalogError::Incomplete),
     });
+    Ok(())
+}
+
+struct StationActivity {
+    robot_return: Option<ExportDispatch>,
+    inbound: Option<intake::IntakeTask>,
+    queued: BTreeMap<(u16, Uuid), Uuid>,
+}
+
+impl StationActivity {
+    async fn load(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Self> {
+        Ok(Self {
+            inbound: intake::pending_at(tr, ns, serial).await?,
+            robot_return: batches::dispatch::dispatch_at(tr, ns, serial)
+                .await?
+                .filter(|g| g.returning.is_some()),
+            queued: batches::queued_returns(tr, serial).await?,
+        })
+    }
+}
+
+async fn project_station_activity(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    address: u16,
+    activity: &StationActivity,
+    case: Option<Uuid>,
+    row: &mut Value,
+) -> Result<()> {
+    let generation = row
+        .get("handoff_generation")
+        .unwrap_or(&row["generation"])
+        .clone();
+    if case.is_some() {
+        row["state"] = json!("needs_reconciliation");
+    } else if let Some(task) = activity
+        .inbound
+        .as_ref()
+        .filter(|t| t.plan.source.address == address && generation == json!(t.deposit))
+    {
+        show_inbound(row, task)?;
+    } else if let Some(gate) = activity.robot_return.as_ref().filter(|g| {
+        g.binding.plan.destination.address == address && json!(g.returning) == generation
+    }) {
+        row["move_operation"] = json!(gate.name());
+        row["state"] = json!(if gate.phase == DispatchPhase::Locking {
+            "dispatching"
+        } else {
+            "outcome_unconfirmed"
+        });
+    } else if !matches!(
+        row["state"].as_str(),
+        Some("awaiting_pickup" | "at_ie" | "pending_claim")
+    ) {
+        return Ok(());
+    } else if let Some(wait) = intake::waiting::snapshot(tr, ns, serial, address).await?
+        && generation == json!(wait.generation)
+    {
+        row["state"] = json!("waiting_resource");
+        row["move_operation"] = json!(wait.request.request_id);
+    } else if let Some(id) = generation.as_str().and_then(|s| Uuid::parse_str(s).ok())
+        && let Some(operation) = activity.queued.get(&(address, id))
+    {
+        row["state"] = json!("waiting_resource");
+        row["move_operation"] = json!(operation);
+    }
     Ok(())
 }
 
@@ -607,7 +709,8 @@ pub(in crate::managed_catalog) async fn logical_ie_status_at(
         return Ok(None);
     };
     let gate = shared_export_gate_at(tr, ns, serial).await?;
-    let inbound = intake::pending_at(tr, ns, serial).await?;
+    let activity = StationActivity::load(tr, ns, serial).await?;
+    let inbound = &activity.inbound;
     let mut slots = Vec::new();
     for address in layout.slots {
         let mut value = json!({"address":address,"state":"unverified"});
@@ -620,13 +723,17 @@ pub(in crate::managed_catalog) async fn logical_ie_status_at(
                 let state = reservation_state(&record, layout.robot_only, gate.as_ref());
                 value["state"] = json!(state);
                 pickup_since = record.awaiting_pickup_since_millis;
-                if state == "awaiting_pickup"
-                    && let Some(wait) = intake::waiting::snapshot(tr, ns, serial, address).await?
-                    && wait.generation == record.binding.operation
-                {
-                    value["state"] = json!("waiting_resource");
-                    value["move_operation"] = json!(wait.request.request_id);
-                }
+                value["handoff_generation"] = json!(record.binding.operation);
+                project_station_activity(
+                    tr,
+                    ns,
+                    serial,
+                    address,
+                    &activity,
+                    door::quarantine_case_at(tr, serial, address).await?,
+                    &mut value,
+                )
+                .await?;
             }
         } else if inventory["status"] == "current"
             && let Some(volumes) = inventory["observation"]["volumes"].as_array()
@@ -1136,7 +1243,8 @@ impl ManagedCatalog {
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
         let layout = layout_at(&tr, serial).await?;
         let gate = shared_export_gate_at(&tr, ns, serial).await?;
-        let inbound = intake::pending_at(&tr, ns, serial).await?;
+        let activity = StationActivity::load(&tr, ns, serial).await?;
+        let inbound = &activity.inbound;
         let mut slots = Vec::new();
         if let Some(layout) = &layout {
             for &address in &layout.slots {
@@ -1203,23 +1311,8 @@ impl ManagedCatalog {
                 }
                 let case = door::quarantine_case_at(&tr, serial, address).await?;
                 if let Some(row) = reservation.as_mut() {
-                    let generation = row
-                        .get("handoff_generation")
-                        .unwrap_or(&row["generation"])
-                        .clone();
-                    if case.is_some() {
-                        row["state"] = json!("needs_reconciliation");
-                    } else if let Some(task) = inbound.as_ref().filter(|t| {
-                        t.plan.source.address == address && generation == json!(t.deposit)
-                    }) {
-                        show_inbound(row, task)?;
-                    } else if let Some(wait) =
-                        intake::waiting::snapshot(&tr, ns, serial, address).await?
-                        && generation == json!(wait.generation)
-                    {
-                        row["state"] = json!("waiting_resource");
-                        row["move_operation"] = json!(wait.request.request_id);
-                    }
+                    project_station_activity(&tr, ns, serial, address, &activity, case, row)
+                        .await?;
                     show_pickup_time(row, pickup_since);
                 }
                 slots.push(json!({"address":address,"shared":true,"reservation":reservation,"case_id":case}));

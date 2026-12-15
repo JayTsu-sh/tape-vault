@@ -121,7 +121,24 @@ ltfsctl -e unix:/run/tape-rs/ie.sock -l SERIAL library shared-ie
 
 CLI 的 `--management-domain UUID` 选择认证批次接口，`-e` 使用部署的认证网关。用 `tape move BARCODE -l LIBRARY -L ieslot --request FILE` 准备并保存原回执，加入 `--async` 可在持久受理后返回。带原请求文件的重试沿用原批次。查询和取消分别使用 `task show BATCH_ID` 和 `task cancel BATCH_ID`，可附 `--item ITEM_ID`。Rust SDK 使用 `FdbClient` 的同名批次方法和 `PreparedMoveBatch` 保存原准备回执。
 
+**回执核对。** 批次提交和每次同步查询都要按原准备文件核对请求号、批次号、全部项目号、顺序和条码。汇总必须与逐项状态相符。单盘收回按原操作号、物理库、逻辑库、条码及交接代次核对，入向回执的 `deposit_generation` 对应请求的 `handoff_generation`。仅指定物理库时，首份有效回执按原交接解析逻辑库。之后轮询必须保持同一逻辑库，包括未分库时的空值。无法核验时保留请求文件并返回非零。同步成功要求原项全部成功。
+
+出库项成功后 `state` 保持 `succeeded`。同槽同代次收回期间，`handoff` 随库存显示 `waiting_resource`、`dispatching`、`outcome_unconfirmed` 或 `unlocking`。隔离优先显示 `needs_reconciliation`。原交接结束后不追踪同槽下一盘。单项历史归属或 home 冲突以 `home_conflict` 拒绝，继续检查后续可派发项。
+
 ## 现场门周期与入库
+
+`intake`、`pickup`、`deposit`、`inspect-remove` 不支持池断言。显式传入 `--pool` 或 `-p` 时，CLI 在发现管理域、创建请求文件及联网前报错。
+
+| HTTP 409 的 error | retryable | 客户端处理 |
+| --- | --- | --- |
+| `shared_ie_busy` | true | 等待容量或资源恢复，沿用原请求退避 |
+| `shared_ie_owner_unverified` | true | 暂停发令，待执行权恢复后查原请求 |
+| `shared_ie_request_conflict` | false | 检查原请求号和参数 |
+| `shared_ie_door_conflict`、`intake_library_mismatch` | false | 核对参数、目标库与业务前提 |
+
+以上分类只在核权后返回。站门预检或状态查询未能确定授权范围时，业务冲突统一返回 `shared_ie_door_conflict`，不附带重试标志。原交接不存在或条码不符、已分配目标后请求取消都属于不可重试的业务冲突。
+
+`retryable` 只表示可以重查或重试原请求，不授予新的设备执行权。设备明确拒绝 MOVE 并经原位核查后，拒绝原因是 `device_rejected`。它与没有进入传输层的 `move_not_issued` 分开记录。
 
 - `POST /libraries/{serial}/admin/ie-pickups` 接收 `request_id`、`export` 和 `handoff_generation`。出库回执提供原交接代次。
 - `POST /libraries/{serial}/admin/ie-deposits` 接收 `request_id`。关门后，以本次放入代次发布待认领介质。
@@ -174,7 +191,7 @@ CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape inta
 
 完整关门日志按目标槽的事件先后顺序核对。其他槽同时变化或报告异常时，保留各自隔离。正常开门请求若在发许可前发现异常样本，返回 `door_preconditions_not_met` 并释放本次占用，原案件可继续申请受控取空。
 
-普通取带已核实取出原实物、但因其他槽的异常进入隔离时，原门回执为 `removed_pending_verification`。直接使用原 pickup 的 `door_id` 作为 `removal_id`。实物 UUID 冲突时返回 `pickup_identity_mismatch`，不能凭空槽释放原交接。缺少取出 UUID 或空槽代次时也保留原预约并转待核对。放入或换带的事件 UUID 与关门盘点不符时隔离目标槽，禁止认领。核对更换时再次检查同一在位代次的 UUID，证据冲突时不结清。
+普通取带已核实取出原实物、但因其他槽的异常进入隔离时，原门回执为 `removed_pending_verification`。直接使用原 pickup 的 `door_id` 作为 `removal_id`。实物 UUID 冲突时，即使事件条码也不同，仍保存冲突 UUID 并返回 `pickup_identity_mismatch`，不能凭空槽释放原交接。缺少取出 UUID 或空槽代次时也保留原预约并转待核对。完整取出事件可与空槽代次分开保存。若控制器保留了该周期关门时的空槽代次，恢复的完整盘点须与其相同，才能沿用原案件和原门周期人工结清。仅有后来盘点的空槽不能补证。放入或换带的事件 UUID 与关门盘点不符时隔离目标槽，禁止认领。核对更换时再次检查同一在位代次的 UUID，证据冲突时不结清。
 
 普通取带或对已隔离的交接、放入执行受控取空时，若同槽先取出原实物再放入另一实物，只有完整的两条事件、不同的实物 UUID 和最终在位证据吻合，才记录 `replacement_pending_verification`。使用相同的核对接口和发生更换的原门周期 `door_id`。当前机械手确认新条码和代次后，原交接或原放入结束和新放入登记在同一事务完成。响应为 `picked_up_and_deposited`，返回 `barcode`、`deposit_generation`，同码异物另返回 `deposit_case_id` 并保留隔离。该流程不授予新带入库权限。
 
@@ -194,6 +211,7 @@ CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape inta
 
 正文包括新 `request_id`、一次性 `evidence_id`、`barcode`、`media_identity`、解除争议时返回的 `expected_revision`（取 `confirm` 回执的 `revision`）、`original_generation`、`command` 和 `outcome`。从物理库槽位的 `reservation.move_operation` 和 `reservation.command` 取得原操作和命令，收回时原操作与交接代次不同。
 
+- `export_device_rejected` 仅用于原命令已有设备拒绝证明、争议核验后需要更新身份修订的情形。更新后仍要核实原位、预约和站锁才能结清。
 - `export_not_issued` 要求 FDB 已保存原执行者的未发令证明。未知结果不能按未发令处理。
 - `export_arrived` 要求独立证据确认实物到达原目标，进入只核对到位的阶段，原命令不得再次发出。
 

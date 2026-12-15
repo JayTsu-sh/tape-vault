@@ -230,7 +230,7 @@ pub(super) struct Quarantine {
 #[serde(deny_unknown_fields)]
 struct RemovalProof {
     media_identity: Uuid,
-    placement: [u8; 24],
+    placement: Option<[u8; 24]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     replacement: Option<Deposit>,
 }
@@ -239,7 +239,7 @@ impl Quarantine {
     fn empty_generation(&self) -> Option<[u8; 24]> {
         self.removal_proof
             .as_ref()
-            .map(|p| p.placement)
+            .and_then(|p| p.placement)
             .or(self.inspected_empty)
     }
 }
@@ -612,7 +612,6 @@ pub(super) async fn isolate_cycle(
             && (task.request.case == Some(case) || pickup)
             && let Some(change) = first
             && !change.inserted
-            && (task.inspect_anomaly || task.barcode.as_deref() == Some(change.barcode.as_str()))
         {
             let expected = export
                 .as_ref()
@@ -624,7 +623,18 @@ pub(super) async fn isolate_cycle(
             {
                 task.conflicting_removal_identity = Some(actual);
                 result = "pickup_identity_mismatch";
-            } else if let Some((placement, current, observed)) = target {
+            } else if task.inspect_anomaly
+                || task.barcode.as_deref() == Some(change.barcode.as_str())
+            {
+                // A complete event retains its identity even without a generation.
+                // Later inventory must match the original close or event token.
+                let (placement, current, observed) =
+                    match (cycle.empty_generations.get(&address), target) {
+                        (Some(token), _) => (Some(*token), None, None),
+                        (None, Some((token, Some(label), id))) => (Some(token), Some(label), id),
+                        (None, Some((_, None, id))) => (None, None, id),
+                        (None, None) => (None, None, None),
+                    };
                 match (changes.next(), current) {
                     (None, None)
                         if observed.is_none()
@@ -634,7 +644,7 @@ pub(super) async fn isolate_cycle(
                                 })) =>
                     {
                         record.removal = Some(task.request.request_id);
-                        record.inspected_empty = Some(placement);
+                        record.inspected_empty = placement;
                         record.removal_proof =
                             change.media_identity.map(|media_identity| RemovalProof {
                                 media_identity,
@@ -645,6 +655,7 @@ pub(super) async fn isolate_cycle(
                     }
                     (Some(insert), Some(label))
                         if insert.inserted
+                            && let Some(placement) = placement
                             && changes.next().is_none()
                             && insert.barcode == label
                             && !conflicts.contains(&address)
@@ -658,7 +669,7 @@ pub(super) async fn isolate_cycle(
                         record.removal = Some(task.request.request_id);
                         record.removal_proof = Some(RemovalProof {
                             media_identity: removed,
-                            placement,
+                            placement: Some(placement),
                             replacement: Some(Deposit {
                                 generation: task.request.request_id,
                                 layout: task.layout,
@@ -1004,6 +1015,10 @@ impl ManagedCatalog {
                         let identity = current
                             .and_then(|row| row["media_identity"].as_str()?.parse::<Uuid>().ok())
                             .filter(|id| !id.is_nil());
+                        let placement = placement.filter(|token| match current {
+                            Some(_) => !cycle.empty_generations.contains_key(&task.target),
+                            None => cycle.empty_generations.get(&task.target) == Some(token),
+                        });
                         let target = placement.map(|p| {
                             (p, current.and_then(|row| row["barcode"].as_str()), identity)
                         });
@@ -1298,7 +1313,7 @@ impl ManagedCatalog {
                         }
                         let generation = proof
                             .as_ref()
-                            .map(|p| p.placement)
+                            .and_then(|p| p.placement)
                             .or(quarantine.inspected_empty)
                             .ok_or(CatalogError::Invalid("原门周期没有空槽代次证明"))?;
                         if library_observations::current_ie_generation_at(

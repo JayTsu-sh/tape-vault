@@ -18,6 +18,7 @@ pub mod management;
 mod notifications;
 pub use management::PreparedManagementRequest;
 mod move_batches;
+pub(crate) use move_batches::move_batch_status;
 pub use move_batches::{MoveBatchRequest, PreparedMoveBatch};
 mod nodes;
 mod receipts;

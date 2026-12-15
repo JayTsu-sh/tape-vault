@@ -678,9 +678,11 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
     library.set_ie_station_open(true).unwrap();
     let tape = library.remove_from_ie(0).unwrap();
     library.set_ie_station_open(false).unwrap();
+    let empty = device.ie_slot_generation(IE_START).unwrap();
     let cycle = crate::scsi::transport::IeDoorCycle {
         operation: issued.request.request_id,
         open: false,
+        empty_generations: BTreeMap::from([(IE_START, empty)]),
         evidence_complete: true,
         changes: vec![crate::scsi::transport::IeDoorChange {
             address: IE_START,
@@ -689,7 +691,6 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
             media_identity: Some(identity),
         }],
     };
-    let empty = device.ie_slot_generation(IE_START).unwrap();
     // All variants start from the very same issued pickup and are rolled
     // back. Only the exact, complete event sequence is committed below.
     for fault in [
@@ -699,12 +700,15 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
         "multiple",
         "missing_identity",
         "missing_generation",
+        "missing_cycle_generation",
+        "changed_generation",
     ] {
         let mut changed = cycle.clone();
         let mut task = issued.clone();
         match fault {
             "missing_identity" => changed.changes[0].media_identity = None,
-            "missing_generation" => (),
+            "missing_generation" | "changed_generation" => (),
+            "missing_cycle_generation" => changed.empty_generations.clear(),
             "identity" => changed.changes[0].media_identity = Some(Uuid::new_v4()),
             "barcode" => changed.changes[0].barcode = "OTHER1L8".into(),
             "incomplete" => changed.evidence_complete = false,
@@ -716,16 +720,25 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
             &mut task,
             &changed,
             &[IE_START + 1],
-            (fault != "missing_generation").then_some((empty, None, None)),
+            (fault != "missing_generation").then_some((
+                if fault == "changed_generation" {
+                    [0xff; 24]
+                } else {
+                    empty
+                },
+                None,
+                None,
+            )),
         )
         .await
         .unwrap();
         assert_eq!(
             result,
-            if fault == "identity" {
-                "pickup_identity_mismatch"
-            } else {
-                "door_inventory_conflict"
+            match fault {
+                "identity" => "pickup_identity_mismatch",
+                "missing_generation" | "changed_generation" | "missing_cycle_generation" =>
+                    "removed_pending_verification",
+                _ => "door_inventory_conflict",
             }
         );
         let saved = json!(
@@ -734,7 +747,16 @@ async fn physical_slot_keeps_original_reservation_across_conflict_and_lost_conti
                 .unwrap()
                 .unwrap()
         );
-        assert!(saved["removal"].is_null());
+        if result == "removed_pending_verification" {
+            assert_eq!(saved["removal"], json!(task.request.request_id));
+            assert_eq!(saved["removal_proof"]["media_identity"], json!(identity));
+            assert_eq!(
+                saved["removal_proof"]["placement"],
+                json!((fault != "missing_cycle_generation").then_some(empty))
+            );
+        } else {
+            assert!(saved["removal"].is_null());
+        }
         require_reservation(&tr, &serial, &first).await.unwrap();
     }
     catalog
@@ -1322,6 +1344,7 @@ async fn automatic_ie_discovery_is_atomic_and_skips_ineligible_deposit_slots() {
         operation: task.request.request_id,
         open: false,
         changes: vec![],
+        empty_generations: Default::default(),
         evidence_complete: false,
     };
     catalog
@@ -1393,6 +1416,7 @@ async fn automatic_ie_discovery_is_atomic_and_skips_ineligible_deposit_slots() {
                 media_identity: Some(media),
             },
         ],
+        empty_generations: BTreeMap::from([(task.target, [3; 24])]),
         evidence_complete: true,
     };
     catalog
@@ -1481,6 +1505,7 @@ async fn automatic_ie_discovery_is_atomic_and_skips_ineligible_deposit_slots() {
         operation: current.request.request_id,
         open: false,
         changes: vec![],
+        empty_generations: BTreeMap::from([(current.target, [4; 24])]),
         evidence_complete: true,
     };
     fresh["observed_at"] = json!(crate::ltfs::label::ltfs_time_now());
@@ -1710,6 +1735,28 @@ impl ManagedCatalog {
         tr.commit().await.unwrap();
     }
 
+    pub(crate) async fn conflict_export_home_fixture(
+        &self,
+        serial: &str,
+        address: u16,
+        native: Option<Uuid>,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        if let Some(ns) = native {
+            let label = "NEXT01L8";
+            let home = json!({"version":1,"namespace":ns,"library":serial,"barcode":label,"pool":null,
+                "volume":null,"home":address-1,"epoch":1,"operation":Uuid::new_v4(),"fingerprint":"0".repeat(64)});
+            write(&tr, &native_device::home_key(ns, serial, label), &home).unwrap();
+        } else {
+            write(
+                &tr,
+                &physical_key(serial, b'K', &address.to_be_bytes()),
+                &"OTHER1L8",
+            )
+            .unwrap();
+        }
+        tr.commit().await.unwrap();
+    }
     pub(crate) async fn two_slot_pickup_fixture(
         &self,
         sim: &SimLibrary,

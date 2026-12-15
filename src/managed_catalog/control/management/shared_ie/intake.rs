@@ -27,6 +27,7 @@ pub(crate) struct IntakeRequest {
 pub(crate) enum IntakePhase {
     Locking,
     Moving { command: Uuid, lock: [u8; 24] },
+    DeviceRejected { command: Uuid, lock: [u8; 24] },
     NotIssued { command: Uuid, lock: [u8; 24] },
     Unlocking { lock: [u8; 24], arrived: bool },
     Succeeded,
@@ -201,6 +202,7 @@ pub(super) async fn pending_at(
         task.phase,
         IntakePhase::Locking
             | IntakePhase::Moving { .. }
+            | IntakePhase::DeviceRejected { .. }
             | IntakePhase::NotIssued { .. }
             | IntakePhase::Unlocking { .. }
     ) || task_at(tr, ns, serial, task.request.request_id)
@@ -604,10 +606,11 @@ impl ManagedCatalog {
         {
             let original = read_export(&tr, serial, export)
                 .await?
-                .filter(|record| {
-                    record.binding.namespace == ns && record.binding.plan.barcode == barcode
-                })
-                .ok_or(CatalogError::OwnerFenced)?;
+                .filter(|record| record.binding.plan.barcode == barcode)
+                .ok_or(CatalogError::Invalid("共享收回的原交接不存在或条码不符"))?;
+            if original.binding.namespace != ns {
+                return Err(CatalogError::OwnerFenced);
+            }
             resolved = request.clone();
             if let Some(logical) = original.binding.logical_library {
                 resolved.logical_library = Some(logical);
@@ -963,13 +966,36 @@ impl ManagedCatalog {
                                     reason
                                 };
                                 match state {
-                                    IeLockState::Available => IntakePhase::Refused,
+                                    IeLockState::Available => {
+                                        station::require_no_acquisition(
+                                            &tr,
+                                            serial,
+                                            task.request.request_id,
+                                        )
+                                        .await?;
+                                        IntakePhase::Refused
+                                    }
                                     IeLockState::Locked(lock) => IntakePhase::Unlocking {
                                         lock,
                                         arrived: false,
                                     },
                                     _ => return Err(CatalogError::Incomplete),
                                 }
+                            }
+                            (
+                                IntakePhase::Moving { command, lock },
+                                IntakeProof::DeviceRejected(raw),
+                            ) if task.started_by(claim) => {
+                                record_move_rejection(
+                                    &tr,
+                                    serial,
+                                    task.request.request_id,
+                                    command,
+                                    claim,
+                                    raw,
+                                )?;
+                                next.refusal = Some(CleanupReason::DeviceRejected);
+                                IntakePhase::DeviceRejected { command, lock }
                             }
                             (IntakePhase::Moving { command, lock }, IntakeProof::NotIssued)
                                 if task.started_by(claim) =>
@@ -978,6 +1004,7 @@ impl ManagedCatalog {
                             }
                             (
                                 IntakePhase::Moving { lock, .. }
+                                | IntakePhase::DeviceRejected { lock, .. }
                                 | IntakePhase::NotIssued { lock, .. },
                                 IntakeProof::Position {
                                     observed,
@@ -1059,6 +1086,7 @@ impl ManagedCatalog {
 #[derive(Clone, Copy)]
 pub(crate) enum IntakeProof<'a> {
     Abandon(IeLockState, Option<CleanupReason>),
+    DeviceRejected(&'a [u8]),
     NotIssued,
     Position {
         observed: &'a SharedIeObservation<'a>,

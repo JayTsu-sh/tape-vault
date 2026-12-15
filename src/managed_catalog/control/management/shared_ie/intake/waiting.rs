@@ -114,12 +114,51 @@ pub(in super::super) async fn require_free(
     Ok(())
 }
 
-pub(in super::super) fn finish(
+pub(in super::super) async fn finish(
     tr: &Transaction,
     wait: &mut Waiting,
     phase: ClaimPhase,
 ) -> Result<()> {
     let serial = wait.scope.library_serial.clone();
+    if matches!(phase, ClaimPhase::Expired | ClaimPhase::Cancelled) {
+        // A waiter only owns its index. Never quarantine a newer occupant.
+        let ns = wait.namespace;
+        let source = wait.source;
+        let export = export_at_address(tr, &serial, source).await?;
+        let deposit = door::deposit_at(tr, &serial, source).await?;
+        let layout = layout_at(tr, &serial).await?.map(|l| l.generation);
+        let intact = layout
+            .is_some_and(|layout| wait.matches_handoff(layout, export.as_ref(), deposit.as_ref()))
+            && !wait.identity.is_nil()
+            && library_observations::current_ie_generation_at(
+                tr,
+                ns,
+                &serial,
+                source,
+                Some(&wait.barcode),
+            )
+            .await?
+                == Some(wait.placement)
+            && library_observations::current_ie_inventory_at(tr, ns, &serial)
+                .await?
+                .is_some_and(|inventory| inventory.ie_media.get(&source) == Some(&wait.identity));
+        if !intact {
+            if let Some(deposit) = deposit.filter(|d| {
+                d.generation == wait.generation
+                    && wait.request.deposit_generation == Some(d.generation)
+            }) {
+                door::isolate(tr, &serial, source, deposit.layout).await?;
+                door::quarantine_deposit_at(tr, &serial, source, wait.generation).await?;
+            } else if let Some(record) = export.filter(|e| {
+                e.binding.operation == wait.generation
+                    && wait.request.handoff_generation == Some(wait.generation)
+                    && matches!(e.phase, SharedExportPhase::AwaitingPickup { .. })
+            }) {
+                let case = door::isolate(tr, &serial, source, record.binding.layout).await?;
+                door::isolate_door_export(tr, &serial, source, case, true, record).await?;
+            }
+        }
+    }
     wait.phase = phase;
     tr.clear(&index(&serial, wait.source));
     write(tr, &key(&serial, wait.request.request_id), wait)
@@ -275,8 +314,9 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         admission: &Admission,
     ) -> Result<Value> {
+        let not_waiting = || CatalogError::Invalid("入库已不在等槽阶段，无法取消");
         let Admission::Claim(wait) = admission else {
-            return Err(CatalogError::PoolBusy);
+            return Err(not_waiting());
         };
         let serial = &wait.scope.library_serial;
         self.db
@@ -287,7 +327,7 @@ impl ManagedCatalog {
                         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
                         let mut saved = current(&tr, ns, serial, wait.request.request_id)
                             .await?
-                            .ok_or(CatalogError::PoolBusy)?;
+                            .ok_or_else(not_waiting)?;
                         if saved.principal != wait.principal
                             || saved.domain != wait.domain
                             || saved.request != wait.request
@@ -296,7 +336,7 @@ impl ManagedCatalog {
                         }
                         if saved.phase == ClaimPhase::WaitingResource {
                             handoff::drive::require_admitting(&tr, ns, serial).await?;
-                            finish(&tr, &mut saved, ClaimPhase::Cancelled)?;
+                            finish(&tr, &mut saved, ClaimPhase::Cancelled).await?;
                         }
                         Ok(Admission::Claim(Box::new(saved)).receipt())
                     }
@@ -336,7 +376,7 @@ impl ManagedCatalog {
                             let k = index(serial, wait.source);
                             require_management_domain(&tr, wait.domain).await?;
                             if chrono::Utc::now().timestamp() >= wait.deadline {
-                                finish(&tr, &mut wait, ClaimPhase::Expired)?;
+                                finish(&tr, &mut wait, ClaimPhase::Expired).await?;
                                 continue;
                             }
                             let task = match candidate(
@@ -381,7 +421,7 @@ impl ManagedCatalog {
                                     return Err(err);
                                 }
                                 _ => {
-                                    finish(&tr, &mut wait, ClaimPhase::ClaimEnded)?;
+                                    finish(&tr, &mut wait, ClaimPhase::ClaimEnded).await?;
                                     continue;
                                 }
                             };
@@ -446,7 +486,7 @@ pub(in super::super) async fn end_on_handoff(
         if wait.generation != generation {
             return Err(CatalogError::OwnerFenced);
         }
-        finish(tr, &mut wait, ClaimPhase::ClaimEnded)?;
+        finish(tr, &mut wait, ClaimPhase::ClaimEnded).await?;
     }
     Ok(())
 }
@@ -734,6 +774,24 @@ async fn mismatched_claim_ends_and_next_inbound_stays_visible_until_unlock() {
         .record_changer_inventory_sample(&serial, route, claim, &sample(), Some(&placements))
         .await
         .unwrap();
+    for phase in [ClaimPhase::Cancelled, ClaimPhase::Expired] {
+        for missing in [false, true] {
+            let tr = catalog.db.create_trx().unwrap();
+            let source = map.ie_start + 1;
+            let mut wait = snapshot(&tr, ns, &serial, source).await.unwrap().unwrap();
+            if missing {
+                library_observations::invalidate_element_placements(&tr, ns, &serial);
+            }
+            finish(&tr, &mut wait, phase).await.unwrap();
+            require_free(&tr, &serial, source).await.unwrap();
+            let original = door::deposit_at(&tr, &serial, source)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(original.generation, wait.generation);
+            assert_eq!(original.quarantined, missing);
+        }
+    }
     let tr = catalog.db.create_trx().unwrap();
     library_observations::invalidate_element_placements(&tr, ns, &serial);
     tr.commit().await.unwrap();

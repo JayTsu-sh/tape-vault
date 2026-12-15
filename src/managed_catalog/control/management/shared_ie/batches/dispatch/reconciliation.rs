@@ -12,7 +12,7 @@ enum Outcome {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExportPickupReconciliation {
-    request_id: Uuid,
+    pub(crate) request_id: Uuid,
     address: u16,
     original_generation: Uuid,
     command: Uuid,
@@ -260,16 +260,19 @@ impl ManagedCatalog {
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
 enum ExportPosition {
-    ExportArrived,
-    ExportNotIssued,
+    #[serde(rename = "export_arrived")]
+    Arrived,
+    #[serde(rename = "export_not_issued")]
+    NotIssued,
+    #[serde(rename = "export_device_rejected")]
+    DeviceRejected,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExportPositionReview {
-    request_id: Uuid,
+    pub(crate) request_id: Uuid,
     evidence_id: Uuid,
     original_generation: Uuid,
     command: Uuid,
@@ -338,13 +341,14 @@ impl ManagedCatalog {
                             (
                                 DispatchPhase::Moving { command }
                                 | DispatchPhase::VerifiedArrival { command },
-                                ExportPosition::ExportArrived,
+                                ExportPosition::Arrived,
                             ) if command == input.command => {
                                 DispatchPhase::VerifiedArrival { command }
                             }
-                            (
-                                DispatchPhase::NotIssued { command },
-                                ExportPosition::ExportNotIssued,
+                            (DispatchPhase::NotIssued { command }, ExportPosition::NotIssued)
+                            | (
+                                DispatchPhase::DeviceRejected { command },
+                                ExportPosition::DeviceRejected,
                             ) if command == input.command => gate.phase,
                             _ => return Err(CatalogError::OwnerFenced),
                         };

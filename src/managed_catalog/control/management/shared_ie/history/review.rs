@@ -14,7 +14,7 @@ enum Action {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HistoryReview {
-    request_id: Uuid,
+    pub(crate) request_id: Uuid,
     evidence_id: Uuid,
     media_identity: Uuid,
     barcode: String,

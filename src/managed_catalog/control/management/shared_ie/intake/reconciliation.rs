@@ -11,7 +11,7 @@ enum Outcome {
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InboundReconciliation {
-    request_id: Uuid,
+    pub(crate) request_id: Uuid,
     operation: Uuid,
     original_generation: Uuid,
     command: Uuid,
@@ -87,7 +87,8 @@ async fn evidence_at(
         .ok_or(CatalogError::Incomplete)?;
     let (command, lock) = match task.phase {
         IntakePhase::Moving { command, lock } => (command, lock),
-        IntakePhase::NotIssued { command, lock }
+        IntakePhase::DeviceRejected { command, lock }
+        | IntakePhase::NotIssued { command, lock }
             if input.outcome == Outcome::InboundNotExecuted =>
         {
             (command, lock)

@@ -71,11 +71,12 @@ pub(crate) use control::management::moves::{
     ChangerMove, LegacyMoveReconciliation, UnloadAdmission, UnloadHold,
 };
 pub(crate) use control::management::shared_ie::{
-    CleanupReason, DispatchPhase, DoorDecision, DoorPhase, DoorRequest, DoorScope, ExportDispatch,
-    ExportPickupPreview, ExportPickupReconciliation, ExportPositionReview, ExportWork,
-    HistoryReview, InboundPreview, InboundReconciliation, IntakePhase, IntakeProof, IntakeRequest,
-    MoveBatchScope, PrepareIntake, PrepareMoveBatch, QueuedMove, RemovalReconciliation,
-    RestorePickupReconciliation, SharedIeHandoffRequest, SharedIeLayoutIntent, SharedIeObservation,
+    CleanupReason, DispatchPhase, DoorDecision, DoorPhase, DoorRequest, DoorScope,
+    ExportCleanupEvidence, ExportDispatch, ExportPickupPreview, ExportPickupReconciliation,
+    ExportPositionReview, ExportWork, HistoryReview, InboundPreview, InboundReconciliation,
+    IntakePhase, IntakeProof, IntakeRequest, MoveBatchScope, PrepareIntake, PrepareMoveBatch,
+    QueuedMove, RemovalReconciliation, RestorePickupReconciliation, SharedIeHandoffRequest,
+    SharedIeLayoutIntent, SharedIeObservation, StationTask,
 };
 pub(crate) use drive_ownership::recall::{
     DriveRecall, RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan, RecallRequest,

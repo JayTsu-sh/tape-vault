@@ -693,7 +693,7 @@ async fn review_history(
         .await
     {
         Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
-        Err(failure) => door_error(failure),
+        Err(failure) => door_error(&serial, input.request_id, "review_history", failure),
     }
 }
 
@@ -740,7 +740,7 @@ async fn prepare_handoff_manifest(
         .await
     {
         Ok(receipt) => super::json_reply(StatusCode::ACCEPTED, receipt),
-        Err(failure) => door_error(failure),
+        Err(failure) => door_error(&serial, input.release, "prepare_handoff", failure),
     }
 }
 
@@ -805,7 +805,7 @@ async fn restore_pickup(
         .await
     {
         Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
-        Err(failure) => door_error(failure),
+        Err(failure) => door_error(&serial, input.request_id, "restore_pickup", failure),
     }
 }
 
@@ -854,7 +854,7 @@ async fn reconcile_legacy_export(
         .await
     {
         Ok(evidence) => evidence,
-        Err(failure) => return door_error(failure),
+        Err(failure) => return door_error(&serial, operation, "preview_legacy", failure),
     };
     if let Err((status, code)) = authorize_scopes(
         &ctx.config,
@@ -872,7 +872,7 @@ async fn reconcile_legacy_export(
         .await
     {
         Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
-        Err(failure) => door_error(failure),
+        Err(failure) => door_error(&serial, operation, "settle_legacy", failure),
     }
 }
 
@@ -932,7 +932,9 @@ async fn reconcile_removal(
                     return super::json_reply(StatusCode::OK, receipt);
                 }
                 Ok(InboundPreview::Pending(evidence)) => evidence,
-                Err(failure) => return door_error(failure),
+                Err(failure) => {
+                    return door_error(&serial, input.request_id, "preview_inbound", failure);
+                }
             };
             if let Err((status, code)) =
                 authorize_scopes(&ctx.config, principal, "attest_ie_inbound", &[&*evidence]).await
@@ -945,7 +947,7 @@ async fn reconcile_removal(
                 .await
             {
                 Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
-                Err(failure) => door_error(failure),
+                Err(failure) => door_error(&serial, input.request_id, "settle_inbound", failure),
             };
         }
         Reconciliation::VerifyExport(input) => {
@@ -961,7 +963,7 @@ async fn reconcile_removal(
                 .await
             {
                 Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
-                Err(failure) => door_error(failure),
+                Err(failure) => door_error(&serial, input.request_id, "verify_export", failure),
             };
         }
         Reconciliation::UnconfirmedExport(input) => {
@@ -974,7 +976,9 @@ async fn reconcile_removal(
                     return super::json_reply(StatusCode::OK, receipt);
                 }
                 Ok(ExportPickupPreview::Pending(evidence)) => evidence,
-                Err(failure) => return door_error(failure),
+                Err(failure) => {
+                    return door_error(&serial, input.request_id, "preview_pickup", failure);
+                }
             };
             if let Err((status, code)) = authorize_scopes(
                 &ctx.config,
@@ -992,7 +996,7 @@ async fn reconcile_removal(
                 .await
             {
                 Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
-                Err(failure) => door_error(failure),
+                Err(failure) => door_error(&serial, input.request_id, "settle_pickup", failure),
             };
         }
     };
@@ -1008,7 +1012,7 @@ async fn reconcile_removal(
         .await
     {
         Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
-        Err(failure) => door_error(failure),
+        Err(failure) => door_error(&serial, input.request_id, "settle_removal", failure),
     }
 }
 
@@ -1067,7 +1071,9 @@ async fn request_door(
         .await
     {
         Ok(task) => task,
-        Err(failure) => return door_error(failure),
+        Err(failure) => {
+            return unscoped_door_error(serial, input.request_id, "preview_door", failure);
+        }
     };
     if let Err((status, code)) = authorize_scopes(
         &ctx.config,
@@ -1092,7 +1098,7 @@ async fn request_door(
     }
     match ctx.catalog.request_ie_door(route, &task).await {
         Ok(receipt) => super::json_reply(StatusCode::ACCEPTED, receipt),
-        Err(failure) => door_error(failure),
+        Err(failure) => door_error(serial, input.request_id, "request_door", failure),
     }
 }
 
@@ -1124,7 +1130,7 @@ async fn door_status(
     {
         Ok(Some(task)) => task,
         Ok(None) => return error(StatusCode::NOT_FOUND, "door_operation_not_found"),
-        Err(failure) => return door_error(failure),
+        Err(failure) => return unscoped_door_error(&serial, operation, "door_status", failure),
     };
     if let Err((status, code)) = authorize_scopes(
         &ctx.config,
@@ -1139,23 +1145,35 @@ async fn door_status(
     super::json_reply(StatusCode::OK, task.receipt())
 }
 
-fn door_error(failure: CatalogError) -> Response {
-    match failure.domain() {
-        CatalogError::IntakeLibraryMismatch => {
-            error(StatusCode::CONFLICT, "intake_library_mismatch")
-        }
-        CatalogError::IdempotencyMismatch
-        | CatalogError::OwnerFenced
-        | CatalogError::PoolBusy
-        | CatalogError::Invalid(_) => error(StatusCode::CONFLICT, "shared_ie_door_conflict"),
+// A failed lookup cannot establish the station or logical scope needed for
+// authorization. Log the original cause but withhold the conflict category.
+fn unscoped_door_error(serial: &str, id: Uuid, stage: &str, failure: CatalogError) -> Response {
+    let response = door_error(serial, id, stage, failure);
+    if response.status() == StatusCode::CONFLICT {
+        return error(StatusCode::CONFLICT, "shared_ie_door_conflict");
+    }
+    response
+}
+
+fn door_error(serial: &str, id: Uuid, stage: &str, failure: CatalogError) -> Response {
+    log::warn!("共享 I/E 操作 {id} 目标 {serial:?} 阶段 {stage} 失败 {failure}");
+    let (code, retryable) = match failure.domain() {
+        CatalogError::IntakeLibraryMismatch => ("intake_library_mismatch", false),
+        CatalogError::IdempotencyMismatch => ("shared_ie_request_conflict", false),
+        CatalogError::OwnerFenced => ("shared_ie_owner_unverified", true),
+        CatalogError::PoolBusy => ("shared_ie_busy", true),
+        CatalogError::Invalid(_) => ("shared_ie_door_conflict", false),
         _ => {
-            log::warn!("共享 I/E 站门操作失败: {failure}");
-            error(
+            return error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "shared_ie_catalog_unavailable",
-            )
+            );
         }
-    }
+    };
+    super::json_reply(
+        StatusCode::CONFLICT,
+        json!({"error":code,"retryable":retryable}),
+    )
 }
 
 async fn request_intake(
@@ -1236,7 +1254,7 @@ async fn request_ie_inbound(
         .await
     {
         Ok(intake) => intake,
-        Err(failure) if matches!(failure.domain(), CatalogError::IntakeLibraryMismatch) => {
+        Err(failure) => {
             let scope = MoveBatchScope {
                 library_serial: serial.clone(),
                 logical_library: input.logical_library,
@@ -1251,9 +1269,8 @@ async fn request_ie_inbound(
             {
                 return error(status, code);
             }
-            return door_error(failure);
+            return door_error(&serial, input.request_id, "preview_intake", failure);
         }
-        Err(failure) => return door_error(failure),
     };
     if let Err((status, code)) = authorize_scopes(
         &ctx.config,
@@ -1273,7 +1290,7 @@ async fn request_ie_inbound(
     }
     match ctx.catalog.request_ie_intake(route, &intake).await {
         Ok(receipt) => super::json_reply(StatusCode::ACCEPTED, receipt),
-        Err(failure) => door_error(failure),
+        Err(failure) => door_error(&serial, input.request_id, "request_intake", failure),
     }
 }
 
@@ -1305,7 +1322,7 @@ async fn intake_status(
     {
         Ok(Some(intake)) => intake,
         Ok(None) => return error(StatusCode::NOT_FOUND, "intake_not_found"),
-        Err(failure) => return door_error(failure),
+        Err(failure) => return unscoped_door_error(&serial, operation, "intake_status", failure),
     };
     if let Err((status, code)) = authorize_scopes(
         &ctx.config,
@@ -1330,7 +1347,7 @@ async fn intake_status(
         }
         return match ctx.catalog.cancel_intake_claim(route, &intake).await {
             Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
-            Err(failure) => door_error(failure),
+            Err(failure) => door_error(&serial, operation, "cancel_intake", failure),
         };
     }
     super::json_reply(StatusCode::OK, intake.receipt())
@@ -1394,7 +1411,14 @@ async fn prepare_inbound(
     }
     let scope = match ctx.catalog.intake_scope(&ctx.routes, &request).await {
         Ok(scope) => scope,
-        Err(e) => return door_error(e),
+        Err(e) => {
+            return unscoped_door_error(
+                &request.library,
+                request.request_id,
+                "resolve_intake_scope",
+                e,
+            );
+        }
     };
     if path.is_some_and(|(serial, barcode)| {
         scope.library_serial != serial || request.barcode != barcode
@@ -1417,7 +1441,12 @@ async fn prepare_inbound(
         .await
     {
         Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
-        Err(e) => door_error(e),
+        Err(e) => door_error(
+            &scope.library_serial,
+            request.request_id,
+            "prepare_intake",
+            e,
+        ),
     }
 }
 
