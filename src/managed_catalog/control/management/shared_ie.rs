@@ -617,8 +617,8 @@ fn show_pickup_time(row: &mut Value, since: Option<i64>) {
 
 fn show_inbound(row: &mut Value, task: &intake::IntakeTask) -> Result<()> {
     row["move_operation"] = json!(task.request.request_id);
-    if let Some(reason) = task.refusal_reason() {
-        row["reason"] = json!(reason.code());
+    if let Some(reason) = task.reason_code() {
+        row["reason"] = json!(reason);
     }
     row["state"] = json!(match task.phase {
         IntakePhase::Locking => "dispatching",
@@ -648,6 +648,12 @@ impl StationActivity {
             && let DispatchPhase::Cleaning { reason, .. } = gate.phase
         {
             slot["cleanup"] = json!({"operation":gate.name(),"state":"unlocking","reason":gate.cleanup_reason(reason)});
+        } else if let Some(task) = &self.inbound
+            && task.plan.source.address == address
+            && logical.is_none_or(|id| task.scope.logical_library == Some(id))
+            && matches!(task.phase, IntakePhase::Unlocking { arrived: false, .. })
+        {
+            slot["cleanup"] = json!({"operation":task.request.request_id,"state":"unlocking","reason":task.reason_code()});
         }
     }
 

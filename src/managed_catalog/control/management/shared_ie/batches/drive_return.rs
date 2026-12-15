@@ -175,22 +175,41 @@ impl DriveRetry {
 }
 
 impl DriveReturnBinding {
-    pub(in crate::managed_catalog::control) async fn require_identity(
+    pub(in crate::managed_catalog::control) async fn identity_rejection(
         &self,
         tr: &Transaction,
-    ) -> Result<()> {
-        let current = history::check_identity(
+    ) -> Result<Option<(&'static str, CatalogError)>> {
+        let current = match history::check_identity(
             tr,
             &self.scope.library_serial,
             &self.path.plan.barcode,
             self.media_identity(),
             false,
         )
-        .await?;
-        if current != self.confirmed_revision.or(self.path.history_revision) {
-            return Err(CatalogError::Invalid("驱动器归槽介质的身份修订已变化"));
+        .await
+        {
+            Ok(revision) => revision,
+            Err(error) if matches!(error.domain(), CatalogError::Invalid(_)) => {
+                return Ok(Some(("identity_unverified", error)));
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(
+            (current != self.confirmed_revision.or(self.path.history_revision)).then_some((
+                "identity_revision_changed",
+                CatalogError::Invalid("驱动器归槽介质的身份修订已变化"),
+            )),
+        )
+    }
+
+    pub(in crate::managed_catalog::control) async fn require_identity(
+        &self,
+        tr: &Transaction,
+    ) -> Result<()> {
+        match self.identity_rejection(tr).await? {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     pub(crate) fn address(&self) -> u16 {
@@ -580,7 +599,7 @@ pub(super) async fn resolve(
     )
     .await
     {
-        Ok(Some(home)) => home,
+        Ok(Some(home)) => home.address,
         Ok(None) => return Ok(Some(reject("home_unverified"))),
         Err(error) if matches!(error.domain(), CatalogError::HomeConflict) => {
             return Ok(Some(reject("home_conflict")));
@@ -658,13 +677,22 @@ pub(super) async fn resolve(
     }))
 }
 
-pub(super) async fn still_bound(
+pub(super) enum BindingCheck {
+    Current,
+    Missing,
+    Rejected(String),
+}
+
+pub(super) async fn check_binding(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     request: &PrepareMoveBatch,
     path: &DriveReturn,
-) -> Result<bool> {
+) -> Result<BindingCheck> {
+    if ns != path.namespace {
+        return Ok(BindingCheck::Rejected("source_proof_stale".into()));
+    }
     let found = resolve(
         tr,
         ns,
@@ -675,9 +703,29 @@ pub(super) async fn still_bound(
         Some(path.plan.destination.address),
     )
     .await?;
-    Ok(found
-        .and_then(|item| item.drive)
-        .is_some_and(|fresh| path.same_path(&fresh)))
+    // The FDB read version is stable, but inventory freshness uses wall time.
+    // Recheck last so a sample expiring during resolution keeps its queue slot.
+    match path.source_evidence(tr, serial).await? {
+        SourceEvidence::Changed => {
+            return Ok(BindingCheck::Rejected("original_drive_mount_ended".into()));
+        }
+        SourceEvidence::Missing => return Ok(BindingCheck::Missing),
+        SourceEvidence::Current => {}
+    }
+    let Some(found) = found else {
+        return Ok(BindingCheck::Rejected("source_proof_stale".into()));
+    };
+    if let Some(fresh) = found.drive {
+        if path.same_path(&fresh) {
+            return Ok(BindingCheck::Current);
+        }
+        if fresh.history_revision != path.history_revision {
+            return Ok(BindingCheck::Rejected("identity_revision_changed".into()));
+        }
+    }
+    Ok(BindingCheck::Rejected(
+        found.reason.unwrap_or_else(|| "source_proof_stale".into()),
+    ))
 }
 
 pub(super) async fn receipt(
@@ -1076,18 +1124,20 @@ impl ManagedCatalog {
                             return Err(CatalogError::Corrupt("归槽队列与原范围不符"));
                         }
                         let reason = if chrono::Utc::now().timestamp() >= saved.queue_deadline {
-                            Some("queue_deadline_exceeded")
-                        } else if path.source_evidence(&tr, serial).await?
-                            == SourceEvidence::Missing
-                            || path.waiting_for_home(&tr, ns, serial).await?
-                        {
-                            return Ok(false);
-                        } else if !still_bound(&tr, ns, serial, &saved.prepared.request, path)
-                            .await?
-                        {
-                            Some("original_drive_mount_ended")
+                            Some("queue_deadline_exceeded".into())
                         } else {
-                            None
+                            match check_binding(&tr, ns, serial, &saved.prepared.request, path)
+                                .await?
+                            {
+                                BindingCheck::Missing => return Ok(false),
+                                BindingCheck::Current
+                                    if path.waiting_for_home(&tr, ns, serial).await? =>
+                                {
+                                    return Ok(false);
+                                }
+                                BindingCheck::Current => None,
+                                BindingCheck::Rejected(reason) => Some(reason),
+                            }
                         };
                         if let Some(reason) = reason {
                             saved.items[pos] = BatchItemResult::reject(reason);

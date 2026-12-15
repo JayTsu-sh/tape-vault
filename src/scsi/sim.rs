@@ -217,6 +217,8 @@ struct LibState {
     #[cfg(all(test, feature = "fdb"))]
     reject_unloads: bool,
     #[cfg(all(test, feature = "fdb"))]
+    reset_after_rejection: Option<usize>,
+    #[cfg(all(test, feature = "fdb"))]
     fail_mount_sample: bool,
     #[cfg(all(test, feature = "fdb"))]
     drive_identity_reads_until_miss: std::cell::Cell<u8>,
@@ -473,7 +475,7 @@ impl SimLibrary {
         lock(&self.state).reject_moves = enabled;
     }
     #[cfg(all(test, feature = "fdb"))]
-    pub(crate) fn reject_unloads(&self, enabled: bool) {
+    pub(crate) fn reject_unloads_then_reset(&self, enabled: bool) {
         lock(&self.state).reject_unloads = enabled;
     }
     #[cfg(all(test, feature = "fdb"))]
@@ -645,6 +647,8 @@ impl SimLibrary {
                 reject_moves: false,
                 #[cfg(all(test, feature = "fdb"))]
                 reject_unloads: false,
+                #[cfg(all(test, feature = "fdb"))]
+                reset_after_rejection: None,
                 #[cfg(all(test, feature = "fdb"))]
                 fail_mount_sample: false,
                 #[cfg(all(test, feature = "fdb"))]
@@ -2104,6 +2108,11 @@ fn drive_command(
         });
     }
     match op {
+        #[cfg(all(test, feature = "fdb"))]
+        opcode::TEST_UNIT_READY if st.reset_after_rejection == Some(idx) => {
+            st.reset_after_rejection = None;
+            return check(6, 0x29, 0);
+        }
         opcode::INQUIRY => {
             let serial = st.drives[idx].serial.clone();
             return inquiry_response(0x01, "TAPE-RS DRIVE", &serial, cdb, out);
@@ -2193,6 +2202,7 @@ fn drive_command(
             }
             #[cfg(all(test, feature = "fdb"))]
             if !load && st.reject_unloads {
+                st.reset_after_rejection = Some(idx);
                 return illegal_request();
             }
             if !load {

@@ -82,6 +82,17 @@ impl FdbClient {
         self.transport.io_timeout = io;
         self
     }
+
+    /// Rotate the first gateway for each bounded read-only polling round.
+    pub fn polling_attempt(&self, round: usize, budget: Duration) -> Self {
+        let mut client = self.clone().with_timeouts(Duration::ZERO, budget);
+        let endpoints = &mut client.transport.endpoints;
+        let start = round % endpoints.len();
+        endpoints.swap(0, start);
+        endpoints.truncate(1);
+        client
+    }
+
     pub(super) fn retry_request(
         &self,
         method: &str,
@@ -138,7 +149,7 @@ impl FdbClient {
                 if remaining.is_zero() {
                     return Err(connection_error("重试预算已耗尽"));
                 }
-                // A polling GET has only one pass. Reserve time for every
+                // A single-pass GET has only one pass. Reserve time for every
                 // remaining gateway, sharing any unused time with later ones.
                 let budget = if single_attempt && method == "GET" {
                     remaining / (self.transport.endpoints.len() - index) as u32
@@ -271,6 +282,52 @@ async fn exchange(
         status,
         body: bytes,
     })
+}
+
+#[test]
+fn move_polling_preserves_the_original_clients_failover() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
+    let healthy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoints = [
+        stalled.local_addr().unwrap().to_string(),
+        healthy.local_addr().unwrap().to_string(),
+    ];
+    let budget = Duration::from_secs(2);
+    let client = FdbClient::new(endpoints.clone())
+        .unwrap()
+        .with_timeouts(Duration::ZERO, budget);
+    for round in 0..4 {
+        assert_eq!(
+            client.polling_attempt(round, budget).transport.endpoints,
+            [endpoints[round % 2].clone()]
+        );
+    }
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = healthy.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        for line in BufReader::new(&socket).lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        )
+        .unwrap();
+    });
+    assert_eq!(
+        client
+            .retry_request("GET", "/status", None, &[])
+            .unwrap()
+            .status,
+        200
+    );
+    server.join().unwrap();
 }
 
 #[test]

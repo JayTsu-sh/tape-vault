@@ -246,17 +246,30 @@ impl ScsiTransport for ScsiDevice {
 ///
 /// 实测依据：Holo-VTL 在 FORMAT MEDIUM 后对下一条命令返回 0x06/2A/01，在介质装入后
 /// 连续返回多个 0x06/28/00。
-pub fn retry_unit_attention<T>(what: &str, mut f: impl FnMut() -> Result<T>) -> Result<T> {
+pub fn retry_unit_attention<T>(what: &str, f: impl FnMut() -> Result<T>) -> Result<T> {
+    retry_unit_attention_if(what, |_| true, f)
+}
+
+pub(crate) fn retry_unit_attention_if<T>(
+    what: &str,
+    allowed: impl Fn(&TapeError) -> bool,
+    mut f: impl FnMut() -> Result<T>,
+) -> Result<T> {
     const MAX_UNIT_ATTENTIONS: usize = 5;
     let mut seen = 0;
     loop {
         match f() {
-            Err(TapeError::ScsiCommand {
-                sense_key: 0x06,
-                asc,
-                ascq,
-                ..
-            }) if seen < MAX_UNIT_ATTENTIONS && !(asc == 0x2A && matches!(ascq, 0x03..=0x05)) => {
+            Err(
+                ref error @ TapeError::ScsiCommand {
+                    sense_key: 0x06,
+                    asc,
+                    ascq,
+                    ..
+                },
+            ) if seen < MAX_UNIT_ATTENTIONS
+                && !(asc == 0x2A && matches!(ascq, 0x03..=0x05))
+                && allowed(error) =>
+            {
                 // 2A/03..05（注册被抢占、预留被释放/抢占）是失去执行资格的信号，
                 // 不能当普通 UNIT ATTENTION 吞掉，原样上报。
                 seen += 1;

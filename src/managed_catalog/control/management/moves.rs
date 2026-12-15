@@ -1406,6 +1406,13 @@ impl ManagedCatalog {
                         task["completed_at_millis"] =
                             json!(now().max(task["created_at_millis"].as_u64().expect("time")));
                         task["result"] = json!({"error":detail,"effects":"not_started"});
+                        if request.value()["change"]["destination"] == "homeslot"
+                            && let Some(binding) =
+                                shared_ie::drive_return_binding_at(&tr, serial, request).await?
+                            && let Some((reason, _)) = binding.identity_rejection(&tr).await?
+                        {
+                            task["result"]["reason"] = json!(reason);
+                        }
                         write_task(&tr, request, &task).await?;
                         tr.clear(&identity_key(
                             ns,

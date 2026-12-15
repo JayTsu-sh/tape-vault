@@ -92,7 +92,7 @@ ltfsctl -e unix:/run/tape-rs/ie.sock -l SERIAL library shared-ie
 
 网关转发以下路径至专用 Unix 入口。调用方的连接认证沿用部署环境。网关校验操作者后注入本页约定的身份头。
 
-- `POST /admin/move-batches/prepare` 接收 `management_domain`、`request_id`、`barcodes`、`location`、可选 `library` 和可选 `pool`。`library` 仅传一个物理库序列号或逻辑库 UUID。共享 MOVE 的 CLI 仅使用 `-l` 传入该范围。显式逻辑库无论是否命中条码都须通过授权。未登记或无权均返回 HTTP 403，不生成准备记录。驱动器的原 home 在准备时必须为空，派发前再次核对。支持从存储槽准备 `ieslot` 出库，也支持 `homeslot` 从驱动器归槽或从共享槽收回原交接。驱动器归槽凭证绑定原装载代次、驱动器、实物 UUID、身份修订和可信 home。缺少装载或在位证明时，已知归属的候选仍按原范围核权。可见的同码候选超过一个时返回 `source_ambiguous`，唯一候选缺证返回 `source_unverified`。介质离开后重新装载，即使条码相同，旧凭证也会以 `original_drive_mount_ended` 结清。每批最多 32 项。响应包含稳定的 `batch_id`、按原顺序返回的 `item_id` 和 `source_proofs`。客户端在提交前保存这些字段与原请求。凭证有效期为 300 秒。
+- `POST /admin/move-batches/prepare` 接收 `management_domain`、`request_id`、`barcodes`、`location`、可选 `library` 和可选 `pool`。`library` 仅传一个物理库序列号或逻辑库 UUID。共享 MOVE 的 CLI 仅使用 `-l` 传入该范围。显式逻辑库无论是否命中条码都须通过授权。未登记或无权均返回 HTTP 403，不生成准备记录。驱动器的原 home 在准备时必须为空，派发前再次核对。支持从存储槽准备 `ieslot` 出库，也支持 `homeslot` 从驱动器归槽或从共享槽收回原交接。驱动器归槽凭证绑定原装载代次、驱动器、实物 UUID、身份修订和可信 home。缺少装载或在位证明时，已知归属的候选仍按原范围核权。可见的同码候选超过一个时返回 `source_ambiguous`，唯一候选缺证返回 `source_unverified`。原装载仍在时，身份有争议返回 `identity_unverified`，身份重新确认后旧凭证返回 `identity_revision_changed`。这两种情况均不允许旧凭证启动搬运。介质离开后重新装载，即使条码相同，旧凭证也会以 `original_drive_mount_ended` 结清。每批最多 32 项。响应包含稳定的 `batch_id`、按原顺序返回的 `item_id` 和 `source_proofs`。客户端在提交前保存这些字段与原请求。凭证有效期为 300 秒。
 - `POST /admin/move-batches` 携带原请求及 `source_proofs` 受理。HTTP 202 返回持久批次及各盘独立状态。等槽期限为 900 秒，每个物理库最多保留 100 个等待项。移交普通 MOVE 后尚在排队的驱动器归槽仍计入限额，包括授权退避期间。其他操作占用机械 gate 时仍独立检查期限。受控批次收回在写入 MOVE 意图前到期时，解锁后返回 `queue_deadline_exceeded` 并保留原交接。相同请求重放查询原批次，除 `move` 外还须取得原范围的 `query_move` 授权。并发提交时按最终提交事务区分首次受理和重放。改参或改凭证返回 409。
 - `GET /admin/move-batches/{batch_id}?management_domain={uuid}` 查询原批次。在路径追加 `/items/{item_id}` 查询单项。批次 `task show` 和 `task cancel` 拒绝显式 `-l`，用 `--item ITEM_ID` 限定单项。以 POST 调用相同路径的 `/cancel` 子路径取消仍在等待的项。取消和提交机械意图竞争同一 FDB 记录。锁站阶段接受取消后，状态仍为 `dispatching`，原因是 `cancel_requested`。原执行者不能再提交 MOVE。必要时先进入 `unlocking`，确认原锁已释放后才返回 `cancelled`。
 - 受理及发令用 `move`，查询用 `query_move`，取消同时要求 `query_move` 和 `cancel_move`。授权服务根据已经解析的物理库及逻辑库核权。批次状态显示等待、执行、结果未知和解锁。出库成功保留原共享槽占用。
@@ -117,6 +117,8 @@ ltfsctl -e unix:/run/tape-rs/ie.sock -l SERIAL library shared-ie
 - 原执行者确认 MOVE 未交给传输层时，按原命令写入 `not_issued`。受控收回须在原站锁下复核 I/E 实物身份、在位代次、原交接和目标空闲，再释放原锁，保留待取交接。清理完成后批次项以 `move_not_issued` 拒绝，单盘收回返回 `refused`。命令后校验发现失权时，即使设备同时返回确定错误，也保留两份诊断。失权时立即停止原轮并上报，禁止等待 FDB 写入未发令证明。已经提交给设备或无法持久化未发令证明时，保留原意图等待核验，禁止重发。
 - 开门要求两次取得同一有效门代次。设备在消费许可和开门的同一临界区复核获准代次。普通取带还须在该临界区匹配任务绑定的目标地址、实物 UUID 和槽位代次。发现变化时拒绝开门，原任务仅在取得设备未开门证明后以 `door_not_opened` 结清。受控取空在总预算内顺序核验 `inspect_remove` 和 `pickup`，只接受同一执行轮的有效续租。开门前授权服务故障、明确拒绝、现场前提改变分别以 `authorization_unavailable`、`authorization_revoked`、`door_preconditions_not_met` 结束。确认 `refused` 后，核实授权及现场条件再提交新请求。取走介质的实物身份与交接冲突时，保留预约及事件证据，返回 `pickup_identity_mismatch` 并转入隔离。已授权的入库目标与历史逻辑库不一致时返回 HTTP 409 `intake_library_mismatch`。
 
+两种布局都要核对共享历史、原 MOVE 和原生 home 中已有的记录。地址、归属或地址表冲突时，仅该项返回 `home_conflict`。纯机械布局还必须有共享历史及其反向记录，缺证返回 `home_unverified`。
+
 已在可信原槽的 `homeslot`、原交接仍在位的 `ieslot` 也须准备和提交。服务按布局复核原路径凭证及权限后返回 `succeeded`，原因分别为 `already_home` 和 `already_at_ie`。这两项不排队、不发机械命令、不创建新交接。
 
 共享 MOVE 和 intake 可用 `TAPE_RS_ENDPOINT` 和 `TAPE_RS_MANAGEMENT_DOMAIN` 指定认证网关和管理域，显式参数优先。两项已配置时可直接用 `ltfsctl tape move BARCODE -L ieslot` 和 `ltfsctl tape intake BARCODE -l UUID`。显式指定 TCP 地址且未配置管理域时保留原来的 MOVE 模式。单个内置 Unix 地址自动发现管理域。认证调用失败不会降级。
@@ -125,7 +127,7 @@ CLI 的 `--management-domain UUID` 选择认证批次接口，`-e` 使用部署�
 
 共享 I/E 命令的 `-l / --library`、`-p / --pool`、`--management-domain` 各只能显式指定一次。跨层重复、混用长短写法或相同值重复均在域发现、联网和写入请求文件前拒绝。环境变量默认值不计为一次显式指定。
 
-同步轮询批次和单盘收回时，每轮 GET 在剩余的端点间分配本轮时间。每轮最多 3 秒，总等待上限仍为 900 秒。普通任务分页只读独立的可见任务索引，每次至多返回请求的条数。归槽子任务不会进入该索引或分页游标。本开发版从新目录创建索引，未回填旧目录，旧游标失效。
+同步轮询批次和单盘收回时，每轮 GET 只访问一个网关，按配置顺序跨轮轮换。当前网关可使用完整的 3 秒预算，剩余等待时间不足 3 秒时取剩余值。总等待上限仍为 900 秒。轮换不改变提交请求的端点顺序，也不改变 SDK 单次多端点查询的预算分配。普通任务分页只读独立的可见任务索引，每次至多返回请求的条数。归槽子任务不会进入该索引或分页游标。本开发版从新目录创建索引，未回填旧目录，旧游标失效。
 
 **回执核对。** 批次提交和每次同步查询都要按原准备文件核对请求号、批次号、全部项目号、顺序和条码。汇总必须与逐项状态相符。单盘收回按原操作号、物理库、逻辑库、条码及交接代次核对，入向回执的 `deposit_generation` 对应请求的 `handoff_generation`。仅指定物理库时，首份有效回执按原交接解析逻辑库。之后轮询必须保持同一逻辑库，包括未分库时的空值。无法核验时保留请求文件并返回非零。同步成功要求原项全部成功。
 
@@ -221,7 +223,7 @@ CLI 使用 `tape pickup`、`tape deposit`、`tape inspect-remove` 和 `tape inta
 
 待核对期间，批次项和槽位保留 `outcome_unconfirmed` 及原命令号。仅有发令意图时不显示拒绝原因。证明未发令后显示 `reason=move_not_issued`，设备明确拒绝后显示 `reason=device_rejected`。受控收回批次的命令号位于 `execution.command`，出库和纯机械收回位于 `command`。这些原因不释放占用，仍须完成核对和清理。
 
-受控搬运核对完成后，若还在等待解锁，批次项显示 `unlocking` 并保留原原因。槽位的 `cleanup` 单独显示原操作号、`state=unlocking` 和原因。主动取消时显示 `cancel_requested`。清理不恢复已释放的介质预约，解锁完成后清理信息消失。
+受控搬运核对完成后，若还在等待解锁，批次项显示 `unlocking` 并保留原原因。槽位的 `cleanup` 单独显示原操作号、`state=unlocking` 和原因。主动取消时显示 `cancel_requested`。受控收回未到位时，原交接仍保留在来源槽的 `reservation` 中，`cleanup.operation` 为本次收回操作号。锁站后发令前换主显示 `source_owner_changed`。清理仅在物理库和所属逻辑库可见。清理不恢复已释放的介质预约，解锁完成后清理信息消失。已到位的正常解锁不显示拒绝清理。
 
 - `export_device_rejected` 仅用于原命令已有设备拒绝证明、争议核验后需要更新身份修订的情形。更新后仍要核实原位、预约和站锁才能结清。
 - `export_not_issued` 要求 FDB 已保存原执行者的未发令证明。未知结果不能按未发令处理。

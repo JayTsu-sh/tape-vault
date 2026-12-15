@@ -174,14 +174,16 @@ fn barcode_key(serial: &str, barcode: &str) -> Vec<u8> {
 
 #[cfg(test)]
 impl ManagedCatalog {
-    pub(crate) async fn stored_conflict_fixture(&self, serial: &str) {
+    pub(crate) async fn stored_conflict_fixture(&self, serial: &str, native: bool) {
         let tr = self.db.create_trx().unwrap();
         let mut history = read::<MediaHistory>(&tr, &barcode_key(serial, "TAKE01L8"))
             .await
             .unwrap()
             .unwrap();
         history.barcode = "NEXT01L8".into();
-        history.logical_library = Some(Uuid::new_v4());
+        if !native {
+            history.logical_library = Some(Uuid::new_v4());
+        }
         history.outside = false;
         history.home += 1;
         write(&tr, &home_key(serial, history.home), &history.barcode).unwrap();
@@ -609,8 +611,13 @@ pub(in crate::managed_catalog::control) async fn mounted_home(
 ) -> Result<Option<u16>> {
     match checked_mounted_home(tr, ns, serial, barcode, logical, map, assignment).await {
         Err(error) if matches!(error.domain(), CatalogError::HomeConflict) => Ok(None),
-        other => other,
+        other => other.map(|known| known.map(|home| home.address)),
     }
+}
+
+pub(super) struct HomeEvidence {
+    pub(super) address: u16,
+    pub(super) shared: bool,
 }
 
 pub(super) async fn checked_mounted_home(
@@ -621,7 +628,7 @@ pub(super) async fn checked_mounted_home(
     logical: Option<Uuid>,
     map: &ElementAddressMap,
     assignment: Option<&crate::managed_catalog::control::TapeAssignment>,
-) -> Result<Option<u16>> {
+) -> Result<Option<HomeEvidence>> {
     let shared = verified_home(tr, ns, serial, barcode, logical).await?;
     let original = moves::home_at(tr, ns, serial, barcode).await?;
     let native = ManagedCatalog::native_device_home_at(tr, ns, serial, barcode, assignment).await?;
@@ -644,7 +651,10 @@ pub(super) async fn checked_mounted_home(
     {
         return Err(CatalogError::HomeConflict);
     }
-    Ok(Some(home))
+    Ok(Some(HomeEvidence {
+        address: home,
+        shared: shared.is_some(),
+    }))
 }
 
 pub(super) async fn verified_home(

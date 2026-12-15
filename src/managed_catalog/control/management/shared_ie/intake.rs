@@ -122,11 +122,16 @@ impl IntakeTask {
         self.claim == claim
     }
 
-    pub(super) fn refusal_reason(&self) -> Option<CleanupReason> {
+    pub(super) fn reason_code(&self) -> Option<&'static str> {
         match self.phase {
-            IntakePhase::NotIssued { .. } => Some(CleanupReason::NotIssued),
-            IntakePhase::DeviceRejected { .. } => Some(CleanupReason::DeviceRejected),
-            _ => self.refusal,
+            IntakePhase::Locking | IntakePhase::Unlocking { arrived: false, .. }
+                if self.cancel_requested =>
+            {
+                Some("cancel_requested")
+            }
+            IntakePhase::NotIssued { .. } => Some(CleanupReason::NotIssued.code()),
+            IntakePhase::DeviceRejected { .. } => Some(CleanupReason::DeviceRejected.code()),
+            _ => self.refusal.map(CleanupReason::code),
         }
     }
 
@@ -137,8 +142,8 @@ impl IntakeTask {
             "source":self.plan.source.address,"target":self.plan.destination.address,
             "barcode":self.plan.barcode,"physical_library":serial,"logical_library":self.request.logical_library,
             "execution":self.phase,"status_url":format!("/libraries/{serial}/admin/ie-intakes/{id}")});
-        if let Some(reason) = self.refusal_reason() {
-            receipt["reason"] = json!(reason.code());
+        if let Some(reason) = self.reason_code() {
+            receipt["reason"] = json!(reason);
         }
         receipt
     }
@@ -970,6 +975,8 @@ impl ManagedCatalog {
                                     && batches::inbound_expired(&tr, task).await?
                                 {
                                     Some(CleanupReason::QueueDeadlineExceeded)
+                                } else if !task.cancel_requested && !task.started_by(claim) {
+                                    Some(CleanupReason::OriginalOwnerChanged)
                                 } else {
                                     reason
                                 };

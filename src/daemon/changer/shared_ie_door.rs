@@ -517,6 +517,18 @@ fn stored_home_conflict_does_not_block_robot_return() {
 
 #[test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn stored_native_home_conflict_does_not_block_controlled_return() {
+    check_station(Scenario::ControlledStoredNativeConflict);
+}
+
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn stored_native_home_conflict_does_not_block_robot_return() {
+    check_station(Scenario::StoredNativeConflict);
+}
+
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
 fn robot_home_conflict_does_not_block_later_export() {
     check_station(Scenario::ReturnConflict);
 }
@@ -608,6 +620,8 @@ enum Scenario {
     RejectRobot,
     StoredConflict,
     ControlledStoredConflict,
+    StoredNativeConflict,
+    ControlledStoredNativeConflict,
     HomeConflict,
     NativeHomeConflict,
     BothReady,
@@ -643,7 +657,11 @@ async fn station_scenario(fault: Scenario) {
     let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
     // A conflicting native claim reserves the first storage slot. The
     // independent return needs a genuinely free alternative to be runnable.
-    let storage = if fault == Scenario::NativeHomeConflict {
+    let stored_native = matches!(
+        fault,
+        Scenario::StoredNativeConflict | Scenario::ControlledStoredNativeConflict
+    );
+    let storage = if fault == Scenario::NativeHomeConflict || stored_native {
         3
     } else {
         2
@@ -664,6 +682,7 @@ async fn station_scenario(fault: Scenario) {
             | Scenario::RobotGap
             | Scenario::RejectRobot
             | Scenario::StoredConflict
+            | Scenario::StoredNativeConflict
     );
     let sim = SimLibrary::new(1, storage, 2);
     let operator = Uuid::new_v4();
@@ -677,14 +696,16 @@ async fn station_scenario(fault: Scenario) {
         Phase::Serving,
         Instant::now() + Duration::from_secs(60)
     ));
-    if matches!(
+    let paired = matches!(
         fault,
         Scenario::Full
             | Scenario::Delayed
             | Scenario::RejectControlled
             | Scenario::RejectRobot
             | Scenario::StoredConflict
+            | Scenario::StoredNativeConflict
             | Scenario::ControlledStoredConflict
+            | Scenario::ControlledStoredNativeConflict
             | Scenario::NativeHomeConflict
             | Scenario::HomeConflict
             | Scenario::BothReady
@@ -696,8 +717,8 @@ async fn station_scenario(fault: Scenario) {
             | Scenario::IntakeProof
             | Scenario::IntakeExpired
             | Scenario::IntakeCrossed
-    ) || return_conflict
-    {
+    ) || return_conflict;
+    if paired {
         sim.insert_cartridge(SimCartridge::blank("NEXT01L8", 1 << 20), 1)
             .unwrap();
         if matches!(
@@ -753,34 +774,28 @@ async fn station_scenario(fault: Scenario) {
         writable: true,
         shared_ie: Some(SharedIeGatewayConfig::test_admin(domain, operator)),
     };
-    if matches!(
-        fault,
-        Scenario::Full
-            | Scenario::Delayed
-            | Scenario::RejectControlled
-            | Scenario::RejectRobot
-            | Scenario::StoredConflict
-            | Scenario::ControlledStoredConflict
-            | Scenario::NativeHomeConflict
-            | Scenario::HomeConflict
-            | Scenario::BothReady
-            | Scenario::Partial
-            | Scenario::MissingStorage
-            | Scenario::MissingLocked
-            | Scenario::MissingLive
-            | Scenario::RobotGap
-            | Scenario::IntakeProof
-            | Scenario::IntakeExpired
-            | Scenario::IntakeCrossed
-    ) || return_conflict
-    {
+    if paired {
         use crate::managed_catalog::PrepareMoveBatch;
         let routes = std::collections::BTreeMap::from([(serial.clone(), route)]);
         if matches!(
             fault,
-            Scenario::StoredConflict | Scenario::ControlledStoredConflict
+            Scenario::StoredConflict
+                | Scenario::StoredNativeConflict
+                | Scenario::ControlledStoredConflict
+                | Scenario::ControlledStoredNativeConflict
         ) {
-            catalog.stored_conflict_fixture(&serial).await;
+            catalog
+                .stored_conflict_fixture(&serial, stored_native)
+                .await;
+            if stored_native {
+                catalog
+                    .conflict_export_home_fixture(
+                        &serial,
+                        crate::scsi::sim::STORAGE_START + 1,
+                        Some(route.route.namespace),
+                    )
+                    .await;
+            }
             let request = PrepareMoveBatch {
                 management_domain: domain,
                 request_id: Uuid::new_v4(),
@@ -1016,6 +1031,26 @@ async fn station_scenario(fault: Scenario) {
                                 }
                             }
                             checked_rejection = true;
+                        } else if !robot_only {
+                            tick(&mut active).await.unwrap();
+                            let view = catalog
+                                .shared_ie_physical_view(&serial, route, domain)
+                                .await
+                                .unwrap();
+                            let slot = &view["slots"][0];
+                            let row = item(intake).await;
+                            assert_eq!(
+                                slot["reservation"]["operation"], row["handoff_generation"],
+                                "{view}"
+                            );
+                            assert_eq!(
+                                slot["cleanup"]["operation"], row["item_id"],
+                                "{slot} {row}"
+                            );
+                            for entry in [&row, &slot["cleanup"], &slot["reservation"]] {
+                                assert_eq!(entry["state"], "unlocking", "{entry}");
+                                assert_eq!(entry["reason"], "device_rejected", "{entry}");
+                            }
                         }
                     }
                 }
@@ -1058,6 +1093,7 @@ async fn station_scenario(fault: Scenario) {
                     view["slots"][0]["reservation"]["operation"],
                     back["handoff_generation"]
                 );
+                assert!(view["slots"][0]["cleanup"].is_null(), "{view}");
                 sim.reject_moves(false);
                 let retry = submit("TAKE01L8", "homeslot").await;
                 for _ in 0..12 {

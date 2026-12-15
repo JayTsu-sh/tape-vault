@@ -149,6 +149,33 @@ struct Worker {
     shared_ie: Option<super::http::shared_ie_gateway::SharedIeGatewayConfig>,
 }
 
+// Serving reports what recovery proved, independently of read ownership.
+enum DriveRecovery {
+    Empty,
+    Volume(DriveReadOwner),
+    LoadedWithoutOwner,
+    Pending,
+}
+
+impl DriveRecovery {
+    fn pending_move(empty: bool, observed_mount: bool) -> Self {
+        if !empty && observed_mount {
+            Self::LoadedWithoutOwner
+        } else {
+            Self::Pending
+        }
+    }
+
+    fn serving(self) -> (Option<DriveReadOwner>, &'static str) {
+        match self {
+            Self::Empty => (None, "已核验空驱动器"),
+            Self::Volume(owner) => (Some(owner), "已装卷核验完成"),
+            Self::LoadedWithoutOwner => (None, "驱动器仍有介质，未建立卷读会话"),
+            Self::Pending => (None, "接续原驱动器任务，介质状态待核对"),
+        }
+    }
+}
+
 struct ActiveDrive {
     claim: DeviceClaim,
     reload: Option<uuid::Uuid>,
@@ -310,7 +337,7 @@ impl Worker {
         &self,
         active: &mut ActiveDrive,
         permission: &Permission,
-    ) -> Result<Option<DriveReadOwner>> {
+    ) -> Result<DriveRecovery> {
         let control = &self.control;
         if !permission.allows(active.claim.round, Phase::Execution) {
             return Err(unavailable("驱动器缺少本轮恢复许可"));
@@ -326,12 +353,13 @@ impl Worker {
                     claim,
                 ))
                 .map_err(catalog)?;
-                reservation::verify_holder(&active.device, claim.reservation())
+                reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())
             });
             let _activity = permission.begin_device_activity(claim.round)?;
             TapeDrive::new(&checked).restore_variable_blocks()?;
             let densities = self.densities(&checked)?;
-            let volume = if no_medium(&checked)? {
+            let empty = no_medium(&checked)?;
+            let volume = if empty {
                 None
             } else {
                 let label = read_label_only(&checked)?;
@@ -360,21 +388,27 @@ impl Worker {
                 .await
                 .map_err(catalog)?;
             active.reload = None;
-            return Ok(volume.map(|volume| DriveReadOwner {
-                drive: self.drive.clone(),
-                claim,
-                volume,
-            }));
+            return Ok(match volume {
+                Some(volume) => DriveRecovery::Volume(DriveReadOwner {
+                    drive: self.drive.clone(),
+                    claim,
+                    volume,
+                }),
+                None if empty => DriveRecovery::Empty,
+                None => DriveRecovery::LoadedWithoutOwner,
+            });
         }
         control
             .catalog
             .require_drive_read_fence(&control.serial, control.route, &self.drive, active.claim)
             .await
             .map_err(catalog)?;
-        reservation::verify_holder(&active.device, active.claim.reservation())?;
-        TapeDrive::new(&active.device).restore_variable_blocks()?;
-        reservation::verify_holder(&active.device, active.claim.reservation())?;
-        let mask = self.densities(&active.device);
+        let checked = super::executor::operation_guard::Guard::new(&active.device, || {
+            reservation::verify_holder_without_ua_retry(&active.device, active.claim.reservation())
+        });
+        TapeDrive::new(&checked).restore_variable_blocks()?;
+        let mask = self.densities(&checked);
+        checked.verify_proof()?;
         if let Some(operation) = control
             .catalog
             .recover_moved_read_recall(
@@ -388,7 +422,7 @@ impl Worker {
             .map_err(catalog)?
         {
             log::info!("驱动器 {} 接续已搬带的原召回 {operation}", self.drive);
-            return Ok(None);
+            return Ok(DriveRecovery::Pending);
         }
         if control
             .catalog
@@ -402,9 +436,10 @@ impl Worker {
             .await
             .map_err(catalog)?
         {
-            return Ok(None);
+            return Ok(DriveRecovery::Pending);
         }
-        let empty = no_medium(&active.device)?;
+        let empty = no_medium(&checked)?;
+        checked.verify_proof()?;
         if control
             .catalog
             .recover_device_unassign(
@@ -418,7 +453,7 @@ impl Worker {
             .await
             .map_err(catalog)?
         {
-            return Ok(None);
+            return Ok(DriveRecovery::Pending);
         }
         if control
             .catalog
@@ -432,7 +467,7 @@ impl Worker {
             .await
             .map_err(catalog)?
         {
-            return Ok(None);
+            return Ok(DriveRecovery::Pending);
         }
         if control
             .catalog
@@ -446,7 +481,7 @@ impl Worker {
             .await
             .map_err(catalog)?
         {
-            return Ok(None);
+            return Ok(DriveRecovery::Pending);
         }
         if control
             .catalog
@@ -460,7 +495,7 @@ impl Worker {
             .await
             .map_err(catalog)?
         {
-            return Ok(None);
+            return Ok(DriveRecovery::Pending);
         }
         let recovered_move = control
             .catalog
@@ -478,6 +513,7 @@ impl Worker {
                             .map(|identity| (address, token, identity))
                     })
             });
+        checked.verify_proof()?;
         if control
             .catalog
             .recover_drive_move(
@@ -491,7 +527,7 @@ impl Worker {
             .await
             .map_err(catalog)?
         {
-            return Ok(None);
+            return Ok(DriveRecovery::pending_move(empty, recovered_move.is_some()));
         }
         if empty {
             let mask = mask?;
@@ -506,9 +542,9 @@ impl Worker {
                 )
                 .await
                 .map_err(catalog)?;
-            return Ok(None);
+            return Ok(DriveRecovery::Empty);
         }
-        let label = read_label_only(&active.device)?;
+        let label = read_label_only(&checked)?;
         let placement = control
             .catalog
             .volume_placement(label.volume_uuid)
@@ -523,6 +559,7 @@ impl Worker {
             claim: active.claim,
             volume: label.volume_uuid,
         };
+        checked.verify_proof()?;
         control
             .catalog
             .confirm_drive_read_owner(
@@ -534,10 +571,14 @@ impl Worker {
             .await
             .map_err(catalog)?;
         self.recover_writer(active, permission, &owner).await?;
+        let checked = super::executor::operation_guard::Guard::new(&active.device, || {
+            reservation::verify_holder_without_ua_retry(&active.device, active.claim.reservation())
+        });
         let index = self
-            .reader(active, permission)
+            .reader_on(&checked, active.claim, permission)
             .verify_loaded_drive(&owner, &placement.barcode, &label, self.files.spool_dir())
             .await?;
+        checked.verify_proof()?;
         if let Some(epoch) = active.writer {
             control
                 .catalog
@@ -558,7 +599,7 @@ impl Worker {
                 .await
                 .map_err(catalog)?;
         }
-        Ok(Some(owner))
+        Ok(DriveRecovery::Volume(owner))
     }
 
     fn densities(&self, device: &dyn ScsiTransport) -> Result<(u16, u16)> {
@@ -1004,12 +1045,8 @@ impl Worker {
                         continue;
                     };
                     match runtime.block_on(self.recover(drive, permit)) {
-                        Ok(owner) => {
-                            let summary = if owner.is_some() {
-                                "已装卷核验完成"
-                            } else {
-                                "已核验空驱动器"
-                            };
+                        Ok(recovered) => {
+                            let (owner, summary) = recovered.serving();
                             drive.owner = owner;
                             self.event(ExecEvent::Serving {
                                 round,
@@ -1341,11 +1378,103 @@ pub(super) fn recall_density(code: u8) -> u16 {
         .unwrap_or(0)
 }
 
+#[test]
+fn recovery_summary_never_infers_an_empty_drive_from_a_missing_owner() {
+    let (owner, summary) = DriveRecovery::pending_move(false, true).serving();
+    assert!(owner.is_none());
+    assert!(summary.contains("仍有介质"));
+    for (empty, mounted) in [(true, true), (true, false), (false, false)] {
+        assert!(
+            DriveRecovery::pending_move(empty, mounted)
+                .serving()
+                .1
+                .contains("待核对")
+        );
+    }
+    assert_eq!(DriveRecovery::Empty.serving().1, "已核验空驱动器");
+    let owner = DriveReadOwner {
+        drive: "SIMDRV0000".into(),
+        claim: DeviceClaim { node: 1, round: 7 },
+        volume: uuid::Uuid::new_v4(),
+    };
+    let (owner, summary) = DriveRecovery::Volume(owner).serving();
+    assert!(owner.is_some());
+    assert_eq!(summary, "已装卷核验完成");
+}
+
+#[test]
+fn recovery_probe_stops_on_reset_even_when_ready_on_the_next_call() {
+    use crate::scsi::{
+        cdb::opcode,
+        sim::{Fault, FaultAction, SimCartridge, SimLibrary},
+    };
+    let sim = SimLibrary::new(1, 1, 1);
+    sim.insert_cartridge(SimCartridge::blank("RST01L8", 1 << 20), 0)
+        .unwrap();
+    sim.load_into_drive("RST01L8", 0).unwrap();
+    let drive = sim.drive(0);
+    for (asc, ascq) in [(0x29, 0), (0x29, 2), (0x2a, 3)] {
+        drive.inject(Fault {
+            opcode: opcode::TEST_UNIT_READY,
+            after: 0,
+            remaining: 1,
+            action: FaultAction::CheckCondition {
+                sense_key: 6,
+                asc,
+                ascq,
+            },
+        });
+        let before = drive.command_log().len();
+        assert!(reservation::ownership_lost(&no_medium(&drive).unwrap_err()));
+        assert_eq!(drive.command_log().len(), before + 1);
+        assert!(!no_medium(&drive).unwrap());
+    }
+    for (asc, ascq) in [(0x28, 0), (0x2a, 1)] {
+        drive.inject(Fault {
+            opcode: opcode::TEST_UNIT_READY,
+            after: 0,
+            remaining: 1,
+            action: FaultAction::CheckCondition {
+                sense_key: 6,
+                asc,
+                ascq,
+            },
+        });
+        let before = drive.command_log().len();
+        assert!(!no_medium(&drive).unwrap());
+        assert_eq!(drive.command_log().len(), before + 2);
+    }
+    drive.inject(Fault {
+        opcode: opcode::LOCATE_16,
+        after: 0,
+        remaining: 1,
+        action: FaultAction::CheckCondition {
+            sense_key: 6,
+            asc: 0x29,
+            ascq: 0,
+        },
+    });
+    let checked = super::executor::operation_guard::Guard::new(&drive, || Ok(()));
+    let before = drive.command_log().len();
+    let err = read_label_only(&checked).unwrap_err();
+    assert!(reservation::ownership_lost(&err), "{err}");
+    assert!(checked.verify_proof().is_err());
+    assert_eq!(&drive.command_log()[before..], &[opcode::LOCATE_16]);
+}
+
 fn no_medium(device: &dyn ScsiTransport) -> Result<bool> {
-    let cdb = crate::scsi::cdb::test_unit_ready();
-    match retry_unit_attention("确认空驱动器", || {
-        device.execute_no_data(&cdb, 10_000)
-    }) {
+    // A reset invalidates this acquisition even when the next TUR succeeds.
+    let tape = TapeDrive::new(device);
+    match crate::scsi::transport::retry_unit_attention_if(
+        "驱动器介质探测",
+        |error| {
+            super::executor::operation_guard::confirmed_response(
+                &crate::scsi::cdb::test_unit_ready(),
+                error,
+            )
+        },
+        || tape.test_unit_ready_once(),
+    ) {
         Err(TapeError::ScsiCommand {
             sense_key: 2,
             asc: 0x3a,

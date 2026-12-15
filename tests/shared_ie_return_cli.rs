@@ -145,6 +145,15 @@ fn run(pool_at: Option<usize>, phases: &[&str]) {
 
 #[test]
 fn polling_survives_a_stalled_first_gateway() {
+    check_polling(false);
+}
+
+#[test]
+fn slow_healthy_gateways_can_use_a_full_polling_round() {
+    check_polling(true);
+}
+
+fn check_polling(slow: bool) {
     use std::net::TcpListener;
     for single in [true, false] {
         let dir = std::env::temp_dir().join(format!("ie-poll-{}", Uuid::new_v4()));
@@ -222,12 +231,15 @@ fn polling_survives_a_stalled_first_gateway() {
                     len = v.trim().parse().unwrap();
                 }
             }
-            if get && !healthy {
+            if get && !healthy && !slow {
                 held.push(stream);
                 continue;
             }
             if get {
                 served += 1;
+                if slow {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
             } else {
                 assert!(!healthy);
                 let mut bytes = vec![0; len];
@@ -260,7 +272,7 @@ fn polling_survives_a_stalled_first_gateway() {
             "single={single} {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!((held.len(), served), (1, 1));
+        assert_eq!((held.len(), served), (usize::from(!slow), 1));
     }
 }
 

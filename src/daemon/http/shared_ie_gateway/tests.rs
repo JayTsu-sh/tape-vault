@@ -3207,27 +3207,47 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
     robot.move_medium_once(map.dt_start, actual_home).unwrap();
     catalog.set_robot_only_fixture(&serial, true).await;
     let (events, returned_events) = mpsc::channel();
-    let medium = sim.clone();
     let command_log = Arc::new(Mutex::new(Vec::new()));
-    let drive_log = command_log.clone();
     let robot_log = command_log.clone();
-    let (drive_actor, _) = crate::daemon::drive::spawn_drive_actor_with_shared_ie(
-        control.clone(),
-        drives[0].clone(),
-        4,
-        crate::daemon::file_service::FileService::new(root.join("return-drive")).unwrap(),
-        events.clone(),
-        crate::daemon::drive::DriveActorOptions {
-            writable: false,
-            shared_ie: Some(config.clone()),
-        },
-        move || {
-            let mut device = medium.drive_as(0, 4);
-            device.share_command_log(drive_log.clone());
-            Ok(Box::new(device))
-        },
-    )
-    .unwrap();
+    let spawn_drive = |node: u8, reset: bool| {
+        let medium = sim.clone();
+        let drive_log = command_log.clone();
+        let (actor, _) = crate::daemon::drive::spawn_drive_actor_with_shared_ie(
+            control.clone(),
+            drives[0].clone(),
+            node,
+            crate::daemon::file_service::FileService::new(
+                root.join(format!("return-drive-{node}")),
+            )
+            .unwrap(),
+            events.clone(),
+            crate::daemon::drive::DriveActorOptions {
+                writable: false,
+                shared_ie: Some(config.clone()),
+            },
+            move || {
+                let mut device = medium.drive_as(0, u32::from(node));
+                if reset {
+                    use crate::scsi::sim::{Fault, FaultAction};
+                    device.inject(Fault {
+                        opcode: crate::scsi::cdb::opcode::TEST_UNIT_READY,
+                        after: 0,
+                        remaining: 1,
+                        action: FaultAction::CheckCondition {
+                            sense_key: 6,
+                            asc: 0x29,
+                            ascq: 0,
+                        },
+                    });
+                }
+                device.share_command_log(drive_log.clone());
+                Ok(Box::new(device))
+            },
+        )
+        .unwrap();
+        actor
+    };
+    let mut drive_actor = spawn_drive(4, false);
     let spawn_changer = |node: u8| {
         let medium = sim.clone();
         let log = robot_log.clone();
@@ -3265,7 +3285,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
             }
         }
     };
-    let start_actor = |actor: &crate::daemon::multilib::LibraryRuntime, round| {
+    let recover_actor = |actor: &crate::daemon::multilib::LibraryRuntime, round| {
         let permission = Arc::new(Permission::default());
         let grant = |phase| {
             assert!(permission.renew(round, phase, Instant::now() + Duration::from_secs(90)))
@@ -3282,33 +3302,44 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
         assert!(matches!(event, ExecEvent::Fenced { .. }), "{event:?}");
         grant(Phase::Execution);
         actor.exec.send(ExecRequest::Recover { round }).unwrap();
-        let event = next_event();
+        (permission, next_event())
+    };
+    let start_actor = |actor: &crate::daemon::multilib::LibraryRuntime, round| {
+        let (permission, event) = recover_actor(actor, round);
         assert!(matches!(event, ExecEvent::Serving { .. }), "{event:?}");
-        grant(Phase::Serving);
+        assert!(permission.renew(
+            round,
+            Phase::Serving,
+            Instant::now() + Duration::from_secs(90)
+        ));
         permission
     };
-    let drive_permission = start_actor(&drive_actor, reacquired_drive.round + 5);
+    let mut drive_permission = start_actor(&drive_actor, reacquired_drive.round + 5);
     let mut changer_permission = start_actor(&return_changer, changer_claim.round);
     sim.load_into_drive("T001L8", 0).unwrap();
     let input = json!({"management_domain":domain,"barcodes":["T001L8"],"library":serial,"location":"homeslot"});
     let deadline = Instant::now() + Duration::from_secs(85);
-    let prepare_drive_return = async || loop {
-        let mut input = input.clone();
-        input["request_id"] = json!(Uuid::new_v4());
-        let (status, prepared) = send("POST", "/admin/move-batches/prepare", input.clone()).await;
-        if status == StatusCode::OK {
-            if prepared["items"][0]["state"] == "prepared" {
-                break (input, prepared);
+    let prepare_drive_return = async || {
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            let mut input = input.clone();
+            input["request_id"] = json!(Uuid::new_v4());
+            let (status, prepared) =
+                send("POST", "/admin/move-batches/prepare", input.clone()).await;
+            if status == StatusCode::OK {
+                if prepared["items"][0]["state"] == "prepared" {
+                    break (input, prepared);
+                }
+            } else {
+                assert_eq!(
+                    (status, &prepared["error"]),
+                    (StatusCode::CONFLICT, &json!("move_source_changed")),
+                    "{prepared}"
+                );
             }
-        } else {
-            assert_eq!(
-                (status, &prepared["error"]),
-                (StatusCode::CONFLICT, &json!("move_source_changed")),
-                "{prepared}"
-            );
+            assert!(Instant::now() < until, "{prepared}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(Instant::now() < deadline, "{prepared}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
     };
     let (mut denied, prepared) = prepare_drive_return().await;
     catalog
@@ -3847,7 +3878,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
     };
     // A complete current 05/24/00 leaves the same cartridge threaded.
     // The next request must still be able to return it to storage.
-    sim.reject_unloads(true);
+    sim.reject_unloads_then_reset(true);
     Box::pin(async {
         let publish = async || {
             let sample = executor::management::capture_changer(
@@ -3885,6 +3916,32 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
         assert_eq!(counts(), initial);
         sim.remove_test_storage(1, "OCCUPYL8");
         publish().await;
+        // The original issuer stops at the first TUR after persisting the
+        // rejection. A reset on the successor's first TUR must stop it too.
+        let first = reacquired_drive.round + 5;
+        let until = Instant::now() + Duration::from_secs(15);
+        while drive_permission.allows(first, Phase::Serving) {
+            assert!(Instant::now() < until, "rejected unload did not stop the issuer");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let event = next_event();
+        assert!(matches!(event, ExecEvent::Lost { round, .. } if round == first), "{event:?}");
+        let pending = async || catalog.pending_move_execution_fixture(namespace, &serial).await;
+        let rejected = pending().await;
+        assert!(rejected["unload_rejection"].is_object(), "{rejected}");
+        let failed = spawn_drive(6, true);
+        let (_, event) = recover_actor(&failed, first + 1);
+        assert!(matches!(event, ExecEvent::Lost {round, ref reason} if round == first + 1 && reason.contains("0x29")), "{event:?}");
+        assert_eq!(pending().await, rejected);
+        assert_eq!(counts(), (initial.0 + 1, initial.1));
+        drive_actor = spawn_drive(7, false);
+        let (permit, event) = recover_actor(&drive_actor, first + 2);
+        assert!(matches!(event, ExecEvent::Serving {ref summary, ..} if summary.contains("仍有介质")), "{event:?}");
+        let adopted = pending().await;
+        assert_eq!(adopted["unload_rejection"], rejected["unload_rejection"]);
+        assert_eq!(adopted["unload"]["command"], rejected["unload"]["command"]);
+        drive_permission = permit;
+        assert!(drive_permission.renew(first + 2, Phase::Serving, Instant::now() + Duration::from_secs(90)));
         let url = format!(
             "{}?management_domain={domain}",
             receipt["status_url"].as_str().unwrap()
@@ -3896,7 +3953,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
             if item["state"] == "rejected" {
                 assert_eq!(item["reason"], "device_rejected", "{status}");
                 assert_eq!(item["execution"]["phase"], "unloading");
-                assert!(item["execution"]["unload"]["command"].is_string());
+                assert_eq!(item["execution"]["unload"]["command"], rejected["unload"]["command"]);
                 assert_eq!(item["execution"]["unload"]["settled"], false);
                 break;
             }
@@ -3908,14 +3965,22 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
         publish().await;
     })
     .await;
-    sim.reject_unloads(false);
+    sim.reject_unloads_then_reset(false);
     catalog
         .unbound_mount_fixture(&serial, "T001L8", media)
         .await;
     assert_eq!(counts(), (initial.0 + 1, initial.1));
     let initial = counts();
     let (mut stale, proof) = prepare_drive_return().await;
+    let (mut disputed, disputed_proof) = prepare_drive_return().await;
+    disputed["source_proofs"] = disputed_proof["source_proofs"].clone();
     let revision = revise("dispute", None).await;
+    let (_, blocked) = send("POST", "/admin/move-batches", disputed).await;
+    assert_eq!(
+        blocked["items"][0]["reason"], "identity_unverified",
+        "{blocked}"
+    );
+    assert_eq!(counts(), initial);
     let (_,frozen_receipt)=send("POST","/admin/move-batches/prepare",json!({"management_domain":domain,"request_id":Uuid::new_v4(),"barcodes":["T001L8"],"library":logical,"location":"homeslot"})).await;
     assert_eq!(
         frozen_receipt["items"][0]["reason"], "identity_unverified",
@@ -3925,6 +3990,10 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
     stale["source_proofs"] = proof["source_proofs"].clone();
     let (_, blocked) = send("POST", "/admin/move-batches", stale).await;
     assert_eq!(blocked["items"][0]["state"], "rejected", "{blocked}");
+    assert_eq!(
+        blocked["items"][0]["reason"], "identity_revision_changed",
+        "{blocked}"
+    );
     assert_eq!(counts(), initial);
     let (mut input, verified) = prepare_drive_return().await;
     check_foreign_pool("homeslot").await;
@@ -4416,6 +4485,9 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
     })
     .await;
     sim.set_inventory_fault(None);
+    // The preceding faults deliberately prevent settlement. Measure recovery
+    // from the first point a complete inventory can be observed again.
+    let recovery_deadline = Instant::now() + Duration::from_secs(8);
     let terminal = loop {
         let (status, receipt) = send("GET", &status_url, Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{receipt}");
@@ -4423,7 +4495,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
             break receipt;
         }
         assert_eq!(receipt["status"], "in_progress", "{receipt}");
-        if Instant::now() >= deadline {
+        if Instant::now() >= recovery_deadline {
             let claim = changer_claim;
             let job = catalog
                 .next_changer_move(&serial, route, claim)

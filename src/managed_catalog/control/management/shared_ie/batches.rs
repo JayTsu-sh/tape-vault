@@ -682,30 +682,28 @@ async fn resolve_move_source(
             }
             Err(err) => return Err(err),
         }
-    } else if requested.location == "homeslot" && robot_only {
-        match history::verified_home(tr, ns, serial, barcode, logical).await {
-            Ok(Some((a, m))) if a == home && Some(&m) == placement.robot_map.as_ref() => {}
-            Ok(None) => return Ok(Some(reject("home_unverified"))),
-            Ok(Some(_)) => return Ok(Some(reject("home_conflict"))),
-            Err(err) if matches!(err.domain(), CatalogError::HomeConflict) => {
-                return Ok(Some(reject("home_conflict")));
-            }
-            Err(err) => return Err(err),
-        }
     } else if requested.location == "homeslot" {
-        let Some((identity, current_map)) =
-            library_observations::storage_medium_at(tr, ns, serial, placement.address).await?
-        else {
-            return Ok(Some(reject("home_unverified")));
-        };
-        match history::check_identity(tr, serial, barcode, identity, false).await {
-            Ok(revision) => home_identity = Some((identity, revision)),
-            Err(e) if matches!(e.domain(), CatalogError::Invalid(_)) => {
+        let current_map = if robot_only {
+            let Some(map) = placement.robot_map.as_ref() else {
                 return Ok(Some(reject("home_unverified")));
+            };
+            map.clone()
+        } else {
+            let Some((identity, current_map)) =
+                library_observations::storage_medium_at(tr, ns, serial, placement.address).await?
+            else {
+                return Ok(Some(reject("home_unverified")));
+            };
+            match history::check_identity(tr, serial, barcode, identity, false).await {
+                Ok(revision) => home_identity = Some((identity, revision)),
+                Err(e) if matches!(e.domain(), CatalogError::Invalid(_)) => {
+                    return Ok(Some(reject("home_unverified")));
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
-        }
 
+            current_map
+        };
         match history::checked_mounted_home(
             tr,
             ns,
@@ -717,7 +715,10 @@ async fn resolve_move_source(
         )
         .await
         {
-            Ok(Some(home)) if home == placement.address => {}
+            Ok(Some(home)) if robot_only && !home.shared => {
+                return Ok(Some(reject("home_unverified")));
+            }
+            Ok(Some(home)) if home.address == placement.address => {}
             Ok(None) => return Ok(Some(reject("home_unverified"))),
             Ok(Some(_)) => return Ok(Some(reject("home_conflict"))),
             Err(error) if matches!(error.domain(), CatalogError::HomeConflict) => {
@@ -1123,6 +1124,17 @@ struct AcceptedBatch {
     items: Vec<BatchItemResult>,
 }
 
+#[test]
+fn queued_drive_failure_preserves_identity_reason() {
+    for reason in ["identity_unverified", "identity_revision_changed"] {
+        let task = json!({"status":"failed","result":{"effects":"not_started","reason":reason}});
+        let mut row = json!({});
+        project_drive_return(&mut row, &task);
+        assert_eq!(row["state"], "rejected");
+        assert_eq!(row["reason"], reason);
+    }
+}
+
 fn project_drive_return(item: &mut Value, task: &Value) {
     let execution = &task["execution"];
     if execution.is_object() {
@@ -1158,6 +1170,10 @@ fn project_drive_return(item: &mut Value, task: &Value) {
         Some("failed") => {
             item["reason"] = if task["execution"]["cancel_requested"] == true {
                 json!("original_drive_mount_ended")
+            } else if let Some(reason @ ("identity_unverified" | "identity_revision_changed")) =
+                task["result"]["reason"].as_str()
+            {
+                json!(reason)
             } else {
                 json!("drive_return_refused")
             };
@@ -1691,16 +1707,14 @@ async fn accept_item(
             .copied()
             .ok_or(CatalogError::Incomplete)?;
         let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
-        if !drive_return::still_bound(tr, ns, serial, &prepared.request, path).await? {
-            let reason = if path.namespace == ns
-                && path.source_evidence(tr, serial).await?
-                    == library_observations::SourceEvidence::Missing
-            {
-                "source_unverified"
-            } else {
-                "original_drive_mount_ended"
-            };
-            return Ok(BatchItemResult::reject(reason));
+        match drive_return::check_binding(tr, ns, serial, &prepared.request, path).await? {
+            drive_return::BindingCheck::Current => {}
+            drive_return::BindingCheck::Missing => {
+                return Ok(BatchItemResult::reject("source_unverified"));
+            }
+            drive_return::BindingCheck::Rejected(reason) => {
+                return Ok(BatchItemResult::reject(reason));
+            }
         }
         let queued = QueuedItem {
             handoff: None,
@@ -2047,8 +2061,8 @@ pub(super) async fn project_inbound_phase(
         .position(|item| item.item_id == task.request.request_id)
         .ok_or(CatalogError::Corrupt("共享归槽任务缺少原批次项"))?;
     let result = &mut saved.items[pos];
-    if let Some(reason) = task.refusal_reason() {
-        result.reason = Some(reason.code().into());
+    if let Some(reason) = task.reason_code() {
+        result.reason = Some(reason.into());
     }
     result.state = match task.phase {
         intake::IntakePhase::Locking => BatchItemState::Dispatching,

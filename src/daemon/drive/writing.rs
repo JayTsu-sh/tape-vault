@@ -45,7 +45,10 @@ impl Worker {
                     owner.volume,
                 ))
                 .map_err(catalog)?;
-                reservation::verify_holder(&active.device, active.claim.reservation())
+                reservation::verify_holder_without_ua_retry(
+                    &active.device,
+                    active.claim.reservation(),
+                )
             });
             let mut volume = LtfsVolume::mount(&checked)?;
             volume.set_reservation_guard(Some(active.claim.reservation()));
@@ -80,6 +83,7 @@ impl Worker {
                 epoch,
             )
             .await?;
+            checked.verify_proof()?;
             active.session = recovered.into_volume().into_session();
             active.writer = Some(epoch);
         }

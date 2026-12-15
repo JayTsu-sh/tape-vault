@@ -579,6 +579,23 @@ impl Move {
     }
 }
 
+fn next_move_poll(client: &FdbClient, deadline: Instant, round: &mut usize) -> Option<FdbClient> {
+    std::thread::sleep(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(1)),
+    );
+    let budget = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_secs(3));
+    if budget.is_zero() {
+        return None;
+    }
+    let poll = client.polling_attempt(*round, budget);
+    *round += 1;
+    Some(poll)
+}
+
 pub fn move_batch(
     client: &FdbClient,
     domain: Uuid,
@@ -696,21 +713,13 @@ pub fn move_batch(
         return Ok(());
     }
     let deadline = Instant::now() + Duration::from_secs(900);
+    let mut round = 0;
     while receipt["status"] == "in_progress" {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        let Some(polling) = next_move_poll(client, deadline, &mut round) else {
             receipt["wait_error"] = json!("wait_timeout");
             crate::print_json(receipt);
             return Err(format!("MOVE 批次 {batch} 等待超时，请查询原批次").into());
-        }
-        std::thread::sleep(Duration::from_secs(1).min(remaining));
-        let timeout = deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_secs(3));
-        if timeout.is_zero() {
-            continue;
-        }
-        let polling = client.clone().with_timeouts(Duration::ZERO, timeout);
+        };
         match polling.get_move_batch(domain, batch) {
             Ok(current) => {
                 prepared.verify_receipt(&current)?;
@@ -1142,6 +1151,7 @@ fn return_shared_move(
     // Pin even a null owner. Later polls cannot switch to a different library.
     let resolved = serde_json::from_value(receipt["logical_library"].clone())?;
     let deadline = Instant::now() + Duration::from_secs(900);
+    let mut round = 0;
     let mut current = receipt;
     loop {
         match current["execution"]["phase"].as_str() {
@@ -1168,36 +1178,25 @@ fn return_shared_move(
             }
             _ => {}
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        let Some(polling) = next_move_poll(client, deadline, &mut round) else {
             current["wait_error"] = json!("wait_timeout");
             crate::print_json(current);
             return Err("共享收回等待超时，请查询原操作".into());
-        }
-        std::thread::sleep(remaining.min(Duration::from_secs(1)));
-        let budget = deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_secs(3));
-        if !budget.is_zero() {
-            match client
-                .clone()
-                .with_timeouts(Duration::ZERO, budget)
-                .get_ie_intake(domain, &original.serial, original.request)
-            {
-                Ok(status) => {
-                    FdbClient::verify_return_receipt(
-                        &status,
-                        &original.serial,
-                        &original.barcode,
-                        resolved,
-                        original.request,
-                        original.generation,
-                    )?;
-                    current = status;
-                }
-                Err(ClientError::NoLeader(_)) => {}
-                Err(error) => return Err(error.into()),
+        };
+        match polling.get_ie_intake(domain, &original.serial, original.request) {
+            Ok(status) => {
+                FdbClient::verify_return_receipt(
+                    &status,
+                    &original.serial,
+                    &original.barcode,
+                    resolved,
+                    original.request,
+                    original.generation,
+                )?;
+                current = status;
             }
+            Err(ClientError::NoLeader(_)) => {}
+            Err(error) => return Err(error.into()),
         }
     }
 }

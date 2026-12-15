@@ -896,6 +896,39 @@ async fn mismatched_claim_ends_and_next_inbound_stays_visible_until_unlock() {
             .unwrap();
         assert_eq!(own["slots"][n]["state"], "unlocking");
         assert_eq!(own["slots"][n]["move_operation"], json!(operation));
+        assert!(own["slots"][n]["cleanup"].is_null());
+        // In this uncommitted view the lock must be released without arrival.
+        let IntakePhase::Unlocking { lock, .. } = active.phase else {
+            panic!("expected locked station")
+        };
+        active.phase = IntakePhase::Unlocking {
+            lock,
+            arrived: false,
+        };
+        active.refusal = Some(CleanupReason::OriginalOwnerChanged);
+        for (cancel, reason) in [(false, "source_owner_changed"), (true, "cancel_requested")] {
+            active.cancel_requested = cancel;
+            write(&tr, &native_device::library_gate(ns, &serial), &active).unwrap();
+            write(&tr, &task_key(&serial, operation), &active).unwrap();
+            let own = logical_ie_status_at(&tr, ns, &serial, owner, &Value::Null)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                own["slots"][n]["cleanup"],
+                json!({"operation":operation,"state":"unlocking","reason":reason})
+            );
+            assert_eq!(own["slots"][n]["reason"], reason);
+            assert_eq!(active.receipt()["reason"], reason);
+            let other = logical_ie_status_at(&tr, ns, &serial, Uuid::new_v4(), &Value::Null)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                other["slots"][n],
+                json!({"address":source,"state":"reserved"})
+            );
+        }
         drop(tr);
         assert_eq!(row["move_operation"], json!(operation));
         assert_eq!(

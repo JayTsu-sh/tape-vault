@@ -28,7 +28,7 @@ pub(in crate::daemon) fn current_device_rejection(error: &TapeError) -> Option<&
     }
 }
 
-fn confirmed_response(cdb: &[u8], error: &TapeError) -> bool {
+pub(in crate::daemon) fn confirmed_response(cdb: &[u8], error: &TapeError) -> bool {
     if crate::scsi::reservation::ownership_lost(error) {
         return false;
     }
