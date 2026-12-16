@@ -169,6 +169,9 @@ impl Worker {
     ) -> std::result::Result<(), ReadError> {
         use crate::managed_catalog::{RecallRequest, WriteRecall};
         let control = &self.control;
+        if active.suspended.is_some() {
+            return Err(ReadError::Deferred);
+        }
         let request = &queued.request;
         let pool = request
             .pool_id
@@ -206,7 +209,7 @@ impl Worker {
                         write: Some(WriteRecall {
                             avoid_node: None,
                             resume: Some((self.drive.clone(), self.node)),
-                            member: Some(request.operation_id),
+                            member: None,
                             upload: None,
                             node_epoch: None,
                             rotate_writer: false,

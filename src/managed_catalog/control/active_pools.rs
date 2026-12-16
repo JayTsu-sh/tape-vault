@@ -671,11 +671,12 @@ mod tests {
         append_component(&mut gate, serial.as_bytes());
         let tr = catalog.db.create_trx().unwrap();
         assert!(tr.get(&gate, false).await.unwrap().is_none());
+        // A malformed mechanical gate must abort metadata creation without any writes.
         tr.set(&gate, b"retained-maintenance");
         tr.commit().await.unwrap();
         assert!(matches!(
             catalog.create_active_pool(&serial, route, 100, &busy).await,
-            Err(CatalogError::PoolBusy)
+            Err(CatalogError::Corrupt(_))
         ));
         let tr = catalog.db.create_trx().unwrap();
         assert!(

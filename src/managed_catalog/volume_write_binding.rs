@@ -556,8 +556,10 @@ impl ManagedCatalog {
         for drive in control::management::handoff::drive::devices_at(&tr, ns, serial).await? {
             if drive != serial
                 && let Some(record) = current(&tr, &owner_key(ns, serial, &drive)).await?
-                && let Phase::Reading { volume } | Phase::Draining { volume } = record.phase
-                && (member.is_none() || record.identity_wait)
+                && let Some(volume) = record.loaded_volume()
+                && (member.is_none()
+                    || record.identity_wait
+                    || matches!(record.phase, Phase::Fencing { .. }))
             {
                 excluded.insert(volume);
             }

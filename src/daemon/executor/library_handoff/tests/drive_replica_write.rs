@@ -592,6 +592,50 @@ fn exercise_native_sim(
     for index in 0..if single { 1 } else { 2 } {
         TapeDrive::new(&sim.drive_as(index, 2)).load().unwrap();
     }
+    if single {
+        // Setup moved both tapes outside the actors. Reconcile the second
+        // drive too, without advertising it as a destination for this test.
+        let parked = DeviceClaim {
+            node: 4,
+            round: 600,
+        };
+        let second = sim.drive_as(1, u32::from(parked.node));
+        let observed = reservation::read_handoff_status(&second).unwrap();
+        let prior = rt
+            .block_on(catalog.begin_drive_read_fence(
+                &serial,
+                route,
+                drive_serials[1],
+                parked,
+                &observed,
+            ))
+            .unwrap();
+        assert!(matches!(
+            reservation::fence_expected(
+                &second,
+                parked.reservation(),
+                prior.map(|p| p.reservation())
+            )
+            .unwrap(),
+            FenceOutcome::Fenced { .. }
+        ));
+        assert!(
+            changer
+                .read_all_status()
+                .unwrap()
+                .iter()
+                .any(|r| r.address == map.dt_start + 1 && !r.full)
+        );
+        reservation::verify_holder(&second, parked.reservation()).unwrap();
+        rt.block_on(catalog.confirm_idle_read_drive(
+            &serial,
+            route,
+            drive_serials[1],
+            parked,
+            (0, 0),
+        ))
+        .unwrap();
+    }
     let writes = Arc::new(Writes::default());
     let mut runtimes = Vec::new();
     let mut handles = Vec::new();

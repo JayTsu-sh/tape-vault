@@ -423,7 +423,7 @@ impl Worker {
                 None => DriveRecovery::LoadedWithoutOwner,
             });
         }
-        let recall_mount = control
+        let (recall_mount, paused_volume) = control
             .catalog
             .require_drive_read_fence(&control.serial, control.route, &self.drive, active.claim)
             .await
@@ -556,7 +556,7 @@ impl Worker {
         }
         let verify_recall_mount = || verify_identity(&active.device, recall_mount);
         verify_recall_mount()?;
-        if empty && recall_mount.is_some() {
+        if empty && (recall_mount.is_some() || paused_volume.is_some()) {
             return Err(unavailable("原召回装载尚未结清，不能确认为空驱动器"));
         }
         if empty {
@@ -576,7 +576,9 @@ impl Worker {
         }
         let label = read_label_only(&checked)?;
         verify_recall_mount()?;
-        if recall_mount.is_some_and(|mount| mount.volume != label.volume_uuid) {
+        if paused_volume.is_some_and(|v| v != label.volume_uuid)
+            || recall_mount.is_some_and(|mount| mount.volume != label.volume_uuid)
+        {
             return Err(unavailable("接管驱动器时原召回卷标与实际磁带不符"));
         }
         if let DriveMoveRecovery::RejectedUnload(expected) = recovery

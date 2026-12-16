@@ -1816,22 +1816,26 @@ impl ManagedCatalog {
         tr.commit().await.unwrap();
     }
 
-    pub(crate) async fn request_recall_fixture(
+    pub(crate) async fn install_recall_target_fixture(
         &self,
         serial: &str,
-        route: ActiveLibraryRoute,
+        ns: Uuid,
         pool: Uuid,
         volume: Uuid,
-    ) -> crate::managed_catalog::DriveRecall {
-        use crate::managed_catalog::{RecallRequest, control::*, drive_ownership};
-        let catalog = self;
-        let ns = route.route.namespace;
-        let drive = "SIMDRV0000";
-        let tr = catalog.db.create_trx().unwrap();
-        let key = drive_ownership::owner_key(ns, serial, drive);
-        let mut owner = drive_ownership::current(&tr, &key).await.unwrap().unwrap();
-        owner.densities = 1;
-        drive_ownership::store(&tr, &key, owner).unwrap();
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        Self::install_recall_target(&tr, serial, ns, pool, volume);
+        tr.commit().await.unwrap();
+    }
+
+    fn install_recall_target(
+        tr: &foundationdb::Transaction,
+        serial: &str,
+        ns: Uuid,
+        pool: Uuid,
+        volume: Uuid,
+    ) {
+        use crate::managed_catalog::{VolumePlacement, control::*};
         let target = "T002L8";
         tr.set(
             &namespace_assignment_key(ns, pool, serial, target),
@@ -1852,6 +1856,25 @@ impl ManagedCatalog {
                 barcode: target.into(),
             }),
         );
+    }
+
+    pub(crate) async fn request_recall_fixture(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        pool: Uuid,
+        volume: Uuid,
+    ) -> crate::managed_catalog::DriveRecall {
+        use crate::managed_catalog::{RecallRequest, drive_ownership};
+        let catalog = self;
+        let ns = route.route.namespace;
+        let drive = "SIMDRV0000";
+        let tr = catalog.db.create_trx().unwrap();
+        let key = drive_ownership::owner_key(ns, serial, drive);
+        let mut owner = drive_ownership::current(&tr, &key).await.unwrap().unwrap();
+        owner.densities = 1;
+        drive_ownership::store(&tr, &key, owner).unwrap();
+        Self::install_recall_target(&tr, serial, ns, pool, volume);
         tr.commit().await.unwrap();
         catalog
             .request_drive_recall(

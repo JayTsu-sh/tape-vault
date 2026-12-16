@@ -619,6 +619,49 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
                     .iter()
                     .any(|(id, _)| *id == prior_owner.volume)
             );
+            // The worker may already have suspended locally while publication failed.
+            let expected = catalog
+                .current_recall_mount(&serial, route, &prior_owner)
+                .await
+                .unwrap();
+            catalog
+                .set_drive_identity_wait(&serial, route, &prior_owner, expected, false)
+                .await
+                .unwrap();
+            let queued = crate::daemon::drive_upload_spool::DeferredUpload {
+                request: crate::managed_catalog::ActiveFileRequest {
+                    namespace: ns,
+                    parent: Uuid::new_v4(),
+                    parent_path: b"/".to_vec(),
+                    name: b"file".to_vec(),
+                    file_id: Uuid::new_v4(),
+                    expected_version: None,
+                    operation_id: Uuid::new_v4(),
+                    request_epoch: 1,
+                    library_serial: serial.clone(),
+                    pool_id: Some(old.pool_id),
+                    barcode: None,
+                    expected_size: 1,
+                    expected_digest: crate::managed_catalog::ContentDigest::Sha256([0; 32]),
+                },
+                volume,
+                body: spool.join("deferred"),
+            };
+            assert!(matches!(
+                Box::pin(worker.resume_deferred(&mut active, &permit, queued)).await,
+                Err(ReadError::Deferred)
+            ));
+            assert!(
+                catalog
+                    .pending_drive_recall(&serial, route)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            catalog
+                .set_drive_identity_wait(&serial, route, &prior_owner, expected, true)
+                .await
+                .unwrap();
             let deferred = crate::managed_catalog::RecallRequest {
                 id: Uuid::new_v4(),
                 pool: old.pool_id,
@@ -828,7 +871,15 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
                 }
                 sim.insert_cartridge(SimCartridge::blank("T003L8", 1 << 20), 0)
                     .unwrap();
+                let observed = reservation::read_status(&active.device).unwrap();
                 let (successor, mut replacement, lease) = replace().await;
+                assert_eq!(
+                    catalog
+                        .begin_drive_read_fence(&serial, route, name, replacement.claim, &observed)
+                        .await
+                        .unwrap(),
+                    Some(active.claim)
+                );
                 assert!(
                     catalog
                         .confirm_drive_read_owner(
@@ -856,6 +907,20 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
                 sim.set_drive_source_address(0, Some(map.storage_start + 1));
                 assert!(verify().await.is_err());
                 sim.set_drive_source_address(0, Some(map.storage_start));
+                verify().await.unwrap();
+                let new_changer = DeviceClaim {
+                    node: 3,
+                    round: claim.round + 3,
+                };
+                catalog
+                    .begin_recall_changer(
+                        &serial,
+                        route,
+                        new_changer,
+                        &reservation::read_status(&device).unwrap(),
+                    )
+                    .await
+                    .unwrap();
                 let (recovered, ()) = tokio::join!(
                     Box::pin(successor.recover(&mut replacement, &lease)),
                     async {
@@ -867,7 +932,20 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
                                 .unwrap()
                                 .is_none()
                         );
-                        verify().await.unwrap();
+                        catalog
+                            .confirm_recall_changer(&serial, route, new_changer)
+                            .await
+                            .unwrap();
+                        let new_device = sim.changer_as(3);
+                        reservation::fence(&new_device, new_changer.reservation()).unwrap();
+                        crate::daemon::changer::verify_rejected_inventory(
+                            &worker.control,
+                            new_changer,
+                            &new_device,
+                            &pending().await,
+                        )
+                        .await
+                        .unwrap();
                     }
                 );
                 let recovered = recovered.unwrap();
@@ -937,6 +1015,39 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
         if matches!(scenario, Scenario::RecallTakeover) {
             let (successor, mut replacement, lease) = replace().await;
             assert!(matches!(pending().await.phase, RecallPhase::Waiting));
+            catalog
+                .cancel_unstarted_recall(&serial, route, recall.id)
+                .await
+                .unwrap();
+            let blocked = crate::managed_catalog::RecallRequest {
+                id: Uuid::new_v4(),
+                pool: old.pool_id,
+                volume: old.volume_id.unwrap(),
+                timeout: Duration::from_secs(10),
+                yield_after: None,
+                write: None,
+            };
+            assert!(
+                catalog
+                    .request_drive_recall(&serial, route, &blocked, &["OTHER_DRIVE"])
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let pool = catalog
+                .active_pool_for_route(&serial, route, old.pool_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                !catalog
+                    .appendable_pool_volumes(&serial, route, &pool, None, None)
+                    .await
+                    .unwrap()
+                    .items
+                    .iter()
+                    .any(|(id, _)| *id == blocked.volume)
+            );
             assert!(
                 Box::pin(successor.recover(&mut replacement, &lease))
                     .await
@@ -948,10 +1059,6 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
                 .unwrap()
                 .serving();
             assert_eq!(owner.unwrap().volume, old.volume_id.unwrap());
-            catalog
-                .cancel_unstarted_recall(&serial, route, recall.id)
-                .await
-                .unwrap();
             std::fs::remove_dir_all(spool).unwrap();
             return;
         }
@@ -1354,6 +1461,71 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
             assert!(stop().await);
             assert_eq!(receipt(id).await["reason"], "home_conflict");
             assert!(active.owner.is_none());
+            let next = DeviceClaim {
+                node: 2,
+                round: claim.round + 1,
+            };
+            catalog
+                .begin_drive_read_fence(
+                    &serial,
+                    route,
+                    name,
+                    next,
+                    &reservation::read_status(&active.device).unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                catalog
+                    .drive_read_status(&serial, route, name)
+                    .await
+                    .unwrap()
+                    .paused
+            );
+            assert!(
+                catalog
+                    .confirm_idle_read_drive(&serial, route, name, next, (1, 0))
+                    .await
+                    .is_err()
+            );
+            let second = Uuid::new_v4();
+            let pool = catalog
+                .tape_assignment(&serial, "T001L8")
+                .await
+                .unwrap()
+                .unwrap()
+                .pool_id;
+            catalog
+                .install_recall_target_fixture(&serial, ns, pool, second)
+                .await;
+            let wrong = DriveReadOwner {
+                drive: name.into(),
+                claim: next,
+                volume: second,
+            };
+            assert!(matches!(
+                catalog
+                    .confirm_drive_read_owner(&serial, route, &wrong, (1, 0))
+                    .await
+                    .unwrap_err()
+                    .domain(),
+                crate::managed_catalog::CatalogError::OwnerFenced
+            ));
+            let correct = DriveReadOwner {
+                volume: owner.volume,
+                ..wrong
+            };
+            catalog
+                .confirm_drive_read_owner(&serial, route, &correct, (1, 0))
+                .await
+                .unwrap();
+            assert!(
+                !catalog
+                    .drive_read_status(&serial, route, name)
+                    .await
+                    .unwrap()
+                    .paused
+            );
         } else {
             assert!(start(UnloadAdmission::Checked(None)).await);
             assert!(!start(UnloadAdmission::RequestDispatch).await);

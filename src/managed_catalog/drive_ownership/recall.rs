@@ -255,6 +255,23 @@ pub(crate) struct RecallRequest {
     pub(crate) write: Option<WriteRecall>,
 }
 
+impl RecallRequest {
+    // Resolve the staged body's operation domain in the transaction that
+    // checks its refusal and persists the recall. Do not trust a worker hint.
+    async fn resolved_write(&self, tr: &Transaction, ns: Uuid) -> Result<Option<WriteRecall>> {
+        let mut intent = self.write.clone();
+        if let Some(write) = intent.as_mut().filter(|w| w.resume.is_some()) {
+            let member = control::replicated_pools::archive::authorize_recall(
+                tr, ns, self.pool, self.id, None, true,
+            )
+            .await?;
+            write.member = member.then_some(self.id);
+            write.upload = (!member).then_some(self.id);
+        }
+        Ok(intent)
+    }
+}
+
 pub(crate) struct RecallCandidate<'a> {
     pub(crate) map: &'a ElementAddressMap,
     pub(crate) drive: &'a str,
@@ -860,7 +877,9 @@ async fn require_rejection_inventory(
     {
         return Err(CatalogError::PoolBusy);
     }
-    require_changer(tr, ns, serial, evidence.changer).await?;
+    if ready_changer_at(tr, ns, serial).await? != Some(evidence.changer) {
+        return Err(CatalogError::PoolBusy);
+    }
     require_eviction_home(tr, ns, serial, old, false).await
 }
 
@@ -1195,7 +1214,9 @@ impl ManagedCatalog {
                         let key = owner_key(ns, serial, drive);
                         let record = current(&tr, &key).await?.ok_or(CatalogError::OwnerFenced)?;
                         let phase = Phase::Idle;
-                        if record.claim != claim
+                        if record.identity_wait
+                            || record.recall_mount.is_some()
+                            || record.claim != claim
                             || !(matches!(record.phase, Phase::Fencing { .. })
                                 || record.phase == phase)
                         {
@@ -1409,11 +1430,14 @@ impl ManagedCatalog {
                             request.write.as_ref().and_then(|w| w.resume.as_ref())
                             && current(&tr, &owner_key(ns, serial, drive))
                                 .await?
-                                .is_some_and(|r| r.identity_wait)
+                                .is_none_or(|r| {
+                                    r.identity_wait || matches!(r.phase, Phase::Fencing { .. })
+                                })
                         {
                             // Keep the staged body on its original worker, without reserving the library.
                             return Ok(None);
                         }
+                        let write_intent = request.resolved_write(&tr, ns).await?;
                         let refused = tr
                             .get(
                                 &rejection_key(
@@ -1421,7 +1445,7 @@ impl ManagedCatalog {
                                     serial,
                                     request.id,
                                     request.pool,
-                                    request.write.as_ref(),
+                                    write_intent.as_ref(),
                                 ),
                                 false,
                             )
@@ -1442,19 +1466,21 @@ impl ManagedCatalog {
                             .map(crate::tape::recall_density)
                             .unwrap_or(0);
                         let mut idle = false;
-                        for drive in drives {
+                        // A spool can restrict the destination to one drive. Occupancy
+                        // still has to be checked on every drive in the physical library.
+                        let devices =
+                            control::management::handoff::drive::devices_at(&tr, ns, serial)
+                                .await?;
+                        for drive in devices.iter().filter(|d| *d != serial) {
                             let Some(record) = current(&tr, &owner_key(ns, serial, drive)).await?
                             else {
                                 continue;
                             };
-                            if record.phase
-                                == (Phase::Reading {
-                                    volume: request.volume,
-                                })
-                            {
+                            if record.loaded_volume() == Some(request.volume) {
                                 return Ok(None);
                             }
                             if refused
+                                && drives.contains(&drive.as_str())
                                 && !idle
                                 && let Some(w) = &request.write
                                 && w.resume.as_ref().is_none_or(|(name, node)| {
@@ -1490,7 +1516,7 @@ impl ManagedCatalog {
                             timing: Some(timing),
                             barcode: placement.barcode,
                             phase: RecallPhase::Waiting,
-                            write: request.write.clone(),
+                            write: write_intent,
                             unload_rejection: None,
                             admitted_step: None,
                         };
@@ -2167,7 +2193,10 @@ mod tests {
             &tr,
             &owner_key(ns, serial, "C"),
             Record {
-                phase: Phase::Fencing { prior: None },
+                phase: Phase::Fencing {
+                    prior: None,
+                    prior_volume: None,
+                },
                 ..record
             },
         )
@@ -2194,6 +2223,44 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "需要独立 FDB_TEST_CLUSTER"]
+    async fn deferred_ordinary_upload_shares_http_refusal_across_wait_ids() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        let ns = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let mut request = RecallRequest {
+            id: operation,
+            volume: Uuid::new_v4(),
+            pool: Uuid::new_v4(),
+            timeout: Duration::from_secs(30),
+            yield_after: None,
+            write: Some(WriteRecall {
+                resume: Some(("DRV".into(), 1)),
+                member: None,
+                upload: None,
+                node_epoch: None,
+                avoid_node: None,
+                rotate_writer: false,
+            }),
+        };
+        let deferred = request.resolved_write(&tr, ns).await.unwrap().unwrap();
+        assert_eq!(deferred.member, None);
+        assert_eq!(deferred.upload, Some(operation));
+        let key = rejection_key(ns, "LIB", request.id, request.pool, Some(&deferred));
+        tr.set(&key, b"refused");
+        request.id = Uuid::new_v4();
+        let http = request.write.as_mut().unwrap();
+        http.resume = None;
+        http.upload = Some(operation);
+        let retry = request.resolved_write(&tr, ns).await.unwrap();
+        let lookup = rejection_key(ns, "LIB", request.id, request.pool, retry.as_ref());
+        assert!(tr.get(&lookup, false).await.unwrap().is_some());
     }
 
     #[test]

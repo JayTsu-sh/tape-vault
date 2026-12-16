@@ -97,10 +97,18 @@ impl ReadCatalogFence<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields, tag = "phase", rename_all = "snake_case")]
 pub(super) enum Phase {
-    Fencing { prior: Option<DeviceClaim> },
-    Reading { volume: Uuid },
+    Fencing {
+        prior: Option<DeviceClaim>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prior_volume: Option<Uuid>,
+    },
+    Reading {
+        volume: Uuid,
+    },
     Idle,
-    Draining { volume: Uuid },
+    Draining {
+        volume: Uuid,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -130,6 +138,19 @@ pub(super) struct Record {
     pub(super) identity_wait: bool,
 }
 
+impl Record {
+    // Physical occupancy survives a change in execution authority.
+    pub(super) fn loaded_volume(self) -> Option<Uuid> {
+        match self.phase {
+            Phase::Reading { volume } | Phase::Draining { volume } => Some(volume),
+            Phase::Fencing { prior_volume, .. } => {
+                prior_volume.or(self.recall_mount.map(|m| m.volume))
+            }
+            Phase::Idle => None,
+        }
+    }
+}
+
 fn zero_densities(value: &u16) -> bool {
     *value == 0
 }
@@ -153,7 +174,13 @@ pub(super) async fn current(tr: &Transaction, key: &[u8]) -> Result<Option<Recor
             let record: Record = serde_json::from_slice(&bytes)
                 .map_err(|_| CatalogError::Corrupt("驱动器 owner 记录格式无效"))?;
             record.claim.validate()?;
-            if let Phase::Fencing { prior: Some(prior) } = record.phase {
+            if let Phase::Fencing { prior_volume, .. } = record.phase
+                && ((record.identity_wait && prior_volume.is_none())
+                    || prior_volume.is_some_and(|v| v.is_nil() || record.recall_mount.is_some_and(|m| m.volume != v)))
+            {
+                return Err(CatalogError::Corrupt("隔离意图的暂停卷身份不符"));
+            }
+            if let Phase::Fencing { prior: Some(prior), .. } = record.phase {
                 prior.validate()?;
                 if prior.round >= record.claim.round || prior.node == record.claim.node {
                     return Err(CatalogError::Corrupt("驱动器隔离意图的前一 owner 无效"));
@@ -342,7 +369,7 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         drive: &str,
         claim: DeviceClaim,
-    ) -> Result<Option<RecallMount>> {
+    ) -> Result<(Option<RecallMount>, Option<Uuid>)> {
         let tr = self.db.create_trx()?;
         let ns = fencing_namespace(&tr, serial, route, drive).await?;
         require_read_role(&tr, ns, drive).await?;
@@ -350,7 +377,13 @@ impl ManagedCatalog {
             .await?
             .filter(|record| record.claim == claim && matches!(record.phase, Phase::Fencing { .. }))
             .ok_or(CatalogError::OwnerFenced)?;
-        Ok(record.recall_mount)
+        Ok((
+            record.recall_mount,
+            record
+                .identity_wait
+                .then(|| record.loaded_volume())
+                .flatten(),
+        ))
     }
 
     pub(crate) async fn begin_drive_read_fence(
@@ -372,20 +405,19 @@ impl ManagedCatalog {
                             .await?;
                         require_read_role(&tr, ns, drive).await?;
                         let key = owner_key(ns, serial, drive);
-                        let rejected = recall::require_drive_fence_available(&tr, ns, serial, drive).await?;
                         let previous = current(&tr, &key).await?;
+                        if let Some(Record { claim: saved, phase: Phase::Fencing { prior, .. }, .. }) = previous
+                            && saved == claim {
+                            return Ok(prior);
+                        }
+                        let rejected = recall::require_drive_fence_available(&tr, ns, serial, drive).await?;
                         let prior = match previous {
-                            Some(Record {
-                                claim: saved,
-                                phase: Phase::Fencing { prior },
-                                ..
-                            }) if saved == claim => return Ok(prior),
                             Some(saved) if saved.claim.round >= claim.round => {
                                 return Err(CatalogError::OwnerFenced);
                             }
                             Some(Record {
                                 claim: interrupted,
-                                phase: Phase::Fencing { prior },
+                                phase: Phase::Fencing { prior, .. },
                                 ..
                             }) => confirmed_fence_predecessor(claim, interrupted, prior, observed)?,
                             Some(Record {
@@ -425,11 +457,11 @@ impl ManagedCatalog {
                             &key,
                             Record {
                                 claim,
-                                phase: Phase::Fencing { prior },
+                                phase: Phase::Fencing { prior, prior_volume: previous.and_then(Record::loaded_volume) },
                                 densities: 0,
                                 write_densities: 0,
                                 write_after_unix_ms: None,
-                                identity_wait: false,
+                                identity_wait: previous.is_some_and(|r|r.identity_wait),
                                 recall_mount: previous.and_then(|r| r.recall_mount),
                             },
                         )?;
@@ -520,8 +552,15 @@ impl ManagedCatalog {
                         if !matches!(record.phase, Phase::Fencing { .. }) {
                             return Err(CatalogError::OwnerFenced);
                         }
+                        if record.identity_wait && record.loaded_volume() != Some(owner.volume) {
+                            return Err(CatalogError::OwnerFenced);
+                        }
                         // Publish Reading and retire the original refusal atomically.
                         Self::clear_rejection_at(&tr, ns, serial, owner, record).await?;
+                        let record = Record {
+                            identity_wait: false,
+                            ..record
+                        };
                         store(
                             &tr,
                             &key,
