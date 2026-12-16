@@ -8,6 +8,8 @@ status: open
 
 # Tape Vault 磁带库管理控制台（v1）
 
+> 此文保留初版需求。当前页面、资源边界和验收用例见[磁带库管理平台 UI 设计](../../docs/reference/tape-vault-ui-design.md)。
+
 ## Problem Statement
 
 当前 `tape-vault` 的磁带库运维与日常管理完全依赖 `ltfsctl` 命令行和手工拼接 HTTP JSON 请求。运维人员在管理多台**物理带库**、划分**逻辑带库**资源、巡检**驱动器**与 HA 节点、维护**存储池**、执行**磁带**生命周期操作以及追踪异步**管理任务**时面临以下痛点：
