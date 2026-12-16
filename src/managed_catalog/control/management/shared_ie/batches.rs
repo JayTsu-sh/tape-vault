@@ -827,6 +827,12 @@ async fn resolve_return(
                 assignment.map(|a| a.pool_id),
             )));
         }
+        Err(error) if matches!(error.domain(), CatalogError::LogicalInventoryBlocked(_)) => {
+            return Ok(Some(ResolvedSource::rejection(
+                Some(scope),
+                "logical_inventory_blocked",
+            )));
+        }
         Err(error)
             if matches!(
                 error.domain(),
@@ -1671,7 +1677,26 @@ async fn accept_item(
             .copied()
             .ok_or(CatalogError::Incomplete)?;
         let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
-        if let Some(reason) = inbound_change_reason(tr, ns, task).await? {
+        if library_observations::waiting_for_source_sample(
+            tr,
+            ns,
+            serial,
+            &task.plan.barcode,
+            task.plan.source.address,
+            Some(task.placement),
+            task.media_identity,
+        )
+        .await?
+        {
+            return Ok(BatchItemResult::reject("original_handoff_unavailable"));
+        }
+        let reason = match inbound_change_reason(tr, ns, task).await {
+            Err(error) if matches!(error.domain(), CatalogError::LogicalInventoryBlocked(_)) => {
+                Some("logical_inventory_blocked")
+            }
+            result => result?,
+        };
+        if let Some(reason) = reason {
             return Ok(BatchItemResult::reject(reason));
         }
         if prepared.request.location == "ieslot" {
@@ -1917,6 +1942,7 @@ impl ManagedCatalog {
                             let Some(mut saved) = read::<AcceptedBatch>(&tr, key).await? else {
                                 return Ok(None);
                             };
+                            let expired = chrono::Utc::now().timestamp() >= saved.queue_deadline;
                             for (original, result) in
                                 saved.prepared.items.iter().zip(&mut saved.items)
                             {
@@ -1924,6 +1950,11 @@ impl ManagedCatalog {
                                     continue;
                                 }
                                 if result.state == BatchItemState::Dispatching {
+                                    // The original lock owner must finish cleanup. A late
+                                    // cancellation cannot supersede the deadline or an earlier cancel.
+                                    if expired && original.resolution.drive.is_none() {
+                                        continue;
+                                    }
                                     if let Some(source) = &original.resolution.source {
                                         let serial = &original
                                             .resolution
@@ -1981,6 +2012,10 @@ impl ManagedCatalog {
                                     return Err(CatalogError::Corrupt("MOVE 排队索引与原任务不符"));
                                 }
                                 tr.clear(&queue);
+                                if expired {
+                                    *result = BatchItemResult::reject("queue_deadline_exceeded");
+                                    continue;
+                                }
                                 result.state = BatchItemState::Cancelled;
                                 result.reason = None;
                                 result.queue_order = None;
@@ -2288,21 +2323,25 @@ impl ManagedCatalog {
                                 return Ok(None);
                             }
                             match inbound_change_reason(&tr, ns, task).await {
+                                Err(e) if intake::keep_waiting(&e) => {
+                                    if matches!(
+                                        e.domain(),
+                                        CatalogError::LogicalInventoryBlocked(_)
+                                    ) {
+                                        saved.wait_reason(
+                                            &tr,
+                                            &key,
+                                            pos,
+                                            "logical_inventory_blocked",
+                                        )?;
+                                    }
+                                    return Ok(None);
+                                }
                                 Ok(None) => (),
                                 Ok(Some(reason)) => {
                                     saved.items[pos] = BatchItemResult::reject(reason);
                                     write(&tr, &key, &saved)?;
                                     tr.clear(&queue);
-                                    return Ok(None);
-                                }
-                                Err(e)
-                                    if matches!(
-                                        e.domain(),
-                                        CatalogError::Incomplete
-                                            | CatalogError::PoolBusy
-                                            | CatalogError::OwnerFenced
-                                    ) =>
-                                {
                                     return Ok(None);
                                 }
                                 Err(e) => return Err(e),

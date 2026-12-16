@@ -35,7 +35,12 @@ impl Worker {
         };
         let operation = task.request().operation();
         let _activity = permit.begin_device_activity(claim.round)?;
+        let mount = catalog
+            .maintenance_mount(&control.serial, control.route, &self.drive, claim)
+            .await
+            .map_err(super::catalog)?;
         let authorize = |allow_cancel: bool| {
+            verify_identity(&active.device, mount)?;
             let state = futures_executor::block_on(catalog.native_device_status(&task, owner))
                 .map_err(super::catalog)?;
             if state["phase"] != "loaded" || (!allow_cancel && state["cancel_requested"] == true) {

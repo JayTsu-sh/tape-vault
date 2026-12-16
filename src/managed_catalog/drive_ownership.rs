@@ -106,6 +106,9 @@ pub(super) enum Phase {
         volume: Uuid,
     },
     Idle,
+    Inspecting {
+        volume: Uuid,
+    },
     Draining {
         volume: Uuid,
     },
@@ -142,7 +145,9 @@ impl Record {
     // Physical occupancy survives a change in execution authority.
     pub(super) fn loaded_volume(self) -> Option<Uuid> {
         match self.phase {
-            Phase::Reading { volume } | Phase::Draining { volume } => Some(volume),
+            Phase::Reading { volume }
+            | Phase::Inspecting { volume }
+            | Phase::Draining { volume } => Some(volume),
             Phase::Fencing { prior_volume, .. } => {
                 prior_volume.or(self.recall_mount.map(|m| m.volume))
             }
@@ -186,18 +191,40 @@ pub(super) async fn current(tr: &Transaction, key: &[u8]) -> Result<Option<Recor
                     return Err(CatalogError::Corrupt("驱动器隔离意图的前一 owner 无效"));
                 }
             }
-            if matches!(record.phase, Phase::Reading { volume } | Phase::Draining { volume } if volume.is_nil()) {
+            if matches!(record.phase, Phase::Reading { volume } | Phase::Inspecting { volume } | Phase::Draining { volume } if volume.is_nil()) {
                 return Err(CatalogError::Corrupt("驱动器 owner 缺少装载卷身份"));
             }
             if let Some(mount) = record.recall_mount
                 && (mount.volume.is_nil() || mount.identity.is_some_and(|id| id.is_nil())
-                    || matches!(record.phase,Phase::Reading{volume}|Phase::Draining{volume} if volume != mount.volume))
+                    || matches!(record.phase,Phase::Reading{volume}|Phase::Inspecting{volume}|Phase::Draining{volume} if volume != mount.volume))
             {
                 return Err(CatalogError::Corrupt("驱动器原召回装载记录与占用卷不符"));
             }
             Ok(record)
         })
         .transpose()
+}
+
+// The task is terminal, but its original cartridge still needs verification.
+pub(super) async fn end_inspection_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    drive: &str,
+    volume: Uuid,
+) -> Result<()> {
+    let key = owner_key(ns, serial, drive);
+    if let Some(mut record) = current(tr, &key).await?
+        && let Phase::Inspecting { volume: original } = record.phase
+    {
+        if original != volume {
+            return Err(CatalogError::OwnerFenced);
+        }
+        record.phase = Phase::Reading { volume };
+        record.identity_wait = true;
+        store(tr, &key, record)?;
+    }
+    Ok(())
 }
 
 pub(super) fn store(tr: &Transaction, key: &[u8], mut record: Record) -> Result<()> {
@@ -500,7 +527,7 @@ impl ManagedCatalog {
                             }) => confirmed_fence_predecessor(claim, interrupted, prior, observed)?,
                             Some(Record {
                                 claim: saved,
-                                phase: Phase::Reading { .. } | Phase::Idle,
+                                phase: Phase::Reading { .. } | Phase::Inspecting { .. } | Phase::Idle,
                                 ..
                             }) => {
                                 if saved.node == claim.node {
@@ -653,6 +680,22 @@ impl ManagedCatalog {
             .await?
     }
 
+    pub(crate) async fn maintenance_mount(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        drive: &str,
+        claim: DeviceClaim,
+    ) -> Result<Option<RecallMount>> {
+        let tr = self.db.create_trx()?;
+        let ns = inflight_namespace(&tr, serial, route).await?;
+        let record = current(&tr, &owner_key(ns, serial, drive))
+            .await?
+            .filter(|r| r.claim == claim)
+            .ok_or(CatalogError::OwnerFenced)?;
+        Ok(record.recall_mount)
+    }
+
     pub(crate) async fn current_recall_mount(
         &self,
         serial: &str,
@@ -681,6 +724,35 @@ impl ManagedCatalog {
             control::management::moves::require_drive_readable_at(&tr, ns, serial).await?;
         }
         Ok(record.recall_mount)
+    }
+
+    pub(crate) async fn recovering_read_mount(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        drive: &str,
+        claim: DeviceClaim,
+    ) -> Result<Option<(DriveReadOwner, Option<RecallMount>, bool)>> {
+        let tr = self.db.create_trx()?;
+        let ns = read_namespace(&tr, serial, route).await?;
+        let Some(record) = current(&tr, &owner_key(ns, serial, drive))
+            .await?
+            .filter(|r| r.claim == claim)
+        else {
+            return Ok(None);
+        };
+        let Phase::Reading { volume } = record.phase else {
+            return Ok(None);
+        };
+        Ok(Some((
+            DriveReadOwner {
+                volume,
+                drive: drive.into(),
+                claim,
+            },
+            record.recall_mount,
+            record.identity_wait,
+        )))
     }
 
     pub(crate) async fn active_drive_read_owner(

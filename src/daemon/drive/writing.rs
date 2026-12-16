@@ -242,16 +242,20 @@ impl Worker {
         let file = std::fs::File::open(&queued.body)
             .map_err(|error| ReadError::Failed(error.to_string()))?;
         let (reply, result) = mpsc::channel();
-        self.write_loaded(
-            active,
-            permit,
-            vec![QueuedWrite {
-                request: queued.request,
-                file,
-                reply,
-            }],
-        )
-        .await;
+        if let Some(reason) = self
+            .write_loaded(
+                active,
+                permit,
+                vec![QueuedWrite {
+                    request: queued.request,
+                    file,
+                    reply,
+                }],
+            )
+            .await
+        {
+            return Err(ReadError::Lost(reason));
+        }
         result
             .try_recv()
             .map_err(|error| ReadError::Failed(error.to_string()))?
@@ -270,6 +274,16 @@ impl Worker {
                 .writer
                 .zip(active.owner.as_ref().map(|owner| owner.volume));
             if let Err(error) = self.recall(active, permit).await {
+                if reservation::ownership_lost(&error) {
+                    for write in std::iter::once(first).chain(pending) {
+                        let response = before.map_or_else(
+                            || ReadError::Lost(error.to_string()),
+                            |(_, volume)| self.defer_upload(&write.request, volume),
+                        );
+                        let _ = write.reply.send(Err(response));
+                    }
+                    return Some(error.to_string());
+                }
                 log::debug!("驱动器 {} 冷读让位检查未完成：{error}", self.drive);
             }
             if let Some((epoch, volume)) = before

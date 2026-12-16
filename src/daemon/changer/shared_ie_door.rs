@@ -403,6 +403,12 @@ fn intake_deadline_crossed_after_preflight_cannot_issue_move() {
 
 #[test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn mixed_intake_without_identity_keeps_other_receipt() {
+    check_station(Scenario::MixedProof);
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER 和 SimLibrary"]
 fn expired_locked_intake_cannot_issue_move() {
     check_station(Scenario::IntakeExpired);
 }
@@ -597,6 +603,7 @@ enum Scenario {
     MissingLocked,
     MissingLive,
     ChangedPickup,
+    MixedProof,
     IntakeExpired,
     IntakeCrossed,
     IntakeProof,
@@ -714,6 +721,7 @@ async fn station_scenario(fault: Scenario) {
             | Scenario::MissingLocked
             | Scenario::MissingLive
             | Scenario::RobotGap
+            | Scenario::MixedProof
             | Scenario::IntakeProof
             | Scenario::IntakeExpired
             | Scenario::IntakeCrossed
@@ -942,6 +950,63 @@ async fn station_scenario(fault: Scenario) {
                 }
             }
             panic!("有效收回项未结清");
+        }
+        if fault == Scenario::MixedProof {
+            let request = PrepareMoveBatch {
+                management_domain: domain,
+                request_id: Uuid::new_v4(),
+                barcodes: vec!["TAKE01L8".into(), "NEXT01L8".into()],
+                location: "ieslot".into(),
+                library: Some(serial.clone()),
+                pool: None,
+            };
+            let preview = catalog
+                .preview_move_batch(&routes, operator, &request)
+                .await
+                .unwrap();
+            let prepared = catalog
+                .prepare_move_batch(&routes, operator, &request, &preview, &Default::default())
+                .await
+                .unwrap();
+            for row in prepared["items"].as_array().unwrap() {
+                assert_eq!(row["state"], "prepared", "{prepared}");
+            }
+            let proofs = serde_json::from_value(prepared["source_proofs"].clone()).unwrap();
+            let preview = catalog
+                .preview_prepared_move_batch(operator, &request)
+                .await
+                .unwrap();
+            sim.hide_identity(Some((IE_START, false)));
+            let sample = crate::daemon::executor::management::capture_changer(
+                &sim.changer_as(u32::from(claim.node)),
+                &serial,
+                &worker.drives,
+                claim.node,
+                claim.round,
+            )
+            .unwrap();
+            catalog
+                .record_changer_inventory_sample(
+                    &serial,
+                    route,
+                    claim,
+                    &sample.observation,
+                    sample.element_placements.as_ref().map(|p| &p.slots),
+                )
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let (batch, _) = catalog
+                    .submit_move_batch(&routes, operator, &request, &preview, &proofs)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    batch["items"][0]["reason"], "original_handoff_unavailable",
+                    "{batch}"
+                );
+                assert_eq!(batch["items"][1]["state"], "waiting_resource", "{batch}");
+            }
+            return;
         }
         let submit = async |barcode: &str, location: &str| {
             let request = PrepareMoveBatch {
@@ -1483,6 +1548,11 @@ async fn station_scenario(fault: Scenario) {
                     );
                 } else {
                     catalog.expire_batch_fixture(domain, operator, intake).await;
+                    catalog
+                        .cancel_move_batch(domain, operator, intake, None)
+                        .await
+                        .unwrap()
+                        .unwrap();
                 }
                 for _ in 0..4 {
                     advance(&mut active).await;

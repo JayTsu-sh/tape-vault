@@ -413,7 +413,10 @@ pub(super) async fn excluded_write_volumes(
             && let Some(volume) = record.loaded_volume()
             && (exclude_loaded
                 || record.identity_wait
-                || matches!(record.phase, Phase::Fencing { .. }))
+                || matches!(
+                    record.phase,
+                    Phase::Fencing { .. } | Phase::Inspecting { .. }
+                ))
         {
             excluded.insert(volume);
         }

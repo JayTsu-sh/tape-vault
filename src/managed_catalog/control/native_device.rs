@@ -1356,6 +1356,17 @@ impl ManagedCatalog {
                                 drive::publish_device_result_at(&tr, task, &state).await?;
                             } else if cancelled && task.kind() == "media-unassign" {
                                 drive::settle_unassign_drive(&tr, task, &state).await?;
+                            } else if matches!(task.kind(), "media-validate" | "media-online")
+                                && let Some(name) = state["plan"]["drive_serial"].as_str()
+                            {
+                                crate::managed_catalog::drive_ownership::end_inspection_at(
+                                    &tr,
+                                    task.request.namespace(),
+                                    task.serial(),
+                                    name,
+                                    drive::request_volume(task),
+                                )
+                                .await?;
                             }
                         }
                         if let Some((a, attributes)) = online {

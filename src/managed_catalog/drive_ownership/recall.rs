@@ -750,11 +750,13 @@ async fn mount_space_at(
             .await?
             .map(|record| record.phase);
         let occupied = match phase {
-            Some(Phase::Reading { volume } | Phase::Draining { volume }) => {
-                control::verified_placement(tr, volume)
-                    .await?
-                    .is_none_or(|v| v.pool_id == pool)
-            }
+            Some(
+                Phase::Reading { volume }
+                | Phase::Inspecting { volume }
+                | Phase::Draining { volume },
+            ) => control::verified_placement(tr, volume)
+                .await?
+                .is_none_or(|v| v.pool_id == pool),
             Some(Phase::Idle) => false,
             // An unverified drive can occupy at most one of this pool's mounts.
             Some(Phase::Fencing { .. }) | None => true,

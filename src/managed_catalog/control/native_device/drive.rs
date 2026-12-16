@@ -30,9 +30,9 @@ pub(super) async fn require_task_authority(
             record.claim == *claim
                 && match record.phase {
                     Phase::Idle => true,
-                    Phase::Reading { volume: loaded } | Phase::Draining { volume: loaded } => {
-                        Some(loaded) == volume
-                    }
+                    Phase::Reading { volume: loaded }
+                    | Phase::Inspecting { volume: loaded }
+                    | Phase::Draining { volume: loaded } => Some(loaded) == volume,
                     Phase::Fencing { .. } => false,
                 }
         })
@@ -188,7 +188,7 @@ fn task_step(task: &NativeDeviceTask, step: u8) -> Vec<u8> {
     key
 }
 
-fn request_volume(task: &NativeDeviceTask) -> Uuid {
+pub(super) fn request_volume(task: &NativeDeviceTask) -> Uuid {
     Uuid::parse_str(
         task.request.value()["change"]["volume"]
             .as_str()
@@ -234,11 +234,18 @@ pub(super) async fn publish_device_result_at(
         .await?
         .filter(|record| {
             record.claim == proof.claim
-                && matches!(record.phase, Phase::Idle | Phase::Reading { .. })
+                && matches!(
+                    record.phase,
+                    Phase::Idle | Phase::Reading { .. } | Phase::Inspecting { .. }
+                )
         })
         .ok_or(CatalogError::OwnerFenced)?;
-    if let Phase::Reading { volume: loaded } = record.phase
-        && loaded != volume
+    if record
+        .loaded_volume()
+        .is_some_and(|loaded| loaded != volume)
+        || record
+            .recall_mount
+            .is_some_and(|m| state["plan"]["destination"] != m.address)
     {
         return Err(CatalogError::OwnerFenced);
     }
@@ -247,6 +254,7 @@ pub(super) async fn publish_device_result_at(
         &key,
         drive_ownership::Record {
             phase: Phase::Reading { volume },
+            identity_wait: false,
             ..record
         },
     )
@@ -293,10 +301,13 @@ impl ManagedCatalog {
             }
             if drive_ownership::current(&tr, &drive_ownership::owner_key(ns, serial, drive))
                 .await?
-                .is_some_and(|record| match record.phase {
-                    Phase::Idle => record.densities & density != 0,
-                    Phase::Reading { volume: loaded } => loaded == volume,
-                    _ => false,
+                .is_some_and(|record| {
+                    !record.identity_wait
+                        && match record.phase {
+                            Phase::Idle => record.densities & density != 0,
+                            Phase::Reading { volume: loaded } => loaded == volume,
+                            _ => false,
+                        }
                 })
             {
                 candidates.push(drive.clone());
@@ -629,8 +640,14 @@ impl ManagedCatalog {
                             .await?
                             .filter(|record| record.claim == claim)
                             .ok_or(CatalogError::OwnerFenced)?;
+                        if record.recall_mount.is_some_and(|m| {
+                            value["plan"]["destination"] != m.address
+                                || m.volume != request_volume(&task)
+                        }) {
+                            return Err(CatalogError::OwnerFenced);
+                        }
                         match record.phase {
-                            Phase::Idle => return Ok(true),
+                            Phase::Idle | Phase::Inspecting { .. } => return Ok(true),
                             Phase::Fencing { .. } => {}
                             _ => return Err(CatalogError::OwnerFenced),
                         }
@@ -638,7 +655,13 @@ impl ManagedCatalog {
                             &tr,
                             &key,
                             drive_ownership::Record {
-                                phase: Phase::Idle,
+                                phase: match record.loaded_volume() {
+                                    Some(volume) if volume == request_volume(&task) => {
+                                        Phase::Inspecting { volume }
+                                    }
+                                    Some(_) => return Err(CatalogError::OwnerFenced),
+                                    None => Phase::Idle,
+                                },
                                 densities: densities.0,
                                 write_densities: densities.1,
                                 ..record

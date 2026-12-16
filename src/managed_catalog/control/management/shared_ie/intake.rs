@@ -247,6 +247,26 @@ pub(super) enum SourceRequest<'a> {
     Batch(&'a IntakeRequest),
 }
 
+pub(super) fn keep_waiting(error: &CatalogError) -> bool {
+    matches!(
+        error.domain(),
+        CatalogError::PoolBusy
+            | CatalogError::Incomplete
+            | CatalogError::OwnerFenced
+            | CatalogError::LogicalInventoryBlocked(_)
+    )
+}
+
+#[test]
+fn logical_inventory_blocks_one_claim_without_hiding_catalog_damage() {
+    assert!(keep_waiting(&CatalogError::LogicalInventoryBlocked(
+        "other".into()
+    )));
+    assert!(keep_waiting(&CatalogError::Incomplete));
+    assert!(!keep_waiting(&CatalogError::Corrupt("broken record")));
+    assert!(!keep_waiting(&CatalogError::HomeConflict));
+}
+
 pub(super) async fn plan(
     tr: &Transaction,
     ns: Uuid,

@@ -45,6 +45,101 @@ async fn require_victim_at(
     selected_pool::require_home_available(tr, ns, serial, plan.home, None).await
 }
 
+fn eviction_volume(record: drive_ownership::Record, address: u16) -> Option<Uuid> {
+    match record.phase {
+        Phase::Reading { volume }
+            if !record.identity_wait
+                && record
+                    .recall_mount
+                    .is_none_or(|m| m.address == address && m.volume == volume) =>
+        {
+            Some(volume)
+        }
+        _ => None,
+    }
+}
+
+fn inspect_original(
+    mut owner: drive_ownership::Record,
+    volume: Uuid,
+    address: u16,
+) -> Result<drive_ownership::Record> {
+    if owner.identity_wait
+        || owner.loaded_volume() != Some(volume)
+        || owner
+            .recall_mount
+            .is_some_and(|m| m.address != address || m.volume != volume)
+        || !matches!(
+            owner.phase,
+            Phase::Reading { .. } | Phase::Inspecting { .. }
+        )
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
+    owner.phase = Phase::Inspecting { volume };
+    Ok(owner)
+}
+
+#[tokio::test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER"]
+async fn inspection_holds_original_mount_until_publication_or_reverification() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let ns = Uuid::new_v4();
+    let volume = Uuid::new_v4();
+    let mount = drive_ownership::RecallMount {
+        address: 12,
+        volume,
+        identity: Some(Uuid::new_v4()),
+    };
+    let original = drive_ownership::Record {
+        claim: DeviceClaim { node: 1, round: 21 },
+        phase: Phase::Reading { volume },
+        densities: 1,
+        write_densities: 1,
+        write_after_unix_ms: None,
+        recall_mount: Some(mount),
+        identity_wait: false,
+    };
+    let key = owner_key(ns, "LIB", "DRV");
+    assert_eq!(eviction_volume(original, 12), Some(volume));
+    assert_eq!(eviction_volume(original, 13), None);
+    let paused = drive_ownership::Record {
+        identity_wait: true,
+        ..original
+    };
+    assert_eq!(eviction_volume(paused, 12), None);
+    assert!(inspect_original(paused, volume, 12).is_err());
+    assert!(inspect_original(original, volume, 13).is_err());
+    let inspecting = inspect_original(original, volume, 12).unwrap();
+    assert_eq!(eviction_volume(inspecting, 12), None);
+    assert_eq!(
+        inspect_original(inspecting, volume, 12).unwrap(),
+        inspecting
+    );
+    let tr = catalog.db.create_trx().unwrap();
+    store(&tr, &key, inspecting).unwrap();
+    tr.commit().await.unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    let saved = current(&tr, &key).await.unwrap().unwrap();
+    assert_eq!(saved.recall_mount, Some(mount));
+    assert_eq!(saved.loaded_volume(), Some(volume));
+    assert!(
+        drive_ownership::end_inspection_at(&tr, ns, "LIB", "DRV", Uuid::new_v4())
+            .await
+            .is_err()
+    );
+    assert_eq!(current(&tr, &key).await.unwrap(), Some(inspecting));
+    for _ in 0..2 {
+        drive_ownership::end_inspection_at(&tr, ns, "LIB", "DRV", volume)
+            .await
+            .unwrap();
+        assert_eq!(current(&tr, &key).await.unwrap(), Some(paused));
+    }
+    tr.commit().await.unwrap();
+}
+
 pub(super) async fn require_original_drive_at(
     tr: &Transaction,
     import: &TapeImport,
@@ -56,12 +151,7 @@ pub(super) async fn require_original_drive_at(
         require_victim_at(tr, import, victim).await?;
         if !current(tr, &owner_key(ns, serial, &victim.drive_serial))
             .await?
-            .is_some_and(|record| {
-                record.phase
-                    == (Phase::Reading {
-                        volume: victim.volume,
-                    })
-            })
+            .is_some_and(|record| eviction_volume(record, victim.source) == Some(victim.volume))
         {
             return Err(CatalogError::PoolBusy);
         }
@@ -77,8 +167,11 @@ pub(super) async fn require_original_drive_at(
     if !current(tr, &owner_key(ns, serial, &plan.drive_serial))
         .await?
         .is_some_and(|record| {
-            record.phase == Phase::Idle
-                || mounted.is_some_and(|volume| record.phase == Phase::Reading { volume })
+            !record.identity_wait
+                && (record.phase == Phase::Idle
+                    || mounted.is_some_and(|volume| {
+                        eviction_volume(record, plan.destination) == Some(volume)
+                    }))
         })
     {
         return Err(CatalogError::PoolBusy);
@@ -266,7 +359,7 @@ async fn unload_at(
     };
     let owner = current(tr, &key)
         .await?
-        .filter(|record| record.claim == claim && record.phase == phase)
+        .filter(|record| !record.identity_wait && record.claim == claim && record.phase == phase)
         .ok_or(CatalogError::OwnerFenced)?;
     let abort = state["abort"] == true;
     Ok(Some((import, record, owner, abort)))
@@ -333,24 +426,14 @@ impl ManagedCatalog {
                         let key = owner_key(ns, serial, drive);
                         let owner = current(&tr, &key)
                             .await?
-                            .filter(|owner| {
-                                owner.claim == claim
-                                    && (owner.phase == Phase::Idle
-                                        || owner.phase == Phase::Reading { volume })
-                            })
+                            .filter(|owner| owner.claim == claim)
                             .ok_or(CatalogError::OwnerFenced)?;
-                        if owner.phase == Phase::Idle {
+                        let inspecting = inspect_original(owner, volume, record.plan.destination)?;
+                        if owner == inspecting {
                             return Ok(true);
                         }
                         require_refresh_quiet_at(&tr, serial, volume).await?;
-                        store(
-                            &tr,
-                            &key,
-                            drive_ownership::Record {
-                                phase: Phase::Idle,
-                                ..owner
-                            },
-                        )?;
+                        store(&tr, &key, inspecting)?;
                         volume_write_binding::retire_evicted_writer(&tr, ns, volume);
                         Ok(true)
                     }
@@ -390,10 +473,9 @@ impl ManagedCatalog {
         }
         let serial = import.serial();
         let ns = import.request().namespace();
-        let Some(drive_ownership::Record {
-            phase: Phase::Reading { volume },
-            ..
-        }) = current(&tr, &owner_key(ns, serial, drive)).await?
+        let Some(volume) = current(&tr, &owner_key(ns, serial, drive))
+            .await?
+            .and_then(|r| eviction_volume(r, at))
         else {
             return Ok(None);
         };

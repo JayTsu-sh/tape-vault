@@ -1118,6 +1118,7 @@ pub(super) async fn rollback(tr: &Transaction, import: &TapeImport, value: &Valu
         return Ok(false);
     }
     let volume = import.refresh.as_ref().ok_or_else(bad)?.volume()?;
+    load::end_refresh_at(tr, import, volume).await?;
     if let Some(raw) = tr.get(&volume_claim_key(volume), false).await? {
         if raw.as_ref() != import.token() {
             return Err(bad());

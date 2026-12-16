@@ -409,16 +409,7 @@ impl ManagedCatalog {
                                 {
                                     task
                                 }
-                                Err(err)
-                                    if matches!(
-                                        err.domain(),
-                                        CatalogError::PoolBusy
-                                            | CatalogError::Incomplete
-                                            | CatalogError::OwnerFenced
-                                    ) =>
-                                {
-                                    continue;
-                                }
+                                Err(err) if keep_waiting(&err) => continue,
                                 Err(err)
                                     if !matches!(
                                         err.domain(),

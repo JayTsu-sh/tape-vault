@@ -300,6 +300,26 @@ pub(in super::super) async fn require_settled_at(
     }
     Ok(())
 }
+pub(super) async fn end_refresh_at(
+    tr: &Transaction,
+    import: &TapeImport,
+    volume: Uuid,
+) -> Result<()> {
+    if let Some(record) = read_at(tr, import).await?
+        && record.plan.source == record.plan.destination
+    {
+        crate::managed_catalog::drive_ownership::end_inspection_at(
+            tr,
+            import.request().namespace(),
+            import.serial(),
+            &record.plan.drive_serial,
+            volume,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 pub(in super::super) fn clear_at(tr: &Transaction, import: &TapeImport) {
     tr.clear(&key(import));
 }

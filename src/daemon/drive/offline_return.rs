@@ -145,7 +145,14 @@ fn paused_reclaim_takeover_rechecks_original_before_draining() {
     run(Scenario::PausedReclaim);
 }
 
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn write_batch_stops_on_recall_reservation_loss() {
+    run(Scenario::WriteLost);
+}
+
 enum Scenario {
+    WriteLost,
     PausedReclaim,
     Unpublished,
     Stopped,
@@ -480,6 +487,7 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
         Scenario::Recall
             | Scenario::RecallTakeover
             | Scenario::RecallBadLabel
+            | Scenario::WriteLost
             | Scenario::PausedReclaim
             | Scenario::RecallLabel
             | Scenario::RecallCancel
@@ -565,6 +573,59 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
             "epoch":catalog.active_management_window(&serial,route).await.unwrap().accepting,"operation":Uuid::new_v4(),
             "change":{"kind":"tape","pool":old.pool_id,"barcode":"T001L8","volume":old.volume_id,
                 "revision":old.revision,"patch":{"blacklisted":true}}})).unwrap();
+        let upload_request = || crate::managed_catalog::ActiveFileRequest {
+            namespace: ns,
+            parent: Uuid::new_v4(),
+            parent_path: b"/".to_vec(),
+            name: b"file".to_vec(),
+            file_id: Uuid::new_v4(),
+            expected_version: None,
+            operation_id: Uuid::new_v4(),
+            request_epoch: 1,
+            library_serial: serial.clone(),
+            pool_id: Some(old.pool_id),
+            barcode: None,
+            expected_size: 1,
+            expected_digest: crate::managed_catalog::ContentDigest::Sha256([0; 32]),
+        };
+        if matches!(scenario, Scenario::WriteLost) {
+            use crate::daemon::{
+                drive_upload_spool::DriveSpool, executor::write_queue::QueuedWrite,
+            };
+            let mut replies = Vec::new();
+            let mut writes = Vec::new();
+            let mut staged = Vec::new();
+            for _ in 0..2 {
+                let request = upload_request();
+                let body =
+                    DriveSpool::create(worker.files.spool_dir(), request.operation_id).unwrap();
+                let file = std::fs::File::create(body.body()).unwrap();
+                let (reply, rx) = mpsc::channel();
+                replies.push(rx);
+                writes.push(QueuedWrite {
+                    request,
+                    file,
+                    reply,
+                });
+                staged.push(body);
+            }
+            active.writer = Some(1);
+            sim.reset_drive(0);
+            let stop = Box::pin(worker.write_loaded(&mut active, &permit, writes)).await;
+            assert!(stop.is_some());
+            for (body, rx) in staged.iter().zip(replies) {
+                assert!(matches!(rx.try_recv(), Ok(Err(ReadError::Deferred))));
+                assert_eq!(
+                    std::fs::read(body.body().with_file_name("queued")).unwrap(),
+                    old.volume_id.unwrap().as_bytes()
+                );
+            }
+            assert_eq!(pending().await, offered);
+            assert!(!log.lock().unwrap().contains(&opcode::LOAD_UNLOAD));
+            drop(staged);
+            std::fs::remove_dir_all(spool).unwrap();
+            return;
+        }
         let replace = async || {
             let successor = Worker {
                 node: 3,
@@ -732,21 +793,7 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
                 [prior_owner.volume, volume]
             );
             let queued = crate::daemon::drive_upload_spool::DeferredUpload {
-                request: crate::managed_catalog::ActiveFileRequest {
-                    namespace: ns,
-                    parent: Uuid::new_v4(),
-                    parent_path: b"/".to_vec(),
-                    name: b"file".to_vec(),
-                    file_id: Uuid::new_v4(),
-                    expected_version: None,
-                    operation_id: Uuid::new_v4(),
-                    request_epoch: 1,
-                    library_serial: serial.clone(),
-                    pool_id: Some(old.pool_id),
-                    barcode: None,
-                    expected_size: 1,
-                    expected_digest: crate::managed_catalog::ContentDigest::Sha256([0; 32]),
-                },
+                request: upload_request(),
                 volume,
                 body: spool.join("deferred"),
             };
@@ -765,6 +812,17 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
                 .set_drive_identity_wait(&serial, route, &prior_owner, expected, true)
                 .await
                 .unwrap();
+            if bad_label {
+                // A maintenance rollback can commit the pause before the
+                // serving worker has reconstructed its local wait state.
+                active.suspended = None;
+                assert!(
+                    Box::pin(worker.import_media(&mut active, &permit))
+                        .await
+                        .unwrap()
+                );
+                assert!(active.suspended.is_some() && active.owner.is_none());
+            }
             let deferred = crate::managed_catalog::RecallRequest {
                 id: Uuid::new_v4(),
                 pool: old.pool_id,
