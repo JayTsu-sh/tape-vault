@@ -301,6 +301,11 @@ enum LibraryCmd {
         #[command(flatten)]
         output: inventory::ListOutput,
     },
+    /// 跨节点只读扫描尚未纳管的候选物理带库
+    Discover {
+        #[command(flatten)]
+        output: inventory::ListOutput,
+    },
     /// 查询一台带库；单库可省略，多库须指定此参数或 --library
     Show {
         serial: Option<String>,
@@ -901,6 +906,9 @@ fn main() {
             Cmd::Library {
                 cmd: LibraryCmd::List { output },
             } => inventory::libraries(c.libraries()?, output)?,
+            Cmd::Library {
+                cmd: LibraryCmd::Discover { output },
+            } => inventory::discover(c.discover_libraries()?, output)?,
             Cmd::Library {
                 cmd: LibraryCmd::Show { serial, output },
             } => {

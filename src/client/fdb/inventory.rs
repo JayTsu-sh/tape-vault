@@ -28,6 +28,20 @@ impl FdbClient {
     pub fn library_inventory(&self, library: &str) -> Result<Value> {
         self.inventory_get(library, "/library")
     }
+    /// 跨节点只读发现尚未纳管的候选物理带库。
+    pub fn discover_libraries(&self) -> Result<Value> {
+        let response = self.retry_request("GET", "/admin/libraries/discover", None, &[])?;
+        if response.status != 200 {
+            return Err(rejected(response));
+        }
+        let value = response.json();
+        if !value["candidates"].is_array() || !value["node_errors"].is_array() {
+            return Err(ClientError::Verification(
+                "带库发现响应缺少 candidates 或 node_errors 数组".into(),
+            ));
+        }
+        Ok(value)
+    }
     /// 当前库的驱动器或参与节点；与 HTTP 管理查询共用 namespace 核验。
     pub fn operational_inventory(
         &self,
