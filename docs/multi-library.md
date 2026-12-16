@@ -1,6 +1,6 @@
 # ltfsd 多带库与统一 HTTP 入口
 
-当前版本的多库业务服务使用 FDB owner。本文记录早期 Raft/SQLite 多库实现及其验收，设备序列号和离线配置变更规则仍适用。当前启动模式和业务接口见 [FoundationDB](foundationdb.md#运行模式)。
+**历史参考（早期 Raft/SQLite 整库 owner）**。保留旧配置示例及验收证据，不作为现役 FDB、逐驱动器 HA 的启动/业务协议。当前资源与执行权见 [ADR 0003](adr/0003-logical-library-resource-boundary.md)、[ADR 0005](adr/0005-drive-level-ha.md)，启动及接口见 [FoundationDB](foundationdb.md#运行模式)、[CLI](cli-reference.md)。旧设备和部署状态须重新核实。
 
 多库模式在一个 ltfsd 进程中运行一个 Raft 节点、一个控制日志和一组集群成员。每个带库各有设备 owner、执行线程、PR 隔离、ReadIndex 执行许可、文件暂存区和目录。两个库可以由同一个节点持有，也可以由不同节点持有；单个库失去完整设备通路时只撤销该库的资格。
 

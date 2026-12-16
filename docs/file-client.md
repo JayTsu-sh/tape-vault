@@ -2,7 +2,7 @@
 
 命令语法、选项、异步任务与常用流程见[命令行参考手册](cli-reference.md)。
 
-当前能力与部署状态见 [剩余实施队列](../.scratch/ltfs-ha/remaining-implementation.md) 和 [交接入口](CLAUDE-HANDOFF.md)。本文带日期的实验记录保留当时验证边界；后续记录取代早期状态。
+当前受管 SDK/HTTP 合同见 [FoundationDB](foundationdb.md)、[ADR 0006](adr/0006-managed-tape-read-layout-admission.md)；当前部署与接续以 [最新交接](../.scratch/ltfs-ha/handoff-to-codex.md) 为准。本文较早 Raft/SQLite 客户端及带日期实验只作历史参考，不覆盖现行 FDB 协议。
 
 `ltfsctl`、Rust 文件 SDK 和 FDB 模式的 `tape-fuse` 通过 ltfsd 的 FDB HTTP 接口访问带库。节点地址可重复指定。Rust 使用 `tape_rs::client::fdb::FdbClient::new(endpoints)?`，请求显式选择真实带库序列号和池 UUID。FUSE 在挂载时固定 namespace 和池。HTTP 和 S3 的统一入口可使用 [ltfsd 内置 HTTP VIP](http-vip.md)。
 

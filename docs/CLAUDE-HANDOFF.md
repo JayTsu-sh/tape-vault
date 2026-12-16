@@ -1,3 +1,7 @@
+# 历史交接与验证证据（截至 2026-11-04）
+
+> 历史归档，不是当前部署或接续入口。继续任务、查进展或现场操作应读取目标工作树的 [.scratch/ltfs-ha/handoff-to-codex.md](../.scratch/ltfs-ha/handoff-to-codex.md) 最新相关条目，并依 [AGENTS.md](../AGENTS.md) 核对。以下日期、设备状态、待办和性能结果仅证明当时范围，不自动执行。
+
 ## 2026-11-04 — 真实磁带状态构造及识别时效验证完成
 
 生产版本仍为监控e29，源码未改。真实策略offline/blacklisted/恢复、AA18 unknown→appendable、AA17 importing与原生外部Full引起的import_required均已验证；延迟与机械/导入耗时分别报告，不把不可现场构造的写保护、满带、永久坏带声称为已测。后台实带采样间隔约30.22/30.18秒。
