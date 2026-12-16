@@ -371,6 +371,22 @@ pub(super) fn run_libraries(
                 .expect("clap 已检查 FDB 集群文件路径");
             let catalog = tape_rs::managed_catalog::ManagedCatalog::open(Some(cluster))
                 .map_err(|error| tape_rs::error::TapeError::Catalog(error.to_string()))?;
+            let managed_serials: std::collections::BTreeSet<String> = config
+                .libraries
+                .iter()
+                .flat_map(|lib| {
+                    std::iter::once(lib.changer_serial.clone())
+                        .chain(lib.drive_serials.iter().cloned())
+                })
+                .collect();
+            let discover = tape_rs::daemon::http::discover::discover_router(
+                tape_rs::daemon::http::discover::DiscoverConfig::new(
+                    args.id as u64,
+                    client_addrs.clone(),
+                    Arc::new(tape_rs::daemon::discovery::SgNodeDiscovery::new()),
+                    Arc::new(move || managed_serials.clone()),
+                ),
+            );
             let control = control::control_router(
                 config.clone(),
                 runtimes
@@ -378,7 +394,8 @@ pub(super) fn run_libraries(
                     .map(|runtime| (runtime.id.clone(), runtime.status.clone()))
                     .collect(),
                 gateway.status.clone(),
-            );
+            )
+            .merge(discover);
             tape_rs::daemon::http::catalog::serve_drive_ha(
                 listen,
                 Arc::new(catalog),

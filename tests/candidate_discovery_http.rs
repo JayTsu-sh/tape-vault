@@ -1,0 +1,261 @@
+//! 端到端模拟多节点 HTTP 候选物理带库发现测试（无需 FDB 或真实 /dev/sg*）。
+
+use std::collections::{BTreeSet, HashMap};
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tape_rs::client::Client;
+use tape_rs::daemon::discovery::{
+    DiscoveryFilter, NodeDeviceDiscovery, NodeDiscoveryReport, SimTopology,
+};
+use tape_rs::daemon::http::discover::{ClusterDiscoveryResponse, DiscoverConfig, serve_discover};
+use tape_rs::error::Result;
+use tape_rs::scsi::reservation::{self, ReservationKey};
+use tape_rs::scsi::sim::SimLibrary;
+
+fn alloc_addr() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    addr
+}
+
+struct SlowDiscovery {
+    delay: Duration,
+}
+
+impl NodeDeviceDiscovery for SlowDiscovery {
+    fn discover(&self, _filter: &DiscoveryFilter) -> Result<NodeDiscoveryReport> {
+        std::thread::sleep(self.delay);
+        Ok(NodeDiscoveryReport::default())
+    }
+}
+
+fn fetch_discover(addr: &str) -> ClusterDiscoveryResponse {
+    let mut client = Client::new([addr]);
+    client.retry_for = Duration::from_secs(3);
+    client.io_timeout = Duration::from_secs(5);
+    let value = client
+        .admin_get("/admin/libraries/discover")
+        .expect("GET /admin/libraries/discover 应返回 200 OK");
+    serde_json::from_value(value).expect("响应应符合 ClusterDiscoveryResponse 结构")
+}
+
+#[test]
+fn multi_node_full_discovery_excludes_managed_library_and_stays_readonly() {
+    let managed_lib = SimLibrary::with_serials("CH-MGD", vec!["DR-M1".into()], 4, 1);
+    let candidate_lib =
+        SimLibrary::with_serials("CH-NEW", vec!["DR-N1".into(), "DR-N2".into()], 4, 1);
+
+    let topo = SimTopology::new();
+    for (node_id, initiator) in [(1u64, 1u32), (2u64, 2u32)] {
+        topo.attach_changer(node_id, "/dev/sg0", &managed_lib, initiator, None);
+        topo.attach_drive(node_id, "/dev/sg1", &managed_lib, 0, initiator, None);
+        topo.attach_changer(
+            node_id,
+            "/dev/sg2",
+            &candidate_lib,
+            initiator,
+            Some("0x500507630f001111"),
+        );
+        topo.attach_drive(node_id, "/dev/sg3", &candidate_lib, 0, initiator, None);
+        topo.attach_drive(node_id, "/dev/sg4", &candidate_lib, 1, initiator, None);
+    }
+
+    let addr1 = alloc_addr();
+    let addr2 = alloc_addr();
+    let peers: HashMap<u64, String> = [(1, addr1.clone()), (2, addr2.clone())]
+        .into_iter()
+        .collect();
+    let managed: Arc<dyn Fn() -> BTreeSet<String> + Send + Sync> = Arc::new(|| {
+        ["CH-MGD".to_owned(), "DR-M1".to_owned()]
+            .into_iter()
+            .collect()
+    });
+
+    serve_discover(
+        &addr1,
+        DiscoverConfig::new(
+            1,
+            peers.clone(),
+            Arc::new(topo.discovery_for(1)),
+            Arc::clone(&managed),
+        ),
+    )
+    .unwrap();
+    serve_discover(
+        &addr2,
+        DiscoverConfig::new(2, peers, Arc::new(topo.discovery_for(2)), managed),
+    )
+    .unwrap();
+
+    let res = fetch_discover(&addr1);
+    assert_eq!(res.scanned_nodes, vec![1, 2]);
+    assert!(res.node_errors.is_empty());
+    assert_eq!(res.candidates.len(), 1);
+
+    let cand = &res.candidates[0];
+    assert_eq!(cand.changer_serial, "CH-NEW");
+    assert_eq!(cand.drive_serials, vec!["DR-N1", "DR-N2"]);
+    assert_eq!(cand.changer_target_ports, vec!["0x500507630f001111"]);
+    assert!(cand.eligible, "blocking: {:?}", cand.blocking_reasons);
+    assert_eq!(cand.nodes.len(), 2);
+    assert!(cand.nodes.iter().all(|n| n.changer_visible));
+    assert!(cand.pr_status.iter().all(|p| p.visible && !p.pr_occupied));
+
+    // 只读不变量：禁止出现 PERSISTENT RESERVE OUT (0x5F) 或 MOVE MEDIUM (0xA5)
+    for (_, path, opcode) in topo.command_log() {
+        assert_ne!(opcode, 0x5F, "发现路径禁止发出 PR OUT");
+        assert_ne!(opcode, 0xA5, "发现路径禁止发出 MOVE MEDIUM");
+        assert_ne!(path, "/dev/sg0", "已纳管机械手不得被探测");
+        assert_ne!(path, "/dev/sg1", "已纳管驱动器不得被探测");
+    }
+}
+
+#[test]
+fn partial_visibility_across_nodes_aggregates_matrix_and_remains_eligible() {
+    let lib = SimLibrary::with_serials("CH-PART", vec!["DR-P1".into(), "DR-P2".into()], 4, 1);
+    let topo = SimTopology::new();
+    topo.attach_changer(1, "/dev/sg1", &lib, 1, Some("0x500507630f002222"));
+    topo.attach_drive(1, "/dev/sg2", &lib, 0, 1, None);
+    topo.attach_drive(2, "/dev/sg5", &lib, 1, 2, None);
+
+    let addr1 = alloc_addr();
+    let addr2 = alloc_addr();
+    let peers: HashMap<u64, String> = [(1, addr1.clone()), (2, addr2.clone())]
+        .into_iter()
+        .collect();
+    let empty_managed: Arc<dyn Fn() -> BTreeSet<String> + Send + Sync> = Arc::new(BTreeSet::new);
+
+    serve_discover(
+        &addr1,
+        DiscoverConfig::new(
+            1,
+            peers.clone(),
+            Arc::new(topo.discovery_for(1)),
+            Arc::clone(&empty_managed),
+        ),
+    )
+    .unwrap();
+    serve_discover(
+        &addr2,
+        DiscoverConfig::new(2, peers, Arc::new(topo.discovery_for(2)), empty_managed),
+    )
+    .unwrap();
+
+    let res = fetch_discover(&addr1);
+    assert_eq!(res.candidates.len(), 1);
+    let cand = &res.candidates[0];
+    assert!(cand.eligible, "blocking: {:?}", cand.blocking_reasons);
+    assert_eq!(cand.nodes.len(), 2);
+    assert!(cand.nodes[0].changer_visible);
+    assert_eq!(cand.nodes[0].visible_drives, vec!["DR-P1"]);
+    assert_eq!(cand.nodes[0].missing_drives, vec!["DR-P2"]);
+    assert!(!cand.nodes[1].changer_visible);
+    assert_eq!(cand.nodes[1].visible_drives, vec!["DR-P2"]);
+    assert_eq!(cand.nodes[1].missing_drives, vec!["DR-P1"]);
+}
+
+#[test]
+fn degrades_to_200_with_node_errors_when_peer_is_down_or_times_out() {
+    let lib = SimLibrary::with_serials("CH-DEG", vec!["DR-D1".into()], 2, 1);
+    let topo = SimTopology::new();
+    topo.attach_changer(1, "/dev/sg1", &lib, 1, None);
+    topo.attach_drive(1, "/dev/sg2", &lib, 0, 1, None);
+
+    let addr1 = alloc_addr();
+    let dead_addr = alloc_addr(); // 不启动监听 -> 连接拒绝
+    let slow_addr = alloc_addr();
+    let peers: HashMap<u64, String> = [
+        (1, addr1.clone()),
+        (2, dead_addr.clone()),
+        (3, slow_addr.clone()),
+    ]
+    .into_iter()
+    .collect();
+    let empty_managed: Arc<dyn Fn() -> BTreeSet<String> + Send + Sync> = Arc::new(BTreeSet::new);
+
+    let mut cfg1 = DiscoverConfig::new(
+        1,
+        peers.clone(),
+        Arc::new(topo.discovery_for(1)),
+        Arc::clone(&empty_managed),
+    );
+    cfg1.node_timeout = Duration::from_millis(200);
+    serve_discover(&addr1, cfg1).unwrap();
+
+    let mut cfg3 = DiscoverConfig::new(
+        3,
+        peers,
+        Arc::new(SlowDiscovery {
+            delay: Duration::from_secs(2),
+        }),
+        empty_managed,
+    );
+    cfg3.node_timeout = Duration::from_secs(5);
+    serve_discover(&slow_addr, cfg3).unwrap();
+
+    let res = fetch_discover(&addr1);
+    assert_eq!(res.scanned_nodes, vec![1]);
+    assert_eq!(res.candidates.len(), 1);
+    assert_eq!(res.candidates[0].changer_serial, "CH-DEG");
+    assert!(res.candidates[0].eligible);
+
+    assert_eq!(res.node_errors.len(), 2);
+    assert_eq!(res.node_errors[0].node_id, 2);
+    assert_eq!(res.node_errors[0].code, "connect_failed");
+    assert_eq!(res.node_errors[1].node_id, 3);
+    assert_eq!(res.node_errors[1].code, "timeout");
+}
+
+#[test]
+fn detects_external_pr_occupancy_and_fc_multipath_ambiguity_over_http() {
+    let lib = SimLibrary::with_serials("CH-PR", vec!["DR-PR1".into()], 2, 1);
+    // 外部应用（initiator 99）在驱动器上持有 PR 预留
+    let ext_drive = lib.drive_as(0, 99);
+    let ext_key = ReservationKey::new(9, 1);
+    reservation::fence(&ext_drive, ext_key).unwrap();
+
+    let topo = SimTopology::new();
+    topo.attach_changer(1, "/dev/sg1", &lib, 1, Some("0x500507630f00aaaa"));
+    topo.attach_changer(1, "/dev/sg2", &lib, 1, Some("0x500507630f00bbbb"));
+    topo.attach_drive(1, "/dev/sg3", &lib, 0, 1, None);
+
+    let addr1 = alloc_addr();
+    let peers: HashMap<u64, String> = [(1, addr1.clone())].into_iter().collect();
+    let empty_managed: Arc<dyn Fn() -> BTreeSet<String> + Send + Sync> = Arc::new(BTreeSet::new);
+
+    serve_discover(
+        &addr1,
+        DiscoverConfig::new(1, peers, Arc::new(topo.discovery_for(1)), empty_managed),
+    )
+    .unwrap();
+
+    let res = fetch_discover(&addr1);
+    assert_eq!(res.candidates.len(), 1);
+    let cand = &res.candidates[0];
+    assert!(!cand.eligible);
+    assert_eq!(
+        cand.changer_target_ports,
+        vec!["0x500507630f00aaaa", "0x500507630f00bbbb"]
+    );
+    let drive_pr = cand
+        .pr_status
+        .iter()
+        .find(|p| p.serial == "DR-PR1")
+        .expect("应包含 DR-PR1 的 PR 状态");
+    assert!(drive_pr.pr_occupied);
+    assert!(drive_pr.holder_key.is_some());
+
+    let codes: Vec<&str> = cand
+        .blocking_reasons
+        .iter()
+        .map(|r| r.code.as_str())
+        .collect();
+    assert!(codes.contains(&"pr_occupied"), "codes: {codes:?}");
+    assert!(
+        codes.contains(&"changer_multipath_ambiguous"),
+        "codes: {codes:?}"
+    );
+}
