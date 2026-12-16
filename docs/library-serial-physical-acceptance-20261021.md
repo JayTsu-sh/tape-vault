@@ -1,6 +1,6 @@
 # 真实带库序列号入口与 FUSE 现场验收（2026-10-21）
 
-本轮将真实 changer 序列号作为唯一带库身份，覆盖配置、Raft 作用域、目录路径、HTTP 发现与路由、ltfsctl 和 FUSE。配置不接受自定义 id，l8/l9 URL 返回 404；按用户要求不做旧别名配置或状态迁移。配置和调用方式见[多带库说明](multi-library.md)。
+本轮将真实 changer 序列号作为唯一带库身份，覆盖配置、Raft 作用域、目录路径、HTTP 发现与路由、ltfsctl 和 FUSE。配置不接受自定义 id，l8/l9 URL 返回 404；按用户要求不做旧别名配置或状态迁移。配置和调用方式见[多带库说明](https://github.com/JayTsu-sh/tape-vault/blob/8e7c0a62a809afea44c10d3e3ca28ed5cef6016e/docs/multi-library.md)。
 
 ## 软件验证
 

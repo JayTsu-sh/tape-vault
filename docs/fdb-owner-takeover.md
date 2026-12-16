@@ -1,4 +1,6 @@
-# FDB owner 接管前置检查
+# FDB owner 接管前置检查（历史修复与实带证据）
+
+本页记录 2026-11-06 整库 owner 版本的前检修复和实带证据，不是现役逐驱动器接管的完整协议。当前执行权、FDB 准入及故障恢复以 [逐驱动器 HA](adr/0005-drive-level-ha.md)、[一致性合同](design/consistency.md) 和相应源码为准。保留前检失败不抢占设备、区分可达性与执行许可的安全原则；历史等待参数及旧 SQLite actor 不直接作为现役实现要求。
 
 原生 FDB owner 收到 `Takeover` 后，先核对本轮 Fencing 多数派许可、本地冻结点、停机和 catalog pending 状态，再通过严格 SDK 读取活动路由及 owner epoch。路由必须与启动时绑定一致，owner epoch 必须有效且不高于本轮。任一检查失败均不打开接管设备、不调用 `reservation::fence`，关闭该轮许可并返回带库、节点、轮次和原错误的 `FenceFailed`。
 
