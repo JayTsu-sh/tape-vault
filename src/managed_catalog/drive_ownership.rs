@@ -36,6 +36,13 @@ pub(crate) struct DriveReadOwner {
     pub(crate) volume: Uuid,
 }
 
+pub(crate) struct DriveStatus {
+    pub(crate) owner: Option<DriveReadOwner>,
+    pub(crate) idle: Option<DeviceClaim>,
+    pub(crate) paused: bool,
+    pub(crate) recall: Option<recall::DriveRecall>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum ReadCatalogFence<'a> {
     Library(u64),
@@ -119,6 +126,8 @@ pub(super) struct Record {
     // fencing, until the drive is verified empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) recall_mount: Option<RecallMount>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) identity_wait: bool,
 }
 
 fn zero_densities(value: &u16) -> bool {
@@ -167,6 +176,7 @@ pub(super) async fn current(tr: &Transaction, key: &[u8]) -> Result<Option<Recor
 pub(super) fn store(tr: &Transaction, key: &[u8], mut record: Record) -> Result<()> {
     if record.phase == Phase::Idle {
         record.recall_mount = None;
+        record.identity_wait = false;
     }
     let bytes = serde_json::to_vec(&record)
         .map_err(|_| CatalogError::Invalid("驱动器 owner 记录无法编码"))?;
@@ -418,6 +428,7 @@ impl ManagedCatalog {
                                 densities: 0,
                                 write_densities: 0,
                                 write_after_unix_ms: None,
+                                identity_wait: false,
                                 recall_mount: previous.and_then(|r| r.recall_mount),
                             },
                         )?;
@@ -555,18 +566,85 @@ impl ManagedCatalog {
         control::validate_physical_serial(drive)?;
         let tr = self.db.create_trx()?;
         let ns = read_namespace(&tr, serial, route).await?;
-        match current(&tr, &owner_key(ns, serial, drive)).await? {
-            Some(Record {
-                claim,
-                phase: Phase::Reading { volume },
-                ..
-            }) => Ok(Some(DriveReadOwner {
-                drive: drive.into(),
-                claim,
-                volume,
-            })),
-            _ => Ok(None),
-        }
+        Ok(current(&tr, &owner_key(ns, serial, drive))
+            .await?
+            .and_then(|record| match record.phase {
+                Phase::Reading { volume } if !record.identity_wait => Some(DriveReadOwner {
+                    drive: drive.into(),
+                    claim: record.claim,
+                    volume,
+                }),
+                _ => None,
+            }))
+    }
+
+    // Inspection must remain possible while a mechanical gate prevents new
+    // work. The owner, pause and recall come from the same read version.
+    pub(crate) async fn drive_read_status(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        drive: &str,
+    ) -> Result<DriveStatus> {
+        control::validate_physical_serial(drive)?;
+        let tr = self.db.create_trx()?;
+        let ns = inflight_namespace(&tr, serial, route).await?;
+        let record = current(&tr, &owner_key(ns, serial, drive)).await?;
+        let owner = record.and_then(|r| match r.phase {
+            Phase::Reading { volume } | Phase::Draining { volume }
+                if r.identity_wait || matches!(r.phase, Phase::Reading { .. }) =>
+            {
+                Some(DriveReadOwner {
+                    drive: drive.into(),
+                    claim: r.claim,
+                    volume,
+                })
+            }
+            _ => None,
+        });
+        let idle = record.filter(|r| r.phase == Phase::Idle).map(|r| r.claim);
+        let paused = record.is_some_and(|r| r.identity_wait);
+        let recall = recall::pending(&tr, ns, serial)
+            .await?
+            .filter(|r| r.phase.plan().is_some_and(|p| p.drive == drive));
+        Ok(DriveStatus {
+            owner,
+            idle,
+            paused,
+            recall,
+        })
+    }
+
+    pub(crate) async fn set_drive_identity_wait(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: &DriveReadOwner,
+        expected: Option<RecallMount>,
+        paused: bool,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = inflight_namespace(&tr, serial, route).await?;
+                        let key = owner_key(ns, serial, &owner.drive);
+                        let mut record = current(&tr, &key).await?.ok_or(CatalogError::OwnerFenced)?;
+                        let same_volume = matches!(record.phase,
+                            Phase::Reading {volume} | Phase::Draining {volume} if volume == owner.volume
+                        );
+                        if record.claim != owner.claim || !same_volume || (!paused && record.recall_mount != expected) {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        if record.identity_wait != paused {
+                            record.identity_wait = paused;
+                            store(&tr, &key, record)?;
+                        }
+                        Ok(())
+                    }.await,
+                )
+            })
+            .await?
     }
 
     pub(crate) async fn require_drive_read_owner(

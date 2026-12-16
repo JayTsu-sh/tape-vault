@@ -56,6 +56,7 @@ impl ManagedCatalog {
                 densities: 0,
                 write_densities: 0,
                 write_after_unix_ms: None,
+                identity_wait: false,
                 recall_mount: None,
             },
         )

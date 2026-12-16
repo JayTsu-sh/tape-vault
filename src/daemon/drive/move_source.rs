@@ -74,6 +74,11 @@ impl Worker {
             active.move_command = None;
             return Ok(true);
         }
+        // A stopped preflight requires only the original reservation and
+        // command. All other device work waits for mount recovery.
+        if active.suspended.is_some() {
+            return Ok(false);
+        }
         if (work.nominated == Some(command) && !work.verified)
             || (owns_prepared_intent && work.waiting_for_home)
         {
@@ -82,7 +87,7 @@ impl Worker {
         let _activity = permit.begin_device_activity(claim.round)?;
         reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
         if let Err(error) = verify_identity(&active.device, work.recall_mount) {
-            active.suspend_mount(work.recall_mount);
+            self.suspend_mount(active, work.recall_mount).await;
             return Err(error);
         }
         let tape = TapeDrive::new(&active.device);
@@ -99,11 +104,9 @@ impl Worker {
             })
         };
         let verify_original = || {
-            identity_matches() && {
-                work.drive_return
-                    .as_ref()
-                    .is_none_or(|binding| mount() == Some(binding.generation()))
-            }
+            work.drive_return
+                .as_ref()
+                .is_none_or(|binding| binding.confirms_original_mount(&active.device))
         };
         let verify_after = || match &work.drive_return {
             Some(binding) => mount()
@@ -117,18 +120,22 @@ impl Worker {
             let Some(binding) = &work.drive_return else {
                 return Ok(true);
             };
-            if verify_original()
-                && work.volume.is_none_or(|volume| {
-                    active
-                        .owner
-                        .as_ref()
-                        .is_some_and(|owner| owner.volume == volume && owner.claim == claim)
-                })
-                && work.writer_epoch == active.writer
+            if !verify_original() {
+                self.suspend_mount(active, work.recall_mount).await;
+                return Err(unavailable("退带拒绝后原装载待核验"));
+            }
+            if work.volume.is_none_or(|volume| {
+                active
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.volume == volume && owner.claim == claim)
+            }) && work.writer_epoch == active.writer
             {
                 tape.test_unit_ready_once()?;
-                if !verify_original() {
-                    return Ok(true);
+                if !verify_original() || verify_identity(&active.device, work.recall_mount).is_err()
+                {
+                    self.suspend_mount(active, work.recall_mount).await;
+                    return Err(unavailable("退带拒绝后原装载待核验"));
                 }
                 reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
                 control
@@ -266,7 +273,7 @@ impl Worker {
             {
                 Ok(index) => index,
                 Err(error) => {
-                    active.suspend_mount(work.recall_mount);
+                    self.suspend_mount(active, work.recall_mount).await;
                     return Err(error);
                 }
             };
@@ -405,7 +412,7 @@ impl Worker {
             }
             if let Err(error) = verify_identity(&active.device, work.recall_mount) {
                 hold_unissued(UnloadHold::IdentityUnverified).await?;
-                active.suspend_mount(work.recall_mount);
+                self.suspend_mount(active, work.recall_mount).await;
                 return Err(error);
             }
             if dispatch_started.elapsed() >= std::time::Duration::from_secs(1) {
@@ -417,7 +424,7 @@ impl Worker {
         } else {
             reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
             if let Err(error) = verify_identity(&active.device, work.recall_mount) {
-                active.suspend_mount(work.recall_mount);
+                self.suspend_mount(active, work.recall_mount).await;
                 return Err(error);
             }
         }

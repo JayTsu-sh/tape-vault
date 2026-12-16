@@ -162,6 +162,14 @@ pub(crate) enum DeviceReleaseWork {
     Observe,
 }
 
+pub(in crate::managed_catalog) async fn devices_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Vec<String>> {
+    Ok(activation_at(tr, ns, serial).await?.devices)
+}
+
 impl ManagedCatalog {
     pub async fn drive_ha_devices(
         &self,
@@ -173,7 +181,7 @@ impl ManagedCatalog {
         if !routing::drive_mode_at(&tr, serial).await? {
             return Ok(None);
         }
-        Ok(Some(activation_at(&tr, ns, serial).await?.devices))
+        Ok(Some(devices_at(&tr, ns, serial).await?))
     }
 
     pub(crate) async fn drive_ha_admitting(

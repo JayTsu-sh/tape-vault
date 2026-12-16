@@ -761,7 +761,10 @@ impl Worker {
             return self.refresh_inventory(active, permit).await;
         };
         if let Some(proof) = &recall.unload_rejection {
-            if proof.inventory != Some(active.claim) && Instant::now() >= active.rejection_check {
+            let changed = proof
+                .inventory
+                .is_some_and(|proof| proof.revision != active.device.changer_inventory_revision());
+            if changed || Instant::now() >= active.rejection_check {
                 active.rejection_check = Instant::now() + Duration::from_secs(3);
                 let _activity = permit.begin_device_activity(active.claim.round)?;
                 verify_rejected_inventory(control, active.claim, &active.device, &recall).await?;
@@ -1302,12 +1305,13 @@ pub(super) async fn verify_rejected_inventory(
     let RecallPhase::Unthreading { plan } = &recall.phase else {
         return Err(unavailable("退带拒绝缺少原意图"));
     };
-    control
+    let version = control
         .catalog
-        .check_recall_changer(&control.serial, control.route, claim)
+        .refresh_rejected_recall_inventory(&control.serial, control.route, claim, recall, None)
         .await
         .map_err(catalog)?;
     reservation::verify_holder(device, claim.reservation())?;
+    let revision = device.changer_inventory_revision();
     let mut robot = MediumChanger::new(device);
     let map = robot.load_address_map()?.clone();
     let inventory = robot.read_all_status()?;
@@ -1317,10 +1321,20 @@ pub(super) async fn verify_rejected_inventory(
         return Err(unavailable("召回退带拒绝后原装载或归槽位置待核验"));
     }
     reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
+    if device.changer_inventory_revision() != revision {
+        return Err(unavailable("退带拒绝核验期间库存已变化"));
+    }
     control
         .catalog
-        .confirm_rejected_recall_inventory(&control.serial, control.route, claim, recall)
+        .refresh_rejected_recall_inventory(
+            &control.serial,
+            control.route,
+            claim,
+            recall,
+            Some((version, revision)),
+        )
         .await
+        .map(|_| ())
         .map_err(catalog)
 }
 

@@ -18,6 +18,7 @@ const IMPORTED: &[u8] = b"body imported from the original LTFS index";
 
 #[derive(Default)]
 struct Writes {
+    unloads: std::sync::atomic::AtomicUsize,
     drives: Mutex<Vec<usize>>,
     arrived: Condvar,
     replacement: Mutex<(Vec<usize>, bool)>,
@@ -39,6 +40,11 @@ impl ScsiTransport for Observed {
         self.inner.element_media_identity(address)
     }
     fn execute_no_data(&self, cdb: &[u8], ms: u32) -> Result<ScsiResult> {
+        if cdb[0] == cdb::opcode::LOAD_UNLOAD && cdb[4] & 1 == 0 {
+            self.writes
+                .unloads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         self.inner.execute_no_data(cdb, ms)
     }
     fn execute_read(&self, cdb: &[u8], bytes: &mut [u8], ms: u32) -> Result<ScsiResult> {
@@ -271,6 +277,21 @@ fn run_replica_writes(single: bool, native: bool) {
 }
 
 fn run_native_sim(single: bool, native: bool, ordinary_fuse: Option<fuse_crash::Mode>) {
+    exercise_native_sim(single, native, ordinary_fuse, false);
+}
+
+#[test]
+#[ignore = "隔离 FDB 和 SimLibrary，原生 HTTP 归档重试"]
+fn native_member_retry_preserves_rejected_unload() {
+    exercise_native_sim(true, true, None, true);
+}
+
+fn exercise_native_sim(
+    single: bool,
+    native: bool,
+    ordinary_fuse: Option<fuse_crash::Mode>,
+    refuse: bool,
+) {
     let _ = env_logger::builder().is_test(true).try_init();
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     if ordinary_fuse.is_some() {
@@ -592,7 +613,23 @@ fn run_native_sim(single: bool, native: bool, ordinary_fuse: Option<fuse_crash::
             true,
             move || {
                 Ok(Box::new(Observed {
-                    inner: library.drive_as(index, u32::from(node)),
+                    inner: {
+                        let device = library.drive_as(index, u32::from(node));
+                        if refuse {
+                            use crate::scsi::sim::{Fault, FaultAction};
+                            device.inject(Fault {
+                                opcode: cdb::opcode::LOAD_UNLOAD,
+                                action: FaultAction::CheckCondition {
+                                    sense_key: 5,
+                                    asc: 0x24,
+                                    ascq: 0,
+                                },
+                                after: 0,
+                                remaining: 0,
+                            });
+                        }
+                        device
+                    },
                     writes: observed.clone(),
                     drive: index,
                 }))
@@ -813,6 +850,81 @@ fn run_native_sim(single: bool, native: bool, ordinary_fuse: Option<fuse_crash::
             let native = FdbClient::new([address.to_string()])
                 .unwrap()
                 .with_timeouts(Duration::ZERO, Duration::from_secs(30));
+            if refuse {
+                let input = ReplicatedArchive {
+                    operation: serial_op,
+                    path: "/refused".into(),
+                    previous: None,
+                    size: SINGLE_DRIVE.len() as u64,
+                    sha256: Sha256::digest(SINGLE_DRIVE).into(),
+                };
+                native.admit_replicated_archive(pool, &input).unwrap();
+                let url = format!(
+                    "/v1/fdb/replicated-pools/{pool}/archives/{serial_op}/members/{}",
+                    members[0]
+                );
+                for _ in 0..2 {
+                    let (status, _, bytes) =
+                        rt.block_on(s3_request(address, "PUT", &url, None, SINGLE_DRIVE));
+                    let detail = String::from_utf8_lossy(&bytes);
+                    assert_eq!(status, 409, "{detail}");
+                    assert!(detail.contains("UNLOAD 已被设备拒绝"), "{detail}");
+                    assert_eq!(writes.unloads.load(std::sync::atomic::Ordering::SeqCst), 1);
+                    assert_eq!(sim.loaded_barcode(0).as_deref(), Some(tapes[1]));
+                    assert!(writes.serial.lock().unwrap().is_empty());
+                }
+                // The recall is settled. A paused mount must also be visible
+                // on another HTTP node, without relying on a pending recall.
+                let name = drive_serials[0];
+                let owner = rt
+                    .block_on(catalog.active_drive_read_owner(&serial, route, name))
+                    .unwrap()
+                    .unwrap();
+                let expected = rt
+                    .block_on(catalog.current_recall_mount(&serial, route, &owner))
+                    .unwrap();
+                for paused in [true, false] {
+                    rt.block_on(
+                        catalog.set_drive_identity_wait(&serial, route, &owner, expected, paused),
+                    )
+                    .unwrap();
+                    let (code, _, bytes) = rt.block_on(s3_request_with_headers(
+                        address,
+                        "GET",
+                        &format!("/libraries/{serial}/admin/drives/{name}"),
+                        None,
+                        b"",
+                        &[("x-tapers-catalog-namespace", &ns.to_string())],
+                    ));
+                    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&bytes));
+                    let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert!(view["item"]["recall"].is_null(), "{view}");
+                    assert_eq!(
+                        view["item"]["state"],
+                        if paused { "recovering" } else { "ready" },
+                        "{view}"
+                    );
+                    if paused {
+                        assert_eq!(view["item"]["reason"], "identity_unverified");
+                    }
+                    assert_eq!(
+                        rt.block_on(
+                            catalog.write_recall_drive(&serial, route, name, members[1], true)
+                        )
+                        .unwrap()
+                        .is_none(),
+                        paused
+                    );
+                }
+                server.abort();
+                peer.unwrap().1.abort();
+                admin_server.abort();
+                for (runtime, _) in runtimes {
+                    stop(runtime);
+                }
+                std::fs::remove_dir_all(root).unwrap();
+                return;
+            }
             let path = root.join("native-imported");
             assert_eq!(sim.loaded_barcode(0).as_deref(), Some(tapes[1]));
             native

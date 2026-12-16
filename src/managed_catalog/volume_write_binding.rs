@@ -199,7 +199,8 @@ async fn check_loaded(
     if !current(tr, &owner_key(ns, serial, &owner.drive))
         .await?
         .is_some_and(|record| {
-            record.claim == owner.claim
+            !record.identity_wait
+                && record.claim == owner.claim
                 && record.phase
                     == Phase::Reading {
                         volume: owner.volume,
@@ -496,22 +497,34 @@ impl ManagedCatalog {
     ) -> Result<Option<WriteRecallDrive>> {
         let tr = self.db.create_trx()?;
         let ns = read_namespace(&tr, serial, route).await?;
-        let Some(record) = current(&tr, &owner_key(ns, serial, drive))
+        Self::write_recall_drive_at(&tr, ns, serial, drive, pool, include_loaded).await
+    }
+
+    pub(super) async fn write_recall_drive_at(
+        tr: &Transaction,
+        ns: Uuid,
+        serial: &str,
+        drive: &str,
+        pool: Uuid,
+        include_loaded: bool,
+    ) -> Result<Option<WriteRecallDrive>> {
+        let Some(record) = current(tr, &owner_key(ns, serial, drive))
             .await?
             .filter(|r| {
-                r.write_densities != 0
+                !r.identity_wait
+                    && r.write_densities != 0
                     && (r.phase == Phase::Idle
                         || include_loaded && matches!(r.phase, Phase::Reading { .. }))
             })
         else {
             return Ok(None);
         };
-        let policy = control::management::extensions::settings(&tr, ns, drive).await?;
+        let policy = control::management::extensions::settings(tr, ns, drive).await?;
         if policy["enabled"] != true
             || !policy["role"]
                 .as_str()
                 .is_some_and(|r| r.contains('m') && r.contains('r'))
-            || control::logical_libraries::pool_resources_at(&tr, ns, serial, pool)
+            || control::logical_libraries::pool_resources_at(tr, ns, serial, pool)
                 .await?
                 .is_some_and(|r| !r.drives.iter().any(|candidate| candidate == drive))
         {

@@ -220,6 +220,14 @@ impl DriveReturnBinding {
         self.path.mount.address
     }
 
+    pub(crate) fn confirms_original_mount(
+        &self,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+    ) -> bool {
+        device.element_media_identity(self.address()) == Some(self.media_identity())
+            && device.drive_mount_generation(self.address()) == Some(self.generation())
+    }
+
     pub(crate) fn generation(&self) -> DriveMountGeneration {
         self.path.mount.generation
     }

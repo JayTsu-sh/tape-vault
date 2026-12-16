@@ -704,6 +704,9 @@ impl Worker {
             self.persist_recall_rejection(active).await?;
         }
         if active.suspended.is_some() {
+            if self.unload_for_move(active, permit).await? {
+                return Ok(());
+            }
             self.resume_mount(active, permit).await?;
         }
         if self.writable && self.poll_reclaim_drive(active, permit).await? {
@@ -777,10 +780,16 @@ impl Worker {
                     identity: eviction.media_identity,
                     volume: eviction.volume,
                 });
-                let index = self
+                let index = match self
                     .verify_unload_source(active, eviction.volume, eviction.writer_epoch, mount)
                     .await
-                    .inspect_err(|_| active.suspend_mount(mount))?;
+                {
+                    Ok(index) => index,
+                    Err(error) => {
+                        self.suspend_mount(active, mount).await;
+                        return Err(error);
+                    }
+                };
                 let next = RecallPhase::Unthreading { plan: plan.clone() };
                 if let Some(intent) = control
                     .catalog
@@ -799,9 +808,10 @@ impl Worker {
                     // Only this caller can prove the command has not been sent.
                     if let Err(error) =
                         reservation::verify_holder(&active.device, active.claim.reservation())
-                            .and_then(|()| active.require_identity(mount))
+                            .and_then(|()| verify_identity(&active.device, mount))
                     {
                         active.unsent_recall = Some(intent);
+                        self.suspend_mount(active, mount).await;
                         if let Err(failure) = self.restore_unsent_recall(active).await {
                             log::warn!("召回 {} 未发令，恢复原计划失败 {failure}", recall.id);
                         }
@@ -1510,11 +1520,7 @@ impl Worker {
     }
 }
 
-pub(super) fn recall_density(code: u8) -> u16 {
-    code.checked_sub(0x58)
-        .and_then(|bit| 1u16.checked_shl(bit.into()))
-        .unwrap_or(0)
-}
+pub(super) use crate::tape::recall_density;
 
 #[test]
 fn recovery_summary_never_infers_an_empty_drive_from_a_missing_owner() {

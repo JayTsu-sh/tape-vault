@@ -87,7 +87,21 @@ fn recall_label_parse_error_preserves_diagnostics_and_pauses_io() {
     run(Scenario::RecallBadLabel);
 }
 
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn suspended_preflight_releases_gate_without_restoring_io() {
+    run(Scenario::Stopped);
+}
+
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn suspended_rejection_settles_on_original_drive_without_replay() {
+    run(Scenario::Refused);
+}
+
 enum Scenario {
+    Stopped,
+    Refused,
     RecallBadLabel,
     RecallLabel,
     RecallCancel,
@@ -527,6 +541,14 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
                     .is_err()
             );
             assert_eq!(pending().await, offered);
+            assert!(
+                catalog
+                    .active_drive_read_owner(&serial, route, name)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "suspended drive advertised a ready owner"
+            );
             log.lock().unwrap().clear();
             for _ in 0..6 {
                 let _ = Box::pin(worker.recall(&mut active, &permit)).await;
@@ -537,8 +559,22 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
                 .cancel_unstarted_recall(&serial, route, recall.id)
                 .await
                 .unwrap();
+            assert!(
+                catalog
+                    .drive_read_status(&serial, route, name)
+                    .await
+                    .unwrap()
+                    .paused
+            );
             std::thread::sleep(Duration::from_millis(1600));
             Box::pin(worker.recall(&mut active, &permit)).await.unwrap();
+            assert!(
+                !catalog
+                    .drive_read_status(&serial, route, name)
+                    .await
+                    .unwrap()
+                    .paused
+            );
             assert!(
                 worker
                     .read_drive(Some(&mut active), round, old.volume_id.unwrap())
@@ -679,6 +715,35 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
                 )
                 .await
                 .unwrap();
+                let verify = async || {
+                    let intent = pending().await;
+                    crate::daemon::changer::verify_rejected_inventory(
+                        &worker.control,
+                        claim,
+                        &device,
+                        &intent,
+                    )
+                    .await
+                };
+                for fault in ["occupied", "source", "home_conflict", "home_unverified"] {
+                    match fault {
+                        "occupied" => sim
+                            .insert_cartridge(SimCartridge::blank("T003L8", 1 << 20), 0)
+                            .unwrap(),
+                        "source" => sim.set_drive_source_address(0, Some(map.storage_start + 1)),
+                        _ => catalog.drive_home_fault_fixture(&serial, Some(fault)).await,
+                    }
+                    assert!(verify().await.is_err(), "{fault}");
+                    assert_eq!(pending().await, current, "stale proof after {fault}");
+                    match fault {
+                        "occupied" => {
+                            sim.remove_test_storage(0, "T003L8");
+                        }
+                        "source" => sim.set_drive_source_address(0, Some(map.storage_start)),
+                        _ => catalog.drive_home_fault_fixture(&serial, None).await,
+                    }
+                    verify().await.unwrap();
+                }
                 let (successor, mut replacement, lease) = replace().await;
                 let recovered = Box::pin(successor.recover(&mut replacement, &lease))
                     .await
@@ -777,18 +842,30 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
         let before_retry = pending().await;
         assert_eq!(before_retry.phase, offered.phase);
         assert_ne!(before_retry, offered);
-        let unsent = catalog
-            .start_recall_unthreading(
-                &serial,
-                route,
-                active.claim,
-                &before_retry,
-                &RecallPhase::Unthreading { plan: plan.clone() },
-                None,
-            )
+        let drive_claim = active.claim;
+        let admit = async || {
+            catalog
+                .start_recall_unthreading(
+                    &serial,
+                    route,
+                    drive_claim,
+                    &before_retry,
+                    &RecallPhase::Unthreading { plan: plan.clone() },
+                    None,
+                )
+                .await
+        };
+        // Admission is blocked even if a caller skips the local pause.
+        assert!(matches!(
+            admit().await.unwrap_err().domain(),
+            crate::managed_catalog::CatalogError::OwnerFenced
+        ));
+        assert_eq!(pending().await, before_retry);
+        std::thread::sleep(Duration::from_millis(1600));
+        Box::pin(worker.resume_mount(&mut active, &permit))
             .await
-            .unwrap()
             .unwrap();
+        let unsent = admit().await.unwrap().unwrap();
         active.unsent_recall = Some(unsent.clone());
         // Refuse the rollback transaction once while the reverse reservation
         // is missing. Only the original worker has proof of non-issue.
@@ -814,7 +891,6 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
         active.unsent_recall = Some(unsent);
         Box::pin(worker.recall(&mut active, &permit)).await.unwrap();
         assert_eq!(pending().await, restored);
-        std::thread::sleep(Duration::from_millis(1600));
         Box::pin(worker.recall(&mut active, &permit)).await.unwrap();
         assert!(matches!(
             pending().await.phase,
@@ -1094,6 +1170,138 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
     };
     assert!(!start(UnloadAdmission::Nominate).await);
     check(MovePhase::Prepared).await;
+    if matches!(scenario, Scenario::Stopped | Scenario::Refused) {
+        let original = Arc::new(Permission::default());
+        assert!(original.renew(
+            claim.round,
+            Phase::Serving,
+            Instant::now() + Duration::from_secs(30)
+        ));
+        let owner = DriveReadOwner {
+            claim,
+            drive: name.into(),
+            volume: catalog
+                .tape_assignment(&serial, "T001L8")
+                .await
+                .unwrap()
+                .unwrap()
+                .volume_id
+                .unwrap(),
+        };
+        let mut active = Worker::fenced_drive(
+            claim,
+            None,
+            GuardedTransport::new(Box::new(drive), original.clone(), claim.round),
+        );
+        active.owner = Some(owner.clone());
+        active.move_command = Some((operation, command));
+        let worker = Worker {
+            shared_ie: Some(
+                crate::daemon::http::shared_ie_gateway::SharedIeGatewayConfig::test_admin(
+                    domain, operator,
+                ),
+            ),
+            node: claim.node,
+            ..worker
+        };
+        log.lock().unwrap().clear();
+        if matches!(scenario, Scenario::Stopped) {
+            sim.with_cartridge_mut("T001L8", |cart| {
+                cart.partitions[0].objects[crate::ltfs::volume::LABEL_BLOCK as usize] =
+                    crate::scsi::sim::LogicalObject::Record(b"<truncated".to_vec());
+            });
+            assert!(
+                Box::pin(worker.recall(&mut active, &original))
+                    .await
+                    .is_err()
+            );
+            assert!(active.owner.is_none());
+            catalog
+                .drive_home_fault_fixture(&serial, Some("home_conflict"))
+                .await;
+            let stop = async || {
+                catalog
+                    .reject_obsolete_prepared_move(&serial, route, claim, &job.request)
+                    .await
+                    .unwrap()
+            };
+            assert!(stop().await);
+            assert_eq!(receipt(id).await["reason"], "preflight_stopping");
+            let _ = Box::pin(worker.recall(&mut active, &original)).await;
+            assert!(stop().await);
+            assert_eq!(receipt(id).await["reason"], "home_conflict");
+            assert!(active.owner.is_none());
+        } else {
+            assert!(start(UnloadAdmission::Checked(None)).await);
+            assert!(!start(UnloadAdmission::RequestDispatch).await);
+            check(MovePhase::Unloading).await;
+            assert!(start(UnloadAdmission::Dispatch).await);
+            let mut source = sim.drive_as(0, u32::from(claim.node));
+            source.share_command_log(log.clone());
+            use crate::scsi::sim::{Fault, FaultAction};
+            source.inject(Fault {
+                opcode: opcode::LOAD_UNLOAD,
+                action: FaultAction::CheckCondition {
+                    sense_key: 5,
+                    asc: 0x24,
+                    ascq: 0,
+                },
+                after: 0,
+                remaining: 1,
+            });
+            let err = TapeDrive::new(&source)
+                .set_threaded_once(false)
+                .unwrap_err();
+            let sense =
+                crate::daemon::executor::operation_guard::current_device_rejection(&err).unwrap();
+            catalog
+                .rejected_drive_unload(
+                    &serial,
+                    route,
+                    (name, claim),
+                    (operation, command),
+                    RejectedUnload::DeviceResponse(sense),
+                )
+                .await
+                .unwrap();
+            active.move_command = None;
+            sim.hide_identity(Some((binding.address(), false)));
+            let _ = Box::pin(worker.recall(&mut active, &original)).await;
+            assert!(active.owner.is_none(), "unproven shared mount must pause");
+            assert!(
+                catalog
+                    .drive_read_status(&serial, route, name)
+                    .await
+                    .unwrap()
+                    .paused
+            );
+            assert_eq!(receipt(id).await["state"], "dispatching");
+            sim.hide_identity(None);
+            std::thread::sleep(Duration::from_millis(1500));
+            Box::pin(worker.recall(&mut active, &original))
+                .await
+                .unwrap();
+            assert_eq!(receipt(id).await["reason"], "device_rejected");
+            assert_eq!(active.owner, Some(owner));
+        }
+        assert_eq!(receipt(id).await["state"], "rejected");
+        assert!(
+            catalog
+                .pending_move_execution_fixture(ns, &serial)
+                .await
+                .is_null()
+        );
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|&&op| op == opcode::LOAD_UNLOAD)
+                .count(),
+            usize::from(matches!(scenario, Scenario::Refused))
+        );
+        std::fs::remove_dir_all(spool).unwrap();
+        return;
+    }
     assert!(start(UnloadAdmission::Checked(None)).await);
     if matches!(scenario, Scenario::HomeChanges) {
         let original_permit = Arc::new(Permission::default());
