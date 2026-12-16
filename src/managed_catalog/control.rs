@@ -2318,16 +2318,15 @@ pub(super) mod tests {
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；验证布局版本拒绝与不回填，不操作设备"]
     async fn managed_layout_is_required_before_active_use_and_is_never_backfilled() {
-        use serde_json::json;
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
         let _network = unsafe { foundationdb::boot() };
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
         let ns = Uuid::new_v4();
         let serial = format!("SIM-LAYOUT-{ns}");
-        let challenge = Uuid::new_v4();
-        let replies=(1..=3).map(|node|json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":node,"term":7,"leader":2,"role":if node==2 {"Leader"}else{"Follower"},"members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect::<Vec<_>>();
-        let proof = verify_native_barriers(&serial, challenge, &replies).unwrap();
-        let route = catalog.initialize_native_library(ns, &proof).await.unwrap();
+        let route = catalog
+            .init_test_whole_library_route(&serial, ns)
+            .await
+            .unwrap();
         catalog
             .claim_active_owner_epoch(&serial, 100)
             .await
@@ -2346,7 +2345,7 @@ pub(super) mod tests {
             Err(CatalogError::Corrupt(_))
         ));
         assert!(matches!(
-            catalog.initialize_native_library(ns, &proof).await,
+            catalog.init_test_whole_library_route(&serial, ns).await,
             Err(CatalogError::Corrupt(_))
         ));
         assert!(matches!(
@@ -2431,7 +2430,6 @@ pub(super) mod tests {
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；旧孤立索引不能获得新布局标记，不操作设备"]
     async fn orphan_namespace_rows_are_not_relabelled_as_current_data() {
-        use serde_json::json;
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
         let _network = unsafe { foundationdb::boot() };
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
@@ -2454,11 +2452,8 @@ pub(super) mod tests {
                 Err(CatalogError::Corrupt(_))
             ));
             let serial = format!("SIM-ORPHAN-{ns}");
-            let challenge = Uuid::new_v4();
-            let replies=(1..=3).map(|node|json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":node,"term":7,"leader":2,"role":if node==2 {"Leader"}else{"Follower"},"members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect::<Vec<_>>();
-            let proof = verify_native_barriers(&serial, challenge, &replies).unwrap();
             assert!(matches!(
-                catalog.initialize_native_library(ns, &proof).await,
+                catalog.init_test_whole_library_route(&serial, ns).await,
                 Err(CatalogError::Invalid(_))
             ));
             assert!(

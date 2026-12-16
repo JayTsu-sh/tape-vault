@@ -27,7 +27,6 @@ use tape_rs::daemon::net::{Network, NodeInput};
 use tape_rs::daemon::node::{CoordinationConfig, NodeConfig, RaftNodeStatus};
 use tape_rs::daemon::permission::{GuardedTransport, Permission, Phase};
 use tape_rs::daemon::raft_store::{RaftStore, SnapshotPolicy};
-use tape_rs::daemon::state::ControlState;
 use tape_rs::ltfs::mkltfs::{MkltfsOptions, mkltfs};
 use tape_rs::ltfs::recovery::{RecoveryBudget, TailKind};
 use tape_rs::ltfs::volume::{LtfsVolume, TailPolicy};

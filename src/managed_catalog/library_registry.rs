@@ -1013,6 +1013,148 @@ impl ManagedCatalog {
             .await
             .map_err(CatalogError::from)?
     }
+    #[cfg(test)]
+    pub(crate) async fn onboard_test_library(
+        &self,
+        serial: &str,
+        namespace: Uuid,
+    ) -> Result<ActiveLibraryRoute> {
+        let drive = format!("DRV-{namespace}");
+        self.onboard_test_library_with_drives(serial, namespace, &[drive.as_str()])
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn onboard_test_library_with_drives(
+        &self,
+        serial: &str,
+        namespace: Uuid,
+        drive_serials: &[&str],
+    ) -> Result<ActiveLibraryRoute> {
+        let operation = Uuid::new_v4();
+        let outcome = self
+            .admit_library_onboard(LibraryOnboardInput {
+                operation,
+                changer_serial: serial.to_owned(),
+                namespace,
+                name: None,
+                changer_target_port: None,
+                drive_serials: drive_serials.iter().map(|s| (*s).to_owned()).collect(),
+            })
+            .await?;
+        let route = match outcome {
+            LibraryOnboardOutcome::Admitted { route, .. }
+            | LibraryOnboardOutcome::Existing { route, .. }
+            | LibraryOnboardOutcome::Resumed { route, .. } => route,
+            LibraryOnboardOutcome::Conflict(reason) => {
+                return Err(CatalogError::Invalid(Box::leak(reason.into_boxed_str())));
+            }
+        };
+        self.mark_library_onboard_online(operation).await?;
+        Ok(route)
+    }
+
+    /// Test-only fixture for legacy whole-library owner-epoch unit tests
+    /// (`claim_active_owner_epoch`, pre-logical-activation pool scope) without
+    /// depending on the deprecated 3-node native-barrier / `fdb init` flow.
+    #[cfg(test)]
+    pub(crate) async fn init_test_whole_library_route(
+        &self,
+        serial: &str,
+        namespace: Uuid,
+    ) -> Result<ActiveLibraryRoute> {
+        if namespace.is_nil() {
+            return Err(CatalogError::Invalid("namespace 不能为 nil"));
+        }
+        control::validate_physical_serial(serial)?;
+        let serial = serial.to_owned();
+        let certificate = encode_onboard_certificate(namespace, Uuid::new_v4(), &serial, &[]);
+        let route = ActiveLibraryRoute {
+            route: PreparedLibraryRoute {
+                namespace,
+                revision: 1,
+            },
+            frozen_index: ONBOARD_FROZEN_INDEX,
+            certificate_sha256: Sha256::digest(&certificate).into(),
+            initial_owner_epoch: ONBOARD_INITIAL_OWNER_EPOCH,
+        };
+        self.db
+            .run(|tr, _| {
+                let serial = &serial;
+                let certificate = &certificate;
+                async move {
+                    requests::retry_result(
+                        async {
+                            if let Some(raw) = tr.get(&routing::active_key(serial), false).await? {
+                                let existing = routing::decode_active(&raw)?;
+                                routing::active_context(&tr, serial, existing).await?;
+                                if existing.route.namespace != namespace {
+                                    return Err(CatalogError::Invalid(
+                                        "带库已由不同初始化请求激活",
+                                    ));
+                                }
+                                return Ok(existing);
+                            }
+                            if tr.get(&routing::route_key(serial), false).await?.is_some()
+                                || tr
+                                    .get(&routing::certificate_key(serial), false)
+                                    .await?
+                                    .is_some()
+                            {
+                                return Err(CatalogError::Invalid(
+                                    "带库已有准备路由或激活证明，拒绝覆盖",
+                                ));
+                            }
+                            if tr.get(&namespace_key(namespace), false).await?.is_some() {
+                                return Err(CatalogError::Invalid("初始化要求未使用的 namespace"));
+                            }
+                            for &kind in cleanup::NAMESPACE_ROWS {
+                                let mut prefix = key(kind);
+                                prefix.extend_from_slice(namespace.as_bytes());
+                                if requests::prefix_has_rows(&tr, &prefix).await? {
+                                    return Err(CatalogError::Invalid(
+                                        "namespace 存在未清除的目录记录",
+                                    ));
+                                }
+                            }
+                            let root_bytes = encode_node(&Node {
+                                kind: NodeKind::Directory,
+                                directory_version: Some(1),
+                                parent: Uuid::nil(),
+                                name: vec![],
+                                attributes: None,
+                            });
+                            tr.set(&node_key(namespace, Uuid::nil()), &root_bytes);
+                            tr.set(&namespace_key(namespace), &[NamespaceState::Active as u8]);
+                            tr.set(&control::managed_key(namespace), b"");
+                            control::initialize_managed_layout(&tr, namespace);
+                            tr.set(&control::library_key(namespace, serial), b"");
+                            control::management::initialize(&tr, namespace);
+                            tr.set(&source_revision_key(namespace), &0u64.to_be_bytes());
+                            tr.set(
+                                &requests::window_key(namespace),
+                                &requests::encode_window(RequestWindow {
+                                    first_retained: 1,
+                                    accepting: 1,
+                                }),
+                            );
+                            maintenance::initialize(&tr, namespace);
+                            tr.set(&owner_key(serial), &route.initial_owner_epoch.to_be_bytes());
+                            tr.set(
+                                &routing::route_key(serial),
+                                &routing::encode_route(route.route),
+                            );
+                            tr.set(&routing::certificate_key(serial), certificate);
+                            tr.set(&routing::active_key(serial), &routing::encode_active(route));
+                            Ok(route)
+                        }
+                        .await,
+                    )
+                }
+            })
+            .await
+            .map_err(CatalogError::from)?
+    }
 }
 
 #[cfg(test)]

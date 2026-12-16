@@ -1,7 +1,6 @@
 //! Opt-in network tests use only a private FDB and loopback HTTP; no SCSI.
 use super::*;
 use crate::client::fdb::FdbClient;
-use crate::managed_catalog::verify_native_barriers;
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
 use std::time::Duration;
@@ -85,21 +84,7 @@ async fn isolated_fdb_notify_http_cli_replay_failover_widen_and_backpressure() {
     let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
     let ns = Uuid::new_v4();
     let serial = format!("NOTIFY-NET-{ns}");
-    let challenge = Uuid::new_v4();
-    let replies:Vec<_>=(1..=3).map(|id|json!({
-        "version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":id,
-        "term":7,"leader":2,"role":if id==2{"Leader"}else{"Follower"},
-        "members":{"1":"127.0.0.1:8001","2":"127.0.0.1:8002","3":"127.0.0.1:8003"},
-        "quiesce_index":89,"frozen_index":90,"applied_index":92,
-        "executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true
-    })).collect();
-    let route = catalog
-        .initialize_native_library(
-            ns,
-            &verify_native_barriers(&serial, challenge, &replies).unwrap(),
-        )
-        .await
-        .unwrap();
+    let route = catalog.onboard_test_library(&serial, ns).await.unwrap();
     let context = || {
         Arc::new(Context {
             catalog: catalog.clone(),

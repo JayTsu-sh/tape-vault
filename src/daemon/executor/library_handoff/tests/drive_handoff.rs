@@ -20,15 +20,8 @@ async fn offline_release_verifies_the_original_device_scope() {
     let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
     let ns = Uuid::new_v4();
     let serial = format!("SPLIT-OFFLINE-{ns}");
-    let challenge = Uuid::new_v4();
-    let barriers: Vec<_> = (1..=3).map(|id| json!({"version":1,"library_serial":serial,
-        "challenge":challenge,"node_id":id,"term":7,"leader":2,"role":if id==2 {"Leader"} else {"Follower"},
-        "members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,
-        "applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,
-        "catalog_empty":true,"devices":["SIMDRV0000","SIMDRV0001",serial]})).collect();
-    let proof = verify_native_barriers(&serial, challenge, &barriers).unwrap();
     let route = catalog
-        .initialize_native_drive_library(ns, &proof)
+        .onboard_test_library_with_drives(&serial, ns, &["SIMDRV0000", "SIMDRV0001"])
         .await
         .unwrap();
     let library = SimLibrary::new(2, 4, 1);
@@ -353,13 +346,6 @@ fn drive_ha_cutover_and_releases_every_device_with_the_original_receipt() {
     let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
     let ns = Uuid::new_v4();
     let serial = format!("SPLIT-{ns}");
-    let challenge = Uuid::new_v4();
-    let barriers: Vec<_> = (1..=3).map(|id| json!({"version":1,"library_serial":serial,
-        "challenge":challenge,"node_id":id,"term":7,"leader":2,"role":if id==2 {"Leader"} else {"Follower"},
-        "members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,
-        "applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true,
-        "devices":["SIMDRV0000","SIMDRV0001",serial]})).collect();
-    let proof = verify_native_barriers(&serial, challenge, &barriers).unwrap();
     let sim = SimLibrary::new(2, 4, 1);
     sim.set_quirks(crate::scsi::sim::SimQuirks {
         dvcid_vendor_model: true,
@@ -373,7 +359,11 @@ fn drive_ha_cutover_and_releases_every_device_with_the_original_receipt() {
         library: sim.clone(),
     };
     let route = rt
-        .block_on(catalog.initialize_native_drive_library(ns, &proof))
+        .block_on(catalog.onboard_test_library_with_drives(
+            &serial,
+            ns,
+            &["SIMDRV0000", "SIMDRV0001"],
+        ))
         .unwrap();
     assert!(
         rt.block_on(catalog.claim_active_owner_epoch(&serial, route.initial_owner_epoch + 1))
