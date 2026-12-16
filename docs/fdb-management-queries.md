@@ -4,20 +4,7 @@
 
 ## 命令
 
-```sh
-ltfsctl -e 10.131.7.207:7411 library list
-ltfsctl -e 10.131.7.207:7411 library list --json
-ltfsctl -e 10.131.7.207:7411 library show 55L3A78011W9LL01
-ltfsctl -e 10.131.7.207:7411 --library 55L3A78011W9LL01 library show
-ltfsctl -e 10.131.7.207:7411 --library 55L3A78011W9LL01 tape list
-ltfsctl -e 10.131.7.207:7411 --library 55L3A78011W9LL01 tape list --json
-ltfsctl -e 10.131.7.207:7411 --library 55L3A78011W9LL01 --pool lto8 tape list
-ltfsctl -e 10.131.7.207:7411 --library 55L3A78011W9LL01 tape show 8A0042L8
-```
-
-`library list` 列出本服务配置的活动带库，可用全局 `--library` 筛选。`library show` 必须给出序列号或全局 `--library`；同时给出时必须相同。带库查询不接受 `--pool`。磁带查询必须显式指定 `--library`，可按该库中的池名称或 UUID 过滤。
-
-list 默认输出表格，`--json` 返回完整机器可读清单；show 输出 JSON。表头与 ASCII 标识、数字列按本次完整结果计算宽度，不截断长条码、UUID 或数值。池名位于最后一列；控制字符转义，中文名称不会推偏后面的列。未知值显示 `--`，JSON 保留 null。尚无库存观测时，tape list 的默认表格会明确提示“库存尚无观测”，仍显示已有 FDB 归属行；不会与已知空库混淆。
+CLI 语法、输出选项与示例统一见 [带库管理](cli-reference.md#带库管理)、[磁带管理](cli-reference.md#磁带管理)、[FDB 策略与节点查询](cli-reference.md#fdb-策略与节点查询)。表格不截断长条码、UUID 或数值，控制字符转义，中文名称正确对齐；尚无库存观测时明确提示，不能与已知空库混淆。具体参数以对应构建产物为准。
 
 ## HTTP
 
@@ -36,9 +23,9 @@ Tape 管理分页默认及最大 100 条，按条码字节字典序排列；这�
 
 ## 事实的含义
 
-带库视图包含 namespace、owner_epoch、nodes、active_node、库存计数、原采样节点/轮次/时间、巡检记录及库存年龄。nodes 是本入口配置的控制节点，`reported_eligible`/`reported_drives` 来自已应用的候选信息，缺失保持 null，不代表实时探测结果。不暴露 group/nodegroup。
+带库视图合并配置、候选报告及库存/巡检的原采样节点、轮次、时间和计数。节点报告不代表实时探测；未知观测保持未知，不暴露 group/nodegroup。具体响应字段以当前接口为准。
 
-active_node 仅在已应用控制状态就绪、冻结点及 FDB epoch 一致时给出；本入口没有 owner 上下文或无法确认时为 null。它不是设备租约或实时 I/O 可用性的证明，`execution_readiness=unknown` 明确表示该查询未探测数据服务就绪。实际数据操作仍执行原有许可、PR 和 FDB 栅栏核验。
+`active_node` 及逐设备执行权的现役含义统一见 [节点与执行权](management-model.md#节点与执行权)。库级观测不是设备租约或实时 I/O 可用性的证明；实际数据操作仍执行原有许可、PR 和 FDB 栅栏核验。
 
 `GET /readyz?library=SERIAL` 是数据服务就绪探针。受管机械操作（包括空闲读挂载自动退带）持有持久屏障时，仍返回503，正文包含 `ready=false`、`reason=library_busy`、`retryable=true` 及原库、owner、round。这表示该次检查被机械操作阻挡，不能据此判定owner失权，也不能据此获得执行许可。参与节点保留owner原503正文；不会把该原因改成笼统的owner不可服务。执行资格、路由或FDB不可核实时仍失败，不能只按 `retryable` 字段认定安全。维护结束后仍核验全部原有前提，满足才返回200。
 

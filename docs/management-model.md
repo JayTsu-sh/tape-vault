@@ -34,26 +34,7 @@ flowchart TD
 
 ## 运维 CLI
 
-```sh
-ltfsctl -e HOST:7401 library list --json
-ltfsctl -e HOST:7401 library show -l LIBRARY --json
-ltfsctl -e HOST:7401 library rescan -l LIBRARY --request rescan.json
-ltfsctl -e HOST:7401 pool create ARCHIVE -l LIBRARY --request create-pool.json
-ltfsctl -e HOST:7401 pool list -l LIBRARY --json
-ltfsctl -e HOST:7401 pool show ARCHIVE -l LIBRARY
-ltfsctl -e HOST:7401 pool delete EMPTY_POOL -l LIBRARY --request delete-pool.json
-ltfsctl -e HOST:7401 tape list -l LIBRARY --json
-ltfsctl -e HOST:7401 tape list -l LIBRARY -p ARCHIVE --json
-ltfsctl -e HOST:7401 tape import BARCODE -l LIBRARY -p ARCHIVE --request import.json
-ltfsctl -e HOST:7401 tape assign EMPTY_BARCODE -l LIBRARY -p ARCHIVE --yes --request assign.json
-ltfsctl -e HOST:7401 tape validate BARCODE -l LIBRARY -p ARCHIVE --request validate.json
-ltfsctl -e HOST:7401 tape unassign EMPTY_BARCODE -l LIBRARY -p ARCHIVE --request unassign.json
-ltfsctl -e HOST:7401 tape move EMPTY_BARCODE -l LIBRARY -L ieslot --request move-ie.json
-ltfsctl -e HOST:7401 tape move EMPTY_BARCODE -l LIBRARY -L homeslot --request move-home.json
-ltfsctl -e HOST:7401 task show NAMESPACE:LIBRARY_SERIAL:EPOCH:OPERATION -l LIBRARY
-```
-
-多库环境的池操作与导入必须明确选库。池可按库内名称或 UUID 选择，但原请求固定 UUID、namespace 和必要 revision。创建池先保存稳定 UUID；响应丢失后 `pool create --request FILE` 使用原文件恢复，不创建替代 UUID。删除和修改也先保存原请求。移除重复的 `fdb pool`、`fdb tape` 及节点组入口，不保留兼容别名。
+命令、参数、示例及恢复方式统一维护在 [CLI 参考](cli-reference.md) 的带库、池、磁带及异步任务章节。业务范围及不可绕过的介质安全要求见下文；FDB 请求格式、队列及发布协议见 [管理策略与持久化任务](foundationdb.md#管理策略与持久化任务)。多库环境的池操作与导入须明确选库；池名仅为选择器，原请求固定 UUID、namespace 和必要 revision。移除重复的 `fdb pool`、`fdb tape` 及节点组入口，不保留兼容别名。
 
 ## 首版命令覆盖清单
 
@@ -174,15 +155,7 @@ Writing 的未写关闭另要求 actor 本轮实读证明：DP 紧邻 EOD、原�
 
 ## 异步索引导入
 
-首次接入用 `library list/show` 选库、`tape list/show` 选未分池带，创建或选择该库的 Pool，再提交 `tape import`。已分池条码在原 Pool 内运行同一命令，刷新原卷索引和目录映射。列表只读缓存观测，不扫描每卷 index；提交及设备操作前重新核验真实状态与当前所有权。
-
-- CLI 和 HTTP 受理后返回稳定任务号、原请求身份和状态；没有同步等待模式。受理成功不是导入成功。
-- 任务、阶段、已提交进度、归属和终态由 FDB 持久保存。SQLite 仅为本地索引暂存/重放缓存，CLI JSON 仅用于恢复同一请求。
-- 状态为 queued、running、succeeded、failed、cancelled；结果未定是客户端尚未确认，不允许据此重建新任务。任务号绑定 namespace、library_serial、epoch、operation，独立于 owner 轮次。
-- 原 change 固定 kind、pool、barcode、volume、path、merge_tapes。卷标签与完整原始 index 链核验后，有界流式捕获和分批物化；正文仍在带上，不要求读取全部文件内容。
-- 默认目标 `/IMPORT/BARCODE`；`-P PATH` 改目标前缀；`-R` 直接合并到 PATH。已有目录保留身份和属性，文件重名追加完整文件名后的 `_i`；文件与目录冲突失败。EE 内部数据对象和 shadow link 合为一个用户对象，保留实际 UID、extent、属性及来源。
-- 目标映射、源游标与本任务创建记录原子保存。owner 切换接续原任务，旧 owner 被拒绝；取消/失败只回滚本任务创建内容。池屏障期间不暴露部分目录；来源复核和最终发布完成才算 succeeded。
-- 进度显示来源捕获、预检、物化、回滚及终态，返回实际已提交计数；未知总量为 null，不编造百分比。取消不直接打断正在执行的硬件 CDB。
+导入与已分配卷刷新使用同一 `tape import` 任务。对外请求、路径映射、原身份恢复、进度和可见性以 [顶层磁带导入与异步任务](foundationdb.md#顶层磁带导入与异步任务)、[流式处理与进度](foundationdb.md#流式处理与进度) 和 [索引刷新](foundationdb.md#已分配磁带的索引刷新) 为准；命令示例见 [CLI](cli-reference.md#tape-import)。EE 内部数据对象和 shadow link 归并为用户对象，保留真实 UID、extent、属性及来源。禁止将已受理或部分物化表述为导入成功。
 
 未分配且已装载的磁带可通过同一 `media-move` 持久任务退带归槽；原 home 未知时仅从实际 address map 库存选择空 storage 并保存固定目的。已有管理挂载、归属改变或固定目的被占均拒绝；不读取索引、不追加新数据，UNLOAD 可能刷新设备原有缓冲，故记录潜在介质影响。Execution/Serving 均须持有本轮有效许可与设备预留，Fencing 阶段不能执行此任务。assign 的旧索引只读预检查在 CDB 前后查询原任务取消位与当前 FDB 执行资格，查询超时或丢权即停止；已发出的命令须返回后才能响应取消，FORMAT 仍沿用独立的持久检查点。
 
@@ -246,10 +219,7 @@ TapeAlert 可能因 LOG SENSE 读取而被消费。执行器一次完整读取�
 
 ## 外部状态通知
 
-外部系统以稳定消费者标识主动订阅 SSE，无需配置回调地址。通知日志、订阅范围、每种事件类型的起点、待确认批次和 ACK 都保存于 FDB，独立于带库 active node。原有类型补发未确认积压；扩大订阅新增类型时，从扩展事务之后的新事件开始发送，保留原待确认批次和原 ACK。
-
-CLI `notify create/list/show/read/watch/ack/delete/inject` 与 `/admin/notify/...` HTTP 接口使用同一状态。连接断开、待确认和积压可查询；连接观测租期不会删除事件或推进消费进度。测试事件带注入来源标记，仅进入通知日志。接口、类型边界、HA 重放与测试流程见[外部系统持久通知](fdb-notifications.md)。
-
+外部通知的权威接口、事件类型、消费者身份、SSE 重连、ACK、至少一次投递及注入边界统一见 [FDB 持久通知](fdb-notifications.md)。CLI 用法见 [外部系统通知](cli-reference.md#外部系统通知)。业务事实与通知必须同事务发布，查询或连接状态不得替代真实设备证据。
 
 ### 磁带策略与索引刷新
 

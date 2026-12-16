@@ -21,25 +21,7 @@ HTTP 接入使用 axum / Hyper。文件上传按块接收；下载遵循原版�
 
 ## 集群 HTTP 管理接口
 
-当前集群管理以 FDB 为权威，资源归属见 [逻辑库](reference/logical-libraries.md)；机械手和每台驱动器分别取得执行权，库级状态不得代替逐设备许可。完整命令、HTTP 层级及介质安全边界见 [管理模型](management-model.md)，FDB 配置、持久请求与数据接口见 [FoundationDB](foundationdb.md)。不再提供节点分组、G0 或旧的非池作用域管理写入入口。
-
-```sh
-ltfsctl -e HOST:7401 library list --json
-ltfsctl -e HOST:7401 library show -l SERIAL --json
-ltfsctl -e HOST:7401 library rescan -l SERIAL --request rescan.json
-ltfsctl -e HOST:7401 pool create archive -l SERIAL --request pool.json
-ltfsctl -e HOST:7401 pool list -l SERIAL --json
-ltfsctl -e HOST:7401 pool show archive -l SERIAL
-ltfsctl -e HOST:7401 tape list -l SERIAL -p archive --json
-ltfsctl -e HOST:7401 tape import BARCODE -l SERIAL -p archive --request import.json
-ltfsctl -e HOST:7401 task show NAMESPACE:LIBRARY:EPOCH:OPERATION -l SERIAL
-```
-
-`library rescan` 和介质命令异步返回持久任务号；列表/详情读取缓存观测，不逐卷读取索引。所有设备任务先保存规范原请求，再提交到相应 Library/Pool/Tape 的 HTTP 路径；不能用空正文或临时 `{location:...}` 代替完整请求。重试保留原 namespace、epoch、operation 和操作参数。任务状态、进度及终态在 FDB，SQLite 只承担本地缓存；owner 切换接续原任务。
-
-`tape assign` 可能初始化介质，必须 `--yes`，覆盖有文件的带还须 `--force-format`。`tape import` 保留介质内容、恢复 FDB 文件索引。`tape move -L homeslot|ieslot` 核验库存和持久 home 证明；已分配介质到 I/E 前须离线。`tape unassign` 要求无引用和在途依赖，不擦除介质。`tape validate` 核验标签/完整索引链，报告 `payload_verified=false`；不提供 `--full-read`，不隐式修复或导入。
-
-查询的设备路径属于 `host_device_node`，不作为其他节点的设备路径。缺失或不可信的容量、可回收比例返回 null，不使用型号或文件字节数推算。历史物理容量验证见 [现场报告](../.scratch/ltfs-ha/reports/admin-capacity-physical-20261020.html)；该报告不代替当前 FDB 管理模型的现场验收。
+本页只维护文件 SDK/FUSE 的使用与语义。资源及介质管理见 [管理模型](management-model.md)、[CLI](cli-reference.md)、[FDB 管理任务](foundationdb.md#管理策略与持久化任务) 和 [管理查询](fdb-management-queries.md)。现场容量的历史验证见 [报告](../.scratch/ltfs-ha/reports/admin-capacity-physical-20261020.html)，不代替当前模型的现场验收。
 
 ## 文件客户端使用
 
