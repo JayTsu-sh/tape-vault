@@ -26,7 +26,7 @@ pub(super) async fn list(
     let Ok(_permit) = OBJECT_REQUESTS.try_acquire() else {
         return unavailable("object_list_busy");
     };
-    let Some(&route) = ctx.routes.get(&serial) else {
+    let Some(route) = ctx.route(&serial) else {
         return reply(StatusCode::NOT_FOUND, json!({"error":"带库未配置"}));
     };
     let parsed = (|| -> Result<_, &'static str> {

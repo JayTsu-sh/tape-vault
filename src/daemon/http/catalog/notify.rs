@@ -5,14 +5,14 @@ use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 fn scope(ctx: &Context, request: &Request) -> Result<(String, ActiveLibraryRoute), Box<Response>> {
+    let routes = ctx.routes_snapshot();
     let serial = match query_value(request, "library") {
         Ok(Some(s)) => http::percent_decode(s),
-        Ok(None) if ctx.routes.len() == 1 => ctx.routes.keys().next().unwrap().clone(),
+        Ok(None) if routes.len() == 1 => routes.keys().next().unwrap().clone(),
         Ok(None) => return Err(bad("多个带库时通知接口必须指定 library")),
         Err(e) => return Err(bad(e)),
     };
-    let route = ctx
-        .routes
+    let route = routes
         .get(&serial)
         .copied()
         .ok_or_else(|| Box::new(reply(StatusCode::NOT_FOUND, json!({"error":"带库未配置"}))))?;

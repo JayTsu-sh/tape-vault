@@ -166,10 +166,11 @@ async fn send_member(
 }
 
 pub(super) async fn forwarded_member(
-    State(s): State<FdbS3>,
+    State(mut s): State<FdbS3>,
     axum::extract::Path((parent, archive, pool)): axum::extract::Path<(Uuid, Uuid, Uuid)>,
     req: Request,
 ) -> Response {
+    s.refresh();
     let result = async {
         if !req.headers().contains_key("x-tapers-forwarded") {
             return Err(unavailable("副本写驱入口需要原转发目标"));

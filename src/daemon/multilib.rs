@@ -28,6 +28,19 @@ use crate::error::{Result, TapeError};
 
 pub const GATEWAY: &str = "@gateway";
 
+/// Config-independent shared Raft group identifier for FDB-authoritative clusters.
+/// Adding physical libraries dynamically never alters this identity.
+pub fn fdb_cluster_group(peer_ids: &[u64]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut ids = peer_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    format!(
+        "fdb-cluster:{:x}",
+        Sha256::digest(serde_json::to_vec(&ids).expect("peer ids encode"))
+    )
+}
+
 fn invalid(s: impl Into<String>) -> TapeError {
     TapeError::Ltfs(s.into())
 }
@@ -59,6 +72,8 @@ impl LibraryConfig {
 pub struct LibrariesConfig {
     pub default_library: String,
     pub libraries: Vec<LibraryConfig>,
+    /// True when libraries are loaded dynamically from FDB (supports 0 libraries and runtime attach).
+    dynamic: bool,
     /// 显式离线扩容允许旧快照暂时不含这些新库；正常启动时为空。
     additions: BTreeSet<String>,
     addition_floors: BTreeMap<String, u64>,
@@ -160,6 +175,7 @@ impl LibrariesConfig {
         Ok(Self {
             default_library,
             libraries,
+            dynamic: false,
             additions: BTreeSet::new(),
             addition_floors: BTreeMap::new(),
             drive_replacements: Vec::new(),
@@ -169,6 +185,83 @@ impl LibrariesConfig {
             #[cfg(feature = "fdb")]
             drive_recall_libraries: BTreeSet::new(),
         })
+    }
+
+    /// Empty 0-library configuration for FDB-authoritative startup before any
+    /// physical library has been onboarded.
+    pub fn empty() -> Self {
+        Self {
+            default_library: String::new(),
+            libraries: Vec::new(),
+            dynamic: true,
+            additions: BTreeSet::new(),
+            addition_floors: BTreeMap::new(),
+            drive_replacements: Vec::new(),
+            drive_removals: Vec::new(),
+            #[cfg(feature = "fdb")]
+            read_drive_libraries: BTreeSet::new(),
+            #[cfg(feature = "fdb")]
+            drive_recall_libraries: BTreeSet::new(),
+        }
+    }
+
+    /// Build a dynamic FDB-authoritative configuration from 0 or more managed
+    /// physical libraries (each automatically enabled for drive-level HA).
+    #[cfg(feature = "fdb")]
+    pub fn from_managed(libraries: Vec<LibraryConfig>) -> Result<Self> {
+        let mut cfg = Self::empty();
+        for library in libraries {
+            cfg.register_library(library)?;
+        }
+        Ok(cfg)
+    }
+
+    pub fn is_dynamic(&self) -> bool {
+        self.dynamic
+    }
+
+    /// Dynamically register a newly onboarded physical library into this config.
+    /// Idempotent when the same `changer_serial` is already present with matching devices.
+    pub fn register_library(&mut self, mut library: LibraryConfig) -> Result<()> {
+        if library.changer_serial.is_empty()
+            || library.changer_serial.len() > 64
+            || !library
+                .changer_serial
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || library.drive_serials.is_empty()
+        {
+            return Err(invalid(
+                "动态注册带库需要有效的换带器与至少一台驱动器序列号",
+            ));
+        }
+        library.drive_serials.sort();
+        library.drive_serials.dedup();
+        if let Some(existing) = self.resolve_library(&library.changer_serial) {
+            if existing == &library {
+                return Ok(());
+            }
+            return Err(invalid(format!(
+                "带库 {} 已注册且设备范围不同",
+                library.changer_serial
+            )));
+        }
+        let serial = library.changer_serial.clone();
+        self.libraries.push(library);
+        self.libraries
+            .sort_by(|a, b| a.changer_serial.cmp(&b.changer_serial));
+        #[cfg(feature = "fdb")]
+        {
+            let lib = self.resolve_library(&serial).expect("just inserted");
+            for drive in &lib.drive_serials {
+                super::drive::scope(&serial, drive)?;
+            }
+            self.read_drive_libraries.insert(serial.clone());
+            self.drive_recall_libraries.insert(serial);
+        }
+        #[cfg(not(feature = "fdb"))]
+        let _ = serial;
+        Ok(())
     }
 
     pub fn resolve_library(&self, selector: &str) -> Option<&LibraryConfig> {
@@ -739,6 +832,7 @@ fn decode_command(data: &[u8], default: &str) -> Result<(String, Command)> {
 #[derive(Clone)]
 struct ClusterState {
     default_library: String,
+    dynamic: bool,
     controls: BTreeMap<String, ControlState>,
     drive_replacements: Vec<DriveReplacement>,
     drive_removals: Vec<DriveRemoval>,
@@ -770,6 +864,7 @@ impl ClusterState {
         };
         Self {
             default_library: config.default_library.clone(),
+            dynamic: config.dynamic,
             controls,
             drive_replacements: config.drive_replacements.clone(),
             drive_removals: config.drive_removals.clone(),
@@ -936,13 +1031,14 @@ impl ClusterState {
             }
             missing
         };
-        if !actual.is_subset(&expected)
-            || missing.iter().any(|id| {
-                config
-                    .addition_floors
-                    .get(id)
-                    .is_none_or(|floor| directory_index > *floor)
-            })
+        if !config.dynamic
+            && (!actual.is_subset(&expected)
+                || missing.iter().any(|id| {
+                    config
+                        .addition_floors
+                        .get(id)
+                        .is_none_or(|floor| directory_index > *floor)
+                }))
         {
             return Err(invalid("快照与配置的库集合不匹配"));
         }
@@ -972,6 +1068,16 @@ pub struct LibraryRuntime {
     pub directory_file: Option<PathBuf>,
     pub exec: Sender<ExecRequest>,
     pub status: SharedStatus,
+}
+
+impl std::fmt::Debug for LibraryRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LibraryRuntime")
+            .field("id", &self.id)
+            .field("group", &self.group)
+            .field("drives", &self.drives)
+            .finish()
+    }
 }
 
 /// 把现有 HTTP/执行输入绑定到库，不允许调用方影响另一库。
@@ -1158,7 +1264,7 @@ fn poll_directories(running: &mut BTreeMap<String, Running>) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     cfg: NodeConfig,
-    config: LibrariesConfig,
+    mut config: LibrariesConfig,
     mut store: RaftStore,
     net: Box<dyn Network>,
     fetcher: Option<Arc<dyn DirectoryFetch>>,
@@ -1258,7 +1364,7 @@ pub fn run(
         .keys()
         .filter(|id| !config.uses_loaded_drive_readers(id) || config.uses_changer_runtime(id))
         .collect();
-    if running.keys().collect::<BTreeSet<_>>() != expected_running {
+    if !config.dynamic && running.keys().collect::<BTreeSet<_>>() != expected_running {
         return Err(invalid("运行时与配置库集合不一致"));
     }
     if legacy_snapshot
@@ -1417,9 +1523,13 @@ pub fn run(
                 }
             }
             Some(NodeInput::Exec(event)) => {
-                let r = running
-                    .get_mut(&scope)
-                    .ok_or_else(|| invalid(format!("未知事件库 {scope}")))?;
+                let Some(r) = running.get_mut(&scope) else {
+                    if config.dynamic {
+                        log::debug!("忽略尚未挂载动态运行时的早期事件：{scope}");
+                        continue;
+                    }
+                    return Err(invalid(format!("未知事件库 {scope}")));
+                };
                 r.coordinator
                     .event(event, &mut node, &state.controls[&scope], &mut r.local);
             }
@@ -1508,6 +1618,62 @@ pub fn run(
                         "多库目录快照已装入：报告索引 {reported}，文件索引 {index}，本地应用索引 {applied}"
                     );
                 }
+            }
+            Some(NodeInput::AttachRuntimes {
+                library,
+                runtimes: added,
+                reply,
+            }) => {
+                let result = if shutdown.is_some() {
+                    Err(invalid("节点正在停机，拒绝动态注册带库"))
+                } else {
+                    (|| -> Result<()> {
+                        config.register_library(library)?;
+                        let validity = cfg
+                            .coordination
+                            .as_ref()
+                            .ok_or_else(|| invalid("多库需要执行许可配置"))?
+                            .validity;
+                        for runtime in added {
+                            if running.contains_key(&runtime.id) {
+                                continue;
+                            }
+                            state.controls.entry(runtime.id.clone()).or_default();
+                            let coordination = CoordinationConfig {
+                                group: runtime.group.clone(),
+                                validity,
+                            };
+                            let mut coordinator = Coordinator::new(
+                                cfg.id,
+                                store.next_instance()?,
+                                coordination.clone(),
+                                cfg.cooldown,
+                                &runtime.exec,
+                            )?;
+                            coordinator.set_scope(runtime.id.clone());
+                            let mut local_cfg = cfg.clone();
+                            local_cfg.coordination = Some(coordination);
+                            local_cfg.drives = runtime.drives;
+                            local_cfg.directory_file = runtime.directory_file.clone();
+                            local_cfg.status_file = None;
+                            running.insert(
+                                runtime.id.clone(),
+                                Running {
+                                    runtime,
+                                    coordinator,
+                                    directory: None,
+                                    catalog_job: None,
+                                    directory_queue: VecDeque::new(),
+                                    cfg: local_cfg,
+                                    local: "启动中".into(),
+                                    last_status: String::new(),
+                                },
+                            );
+                        }
+                        Ok(())
+                    })()
+                };
+                let _ = reply.send(result);
             }
             Some(NodeInput::Library { .. }) => return Err(invalid("禁止嵌套带库事件")),
             None => {}
@@ -1703,10 +1869,14 @@ fn apply_entry(
     write: bool,
 ) -> Result<Applied> {
     let (scope, command) = decode_command(data, &state.default_library)?;
-    let control = state
-        .controls
-        .get_mut(&scope)
-        .ok_or_else(|| invalid(format!("日志引用未配置的库 {scope}")))?;
+    let control = if state.dynamic {
+        state.controls.entry(scope.clone()).or_default()
+    } else {
+        state
+            .controls
+            .get_mut(&scope)
+            .ok_or_else(|| invalid(format!("日志引用未配置的库 {scope}")))?
+    };
     let outcome = control.apply(index, &command);
     state.reconcile_drive_replacements(&scope)?;
     if write
@@ -3536,6 +3706,199 @@ mod tests {
             "pool-b"
         );
         drop((source, target));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fdb_cluster_group_is_deterministic_and_independent_of_libraries() {
+        let g1 = fdb_cluster_group(&[3, 1, 2]);
+        let g2 = fdb_cluster_group(&[1, 2, 3, 2]);
+        assert_eq!(g1, g2);
+        assert!(g1.starts_with("fdb-cluster:"));
+        assert_ne!(g1, fdb_cluster_group(&[1, 2, 4]));
+    }
+
+    #[test]
+    fn zero_library_cluster_starts_and_dynamically_attaches_new_library_runtimes() {
+        use std::sync::Mutex;
+
+        struct MemNet(HashMap<u64, Sender<NodeInput>>);
+        impl Network for MemNet {
+            fn send(&self, msg: raft::eraftpb::Message) {
+                if let Some(tx) = self.0.get(&msg.to) {
+                    let _ = tx.send(NodeInput::Raft(Box::new(msg)));
+                }
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("multilib-dyn-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let ids = vec![1u64, 2, 3];
+        let group = fdb_cluster_group(&ids);
+        let mut txs = HashMap::new();
+        let mut rxs = HashMap::new();
+        for &id in &ids {
+            let (tx, rx) = mpsc::channel();
+            txs.insert(id, tx);
+            rxs.insert(id, rx);
+        }
+
+        let mut gateway_statuses = HashMap::new();
+        let mut handles = Vec::new();
+        for &id in &ids {
+            let dir = root.join(format!("node-{id}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = RaftStore::open(&dir.join("raft.db"), &ids).unwrap();
+            let tx = txs[&id].clone();
+            let rx = rxs.remove(&id).unwrap();
+            let gw_status = Arc::new(Mutex::new(crate::daemon::node::RaftNodeStatus::default()));
+            gateway_statuses.insert(id, gw_status.clone());
+            let (exec_tx, exec_rx) = mpsc::channel();
+            let (ev_tx, ev_rx) = mpsc::channel();
+            let files = FileService::control_only(None);
+            std::thread::spawn(move || {
+                run_gateway(Box::new(GatewayProvider), exec_rx, ev_tx, files)
+            });
+            let fwd = tx.clone();
+            std::thread::spawn(move || {
+                for ev in ev_rx {
+                    if fwd.send(NodeInput::Exec(ev)).is_err() {
+                        break;
+                    }
+                }
+            });
+            let gw_runtime = LibraryRuntime {
+                id: GATEWAY.into(),
+                group: format!("{group}:gateway"),
+                drives: 0,
+                directory_file: None,
+                exec: exec_tx,
+                status: gw_status,
+            };
+            let cfg = NodeConfig {
+                id,
+                peers: ids.clone(),
+                tick: Duration::from_millis(20),
+                election_ticks: 5,
+                heartbeat_ticks: 1,
+                status_file: None,
+                directory_file: None,
+                cooldown: Duration::from_millis(50),
+                snapshot: crate::daemon::raft_store::SnapshotPolicy {
+                    entries: 1000,
+                    bytes: 16 << 20,
+                },
+                shutdown_grace: Duration::from_secs(2),
+                drives: 0,
+                coordination: Some(CoordinationConfig {
+                    group: group.clone(),
+                    validity: Duration::from_secs(2),
+                }),
+            };
+            let net = Box::new(MemNet(txs.clone()));
+            handles.push(std::thread::spawn(move || {
+                run(
+                    cfg,
+                    LibrariesConfig::empty(),
+                    store,
+                    net,
+                    None,
+                    tx,
+                    rx,
+                    vec![gw_runtime],
+                )
+            }));
+        }
+
+        // Wait for @gateway to become executor_ready on some node (0 libraries)
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !gateway_statuses
+            .values()
+            .any(|s| s.lock().unwrap().executor_ready)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "0-library gateway did not become ready"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // Dynamically attach LIB-DYN (changer + 1 drive scope) on all 3 nodes without restarting!
+        let lib = LibraryConfig {
+            changer_serial: "LIB-DYN".into(),
+            changer_target_port: None,
+            drive_serials: vec!["DRV-DYN-1".into()],
+        };
+        let drive_scope = "LIB-DYN/drive/DRV-DYN-1".to_owned();
+        let mut changer_statuses = HashMap::new();
+        let mut drive_statuses = HashMap::new();
+        for &id in &ids {
+            let mut added = Vec::new();
+            for (scope, map) in [
+                ("LIB-DYN".to_owned(), &mut changer_statuses),
+                (drive_scope.clone(), &mut drive_statuses),
+            ] {
+                let status = Arc::new(Mutex::new(crate::daemon::node::RaftNodeStatus::default()));
+                map.insert(id, status.clone());
+                let (exec_tx, exec_rx) = mpsc::channel();
+                let (ev_tx, ev_rx) = mpsc::channel();
+                let files = FileService::control_only(None);
+                std::thread::spawn(move || {
+                    run_gateway(Box::new(GatewayProvider), exec_rx, ev_tx, files)
+                });
+                let fwd = scoped_sender(scope.clone(), txs[&id].clone());
+                std::thread::spawn(move || {
+                    for ev in ev_rx {
+                        if fwd.send(NodeInput::Exec(ev)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                added.push(LibraryRuntime {
+                    id: scope.clone(),
+                    group: scope,
+                    drives: 1,
+                    directory_file: None,
+                    exec: exec_tx,
+                    status,
+                });
+            }
+            let (reply_tx, reply_rx) = mpsc::channel();
+            txs[&id]
+                .send(NodeInput::AttachRuntimes {
+                    library: lib.clone(),
+                    runtimes: added,
+                    reply: reply_tx,
+                })
+                .unwrap();
+            reply_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+        }
+
+        // Wait for both dynamically attached scopes (changer & drive) to become executor_ready!
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(changer_statuses
+            .values()
+            .any(|s| s.lock().unwrap().executor_ready)
+            && drive_statuses
+                .values()
+                .any(|s| s.lock().unwrap().executor_ready))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "dynamically attached changer/drive runtimes did not become ready"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        for tx in txs.values() {
+            let _ = tx.send(NodeInput::Shutdown);
+        }
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }

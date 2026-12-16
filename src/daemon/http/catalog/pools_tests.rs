@@ -83,7 +83,12 @@ fn native_pool_discovery_uses_physical_scope_before_logical_activation() {
         let proof = crate::managed_catalog::verify_native_barriers(&serial, challenge, &replies).unwrap();
         let route = catalog.initialize_native_library(ns, &proof).await.unwrap();
         let ctx = Arc::new(Context {
-            catalog: catalog.clone(), routes: BTreeMap::from([(serial.clone(), route)]), owner: None,
+            catalog: catalog.clone(),
+            registry: http::DynamicLibraryRegistry::from_routes(BTreeMap::from([(
+                serial.clone(),
+                route,
+            )])),
+            owner: None,
             upload_budget: None, notify_streams: Arc::new(Semaphore::new(1)),
             notify_requests: Arc::new(Semaphore::new(1)), admin_requests: Arc::new(Semaphore::new(32)),
         });
@@ -280,9 +285,8 @@ async fn replicated_pool_publishes_two_physical_members_together_and_replays() {
     }
     let ctx = Arc::new(Context {
         catalog: catalog.clone(),
-        routes: routes.clone(),
+        registry: http::DynamicLibraryRegistry::from_routes(routes.clone()),
         owner: Some(DeviceRuntime {
-            changers: Default::default(),
             peers: HashMap::new(),
             requests: Arc::new(Semaphore::new(1)),
         }),

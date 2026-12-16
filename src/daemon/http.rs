@@ -27,6 +27,8 @@ mod download;
 #[cfg(feature = "fdb")]
 mod drive_download;
 mod proxy;
+pub mod registry;
+pub use registry::DynamicLibraryRegistry;
 #[cfg(feature = "fdb")]
 mod replica_write;
 pub mod s3;

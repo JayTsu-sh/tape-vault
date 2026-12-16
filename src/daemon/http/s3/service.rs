@@ -48,6 +48,7 @@ type S3Result<T> = Result<T, S3Error>;
 struct FdbS3 {
     writable: bool,
     catalog: Arc<ManagedCatalog>,
+    registry: http::DynamicLibraryRegistry,
     routes: BTreeMap<String, ActiveLibraryRoute>,
     gateway: Arc<RuntimeContext>,
     peers: HashMap<u64, String>,
@@ -58,6 +59,15 @@ struct FdbS3 {
     loaded_drives: Arc<Vec<DriveHandle>>,
     recalls: Arc<std::collections::BTreeSet<String>>,
     drive_writes: bool,
+}
+
+impl FdbS3 {
+    pub(super) fn refresh(&mut self) {
+        let (routes, drives, recalls) = self.registry.s3_snapshot();
+        self.routes = routes;
+        self.loaded_drives = Arc::new(drives);
+        self.recalls = Arc::new(recalls);
+    }
 }
 
 pub fn loaded_drive_router(
@@ -136,6 +146,36 @@ fn build_router(
     drive_writes: bool,
     storage: crate::daemon::media_read::ReadStorageBudget,
 ) -> Router {
+    let registry = http::DynamicLibraryRegistry::from_static(
+        routes,
+        BTreeMap::new(),
+        loaded_drives,
+        recalls,
+        Vec::new(),
+        String::new(),
+    );
+    build_router_with_registry(
+        catalog,
+        registry,
+        gateway,
+        peers,
+        writable,
+        drive_writes,
+        storage,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_router_with_registry(
+    catalog: Arc<ManagedCatalog>,
+    registry: http::DynamicLibraryRegistry,
+    gateway: Arc<RuntimeContext>,
+    peers: HashMap<u64, String>,
+    writable: bool,
+    drive_writes: bool,
+    storage: crate::daemon::media_read::ReadStorageBudget,
+) -> Router {
+    let (routes, loaded_drives, recalls) = registry.s3_snapshot();
     let mut router = Router::new();
     if drive_writes {
         router = router.route(
@@ -146,6 +186,7 @@ fn build_router(
     router.fallback(dispatch).with_state(FdbS3 {
         writable,
         catalog,
+        registry,
         routes,
         gateway,
         peers,
@@ -157,6 +198,36 @@ fn build_router(
         recalls: Arc::new(recalls),
         drive_writes,
     })
+}
+
+/// Dynamic hot-updatable S3 router backed by a shared `DynamicLibraryRegistry`.
+#[allow(clippy::too_many_arguments)]
+pub fn drive_ha_router_with_registry(
+    catalog: Arc<ManagedCatalog>,
+    registry: http::DynamicLibraryRegistry,
+    gateway: Arc<RuntimeContext>,
+    peers: HashMap<u64, String>,
+    writable: bool,
+    storage: crate::daemon::media_read::ReadStorageBudget,
+) -> Router {
+    build_router_with_registry(
+        catalog, registry, gateway, peers, writable, writable, storage,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn serve_with_drive_ha_registry(
+    listen: &str,
+    catalog: Arc<ManagedCatalog>,
+    registry: http::DynamicLibraryRegistry,
+    gateway: Arc<RuntimeContext>,
+    peers: HashMap<u64, String>,
+    writable: bool,
+    storage: crate::daemon::media_read::ReadStorageBudget,
+) -> std::io::Result<()> {
+    let router =
+        drive_ha_router_with_registry(catalog, registry, gateway, peers, writable, storage);
+    http::serve_s3_router(listen, router)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -299,7 +370,8 @@ fn local_round(ctx: &RuntimeContext) -> Option<u64> {
     // is the exact frozen route plus owner epoch, checked separately below.
     ctx.files.serving_deadline(owner.round).map(|_| owner.round)
 }
-async fn dispatch(State(s): State<FdbS3>, req: Request) -> Response {
+async fn dispatch(State(mut s): State<FdbS3>, req: Request) -> Response {
+    s.refresh();
     let head = req.method() == "HEAD";
     let allowed = if s.writable || s.drive_writes {
         "GET, HEAD, PUT, DELETE"

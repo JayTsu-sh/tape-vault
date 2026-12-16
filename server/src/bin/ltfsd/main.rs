@@ -118,7 +118,7 @@ struct Args {
     #[arg(
         long,
         group = "fdb_owner_mode",
-        requires_all = ["fdb_cluster_file", "client_listen", "libraries_config"],
+        requires_all = ["fdb_cluster_file", "client_listen"],
         conflicts_with_all = [
             "fdb_metadata_readonly",
             "expand_libraries_offline",
@@ -128,7 +128,7 @@ struct Args {
     )]
     fdb_owner_readonly: bool,
     /// 逐驱动器读写服务，向已归属卷提交上传并恢复原批次
-    #[arg(long, group = "fdb_owner_mode", requires_all = ["fdb_cluster_file", "client_listen", "libraries_config"],
+    #[arg(long, group = "fdb_owner_mode", requires_all = ["fdb_cluster_file", "client_listen"],
         conflicts_with_all = ["fdb_metadata_readonly", "fdb_owner_readonly", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
     fdb_owner_writable: bool,
     /// 在独立 S3 端口提供 FDB 对象访问；写操作要求可写 owner，可共用受管理 VIP
@@ -574,6 +574,7 @@ fn main() {
     }
     // 启动设备执行器前验证 FDB 路由；初始化屏障仅能为尚无活动路由的库创建。
     let mut fdb_routes = None;
+    let mut fdb_managed_libraries = None;
     let mut control_authority = None;
     let _fdb_network = if let Some(cluster_file) = args.fdb_cluster_file.as_ref() {
         let network = unsafe { foundationdb::boot() };
@@ -607,7 +608,10 @@ fn main() {
             control_authority = Some(reader);
         } else {
             match preflight_catalog(&args, cluster_file) {
-                Ok(routes) => fdb_routes = Some(routes),
+                Ok((routes, managed)) => {
+                    fdb_routes = Some(routes);
+                    fdb_managed_libraries = managed;
+                }
                 Err(error) => {
                     eprintln!("FDB 目录权威预检失败：{error}");
                     std::process::exit(2);
@@ -668,6 +672,7 @@ fn main() {
             storage,
             catalog: Arc::new(catalog),
             routes: fdb_routes.take().expect("FDB 活动路由预检已通过"),
+            managed_libraries: fdb_managed_libraries.take(),
         })
     } else {
         None
@@ -787,9 +792,10 @@ fn require_startup_mode(args: &Args) -> Result<(), &'static str> {
 fn preflight_catalog(
     args: &Args,
     cluster_file: &std::path::Path,
-) -> tape_rs::error::Result<
+) -> tape_rs::error::Result<(
     std::collections::BTreeMap<String, tape_rs::managed_catalog::ActiveLibraryRoute>,
-> {
+    Option<Vec<tape_rs::daemon::multilib::LibraryConfig>>,
+)> {
     if args.fdb_control_only {
         return Err(tape_rs::error::TapeError::Ltfs(
             "control-only 必须复用固定 catalog 预检，禁止按原路径重连".into(),
@@ -798,6 +804,28 @@ fn preflight_catalog(
     use tape_rs::daemon::multilib::LibrariesConfig;
     use tape_rs::error::TapeError;
     use tape_rs::managed_catalog::ManagedCatalog;
+
+    let cluster = cluster_file
+        .to_str()
+        .ok_or_else(|| TapeError::Ltfs("FDB 集群文件路径不是 UTF-8".into()))?;
+    let catalog = ManagedCatalog::open(Some(cluster))
+        .map_err(|error| TapeError::Ltfs(format!("连接 FDB 失败：{error}")))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+
+    if args.libraries_config.is_none() && (args.fdb_owner_readonly || args.fdb_owner_writable) {
+        let entries = runtime
+            .block_on(catalog.list_active_managed_libraries())
+            .map_err(|error| TapeError::Ltfs(format!("读取 FDB 受管带库清单失败：{error}")))?;
+        let mut active_routes = std::collections::BTreeMap::new();
+        let mut libraries = Vec::with_capacity(entries.len());
+        for (library, route) in entries {
+            active_routes.insert(library.changer_serial.clone(), route);
+            libraries.push(library.to_library_config());
+        }
+        return Ok((active_routes, Some(libraries)));
+    }
 
     let serials = if let Some(path) = args.libraries_config.as_ref() {
         let value = serde_json::from_slice(&std::fs::read(path)?)
@@ -817,14 +845,6 @@ fn preflight_catalog(
                 .ok_or_else(|| TapeError::Ltfs("FDB 权威预检需要带库真实序列号".into()))?,
         ]
     };
-    let cluster = cluster_file
-        .to_str()
-        .ok_or_else(|| TapeError::Ltfs("FDB 集群文件路径不是 UTF-8".into()))?;
-    let catalog = ManagedCatalog::open(Some(cluster))
-        .map_err(|error| TapeError::Ltfs(format!("连接 FDB 失败：{error}")))?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     let mut active_routes = std::collections::BTreeMap::new();
     for serial in &serials {
         let active = runtime
@@ -845,7 +865,7 @@ fn preflight_catalog(
             active_routes.insert(serial.clone(), route);
         }
     }
-    Ok(active_routes)
+    Ok((active_routes, None))
 }
 
 fn local_storage_budget(

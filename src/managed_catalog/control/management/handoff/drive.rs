@@ -126,7 +126,16 @@ async fn activation_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Activ
             .get(&routing::certificate_key(serial), false)
             .await?
             .ok_or(CatalogError::Corrupt("原生逐驱激活证明缺失"))?;
-        native_init::native_device_certificate(&certificate, ns, serial, &active.devices)?;
+        if certificate.first() == Some(&b'O') {
+            library_registry::onboard_device_certificate(
+                &certificate,
+                ns,
+                serial,
+                &active.devices,
+            )?;
+        } else {
+            native_init::native_device_certificate(&certificate, ns, serial, &active.devices)?;
+        }
     }
     Ok(active)
 }

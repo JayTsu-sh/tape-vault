@@ -97,7 +97,12 @@ pub use node_mutation::{
 pub use physical::{
     ActiveFileIntent, PreparedActiveFile, prepare_active_file, prepare_committed_active_file,
 };
+mod library_registry;
 mod native_init;
+pub use library_registry::{
+    LibraryOnboardInput, LibraryOnboardOutcome, LibraryOnboardPhase, LibraryOnboardRecord,
+    ManagedPhysicalLibrary,
+};
 mod requests;
 mod reservation;
 mod retired_nodes;
@@ -198,6 +203,10 @@ const FULL_HISTORY_HINT_KIND: u8 = 0x81;
 pub(super) const RECLAIM_COPY_GROUP_DOMAIN: u8 = 0x82;
 // Explicit group-only qualification; disjoint from group operation history.
 pub(super) const RECLAIM_GROUP_ONLY_DOMAIN: u8 = 0x83;
+// Authoritative physical library registry and device ownership index.
+const LIBRARY_REGISTRY_KIND: u8 = 0x84;
+// Online physical library onboarding operation receipts and active pointers.
+const LIBRARY_ONBOARD_KIND: u8 = 0x85;
 const MAX_PAGE: usize = 1000;
 const MAX_NAME: usize = 255;
 const MAX_POOL_PATH_BYTES: usize = 2048;

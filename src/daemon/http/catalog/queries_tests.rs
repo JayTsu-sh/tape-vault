@@ -114,7 +114,10 @@ async fn run_queries(cluster: &str) {
     let route = catalog.initialize_native_library(ns, &proof).await.unwrap();
     let ctx = Arc::new(Context {
         catalog: catalog.clone(),
-        routes: BTreeMap::from([(serial.clone(), route)]),
+        registry: http::DynamicLibraryRegistry::from_routes(BTreeMap::from([(
+            serial.clone(),
+            route,
+        )])),
         owner: None,
         upload_budget: None,
         notify_streams: Arc::new(Semaphore::new(1)),
@@ -481,10 +484,16 @@ async fn run_queries(cluster: &str) {
     });
     let owner_ctx = Arc::new(Context {
         catalog: catalog.clone(),
-        routes: BTreeMap::from([(serial.clone(), route)]),
+        registry: http::DynamicLibraryRegistry::from_static(
+            BTreeMap::from([(serial.clone(), route)]),
+            BTreeMap::from([(serial.clone(), status.clone())]),
+            Vec::new(),
+            std::collections::BTreeSet::new(),
+            Vec::new(),
+            String::new(),
+        ),
         upload_budget: None,
         owner: Some(DeviceRuntime {
-            changers: BTreeMap::from([(serial.clone(), status.clone())]),
             peers: HashMap::from([
                 (1, "a:7411".into()),
                 (2, "b:7411".into()),
@@ -616,7 +625,10 @@ async fn run_queries(cluster: &str) {
     .unwrap();
     let unavailable = Arc::new(Context {
         catalog: Arc::new(ManagedCatalog::open(Some(fail_path.to_str().unwrap())).unwrap()),
-        routes: BTreeMap::from([(serial.clone(), route)]),
+        registry: http::DynamicLibraryRegistry::from_routes(BTreeMap::from([(
+            serial.clone(),
+            route,
+        )])),
         owner: None,
         upload_budget: None,
         notify_streams: Arc::new(Semaphore::new(1)),

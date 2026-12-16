@@ -55,6 +55,9 @@ async fn logical_business_enabled_at(tr: &Transaction, serial: &str) -> Result<b
     match route[0] {
         routing::LOGICAL_ROUTE_VERSION => Ok(true),
         routing::DRIVE_ROUTE_VERSION => {
+            if library_registry::has_managed_library_at(tr, serial).await? {
+                return Ok(true);
+            }
             requests::prefix_has_rows(tr, &at(active.route.namespace, serial, b'E')).await
         }
         _ => Ok(false),

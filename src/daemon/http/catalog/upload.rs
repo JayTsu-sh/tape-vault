@@ -143,7 +143,7 @@ pub(super) async fn status(
             json!({"error":"method_not_allowed"}),
         );
     }
-    let Some(&route) = ctx.routes.get(&serial) else {
+    let Some(route) = ctx.route(&serial) else {
         return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
     };
     let intent = match parse(&request, &serial, route) {
@@ -183,7 +183,7 @@ pub(super) async fn receipt(
             json!({"error":"method_not_allowed"}),
         );
     }
-    let Some(&route) = ctx.routes.get(&serial) else {
+    let Some(route) = ctx.route(&serial) else {
         return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
     };
     let intent = match parse(&request, &serial, route) {
@@ -250,7 +250,7 @@ async fn dispatch(ctx: Arc<Context>, serial: String, request: Request) -> Respon
     let Some(budget) = ctx.upload_budget else {
         return unavailable("未启用 FDB writer");
     };
-    let Some(&route) = ctx.routes.get(&serial) else {
+    let Some(route) = ctx.route(&serial) else {
         return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
     };
     let intent = match parse(&request, &serial, route) {
@@ -297,14 +297,10 @@ async fn dispatch(ctx: Arc<Context>, serial: String, request: Request) -> Respon
             json!({"error":"upload_too_large"}),
         );
     }
-    let Some(drives) = request
-        .extensions()
-        .get::<Arc<Vec<crate::daemon::drive::DriveHandle>>>()
-        .filter(|drives| drives.iter().any(|drive| drive.library == serial))
-        .cloned()
-    else {
+    let drives = ctx.drives_for_library(&serial);
+    if drives.is_empty() {
         return unavailable("带库驱动器当前不可达");
-    };
+    }
     super::drive_upload::write(&ctx, route, intent, request, &drives, budget).await
 }
 

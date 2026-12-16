@@ -8,9 +8,7 @@ fn scope(serial: &str, route: ActiveLibraryRoute) -> Value {
     json!({"library_serial":serial,"namespace":route.route.namespace.to_string()})
 }
 pub(super) fn route(ctx: &Context, serial: &str) -> Result<ActiveLibraryRoute, Response> {
-    ctx.routes
-        .get(serial)
-        .copied()
+    ctx.route(serial)
         .ok_or_else(|| reply(StatusCode::NOT_FOUND, json!({"error":"带库未配置"})))
 }
 

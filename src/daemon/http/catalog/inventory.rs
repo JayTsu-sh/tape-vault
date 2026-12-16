@@ -15,17 +15,20 @@ pub(super) async fn snapshot(
     ctx: &Context,
     serial: &str,
 ) -> Result<InventorySnapshot, CatalogError> {
+    let route = ctx
+        .route(serial)
+        .ok_or(CatalogError::Invalid("带库未配置"))?;
     let view = ctx
         .catalog
-        .active_library_management_view(serial, ctx.routes[serial])
+        .active_library_management_view(serial, route)
         .await?;
     Ok(snapshot_from_view(ctx, serial, &view))
 }
 
 pub(super) fn snapshot_from_view(ctx: &Context, serial: &str, view: &Value) -> InventorySnapshot {
-    let owner = ctx.owner.as_ref();
-    let mut status = owner
-        .and_then(|o| o.changers.get(serial))
+    let changer = ctx.owner.as_ref().and_then(|_| ctx.changer(serial));
+    let mut status = changer
+        .as_ref()
         .map(|status| status.lock().unwrap_or_else(|e| e.into_inner()).clone())
         .unwrap_or_default();
     let drive_ha = view["drive_level_ha"] == true;
@@ -37,19 +40,17 @@ pub(super) fn snapshot_from_view(ctx: &Context, serial: &str, view: &Value) -> I
     let mut observation = crate::daemon::management::inventory_observation(&status);
     if drive_ha && !view["inventory"].is_null() {
         let current = view["inventory_owner_current"] == true
-            && owner
-                .and_then(|owner| owner.changers.get(serial))
-                .is_some_and(|status| {
-                    let status = status.lock().unwrap_or_else(|e| e.into_inner());
-                    !status.shutting_down
-                        && !status.catalog_pending
-                        && status.executor_ready
-                        && status.executor.as_ref().is_some_and(|owner| {
-                            owner.fenced
-                                && observation["owner"] == owner.node
-                                && observation["round"] == owner.round
-                        })
-                });
+            && changer.as_ref().is_some_and(|status| {
+                let status = status.lock().unwrap_or_else(|e| e.into_inner());
+                !status.shutting_down
+                    && !status.catalog_pending
+                    && status.executor_ready
+                    && status.executor.as_ref().is_some_and(|owner| {
+                        owner.fenced
+                            && observation["owner"] == owner.node
+                            && observation["round"] == owner.round
+                    })
+            });
         observation["owner_matches_current"] = json!(current);
     }
     InventorySnapshot {
@@ -158,26 +159,33 @@ pub(super) async fn tape_with_statistics(
         .as_str()
         .expect("validated inventory barcode")
         .to_owned();
+    let route = ctx
+        .route(serial)
+        .ok_or(CatalogError::Invalid("带库未配置"))?;
     row["statistics"] = ctx
         .catalog
-        .active_tape_statistics(serial, ctx.routes[serial], &barcode)
+        .active_tape_statistics(serial, route, &barcode)
         .await?;
     Ok(tape_view(serial, status, row))
 }
 
-fn selected(ctx: &Context, serial: Option<String>) -> Result<Vec<String>, Box<Response>> {
+fn selected(
+    routes: &BTreeMap<String, ActiveLibraryRoute>,
+    serial: Option<String>,
+) -> Result<Vec<String>, Box<Response>> {
     match serial {
-        Some(serial) if ctx.routes.contains_key(&serial) => Ok(vec![serial]),
+        Some(serial) if routes.contains_key(&serial) => Ok(vec![serial]),
         Some(_) => Err(Box::new(reply(
             StatusCode::NOT_FOUND,
             json!({"error":"带库未配置"}),
         ))),
-        None => Ok(ctx.routes.keys().cloned().collect()),
+        None => Ok(routes.keys().cloned().collect()),
     }
 }
 
 async fn list(ctx: Arc<Context>, serial: Option<String>, request: Request) -> Response {
-    let names = match selected(&ctx, serial) {
+    let routes = ctx.routes_snapshot();
+    let names = match selected(&routes, serial) {
         Ok(v) => v,
         Err(e) => return *e,
     };
@@ -191,7 +199,7 @@ async fn list(ctx: Arc<Context>, serial: Option<String>, request: Request) -> Re
     };
     let scopes: BTreeMap<_, _> = names
         .iter()
-        .map(|s| (s.clone(), ctx.routes[s].route.namespace.to_string()))
+        .map(|s| (s.clone(), routes[s].route.namespace.to_string()))
         .collect();
     let cursor = match query_value(&request, "after") {
         Ok(None) => None,
@@ -227,7 +235,7 @@ async fn list(ctx: Arc<Context>, serial: Option<String>, request: Request) -> Re
         let remaining = limit - rows.len();
         let mut page = match ctx
             .catalog
-            .active_tape_page_for_route(&serial, ctx.routes[&serial], None, after, remaining.max(1))
+            .active_tape_page_for_route(&serial, routes[&serial], None, after, remaining.max(1))
             .await
         {
             Ok(page) => page,
@@ -269,7 +277,8 @@ pub(super) async fn tapes(State(ctx): State<Arc<Context>>, request: Request) -> 
 }
 
 fn one(ctx: &Context, serial: Option<String>) -> Result<String, Box<Response>> {
-    let names = selected(ctx, serial)?;
+    let routes = ctx.routes_snapshot();
+    let names = selected(&routes, serial)?;
     if names.len() != 1 {
         return Err(Box::new(invalid("多个带库时必须指定 --library 或库路径")));
     }
@@ -312,7 +321,7 @@ pub(super) async fn pool_scope(
     serial: &str,
     pool: &str,
 ) -> Result<Uuid, Box<Response>> {
-    let Some(route) = ctx.routes.get(serial) else {
+    let Some(route) = ctx.route(serial) else {
         return Err(Box::new(reply(
             StatusCode::NOT_FOUND,
             json!({"error":"带库未配置"}),
@@ -322,7 +331,7 @@ pub(super) async fn pool_scope(
         .ok()
         .filter(|id| !id.is_nil() && id.to_string() == pool)
         .ok_or_else(|| Box::new(invalid("池 UUID 无效或不规范")))?;
-    match ctx.catalog.active_pool_for_route(serial, *route, id).await {
+    match ctx.catalog.active_pool_for_route(serial, route, id).await {
         Ok(Some(_)) => Ok(id),
         Ok(None) => Err(Box::new(reply(
             StatusCode::NOT_FOUND,
