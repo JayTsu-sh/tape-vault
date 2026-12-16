@@ -421,17 +421,17 @@ ltfsctl -e HOST:PORT fdb fs status mkdir-request
 ltfsctl -e HOST:PORT fdb fs cancel mkdir-request
 ```
 
-`prepare` 先查询并捕获当前父目录和目标完整身份，再持久保存原意图并只读预检，不登记任务或写带；已有请求目录不覆盖。修改/删除给出 `--expected-version` 原正整数版本，创建时省略；数字条件须与本次捕获的目标一致，完整 inode 及父目录条件进入保存的原请求。`--change` 使用节点 HTTP 的七种逻辑 mutation。`run/status/cancel` 的库、池和 namespace 均来自原目录，拒绝额外 `--library/--pool` 覆盖。默认构建无需 FDB SDK；文件系统挂载的节点修改使用同一条件与日志，rename 尚待实现。
+`prepare` 先查询并捕获当前父目录和目标完整身份，再持久保存原意图并只读预检，不登记任务或写带；已有请求目录不覆盖。修改/删除给出 `--expected-version` 原正整数版本，创建时省略；数字条件须与本次捕获的目标一致，完整 inode 及父目录条件进入保存的原请求。`--change` 使用节点 HTTP 的七种逻辑 mutation。`run/status/cancel` 的库、池和 namespace 均来自原目录，拒绝额外 `--library/--pool` 覆盖。默认构建无需 FDB SDK；文件系统挂载的节点修改使用同一条件与日志；改名使用独立持久 rename 协议，见 [FUSE rename 持久改名](#fuse-rename-持久改名)。
 
 `GET /v1/fdb/attributes/SERIAL?pool=UUID&path=BASE64URL` 提供显式完整属性查询。默认 SDK 使用 `node_attributes(library, pool, path)`，CLI 使用 `ltfsctl -e HOST:PORT --library SERIAL --pool POOL_UUID fdb fs attributes /dir`。响应包含库、namespace、池、路径、inode/version、类型、原属性摘要、readonly、五个原时间字段、xattr 文本/编码标志及逻辑链接目标。原有未知时间字符串保留原值；原属性摘要保留规范记录身份，客户端核对响应作用域及字段。EE 数据别名按普通文件返回，逻辑链接目标为 null；原生链接返回保存的目标，包括内容类似 `.LTFSEE_DATA` 的用户目标。
 
 属性查询在同一 FDB 读版本捕获节点、版本与不可变属性引用，再核验并读取该引用。规范属性读取预算为8 MiB，编码 JSON 响应上限64 MiB；超出预算或属性损坏/缺失时返回错误，路径不存在返回404。大属性在加载前检查长度；查询可以在只读入口、无当前 owner 时使用，读取已提交状态。文件操作发生在途 S4 时，查询仍返回已发布的原属性，待原尝试恢复并发布后才显示新版本。属性查询与原有轻量 stat/目录分页分别按需使用。
 
-FUSE 共用的客户端文件身份已区分 Raft、LTFS 与 FDB，FDB 身份包含 namespace、inode 和逻辑版本，原生 LTFS 身份包含卷 UUID 与 fileuid；无执行轮次的查询明确保留未知值。共用缓存已补上 FDB 身份校验，即使内容摘要相同，也拒绝跨 namespace、inode 或逻辑版本复用，并检查首次下载期间的身份变化。只读桥接已提供显式入口：本地 inode 按 FDB namespace/inode 绑定，目录列举保留父子身份，旧读句柄的内容与属性保持同一快照。同名重建的新 inode 可独立打开，原 inode 的版本变化仍须释放旧引用后刷新。普通文件写入、目录/链接/删除/属性修改及原日志恢复已接线，rename 尚待实现。共用缓存层在上传拒绝、fsync 失败、未 flush 或仅暂存时保留本地字节，释放句柄和卸载均不再递归删除未确认数据；上传前先保留 pending 引用。确认归档或正常只读缓存仍会清理。清理经原目录描述符并核对文件 inode，只移除自己仍为空的原目录，路径被替换或出现外来文件时不递归删除。保留路径会写入警告日志，可能继续占用磁盘；FDB 文件写入还通过独立持久化日志提供跨重启原操作恢复；未曾上传的本地缓存保留不等同于已有完整可重放日志。
+FUSE 共用的客户端文件身份已区分 Raft、LTFS 与 FDB，FDB 身份包含 namespace、inode 和逻辑版本，原生 LTFS 身份包含卷 UUID 与 fileuid；无执行轮次的查询明确保留未知值。共用缓存已补上 FDB 身份校验，即使内容摘要相同，也拒绝跨 namespace、inode 或逻辑版本复用，并检查首次下载期间的身份变化。只读桥接已提供显式入口：本地 inode 按 FDB namespace/inode 绑定，目录列举保留父子身份，旧读句柄的内容与属性保持同一快照。同名重建的新 inode 可独立打开，原 inode 的版本变化仍须释放旧引用后刷新。普通文件写入、目录/链接/删除/属性修改及原日志恢复已接线；rename 的双路径条件和日志见 [FUSE rename 持久改名](#fuse-rename-持久改名)。共用缓存层在上传拒绝、fsync 失败、未 flush 或仅暂存时保留本地字节，释放句柄和卸载均不再递归删除未确认数据；上传前先保留 pending 引用。确认归档或正常只读缓存仍会清理。清理经原目录描述符并核对文件 inode，只移除自己仍为空的原目录，路径被替换或出现外来文件时不递归删除。保留路径会写入警告日志，可能继续占用磁盘；FDB 文件写入还通过独立持久化日志提供跨重启原操作恢复；未曾上传的本地缓存保留不等同于已有完整可重放日志。
 
 多副本管理和 FUSE rename 已接入同一持久改名入口。
 
-仍需逐项完成：FUSE rename、非空池及介质生命周期任务、空白介质初始化、任务历史回收、完整S3/VIP接线、持续备份/恢复、FDB唯一权威启动和故障恢复、百万/亿级端到端、writer外存索引和属性对象GC。原生初始化、Active 池创建、重命名与空池删除已提供入口，后续管理须直接使用首版 FDB 模型。真实磁带的写入/恢复验收与纯软件结果分开记录，不用SimLibrary或Holo结果代替物理验收。
+现行功能的完成与验收状态以对应协议、源码及 [最新交接](../.scratch/ltfs-ha/handoff-to-codex.md) 的相关证据为准，不再以旧阶段性待办列表作为开发依据。原生初始化、池及介质生命周期、S3/VIP、任务历史、备份恢复和规模/外存能力分别核对其实际调用链与验证范围；未验证能力不得视为完成。真实磁带的写入/恢复验收与纯软件结果分开记录，不用 SimLibrary 或 Holo 结果代替物理验收。
 
 
 ## 文件系统写入与验收顺序
