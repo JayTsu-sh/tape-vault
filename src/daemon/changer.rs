@@ -819,6 +819,11 @@ impl Worker {
                             self.event(ExecEvent::Fenced { round });
                         }
                         Err(error) => {
+                            log::warn!(
+                                "带库 {} 机械手第 {} 轮隔离失败：{error}",
+                                self.control.serial,
+                                round
+                            );
                             permit.close(round);
                             self.event(ExecEvent::FenceFailed {
                                 round,

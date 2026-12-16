@@ -379,6 +379,36 @@ pub(super) fn run_libraries(
             )?;
         }
     }
+    let mut attach_handle = None;
+    let attach_tx = if let Some(mode) = drive_service.filter(|_| fdb_authoritative) {
+        let (tx_attach, handle) = tape_rs::daemon::http::onboard::spawn_library_attacher(
+            tape_rs::daemon::http::onboard::LibraryAttachConfig {
+                node_id: args.id,
+                data_dir: args.data_dir.clone(),
+                policy,
+                writable: mode.writable,
+                storage: mode.storage,
+                catalog: mode.catalog.clone(),
+                registry: registry.clone(),
+                node_tx: tx.clone(),
+                provider_factory: Arc::new(
+                    tape_rs::daemon::discovery::SgDeviceProviderFactory::new(),
+                ),
+                lock_devices: Arc::new(|lib| {
+                    lock_library_devices(lib).map(|guards| {
+                        guards
+                            .into_iter()
+                            .map(|g| Box::new(g) as Box<dyn std::any::Any + Send>)
+                            .collect()
+                    })
+                }),
+            },
+        )?;
+        attach_handle = Some(handle);
+        Some(tx_attach)
+    } else {
+        None
+    };
     if let Some(listen) = &args.client_listen {
         if control.is_some() {
             control::serve_control_only(
@@ -394,24 +424,31 @@ pub(super) fn run_libraries(
                 .as_ref()
                 .and_then(|path| path.to_str())
                 .expect("clap 已检查 FDB 集群文件路径");
-            let catalog = tape_rs::managed_catalog::ManagedCatalog::open(Some(cluster))
-                .map_err(|error| tape_rs::error::TapeError::Catalog(error.to_string()))?;
+            let catalog = Arc::new(
+                tape_rs::managed_catalog::ManagedCatalog::open(Some(cluster))
+                    .map_err(|error| tape_rs::error::TapeError::Catalog(error.to_string()))?,
+            );
             let discover_registry = registry.clone();
-            let discover = tape_rs::daemon::http::discover::discover_router(
-                tape_rs::daemon::http::discover::DiscoverConfig::new(
-                    args.id as u64,
-                    client_addrs.clone(),
-                    Arc::new(tape_rs::daemon::discovery::SgNodeDiscovery::new()),
-                    Arc::new(move || {
-                        let (_, libraries, _) = discover_registry.control_snapshot();
-                        libraries
-                            .into_iter()
-                            .flat_map(|lib| {
-                                std::iter::once(lib.changer_serial)
-                                    .chain(lib.drive_serials.into_iter())
-                            })
-                            .collect()
-                    }),
+            let discover_cfg = tape_rs::daemon::http::discover::DiscoverConfig::new(
+                args.id as u64,
+                client_addrs.clone(),
+                Arc::new(tape_rs::daemon::discovery::SgNodeDiscovery::new()),
+                Arc::new(move || {
+                    let (_, libraries, _) = discover_registry.control_snapshot();
+                    libraries
+                        .into_iter()
+                        .flat_map(|lib| {
+                            std::iter::once(lib.changer_serial).chain(lib.drive_serials.into_iter())
+                        })
+                        .collect()
+                }),
+            );
+            let discover = tape_rs::daemon::http::discover::discover_router(discover_cfg.clone());
+            let onboard = tape_rs::daemon::http::onboard::onboard_router(
+                tape_rs::daemon::http::onboard::OnboardConfig::new(
+                    catalog.clone(),
+                    discover_cfg,
+                    tx.clone(),
                 ),
             );
             let control = if fdb_authoritative {
@@ -426,11 +463,12 @@ pub(super) fn run_libraries(
                     gateway.status.clone(),
                 )
             }
-            .merge(discover);
+            .merge(discover)
+            .merge(onboard);
             let _ = (&loaded_drives, &changer_statuses);
             tape_rs::daemon::http::catalog::serve_drive_ha_with_registry(
                 listen,
-                Arc::new(catalog),
+                catalog,
                 registry.clone(),
                 client_addrs,
                 mode.writable.then_some(mode.storage),
@@ -468,7 +506,7 @@ pub(super) fn run_libraries(
         coordination: Some(CoordinationConfig { group, validity }),
     };
     install_signal_handler(tx.clone());
-    let result = multilib::run(
+    let result = multilib::run_with_library_hook(
         cfg,
         config,
         store,
@@ -477,8 +515,12 @@ pub(super) fn run_libraries(
         tx,
         rx,
         runtimes,
+        attach_tx,
     );
     drop(vip);
+    if let Some(handle) = attach_handle {
+        let _ = handle.join();
+    }
     drop(locks);
     result
 }

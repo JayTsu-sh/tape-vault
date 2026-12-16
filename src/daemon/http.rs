@@ -26,6 +26,8 @@ pub mod discover;
 mod download;
 #[cfg(feature = "fdb")]
 mod drive_download;
+#[cfg(feature = "fdb")]
+pub mod onboard;
 mod proxy;
 pub mod registry;
 pub use registry::DynamicLibraryRegistry;

@@ -374,6 +374,33 @@ pub(super) async fn has_managed_library_at(tr: &Transaction, serial: &str) -> Re
     Ok(tr.get(&library_key(serial), false).await?.is_some())
 }
 
+/// Atomically transition a pending `onboarding` record for `serial` to `online`
+/// within the same FDB transaction that persists the changer's initial complete
+/// inventory observation. No-op if the library is not onboarding.
+pub(in crate::managed_catalog) async fn complete_onboarding_if_pending_at(
+    tr: &Transaction,
+    serial: &str,
+) -> Result<()> {
+    let Some(op_bytes) = tr.get(&onboard_serial_key(serial), false).await? else {
+        return Ok(());
+    };
+    let operation = uuid_from(&op_bytes)?;
+    let Some(raw) = tr.get(&onboard_operation_key(operation), false).await? else {
+        return Ok(());
+    };
+    let current = decode_onboard_record(&raw)?;
+    if current.phase != LibraryOnboardPhase::Onboarding {
+        return Ok(());
+    }
+    let updated =
+        transition_onboard_record(current, LibraryOnboardPhase::Online, None, now_millis())?;
+    tr.set(
+        &onboard_operation_key(operation),
+        &encode_onboard_record(&updated),
+    );
+    Ok(())
+}
+
 pub(super) async fn active_context(
     tr: &Transaction,
     serial: &str,
@@ -518,6 +545,36 @@ impl ManagedCatalog {
                     async {
                         let raw = tr.get(&library_key(changer_serial), false).await?;
                         raw.as_deref().map(decode_library).transpose()
+                    }
+                    .await,
+                )
+            })
+            .await
+            .map_err(CatalogError::from)?
+    }
+
+    /// Load a single managed physical library together with its active FDB route
+    /// in one consistent read transaction.
+    pub async fn get_active_managed_library(
+        &self,
+        changer_serial: &str,
+    ) -> Result<Option<(ManagedPhysicalLibrary, ActiveLibraryRoute)>> {
+        control::validate_physical_serial(changer_serial)?;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let Some(raw_lib) = tr.get(&library_key(changer_serial), false).await?
+                        else {
+                            return Ok(None);
+                        };
+                        let library = decode_library(&raw_lib)?;
+                        let raw_route = tr
+                            .get(&routing::active_key(changer_serial), false)
+                            .await?
+                            .ok_or(CatalogError::Incomplete)?;
+                        let route = routing::decode_active(&raw_route)?;
+                        Ok(Some((library, route)))
                     }
                     .await,
                 )
