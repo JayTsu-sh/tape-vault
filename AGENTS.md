@@ -4,7 +4,7 @@
 
 ## 接续入口：先确认工作树
 
-日常开发直接使用 `main`，本机目录为 `/work/jay/tape-rs`。原 `ltfs-recovery-ibm-interop` worktree 已迁移；用户明确指定其他分支时，以用户指定为准。
+日常开发使用 `main`，从当前仓库的工作树清单定位实际目录。用户明确指定其他分支时，以用户指定为准。
 
 每次新会话，以及回答“当前进展”或接到“继续”时，先执行 `git worktree list --porcelain`，再在目标目录执行 `git status --short`、`git branch --show-current` 和 `git log -1 --oneline`。读取目标目录的 `AGENTS.md` 和 `.scratch/ltfs-ha/handoff-to-codex.md`，按最新交接记录核对实现、测试及部署状态。现场操作或查证历史证据时，另读本地 `.scratch/ltfs-ha/local/handoff-history.md`（若存在）。确认目录、分支、提交与记录一致后再继续。
 
@@ -28,7 +28,7 @@
 
 
 1. 运行 `git status --short`，识别并保护已有改动。
-2. 在已确认的目标工作树检查 `.codegraph/`；存在时先运行 `codegraph status .`，索引过期则运行 `codegraph sync .`，优先用 `codegraph explore "<问题或符号>"` 获取源码与调用路径。不存在时直接使用 `rg` 或读取文件，是否建索引由用户决定。
+2. 在已确认的目标工作树检查 `.codegraph/`；存在时先运行 `codegraph status .`，索引过期则运行 `codegraph sync .`，优先用 `codegraph explore "<问题或符号>"` 获取源码与调用路径。索引不存在或工具不可用时直接使用 `rg` 或读取文件，是否建索引由用户决定。
 3. 涉及 SCSI/SG_IO、CDB、机械手、磁带读写、LTFS、超时或远程硬件流程时，修改或执行命令前完整阅读 `CLAUDE.md` 中对应章节；它是硬件细节和远程开发流程的项目参考。
 4. 检查相关符号的调用方、错误路径和现有测试，确定改动边界与验证方式后再编辑。
 
@@ -37,7 +37,7 @@
 - 这是 Linux-only 的 Rust 2024 CLI，通过 Linux `SG_IO` ioctl 控制 IBM TS4300，不依赖 LTFS 挂载来完成底层 SCSI 操作。
 - `src/scsi/sg_io.rs` 只承载 C ABI 结构和 ioctl 绑定；`src/scsi/cdb.rs` 的 CDB 构造函数保持纯函数、固定长度、无副作用。
 - `src/scsi/device.rs` 负责设备句柄、数据方向、ioctl 执行、状态码及 sense 解析；上层不得绕开它重复实现 SG_IO。
-- `src/changer/` 与 `src/tape/` 是设备领域封装，`src/ltfs/` 处理 LTFS 标签、索引、MAM 和卷操作，`src/catalog/` 维护 SQLite 目录，`src/cli/` 负责用户交互，`src/main.rs` 只做参数定义和分派。
+- `src/changer/` 与 `src/tape/` 是设备领域封装，`src/ltfs/` 处理 LTFS 标签、索引、MAM 和卷操作，受管磁带的权威目录见下节 FDB 约束，`src/cli/` 负责用户交互，`src/main.rs` 只做参数定义和分派。
 - 用户可见的帮助、状态和错误上下文保持中文；已有 SCSI 标准术语、命令名和字段名可保留英文。
 - 可失败函数沿用 `crate::error::Result<T>` / `TapeError`；用户里程碑用 `info!`，逐 CDB 细节用 `debug!`，CLI 结果输出沿用 `println!`。
 
@@ -89,13 +89,13 @@
 
 ## 验证
 
-按改动范围执行，并保留结果：
+仅修改文档时核对内容、引用路径和 diff。涉及运行行为时按改动范围执行以下检查，并保留结果。
 
 1. Rust 格式：`cargo fmt --all -- --check`。仓库存在历史格式差异时，只格式化本次触及的代码，并在交付中明确说明剩余基线差异。
 2. 单元与文档测试：`cargo test`。
 3. 编译检查：`cargo check --all-targets`。
 4. 涉及逻辑、API、`unsafe` 或底层协议时：`cargo clippy --all-targets --all-features`，区分新增告警与既有告警。
-5. 目标工作树已有 `.codegraph/` 时，修改完成后运行 `codegraph sync .`；用 `codegraph affected <changed-files...>` 或相关符号的 `codegraph explore` 检查受影响调用路径和测试。
+5. 修改代码且目标工作树已有 `.codegraph/` 时，修改完成后运行 `codegraph sync .`；用 `codegraph affected <changed-files...>` 或相关符号的 `codegraph explore` 检查受影响调用路径和测试。工具不可用时用源码和测试核对影响范围，报告未运行的索引检查。
 
 无法运行某项验证时，不以推测代替结果；说明原因、已完成的替代检查和建议的下一步。真实硬件验证与纯软件验证分开报告。
 
