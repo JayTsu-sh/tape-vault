@@ -3,8 +3,8 @@ use super::*;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 use tape_rs::daemon::{
-    changer::spawn_changer_actor, drive::spawn_drive_actor, http::control,
-    multilib::LibraryRuntime, runtime::RuntimeContext, state::Executor,
+    changer::spawn_changer_actor, drive::spawn_drive_actor, multilib::LibraryRuntime,
+    runtime::RuntimeContext, state::Executor,
 };
 use tape_rs::scsi::{cdb, device::ScsiResult, sim::SimTransport};
 
@@ -143,108 +143,36 @@ fn native_cli_and_drives(reclaim_group: Option<bool>, fuse: bool, park_after_unl
     let serial = format!("SIM-NATIVE-{namespace}");
     let root = std::env::temp_dir().join(format!("tape-rs-native-{namespace}"));
     fs::create_dir(&root).unwrap();
-    let config = LibrariesConfig::parse(&json!({"default_library":serial,"libraries":[{
-        "changer_serial":serial,"drive_serials":["SIMDRV0000","SIMDRV0001"]
-    }]}))
-    .unwrap();
-    let listeners = (0..3)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect::<Vec<_>>();
-    let members = listeners
-        .iter()
-        .enumerate()
-        .map(|(i, listener)| ((i + 1) as u64, listener.local_addr().unwrap().to_string()))
-        .collect::<HashMap<_, _>>();
-    let mut contexts = Vec::new();
-    let mut servers = Vec::new();
-    for (i, listener) in listeners.into_iter().enumerate() {
-        let directory_path = root.join(format!("node-{i}.db"));
-        let mut directory = tape_rs::daemon::directory::Directory::open(&directory_path).unwrap();
-        let mut control = ControlState::default();
-        for (index, command) in [
-            (89, tape_rs::daemon::state::Command::CatalogQuiesce),
-            (
-                90,
-                tape_rs::daemon::state::Command::CatalogFreeze { quiesce_index: 89 },
-            ),
-        ] {
-            let outcome = control.apply(index, &command);
-            directory.apply(index, &command, &outcome).unwrap();
-        }
-        let ctx = Arc::new(RuntimeContext {
-            files: FileService::with_options(
-                root.join(format!("node-{i}")),
-                Default::default(),
-                Some(directory_path),
-            )
-            .unwrap(),
-            status: Arc::new(Mutex::new(RaftNodeStatus {
-                id: (i + 1) as u64,
-                role: if i == 1 { "Leader" } else { "Follower" }.into(),
-                term: 7,
-                leader: 2,
-                catalog_quiesce_index: Some(89),
-                catalog_frozen_index: Some(90),
-                applied_index: 92,
-                ..Default::default()
-            })),
-            exec: Mutex::new(channel().0),
-            node: Mutex::new(channel().0),
-            client_addrs: members.clone(),
-            wait_timeout: Duration::from_secs(1),
-        });
-        let router = control::catalog_bootstrap_router(
-            config.clone(),
-            BTreeMap::from([(serial.clone(), ctx.clone())]),
-            ctx.clone(),
-            members.clone(),
-        );
-        servers.push(TestHttpServer::start_on(listener, router));
-        contexts.push(ctx);
-    }
-    let invoke = |namespace: Uuid| {
-        let mut command = std::process::Command::new(
-            std::env::var_os("TAPE_RS_FDB_INIT_BIN")
-                .unwrap_or_else(|| env!("CARGO_BIN_EXE_ltfsctl").into()),
-        );
-        for id in 1..=3 {
-            command.arg("-e").arg(&members[&id]);
-        }
-        command.args([
-            "--library",
-            &serial,
-            "fdb",
-            "init",
-            "--cluster-file",
-            &cluster,
-            "--namespace",
-            &namespace.to_string(),
-        ]);
-        command.output().unwrap()
-    };
     let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
-    // No redirect can turn three direct reads into three copies of the leader.
-    contexts[0].status.lock().unwrap().catalog_frozen_index = None;
-    let failed = invoke(namespace);
-    assert!(!failed.status.success());
+    let operation = Uuid::new_v4();
+    let drive_serials = vec!["SIMDRV0000".to_owned(), "SIMDRV0001".to_owned()];
+    let outcome = rt
+        .block_on(
+            catalog.admit_library_onboard(tape_rs::managed_catalog::LibraryOnboardInput {
+                operation,
+                changer_serial: serial.clone(),
+                namespace,
+                name: None,
+                changer_target_port: None,
+                drive_serials,
+            }),
+        )
+        .unwrap();
+    let route = match outcome {
+        tape_rs::managed_catalog::LibraryOnboardOutcome::Admitted { route, .. }
+        | tape_rs::managed_catalog::LibraryOnboardOutcome::Existing { route, .. }
+        | tape_rs::managed_catalog::LibraryOnboardOutcome::Resumed { route, .. } => route,
+        tape_rs::managed_catalog::LibraryOnboardOutcome::Conflict(reason) => {
+            panic!("onboard conflict: {reason}")
+        }
+    };
+    rt.block_on(catalog.mark_library_onboard_online(operation))
+        .unwrap();
+    assert_eq!(route.route.namespace, namespace);
     assert_eq!(
         rt.block_on(catalog.active_library_route(&serial)).unwrap(),
-        None
+        Some(route)
     );
-    contexts[0].status.lock().unwrap().catalog_frozen_index = Some(90);
-    let result = invoke(namespace);
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let result: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(result["namespace"], namespace.to_string());
-    assert_eq!(result["initial_owner_epoch"], 91);
-    let route = rt
-        .block_on(catalog.active_library_route(&serial))
-        .unwrap()
-        .unwrap();
     assert!(
         rt.block_on(catalog.list_active_pools_for_route(&serial, route, None, 10))
             .unwrap()
@@ -272,7 +200,6 @@ fn native_cli_and_drives(reclaim_group: Option<bool>, fuse: bool, park_after_unl
             .is_err()
     );
 
-    drop(servers);
     let library = SimLibrary::new(2, 8, 1);
     library.enable_changer_pr();
     let control = DeviceCatalog {
@@ -593,7 +520,6 @@ fn native_cli_and_drives(reclaim_group: Option<bool>, fuse: bool, park_after_unl
         assert_eq!(fs::read(reread).unwrap(), payload);
         drop(http);
         stop_native_actors(actors);
-        drop(contexts);
         fs::remove_dir_all(root).unwrap();
         return;
     }
@@ -857,19 +783,43 @@ fn native_cli_and_drives(reclaim_group: Option<bool>, fuse: bool, park_after_unl
         assert_eq!(fs::read(verification).unwrap(), payload);
         drop(http);
         stop_native_actors(actors);
-        drop(contexts);
         fs::remove_dir_all(root).unwrap();
         return;
     }
 
-    // Repeating the same request needs no frozen HTTP nodes or legacy executor.
-    let retry = invoke(namespace);
-    assert!(
-        retry.status.success(),
-        "{}",
-        String::from_utf8_lossy(&retry.stderr)
-    );
-    assert!(!invoke(Uuid::new_v4()).status.success());
+    // Repeating the same onboarding request is idempotent; a conflicting namespace is rejected.
+    let retry = rt
+        .block_on(
+            catalog.admit_library_onboard(tape_rs::managed_catalog::LibraryOnboardInput {
+                operation,
+                changer_serial: serial.clone(),
+                namespace,
+                name: None,
+                changer_target_port: None,
+                drive_serials: vec!["SIMDRV0000".to_owned(), "SIMDRV0001".to_owned()],
+            }),
+        )
+        .unwrap();
+    assert!(matches!(
+        retry,
+        tape_rs::managed_catalog::LibraryOnboardOutcome::Existing { .. }
+    ));
+    let conflict = rt
+        .block_on(
+            catalog.admit_library_onboard(tape_rs::managed_catalog::LibraryOnboardInput {
+                operation: Uuid::new_v4(),
+                changer_serial: serial.clone(),
+                namespace: Uuid::new_v4(),
+                name: None,
+                changer_target_port: None,
+                drive_serials: vec!["SIMDRV0000".to_owned(), "SIMDRV0001".to_owned()],
+            }),
+        )
+        .unwrap();
+    assert!(matches!(
+        conflict,
+        tape_rs::managed_catalog::LibraryOnboardOutcome::Conflict(_)
+    ));
 
     let monitor = |barcode| {
         rt.block_on(catalog.active_tape_monitor(&serial, route, barcode))
@@ -916,7 +866,6 @@ fn native_cli_and_drives(reclaim_group: Option<bool>, fuse: bool, park_after_unl
 
     drop(http);
     stop_native_actors(actors);
-    drop(contexts);
     fs::remove_dir_all(root).unwrap();
 }
 

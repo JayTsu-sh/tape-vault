@@ -282,25 +282,9 @@ fn run_native_sim(single: bool, native: bool, ordinary_fuse: Option<fuse_crash::
     let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
     let ns = Uuid::new_v4();
     let serial = format!("REPD-{ns}");
-    let challenge = Uuid::new_v4();
     let drive_serials = ["SIMDRV0000", "SIMDRV0001"];
-    let barriers: Vec<_> = (1..=3)
-        .map(|id| {
-            json!({
-                "version":1,"library_serial":serial,"challenge":challenge,"node_id":id,"term":7,
-                "leader":2,"role":if id==2 {"Leader"} else {"Follower"},
-                "members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,
-                "applied_index":92,"executor_absent":true,"catalog_pending":false,
-                "shutting_down":false,"catalog_empty":true,
-                "devices":[serial, drive_serials[0], drive_serials[1]]
-            })
-        })
-        .collect();
     let route = rt
-        .block_on(catalog.initialize_native_library(
-            ns,
-            &verify_native_barriers(&serial, challenge, &barriers).unwrap(),
-        ))
+        .block_on(catalog.onboard_test_library_with_drives(&serial, ns, &drive_serials))
         .unwrap();
     let sim = SimLibrary::new(2, 4, 0);
     sim.enable_changer_pr();

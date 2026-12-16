@@ -58,15 +58,7 @@ async fn media_move_journal_keeps_original_plan_and_gate_until_confirmed() {
     let c = ManagedCatalog::open(Some(&cluster)).unwrap();
     let ns = Uuid::new_v4();
     let serial = format!("MOVE-{ns}");
-    let challenge = Uuid::new_v4();
-    let replies=(1..=3).map(|id|json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":id,"term":7,"leader":2,"role":if id==2{"Leader"}else{"Follower"},"members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect::<Vec<_>>();
-    let route = c
-        .initialize_native_library(
-            ns,
-            &crate::managed_catalog::verify_native_barriers(&serial, challenge, &replies).unwrap(),
-        )
-        .await
-        .unwrap();
+    let route = c.init_test_whole_library_route(&serial, ns).await.unwrap();
     let owner = route.initial_owner_epoch;
     let r = request(ns, &serial, "ieslot");
     let p = plan();

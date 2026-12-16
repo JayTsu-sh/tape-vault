@@ -1242,21 +1242,7 @@ mod retention_fdb_tests {
         let c = ManagedCatalog::open(Some(&cluster)).unwrap();
         let ns = Uuid::new_v4();
         let serial = format!("NOTIFY-{ns}");
-        let challenge = Uuid::new_v4();
-        let replies: Vec<_> = (1..=3).map(|id| json!({
-            "version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":id,
-            "term":7,"leader":2,"role":if id==2 {"Leader"}else{"Follower"},
-            "members":{"1":"127.0.0.1:8001","2":"127.0.0.1:8002","3":"127.0.0.1:8003"},
-            "quiesce_index":89,"frozen_index":90,"applied_index":92,
-            "executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true
-        })).collect();
-        let route = c
-            .initialize_native_library(
-                ns,
-                &verify_native_barriers(&serial, challenge, &replies).unwrap(),
-            )
-            .await
-            .unwrap();
+        let route = c.onboard_test_library(&serial, ns).await.unwrap();
         let task = "task.status.changed";
         let state = "tape.state.changed";
         let first = c

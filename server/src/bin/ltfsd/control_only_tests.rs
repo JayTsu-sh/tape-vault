@@ -253,7 +253,6 @@ fn control_only_cli_requires_binding_and_rejects_execution_flags() {
         "--fdb-owner-readonly",
         "--fdb-owner-writable",
         "--fdb-metadata-readonly",
-        "--expand-libraries-offline",
     ] {
         let mut argv = base.to_vec();
         argv.push(flag);

@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn startup_without_a_business_mode_requires_the_catalog_bootstrap_configuration() {
+fn startup_without_a_business_mode_is_rejected_and_owner_starts_without_libraries_config() {
     let mut argv = vec![
         "ltfsd",
         "--id",
@@ -9,27 +9,26 @@ fn startup_without_a_business_mode_requires_the_catalog_bootstrap_configuration(
         "--listen",
         "127.0.0.1:7400",
         "--data-dir",
-        "/tmp/bootstrap",
+        "/tmp/zero-lib",
     ];
     let args = Args::try_parse_from(&argv).unwrap();
     assert!(require_startup_mode(&args).is_err());
     argv.extend([
         "--fdb-cluster-file",
         "fdb.cluster",
-        "--libraries-config",
-        "libraries.json",
         "--client-listen",
         "127.0.0.1:7401",
     ]);
     let args = Args::try_parse_from(&argv).unwrap();
-    assert!(require_startup_mode(&args).is_ok());
-    assert!(is_catalog_bootstrap_mode(&args));
-    argv.extend(["--http-vip", "127.0.0.2", "--http-vip-interface", "lo"]);
-    assert!(require_startup_mode(&Args::try_parse_from(&argv).unwrap()).is_err());
+    assert!(require_startup_mode(&args).is_err());
     argv.push("--fdb-owner-writable");
     let args = Args::try_parse_from(&argv).unwrap();
+    assert!(args.libraries_config.is_none());
     assert!(require_startup_mode(&args).is_ok());
-    assert!(!is_catalog_bootstrap_mode(&args));
+    argv.extend(["--http-vip", "127.0.0.2", "--http-vip-interface", "lo"]);
+    let args = Args::try_parse_from(&argv).unwrap();
+    assert!(args.libraries_config.is_none());
+    assert!(require_startup_mode(&args).is_ok());
 }
 
 #[test]
@@ -57,7 +56,6 @@ fn offline_acquire_requires_the_original_operation_and_drain_confirmation() {
     assert!(Args::try_parse_from(&argv).is_err());
     argv.push("--confirm-acquire-commands-drained");
     let args = Args::try_parse_from(&argv).unwrap();
-    assert!(!is_catalog_bootstrap_mode(&args));
     assert!(require_startup_mode(&args).is_ok());
 }
 
@@ -114,8 +112,6 @@ fn drive_service_accepts_the_managed_vip_with_explicit_s3() {
                 "1=127.0.0.1:7400",
                 "--data-dir",
                 "/tmp/fdb-vip-cli",
-                "--libraries-config",
-                "/tmp/libs.json",
                 "--client-listen",
                 "0.0.0.0:7401",
                 "--fdb-cluster-file",
@@ -147,8 +143,6 @@ fn local_storage_flags_validate_units_limits_and_owner_scope() {
         "1=127.0.0.1:7400",
         "--data-dir",
         "/tmp/fdb-cli",
-        "--libraries-config",
-        "/tmp/libs.json",
         "--client-listen",
         "127.0.0.1:7500",
         "--fdb-cluster-file",
@@ -207,8 +201,6 @@ fn owner_readonly_requires_fdb_and_rejects_legacy_write_options() {
         "1=127.0.0.1:7400",
         "--data-dir",
         "/tmp/ltfsd-owner-cli",
-        "--libraries-config",
-        "/tmp/libraries.json",
         "--client-listen",
         "127.0.0.1:7500",
     ];

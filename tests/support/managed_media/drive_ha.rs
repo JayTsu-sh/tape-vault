@@ -633,27 +633,28 @@ fn drive_fixture(
     fs::create_dir(&root).unwrap();
     let pools = [Uuid::new_v4(), Uuid::new_v4()];
     let drive_serials = ["SIMDRV0000", "SIMDRV0001"];
-    let challenge = Uuid::new_v4();
-    let barriers = (1..=3)
-        .map(|id| {
-            json!({
-                "version":1,"library_serial":serial,"challenge":challenge,"node_id":id,"term":7,
-                "leader":2,"role":if id==2 {"Leader"} else {"Follower"},
-                "members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,
-                "applied_index":92,"executor_absent":true,"catalog_pending":false,
-                "shutting_down":false,"catalog_empty":true,
-                "devices":[serial,drive_serials[0],drive_serials[1]],
-            })
-        })
-        .collect::<Vec<_>>();
-    let route = rt
+    let operation = Uuid::new_v4();
+    let outcome = rt
         .block_on(
-            catalog.initialize_native_drive_library(
+            catalog.admit_library_onboard(tape_rs::managed_catalog::LibraryOnboardInput {
+                operation,
+                changer_serial: serial.clone(),
                 namespace,
-                &tape_rs::managed_catalog::verify_native_barriers(&serial, challenge, &barriers)
-                    .unwrap(),
-            ),
+                name: None,
+                changer_target_port: None,
+                drive_serials: drive_serials.iter().map(|s| (*s).to_owned()).collect(),
+            }),
         )
+        .unwrap();
+    let route = match outcome {
+        tape_rs::managed_catalog::LibraryOnboardOutcome::Admitted { route, .. }
+        | tape_rs::managed_catalog::LibraryOnboardOutcome::Existing { route, .. }
+        | tape_rs::managed_catalog::LibraryOnboardOutcome::Resumed { route, .. } => route,
+        tape_rs::managed_catalog::LibraryOnboardOutcome::Conflict(reason) => {
+            panic!("onboard conflict: {reason}")
+        }
+    };
+    rt.block_on(catalog.mark_library_onboard_online(operation))
         .unwrap();
     let control = DeviceCatalog {
         catalog: catalog.clone(),
