@@ -14,12 +14,13 @@ CLI 语法、输出选项与示例统一见 [带库管理](cli-reference.md#带�
 | library show | `/libraries/SERIAL/admin/library` | 无 |
 | drive list / show | `/libraries/SERIAL/admin/drives`、`/libraries/SERIAL/admin/drives/DRIVE_SERIAL` | 无 |
 | node list / show | `/libraries/SERIAL/admin/nodes`、`/libraries/SERIAL/admin/nodes/NODE_ID` | 无 |
-| tape list | `/libraries/SERIAL/admin/tapes` | 可选 `pool`、`limit`、`after` |
+| tape list（跨库） | `/admin/tapes` | 可选 `limit`、`after`；枚举本服务配置的活动库，不提供池过滤 |
+| tape list（单库） | `/libraries/SERIAL/admin/tapes` | 可选 `pool`、`limit`、`after` |
 | tape show | `/libraries/SERIAL/admin/tapes/BARCODE` | 可选 `pool` |
 
-除 library list 外，每次请求必须带唯一的 `x-tapers-catalog-namespace: UUID`，可先读取同库的 `/libraries/SERIAL/admin/context` 获取。缺失、重复或不同的 namespace 返回 409；客户端不会通过重新选 namespace 掩盖改变的作用域。池过滤接受库内名称或规范 UUID，UUID 不会隐式回退为另一个池的名称；未知库、池或磁带返回 404。
+带库作用域接口必须带唯一的 `x-tapers-catalog-namespace: UUID`，可先读取同库的 `/libraries/SERIAL/admin/context` 获取。缺失、重复或不同的 namespace 返回 409；客户端不会通过重新选 namespace 掩盖改变的作用域。全局 `/admin/libraries` 与 `/admin/tapes` 不要求单库 namespace 请求头；跨库磁带列表由服务端按配置的活动库及其 namespace 查询，不使用调用者提供的单库 namespace 缩小范围。池过滤接受库内名称或规范 UUID，UUID 不会隐式回退为另一个池的名称；未知库、池或磁带返回 404。
 
-Tape 管理分页默认及最大 100 条，按条码字节字典序排列；这是管理分页，与 S3 ListObjectsV2 的 1000 条上限无关。响应 `next` 可作为 `after`，游标绑定库、namespace 和池，不得跨范围使用。每页读取当前事务，不保留跨页历史快照；CLI 连续读页并拒绝重复游标或无序、重复的条码。
+Tape 管理分页默认及最大 100 条（limit 为 1–100），与 S3 ListObjectsV2 的 1000 条上限无关。单库列表按条码字节字典序排列，游标绑定库、namespace 及适用的池。跨库列表按 (library_serial, barcode) 字典序排列，游标绑定全部配置库及各自的 Active namespace，记录最后返回的库和条码；库集合或任一 namespace 改变时拒绝旧游标，不能跨作用域复用。响应的 `next` 原样用作 `after`，为 null 时结束。每页读取当前事实，不提供跨页或跨库的历史一致快照；CLI 按相应作用域核对顺序，不能将不同库的相同条码误判为重复。跨库响应还提供 `inventory_available` 按库记录库存可用性。
 
 ## 事实的含义
 

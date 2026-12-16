@@ -78,7 +78,13 @@ The reference implementation (same build number as the EE cluster's LE) rejected
 
 ### Device-level fencing (persistent reservations)
 
-Raft decides who may execute; the drive does not know about terms. `scsi/reservation.rs` makes the device reject a stale executor. `fence(dev, ReservationKey::new(node, round))` reads the registrations, registers this round's key, re-reads (the holder may be this same initiator with an older key, in which case the reservation already follows the new key), preempts-and-aborts or reserves with Exclusive Access, removes stale registrations, and only reports `Fenced` after a read-back shows the registration table holds exactly this key, the holder is this key and the PR generation moved. `Unsupported` means the device rejects PR commands; any transport error is an `Err` and must be treated as "not confirmed, do not take over". **Never re-register or preempt outside `fence`**: IBM LTFS preempts back on conflict because it uses PR for multipath, which defeats fencing. `ownership_lost(&err)` is true for RESERVATION CONFLICT, UNIT ATTENTION 2A/03–05, 29/xx and `OwnershipLost`; on any of them the caller stops. `retry_unit_attention` deliberately does not retry 2A/03–05. `LtfsVolume::set_reservation_guard(Some(key))` checks the holder before the first byte of an append, before a commit touches the tape (`guard_pre`) and before the barrier (`guard`); the device cannot reject a stale instance on the same initiator, so these checks are the only defence there. The simulator models initiators (`SimLibrary::drive_as(idx, initiator)`), Exclusive Access, per-initiator 2A/03 and `reset_drive` (reservations lost, 29/00). CLI: `pr-status`, `pr-fence`, `pr-release`, `ltfs-write --guard NODE:ROUND`. Verified on the lab's Linux LIO target with two initiators; real LTO-8 / TS4300 firmware behaviour is not yet verified.
+执行权与物理隔离必须遵循 [逐驱动器 HA](../adr/0005-drive-level-ha.md)、[ADR 0006](../adr/0006-managed-tape-read-layout-admission.md) 和 [一致性合同](../design/consistency.md)。Raft 多数派许可、FDB 执行轮次及设备 PR 不可互相替代。以下区分直连工具和 FDB 受管设备，不能把一种模式的隔离机制移植到另一种模式。
+
+- **独占设备的直连工具**：`scsi::reservation::fence` 及 `pr-fence` 属于直连隔离路径；使用前必须证明设备已经安全交还且没有其他执行者。普通 `fence` 的注册更新语义不构成受管接管时中止原命令的证明。
+- **FDB 受管驱动器**：使用原持有者身份绑定的 `fence_expected` 及现有逐设备接管协议。原持有者仍存在时，必须取得符合 ADR 0006 的实际中止与隔离证明；同一 I_T nexus 已注册时保持原键并拒绝接管，不把重新登记或持有者变化当成旧命令已结束。禁止用普通 `fence`、直连 CLI 或重新抢占来绕过受管接管。外部应用（含同主机 st/bsg）使用 [带库交还流程](library-handoff.md)。
+- **执行与失权**：保留逐 CDB 的现行 GuardedTransport、Raft/PR/FDB/Serving 检查及相应恢复协议；ADR 0006 的限定读窗口是专门例外，不可扩大。卷内 reservation guard 只是辅助检查，不能代替受管执行权、同 initiator 访问隔离或原命令结清。PR 不支持、超时或隔离结果未知均不得当作成功；出现 ownership_lost 或其他规定失权条件时立即停止发令，按原任务恢复，不盲目重试或重新注册。UNIT ATTENTION 分类与重试遵循当前传输协议。
+
+实现参见 [reservation.rs](../../src/scsi/reservation.rs) 与 [逐设备模块入口](module-layout.md)。历史 LIO 两 initiator、Holo 和 Sim 结果只证明当时覆盖的场景，不替代现役逐驱动器真实带库验收；实际设备和接管结果以相应实测证据为准。
 
 ### Closing the tail after a takeover
 
