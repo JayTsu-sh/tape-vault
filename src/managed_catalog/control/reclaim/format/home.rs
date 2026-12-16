@@ -86,7 +86,9 @@ impl ReclaimFormatHomeEvidence {
     }
 }
 
-fn empty_key(reservation: &ReclaimReservation) -> Vec<u8> {
+pub(in crate::managed_catalog::control::reclaim) fn empty_key(
+    reservation: &ReclaimReservation,
+) -> Vec<u8> {
     let mut key = reservation.journal_key();
     key.push(b'H');
     key

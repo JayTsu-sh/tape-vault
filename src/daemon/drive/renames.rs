@@ -349,15 +349,21 @@ impl Worker {
                     _ => None,
                 })
                 .peekable();
-            if fixed.peek().is_none()
-                && catalog
-                    .drive_node_candidates(route, &task, None, false, None)
-                    .await
-                    .map_err(work_error)?
-                    .items
-                    .is_empty()
-            {
-                return Ok(());
+            if fixed.peek().is_none() {
+                let mut after = None;
+                loop {
+                    let page = catalog
+                        .drive_node_candidates(route, &task, None, false, after.as_deref())
+                        .await
+                        .map_err(work_error)?;
+                    if !page.items.is_empty() {
+                        break;
+                    }
+                    let Some(next) = page.next else {
+                        return Ok(());
+                    };
+                    after = Some(next);
+                }
             }
             for volume in fixed {
                 if catalog

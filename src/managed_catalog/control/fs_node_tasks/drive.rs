@@ -91,7 +91,56 @@ pub(in crate::managed_catalog) async fn require_node_recall_at(
     Ok(())
 }
 
+async fn node_volume_page(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    pool: Uuid,
+    after: Option<&[u8]>,
+) -> Result<Page<Uuid>> {
+    let prefix = control::pool_assignment_prefix(ns, pool);
+    if after.is_some_and(|value| !value.starts_with(&prefix)) {
+        return Err(CatalogError::Invalid("节点候选卷分页作用域无效"));
+    }
+    let page = read_page(tr, &prefix, after, 64, false).await?;
+    let excluded =
+        crate::managed_catalog::volume_write_binding::excluded_write_volumes(tr, ns, serial, false)
+            .await?;
+    let mut volumes = Vec::new();
+    for (key, value) in page.items {
+        let (_, library, barcode) = control::decode_namespace_assignment(ns, &key, &value)?;
+        if library != serial {
+            return Err(CatalogError::Corrupt("节点候选卷的池索引跨库"));
+        }
+        if let Some(volume) = ManagedCatalog::verified_assignment(tr, serial, &barcode)
+            .await?
+            .and_then(|value| value.volume_id)
+            .filter(|id| !excluded.contains(id))
+        {
+            volumes.push(volume);
+        }
+    }
+    Ok(Page {
+        items: volumes,
+        next: page.next,
+    })
+}
+
 impl ManagedCatalog {
+    #[cfg(test)]
+    pub(crate) async fn node_volume_fixture(
+        &self,
+        ns: Uuid,
+        serial: &str,
+        pool: Uuid,
+    ) -> Vec<Uuid> {
+        let tr = self.db.create_trx().unwrap();
+        node_volume_page(&tr, ns, serial, pool, None)
+            .await
+            .unwrap()
+            .items
+    }
+
     pub(crate) async fn drive_node_candidates(
         &self,
         route: ActiveLibraryRoute,
@@ -122,25 +171,8 @@ impl ManagedCatalog {
         let (volumes, next) = if let Some(target) = target {
             (vec![target], None)
         } else {
-            let prefix = control::pool_assignment_prefix(ns, task.pool);
-            if after.is_some_and(|value| !value.starts_with(&prefix)) {
-                return Err(CatalogError::Invalid("节点候选卷分页作用域无效"));
-            }
-            let page = read_page(&tr, &prefix, after, 64, false).await?;
-            let mut volumes = Vec::new();
-            for (key, value) in page.items {
-                let (_, library, barcode) = control::decode_namespace_assignment(ns, &key, &value)?;
-                if library != *serial {
-                    return Err(CatalogError::Corrupt("节点候选卷的池索引跨库"));
-                }
-                if let Some(volume) = Self::verified_assignment(&tr, serial, &barcode)
-                    .await?
-                    .and_then(|value| value.volume_id)
-                {
-                    volumes.push(volume);
-                }
-            }
-            (volumes, page.next)
+            let page = node_volume_page(&tr, ns, serial, task.pool, after).await?;
+            (page.items, page.next)
         };
         let mut items = Vec::new();
         for volume in volumes {

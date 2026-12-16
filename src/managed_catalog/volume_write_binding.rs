@@ -398,6 +398,29 @@ async fn appendable_at(
     Ok(Some(placement.barcode))
 }
 
+pub(super) async fn excluded_write_volumes(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    exclude_loaded: bool,
+) -> Result<std::collections::BTreeSet<Uuid>> {
+    // A paused owner is hidden from business lookups, but the medium
+    // is still physically loaded. Filter it in the candidate page snapshot.
+    let mut excluded = std::collections::BTreeSet::new();
+    for drive in control::management::handoff::drive::devices_at(tr, ns, serial).await? {
+        if drive != serial
+            && let Some(record) = current(tr, &owner_key(ns, serial, &drive)).await?
+            && let Some(volume) = record.loaded_volume()
+            && (exclude_loaded
+                || record.identity_wait
+                || matches!(record.phase, Phase::Fencing { .. }))
+        {
+            excluded.insert(volume);
+        }
+    }
+    Ok(excluded)
+}
+
 async fn require_append_pool(
     tr: &Transaction,
     ns: Uuid,
@@ -550,20 +573,7 @@ impl ManagedCatalog {
         control::logical_libraries::require_pool_inventory_ready_at(&tr, ns, serial, pool.id)
             .await?;
         require_append_pool(&tr, ns, pool.id, member, None, true).await?;
-        // A paused owner is hidden from business lookups, but the medium
-        // is still physically loaded. Filter it in the candidate page snapshot.
-        let mut excluded = std::collections::BTreeSet::new();
-        for drive in control::management::handoff::drive::devices_at(&tr, ns, serial).await? {
-            if drive != serial
-                && let Some(record) = current(&tr, &owner_key(ns, serial, &drive)).await?
-                && let Some(volume) = record.loaded_volume()
-                && (member.is_none()
-                    || record.identity_wait
-                    || matches!(record.phase, Phase::Fencing { .. }))
-            {
-                excluded.insert(volume);
-            }
-        }
+        let excluded = excluded_write_volumes(&tr, ns, serial, member.is_none()).await?;
         let prefix = control::pool_assignment_prefix(ns, pool.id);
         if after.is_some_and(|after| !after.starts_with(&prefix)) {
             return Err(CatalogError::Invalid("写卷分页不属于原池"));

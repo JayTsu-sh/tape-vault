@@ -1215,7 +1215,7 @@ impl ManagedCatalog {
                         let record = current(&tr, &key).await?.ok_or(CatalogError::OwnerFenced)?;
                         let phase = Phase::Idle;
                         if record.identity_wait
-                            || record.recall_mount.is_some()
+                            || record.loaded_volume().is_some()
                             || record.claim != claim
                             || !(matches!(record.phase, Phase::Fencing { .. })
                                 || record.phase == phase)

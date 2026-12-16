@@ -581,6 +581,23 @@ fn exercise_native_sim(
                 .unwrap();
         }
     }
+    // Setup moved media outside the drive actors. Confirm both storage
+    // placements before constructing a different simulated drive layout.
+    let snapshot = changer.read_all_status().unwrap();
+    for (index, tape) in tapes.iter().enumerate() {
+        assert!(
+            snapshot
+                .iter()
+                .any(|r| r.address == map.storage_start + index as u16
+                    && r.volume_tag.as_deref() == Some(*tape))
+        );
+        assert!(
+            snapshot
+                .iter()
+                .any(|r| r.address == map.dt_start + index as u16 && !r.full)
+        );
+        rt.block_on(catalog.fixture_drive_returned(ns, &serial, drive_serials[index]));
+    }
     for index in 0..tapes.len() {
         if !single || index == usize::from(native) {
             let destination = map.dt_start + if single { 0 } else { index as u16 };

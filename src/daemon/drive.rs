@@ -423,7 +423,7 @@ impl Worker {
                 None => DriveRecovery::LoadedWithoutOwner,
             });
         }
-        let (recall_mount, paused_volume) = control
+        let fence = control
             .catalog
             .require_drive_read_fence(&control.serial, control.route, &self.drive, active.claim)
             .await
@@ -434,6 +434,37 @@ impl Worker {
         TapeDrive::new(&checked).restore_variable_blocks()?;
         let mask = self.densities(&checked);
         checked.verify_proof()?;
+        // A reclaim layout blocks ordinary recall lookups. Resolve its binding first.
+        let recall_mount = fence.mount;
+        let prior_volume = fence.prior_volume;
+        if fence.reclaim {
+            reclaim::verify_reclaim_mount(&active.device, recall_mount, fence.returning_source)?;
+            checked.verify_proof()?;
+        }
+        let verified_pause = if fence.reclaim && fence.paused {
+            let volume = read_label_only(&checked)?.volume_uuid;
+            checked.verify_proof()?;
+            verify_identity(&active.device, recall_mount)?;
+            Some(volume)
+        } else {
+            None
+        };
+        if fence.reclaim
+            && control
+                .catalog
+                .recover_reclaim_drive(
+                    &control.serial,
+                    control.route,
+                    &self.drive,
+                    active.claim,
+                    verified_pause,
+                    mask.as_ref().copied().unwrap_or_default(),
+                )
+                .await
+                .map_err(catalog)?
+        {
+            return Ok(DriveRecovery::Pending);
+        }
         if let Some(operation) = control
             .catalog
             .recover_moved_read_recall(
@@ -447,20 +478,6 @@ impl Worker {
             .map_err(catalog)?
         {
             log::info!("驱动器 {} 接续已搬带的原召回 {operation}", self.drive);
-            return Ok(DriveRecovery::Pending);
-        }
-        if control
-            .catalog
-            .recover_reclaim_drive(
-                &control.serial,
-                control.route,
-                &self.drive,
-                active.claim,
-                mask.as_ref().copied().unwrap_or_default(),
-            )
-            .await
-            .map_err(catalog)?
-        {
             return Ok(DriveRecovery::Pending);
         }
         let empty = no_medium(&checked)?;
@@ -556,8 +573,8 @@ impl Worker {
         }
         let verify_recall_mount = || verify_identity(&active.device, recall_mount);
         verify_recall_mount()?;
-        if empty && (recall_mount.is_some() || paused_volume.is_some()) {
-            return Err(unavailable("原召回装载尚未结清，不能确认为空驱动器"));
+        if empty && (recall_mount.is_some() || prior_volume.is_some()) {
+            return Err(unavailable("原装载尚未结清，不能确认为空驱动器"));
         }
         if empty {
             let mask = mask?;
@@ -576,10 +593,10 @@ impl Worker {
         }
         let label = read_label_only(&checked)?;
         verify_recall_mount()?;
-        if paused_volume.is_some_and(|v| v != label.volume_uuid)
+        if prior_volume.is_some_and(|v| v != label.volume_uuid)
             || recall_mount.is_some_and(|mount| mount.volume != label.volume_uuid)
         {
-            return Err(unavailable("接管驱动器时原召回卷标与实际磁带不符"));
+            return Err(unavailable("接管驱动器时原卷标与实际磁带不符"));
         }
         if let DriveMoveRecovery::RejectedUnload(expected) = recovery
             && expected != label.volume_uuid

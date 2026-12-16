@@ -277,6 +277,63 @@ pub(super) async fn drive_namespace(
     Ok(ns)
 }
 
+pub(crate) struct ReadFence {
+    pub(crate) mount: Option<RecallMount>,
+    pub(crate) prior_volume: Option<Uuid>,
+    pub(crate) reclaim: bool,
+    pub(crate) paused: bool,
+    pub(crate) returning_source: bool,
+}
+
+fn reclaim_owner(original: Record, volume: Uuid, verified_pause: Option<Uuid>) -> Result<Record> {
+    if !matches!(
+        original.phase,
+        Phase::Fencing { .. } | Phase::Draining { .. }
+    ) || original
+        .loaded_volume()
+        .is_some_and(|prior| prior != volume)
+        || (original.identity_wait
+            && (verified_pause != Some(volume) || original.loaded_volume() != Some(volume)))
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
+    Ok(Record {
+        phase: Phase::Draining { volume },
+        identity_wait: false,
+        ..original
+    })
+}
+
+#[test]
+fn paused_reclaim_takeover_requires_bound_label_before_draining() {
+    let volume = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let original = Record {
+        claim: DeviceClaim { node: 2, round: 42 },
+        phase: Phase::Fencing {
+            prior: Some(DeviceClaim { node: 1, round: 41 }),
+            prior_volume: Some(volume),
+        },
+        densities: 1,
+        write_densities: 1,
+        write_after_unix_ms: None,
+        recall_mount: Some(RecallMount {
+            volume,
+            address: 12,
+            identity: Some(Uuid::new_v4()),
+        }),
+        identity_wait: true,
+    };
+    assert!(reclaim_owner(original, volume, None).is_err());
+    assert!(reclaim_owner(original, volume, Some(other)).is_err());
+    assert!(reclaim_owner(original, other, Some(other)).is_err());
+    let recovered = reclaim_owner(original, volume, Some(volume)).unwrap();
+    assert!(!recovered.identity_wait);
+    assert_eq!(recovered.phase, Phase::Draining { volume });
+    assert_eq!(recovered.recall_mount, original.recall_mount);
+    assert_eq!(reclaim_owner(recovered, volume, None).unwrap(), recovered);
+}
+
 async fn fencing_namespace(
     tr: &Transaction,
     serial: &str,
@@ -363,13 +420,25 @@ pub(in crate::managed_catalog) async fn require_at(
 }
 
 impl ManagedCatalog {
+    #[cfg(test)]
+    pub(crate) async fn fixture_drive_returned(&self, ns: Uuid, serial: &str, drive: &str) {
+        let tr = self.db.create_trx().unwrap();
+        let key = owner_key(ns, serial, drive);
+        let mut record = current(&tr, &key).await.unwrap().unwrap();
+        assert!(matches!(record.phase, Phase::Idle | Phase::Reading { .. }));
+        assert!(!record.identity_wait);
+        record.phase = Phase::Idle;
+        store(&tr, &key, record).unwrap();
+        tr.commit().await.unwrap();
+    }
+
     pub(crate) async fn require_drive_read_fence(
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
         drive: &str,
         claim: DeviceClaim,
-    ) -> Result<(Option<RecallMount>, Option<Uuid>)> {
+    ) -> Result<ReadFence> {
         let tr = self.db.create_trx()?;
         let ns = fencing_namespace(&tr, serial, route, drive).await?;
         require_read_role(&tr, ns, drive).await?;
@@ -377,13 +446,22 @@ impl ManagedCatalog {
             .await?
             .filter(|record| record.claim == claim && matches!(record.phase, Phase::Fencing { .. }))
             .ok_or(CatalogError::OwnerFenced)?;
-        Ok((
-            record.recall_mount,
-            record
-                .identity_wait
-                .then(|| record.loaded_volume())
-                .flatten(),
-        ))
+        // Losing the local worker may also lose its last pause publication.
+        let reclaim = control::reclaim::drive_pair::reserved_volume_at(&tr, ns, serial, drive)
+            .await?
+            .is_some();
+        let returning_source = reclaim
+            && !record.identity_wait
+            && record.recall_mount.is_some_and(|m| m.identity.is_some())
+            && control::reclaim::drive_pair::returning_source_at(&tr, ns, serial, route, drive)
+                .await?;
+        Ok(ReadFence {
+            mount: record.recall_mount,
+            prior_volume: record.loaded_volume(),
+            reclaim,
+            paused: record.identity_wait,
+            returning_source,
+        })
     }
 
     pub(crate) async fn begin_drive_read_fence(
@@ -479,6 +557,7 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         drive: &str,
         claim: DeviceClaim,
+        verified_pause: Option<Uuid>,
         densities: (u16, u16),
     ) -> Result<bool> {
         self.db
@@ -500,21 +579,14 @@ impl ManagedCatalog {
                             .await?
                             .filter(|owner| owner.claim == claim)
                             .ok_or(CatalogError::OwnerFenced)?;
-                        let phase = Phase::Draining { volume };
-                        if original.phase == phase {
-                            return Ok(true);
-                        }
-                        if !matches!(original.phase, Phase::Fencing { .. }) {
-                            return Err(CatalogError::OwnerFenced);
-                        }
+                        let recovered = reclaim_owner(original, volume, verified_pause)?;
                         store(
                             &tr,
                             &key,
                             Record {
-                                phase,
                                 densities: densities.0,
                                 write_densities: densities.1,
-                                ..original
+                                ..recovered
                             },
                         )?;
                         Ok(true)
@@ -552,7 +624,10 @@ impl ManagedCatalog {
                         if !matches!(record.phase, Phase::Fencing { .. }) {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        if record.identity_wait && record.loaded_volume() != Some(owner.volume) {
+                        if record
+                            .loaded_volume()
+                            .is_some_and(|prior| prior != owner.volume)
+                        {
                             return Err(CatalogError::OwnerFenced);
                         }
                         // Publish Reading and retire the original refusal atomically.
@@ -585,7 +660,7 @@ impl ManagedCatalog {
         owner: &DriveReadOwner,
     ) -> Result<Option<RecallMount>> {
         let tr = self.db.create_trx()?;
-        let ns = drive_namespace(&tr, serial, route).await?;
+        let ns = inflight_namespace(&tr, serial, route).await?;
         let record = current(&tr, &owner_key(ns, serial, &owner.drive))
             .await?
             .filter(|r| {
@@ -596,6 +671,15 @@ impl ManagedCatalog {
                         }
             })
             .ok_or(CatalogError::OwnerFenced)?;
+        // Only the paused worker verifying this exact layout binding may
+        // inspect its mount while the reclaim lane is held.
+        if !record.identity_wait
+            || control::reclaim::drive_pair::reserved_volume_at(&tr, ns, serial, &owner.drive)
+                .await?
+                != Some(owner.volume)
+        {
+            control::management::moves::require_drive_readable_at(&tr, ns, serial).await?;
+        }
         Ok(record.recall_mount)
     }
 

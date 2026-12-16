@@ -10,6 +10,40 @@ use crate::scsi::{
 use uuid::Uuid;
 
 #[test]
+fn reclaim_mount_requires_original_identity_until_sealed_source_leaves() {
+    use crate::changer::commands::MediumChanger;
+    let sim = SimLibrary::new(1, 1, 0);
+    let drive = sim.drive(0);
+    let changer = sim.changer();
+    let address = MediumChanger::new(&changer)
+        .load_address_map()
+        .unwrap()
+        .dt_start;
+    let mut mount = RecallMount {
+        address,
+        identity: Some(Uuid::new_v4()),
+        volume: Uuid::new_v4(),
+    };
+    let verify = |mount, returning| reclaim::verify_reclaim_mount(&drive, Some(mount), returning);
+    assert!(verify(mount, false).is_err());
+    verify(mount, true).unwrap();
+    sim.insert_cartridge(SimCartridge::blank("T001L8", 64 << 20), 0)
+        .unwrap();
+    sim.load_into_drive("T001L8", 0).unwrap();
+    mount.identity = Some(drive.element_media_identity(address).unwrap());
+    verify(mount, false).unwrap();
+    sim.hide_identity(Some((address, false)));
+    for returning in [false, true] {
+        assert!(verify(mount, returning).is_err());
+    }
+    sim.hide_identity(None);
+    sim.change_cartridge_identity("T001L8", Uuid::new_v4());
+    for returning in [false, true] {
+        assert!(verify(mount, returning).is_err());
+    }
+}
+
+#[test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
 fn offline_drive_rejection_survives_takeover() {
     run(Scenario::Takeover);
@@ -99,7 +133,21 @@ fn suspended_rejection_settles_on_original_drive_without_replay() {
     run(Scenario::Refused);
 }
 
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn unpublished_pause_preserves_prior_volume_across_takeover() {
+    run(Scenario::Unpublished);
+}
+
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn paused_reclaim_takeover_rechecks_original_before_draining() {
+    run(Scenario::PausedReclaim);
+}
+
 enum Scenario {
+    PausedReclaim,
+    Unpublished,
     Stopped,
     Refused,
     RecallBadLabel,
@@ -432,6 +480,7 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
         Scenario::Recall
             | Scenario::RecallTakeover
             | Scenario::RecallBadLabel
+            | Scenario::PausedReclaim
             | Scenario::RecallLabel
             | Scenario::RecallCancel
             | Scenario::RecallRead
@@ -541,7 +590,10 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
             grant(Phase::Execution);
             (successor, replacement, lease)
         };
-        if matches!(scenario, Scenario::RecallLabel | Scenario::RecallBadLabel) {
+        if matches!(
+            scenario,
+            Scenario::PausedReclaim | Scenario::RecallLabel | Scenario::RecallBadLabel
+        ) {
             let prior_owner = active.owner.clone().unwrap();
             let original = sim.cartridge("T001L8").unwrap();
             let bad_label = matches!(scenario, Scenario::RecallBadLabel);
@@ -619,6 +671,53 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
                     .iter()
                     .any(|(id, _)| *id == prior_owner.volume)
             );
+            assert_eq!(
+                catalog.node_volume_fixture(ns, &serial, old.pool_id).await,
+                [volume]
+            );
+            if matches!(scenario, Scenario::PausedReclaim) {
+                catalog
+                    .paused_reclaim_layout_fixture(ns, &serial, &prior_owner, volume, map.clone())
+                    .await;
+                assert_eq!(
+                    catalog
+                        .current_recall_mount(&serial, route, &prior_owner)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .volume,
+                    prior_owner.volume
+                );
+                let (successor, mut replacement, lease) = replace().await;
+                sim.change_cartridge_identity("T001L8", Uuid::new_v4());
+                assert!(
+                    Box::pin(successor.recover(&mut replacement, &lease))
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    catalog
+                        .drive_read_status(&serial, route, name)
+                        .await
+                        .unwrap()
+                        .paused
+                );
+                sim.change_cartridge_identity("T001L8", id);
+                assert!(matches!(
+                    Box::pin(successor.recover(&mut replacement, &lease))
+                        .await
+                        .unwrap(),
+                    DriveRecovery::Pending
+                ));
+                let status = catalog
+                    .drive_read_status(&serial, route, name)
+                    .await
+                    .unwrap();
+                assert!(!status.paused && status.owner.is_none() && status.idle.is_none());
+                assert!(!log.lock().unwrap().contains(&opcode::LOAD_UNLOAD));
+                std::fs::remove_dir_all(spool).unwrap();
+                return;
+            }
             // The worker may already have suspended locally while publication failed.
             let expected = catalog
                 .current_recall_mount(&serial, route, &prior_owner)
@@ -628,6 +727,10 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
                 .set_drive_identity_wait(&serial, route, &prior_owner, expected, false)
                 .await
                 .unwrap();
+            assert_eq!(
+                catalog.node_volume_fixture(ns, &serial, old.pool_id).await,
+                [prior_owner.volume, volume]
+            );
             let queued = crate::daemon::drive_upload_spool::DeferredUpload {
                 request: crate::managed_catalog::ActiveFileRequest {
                     namespace: ns,
@@ -1400,7 +1503,10 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
     };
     assert!(!start(UnloadAdmission::Nominate).await);
     check(MovePhase::Prepared).await;
-    if matches!(scenario, Scenario::Stopped | Scenario::Refused) {
+    if matches!(
+        scenario,
+        Scenario::Stopped | Scenario::Unpublished | Scenario::Refused
+    ) {
         let original = Arc::new(Permission::default());
         assert!(original.renew(
             claim.round,
@@ -1435,7 +1541,7 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
             ..worker
         };
         log.lock().unwrap().clear();
-        if matches!(scenario, Scenario::Stopped) {
+        if matches!(scenario, Scenario::Stopped | Scenario::Unpublished) {
             sim.with_cartridge_mut("T001L8", |cart| {
                 cart.partitions[0].objects[crate::ltfs::volume::LABEL_BLOCK as usize] =
                     crate::scsi::sim::LogicalObject::Record(b"<truncated".to_vec());
@@ -1461,6 +1567,13 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
             assert!(stop().await);
             assert_eq!(receipt(id).await["reason"], "home_conflict");
             assert!(active.owner.is_none());
+            let published = !matches!(scenario, Scenario::Unpublished);
+            if !published {
+                catalog
+                    .set_drive_identity_wait(&serial, route, &owner, None, false)
+                    .await
+                    .unwrap();
+            }
             let next = DeviceClaim {
                 node: 2,
                 round: claim.round + 1,
@@ -1475,13 +1588,22 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
                 )
                 .await
                 .unwrap();
-            assert!(
+            assert_eq!(
                 catalog
                     .drive_read_status(&serial, route, name)
                     .await
                     .unwrap()
-                    .paused
+                    .paused,
+                published
             );
+            let fence = catalog
+                .require_drive_read_fence(&serial, route, name, next)
+                .await
+                .unwrap();
+            assert_eq!(fence.mount, None);
+            assert_eq!(fence.prior_volume, Some(owner.volume));
+            assert_eq!(fence.paused, published);
+            assert!(!fence.reclaim);
             assert!(
                 catalog
                     .confirm_idle_read_drive(&serial, route, name, next, (1, 0))
@@ -1577,7 +1699,7 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
                 .await
                 .unwrap();
             assert_eq!(receipt(id).await["reason"], "device_rejected");
-            assert_eq!(active.owner, Some(owner));
+            assert_eq!(active.owner, Some(owner.clone()));
         }
         assert_eq!(receipt(id).await["state"], "rejected");
         assert!(
