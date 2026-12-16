@@ -21,7 +21,21 @@ fn prepared_drive_identity_refusal_survives_preflight_exit() {
     run(Scenario::Preflight);
 }
 
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn blacklisted_drive_return_never_takes_the_gate() {
+    run(Scenario::Blacklisted);
+}
+
+#[test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
+fn drive_home_changes_block_each_unload_admission() {
+    run(Scenario::HomeChanges);
+}
+
 enum Scenario {
+    HomeChanges,
+    Blacklisted,
     Takeover,
     Preflight,
 }
@@ -40,6 +54,9 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
     sim.insert_cartridge(SimCartridge::blank("T001L8", 64 << 20), 0)
         .unwrap();
     sim.load_into_drive("T001L8", 0).unwrap();
+    if matches!(scenario, Scenario::HomeChanges | Scenario::Blacklisted) {
+        sim.set_drive_source_address(0, Some(crate::scsi::sim::STORAGE_START));
+    }
     let mut drive = sim.drive_as(0, 1);
     crate::ltfs::mkltfs::mkltfs(&drive, &Default::default()).unwrap();
     let key = reservation::ReservationKey::new(1, 100);
@@ -77,15 +94,87 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
         .unwrap();
     let operator = Uuid::new_v4();
     let routes = std::collections::BTreeMap::from([(serial.clone(), route)]);
+    let request = || PrepareMoveBatch {
+        management_domain: domain,
+        request_id: Uuid::new_v4(),
+        barcodes: vec!["T001L8".into()],
+        location: "homeslot".into(),
+        library: Some(serial.clone()),
+        pool: None,
+    };
+    let ordinary_rejection = async |expected: &str| {
+        let a = catalog
+            .tape_assignment(&serial, "T001L8")
+            .await
+            .unwrap()
+            .unwrap();
+        let input=crate::managed_catalog::ManagementRequest::parse(serde_json::json!({
+            "version":1,"library":serial,"namespace":ns,"epoch":catalog.active_management_window(&serial,route).await.unwrap().accepting,
+            "operation":Uuid::new_v4(),"change":{"kind":"media-move","barcode":"T001L8","destination":"homeslot",
+            "volume":a.volume_id,"pool":a.pool_id,"revision":a.revision}
+        })).unwrap();
+        catalog
+            .admit_changer_move(&serial, route, &input)
+            .await
+            .unwrap();
+        let plan = sample.plan(&input, None, None, &[]).unwrap();
+        let error = catalog
+            .prepare_changer_move(&serial, route, claim, &input, &plan)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(
+            catalog
+                .pending_move_execution_fixture(ns, &serial)
+                .await
+                .is_null()
+        );
+        let failed = catalog
+            .note_changer_move_failure(&serial, route, claim, &input, false, &error.to_string())
+            .await
+            .unwrap();
+        assert_eq!(failed["status"], "failed", "{failed}");
+    };
+    if matches!(scenario, Scenario::Blacklisted) {
+        for online in [false, true] {
+            catalog.drive_policy_fixture(&serial, online, true).await;
+            ordinary_rejection("黑名单").await;
+            let input = request();
+            let preview = catalog
+                .preview_move_batch(&routes, operator, &input)
+                .await
+                .unwrap();
+            let prepared = catalog
+                .prepare_move_batch(&routes, operator, &input, &preview, &Default::default())
+                .await
+                .unwrap();
+            let proofs = serde_json::from_value(prepared["source_proofs"].clone()).unwrap();
+            let (batch, _) = catalog
+                .submit_move_batch(&routes, operator, &input, &preview, &proofs)
+                .await
+                .unwrap();
+            for row in [prepared, batch] {
+                assert_eq!(row["items"][0]["state"], "rejected", "{row}");
+                assert_eq!(row["items"][0]["reason"], "tape_blacklisted", "{row}");
+            }
+            assert!(
+                catalog
+                    .pending_move_execution_fixture(ns, &serial)
+                    .await
+                    .is_null()
+            );
+            assert!(!catalog.queued_drive_fixture(ns, &serial).await);
+        }
+        assert!(
+            !log.lock()
+                .unwrap()
+                .iter()
+                .any(|op| matches!(*op, opcode::MOVE_MEDIUM | opcode::LOAD_UNLOAD))
+        );
+        catalog.drive_policy_fixture(&serial, false, false).await;
+    }
     let prepare = async || {
-        let request = PrepareMoveBatch {
-            management_domain: domain,
-            request_id: Uuid::new_v4(),
-            barcodes: vec!["T001L8".into()],
-            location: "homeslot".into(),
-            library: Some(serial.clone()),
-            pool: None,
-        };
+        let request = request();
         let preview = catalog
             .preview_move_batch(&routes, operator, &request)
             .await
@@ -130,6 +219,27 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
             .unwrap()
             .unwrap();
         let binding = job.drive_return.as_ref().unwrap();
+        if matches!(scenario, Scenario::HomeChanges) {
+            for reason in ["home_unverified", "home_conflict"] {
+                catalog
+                    .drive_home_fault_fixture(&serial, Some(reason))
+                    .await;
+                assert!(
+                    catalog
+                        .prepare_changer_move(&serial, route, claim, &job.request, binding.plan())
+                        .await
+                        .is_err(),
+                    "{reason}"
+                );
+                assert!(
+                    catalog
+                        .pending_move_execution_fixture(ns, &serial)
+                        .await
+                        .is_null()
+                );
+            }
+            catalog.drive_home_fault_fixture(&serial, None).await;
+        }
         catalog
             .prepare_changer_move(&serial, route, claim, &job.request, binding.plan())
             .await
@@ -199,6 +309,55 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
             .await
             .unwrap()
     };
+    if matches!(scenario, Scenario::HomeChanges) {
+        for reason in ["home_unverified", "home_conflict"] {
+            catalog
+                .drive_home_fault_fixture(&serial, Some(reason))
+                .await;
+            ordinary_rejection(if reason == "home_conflict" {
+                "冲突"
+            } else {
+                "缺少"
+            })
+            .await;
+            catalog.drive_home_fault_fixture(&serial, None).await;
+            let (id, operation, job) = prepare().await;
+            let command = Uuid::new_v4();
+            let address = job.drive_return.as_ref().unwrap().address();
+            assert!(!start(operation, command, address, UnloadAdmission::Nominate).await);
+            catalog
+                .drive_home_fault_fixture(&serial, Some(reason))
+                .await;
+            let stop = async || {
+                catalog
+                    .reject_obsolete_prepared_move(&serial, route, claim, &job.request)
+                    .await
+                    .unwrap()
+            };
+            assert!(stop().await);
+            assert_eq!(receipt(id).await["reason"], "preflight_stopping");
+            catalog.drive_home_fault_fixture(&serial, None).await;
+            assert!(
+                !start(
+                    operation,
+                    command,
+                    address,
+                    UnloadAdmission::AcknowledgePreflightExit
+                )
+                .await
+            );
+            assert!(stop().await);
+            let item = receipt(id).await;
+            assert_eq!(item["state"], "rejected", "{item}");
+            assert_eq!(item["reason"], reason, "{item}");
+            assert!(
+                catalog
+                    .pending_move_execution_fixture(ns, &serial)
+                    .await
+                    .is_null()
+            );
+        }
+    }
     if matches!(scenario, Scenario::Preflight) {
         let mut revision = None;
         for (nominated, reason) in [
@@ -294,10 +453,50 @@ async fn exercise(catalog: Arc<ManagedCatalog>, scenario: Scenario) {
             .await
             .unwrap()
     };
+    let block = async |phase, admission| {
+        if matches!(scenario, Scenario::HomeChanges) {
+            for reason in ["home_unverified", "home_conflict"] {
+                if let Some(phase) = phase {
+                    check(phase).await;
+                }
+                catalog
+                    .drive_home_fault_fixture(&serial, Some(reason))
+                    .await;
+                assert!(!start(admission).await);
+                let item = receipt(id).await;
+                assert_eq!(item["reason"], reason, "{item}");
+                assert_eq!(item["target"], binding.plan().destination.address);
+                let held = async || {
+                    catalog
+                        .pending_drive_unload(&serial, route, name, claim)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .waiting_for_home
+                };
+                if let Some(phase) = phase {
+                    check(phase).await;
+                    assert_eq!(receipt(id).await["reason"], reason);
+                } else if matches!(admission, UnloadAdmission::RequestDispatch) {
+                    assert!(held().await);
+                }
+                catalog.drive_home_fault_fixture(&serial, None).await;
+                assert!(!held().await);
+                // Restoring evidence cannot resurrect the old grant.
+                if phase.is_some() {
+                    assert!(!start(admission).await);
+                }
+            }
+        }
+    };
+    block(None, UnloadAdmission::Nominate).await;
     assert!(!start(UnloadAdmission::Nominate).await);
+    block(Some(MovePhase::Prepared), UnloadAdmission::Checked(None)).await;
     check(MovePhase::Prepared).await;
     assert!(start(UnloadAdmission::Checked(None)).await);
-    start(UnloadAdmission::RequestDispatch).await;
+    block(None, UnloadAdmission::RequestDispatch).await;
+    assert!(!start(UnloadAdmission::RequestDispatch).await);
+    block(Some(MovePhase::Unloading), UnloadAdmission::Dispatch).await;
     check(MovePhase::Unloading).await;
     assert!(start(UnloadAdmission::Dispatch).await);
     sim.reject_unloads_then_reset(true);

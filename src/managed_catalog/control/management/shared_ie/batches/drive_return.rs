@@ -581,6 +581,9 @@ pub(super) async fn resolve(
     if request.location == "ieslot" {
         return Ok(Some(reject("source_in_drive")));
     }
+    if assignment.as_ref().is_some_and(|a| a.blacklisted) {
+        return Ok(Some(reject("tape_blacklisted")));
+    }
     let Some((mount, observed_at)) = current_drive_mount_at(tr, ns, serial, barcode).await? else {
         return Ok(Some(reject("source_unverified")));
     };
@@ -598,7 +601,10 @@ pub(super) async fn resolve(
         serial,
         barcode,
         logical,
-        history::HomeLocation::Drive(&mount.map),
+        history::HomeLocation::Drive {
+            map: &mount.map,
+            expected: prepared_home,
+        },
         assignment.as_ref(),
     )
     .await

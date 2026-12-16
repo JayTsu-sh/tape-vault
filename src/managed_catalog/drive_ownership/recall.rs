@@ -1,6 +1,7 @@
 //! A physical library has one outstanding drive recall. Only the invocation
 //! that commits a movement intent may issue its CDB. Successors observe it.
 use super::*;
+use crate::changer::element::ElementAddressMap;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -164,6 +165,8 @@ pub(crate) struct RecallPlan {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecallEviction {
+    pub(crate) map: ElementAddressMap,
+    pub(crate) media_identity: Option<Uuid>,
     pub(crate) volume: Uuid,
     pub(crate) pool: Uuid,
     pub(crate) barcode: String,
@@ -200,11 +203,12 @@ pub(crate) struct RecallRequest {
 }
 
 pub(crate) struct RecallCandidate<'a> {
+    pub(crate) map: &'a ElementAddressMap,
     pub(crate) drive: &'a str,
     pub(crate) density: u16,
     pub(crate) source: u16,
     pub(crate) destination: u16,
-    pub(crate) loaded: Option<(&'a str, u16)>,
+    pub(crate) loaded: Option<(&'a str, u16, Option<Uuid>)>,
     pub(crate) mounted: &'a [&'a str],
     pub(crate) other_drives: &'a [String],
     pub(crate) allow_writer: bool,
@@ -403,6 +407,7 @@ pub(in crate::managed_catalog) async fn pending(
             if (!recall.rotates_for_write()
                 && eviction.writer_epoch.is_some() != eviction.other_writer.is_some())
                 || eviction.other_writer.as_ref() == Some(&plan.drive)
+                || eviction.media_identity.is_some_and(|id| id.is_nil())
                 || eviction.volume.is_nil()
                 || eviction.pool.is_nil()
                 || eviction.volume == recall.volume
@@ -668,6 +673,53 @@ async fn require_plan(
             return Err(CatalogError::OwnerFenced);
         }
     }
+    if let Some(old) = &plan.eviction {
+        use control::management::shared_ie::history::{HomeLocation, checked_home_address};
+        let assignment = ManagedCatalog::verified_assignment(tr, serial, &old.barcode).await?;
+        if !assignment.as_ref().is_some_and(|a| {
+            !a.blacklisted
+                && a.namespace == ns
+                && a.pool_id == old.pool
+                && a.volume_id == Some(old.volume)
+        }) {
+            return Err(CatalogError::OwnerFenced);
+        }
+        if let Err(error) = control::management::shared_ie::history::check_robot_identity(
+            tr,
+            serial,
+            &old.barcode,
+            old.media_identity,
+            false,
+        )
+        .await
+        {
+            return match error.domain() {
+                CatalogError::Invalid(_) | CatalogError::Incomplete => {
+                    Err(CatalogError::OwnerFenced)
+                }
+                _ => Err(error),
+            };
+        }
+        let logical = control::logical_libraries::pool_library_at(tr, ns, serial, old.pool).await?;
+        match checked_home_address(
+            tr,
+            ns,
+            serial,
+            &old.barcode,
+            logical,
+            HomeLocation::DriveSource {
+                map: &old.map,
+                address: old.home,
+            },
+            assignment.as_ref(),
+        )
+        .await
+        {
+            Ok(Some(home)) if home == old.home => {}
+            Ok(_) | Err(CatalogError::HomeConflict) => return Err(CatalogError::OwnerFenced),
+            Err(error) => return Err(error),
+        }
+    }
     if let Some(old) = plan.eviction.as_ref().filter(|_| expected != Phase::Idle) {
         let owner = DriveReadOwner {
             drive: plan.drive.clone(),
@@ -694,14 +746,6 @@ async fn require_plan(
             || placement.library_serial != serial
             || placement.pool_id != old.pool
             || placement.barcode != old.barcode
-        {
-            return Err(CatalogError::OwnerFenced);
-        }
-        let assignment = ManagedCatalog::verified_assignment(tr, serial, &old.barcode).await?;
-        if let Some(home) =
-            ManagedCatalog::native_device_home_at(tr, ns, serial, &old.barcode, assignment.as_ref())
-                .await?
-            && home != old.home
         {
             return Err(CatalogError::OwnerFenced);
         }
@@ -1000,7 +1044,7 @@ impl ManagedCatalog {
         };
         let eviction = match (record.phase, candidate.loaded) {
             (Phase::Idle, None) => None,
-            (Phase::Reading { volume }, Some((barcode, home))) => {
+            (Phase::Reading { volume }, Some((barcode, home, media_identity))) => {
                 let placement = control::verified_placement(&tr, volume)
                     .await?
                     .ok_or(CatalogError::Incomplete)?;
@@ -1043,6 +1087,8 @@ impl ManagedCatalog {
                     }
                 }
                 Some(RecallEviction {
+                    map: candidate.map.clone(),
+                    media_identity,
                     volume,
                     pool: placement.pool_id,
                     barcode: placement.barcode,

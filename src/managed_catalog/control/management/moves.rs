@@ -297,17 +297,159 @@ pub(in crate::managed_catalog::control) async fn home_at(
     }
     Ok(Some(execution.plan))
 }
-async fn drive_identity_rejection(
+
+struct MovePolicy {
+    assignment: Option<TapeAssignment>,
+    rejection: Option<(&'static str, CatalogError)>,
+}
+
+pub(super) fn home_hold(reason: &str) -> bool {
+    matches!(
+        reason,
+        "home_conflict" | "home_unverified" | "tape_blacklisted"
+    )
+}
+
+impl MovePolicy {
+    fn home_hold(&self) -> Option<&'static str> {
+        self.rejection
+            .as_ref()
+            .map(|(reason, _)| *reason)
+            .filter(|reason| home_hold(reason))
+    }
+
+    fn require_command(self, ns: Uuid, request: &ManagementRequest) -> Result<()> {
+        let assignment = self.require_assignment(ns, request)?;
+        if request.value()["change"]["destination"] == "ieslot"
+            && assignment.is_some_and(|a| a.online)
+        {
+            return Err(CatalogError::Invalid("已分池磁带出库前须先离线"));
+        }
+        Ok(())
+    }
+
+    fn require_assignment(
+        self,
+        ns: Uuid,
+        request: &ManagementRequest,
+    ) -> Result<Option<TapeAssignment>> {
+        let change = &request.value()["change"];
+        if let Some((_, error)) = self.rejection {
+            return Err(error);
+        }
+        match self.assignment {
+            None if change["pool"].is_null() => Ok(None),
+            Some(a)
+                if a.namespace == ns
+                    && change["pool"] == a.pool_id.to_string()
+                    && change["volume"]
+                        == a.volume_id
+                            .map(|id| json!(id.to_string()))
+                            .unwrap_or(Value::Null)
+                    && change["revision"] == a.revision =>
+            {
+                Ok(Some(a))
+            }
+            _ => Err(CatalogError::Invalid(
+                "磁带归属、卷或修订号已改变，保留原搬带请求核对",
+            )),
+        }
+    }
+}
+
+async fn drive_home_rejection(
     tr: &Transaction,
     serial: &str,
     request: &ManagementRequest,
+    plan: &MovePlan,
+    assignment: Option<&TapeAssignment>,
+    location: shared_ie::history::HomeLocation<'_>,
 ) -> Result<Option<(&'static str, CatalogError)>> {
-    if request.value()["change"]["destination"] == "homeslot"
+    use shared_ie::history::checked_home_address;
+    if assignment.is_some_and(|a| a.blacklisted) {
+        return Ok(Some((
+            "tape_blacklisted",
+            CatalogError::Invalid("黑名单卷不能从驱动器发起归槽"),
+        )));
+    }
+    match checked_home_address(
+        tr,
+        request.namespace(),
+        serial,
+        &plan.barcode,
+        request.logical_library(),
+        location,
+        assignment,
+    )
+    .await
+    {
+        Ok(Some(home)) if home == plan.destination.address => Ok(None),
+        Ok(None) => Ok(Some((
+            "home_unverified",
+            CatalogError::Invalid("归槽缺少原 home 预约证明"),
+        ))),
+        Ok(Some(_)) | Err(CatalogError::HomeConflict) => Ok(Some((
+            "home_conflict",
+            CatalogError::Invalid("归槽原 home 与当前记录冲突"),
+        ))),
+        Err(error) => Err(error),
+    }
+}
+
+async fn move_policy_at(
+    tr: &Transaction,
+    serial: &str,
+    request: &ManagementRequest,
+    plan: Option<&MovePlan>,
+) -> Result<MovePolicy> {
+    let change = &request.value()["change"];
+    let barcode = change["barcode"].as_str().expect("validated barcode");
+    let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
+    use shared_ie::history::HomeLocation;
+    // Gate acquisition, command guards and arrival use the same original
+    // identity and home, including disputes opened under another label.
+    let rejection = if change["destination"] == "homeslot"
         && let Some(binding) = shared_ie::drive_return_binding_at(tr, serial, request).await?
     {
-        return binding.identity_rejection(tr).await;
-    }
-    Ok(None)
+        match binding.identity_rejection(tr).await? {
+            Some(rejection) => Some(rejection),
+            None => {
+                drive_home_rejection(
+                    tr,
+                    serial,
+                    request,
+                    binding.plan(),
+                    assignment.as_ref(),
+                    HomeLocation::Drive {
+                        map: &binding.plan().map,
+                        expected: Some(binding.plan().destination.address),
+                    },
+                )
+                .await?
+            }
+        }
+    } else if let Some(plan) = plan.filter(|p| {
+        p.source.kind == MoveLocationKind::Drive && p.destination.kind == MoveLocationKind::Storage
+    }) {
+        drive_home_rejection(
+            tr,
+            serial,
+            request,
+            plan,
+            assignment.as_ref(),
+            HomeLocation::DriveSource {
+                map: &plan.map,
+                address: plan.destination.address,
+            },
+        )
+        .await?
+    } else {
+        None
+    };
+    Ok(MovePolicy {
+        assignment,
+        rejection,
+    })
 }
 
 async fn assignment_at(
@@ -316,31 +458,9 @@ async fn assignment_at(
     serial: &str,
     request: &ManagementRequest,
 ) -> Result<Option<TapeAssignment>> {
-    let change = &request.value()["change"];
-    let barcode = change["barcode"].as_str().expect("validated barcode");
-    // Preparation, command guards and the arrival commit must see the same
-    // original identity, including disputes opened under another label.
-    if let Some((_, error)) = drive_identity_rejection(tr, serial, request).await? {
-        return Err(error);
-    }
-    let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
-    match assignment {
-        None if change["pool"].is_null() => Ok(None),
-        Some(a)
-            if a.namespace == ns
-                && change["pool"] == a.pool_id.to_string()
-                && change["volume"]
-                    == a.volume_id
-                        .map(|id| json!(id.to_string()))
-                        .unwrap_or(Value::Null)
-                && change["revision"] == a.revision =>
-        {
-            Ok(Some(a))
-        }
-        _ => Err(CatalogError::Invalid(
-            "磁带归属、卷或修订号已改变，保留原搬带请求核对",
-        )),
-    }
+    move_policy_at(tr, serial, request, None)
+        .await?
+        .require_assignment(ns, request)
 }
 
 async fn require_command_assignment_at(
@@ -348,13 +468,11 @@ async fn require_command_assignment_at(
     ns: Uuid,
     serial: &str,
     request: &ManagementRequest,
+    plan: Option<&MovePlan>,
 ) -> Result<()> {
-    let assignment = assignment_at(tr, ns, serial, request).await?;
-    if request.value()["change"]["destination"] == "ieslot" && assignment.is_some_and(|a| a.online)
-    {
-        return Err(CatalogError::Invalid("已分池磁带出库前须先离线"));
-    }
-    Ok(())
+    move_policy_at(tr, serial, request, plan)
+        .await?
+        .require_command(ns, request)
 }
 
 pub(super) async fn require_tape_policy_change_at(
@@ -450,8 +568,7 @@ async fn fail_unissued_at(
     }
     task["result"] = json!({"error":detail,"effects":"not_started"});
     if task["execution"]["preflight_rejection"].is_string()
-        && let Some(reason @ ("identity_unverified" | "identity_revision_changed")) =
-            task["execution"]["error"].as_str()
+        && let Some(reason) = task["execution"]["error"].as_str()
     {
         task["result"]["reason"] = json!(reason);
     }
@@ -680,7 +797,7 @@ impl ManagedCatalog {
                             return Err(CatalogError::Invalid("管理请求代次已关闭"));
                         }
                         selected_pool::require_tape_available(&tr, ns, serial, barcode).await?;
-                        require_command_assignment_at(&tr, ns, serial, request).await?;
+                        require_command_assignment_at(&tr, ns, serial, request, None).await?;
                         logical_libraries::require_business_scope_at(
                             &tr,
                             ns,
@@ -872,7 +989,7 @@ impl ManagedCatalog {
         if execution.phase != MovePhase::Moving || execution.command != Some(command) {
             return Err(CatalogError::OwnerFenced);
         }
-        require_command_assignment_at(&tr, ns, serial, request).await?;
+        require_command_assignment_at(&tr, ns, serial, request, Some(&execution.plan)).await?;
         require_move_scope(&tr, ns, serial, request, &execution.plan).await?;
         if execution.plan.source.kind == MoveLocationKind::Drive {
             drive::require_unloaded_at(&tr, ns, serial, &execution).await?;
@@ -1031,7 +1148,14 @@ impl ManagedCatalog {
                         } else {
                             let eligibility = match execution.plan.require_allowed_command() {
                                 Ok(()) => {
-                                    require_command_assignment_at(&tr, ns, serial, request).await
+                                    require_command_assignment_at(
+                                        &tr,
+                                        ns,
+                                        serial,
+                                        request,
+                                        Some(&execution.plan),
+                                    )
+                                    .await
                                 }
                                 denied => denied,
                             };
@@ -1043,7 +1167,9 @@ impl ManagedCatalog {
                         };
                         // Pin the decision in the same transaction as the stop.
                         // A later identity review must not alter it during exit.
-                        let rejection = drive_identity_rejection(&tr, serial, request).await?;
+                        let rejection = move_policy_at(&tr, serial, request, Some(&execution.plan))
+                            .await?
+                            .rejection;
                         if execution.unload_check.is_some() || rejection.is_some() {
                             execution.stop_preflight(Some(detail));
                             execution.error = rejection.map(|(reason, _)| reason.to_owned());
@@ -1185,7 +1311,7 @@ impl ManagedCatalog {
                     return Err(CatalogError::PoolBusy);
                 }
                 plan.require_allowed_command()?;
-                require_command_assignment_at(&tr, ns, serial, request).await?;
+                require_command_assignment_at(&tr, ns, serial, request,Some(plan)).await?;
                 require_move_scope(&tr, ns, serial, request, plan).await?;
                 logical_libraries::require_plan_capacity(&tr, serial, request, &[&plan.source, &plan.destination], plan.home_address).await?;
                 native_device::require_library_available(&tr, ns, serial).await?;
@@ -1257,9 +1383,16 @@ impl ManagedCatalog {
                         if task["status"] != "running" || task["owner_epoch"] != owner {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        require_command_assignment_at(&tr, ns, serial, request).await?;
                         let mut execution =
                             MoveExecution::parse(task["execution"].clone(), request)?;
+                        require_command_assignment_at(
+                            &tr,
+                            ns,
+                            serial,
+                            request,
+                            Some(&execution.plan),
+                        )
+                        .await?;
                         execution.plan.require_allowed_command()?;
                         require_move_scope(&tr, ns, serial, request, &execution.plan).await?;
                         let valid = next == execution.phase
@@ -1432,7 +1565,7 @@ impl ManagedCatalog {
                             json!(now().max(task["created_at_millis"].as_u64().expect("time")));
                         task["result"] = json!({"error":detail,"effects":"not_started"});
                         if let Some((reason, _)) =
-                            drive_identity_rejection(&tr, serial, request).await?
+                            move_policy_at(&tr, serial, request, None).await?.rejection
                         {
                             task["result"]["reason"] = json!(reason);
                         }
@@ -1498,9 +1631,9 @@ impl ManagedCatalog {
                         if task["status"] != "running" || task["owner_epoch"] != owner {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        assignment_at(&tr, ns, serial, request).await?;
                         let mut execution =
                             MoveExecution::parse(task["execution"].clone(), request)?;
+                        move_policy_at(&tr,serial,request,Some(&execution.plan)).await?.require_assignment(ns,request)?;
                         if execution.plan.is_direct_drive_export() {
                             return Err(CatalogError::Invalid("旧版直出缺少原交接的连续性证明"));
                         }

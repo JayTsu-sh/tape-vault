@@ -1304,28 +1304,6 @@ pub(super) async fn current_drive_mount_at(
     )))
 }
 
-pub(super) async fn storage_medium_at(
-    tr: &Transaction,
-    ns: Uuid,
-    serial: &str,
-    address: u16,
-) -> Result<Option<(Uuid, crate::changer::element::ElementAddressMap)>> {
-    let Some((_, inventory)) = current_changer_inventory_at(tr, ns, serial).await? else {
-        return Ok(None);
-    };
-    let Some(sample) =
-        element_sample_at(tr, ns, serial, &inventory.observation.observed_at).await?
-    else {
-        return Ok(None);
-    };
-    Ok(sample
-        .storage_media
-        .get(&address)
-        .copied()
-        .filter(|id| !id.is_nil())
-        .map(|id| (id, sample.map)))
-}
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum SourceEvidence {
     Missing,
@@ -1441,7 +1419,12 @@ pub(super) async fn current_move_source_at(
     barcode: &str,
     robot_only: bool,
     from_ie: bool,
-) -> Result<Option<StoragePlacementProof>> {
+) -> Result<
+    Option<(
+        StoragePlacementProof,
+        Option<crate::changer::element::ElementAddressMap>,
+    )>,
+> {
     let Some((claim, inventory)) = current_changer_inventory_at(tr, ns, serial).await? else {
         return Ok(None);
     };
@@ -1456,31 +1439,34 @@ pub(super) async fn current_move_source_at(
     let address = volume.address;
     let generation =
         placement_generation_at(tr, ns, serial, address, &observed.observed_at).await?;
-    let (robot_map, identity) = if robot_only {
-        let Some(sample) = element_sample_at(tr, ns, serial, &observed.observed_at).await? else {
-            return Ok(None);
-        };
-        let media = if from_ie {
-            sample.ie_media
-        } else {
-            sample.storage_media
-        };
-        (Some(sample.map), media.get(&address).copied())
-    } else if generation.is_some() && !from_ie {
-        let identity = element_sample_at(tr, ns, serial, &observed.observed_at)
-            .await?
-            .and_then(|sample| sample.storage_media.get(&address).copied());
-        (None, identity)
-    } else {
+    if !robot_only && (generation.is_none() || from_ie) {
         return Ok(None);
-    };
-    Ok(Some(StoragePlacementProof {
-        claim,
-        address,
-        generation,
-        robot_map,
-        identity,
-    }))
+    }
+    let sample = element_sample_at(tr, ns, serial, &observed.observed_at).await?;
+    if robot_only && sample.is_none() {
+        return Ok(None);
+    }
+    let identity = sample.as_ref().and_then(|sample| {
+        let media = if from_ie {
+            &sample.ie_media
+        } else {
+            &sample.storage_media
+        };
+        media.get(&address).copied()
+    });
+    // Only robot layouts persist geometry in the proof. Controlled home
+    // checks still need the same observation's map even when UUID is absent.
+    let map = sample.map(|s| s.map);
+    Ok(Some((
+        StoragePlacementProof {
+            claim,
+            address,
+            generation,
+            robot_map: if robot_only { map.clone() } else { None },
+            identity,
+        },
+        map,
+    )))
 }
 
 impl ManagedCatalog {
@@ -1575,7 +1561,9 @@ impl ManagedCatalog {
         validate_barcode(barcode)?;
         let tr = self.db.create_trx()?;
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
-        current_move_source_at(&tr, ns, serial, barcode, false, false).await
+        current_move_source_at(&tr, ns, serial, barcode, false, false)
+            .await
+            .map(|entry| entry.map(|(proof, _)| proof))
     }
 
     /// Persist one complete observation from a current, externally guarded owner.

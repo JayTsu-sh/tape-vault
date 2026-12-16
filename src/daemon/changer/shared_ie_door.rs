@@ -788,8 +788,32 @@ async fn station_scenario(fault: Scenario) {
                 .stored_conflict_fixture(&serial, stored_native)
                 .await;
             if stored_native {
+                let storage_identity = async |visible: bool| {
+                    sim.hide_identity(
+                        (!visible).then_some((crate::scsi::sim::STORAGE_START + 1, false)),
+                    );
+                    let sample = crate::daemon::executor::management::capture_changer(
+                        &sim.changer_as(u32::from(claim.node)),
+                        &serial,
+                        &worker.drives,
+                        claim.node,
+                        claim.round,
+                    )
+                    .unwrap();
+                    catalog
+                        .record_changer_inventory_sample(
+                            &serial,
+                            route,
+                            claim,
+                            &sample.observation,
+                            sample.element_placements.as_ref().map(|p| &p.slots),
+                        )
+                        .await
+                        .unwrap();
+                };
                 for (reverse, foreign, reason, late, forward) in [
                     (Some("NEXT01L8"), true, "home_conflict", false, true),
+                    (Some("NEXT01L8"), false, "home_unverified", false, true),
                     (Some("OTHER1L8"), false, "home_conflict", false, true),
                     (None, false, "home_unverified", false, true),
                     (None, true, "home_conflict", false, true),
@@ -805,6 +829,13 @@ async fn station_scenario(fault: Scenario) {
                         catalog
                             .stored_evidence_fixture(&serial, reverse, foreign, forward)
                             .await;
+                    }
+                    let hide_uuid = !robot_only && !late && forward && reverse == Some("NEXT01L8");
+                    if robot_only && !late && reverse == Some("NEXT01L8") && !foreign {
+                        continue;
+                    }
+                    if hide_uuid {
+                        storage_identity(false).await;
                     }
                     let request = PrepareMoveBatch {
                         management_domain: domain,
@@ -848,6 +879,9 @@ async fn station_scenario(fault: Scenario) {
                         .unwrap();
                     assert_eq!(submitted["items"][0]["state"], "rejected", "{submitted}");
                     assert_eq!(submitted["items"][0]["reason"], reason, "{submitted}");
+                    if hide_uuid {
+                        storage_identity(true).await;
+                    }
                 }
                 catalog.stored_conflict_fixture(&serial, true).await;
                 catalog

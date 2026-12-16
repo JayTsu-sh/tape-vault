@@ -7,7 +7,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use crate::changer::commands::MediumChanger;
-use crate::changer::element::{ElementStatus, ElementType};
+use crate::changer::element::{ElementAddressMap, ElementStatus, ElementType};
 use crate::error::Result;
 use crate::managed_catalog::{
     CatalogError, ChangerRescanSample, DeviceClaim, DriveRecall, ManagementRequest,
@@ -688,12 +688,23 @@ impl Worker {
             None
         };
         let mut robot = MediumChanger::new(&active.device);
-        robot.load_address_map()?;
+        let map = robot.load_address_map()?.clone();
         let inventory = robot.read_all_status()?;
         reservation::verify_holder_without_ua_retry(&active.device, active.claim.reservation())?;
+        if recall
+            .phase
+            .plan()
+            .and_then(|p| p.eviction.as_ref())
+            .is_some_and(|old| old.map != map)
+        {
+            return Err(unavailable("召回让驱地址图已变化，保留原计划核对"));
+        }
         match &recall.phase {
             RecallPhase::Waiting => {
-                if let Some(plan) = self.select(&recall, &inventory).await? {
+                if let Some(plan) = self
+                    .select(&recall, &active.device, &map, &inventory)
+                    .await?
+                {
                     log::debug!("召回 {} 提议驱动器 {}", recall.id, plan.drive);
                     control
                         .catalog
@@ -708,7 +719,9 @@ impl Worker {
                         .map_err(catalog)?;
                 }
             }
-            RecallPhase::Unthreaded { plan } if matches_eviction(&inventory, plan, false) => {
+            RecallPhase::Unthreaded { plan }
+                if matches_eviction(&active.device, &inventory, plan, false) =>
+            {
                 let phase = RecallPhase::Returning {
                     plan: plan.clone(),
                     changer: active.claim,
@@ -731,7 +744,9 @@ impl Worker {
                     robot.move_medium_once(plan.destination, old.home)?;
                 }
             }
-            RecallPhase::Returning { plan, .. } if matches_eviction(&inventory, plan, true) => {
+            RecallPhase::Returning { plan, .. }
+                if matches_eviction(&active.device, &inventory, plan, true) =>
+            {
                 let next = if plan.eviction_only {
                     RecallPhase::Waiting
                 } else {
@@ -750,7 +765,7 @@ impl Worker {
                     .map_err(catalog)?;
             }
             RecallPhase::Accepted { plan }
-                if matches_inventory(&inventory, &recall, plan, false) =>
+                if matches_inventory(&active.device, &inventory, &recall.barcode, plan, false) =>
             {
                 let phase = RecallPhase::Moving {
                     plan: plan.clone(),
@@ -774,7 +789,7 @@ impl Worker {
                 }
             }
             RecallPhase::Moving { plan, changer }
-                if matches_inventory(&inventory, &recall, plan, true) =>
+                if matches_inventory(&active.device, &inventory, &recall.barcode, plan, true) =>
             {
                 control
                     .catalog
@@ -799,6 +814,8 @@ impl Worker {
     async fn select(
         &self,
         recall: &DriveRecall,
+        device: &dyn ScsiTransport,
+        map: &ElementAddressMap,
         inventory: &[ElementStatus],
     ) -> Result<Option<RecallPlan>> {
         let Some(density) = super::scheduling::barcode_density(&recall.barcode).map(recall_density)
@@ -864,7 +881,7 @@ impl Worker {
                     else {
                         continue;
                     };
-                    Some((barcode, home))
+                    Some((barcode, home, device.element_media_identity(row.address)))
                 } else if accessible(row) {
                     None
                 } else {
@@ -878,6 +895,7 @@ impl Worker {
                         self.control.route,
                         recall,
                         RecallCandidate {
+                            map,
                             drive,
                             density,
                             source: source.address,
@@ -1134,11 +1152,17 @@ fn unique_drive<'a>(inventory: &'a [ElementStatus], serial: &str) -> Option<&'a 
 }
 
 fn matches_inventory(
+    device: &dyn ScsiTransport,
     inventory: &[ElementStatus],
-    recall: &DriveRecall,
+    barcode: &str,
     plan: &RecallPlan,
     moved: bool,
 ) -> bool {
+    // Accepted can outlive the changer that confirmed the eviction.
+    // Verify both cartridges in this snapshot before the second MOVE.
+    if !moved && plan.eviction.is_some() && !matches_eviction(device, inventory, plan, true) {
+        return false;
+    }
     let source = inventory
         .iter()
         .find(|row| row.address == plan.source && row.element_type == ElementType::Storage);
@@ -1153,10 +1177,15 @@ fn matches_inventory(
                 && r.full == moved
                 && (!moved || r.source_address.is_none_or(|home| home == plan.source))
         })
-        && unique_cartridge(inventory, &recall.barcode).is_some_and(|r| r.address == loaded_address)
+        && unique_cartridge(inventory, barcode).is_some_and(|r| r.address == loaded_address)
 }
 
-fn matches_eviction(inventory: &[ElementStatus], plan: &RecallPlan, returned: bool) -> bool {
+fn matches_eviction(
+    device: &dyn ScsiTransport,
+    inventory: &[ElementStatus],
+    plan: &RecallPlan,
+    returned: bool,
+) -> bool {
     let Some(old) = &plan.eviction else {
         return false;
     };
@@ -1166,6 +1195,68 @@ fn matches_eviction(inventory: &[ElementStatus], plan: &RecallPlan, returned: bo
     let drive = unique_drive(inventory, &plan.drive).filter(|row| row.address == plan.destination);
     let loaded_address = if returned { old.home } else { plan.destination };
     home.is_some_and(|r| accessible(r) && r.full == returned)
-        && drive.is_some_and(|r| accessible(r) && r.full != returned)
+        && drive.is_some_and(|r| {
+            accessible(r)
+                && r.full != returned
+                && (returned || r.source_address.is_none_or(|address| address == old.home))
+        })
         && unique_cartridge(inventory, &old.barcode).is_some_and(|r| r.address == loaded_address)
+        && old
+            .media_identity
+            .is_none_or(|id| device.element_media_identity(loaded_address) == Some(id))
+}
+
+#[test]
+fn accepted_recall_rechecks_the_evicted_cartridge_before_loading() {
+    use crate::scsi::sim::{SimCartridge, SimLibrary};
+    let sim = SimLibrary::new(1, 4, 1);
+    sim.insert_cartridge(SimCartridge::blank("T001L8", 1 << 20), 0)
+        .unwrap();
+    sim.insert_cartridge(SimCartridge::blank("T002L8", 1 << 20), 2)
+        .unwrap();
+    let device = sim.changer_as(2);
+    let mut robot = MediumChanger::new(&device);
+    let map = robot.load_address_map().unwrap().clone();
+    let plan: RecallPlan = serde_json::from_value(serde_json::json!({
+        "drive":"SIMDRV0000","claim":{"node":1,"round":1},"density":1,
+        "source":map.storage_start+2,"destination":map.dt_start,
+        "eviction":{"volume":uuid::Uuid::new_v4(),"pool":uuid::Uuid::new_v4(),
+        "barcode":"T001L8","home":map.storage_start,"map":map,"media_identity":device.element_media_identity(map.storage_start)}
+    }))
+    .unwrap();
+    let eligible = || {
+        matches_inventory(
+            &device,
+            &robot.read_all_status().unwrap(),
+            "T002L8",
+            &plan,
+            false,
+        )
+    };
+    assert!(eligible());
+    let original = sim.cartridge("T001L8").unwrap();
+    sim.remove_test_storage(0, "T001L8");
+    assert!(!eligible());
+    sim.insert_cartridge(SimCartridge::blank("T003L8", 1 << 20), 0)
+        .unwrap();
+    assert!(!eligible());
+    sim.remove_test_storage(0, "T003L8");
+    sim.insert_cartridge(SimCartridge::blank("T001L8", 1 << 20), 0)
+        .unwrap();
+    assert!(!eligible(), "同码替换不能作为原卷到位证据");
+    sim.remove_test_storage(0, "T001L8");
+    sim.insert_cartridge(original, 0).unwrap();
+    assert!(eligible());
+
+    sim.load_into_drive("T001L8", 0).unwrap();
+    crate::tape::commands::TapeDrive::new(&sim.drive(0))
+        .unload()
+        .unwrap();
+    for (address, allowed) in [(map.storage_start, true), (map.storage_start + 1, false)] {
+        sim.set_drive_source_address(0, Some(address));
+        assert_eq!(
+            matches_eviction(&device, &robot.read_all_status().unwrap(), &plan, false),
+            allowed
+        );
+    }
 }

@@ -2951,6 +2951,13 @@ mod tests {
         };
         let tr = catalog.db.create_trx().unwrap();
         load::require_plan_scope(&tr, &intake, &plan).await.unwrap();
+        let missing = catalog.db.create_trx().unwrap();
+        management::shared_ie::history::remove_home_reservation_fixture(&missing, &serial, 1001);
+        assert!(matches!(
+            load::require_plan_scope(&missing, &intake, &plan).await,
+            Err(CatalogError::PoolBusy)
+        ));
+        drop(missing);
         plan.eviction.as_mut().unwrap().home = 1003;
         assert!(matches!(
             load::require_plan_scope(&tr, &intake, &plan).await,

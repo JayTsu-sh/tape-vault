@@ -14,6 +14,23 @@ pub(crate) enum UnloadAdmission {
     AcknowledgePreflightExit,
 }
 
+impl UnloadAdmission {
+    fn matches_unissued(self, execution: &MoveExecution, command: Uuid) -> bool {
+        match (execution.phase, self) {
+            (MovePhase::Prepared, Self::Nominate) => execution
+                .unload_check_command()
+                .is_none_or(|id| id == command),
+            (MovePhase::Prepared, Self::Checked(_)) => {
+                execution.unload_check_command() == Some(command)
+            }
+            (MovePhase::Unloading, Self::RequestDispatch | Self::Dispatch) => {
+                execution.unissued_unload_command() == Some(command)
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum UnloadHold {
     IdentityUnverified,
@@ -48,6 +65,7 @@ pub(crate) struct DriveUnloadWork {
     pub(crate) nominated: Option<Uuid>,
     pub(crate) verified: bool,
     pub(crate) stop_preflight: bool,
+    pub(crate) waiting_for_home: bool,
     pub(crate) refused: bool,
 }
 
@@ -294,6 +312,15 @@ impl ManagedCatalog {
             _ => return Err(CatalogError::OwnerFenced),
         };
         let drive_return = shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
+        // While the same worker still owns the unsent command, poll only the
+        // persisted prerequisites. A successor must still reconcile the intent.
+        let waiting_for_home = execution.error.as_deref().is_some_and(home_hold)
+            && execution.unload_check.is_none()
+            && execution.unissued_unload_command().is_some()
+            && move_policy_at(&tr, serial, &request, Some(&execution.plan))
+                .await?
+                .home_hold()
+                .is_some();
         let version = tr.get_read_version().await?;
         Ok(Some(DriveUnloadWork {
             request,
@@ -307,6 +334,7 @@ impl ManagedCatalog {
                 .and_then(|check| check.current_owner(version))
                 .is_some(),
             stop_preflight: execution.stopping_preflight(),
+            waiting_for_home,
             refused: execution.unload_refused(),
             unissued: execution.unissued_unload_command(),
             rejected: execution
@@ -368,7 +396,29 @@ impl ManagedCatalog {
                                 return Ok(false);
                             }
                         }
-                        require_command_assignment_at(&tr, ns, serial, &request).await?;
+                        let policy =
+                            move_policy_at(&tr, serial, &request, Some(&execution.plan)).await?;
+                        if let Some(reason) = policy.home_hold() {
+                            // Revoke only an unconsumed grant. Never replace a
+                            // refusal, a stop or another command's nomination.
+                            if !execution.stopping_preflight()
+                                && !execution.unload_refused()
+                                && admission.matches_unissued(&execution, command)
+                                && execution.error.as_deref() != Some(reason)
+                            {
+                                current(&tr, &owner_key(ns, serial, drive))
+                                    .await?
+                                    .filter(|record| record.claim == claim)
+                                    .ok_or(CatalogError::OwnerFenced)?;
+                                execution.unload_check = execution
+                                    .unload_check_command()
+                                    .map(plan::UnloadCheck::pending);
+                                execution.error = Some(reason.into());
+                                save(&tr, &request, &mut task, &execution).await?;
+                            }
+                            return Ok(false);
+                        }
+                        policy.require_command(ns, &request)?;
                         require_move_scope(&tr, ns, serial, &request, &execution.plan).await?;
                         // Retrying nomination after an unknown commit must never consume
                         // a confirmation without the separate label and writer checks.
@@ -851,6 +901,13 @@ impl ManagedCatalog {
                         {
                             return Ok(false);
                         }
+                        let reason = if reason.is_none() && observed_command.is_some() {
+                            move_policy_at(&tr, serial, request, Some(&execution.plan))
+                                .await?
+                                .home_hold()
+                        } else {
+                            reason
+                        };
                         if let Some(check) = &mut execution.unload_check {
                             check.verified_by = (reason.is_none()
                                 && Some((execution.phase, check.command)) == observed_command

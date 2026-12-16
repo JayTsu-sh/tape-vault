@@ -579,7 +579,7 @@ async fn resolve_move_source(
     // this cartridge lacks the stronger evidence required for motion.
     let home = if let Some((_, home)) = returning {
         home
-    } else if let Some(proof) = &placement {
+    } else if let Some((proof, _)) = &placement {
         proof.address
     } else if let Some(Some((2, address))) =
         current_barcode_location_at(tr, ns, serial, barcode).await?
@@ -632,7 +632,7 @@ async fn resolve_move_source(
             assignment.as_ref().map(|a| a.pool_id),
         )
     };
-    let Some(placement) = placement else {
+    let Some((placement, current_map)) = placement else {
         return Ok(Some(reject("source_unverified")));
     };
     if requested
@@ -647,17 +647,22 @@ async fn resolve_move_source(
     let Some(layout) = layout else {
         return Ok(Some(reject("no_authorized_shared_slot")));
     };
-    if (robot_only || placement.identity.is_some())
-        && let Err(error) =
-            history::check_robot_identity(tr, serial, barcode, placement.identity, false).await
-    {
-        return match error.domain() {
-            CatalogError::Incomplete | CatalogError::Invalid(_) => {
-                Ok(Some(reject("identity_unverified")))
+    let identity_revision = if robot_only || placement.identity.is_some() {
+        match history::check_robot_identity(tr, serial, barcode, placement.identity, false).await {
+            Ok(revision) => revision,
+            Err(error)
+                if matches!(
+                    error.domain(),
+                    CatalogError::Incomplete | CatalogError::Invalid(_)
+                ) =>
+            {
+                return Ok(Some(reject("identity_unverified")));
             }
-            _ => Err(error),
-        };
-    }
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
     let mut home_identity = None;
     if let Some(record) = &original {
         let plan = &record.binding.plan;
@@ -683,27 +688,6 @@ async fn resolve_move_source(
             Err(err) => return Err(err),
         }
     } else if requested.location == "homeslot" {
-        let current_map = if robot_only {
-            let Some(map) = placement.robot_map.as_ref() else {
-                return Ok(Some(reject("home_unverified")));
-            };
-            map.clone()
-        } else {
-            let Some((identity, current_map)) =
-                library_observations::storage_medium_at(tr, ns, serial, placement.address).await?
-            else {
-                return Ok(Some(reject("home_unverified")));
-            };
-            match history::check_identity(tr, serial, barcode, identity, false).await {
-                Ok(revision) => home_identity = Some((identity, revision)),
-                Err(e) if matches!(e.domain(), CatalogError::Invalid(_)) => {
-                    return Ok(Some(reject("home_unverified")));
-                }
-                Err(e) => return Err(e),
-            }
-
-            current_map
-        };
         match history::checked_home_address(
             tr,
             ns,
@@ -711,7 +695,7 @@ async fn resolve_move_source(
             barcode,
             logical,
             history::HomeLocation::Storage {
-                map: &current_map,
+                map: current_map.as_ref(),
                 address: placement.address,
                 robot_only,
             },
@@ -725,6 +709,12 @@ async fn resolve_move_source(
                 return Ok(Some(reject("home_conflict")));
             }
             Err(error) => return Err(error),
+        }
+        if !robot_only {
+            let Some(identity) = placement.identity.filter(|id| !id.is_nil()) else {
+                return Ok(Some(reject("home_unverified")));
+            };
+            home_identity = Some((identity, identity_revision));
         }
     }
     Ok(Some(ResolvedSource {
@@ -1125,8 +1115,14 @@ struct AcceptedBatch {
 }
 
 #[test]
-fn queued_drive_failure_preserves_identity_reason() {
-    for reason in ["identity_unverified", "identity_revision_changed"] {
+fn queued_drive_failure_preserves_rejection_reason() {
+    for reason in [
+        "identity_unverified",
+        "identity_revision_changed",
+        "home_unverified",
+        "home_conflict",
+        "tape_blacklisted",
+    ] {
         let task = json!({"status":"failed","result":{"effects":"not_started","reason":reason}});
         let mut row = json!({});
         project_drive_return(&mut row, &task);
@@ -1170,9 +1166,10 @@ fn project_drive_return(item: &mut Value, task: &Value) {
         Some("failed") => {
             item["reason"] = if task["execution"]["cancel_requested"] == true {
                 json!("original_drive_mount_ended")
-            } else if let Some(reason @ ("identity_unverified" | "identity_revision_changed")) =
-                task["result"]["reason"].as_str()
-            {
+            } else if let Some(reason) = task["result"]["reason"].as_str().filter(|reason| {
+                matches!(*reason, "identity_unverified" | "identity_revision_changed")
+                    || moves::home_hold(reason)
+            }) {
                 json!(reason)
             } else {
                 json!("drive_return_refused")
@@ -1200,13 +1197,16 @@ fn project_drive_return(item: &mut Value, task: &Value) {
         }
         Some("running")
             if (task["execution"]["phase"] == "prepared"
-                || task["execution"]["unload_check"].is_object())
-                && matches!(
-                    task["execution"]["error"].as_str(),
-                    Some(
-                        "source_unavailable" | "storage_unavailable" | "authorization_unavailable"
-                    )
-                ) =>
+                || task["execution"]["unload"]["unissued"] == true)
+                && task["execution"]["error"]
+                    .as_str()
+                    .is_some_and(|reason| moves::home_hold(reason)
+                        || matches!(
+                            reason,
+                            "source_unavailable"
+                                | "storage_unavailable"
+                                | "authorization_unavailable"
+                        )) =>
         {
             item["reason"] = task["execution"]["error"].clone();
             BatchItemState::Dispatching

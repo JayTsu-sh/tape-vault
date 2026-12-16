@@ -74,7 +74,9 @@ impl Worker {
             active.move_command = None;
             return Ok(true);
         }
-        if work.nominated == Some(command) && !work.verified {
+        if (work.nominated == Some(command) && !work.verified)
+            || (owns_prepared_intent && work.waiting_for_home)
+        {
             return Ok(true);
         }
         let _activity = permit.begin_device_activity(claim.round)?;

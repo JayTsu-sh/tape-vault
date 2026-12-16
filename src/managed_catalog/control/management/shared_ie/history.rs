@@ -63,6 +63,31 @@ impl ManagedCatalog {
         map
     }
 
+    pub(crate) async fn drive_home_fault_fixture(&self, serial: &str, fault: Option<&str>) {
+        let tr = self.db.create_trx().unwrap();
+        let barcode = "T001L8";
+        let saved = read::<MediaHistory>(&tr, &barcode_key(serial, barcode))
+            .await
+            .unwrap()
+            .unwrap();
+        let key = home_key(serial, saved.home);
+        if fault == Some("home_unverified") {
+            tr.clear(&key);
+        } else {
+            write(&tr, &key, &barcode).unwrap();
+        }
+        let native = native_device::home_key(saved.namespace, serial, barcode);
+        if fault == Some("home_conflict") {
+            let home = json!({"version":1,"namespace":saved.namespace,"library":serial,"barcode":barcode,
+                "pool":Uuid::new_v4(),"volume":Uuid::new_v4(),"home":saved.home,
+                "epoch":1,"operation":Uuid::new_v4(),"fingerprint":"0".repeat(64)});
+            write(&tr, &native, &home).unwrap();
+        } else {
+            tr.clear(&native);
+        }
+        tr.commit().await.unwrap();
+    }
+
     pub(crate) async fn unbound_mount_fixture(&self, serial: &str, label: &str, id: Uuid) {
         let tr = self.db.create_trx().unwrap();
         check_identity(&tr, serial, label, id, false).await.unwrap();
@@ -131,7 +156,7 @@ pub(super) async fn check_identity(
     Ok(revision)
 }
 
-pub(super) async fn check_robot_identity(
+pub(in crate::managed_catalog) async fn check_robot_identity(
     tr: &Transaction,
     serial: &str,
     barcode: &str,
@@ -239,6 +264,15 @@ impl ManagedCatalog {
         write(&tr, &key, &history).unwrap();
         tr.commit().await.unwrap();
     }
+}
+
+#[cfg(test)]
+pub(in crate::managed_catalog::control) fn remove_home_reservation_fixture(
+    tr: &Transaction,
+    serial: &str,
+    address: u16,
+) {
+    tr.clear(&home_key(serial, address));
 }
 
 fn home_key(serial: &str, address: u16) -> Vec<u8> {
@@ -667,7 +701,10 @@ pub(in crate::managed_catalog::control) async fn mounted_home(
         serial,
         barcode,
         logical,
-        HomeLocation::Drive(map),
+        HomeLocation::Drive {
+            map,
+            expected: None,
+        },
         assignment,
     )
     .await
@@ -677,16 +714,25 @@ pub(in crate::managed_catalog::control) async fn mounted_home(
     }
 }
 
-pub(super) enum HomeLocation<'a> {
-    Drive(&'a ElementAddressMap),
-    Storage {
+pub(in crate::managed_catalog) enum HomeLocation<'a> {
+    // A plain MOVE or automatic recall may have a verified SVALID source
+    // even before the library has recorded any home for this barcode.
+    DriveSource {
         map: &'a ElementAddressMap,
+        address: u16,
+    },
+    Drive {
+        map: &'a ElementAddressMap,
+        expected: Option<u16>,
+    },
+    Storage {
+        map: Option<&'a ElementAddressMap>,
         address: u16,
         robot_only: bool,
     },
 }
 
-pub(super) async fn checked_home_address(
+pub(in crate::managed_catalog) async fn checked_home_address(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
@@ -695,22 +741,30 @@ pub(super) async fn checked_home_address(
     location: HomeLocation<'_>,
     assignment: Option<&crate::managed_catalog::control::TapeAssignment>,
 ) -> Result<Option<u16>> {
-    let (map, observed, require_shared) = match location {
-        HomeLocation::Drive(map) => (map, None, false),
+    let shared = stored_home_record(tr, ns, serial, barcode, logical).await?;
+    let original = moves::home_at(tr, ns, serial, barcode).await?;
+    let (observed_map, observed, require_shared, source) = match location {
+        HomeLocation::Drive { map, expected } => (Some(map), expected, false, None),
         HomeLocation::Storage {
             map,
             address,
             robot_only,
-        } => (map, Some(address), robot_only),
+        } => (map, Some(address), robot_only, None),
+        HomeLocation::DriveSource { map, address } => {
+            (Some(map), Some(address), false, Some(address))
+        }
     };
-    let shared = stored_home_record(tr, ns, serial, barcode, logical).await?;
-    let original = moves::home_at(tr, ns, serial, barcode).await?;
+    let map = observed_map
+        .or_else(|| shared.as_ref().map(|(_, map)| map))
+        .or_else(|| original.as_ref().map(|plan| &plan.map));
     let native = checked_native_home(tr, ns, serial, barcode, assignment).await?;
     let Some(home) = shared
         .as_ref()
         .map(|(address, _)| *address)
         .or_else(|| original.as_ref().and_then(|p| p.home_address))
         .or(native)
+        // The observed source cannot override a recorded claim.
+        .or(source)
     else {
         if let Some(address) = observed {
             reverse_home_matches(tr, serial, address, barcode).await?;
@@ -718,21 +772,25 @@ pub(super) async fn checked_home_address(
         return Ok(None);
     };
     if observed.is_some_and(|address| address != home)
-        || shared.as_ref().is_some_and(|(_, saved)| saved != map)
+        || shared.as_ref().is_some_and(|(_, saved)| Some(saved) != map)
         || original
             .as_ref()
-            .is_some_and(|p| p.home_address != Some(home) || &p.map != map)
+            .is_some_and(|p| p.home_address != Some(home) || Some(&p.map) != map)
         || native.is_some_and(|address| address != home)
-        || home
-            .checked_sub(map.storage_start)
-            .is_none_or(|slot| slot >= map.storage_count)
+        || map.is_some_and(|map| {
+            home.checked_sub(map.storage_start)
+                .is_none_or(|slot| slot >= map.storage_count)
+        })
     {
         return Err(CatalogError::HomeConflict);
     }
     // Only classify missing evidence after checking every recorded claim.
     // Another source cannot replace a missing reverse reservation.
     let reserved = reverse_home_matches(tr, serial, home, barcode).await?;
-    if (shared.is_some() && !reserved) || (require_shared && shared.is_none()) {
+    if observed_map.is_none()
+        || (shared.is_some() && !reserved)
+        || (require_shared && shared.is_none())
+    {
         return Ok(None);
     }
     Ok(Some(home))
