@@ -224,6 +224,39 @@ pub fn discover(value: Value, output: ListOutput) -> Result<(), Box<dyn std::err
     Ok(())
 }
 
+pub fn onboard_receipt(
+    value: Value,
+    compact_json: bool,
+    pretty_json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if json(&value, compact_json, pretty_json) {
+        return Ok(());
+    }
+    let phase = match value["phase"].as_str() {
+        Some("onboarding") => "onboarding (纳管中，等待带库初始化与首次库存同步)".to_owned(),
+        Some("blocked") => "blocked (已阻塞，修复原因后可使用原请求文件重试)".to_owned(),
+        Some("online") => "online (已上线)".to_owned(),
+        _ => text(&value["phase"]),
+    };
+    let mut rows = vec![
+        ["Operation".into(), text(&value["operation"])],
+        ["Changer serial".into(), text(&value["changer_serial"])],
+        ["Name".into(), text(&value["name"])],
+        ["Namespace".into(), text(&value["namespace"])],
+        ["Phase".into(), phase],
+        ["FC target port".into(), text(&value["changer_target_port"])],
+        ["Drives".into(), join_strings(&value["drive_serials"])],
+    ];
+    if value.get("reason").is_some_and(|v| !v.is_null())
+        || value["phase"].as_str() == Some("blocked")
+    {
+        rows.push(["Reason".into(), text(&value["reason"])]);
+    }
+    rows.push(["Updated at".into(), text(&value["updated_at_millis"])]);
+    print!("{}", super::table::render(["", ""], &rows, &[], false));
+    Ok(())
+}
+
 pub fn show(value: Value, output: ShowOutput) -> Result<(), Box<dyn std::error::Error>> {
     let payload = value.get("tape").unwrap_or(&value);
     let value = if let Some(attribute) = output.attribute {

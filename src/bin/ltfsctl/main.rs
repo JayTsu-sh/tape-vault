@@ -306,6 +306,10 @@ enum LibraryCmd {
         #[command(flatten)]
         output: inventory::ListOutput,
     },
+    /// 在线纳管一台已发现的物理带库；提交前持久化请求文件，支持 --request 幂等重试
+    Onboard(LibraryOnboardArgs),
+    /// 查询物理带库在线纳管进度、阻塞原因与终态回执
+    OnboardStatus(LibraryOnboardStatusArgs),
     /// 查询一台带库；单库可省略，多库须指定此参数或 --library
     Show {
         serial: Option<String>,
@@ -325,6 +329,38 @@ enum LibraryCmd {
     },
     /// 按原操作 ID 查询带库交还或加载状态
     HandoffStatus(LibraryHandoffArgs),
+}
+
+#[derive(clap::Args)]
+struct LibraryOnboardArgs {
+    /// 机械手序列号；恢复/重试原请求时省略并仅传 --request
+    changer_serial: Option<String>,
+    /// 带库显示名称（可选）
+    #[arg(long)]
+    name: Option<String>,
+    /// 多路径换带器的唯一 FC 目标端口 WWPN（可选）
+    #[arg(long)]
+    changer_target_port: Option<String>,
+    /// 本地请求文件路径；提交前落盘，断网或结果未定时仅传此参数幂等重试
+    #[arg(long)]
+    request: Option<std::path::PathBuf>,
+    #[arg(long, conflicts_with = "jsonpp")]
+    json: bool,
+    #[arg(long)]
+    jsonpp: bool,
+}
+
+#[derive(clap::Args)]
+struct LibraryOnboardStatusArgs {
+    /// 纳管操作 UUID；与 --request 二选一
+    operation: Option<uuid::Uuid>,
+    /// 原纳管请求文件路径；与 operation UUID 二选一
+    #[arg(long)]
+    request: Option<std::path::PathBuf>,
+    #[arg(long, conflicts_with = "jsonpp")]
+    json: bool,
+    #[arg(long)]
+    jsonpp: bool,
 }
 
 #[derive(clap::Args)]
@@ -909,6 +945,72 @@ fn main() {
             Cmd::Library {
                 cmd: LibraryCmd::Discover { output },
             } => inventory::discover(c.discover_libraries()?, output)?,
+            Cmd::Library {
+                cmd: LibraryCmd::Onboard(cmd),
+            } => {
+                use tape_rs::client::fdb::{FdbClient, PreparedLibraryOnboard};
+                let prepared = if let Some(serial) = cmd.changer_serial {
+                    let req =
+                        PreparedLibraryOnboard::new(serial, cmd.name, cmd.changer_target_port)?;
+                    let path = pool::request_path(cmd.request)?;
+                    req.save_new(&path)?;
+                    eprintln!(
+                        "纳管请求已保存至 {} (operation={})；若断网或结果未定，请使用 --request {} 重试或查询状态",
+                        path.display(),
+                        req.operation(),
+                        path.display()
+                    );
+                    req
+                } else {
+                    if cmd.name.is_some() || cmd.changer_target_port.is_some() {
+                        return Err(
+                            "恢复/重试纳管请求时不得指定 --name 或 --changer-target-port 覆盖原参数"
+                                .into(),
+                        );
+                    }
+                    let path = cmd.request.ok_or(
+                        "须指定机械手序列号 changer_serial；恢复/重试时省略序列号并指定 --request <文件>",
+                    )?;
+                    PreparedLibraryOnboard::load(&path)?
+                };
+                let client = FdbClient::new(args.endpoints.clone())?;
+                let receipt = client.onboard_library(&prepared)?;
+                inventory::onboard_receipt(receipt, cmd.json, cmd.jsonpp)?;
+            }
+            Cmd::Library {
+                cmd: LibraryCmd::OnboardStatus(cmd),
+            } => {
+                use tape_rs::client::fdb::{FdbClient, PreparedLibraryOnboard};
+                let (operation, saved) = match (cmd.operation, cmd.request) {
+                    (Some(_), Some(_)) => {
+                        return Err("不能同时指定 operation UUID 与 --request 文件".into());
+                    }
+                    (None, None) => {
+                        return Err("须指定 operation UUID 或 --request <文件>".into());
+                    }
+                    (Some(op), None) => {
+                        if op.is_nil() {
+                            return Err("纳管 operation UUID 不能为 nil".into());
+                        }
+                        (op, None)
+                    }
+                    (None, Some(path)) => {
+                        let req = PreparedLibraryOnboard::load(&path)?;
+                        (req.operation(), Some(req))
+                    }
+                };
+                let client = FdbClient::new(args.endpoints.clone())?;
+                let receipt = client
+                    .onboard_library_status(operation)?
+                    .ok_or_else(|| format!("找不到纳管操作 {operation} 的记录"))?;
+                if let Some(req) = saved
+                    && (receipt["changer_serial"] != req.changer_serial()
+                        || receipt["namespace"] != req.namespace().to_string())
+                {
+                    return Err("纳管状态回执与本地请求文件的带库或命名空间不符".into());
+                }
+                inventory::onboard_receipt(receipt, cmd.json, cmd.jsonpp)?;
+            }
             Cmd::Library {
                 cmd: LibraryCmd::Show { serial, output },
             } => {

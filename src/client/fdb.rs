@@ -10,6 +10,8 @@ mod conditions;
 pub use conditions::UploadCondition;
 mod inventory;
 mod library_handoff;
+mod library_onboard;
+pub use library_onboard::PreparedLibraryOnboard;
 mod listing;
 mod logical_libraries;
 pub mod management;

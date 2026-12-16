@@ -1459,3 +1459,207 @@ async fn asymmetric_partial_node_visibility_onboarding_and_drive_ha() {
 
     cluster.shutdown();
 }
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn ltfsctl_onboard_and_onboard_status_cli_e2e() {
+    let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    boot_fdb();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
+
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+    let lib_serial = format!("CLIE2E-{suffix}");
+    let drv1 = format!("CLIDRV1-{suffix}");
+    let drv2 = format!("CLIDRV2-{suffix}");
+    let sim_lib =
+        SimLibrary::with_serials(lib_serial.clone(), vec![drv1.clone(), drv2.clone()], 4, 1);
+    sim_lib.enable_changer_pr();
+
+    let topology = SimTopology::new();
+    attach_sim_library(&topology, &sim_lib, 50, &[None]);
+
+    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
+    let endpoint = cluster.follower_addr().to_string();
+
+    let req_dir = std::env::temp_dir().join(format!("ltfsctl-onboard-e2e-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&req_dir).unwrap();
+    let req_path = req_dir.join("onboard.json");
+
+    // 1. Run `ltfsctl library discover --json`
+    let disc_out = tokio::task::spawn_blocking({
+        let endpoint = endpoint.clone();
+        move || {
+            std::process::Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+                .args(["-e", &endpoint, "library", "discover", "--json"])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        disc_out.status.success(),
+        "discover stderr: {}",
+        String::from_utf8_lossy(&disc_out.stderr)
+    );
+    let disc_json: Value = serde_json::from_slice(&disc_out.stdout).unwrap();
+    assert!(
+        disc_json["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["changer_serial"] == lib_serial && c["eligible"] == true),
+        "candidate missing: {disc_json}"
+    );
+
+    // 2. Run `ltfsctl library onboard <serial> --name ... --request <path> --json`
+    let onboard_out = tokio::task::spawn_blocking({
+        let endpoint = endpoint.clone();
+        let lib_serial = lib_serial.clone();
+        let req_path = req_path.clone();
+        move || {
+            std::process::Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+                .args([
+                    "-e",
+                    &endpoint,
+                    "library",
+                    "onboard",
+                    &lib_serial,
+                    "--name",
+                    "CLI Vault",
+                    "--request",
+                    req_path.to_str().unwrap(),
+                    "--json",
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        onboard_out.status.success(),
+        "onboard stderr: {}",
+        String::from_utf8_lossy(&onboard_out.stderr)
+    );
+    let onboard_json: Value = serde_json::from_slice(&onboard_out.stdout).unwrap();
+    let saved = tape_rs::client::fdb::PreparedLibraryOnboard::load(&req_path).unwrap();
+    assert_eq!(onboard_json["operation"], saved.operation().to_string());
+    assert_eq!(onboard_json["namespace"], saved.namespace().to_string());
+    assert_eq!(onboard_json["changer_serial"], lib_serial);
+    assert_eq!(onboard_json["name"], "CLI Vault");
+    assert!(
+        matches!(
+            onboard_json["phase"].as_str(),
+            Some("onboarding" | "online")
+        ),
+        "unexpected phase: {onboard_json}"
+    );
+
+    // 3. Idempotent retry via `--request <path>` alone
+    let retry_out = tokio::task::spawn_blocking({
+        let endpoint = endpoint.clone();
+        let req_path = req_path.clone();
+        move || {
+            std::process::Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+                .args([
+                    "-e",
+                    &endpoint,
+                    "library",
+                    "onboard",
+                    "--request",
+                    req_path.to_str().unwrap(),
+                    "--json",
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        retry_out.status.success(),
+        "retry stderr: {}",
+        String::from_utf8_lossy(&retry_out.stderr)
+    );
+    let retry_json: Value = serde_json::from_slice(&retry_out.stdout).unwrap();
+    assert_eq!(retry_json["operation"], saved.operation().to_string());
+
+    // 4. Poll `ltfsctl library onboard-status --request <path> --json` until online
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let final_json = loop {
+        let st_out = tokio::task::spawn_blocking({
+            let endpoint = endpoint.clone();
+            let req_path = req_path.clone();
+            move || {
+                std::process::Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+                    .args([
+                        "-e",
+                        &endpoint,
+                        "library",
+                        "onboard-status",
+                        "--request",
+                        req_path.to_str().unwrap(),
+                        "--json",
+                    ])
+                    .output()
+                    .unwrap()
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            st_out.status.success(),
+            "status stderr: {}",
+            String::from_utf8_lossy(&st_out.stderr)
+        );
+        let st_json: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+        if st_json["phase"] == "online" {
+            break st_json;
+        }
+        assert_ne!(
+            st_json["phase"], "blocked",
+            "unexpectedly blocked: {st_json}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for online: {st_json}"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    };
+    assert_eq!(final_json["changer_serial"], lib_serial);
+    assert_eq!(final_json["name"], "CLI Vault");
+    let drives: Vec<&str> = final_json["drive_serials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(drives.contains(&drv1.as_str()) && drives.contains(&drv2.as_str()));
+
+    // 5. Readable `ltfsctl library onboard-status <operation_uuid>`
+    let readable_out = tokio::task::spawn_blocking({
+        let endpoint = endpoint.clone();
+        let op = saved.operation().to_string();
+        move || {
+            std::process::Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+                .args(["-e", &endpoint, "library", "onboard-status", &op])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        readable_out.status.success(),
+        "readable status stderr: {}",
+        String::from_utf8_lossy(&readable_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&readable_out.stdout);
+    assert!(stdout.contains(&lib_serial), "{stdout}");
+    assert!(stdout.contains("online"), "{stdout}");
+    assert!(stdout.contains("CLI Vault"), "{stdout}");
+
+    std::fs::remove_dir_all(&req_dir).unwrap();
+    cluster.shutdown();
+}
