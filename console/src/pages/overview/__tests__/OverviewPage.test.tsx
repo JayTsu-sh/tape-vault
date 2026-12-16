@@ -1,8 +1,18 @@
 import React from 'react';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { LibraryProvider } from '@/context/LibraryContext';
+import { LibraryProvider, useLibraryContext } from '@/context/LibraryContext';
 import OverviewPage from '../index';
+
+function ScopeButtons() {
+  const { selectLibrary } = useLibraryContext();
+  return (
+    <>
+      <button onClick={() => selectLibrary('LIB-A')}>库 A</button>
+      <button onClick={() => selectLibrary('LIB-B')}>库 B</button>
+    </>
+  );
+}
 
 function jsonResponse(status: number, body: unknown) {
   const raw = JSON.stringify(body);
@@ -116,7 +126,7 @@ describe('OverviewPage (P01 首页概览)', () => {
             library_serial: 'LIB-A',
             namespace: NS_A,
             items: [
-              { serial: 'D1', mount_state: 'loaded', barcode: 'AA001L8' },
+              { serial: 'D1', state: 'ready', volume: '11111111-2222-4333-8444-555555555555' },
               { serial: 'D2', mount_state: 'empty' },
             ],
           });
@@ -246,9 +256,13 @@ describe('OverviewPage (P01 首页概览)', () => {
       await waitFor(() => {
         expect(screen.getByText('20.00 TB')).toBeInTheDocument();
       });
-      expect(screen.getByText('已采集 2/3 盘，仅统计这 2 盘')).toBeInTheDocument();
+      expect(screen.getByText('已采集 2/3 盘')).toBeInTheDocument();
       expect(screen.getByText('50.0%')).toBeInTheDocument();
-      expect(screen.getByText(/多副本池引用底层普通磁带池/)).toBeInTheDocument();
+      expect(screen.getByText('剩余')).toBeInTheDocument();
+      expect(screen.getAllByText('10.00 TB')).toHaveLength(2);
+      expect(screen.getByText('已装带').nextElementSibling).toHaveTextContent('1');
+      expect(screen.getByText('未装带').nextElementSibling).toHaveTextContent('1');
+      expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
 
       // In-library inventory tapes = 4 (3 observed data + 1 cleaning; excludes not_observed AA999L8)
       expect(within(screen.getByTestId('metric-card-tapes')).getByText('4')).toBeInTheDocument();
@@ -268,6 +282,12 @@ describe('OverviewPage (P01 首页概览)', () => {
       // Clickable metric cards navigate with scope
       await user.click(screen.getByTestId('metric-card-pools'));
       expect(navigated).toContain('/pools');
+      await user.click(screen.getByTestId('metric-card-tasks'));
+      expect(navigated).toContain('/tasks?status=running');
+      await user.click(screen.getByTestId('metric-card-tapes'));
+      expect(navigated).toContain('/tapes?presence=observed');
+      await user.click(screen.getByText(/另有 1 盘已分池磁带本次未发现/));
+      expect(navigated).toContain('/tapes?presence=not_observed');
 
       // AC01: Never leak internal topology jargon
       const bodyText = document.body.textContent ?? '';
@@ -353,6 +373,7 @@ describe('OverviewPage (P01 首页概览)', () => {
       const user = userEvent.setup();
       render(
         <LibraryProvider>
+          <ScopeButtons />
           <OverviewPage />
         </LibraryProvider>,
       );
@@ -362,8 +383,6 @@ describe('OverviewPage (P01 首页概览)', () => {
       });
 
       // Switch to LIB-A (uncollected) -> shows 未采集 & 暂无共享进出口库存信息
-      const selector = screen.getByRole('combobox', { name: '物理带库范围筛选' });
-      await user.click(selector);
       await user.click(await screen.findByText('库 A'));
 
       await waitFor(() => {
@@ -373,7 +392,6 @@ describe('OverviewPage (P01 首页概览)', () => {
       expect(screen.getByText('暂无共享进出口库存信息')).toBeInTheDocument();
 
       // Switch to LIB-B (confirmed empty) -> shows 0
-      await user.click(selector);
       await user.click(await screen.findByText('库 B'));
 
       await waitFor(() => {
@@ -388,6 +406,17 @@ describe('OverviewPage (P01 首页概览)', () => {
     },
     20000,
   );
+
+  it('keeps unknown totals distinct from zero when the library request fails', async () => {
+    global.fetch = jest.fn(async () =>
+      jsonResponse(503, { error: 'service_unavailable' }),
+    ) as unknown as typeof fetch;
+    render(<LibraryProvider><OverviewPage /></LibraryProvider>);
+    expect(await screen.findByText('加载物理带库列表失败')).toBeInTheDocument();
+    for (const key of ['libraries', 'tasks', 'tapes']) {
+      expect(screen.getByTestId('metric-card-' + key)).toHaveTextContent('—');
+    }
+  });
 
   it(
     'preserves loaded libraries and displays partial failure banner when one library fails (AC12)',

@@ -87,7 +87,7 @@ export const LogicalLibraryDetailDrawer: React.FC<LogicalLibraryDetailDrawerProp
   onDelete,
   onLookupReceipt,
 }) => {
-  const { openSharedIeDrawer } = useLibraryContext();
+  const { navigateWithScope } = useLibraryContext();
 
   const active = detail?.logical_library ?? record;
   const effectiveUnallocated = detail?.unallocated_resources ?? unallocatedResources ?? null;
@@ -224,7 +224,7 @@ export const LogicalLibraryDetailDrawer: React.FC<LogicalLibraryDetailDrawerProp
             <Alert
               type="info"
               showIcon
-              message="共享进出口说明"
+              message="进出口由所属物理带库统一管理"
               description={
                 <Space direction="vertical" size={6}>
                   <span>进出口由本物理带库内的所有逻辑带库共用，无需分配。</span>
@@ -233,13 +233,10 @@ export const LogicalLibraryDetailDrawer: React.FC<LogicalLibraryDetailDrawerProp
                     size="small"
                     style={{ padding: 0, height: 'auto' }}
                     onClick={() =>
-                      openSharedIeDrawer(librarySerial, {
-                        label: '返回逻辑带库详情',
-                        source: 'logical-library-detail',
-                      })
+                      navigateWithScope('/ie-slots', { librarySerial, logicalLibraryId: undefined, poolId: undefined })
                     }
                   >
-                    查看共享进出口
+                    进出口管理
                   </Button>
                 </Space>
               }

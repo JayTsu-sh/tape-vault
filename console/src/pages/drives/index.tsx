@@ -566,6 +566,18 @@ const DrivesPage: React.FC = () => {
     },
   ];
 
+  const unavailableLibraries = isAllLibraries
+    ? failedLibraries
+    : drivesError && selectedLibrarySerial && !selectedLogicalLibrary
+      ? [selectedLibrarySerial]
+      : [];
+  const reportedSerials = unavailableLibraries.map((serial) => {
+    const serials = libraryMap.get(serial)?.drive_serials;
+    return serials?.length ? (
+      <div key={serial}>{serial} 带库清单中的驱动器：{serials.join('、')}（实时状态不可用）</div>
+    ) : null;
+  });
+
   const headerInventoryState =
     !isAllLibraries && selectedLibrarySerial ? activeLibrary?.inventory_state ?? null : null;
   const headerInventoryCollectedAt =
@@ -595,7 +607,12 @@ const DrivesPage: React.FC = () => {
           type="warning"
           showIcon
           message={`已获取 ${loadedLibraryCount}/${libraries.length} 座带库，统计仅含已加载的带库`}
-          description={`加载失败的物理带库：${failedLibraries.join('、')}`}
+          description={
+            <>
+              加载失败的物理带库：{failedLibraries.join('、')}
+              {reportedSerials}
+            </>
+          }
           action={
             <Button
               size="small"
@@ -614,9 +631,12 @@ const DrivesPage: React.FC = () => {
           type="error"
           showIcon
           message="驱动器列表加载失败"
-          description={drivesError}
-          closable
-          onClose={() => setDrivesError(null)}
+          description={
+            <>
+              {drivesError}
+              {reportedSerials}
+            </>
+          }
         />
       )}
 
@@ -680,7 +700,7 @@ const DrivesPage: React.FC = () => {
           dataSource={filteredDrives}
           loading={drivesLoading || contextLoading}
           pagination={{ pageSize: 20, showSizeChanger: false }}
-          locale={{ emptyText: '暂无驱动器记录' }}
+          locale={{ emptyText: drivesError ? '驱动器实时状态暂不可用' : '暂无驱动器记录' }}
         />
       </Card>
 

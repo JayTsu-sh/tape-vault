@@ -12,6 +12,7 @@ import {
   formatUserFacingError,
   isContextStaleError,
   isQueueFullError,
+  isReadOnlyConsole,
   isReadOnlyError,
   subscribeApiError,
 } from '@/services/http';
@@ -52,6 +53,7 @@ export interface SharedIeDrawerState {
 
 export interface LibraryContextValue {
   libraries: LibrarySummary[];
+  pendingLibraries?: LibrarySummary[];
   /** Selected library serial, or ALL_LIBRARIES ('__ALL__') when viewing all physical libraries. */
   selectedLibrary: string | null;
   /** True when the global scope is set to ALL_LIBRARIES. */
@@ -109,6 +111,7 @@ function isAbortError(err: unknown): boolean {
 }
 
 export const LibraryProvider: React.FC<LibraryProviderProps> = ({ children, onNavigate }) => {
+  const [pendingLibraries, setPendingLibraries] = useState<LibrarySummary[]>([]);
   const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
   const [selectedLibrary, setSelectedLibrary] = useState<string | null>(ALL_LIBRARIES);
   const [libraryContext, setLibraryContext] = useState<LibraryContextResponse | null>(null);
@@ -282,13 +285,14 @@ export const LibraryProvider: React.FC<LibraryProviderProps> = ({ children, onNa
     setLoading(true);
     setError(null);
 
-    let loadedLibraries: LibrarySummary[] = [];
+    let loadedLibraries: LibrarySummary[] | undefined;
     try {
       const res = await fetchAdminLibraries();
       if (refreshAllSeqRef.current !== reqSeq) {
         return;
       }
-      loadedLibraries = res.items ?? [];
+      setPendingLibraries((res.items ?? []).filter(row => row.registration_pending));
+      loadedLibraries = (res.items ?? []).filter(row => !row.registration_pending);
       setLibraries(loadedLibraries);
       setReady(true);
     } catch (err) {
@@ -310,7 +314,7 @@ export const LibraryProvider: React.FC<LibraryProviderProps> = ({ children, onNa
     if (
       current &&
       current !== ALL_LIBRARIES &&
-      loadedLibraries.length > 0 &&
+      loadedLibraries &&
       !loadedLibraries.some((lib) => lib.library_serial === current)
     ) {
       selectionSeqRef.current += 1;
@@ -499,7 +503,7 @@ export const LibraryProvider: React.FC<LibraryProviderProps> = ({ children, onNa
   }, [libraries, libraryLoadErrors]);
 
   const isReadOnly = useMemo(() => {
-    return transientBanner?.type === 'read_only';
+    return isReadOnlyConsole() || transientBanner?.type === 'read_only';
   }, [transientBanner]);
 
   const banner = transientBanner;
@@ -507,6 +511,7 @@ export const LibraryProvider: React.FC<LibraryProviderProps> = ({ children, onNa
   const value = useMemo<LibraryContextValue>(
     () => ({
       libraries,
+      pendingLibraries,
       selectedLibrary,
       isAllLibraries,
       selectedLibrarySerial,
@@ -543,6 +548,7 @@ export const LibraryProvider: React.FC<LibraryProviderProps> = ({ children, onNa
     }),
     [
       libraries,
+      pendingLibraries,
       selectedLibrary,
       isAllLibraries,
       selectedLibrarySerial,

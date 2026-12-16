@@ -34,7 +34,7 @@ describe('ConsoleLayout', () => {
     jest.restoreAllMocks();
   });
 
-  it('renders 4 top-level menus, 7 main pages, ALL_LIBRARIES default selector, and zero forbidden elements (AC01)', async () => {
+  it('renders 4 top-level menus, 8 main pages, ALL_LIBRARIES default selector, and zero forbidden elements (AC01)', async () => {
     global.fetch = jest.fn(async (url: string) => {
       if (url === '/api/admin/libraries') {
         return jsonResponse(200, {
@@ -57,12 +57,13 @@ describe('ConsoleLayout', () => {
       expect(screen.getByText('全部物理带库')).toBeInTheDocument();
     });
 
-    // 4 top-level menus & 7 main pages
+    // 4 top-level menus & 8 main pages
     expect(screen.getByText('首页概览')).toBeInTheDocument();
     expect(screen.getByText('带库管理')).toBeInTheDocument();
     expect(screen.getByText('物理带库')).toBeInTheDocument();
     expect(screen.getByText('逻辑带库')).toBeInTheDocument();
     expect(screen.getByText('驱动器')).toBeInTheDocument();
+    expect(screen.getByText('进出口管理')).toBeInTheDocument();
     expect(screen.getByText('介质管理')).toBeInTheDocument();
     expect(screen.getByText('磁带')).toBeInTheDocument();
     expect(screen.getByText('磁带池')).toBeInTheDocument();

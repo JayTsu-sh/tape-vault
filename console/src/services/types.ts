@@ -182,6 +182,9 @@ export interface ConsoleScopeFilter {
 }
 
 export interface LibrarySummary {
+  membership_revision?: string;
+  registration_pending?: boolean;
+  device?: { scsi_vendor_id: string; model: string; ports: string[] };
   version?: number;
   library_serial: string;
   namespace?: string | null;

@@ -50,6 +50,24 @@ describe('DrivesPage (P04 read-only)', () => {
     jest.restoreAllMocks();
   });
 
+  it('keeps library-reported drive identities separate from unavailable runtime status', async () => {
+    global.fetch = jest.fn(async (url: string) => {
+      if (url === '/api/admin/libraries') {
+        return jsonResponse(200, {
+          items: [{ library_serial: 'LIB-A', namespace: NS_A, drive_serials: ['D01', 'D02'] }],
+        });
+      }
+      if (url.endsWith('/context')) return jsonResponse(200, { library_serial: 'LIB-A', namespace: NS_A });
+      if (url.endsWith('/logical-libraries')) return jsonResponse(200, { items: [] });
+      return jsonResponse(503, { error: 'busy' });
+    }) as unknown as typeof fetch;
+    renderPage();
+    expect(await screen.findByText(/LIB-A.*D01、D02/)).toBeInTheDocument();
+    expect(screen.getByText('驱动器实时状态暂不可用')).toBeInTheDocument();
+    expect(screen.queryByText('暂无驱动器记录')).not.toBeInTheDocument();
+    expect(screen.queryByText('就绪')).not.toBeInTheDocument();
+  });
+
   it('renders strictly read-only drives across ALL_LIBRARIES, hides node/owner/policy controls, and handles inventory-only/runtime-only/handoff responses (AC01, AC06)', async () => {
     const navigated: string[] = [];
 

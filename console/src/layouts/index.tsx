@@ -11,6 +11,7 @@ import {
   Menu,
   Select,
   Space,
+  Tag,
   Tooltip,
   Typography,
 } from 'antd';
@@ -22,6 +23,7 @@ import {
   DatabaseOutlined,
   FolderOpenOutlined,
   HddOutlined,
+  SwapOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
   PartitionOutlined,
@@ -50,6 +52,7 @@ const ROUTE_KEYS = [
   '/libraries',
   '/logical-libraries',
   '/drives',
+  '/ie-slots',
   '/tapes',
   '/pools',
   '/tasks',
@@ -69,6 +72,7 @@ const NAV_ITEMS: MenuProps['items'] = [
       { key: '/libraries', icon: <DatabaseOutlined />, label: '物理带库' },
       { key: '/logical-libraries', icon: <PartitionOutlined />, label: '逻辑带库' },
       { key: '/drives', icon: <HddOutlined />, label: '驱动器' },
+      { key: '/ie-slots', icon: <SwapOutlined />, label: '进出口管理' },
     ],
   },
   {
@@ -118,6 +122,7 @@ const ShellInner: React.FC = () => {
   const {
     libraries,
     selectedLibrary,
+    isReadOnly,
     banner,
     partialFailureMessage,
     loading,
@@ -167,6 +172,7 @@ const ShellInner: React.FC = () => {
       <Header className={styles['tv-header']}>
         <div className={styles['tv-header-brand']}>
           <span className={styles['tv-header-title']}>Tape Vault 磁带库管理平台</span>
+          {isReadOnly && <Tag color="gold">只读模式</Tag>}
         </div>
 
         <div className={styles['tv-header-controls']}>
@@ -188,7 +194,7 @@ const ShellInner: React.FC = () => {
               icon={<SyncOutlined spin={activeCount > 0} />}
               onClick={openDrawer}
             >
-              运行中任务
+              操作跟踪
             </Button>
           </Badge>
           {pendingCount > 0 && (
@@ -282,7 +288,7 @@ const ShellInner: React.FC = () => {
       </Layout>
 
       <Drawer
-        title="运行中任务"
+        title="操作跟踪"
         placement="right"
         width={460}
         open={drawerOpen}
@@ -307,8 +313,11 @@ const ShellInner: React.FC = () => {
           </Space>
         }
       >
+        <Typography.Paragraph type="secondary">
+          这里只显示本次会话跟踪的操作。查看带库的全部任务，请前往任务中心。
+        </Typography.Paragraph>
         {trackedTasks.length === 0 ? (
-          <Empty description="当前无进行中的任务" />
+          <Empty description="本次会话暂无跟踪记录" />
         ) : (
           <List
             dataSource={trackedTasks}

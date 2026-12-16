@@ -187,6 +187,38 @@ export function extractStorageSlots(
   });
 }
 
+// ltfsd publishes the address map only with complete slot coverage and a barcode
+// for every loaded element. Never infer empty slots from the count alone.
+function mappedIeSlots(lib: Partial<LibraryDetailView>): SharedIeSlotItem[] | null {
+  const inv = lib.inventory;
+  const start = inv?.slot_layout?.ie_start;
+  const count = inv?.num_of_ieslots ?? lib.num_of_ieslots;
+  if (lib.layout_complete === false || inv?.slot_layout?.layout_complete === false ||
+      typeof start !== 'number' || !Number.isInteger(start) || start < 0 ||
+      typeof count !== 'number' || !Number.isInteger(count) || count < 0 ||
+      start + count > 65536 || (lib.num_of_ieslots != null && count !== lib.num_of_ieslots) ||
+      !Array.isArray(inv?.volumes)) return null;
+
+  const slots = Array.from({ length: count }, (_, i): SharedIeSlotItem => ({
+    address: start + i, display_index: i + 1, status: 'empty', barcode: null,
+  }));
+  const seen = new Set<string>();
+  for (const volume of inv.volumes) {
+    if (!volume || typeof volume.address !== 'number' || !Number.isInteger(volume.address)) return null;
+    const slot = slots[volume.address - start];
+    if (volume.element_type !== 3) {
+      if (slot) return null;
+      continue;
+    }
+    const barcode = typeof volume.barcode === 'string' ? volume.barcode.trim() : '';
+    if (!slot || slot.barcode || !barcode || seen.has(barcode)) return null;
+    seen.add(barcode);
+    slot.barcode = barcode;
+    slot.status = volume.medium_type === 2 ? 'cleaning' : 'data';
+  }
+  return slots;
+}
+
 export function extractSharedIeSlots(
   lib: Partial<LibraryDetailView> | Partial<LibrarySummary> | null | undefined,
 ): SharedIeSlotItem[] | null {
@@ -203,8 +235,13 @@ export function extractSharedIeSlots(
     (Array.isArray(slotLayout?.ie_slots) ? slotLayout.ie_slots : null);
 
   if (!raw) {
-    return null;
+    return mappedIeSlots(lib as Partial<LibraryDetailView>);
   }
+  if (lib.num_of_ieslots != null && raw.length !== lib.num_of_ieslots) return null;
+  const addresses = new Set(raw.map(slot => slot?.address));
+  if (addresses.size !== raw.length || raw.some(slot =>
+    !Number.isInteger(slot?.address) || slot.address < 0 || slot.address > 65535
+  )) return null;
 
   return raw.map((entry, idx) => {
     const obj = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
@@ -321,6 +358,7 @@ export function computeSharedIeSummary(
     if (ieSlots !== null) {
       anyCollected = true;
       total += ieSlots.length;
+      if (ieSlots.some(slot => slot.status === 'unknown')) occupiedKnown = false;
       occupied += ieSlots.filter(
         (slot) =>
           slot.status === 'data' || slot.status === 'cleaning' || slot.status === 'reserved',

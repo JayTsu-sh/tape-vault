@@ -499,4 +499,3 @@ export function normalizeDriveItem(
     related_operations: relatedOperations,
   };
 }
-

@@ -260,11 +260,19 @@ function parseErrorPayload(
   });
 }
 
+export function isReadOnlyConsole(): boolean {
+  return typeof document !== 'undefined' &&
+    !!document.querySelector('meta[name="tape-vault-mode"][content="read-only"]');
+}
+
 export async function apiRequest<T = unknown>(
   path: string,
   options: ApiRequestOptions = {},
 ): Promise<ApiResponse<T>> {
   const method = options.method ?? 'GET';
+  if (method !== 'GET' && isReadOnlyConsole()) {
+    throw new ApiError({ status: 405, error: 'read_only', rawBody: '', path });
+  }
   const headers: Record<string, string> = {
     Accept: 'application/json',
     ...options.headers,

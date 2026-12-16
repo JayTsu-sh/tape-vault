@@ -95,7 +95,6 @@ const LogicalLibrariesPage: React.FC = () => {
     isReadOnly,
     getContextForLibrary,
     navigateWithScope,
-    openSharedIeDrawer,
   } = useLibraryContext();
   const { submitManagedMutation } = useTaskTracker();
 
@@ -693,7 +692,7 @@ const LogicalLibrariesPage: React.FC = () => {
       <PageHeaderBar
         title="逻辑带库"
         breadcrumbs={[{ title: '带库管理' }, { title: '逻辑带库' }]}
-        subtitle="逻辑带库仅划分驱动器和存储槽位；同一物理带库内的所有逻辑带库共用共享进出口。"
+        subtitle="按物理带库划分驱动器和存储槽位。"
         inventoryCollectedAt={headerInventoryCollectedAt}
         inventoryState={headerInventoryState}
         pageRefreshedAt={pageRefreshedAt}
@@ -729,7 +728,7 @@ const LogicalLibrariesPage: React.FC = () => {
           description={
             <Space direction="vertical" size={8}>
               <span>
-                物理带库的逻辑划分由安装部署流程启用。未启用逻辑划分时，普通磁带池直接归属该物理带库管理。
+                未启用逻辑划分时，普通磁带池直接归属该物理带库管理。
               </span>
               <Button
                 type="primary"
@@ -766,7 +765,7 @@ const LogicalLibrariesPage: React.FC = () => {
 
       {!isSinglePartitioningDisabled && (
         <Row gutter={[16, 16]}>
-          <Col xs={24} sm={12} lg={6}>
+          <Col xs={24} sm={12} lg={8}>
             <Card style={{ borderColor: '#e0e7ef', borderRadius: 6 }} size="small">
               <Statistic title="逻辑带库数" value={allRows.length} />
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
@@ -774,7 +773,7 @@ const LogicalLibrariesPage: React.FC = () => {
               </Typography.Text>
             </Card>
           </Col>
-          <Col xs={24} sm={12} lg={6}>
+          <Col xs={24} sm={12} lg={8}>
             <Card style={{ borderColor: '#e0e7ef', borderRadius: 6 }} size="small">
               <Statistic
                 title="未分配驱动器"
@@ -789,7 +788,7 @@ const LogicalLibrariesPage: React.FC = () => {
               )}
             </Card>
           </Col>
-          <Col xs={24} sm={12} lg={6}>
+          <Col xs={24} sm={12} lg={8}>
             <Card style={{ borderColor: '#e0e7ef', borderRadius: 6 }} size="small">
               <Statistic
                 title="未分配存储槽"
@@ -801,31 +800,6 @@ const LogicalLibrariesPage: React.FC = () => {
                 <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                   暂无可用库存数据
                 </Typography.Text>
-              )}
-            </Card>
-          </Col>
-          <Col xs={24} sm={12} lg={6}>
-            <Card style={{ borderColor: '#e0e7ef', borderRadius: 6 }} size="small">
-              <Typography.Text strong style={{ display: 'block', marginBottom: 4 }}>
-                共享进出口
-              </Typography.Text>
-              <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block' }}>
-                进出口由本物理带库内的所有逻辑带库共用，无需分配。
-              </Typography.Text>
-              {selectedLibrarySerial && (
-                <Button
-                  type="link"
-                  size="small"
-                  style={{ padding: 0, marginTop: 6, height: 'auto' }}
-                  onClick={() =>
-                    openSharedIeDrawer(selectedLibrarySerial, {
-                      label: '返回逻辑带库',
-                      source: 'logical-libraries-list',
-                    })
-                  }
-                >
-                  查看共享进出口
-                </Button>
               )}
             </Card>
           </Col>

@@ -1,3 +1,4 @@
+import { resolveDriveMountState } from '@/services/drivesApi';
 import type { DriveItem } from '@/services/drivesApi';
 import {
   computeSharedIeSummary,
@@ -8,10 +9,7 @@ import {
 import type { LibraryDetailView, SharedIeSummary } from '@/services/librariesApi';
 import type { LogicalLibraryRecord } from '@/services/logicalLibrariesApi';
 import type { PoolRecord } from '@/services/poolsApi';
-import {
-  resolveTapePoolId,
-  resolveTapePoolName,
-} from '@/services/tapesApi';
+import { resolveTapePresence, resolveTapePoolId, resolveTapePoolName } from '@/services/tapesApi';
 import type { EnrichedTape } from '@/services/tapesApi';
 import type { ManagementTask } from '@/services/tasksApi';
 import type { InventoryState, LibrarySummary } from '@/services/types';
@@ -31,6 +29,7 @@ export interface PerLibraryOverviewData {
   poolsTruncated: boolean;
   tasks: ManagementTask[];
   tasksKnown: boolean;
+  tasksTruncated: boolean;
 }
 
 export interface CapacityOverviewStats {
@@ -76,7 +75,9 @@ export interface OverviewAggregate {
   driveCount: number | null;
   inventoryTapeCount: number | null;
   ordinaryPoolCount: number | null;
-  runningTaskCount: number;
+  runningTaskCount: number | null;
+  tapeDetailsKnown: boolean;
+  incompleteSections: string[];
   hasTruncatedData: boolean;
   capacity: CapacityOverviewStats;
   tapeAllocation: TapeAllocationStats;
@@ -90,26 +91,7 @@ export function isCleaningTape(tape: EnrichedTape): boolean {
   return tape.purpose === 'cleaning' || tape.cleaning === true;
 }
 
-function resolveDriveMountBucket(drive: DriveItem): 'loaded' | 'empty' | 'unknown' {
-  if (drive.mount_state === 'loaded') {
-    return 'loaded';
-  }
-  if (drive.mount_state === 'empty') {
-    return 'empty';
-  }
-  if (drive.mount_state === 'unknown') {
-    return 'unknown';
-  }
-  const barcode = drive.barcode ?? drive.loaded_barcode ?? drive.tape ?? drive.media;
-  if (typeof barcode === 'string' && barcode.trim().length > 0) {
-    return 'loaded';
-  }
-  return 'unknown';
-}
-
-function extractValidCapacitySample(
-  tape: EnrichedTape,
-): { usable: number; used: number } | null {
+function extractValidCapacitySample(tape: EnrichedTape): { usable: number; used: number } | null {
   if (isCleaningTape(tape)) {
     return null;
   }
@@ -124,7 +106,7 @@ function extractValidCapacitySample(
     typeof tape.available === 'number' && Number.isFinite(tape.available) ? tape.available : null;
 
   if (usable !== null && usable > 0) {
-    if (used !== null && used >= 0) {
+    if (used !== null && used >= 0 && used <= usable) {
       return { usable, used };
     }
     if (available !== null && available >= 0 && available <= usable) {
@@ -194,6 +176,9 @@ export function computeOverviewAggregate(
   let anyPoolKnown = false;
 
   let runningTaskCount = 0;
+  let tasksKnown = false;
+  let tapeDetailsKnown = false;
+  const incompleteSections = new Set<string>();
   let hasTruncatedData = false;
 
   let validTapeCount = 0;
@@ -256,6 +241,11 @@ export function computeOverviewAggregate(
       }
     }
 
+    if (!entry.logicalLibrariesKnown && mergedLib.logical_library_count == null)
+      incompleteSections.add('逻辑带库');
+    if (!entry.poolsKnown) incompleteSections.add('磁带池');
+    if (!entry.tasksKnown) incompleteSections.add('任务');
+
     // Logical libraries
     if (entry.logicalLibrariesKnown) {
       anyLogicalKnown = true;
@@ -276,6 +266,8 @@ export function computeOverviewAggregate(
 
     // Tasks
     if (entry.tasksKnown) {
+      tasksKnown = true;
+      hasTruncatedData ||= entry.tasksTruncated;
       for (const task of entry.tasks) {
         allTasks.push(task);
         if (task.status === 'running') {
@@ -289,6 +281,8 @@ export function computeOverviewAggregate(
       continue;
     }
 
+    if (!entry.drivesKnown) incompleteSections.add('驱动器');
+    if (!entry.tapesKnown) incompleteSections.add('磁带');
     // Drives
     if (entry.drivesKnown) {
       anyDriveKnown = true;
@@ -299,7 +293,7 @@ export function computeOverviewAggregate(
         }
         seenDrives.add(drv.serial);
         driveCount += 1;
-        const bucket = resolveDriveMountBucket(drv);
+        const bucket = resolveDriveMountState(drv);
         if (bucket === 'loaded') {
           driveLoaded += 1;
         } else if (bucket === 'empty') {
@@ -320,8 +314,7 @@ export function computeOverviewAggregate(
       storageCollected = true;
       storageTotal += storageSlots.length;
       storageOccupied += storageSlots.filter(
-        (slot) =>
-          slot.status === 'data' || slot.status === 'cleaning' || slot.status === 'reserved',
+        (slot) => slot.status === 'data' || slot.status === 'cleaning' || slot.status === 'reserved',
       ).length;
     } else if (typeof mergedLib.num_of_slots === 'number') {
       storageCollected = true;
@@ -333,6 +326,7 @@ export function computeOverviewAggregate(
 
     // Tapes
     if (entry.tapesKnown) {
+      tapeDetailsKnown = true;
       anyTapeInventoryKnown = true;
       if (entry.tapesTruncated) {
         hasTruncatedData = true;
@@ -345,7 +339,11 @@ export function computeOverviewAggregate(
         seenBarcodes.add(tape.barcode);
 
         const hasPool = Boolean(resolveTapePoolId(tape) || resolveTapePoolName(tape));
-        const presence = tape.presence ?? 'observed';
+        const presence = resolveTapePresence(tape);
+        if (presence === 'unknown') {
+          incompleteSections.add('磁带库存');
+          continue;
+        }
 
         // Pooled but not_observed tapes are NOT counted in in-library inventory
         if (presence === 'not_observed') {
@@ -365,7 +363,11 @@ export function computeOverviewAggregate(
         totalObservedDataTapes += 1;
         if (hasPool) {
           pooledData += 1;
-        } else if (presence === 'unknown') {
+        } else if (
+          tape.assignment === undefined &&
+          tape.pool === undefined &&
+          tape.pool_id === undefined
+        ) {
           unknownOwnershipData += 1;
         } else {
           unpooledData += 1;
@@ -398,8 +400,7 @@ export function computeOverviewAggregate(
     }
   }
 
-  const utilizationPercent =
-    totalUsableBytes > 0 ? (totalUsedBytes / totalUsableBytes) * 100 : null;
+  const utilizationPercent = totalUsableBytes > 0 ? (totalUsedBytes / totalUsableBytes) * 100 : null;
 
   return {
     totalPhysicalLibraries: scopedLibraries.length,
@@ -416,7 +417,9 @@ export function computeOverviewAggregate(
     driveCount: allUncollected ? null : anyDriveKnown ? driveCount : null,
     inventoryTapeCount: allUncollected ? null : anyTapeInventoryKnown ? observedTotal : null,
     ordinaryPoolCount: anyPoolKnown ? ordinaryPoolCount : null,
-    runningTaskCount,
+    runningTaskCount: tasksKnown ? runningTaskCount : null,
+    tapeDetailsKnown,
+    incompleteSections: Array.from(incompleteSections),
     hasTruncatedData,
     capacity: {
       validTapeCount,

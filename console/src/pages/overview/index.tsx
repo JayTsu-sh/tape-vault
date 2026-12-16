@@ -1,21 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Alert,
-  Button,
-  Card,
-  Col,
-  Divider,
-  Empty,
-  Progress,
-  Row,
-  Select,
-  Space,
-  Spin,
-  Statistic,
-  Table,
-  Tag,
-  Typography,
-} from 'antd';
+import { Alert, Button, Card, Empty, Progress, Space, Spin, Table, Tooltip, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
   AppstoreOutlined,
@@ -26,6 +10,8 @@ import {
   HddOutlined,
   InboxOutlined,
   PlayCircleOutlined,
+  FolderOpenOutlined,
+  InfoCircleOutlined,
   RightOutlined,
   StopOutlined,
   SyncOutlined,
@@ -38,11 +24,7 @@ import { ALL_LIBRARIES, useLibraryContext } from '@/context/LibraryContext';
 import { listDrives } from '@/services/drivesApi';
 import type { DriveItem } from '@/services/drivesApi';
 import { formatUserFacingError } from '@/services/http';
-import {
-  getLibraryDetail,
-  getLibraryDisplayName,
-  resolveInventoryState,
-} from '@/services/librariesApi';
+import { getLibraryDetail, getLibraryDisplayName, resolveInventoryState } from '@/services/librariesApi';
 import type { LibraryDetailView } from '@/services/librariesApi';
 import { listLogicalLibraries } from '@/services/logicalLibrariesApi';
 import type { LogicalLibraryRecord } from '@/services/logicalLibrariesApi';
@@ -50,9 +32,17 @@ import { listPools } from '@/services/poolsApi';
 import type { PoolRecord } from '@/services/poolsApi';
 import { formatCapacityBytes, listLibraryTapes } from '@/services/tapesApi';
 import type { EnrichedTape } from '@/services/tapesApi';
-import { listTasks } from '@/services/tasksApi';
+import {
+  extractTaskStageText,
+  extractTaskTarget,
+  getTaskKind,
+  getTaskKindLabel,
+  isWaitingForSharedIe,
+  listTasks,
+} from '@/services/tasksApi';
 import type { ManagementTask, ManagementTaskStatus } from '@/services/tasksApi';
 import type { LibrarySummary } from '@/services/types';
+import styles from './index.less';
 import { computeOverviewAggregate } from './overviewStats';
 import type { PerLibraryOverviewData } from './overviewStats';
 
@@ -67,34 +57,11 @@ const TASK_STATUS_META: Record<
   cancelled: { label: '已取消', tone: 'neutral', icon: <StopOutlined /> },
 };
 
-const TASK_KIND_LABELS: Record<string, string> = {
-  'library-rescan': '物理带库重新盘点',
-  'media-move': '磁带位置移动',
-  'media-assign': '磁带初始化并分配',
-  'media-import': '导入已有数据',
-  'media-unassign': '取消磁带分配',
-  'media-validate': '磁带校验',
-  'media-online': '磁带上线',
-  'media-reclaim': '磁带空间回收',
-  tape: '更新磁带状态',
-  pool: '更新磁带池',
-  'pool-delete': '删除磁带池',
-};
-
-function formatTaskKind(task: ManagementTask): string {
-  const kind = typeof task.request?.change?.kind === 'string' ? task.request.change.kind : '';
-  return TASK_KIND_LABELS[kind] ?? (kind || '管理任务');
-}
-
 function isAbortError(err: unknown): boolean {
   if (err instanceof Error && err.name === 'AbortError') {
     return true;
   }
-  return (
-    typeof err === 'object' &&
-    err !== null &&
-    (err as { name?: unknown }).name === 'AbortError'
-  );
+  return typeof err === 'object' && err !== null && (err as { name?: unknown }).name === 'AbortError';
 }
 
 const MAX_OVERVIEW_PAGES = 10;
@@ -164,7 +131,7 @@ const OverviewPage: React.FC = () => {
     loading: ctxLoading,
     error: ctxError,
     pageRefreshedAt,
-    selectLibrary,
+    openSharedIeDrawer,
     getContextForLibrary,
     refreshAll,
     navigateWithScope,
@@ -209,8 +176,7 @@ const OverviewPage: React.FC = () => {
         targets.map(async (lib) => {
           const serial = lib.library_serial;
           try {
-            let namespace: string | null =
-              lib.namespace ?? contextsByLibrary[serial]?.namespace ?? null;
+            let namespace: string | null = lib.namespace ?? contextsByLibrary[serial]?.namespace ?? null;
             if (!namespace) {
               const ctx = await getContextForLibrary(serial);
               if (reqSeqRef.current !== seq) {
@@ -235,7 +201,7 @@ const OverviewPage: React.FC = () => {
                   ? Promise.resolve(null)
                   : fetchAllTapesForLibrary(serial, namespace, controller.signal),
                 fetchAllPoolsForLibrary(serial, namespace, controller.signal),
-                listTasks(serial, namespace, undefined, 20, controller.signal),
+                listTasks(serial, namespace, undefined, 100, controller.signal),
               ]);
 
             if (reqSeqRef.current !== seq) {
@@ -273,8 +239,7 @@ const OverviewPage: React.FC = () => {
                 : [];
             const drivesKnown = drivesOk && drivesRes.value !== null;
 
-            const tapes: EnrichedTape[] =
-              tapesOk && tapesRes.value ? tapesRes.value.items : [];
+            const tapes: EnrichedTape[] = tapesOk && tapesRes.value ? tapesRes.value.items : [];
             const tapesKnown = tapesOk && tapesRes.value !== null;
             const tapesTruncated = Boolean(tapesOk && tapesRes.value?.truncated);
 
@@ -301,6 +266,7 @@ const OverviewPage: React.FC = () => {
               poolsTruncated,
               tasks,
               tasksKnown,
+              tasksTruncated: tasksOk && Boolean(tasksRes.value.next),
             };
           } catch (err) {
             if (reqSeqRef.current !== seq || isAbortError(err)) {
@@ -332,29 +298,18 @@ const OverviewPage: React.FC = () => {
     };
   }, [loadOverviewData, scopedLibraries]);
 
-  const handleRefresh = useCallback(async () => {
-    // Re-queries saved data only, NEVER triggers device rescan (AC03)
-    await refreshAll();
-    await loadOverviewData(scopedLibraries);
-  }, [loadOverviewData, refreshAll, scopedLibraries]);
-
   const stats = useMemo(
     () => computeOverviewAggregate(scopedLibraries, loadedBySerial, failedSerials),
     [failedSerials, loadedBySerial, scopedLibraries],
   );
 
   const scopeValue = selectedLibrary ?? ALL_LIBRARIES;
-  const activeScopeForNav = useMemo(
-    () => ({ librarySerial: scopeValue }),
-    [scopeValue],
-  );
+  const activeScopeForNav = useMemo(() => ({ librarySerial: scopeValue }), [scopeValue]);
 
   const isBusy = ctxLoading || dataLoading;
-  const hasPartialFailure =
-    stats.failedPhysicalLibraries > 0 && stats.loadedPhysicalLibraries > 0;
+  const hasPartialFailure = stats.failedPhysicalLibraries > 0 && stats.loadedPhysicalLibraries > 0;
   const hasAllFailure =
-    stats.totalPhysicalLibraries > 0 &&
-    stats.failedPhysicalLibraries === stats.totalPhysicalLibraries;
+    stats.totalPhysicalLibraries > 0 && stats.failedPhysicalLibraries === stats.totalPhysicalLibraries;
 
   const libraryNameMap = useMemo(() => {
     const map: Record<string, string> = {};
@@ -368,7 +323,12 @@ const OverviewPage: React.FC = () => {
     {
       title: '任务类型',
       key: 'kind',
-      render: (_, task) => formatTaskKind(task),
+      render: (_, task) => getTaskKindLabel(getTaskKind(task)),
+    },
+    {
+      title: '操作对象',
+      key: 'target',
+      render: (_, task) => <MonoText>{extractTaskTarget(task)}</MonoText>,
     },
     {
       title: '物理带库',
@@ -395,6 +355,22 @@ const OverviewPage: React.FC = () => {
       },
     },
     {
+      title: '当前阶段',
+      key: 'stage',
+      render: (_, task) => {
+        const stage = extractTaskStageText(task);
+        return task.status === 'running' && isWaitingForSharedIe(task) ? (
+          <Button type="link" size="small" onClick={() => openSharedIeDrawer(task.library_serial)}>
+            等待共享进出口空位 <RightOutlined />
+          </Button>
+        ) : stage === TASK_STATUS_META[task.status]?.label ? (
+          '—'
+        ) : (
+          stage
+        );
+      },
+    },
+    {
       title: '提交时间',
       dataIndex: 'created_at_millis',
       key: 'created_at_millis',
@@ -407,49 +383,68 @@ const OverviewPage: React.FC = () => {
       title: '任务编号',
       dataIndex: 'operation',
       key: 'operation',
-      render: (op: string) => <MonoText copyable>{op}</MonoText>,
+      render: (op: string) => (
+        <Typography.Text className="tv-mono" title={op} copyable={{ text: op }}>
+          {op.length > 12 ? '…' + op.slice(-8) : op}
+        </Typography.Text>
+      ),
     },
   ];
 
-  const renderMetricValue = (
-    value: number | null,
-    options?: { uncollectedText?: string },
-  ): string | number => {
-    if (stats.allUncollected && options?.uncollectedText) {
-      return options.uncollectedText;
-    }
-    if (value === null) {
-      return '—';
-    }
-    return value;
-  };
+  const { capacity, tapeAllocation, driveMount } = stats;
+  const invValue = (n: number | null) => (stats.allUncollected ? '未采集' : n);
+  const metrics = [
+    {
+      key: 'libraries',
+      label: '物理带库',
+      icon: <DatabaseOutlined />,
+      value: ctxError && !libraries.length ? null : stats.totalPhysicalLibraries,
+    },
+    {
+      key: 'logical-libraries',
+      label: '逻辑带库',
+      icon: <AppstoreOutlined />,
+      value: stats.logicalLibraryCount,
+    },
+    { key: 'drives', label: '驱动器', icon: <HddOutlined />, value: invValue(stats.driveCount) },
+    {
+      key: 'tapes',
+      label: '库存磁带',
+      icon: <InboxOutlined />,
+      value: invValue(stats.inventoryTapeCount),
+      query: '?presence=observed',
+    },
+    { key: 'pools', label: '普通磁带池', icon: <FolderOpenOutlined />, value: stats.ordinaryPoolCount },
+    {
+      key: 'tasks',
+      label: '执行中任务',
+      icon: <PlayCircleOutlined />,
+      value: stats.runningTaskCount,
+      query: '?status=running',
+    },
+  ];
+  const allocation = [
+    { label: '已分池', count: tapeAllocation.pooledData, color: '#306bc4' },
+    { label: '未分池', count: tapeAllocation.unpooledData, color: '#118981' },
+    { label: '归属未知', count: tapeAllocation.unknownOwnershipData, color: '#a6b4c7' },
+    { label: '清洗带', count: tapeAllocation.cleaningObserved, color: '#cf8a30' },
+  ];
+  const slots = [
+    { key: 'storage', label: '存储槽', ...stats.storageSlots },
+    { key: 'shared-ie', label: '共享进出口 (I/E)', ...stats.sharedIeSlots },
+  ];
+  const noInventory = stats.allUncollected ? '未采集' : '暂无库存信息';
+  const showBytes = (n: number) => (capacity.validTapeCount ? formatCapacityBytes(n, 'decimal') : '—');
 
   return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+    <div className={styles.overview}>
       <PageHeaderBar
         title="首页概览"
-        breadcrumbs={[{ title: '首页概览' }]}
-        subtitle="汇总当前范围内的物理带库、逻辑带库、驱动器、磁带、磁带池与管理任务状态"
         inventoryCollectedAt={stats.latestInventoryCollectedAt}
         inventoryState={stats.aggregateInventoryState}
         pageRefreshedAt={localRefreshedAt ?? pageRefreshedAt}
         refreshing={isBusy}
-        onRefresh={() => void handleRefresh()}
-        extra={
-          <Select
-            aria-label="物理带库范围筛选"
-            style={{ minWidth: 200 }}
-            value={scopeValue}
-            onChange={(val) => selectLibrary(val)}
-            options={[
-              { label: '全部物理带库', value: ALL_LIBRARIES },
-              ...libraries.map((lib) => ({
-                label: getLibraryDisplayName(lib),
-                value: lib.library_serial,
-              })),
-            ]}
-          />
-        }
+        onRefresh={() => void refreshAll()}
       />
 
       {ctxError && (
@@ -459,7 +454,7 @@ const OverviewPage: React.FC = () => {
           message="加载物理带库列表失败"
           description={ctxError}
           action={
-            <Button size="small" onClick={() => void handleRefresh()}>
+            <Button size="small" onClick={() => void refreshAll()}>
               重新加载
             </Button>
           }
@@ -509,305 +504,188 @@ const OverviewPage: React.FC = () => {
         <Alert
           type="info"
           showIcon
-          message="当前展示为部分数据（已加载前 1000 条记录）"
-          description="资源数量超过单次概览加载上限，完整明细请进入对应资源列表页查看。"
+          message="部分统计仅包含已加载的记录"
+          description="每座带库最多统计 1000 盘磁带、1000 个普通池和 100 条任务，请前往对应列表查看完整记录。"
+        />
+      )}
+
+      {stats.incompleteSections.length > 0 && (
+        <Alert
+          type="info"
+          showIcon
+          message={stats.incompleteSections.join('、') + '数据不完整，仅统计已获取的记录'}
         />
       )}
 
       <Spin spinning={isBusy && stats.loadedPhysicalLibraries === 0}>
-        {/* 6 Clickable Metric Cards */}
-        <Row gutter={[16, 16]}>
-          <Col xs={24} sm={12} md={8} lg={4}>
-            <Card
-              hoverable
-              size="small"
-              data-testid="metric-card-libraries"
-              onClick={() => navigateWithScope('/libraries', activeScopeForNav)}
+        <div className={styles.metrics}>
+          {metrics.map(({ key, label, icon, value, query }) => (
+            <button
+              type="button"
+              key={key}
+              data-testid={`metric-card-${key}`}
+              className={styles.metric}
+              onClick={() => navigateWithScope('/' + key + (query ?? ''), activeScopeForNav)}
             >
-              <Statistic
-                title="物理带库"
-                value={stats.totalPhysicalLibraries}
-                prefix={<DatabaseOutlined />}
-              />
-            </Card>
-          </Col>
-
-          <Col xs={24} sm={12} md={8} lg={4}>
-            <Card
-              hoverable
-              size="small"
-              data-testid="metric-card-logical-libraries"
-              onClick={() => navigateWithScope('/logical-libraries', activeScopeForNav)}
-            >
-              <Statistic
-                title="逻辑带库"
-                value={stats.logicalLibraryCount !== null ? stats.logicalLibraryCount : '—'}
-                prefix={<AppstoreOutlined />}
-              />
-            </Card>
-          </Col>
-
-          <Col xs={24} sm={12} md={8} lg={4}>
-            <Card
-              hoverable
-              size="small"
-              data-testid="metric-card-drives"
-              onClick={() => navigateWithScope('/drives', activeScopeForNav)}
-            >
-              <Statistic
-                title="驱动器"
-                value={renderMetricValue(stats.driveCount, { uncollectedText: '未采集' })}
-                prefix={<HddOutlined />}
-              />
-            </Card>
-          </Col>
-
-          <Col xs={24} sm={12} md={8} lg={4}>
-            <Card
-              hoverable
-              size="small"
-              data-testid="metric-card-tapes"
-              onClick={() => navigateWithScope('/tapes', activeScopeForNav)}
-            >
-              <Statistic
-                title="库存磁带"
-                value={renderMetricValue(stats.inventoryTapeCount, { uncollectedText: '未采集' })}
-                prefix={<InboxOutlined />}
-              />
-            </Card>
-          </Col>
-
-          <Col xs={24} sm={12} md={8} lg={4}>
-            <Card
-              hoverable
-              size="small"
-              data-testid="metric-card-pools"
-              onClick={() => navigateWithScope('/pools', activeScopeForNav)}
-            >
-              <Statistic
-                title="普通磁带池"
-                value={stats.ordinaryPoolCount !== null ? stats.ordinaryPoolCount : '—'}
-              />
-            </Card>
-          </Col>
-
-          <Col xs={24} sm={12} md={8} lg={4}>
-            <Card
-              hoverable
-              size="small"
-              data-testid="metric-card-tasks"
-              onClick={() => navigateWithScope('/tasks', activeScopeForNav)}
-            >
-              <Statistic
-                title="运行中管理任务"
-                value={stats.runningTaskCount}
-                prefix={<PlayCircleOutlined />}
-              />
-            </Card>
-          </Col>
-        </Row>
-
-        <div style={{ marginTop: 8 }}>
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            说明：多副本池引用底层普通磁带池，在「磁带池」页单独管理，不计入普通磁带池数量，也不重复计入物理容量。
-          </Typography.Text>
+              <span className={styles.icon}>{icon}</span>
+              <span>{label}</span>
+              <strong>{value ?? '—'}</strong>
+            </button>
+          ))}
         </div>
 
-        {/* 4 Middle Overview Cards */}
-        <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
-          {/* 1. Data Tape Capacity */}
-          <Col xs={24} lg={12}>
-            <Card title="数据带容量" size="small" data-testid="overview-card-capacity">
-              {stats.allUncollected ? (
-                <Space direction="vertical" size={8} style={{ width: '100%' }}>
-                  <Typography.Text strong>未采集</Typography.Text>
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    当前范围内物理带库尚未完成库存采集，无法统计数据带容量（不按 LTO 型号推算）。
-                  </Typography.Text>
-                </Space>
-              ) : (
-                <Space direction="vertical" size={10} style={{ width: '100%' }}>
-                  <Row gutter={16}>
-                    <Col span={8}>
-                      <Statistic
-                        title="已知可用总容量"
-                        value={
-                          stats.capacity.validTapeCount > 0
-                            ? formatCapacityBytes(stats.capacity.totalUsableBytes, 'decimal')
-                            : '—'
-                        }
-                      />
-                    </Col>
-                    <Col span={8}>
-                      <Statistic
-                        title="已知已用容量"
-                        value={
-                          stats.capacity.validTapeCount > 0
-                            ? formatCapacityBytes(stats.capacity.totalUsedBytes, 'decimal')
-                            : '—'
-                        }
-                      />
-                    </Col>
-                    <Col span={8}>
-                      <Statistic
-                        title="容量使用率"
-                        value={
-                          stats.capacity.utilizationPercent !== null
-                            ? `${stats.capacity.utilizationPercent.toFixed(1)}%`
-                            : '—'
-                        }
-                      />
-                    </Col>
-                  </Row>
-
-                  {stats.capacity.utilizationPercent !== null && (
-                    <Progress
-                      percent={Number(stats.capacity.utilizationPercent.toFixed(1))}
-                      size="small"
-                      showInfo={false}
-                    />
-                  )}
-
-                  <Typography.Text style={{ fontSize: 13 }}>
-                    {stats.capacity.totalObservedDataTapes > 0
-                      ? `已采集 ${stats.capacity.validTapeCount}/${stats.capacity.totalObservedDataTapes} 盘，仅统计这 ${stats.capacity.validTapeCount} 盘`
-                      : '暂无在库数据带'}
-                  </Typography.Text>
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    默认采用十进制 GB/TB，已排除清洗带，不按 LTO 型号推算容量；逻辑带库与多副本池不重复计数。
-                  </Typography.Text>
-                </Space>
-              )}
-            </Card>
-          </Col>
-
-          {/* 2. Tape Allocation */}
-          <Col xs={24} lg={12}>
-            <Card title="磁带分配" size="small" data-testid="overview-card-allocation">
-              {stats.allUncollected ? (
-                <Space direction="vertical" size={8} style={{ width: '100%' }}>
-                  <Typography.Text strong>未采集</Typography.Text>
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    当前范围内物理带库尚未完成库存采集。
-                  </Typography.Text>
-                </Space>
-              ) : (
-                <Space direction="vertical" size={10} style={{ width: '100%' }}>
-                  <Row gutter={12}>
-                    <Col span={6}>
-                      <Statistic title="已分池" value={stats.tapeAllocation.pooledData} />
-                    </Col>
-                    <Col span={6}>
-                      <Statistic title="未分池" value={stats.tapeAllocation.unpooledData} />
-                    </Col>
-                    <Col span={6}>
-                      <Statistic
-                        title="归属未知"
-                        value={stats.tapeAllocation.unknownOwnershipData}
-                      />
-                    </Col>
-                    <Col span={6}>
-                      <Statistic title="清洗带（单列）" value={stats.tapeAllocation.cleaningObserved} />
-                    </Col>
-                  </Row>
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    分配统计仅包含本次观测到的在库数据带，清洗带单独统计。
-                    {stats.tapeAllocation.notObservedPooled > 0
-                      ? ` 另有 ${stats.tapeAllocation.notObservedPooled} 盘已分池磁带本次未发现（不计入在库数量，可在磁带页查看）。`
-                      : ''}
-                  </Typography.Text>
-                </Space>
-              )}
-            </Card>
-          </Col>
-
-          {/* 3. Drive Mount Status */}
-          <Col xs={24} lg={12}>
-            <Card title="驱动器装载" size="small" data-testid="overview-card-drives">
-              {stats.allUncollected ? (
-                <Space direction="vertical" size={8} style={{ width: '100%' }}>
-                  <Typography.Text strong>未采集</Typography.Text>
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    当前范围内物理带库尚未完成库存采集。
-                  </Typography.Text>
-                </Space>
-              ) : (
-                <Row gutter={16}>
-                  <Col span={8}>
-                    <Statistic title="已装带" value={stats.driveMount.loaded} />
-                  </Col>
-                  <Col span={8}>
-                    <Statistic title="空闲" value={stats.driveMount.empty} />
-                  </Col>
-                  <Col span={8}>
-                    <Statistic title="未知" value={stats.driveMount.unknown} />
-                  </Col>
-                </Row>
-              )}
-            </Card>
-          </Col>
-
-          {/* 4. Storage Slots & Shared I/E Slots */}
-          <Col xs={24} lg={12}>
-            <Card title="存储槽与共享 I/E 槽占用" size="small" data-testid="overview-card-slots">
-              <Space direction="vertical" size={10} style={{ width: '100%' }}>
-                <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                  }}
-                >
-                  <Typography.Text strong>存储槽占用</Typography.Text>
-                  <Typography.Text data-testid="storage-slot-summary">
-                    {!stats.storageSlots.collected
-                      ? '未采集'
-                      : stats.storageSlots.occupied !== null && stats.storageSlots.total !== null
-                        ? `已占用 ${stats.storageSlots.occupied} / 共 ${stats.storageSlots.total}`
-                        : stats.storageSlots.total !== null
-                          ? `共 ${stats.storageSlots.total}（占用数未知）`
-                          : '—'}
-                  </Typography.Text>
-                </div>
-
-                <Divider style={{ margin: '4px 0' }} />
-
-                <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                  }}
-                >
-                  <Space size={6}>
-                    <Typography.Text strong>共享 I/E 槽占用</Typography.Text>
-                    <Tag style={{ marginInlineEnd: 0 }}>物理带库共用</Tag>
-                  </Space>
-                  <Typography.Text data-testid="shared-ie-slot-summary">
-                    {!stats.sharedIeSlots.collected
-                      ? '—'
-                      : stats.sharedIeSlots.occupied !== null && stats.sharedIeSlots.total !== null
-                        ? `已占用 ${stats.sharedIeSlots.occupied} / 共 ${stats.sharedIeSlots.total}`
-                        : stats.sharedIeSlots.total !== null
-                          ? `共 ${stats.sharedIeSlots.total}`
-                          : '—'}
-                  </Typography.Text>
-                </div>
-
-                {!stats.sharedIeSlots.collected ? (
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    暂无共享进出口库存信息
-                  </Typography.Text>
-                ) : (
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    存储槽与共享 I/E 槽分别统计；共享 I/E 按物理带库去重，不随逻辑带库数量累加。
-                  </Typography.Text>
-                )}
+        <div className={styles.panels}>
+          <Card
+            size="small"
+            data-testid="overview-card-capacity"
+            title={
+              <Space size={6}>
+                数据带容量
+                <Tooltip title="仅统计已采集容量的在库数据带。多副本池引用底层普通磁带池，容量只计算一次。">
+                  <InfoCircleOutlined tabIndex={0} aria-label="容量统计说明" />
+                </Tooltip>
               </Space>
-            </Card>
-          </Col>
-        </Row>
+            }
+            extra={
+              stats.tapeDetailsKnown &&
+              capacity.totalObservedDataTapes > 0 && (
+                <span className={styles.note}>
+                  已采集 {capacity.validTapeCount}/{capacity.totalObservedDataTapes} 盘
+                </span>
+              )
+            }
+          >
+            {!stats.tapeDetailsKnown ? (
+              noInventory
+            ) : capacity.totalObservedDataTapes === 0 ? (
+              '暂无在库数据带'
+            ) : (
+              <div className={styles.capacity}>
+                <Progress
+                  aria-label="已采集数据带的容量使用率"
+                  type="circle"
+                  size={92}
+                  strokeWidth={9}
+                  strokeColor="#306bc4"
+                  percent={capacity.utilizationPercent ?? 0}
+                  format={() =>
+                    capacity.utilizationPercent === null
+                      ? '—'
+                      : capacity.utilizationPercent.toFixed(1) + '%'
+                  }
+                />
+                <dl className={styles.values}>
+                  <div>
+                    <dt>总容量</dt>
+                    <dd>{showBytes(capacity.totalUsableBytes)}</dd>
+                  </div>
+                  <div>
+                    <dt>已用</dt>
+                    <dd>{showBytes(capacity.totalUsedBytes)}</dd>
+                  </div>
+                  <div>
+                    <dt>剩余</dt>
+                    <dd>{showBytes(capacity.totalUsableBytes - capacity.totalUsedBytes)}</dd>
+                  </div>
+                </dl>
+              </div>
+            )}
+          </Card>
 
+          <Card title="磁带分配" size="small" data-testid="overview-card-allocation">
+            {!stats.tapeDetailsKnown ? (
+              noInventory
+            ) : (
+              <>
+                <dl className={styles.values}>
+                  {allocation.map(({ label, count, color }) => (
+                    <div key={label}>
+                      <dt>
+                        <i style={{ background: color }} />
+                        {label}
+                      </dt>
+                      <dd>{count}</dd>
+                    </div>
+                  ))}
+                </dl>
+                <div className={styles.bar} aria-hidden="true">
+                  {allocation.map(({ label, count, color }) => (
+                    <span key={label} style={{ flex: count, background: color }} />
+                  ))}
+                </div>
+                {tapeAllocation.notObservedPooled > 0 && (
+                  <button
+                    type="button"
+                    className={styles.missing}
+                    onClick={() => navigateWithScope('/tapes?presence=not_observed', activeScopeForNav)}
+                  >
+                    另有 {tapeAllocation.notObservedPooled} 盘已分池磁带本次未发现 <RightOutlined />
+                  </button>
+                )}
+              </>
+            )}
+          </Card>
+
+          <Card title="驱动器装载" size="small" data-testid="overview-card-drives">
+            {stats.driveCount === null ? (
+              noInventory
+            ) : (
+              <dl className={styles.values}>
+                <div>
+                  <dt>已装带</dt>
+                  <dd>{driveMount.loaded}</dd>
+                </div>
+                <div>
+                  <dt>未装带</dt>
+                  <dd>{driveMount.empty}</dd>
+                </div>
+                <div>
+                  <dt>未知</dt>
+                  <dd>{driveMount.unknown}</dd>
+                </div>
+              </dl>
+            )}
+          </Card>
+
+          <Card
+            title="槽位占用"
+            size="small"
+            data-testid="overview-card-slots"
+            extra={
+              <Button type="link" size="small" onClick={() => navigateWithScope('/ie-slots', activeScopeForNav)}>
+                进出口管理 <RightOutlined />
+              </Button>
+            }
+          >
+            {slots.map(({ key, label, occupied, total, collected }) => (
+              <div className={styles.slot} key={key}>
+                <span>{label}</span>
+                {occupied !== null && total !== null && total > 0 ? (
+                  <div className={styles.bar} aria-hidden="true">
+                    <span
+                      style={{
+                        width: (100 * occupied) / total + '%',
+                        background: occupied === total ? '#cf8a30' : '#306bc4',
+                      }}
+                    />
+                  </div>
+                ) : (
+                  <span />
+                )}
+                <span data-testid={key + '-slot-summary'}>
+                  {!collected || total === null
+                    ? '—'
+                    : occupied === null
+                      ? `共 ${total}（占用未知）`
+                      : `已占用 ${occupied} / 共 ${total}${key === 'shared-ie' ? ' · 空闲 ' + (total - occupied) : ''}`}
+                </span>
+              </div>
+            ))}
+            {!stats.sharedIeSlots.collected && (
+              <span className={styles.note}>暂无共享进出口库存信息</span>
+            )}
+          </Card>
+        </div>
         {/* Bottom: Recent Tasks */}
         <Card
           title="最近任务"
@@ -826,11 +704,12 @@ const OverviewPage: React.FC = () => {
           {stats.recentTasks.length === 0 ? (
             <Empty
               image={Empty.PRESENTED_IMAGE_SIMPLE}
-              description="暂无最近管理任务"
+              description={stats.runningTaskCount === null ? '暂无任务数据' : '暂无最近管理任务'}
             />
           ) : (
             <Table<ManagementTask>
               rowKey={(task) => `${task.library_serial}-${task.epoch}-${task.operation}`}
+              scroll={{ x: 840 }}
               columns={recentTaskColumns}
               dataSource={stats.recentTasks}
               pagination={false}
@@ -839,7 +718,7 @@ const OverviewPage: React.FC = () => {
           )}
         </Card>
       </Spin>
-    </Space>
+    </div>
   );
 };
 

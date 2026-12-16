@@ -105,7 +105,7 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
   onSuccess,
   onConflictRefresh,
 }) => {
-  const { openSharedIeDrawer, navigateWithScope } = useLibraryContext();
+  const { navigateWithScope } = useLibraryContext();
   const { submitManagedMutation } = useTaskTracker();
 
   const wasOpenRef = useRef(false);
@@ -121,8 +121,7 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [conflictNotice, setConflictNotice] = useState<string | null>(null);
 
-  // Initialize form state ONLY on open transition (false -> true) so opening/closing
-  // SharedIeDrawer or refreshing background data on 409 conflict NEVER wipes unsaved input (AC05, AC16).
+  // Initialize only when opening. A background refresh on conflict must preserve user input.
   useEffect(() => {
     const justOpened = open && !wasOpenRef.current;
     wasOpenRef.current = open;
@@ -486,34 +485,6 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
     );
   };
 
-  const renderSharedIeNotice = () => (
-    <Alert
-      type="info"
-      showIcon
-      message="共享进出口说明"
-      description={
-        <Space direction="vertical" size={6}>
-          <span>进出口由本物理带库内的所有逻辑带库共用，无需分配。</span>
-          {effectiveSerial && (
-            <Button
-              type="link"
-              size="small"
-              style={{ padding: 0, height: 'auto' }}
-              onClick={() => {
-                openSharedIeDrawer(effectiveSerial, {
-                  label: mode === 'create' ? '返回新建逻辑带库向导' : '返回编辑逻辑带库',
-                  source: 'logical-library-form',
-                });
-              }}
-            >
-              查看共享进出口
-            </Button>
-          )}
-        </Space>
-      }
-    />
-  );
-
   const renderDriveSelector = () => {
     const resourceControlsDisabled = submitting || !inventoryCurrent;
     return (
@@ -670,8 +641,6 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
             })}
           </Space>
         )}
-
-        {renderSharedIeNotice()}
       </Space>
     );
   };

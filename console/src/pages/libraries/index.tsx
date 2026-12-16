@@ -20,10 +20,12 @@ import {
 import type { MenuProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
+  DeleteOutlined,
   DownOutlined,
   ExportOutlined,
   EyeOutlined,
   ImportOutlined,
+  PlusOutlined,
   ReloadOutlined,
   RightOutlined,
   SearchOutlined,
@@ -34,7 +36,7 @@ import { MonoText } from '@/components/MonoText';
 import { PageHeaderBar, formatDisplayTime } from '@/components/PageHeaderBar';
 import { StatusPill } from '@/components/StatusPill';
 import type { StatusPillTone } from '@/components/StatusPill';
-import { useLibraryContext } from '@/context/LibraryContext';
+import { ALL_LIBRARIES, useLibraryContext } from '@/context/LibraryContext';
 import { useTaskTracker } from '@/context/TaskTrackerContext';
 import { fetchLibraryContext } from '@/services/api';
 import { listDrives } from '@/services/drivesApi';
@@ -70,6 +72,7 @@ import type { EnrichedTape } from '@/services/tapesApi';
 import { generateOperationUuid, listTasks } from '@/services/tasksApi';
 import type { ManagementTask, ManagementTaskStatus } from '@/services/tasksApi';
 import type { InventoryState, LibraryContextResponse, LibrarySummary } from '@/services/types';
+import { AddLibraryDrawer, LibraryReviewDrawer, formatVendorModel } from './LibraryMembership';
 import { LibrarySlotViewTab } from './LibrarySlotViewTab';
 
 function isAbortError(err: unknown): boolean {
@@ -131,15 +134,6 @@ const TASK_KIND_LABELS: Record<string, string> = {
   'pool-delete': '删除磁带池',
 };
 
-function formatVendorModel(record: Pick<LibrarySummary, 'scsi_vendor_id' | 'model' | 'scsi_product_id'>): string {
-  const vendor = record.scsi_vendor_id?.trim() ?? '';
-  const model = (record.model ?? record.scsi_product_id ?? '').trim();
-  if (vendor && model) {
-    return model.toLowerCase().startsWith(vendor.toLowerCase()) ? model : `${vendor} ${model}`;
-  }
-  return model || vendor || '—';
-}
-
 function formatTapePresence(presence?: string | null): string {
   switch (presence) {
     case 'observed':
@@ -186,7 +180,10 @@ function formatTapeLocation(tape: EnrichedTape): string {
 const LibrariesPage: React.FC = () => {
   const {
     libraries,
+    pendingLibraries,
     selectedLibrary,
+    selectLibrary,
+    ready,
     activeLibrary,
     libraryContext,
     contextsByLibrary,
@@ -245,9 +242,18 @@ const LibrariesPage: React.FC = () => {
   const [lookupLoading, setLookupLoading] = useState(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
 
+  const [adding, setAdding] = useState(false);
+  const [review, setReview] = useState<{ library: LibrarySummary; details: boolean } | null>(null);
+  const managed = useMemo(() => [...libraries, ...(pendingLibraries ?? [])], [libraries, pendingLibraries]);
   const scopedLibraries = useMemo(
-    () => (activeLibrary ? [activeLibrary] : libraries),
-    [activeLibrary, libraries],
+    () => (activeLibrary ? [activeLibrary] : managed),
+    [activeLibrary, managed],
+  );
+
+  const addLibraryButton = (
+    <Button type="primary" disabled={isReadOnly} aria-label="添加物理带库" icon={<PlusOutlined />} onClick={() => setAdding(true)}>
+      添加物理带库
+    </Button>
   );
 
   const headerInventoryMeta = useMemo<{
@@ -346,6 +352,10 @@ const LibrariesPage: React.FC = () => {
 
   const loadDetail = useCallback(
     async (record: LibrarySummary, initialTab?: string) => {
+      if (record.registration_pending) {
+        setReview({ library: record, details: true });
+        return;
+      }
       detailAbortRef.current?.abort();
       const controller = new AbortController();
       detailAbortRef.current = controller;
@@ -714,6 +724,7 @@ const LibrariesPage: React.FC = () => {
       title: '管理状态',
       key: 'management_status',
       render: (_, record) => {
+        if (record.registration_pending) return <Tag color="blue">已登记 · 待接入</Tag>;
         const knownHandoff = handoffByLibrary[record.library_serial];
         if (knownHandoff) {
           const meta = handoffPhaseMeta(knownHandoff.phase);
@@ -770,13 +781,21 @@ const LibrariesPage: React.FC = () => {
         if (invState === 'uncollected') {
           return <Typography.Text type="secondary">未采集</Typography.Text>;
         }
-        if (Array.isArray(record.shared_ie_slots)) {
-          return <MonoText>{record.shared_ie_slots.length}</MonoText>;
-        }
-        if (typeof record.num_of_ieslots === 'number') {
-          return <MonoText>{record.num_of_ieslots}</MonoText>;
-        }
-        return '—';
+        const count = record.shared_ie_slots?.length ?? record.num_of_ieslots;
+        if (count == null) return '—';
+        return (
+          <Button
+            type="link"
+            size="small"
+            aria-label={`查看 ${record.library_serial} 的进出口管理`}
+            onClick={(event) => {
+              event.stopPropagation();
+              navigateWithScope('/ie-slots', { librarySerial: record.library_serial, logicalLibraryId: undefined, poolId: undefined });
+            }}
+          >
+            <MonoText>{count}</MonoText>
+          </Button>
+        );
       },
     },
     {
@@ -801,6 +820,7 @@ const LibrariesPage: React.FC = () => {
       title: '操作',
       key: 'actions',
       render: (_, record) => {
+        const pending = record.registration_pending;
         const menuItems: MenuProps['items'] = [
           {
             type: 'group',
@@ -811,7 +831,7 @@ const LibrariesPage: React.FC = () => {
                 label: '整库交还 (Release)',
                 icon: <ExportOutlined />,
                 danger: true,
-                disabled: isReadOnly,
+                disabled: isReadOnly || pending,
                 onClick: () => {
                   setPageError(null);
                   setReleaseTarget(record);
@@ -821,16 +841,25 @@ const LibrariesPage: React.FC = () => {
                 key: 'acquire',
                 label: '重新接管 (Acquire)',
                 icon: <ImportOutlined />,
-                disabled: isReadOnly,
+                disabled: isReadOnly || pending,
                 onClick: () => openAcquireDrawer(record),
               },
               {
                 key: 'handoff-status',
                 label: '查询交还状态',
+                disabled: pending,
                 icon: <SearchOutlined />,
                 onClick: () => openStatusDrawer(record),
               },
             ],
+          },
+          { type: 'divider' },
+          {
+            key: 'remove-management',
+            label: '移除管理',
+            icon: <DeleteOutlined />,
+            danger: true,
+            onClick: () => setReview({ library: record, details: false }),
           },
         ];
 
@@ -848,7 +877,7 @@ const LibrariesPage: React.FC = () => {
               size="small"
               type="link"
               icon={<SyncOutlined />}
-              disabled={isReadOnly}
+              disabled={isReadOnly || pending}
               loading={rescanLoadingSerial === record.library_serial}
               onClick={() => void handleRescan(record)}
             >
@@ -933,7 +962,8 @@ const LibrariesPage: React.FC = () => {
       <PageHeaderBar
         title="物理带库"
         breadcrumbs={[{ title: '首页概览', path: '/overview' }, { title: '物理带库' }]}
-        subtitle="查看物理带库设备、库存与槽位分布，提交重新盘点或执行整库交还与重新接管"
+        subtitle="管理物理带库的接入与移除，查看驱动器、库存和槽位分布"
+        primaryAction={addLibraryButton}
         inventoryCollectedAt={headerInventoryMeta.collectedAt}
         inventoryState={headerInventoryMeta.state}
         pageRefreshedAt={pageRefreshedAt}
@@ -976,13 +1006,58 @@ const LibrariesPage: React.FC = () => {
           dataSource={scopedLibraries}
           pagination={false}
           size="middle"
-          locale={{ emptyText: '暂无已配置的物理带库' }}
+          locale={{
+            emptyText: ready && !loading ? (
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无已纳管的物理带库">
+                {addLibraryButton}
+              </Empty>
+            ) : ready === false ? '暂时无法获取带库列表，请刷新重试' : '正在加载带库列表',
+          }}
           onRow={(record) => ({
             onClick: () => void loadDetail(record, 'basic'),
             style: { cursor: 'pointer' },
           })}
         />
       </Card>
+
+      {adding && (
+        <AddLibraryDrawer
+          managed={managed}
+          ready={ready === true && !loading}
+          readOnly={isReadOnly}
+          onClose={() => setAdding(false)}
+          onAdd={(library) => {
+            void refreshAll();
+            if (activeLibrary) selectLibrary(ALL_LIBRARIES);
+            setAdding(false);
+            setPageError(null);
+            setPageNotice({
+              type: 'success',
+              message: `已添加 ${getLibraryDisplayName(library)}`,
+              description: library.registration_pending ? '已登记设备，等待服务接入并核验驱动器。' : undefined,
+            });
+          }}
+        />
+      )}
+      {review && (
+        <LibraryReviewDrawer
+          library={review.library}
+          details={review.details}
+          readOnly={isReadOnly}
+          resolveNamespace={resolveNamespace}
+          onClose={() => setReview(null)}
+          onRemove={() => {
+            if (selectedLibrary === review.library.library_serial) selectLibrary(ALL_LIBRARIES);
+            void refreshAll();
+            setReview(null);
+            setPageError(null);
+            setPageNotice({
+              type: 'success',
+              message: `已移除管理 ${getLibraryDisplayName(review.library)}`,
+            });
+          }}
+        />
+      )}
 
       {/* Detail Drawer with 6 Tabs */}
       <Drawer

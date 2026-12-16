@@ -96,6 +96,10 @@ const TapesPage: React.FC = () => {
   const [selectedLogicalLibrary, setSelectedLogicalLibrary] = useState<string>('');
   const [selectedPool, setSelectedPool] = useState<string>('');
   const [searchText, setSearchText] = useState<string>('');
+  const [presenceFilter, setPresenceFilter] = useState(() => {
+    const initial = new URLSearchParams(window.location.search).get('presence');
+    return initial === 'observed' || initial === 'not_observed' ? initial : 'all';
+  });
   const [purposeFilter, setPurposeFilter] = useState<PurposeFilterValue>('all');
   const [pooledFilter, setPooledFilter] = useState<PooledFilterValue>('all');
   const [onlineFilter, setOnlineFilter] = useState<OnlineFilterValue>('all');
@@ -483,6 +487,9 @@ const TapesPage: React.FC = () => {
     const allowedDrives = activeLL?.resources?.drives ? new Set(activeLL.resources.drives) : null;
 
     return tapes.filter((tape) => {
+      if (presenceFilter !== 'all' && resolveTapePresence(tape) !== presenceFilter) {
+        return false;
+      }
       const poolId = resolveTapePoolId(tape);
       const poolName = resolveTapePoolName(tape) ?? '';
       const purpose = resolveTapePurpose(tape);
@@ -575,6 +582,7 @@ const TapesPage: React.FC = () => {
     selectedPool,
     logicalLibraries,
     allowedPoolIdsForActiveLL,
+    presenceFilter,
     purposeFilter,
     pooledFilter,
     onlineFilter,
@@ -584,6 +592,7 @@ const TapesPage: React.FC = () => {
 
   const hasClientFilterActive =
     Boolean(searchText.trim()) ||
+    presenceFilter !== 'all' ||
     purposeFilter !== 'all' ||
     pooledFilter !== 'all' ||
     onlineFilter !== 'all' ||
@@ -1042,6 +1051,18 @@ const TapesPage: React.FC = () => {
                 { value: 'online', label: '在线' },
                 { value: 'offline', label: '离线' },
                 { value: 'blacklisted', label: '已拉黑' },
+              ]}
+            />
+            <Select
+              aria-label="按库存状态筛选"
+              style={{ minWidth: 130 }}
+              value={presenceFilter}
+              onChange={setPresenceFilter}
+              options={[
+                { value: 'all', label: '全部库存状态' },
+                { value: 'observed', label: '已发现' },
+                { value: 'not_observed', label: '本次未发现' },
+                { value: 'unknown', label: '库存未知' },
               ]}
             />
             <Select

@@ -658,6 +658,62 @@ const state = {
   },
 };
 
+const initialRevision = '00000000-0000-0000-0000-000000000000';
+const available = new Map();
+const membershipReceipts = new Map();
+for (const [letter, count] of [['C', 2], ['D', 1]]) {
+  const lib = structuredClone(state.libraries['LIB-B']);
+  const serial = 'DEMO-LIB-' + letter;
+  const drives = Array.from({ length: count }, (_, i) => ({
+    ...lib.drives[0], serial: 'DEMO-' + letter + '0' + (i + 1), library_serial: serial, address: 256 + i,
+  }));
+  available.set(serial, {
+    ...lib, library_serial: serial, changer_serial: serial, name: '带库 ' + letter, namespace: crypto.randomUUID(),
+    drives, drive_serials: drives.map(d => d.serial),
+    drivePolicies: Object.fromEntries(drives.map(d => [d.serial, { ...lib.drivePolicies.DB1 }])),
+    pools: [], tasks: [], tapes: [],
+  });
+}
+
+async function changeMembership(req, res, target) {
+  const add = target === null;
+  let body;
+  try { body = await readBody(req); } catch { return sendJson(res, 400, { error: 'invalid_json' }); }
+  const { library_serial: serial, name, operation, membership_revision: revision } = body || {};
+  const namespace = req.headers['x-tapers-catalog-namespace'];
+  if (body?.version !== 1 || !/^[a-z0-9_-]{1,64}$/i.test(serial || '') ||
+      (!add && (serial !== target || name !== undefined)) || req.headers['x-tapers-logical-library'] ||
+      !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(operation || '') || operation === initialRevision ||
+      (name !== undefined && (typeof name !== 'string' || !name.trim() || name !== name.trim() || name.length > 64))) {
+    return sendJson(res, 400, { error: 'invalid_request' });
+  }
+  const key = JSON.stringify([add, namespace, body]);
+  const previous = membershipReceipts.get(operation);
+  if (previous) {
+    return previous.key === key ? sendJson(res, 200, previous.receipt) : sendJson(res, 409, { error: 'request_conflict' });
+  }
+  const lib = add ? available.get(serial) : Object.hasOwn(state.libraries, serial) && state.libraries[serial];
+  if (!lib || (lib.membership_revision ?? initialRevision) !== revision) {
+    return sendJson(res, 409, { error: 'membership_changed', detail: '纳管状态已变化，请刷新核对' });
+  }
+  if (namespace !== lib.namespace) return sendJson(res, 409, { error: 'namespace_changed' });
+  if (add) {
+    lib.name = name || serial;
+    state.libraries[serial] = lib;
+    available.delete(serial);
+  } else {
+    if (lib.pools.length || lib.logicalLibraries.length || lib.tasks.some(t => ['running', 'queued'].includes(t.status))) {
+      return sendJson(res, 409, { error: 'library_busy', detail: '仍有关联资源或未结束的任务' });
+    }
+    available.set(serial, lib);
+    delete state.libraries[serial];
+  }
+  lib.membership_revision = operation;
+  const receipt = { version: 1, operation, library_serial: serial, managed: add, registration_pending: false };
+  membershipReceipts.set(operation, { key, receipt });
+  return sendJson(res, 200, receipt);
+}
+
 function computeUnallocated(lib) {
   const usedDrives = new Set();
   const usedStorage = new Set();
@@ -740,6 +796,7 @@ function buildLibrarySummary(lib) {
     version: 1,
     library_serial: lib.library_serial,
     changer_serial: lib.changer_serial,
+    membership_revision: lib.membership_revision ?? initialRevision,
     serial: lib.library_serial,
     name: lib.name,
     model: lib.model,
@@ -1059,7 +1116,17 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    if (method === 'POST' && pathname === '/admin/libraries') return await changeMembership(req, res, null);
+    const removeLibrary = pathname.match(/^\/admin\/libraries\/([^/]+)$/);
+    if (method === 'DELETE' && removeLibrary) return await changeMembership(req, res, decodeURIComponent(removeLibrary[1]));
     if (method === 'GET' && pathname === '/admin/libraries') {
+      const scope = urlObj.searchParams.get('scope') ?? 'managed';
+      if (!['managed', 'available'].includes(scope) || (scope === 'available' && urlObj.searchParams.has('library'))) {
+        return sendJson(res, 400, { error: 'invalid_scope' });
+      }
+      if (scope === 'available') {
+        return sendJson(res, 200, { version: 1, items: Array.from(available.values(), buildLibrarySummary) });
+      }
       const filterSerial = urlObj.searchParams.get('library');
       const libs = filterSerial
         ? Object.values(state.libraries).filter((l) => l.library_serial === filterSerial)

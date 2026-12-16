@@ -30,6 +30,27 @@ describe('http transport layer', () => {
     jest.restoreAllMocks();
   });
 
+  it('allows queries but never sends mutations from a read-only console', async () => {
+    const mode = document.createElement('meta');
+    mode.name = 'tape-vault-mode';
+    mode.content = 'read-only';
+    document.head.appendChild(mode);
+    const fetchMock = mockFetchResponse(200, { items: [] });
+    global.fetch = fetchMock as unknown as typeof fetch;
+    try {
+      await apiRequest('/admin/libraries');
+      for (const method of ['POST', 'PATCH', 'PUT', 'DELETE'] as const) {
+        await expect(apiRequest('/libraries/LIB01/admin/pools', { method })).rejects.toMatchObject({
+          status: 405,
+          error: 'read_only',
+        });
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      mode.remove();
+    }
+  });
+
   it('prefixes paths with /api and injects namespace and logical library headers', async () => {
     const fetchMock = mockFetchResponse(200, { items: [], next: null });
     global.fetch = fetchMock as unknown as typeof fetch;

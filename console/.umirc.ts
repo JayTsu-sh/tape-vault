@@ -16,6 +16,7 @@ export default defineConfig({
     { path: '/libraries', component: '@/pages/libraries' },
     { path: '/logical-libraries', component: '@/pages/logical-libraries' },
     { path: '/drives', component: '@/pages/drives' },
+    { path: '/ie-slots', component: '@/pages/ie-slots' },
     { path: '/tapes', component: '@/pages/tapes' },
     { path: '/pools', component: '@/pages/pools' },
     { path: '/tasks', component: '@/pages/tasks' },

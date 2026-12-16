@@ -1,0 +1,53 @@
+# Separate, read-only console for three ltfsd management HTTP endpoints.
+# Mount as /etc/nginx/templates/default.conf.template in nginx:alpine.
+upstream tape_catalog {
+    server ${LTFSD_NODE_1};
+    server ${LTFSD_NODE_2};
+    server ${LTFSD_NODE_3};
+    keepalive 8;
+}
+
+# Only catalog queries used by the console. No file, object or device endpoints.
+map $uri $catalog_query {
+    default 0;
+    /api/admin/libraries 1;
+    ~^/api/admin/replicated-pools/[a-fA-F0-9-]+$ 1;
+    ~^/api/libraries/[^/]+/admin/(context|library|policy|nodes|drives|tapes|pools|logical-libraries|tasks)$ 1;
+    ~^/api/libraries/[^/]+/admin/(nodes|drives|tapes|pools|pool-create|logical-libraries|library/handoffs|logical-libraries/activation)/[^/]+$ 1;
+    ~^/api/libraries/[^/]+/admin/pools/[^/]+/tapes(/[^/]+)?$ 1;
+    ~^/api/libraries/[^/]+/admin/tasks/[0-9]+/[a-fA-F0-9-]+$ 1;
+}
+
+server {
+    listen 80;
+    server_name _;
+    absolute_redirect off;
+    root /usr/share/nginx/html;
+
+    location = / { return 302 /console/overview; }
+    location /console/ {
+        try_files $uri $uri/ /console/index.html;
+        sub_filter '</head>' '<meta name="tape-vault-mode" content="read-only"></head>';
+        add_header Cache-Control "no-store";
+    }
+    location /api/ {
+        default_type application/json;
+        if ($request_method != GET) { return 405 '{"error":"read_only"}'; }
+        if ($catalog_query = 0) { return 404 '{"error":"not_found"}'; }
+        access_log off;
+        add_header Cache-Control "no-store" always;
+        proxy_pass http://tape_catalog/;
+        proxy_http_version 1.1;
+        proxy_pass_request_body off;
+        proxy_pass_request_headers off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Connection "";
+        proxy_set_header Accept application/json;
+        proxy_set_header X-Tapers-Catalog-Namespace $http_x_tapers_catalog_namespace;
+        proxy_set_header X-Tapers-Logical-Library $http_x_tapers_logical_library;
+        proxy_connect_timeout 3s;
+        proxy_next_upstream error timeout http_502 http_504;
+        proxy_next_upstream_tries 3;
+    }
+    location / { return 404; }
+}

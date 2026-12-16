@@ -79,7 +79,7 @@ const LIST_FIXTURE_A = {
 };
 
 const TestControls: React.FC = () => {
-  const { selectLibrary, sharedIeDrawer, closeSharedIeDrawer } = useLibraryContext();
+  const { selectLibrary } = useLibraryContext();
   return (
     <div>
       <button type="button" onClick={() => selectLibrary('LIB-A')}>
@@ -88,14 +88,6 @@ const TestControls: React.FC = () => {
       <button type="button" onClick={() => selectLibrary('LIB-B')}>
         select-LIB-B
       </button>
-      {sharedIeDrawer.open && (
-        <div data-testid="mock-shared-ie-drawer">
-          <span>shared-ie:{sharedIeDrawer.librarySerial}</span>
-          <button type="button" onClick={() => closeSharedIeDrawer()}>
-            close-shared-ie
-          </button>
-        </div>
-      )}
     </div>
   );
 };
@@ -208,7 +200,7 @@ describe('LogicalLibrariesPage (P03)', () => {
     // AC13: NO I/E allocation card or table column
     expect(screen.queryByText('未分配 I/E 槽')).not.toBeInTheDocument();
     expect(screen.queryByText('I/E 槽')).not.toBeInTheDocument();
-    expect(screen.getByText('进出口由本物理带库内的所有逻辑带库共用，无需分配。')).toBeInTheDocument();
+    expect(screen.queryByText('共享进出口')).not.toBeInTheDocument();
 
     // Open detail drawer
     await user.click(screen.getByRole('button', { name: '详情' }));
@@ -225,10 +217,10 @@ describe('LogicalLibrariesPage (P03)', () => {
     expect(within(drawer).queryByText(/观测节点/)).not.toBeInTheDocument();
     expect(within(drawer).queryByText(/Node 1/)).not.toBeInTheDocument();
     expect(within(drawer).queryByText(/目录命名空间/)).not.toBeInTheDocument();
-    expect(within(drawer).getByRole('button', { name: '查看共享进出口' })).toBeInTheDocument();
+    expect(within(drawer).getByRole('button', { name: '进出口管理' })).toBeInTheDocument();
   });
 
-  it('4-step create wizard preserves form state across Shared I/E drawer open/close and submits ie_slots: [] (AC13, AC16)', async () => {
+  it('4-step create wizard omits I/E controls and submits ie_slots: [] (AC13, AC16)', async () => {
     const storage = createMemoryStorage();
     const postBodies: string[] = [];
 
@@ -262,21 +254,9 @@ describe('LogicalLibrariesPage (P03)', () => {
     await user.click(within(drawer).getByLabelText('D2'));
     await user.click(within(drawer).getByRole('button', { name: '下一步' }));
 
-    // Step 3: select storage slots + open & close Shared I/E drawer (AC16!)
-    expect(within(drawer).getByText(/进出口由本物理带库内的所有逻辑带库共用，无需分配/)).toBeInTheDocument();
+    // Only storage slots can be selected at this step.
+    expect(within(drawer).queryByText(/共享进出口|进出口管理|I\/E/)).not.toBeInTheDocument();
     await user.click(within(drawer).getByLabelText(/存储槽\s*1003/));
-
-    // Open Shared I/E side drawer
-    await user.click(within(drawer).getByRole('button', { name: '查看共享进出口' }));
-    expect(await screen.findByTestId('mock-shared-ie-drawer')).toHaveTextContent('shared-ie:LIB-A');
-
-    // Close Shared I/E side drawer
-    await user.click(screen.getByRole('button', { name: 'close-shared-ie' }));
-    await waitFor(() => {
-      expect(screen.queryByTestId('mock-shared-ie-drawer')).not.toBeInTheDocument();
-    });
-
-    // Verify slot selection is still checked after closing Shared I/E drawer
     expect(within(drawer).getByLabelText(/存储槽\s*1003/)).toBeChecked();
 
     // Step 4: review & submit (ZERO I/E items)

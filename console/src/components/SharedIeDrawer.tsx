@@ -20,7 +20,7 @@ import {
   ToolOutlined,
 } from '@ant-design/icons';
 import { useLibraryContext } from '@/context/LibraryContext';
-import { getLibraryDetail } from '@/services/librariesApi';
+import { extractSharedIeSlots, getLibraryDetail } from '@/services/librariesApi';
 import { formatUserFacingError } from '@/services/http';
 import type { SharedIeSlotItem, SlotItemStatus } from '@/services/types';
 import { MonoText } from './MonoText';
@@ -37,61 +37,6 @@ const SLOT_STATUS_META: Record<
   reserved: { label: '已预留', tone: 'warning', icon: <CloseCircleOutlined /> },
   unknown: { label: '未知', tone: 'neutral', icon: <QuestionCircleOutlined /> },
 };
-
-function normalizeSharedIeSlots(raw: unknown): SharedIeSlotItem[] | null {
-  if (!Array.isArray(raw)) {
-    return null;
-  }
-  return raw.map((entry, idx) => {
-    const obj = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
-    const address = typeof obj.address === 'number' ? obj.address : idx + 1;
-    const displayIndex =
-      typeof obj.display_index === 'number' ? obj.display_index : idx + 1;
-    const rawStatus = typeof obj.status === 'string' ? obj.status : '';
-    const barcode = typeof obj.barcode === 'string' && obj.barcode ? obj.barcode : null;
-    let status: SlotItemStatus = 'unknown';
-    if (
-      rawStatus === 'empty' ||
-      rawStatus === 'data' ||
-      rawStatus === 'cleaning' ||
-      rawStatus === 'reserved' ||
-      rawStatus === 'unknown'
-    ) {
-      status = rawStatus;
-    } else if (barcode) {
-      status = 'data';
-    }
-    return {
-      address,
-      display_index: displayIndex,
-      status,
-      barcode,
-      pool_id: typeof obj.pool_id === 'string' ? obj.pool_id : null,
-      pool_name: typeof obj.pool_name === 'string' ? obj.pool_name : null,
-      logical_library_id:
-        typeof obj.logical_library_id === 'string' ? obj.logical_library_id : null,
-      logical_library_name:
-        typeof obj.logical_library_name === 'string' ? obj.logical_library_name : null,
-    };
-  });
-}
-
-function extractSharedIeSlotsFromDetail(detail: Record<string, unknown>): SharedIeSlotItem[] | null {
-  if (Array.isArray(detail.shared_ie_slots)) {
-    return normalizeSharedIeSlots(detail.shared_ie_slots);
-  }
-  const inventory = detail.inventory as Record<string, unknown> | null | undefined;
-  const slotLayout = inventory?.slot_layout as Record<string, unknown> | null | undefined;
-  if (slotLayout) {
-    if (Array.isArray(slotLayout.shared_ie_slots)) {
-      return normalizeSharedIeSlots(slotLayout.shared_ie_slots);
-    }
-    if (Array.isArray(slotLayout.ie_slots)) {
-      return normalizeSharedIeSlots(slotLayout.ie_slots);
-    }
-  }
-  return null;
-}
 
 export const SharedIeDrawer: React.FC = () => {
   const {
@@ -152,9 +97,7 @@ export const SharedIeDrawer: React.FC = () => {
       if (reqSeqRef.current !== seq) {
         return;
       }
-      const extracted = extractSharedIeSlotsFromDetail(
-        res.library as unknown as Record<string, unknown>,
-      );
+      const extracted = extractSharedIeSlots(res.library);
       setSlots(extracted);
     } catch (err) {
       if (reqSeqRef.current !== seq) {

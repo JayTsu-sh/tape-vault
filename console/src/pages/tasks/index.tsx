@@ -186,6 +186,7 @@ const TasksPage: React.FC = () => {
     libraries,
     selectedLibrary,
     isAllLibraries,
+    isReadOnly,
     selectedLibrarySerial,
     namespace,
     contextsByLibrary,
@@ -205,7 +206,9 @@ const TasksPage: React.FC = () => {
   const [tasks, setTasks] = useState<ManagementTask[]>([]);
   const [nextCursors, setNextCursors] = useState<Record<string, string>>({});
   const [cursorStack, setCursorStack] = useState<CursorPageMap[]>([{}]);
-  const [statusFilter, setStatusFilter] = useState<TaskStatusFilter>('all');
+  const [statusFilter, setStatusFilter] = useState<TaskStatusFilter>(() =>
+    new URLSearchParams(window.location.search).get('status') === 'running' ? 'running' : 'all',
+  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [failedLibraries, setFailedLibraries] = useState<string[]>([]);
@@ -750,6 +753,7 @@ const TasksPage: React.FC = () => {
               size="small"
               type="primary"
               loading={busy}
+              disabled={isReadOnly}
               onClick={() => void handleRetryIntent(intent)}
             >
               按原操作重试
@@ -1046,6 +1050,7 @@ const TasksPage: React.FC = () => {
                 <Button
                   size="small"
                   danger
+                  disabled={isReadOnly}
                   loading={cancellingOp === selectedTask.operation}
                   onClick={() => void handleCancelTask(selectedTask)}
                 >

@@ -329,3 +329,30 @@ describe('librariesApi', () => {
     ).toEqual({ collected: false, occupied: null, total: null });
   });
 });
+
+describe('physical I/E inventory layout', () => {
+  const inventory = {
+    num_of_ieslots: 5,
+    slot_layout: { ie_start: 101, storage_start: 1001 },
+    volumes: [
+      { element_type: 3, address: 101, medium_type: 2, barcode: 'CLN001' },
+      { element_type: 3, address: 104, medium_type: 1, barcode: 'DATA01' },
+      { element_type: 2, address: 1001, medium_type: 1, barcode: 'DATA02' },
+    ],
+  };
+  it('uses the physical address map and counts occupied shared slots once', () => {
+    const lib = { library_serial: 'A', inventory };
+    const slots = extractSharedIeSlots(lib);
+    expect(slots?.map(s => s.address)).toEqual([101, 102, 103, 104, 105]);
+    expect(slots?.map(s => s.status)).toEqual(['cleaning', 'empty', 'empty', 'data', 'empty']);
+    expect(slots?.[3]).toMatchObject({ barcode: 'DATA01', display_index: 4 });
+    expect(computeSharedIeSummary([lib, lib])).toEqual({ collected: true, total: 5, occupied: 2 });
+  });
+  it('does not turn incomplete or contradictory inventory into empty slots', () => {
+    expect(extractSharedIeSlots({ inventory: { ...inventory, volumes: undefined } })).toBeNull();
+    expect(extractSharedIeSlots({ inventory: { ...inventory, slot_layout: null } })).toBeNull();
+    expect(extractSharedIeSlots({ inventory: { ...inventory, volumes: [...inventory.volumes, inventory.volumes[0]] } })).toBeNull();
+    expect(extractSharedIeSlots({ inventory: { ...inventory, slot_layout: { ie_start: 65535 } } })).toBeNull();
+    expect(extractSharedIeSlots({ inventory: { ...inventory, volumes: [] } })?.every(s => s.status === 'empty')).toBe(true);
+  });
+});

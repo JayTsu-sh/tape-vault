@@ -150,7 +150,7 @@ describe('P06 PoolsPage', () => {
     expect(screen.getByText('PB')).toBeInTheDocument();
   });
 
-  it('runs 5-step creation wizard with blocked precheck reason, non-preselected format auth, and UUID status lookup without duplicate POST (AC10)', async () => {
+  it('runs 4-step creation wizard with blocked precheck reason, non-preselected format auth, and UUID status lookup without duplicate POST (AC10)', async () => {
     const postCreateCalls: string[] = [];
 
     global.fetch = jest.fn(async (url: string, init?: RequestInit) => {
@@ -187,6 +187,16 @@ describe('P06 PoolsPage', () => {
           namespace: NS_A,
           pool: POOL_EMPTY,
           items: [],
+          next: null,
+        });
+      }
+      if (url.startsWith('/api/libraries/LIB-A/admin/tapes?')) {
+        return jsonResponse(200, {
+          library_serial: 'LIB-A',
+          namespace: NS_A,
+          items: ['T00001L8', 'T00002L8'].map((barcode, address) => ({
+            barcode, address, location_kind: 'homeslot', presence: 'observed',
+          })),
           next: null,
         });
       }
@@ -251,21 +261,13 @@ describe('P06 PoolsPage', () => {
     expect(screen.getByText('empty-pool-renamed')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /取\s*消/ }));
 
-    // Open 5-step creation wizard
     await user.click(screen.getByRole('button', { name: /创建磁带池/ }));
-
-    // Step 1 -> Step 2 (LIB-A auto-selected since only 1 library)
-    await user.click(screen.getByRole('button', { name: '下一步' }));
-
-    // Step 2: enter pool name
     await user.type(screen.getByLabelText('磁带池名称'), 'new-pool');
     await user.click(screen.getByRole('button', { name: '下一步' }));
-
-    // Step 3: enter 2 tapes
-    await user.type(screen.getByLabelText('选带条码输入'), 'T00001L8, T00002L8');
+    await user.click(await screen.findByLabelText('选择磁带 T00001L8'));
+    await user.click(screen.getByLabelText('选择磁带 T00002L8'));
     await user.click(screen.getByRole('button', { name: '下一步' }));
 
-    // Step 4: precheck shows blocked barcode & reason, format auth NOT pre-selected
     await waitFor(() => {
       expect(screen.getByText('T00002L8')).toBeInTheDocument();
       expect(screen.getByText('该磁带已归属其他磁带池')).toBeInTheDocument();
@@ -275,6 +277,10 @@ describe('P06 PoolsPage', () => {
     expect(screen.getByText(/保留已有卷/)).toBeInTheDocument();
     // Next button blocked because precheck returned blocked
     expect(screen.getByRole('button', { name: '下一步' })).toBeDisabled();
+
+    await user.click(screen.getByText('移除被拒磁带并返回选带'));
+    expect(await screen.findByLabelText('选择磁带 T00001L8')).toBeChecked();
+    expect(screen.getByLabelText('选择磁带 T00002L8')).not.toBeChecked();
 
     // Close wizard and verify UUID progress lookup does NOT trigger a 2nd POST create
     await user.click(screen.getByRole('button', { name: /取\s*消/ }));
