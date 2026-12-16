@@ -2,7 +2,7 @@
 
 适用版本：首版开发版本，2026-11-09。以当前源码及相应特性构建产物为依据。主要面向使用 FDB 集群管理多个真实带库的运维人员。
 
-模型为 **Library → Pool → Tape**：一个池只属于一个带库，数据带最多属于一个池；未分池带和清洗带属于带库库存。每个带库显示参与节点 `nodes` 和唯一就绪执行节点 `active_node`，多个库的执行节点尽量分散。完整语义见[管理模型](management-model.md)。
+普通池绑定一个物理 Library，启用逻辑库后按其资源范围管理；多副本池由固定普通池成员承载。数据带最多归属一个普通池，未分池带和清洗带属于物理库库存。机械手与驱动器分别取得执行权，`active_node` 仅为库级观测。完整语义见[管理模型](management-model.md)、[逻辑库](reference/logical-libraries.md) 和[多副本池](fdb-pool-management.md#多副本池)。
 
 ## 目录
 
@@ -138,7 +138,7 @@ ctl library show LIBRARY_SERIAL -a active_node --json
 
 两种选库形式择一使用。关键字段：`serial`、`model`、`num_of_drives`、`num_of_slots`、`num_of_ieslots`、`nodes`、`active_node`、`inventory_observation`。
 
-`active_node` 表示已经完成接管并就绪的设备执行节点；没有就绪节点时为 `null`。`host_device_name` 属于 `host_device_node` 指定的主机，不能把它当作其他主机的 `/dev/sgN`。库存时间和 owner 轮次用于判断观测是否属于当前执行者。
+在逐驱动器 HA 中，`active_node` 为库级机械手执行状态的就绪节点观测，无对应证据时为 `null`；不能据此推断所有驱动器由该节点持有或可以读写。`host_device_name` 属于 `host_device_node` 指定的主机，不能把它当作其他主机的 `/dev/sgN`。库存时间和 owner 轮次用于判断观测是否属于当前执行者。
 
 ### library rescan
 

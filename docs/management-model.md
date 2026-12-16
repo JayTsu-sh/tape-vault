@@ -2,30 +2,33 @@
 
 运行时必须与 GPFS/EE 解耦：FDB 是目录、归属、异步任务及通知的权威；S3、FUSE、导入与已分配卷刷新直接使用本项目的 SCSI/LTFS 链路。`-P` 指池内逻辑路径，不能要求 GPFS 挂载、DMAPI 或 HSM stub。真实 EE 环境只用于对照研究，具体边界及独立运行验收见 [ADR：GPFS 独立运行时](adr/0002-gpfs-independent-runtime.md)。
 
-状态：用户确认，2026-11-04。指定的 13 项 CLI/HTTP 已实现并完成限定路径的真实带库验收，详见[现场报告](../.scratch/ltfs-ha/reports/management-model-physical-20261104.md)。本文件规定首版 CLI、HTTP 管理接口、持久化结构和验收行为；未覆盖的边界不得扩大为已验收。领域词汇见 [CONTEXT.md](../CONTEXT.md)，决策见 [ADR](adr/0001-library-pool-tape-management.md)。
+状态：管理模型于 2026-11-04 经用户确认；当时指定的 13 项 CLI/HTTP 的限定实带验收见[现场报告](../.scratch/ltfs-ha/reports/management-model-physical-20261104.md)，不能作为后续逐驱动器版本的全量验收。本文件保留管理业务约束；现役执行权与资源归属分别以 [ADR 0005](adr/0005-drive-level-ha.md)、[逻辑库 ADR 0003](adr/0003-logical-library-resource-boundary.md) 和 [池 ADR 0004](adr/0004-physical-and-replicated-pools.md) 为准，具体接口以 [FDB 规范](foundationdb.md) 与当前 CLI 为准。领域词汇见 [CONTEXT.md](../CONTEXT.md)。
 
 ## 关系和身份
 
 ```mermaid
 flowchart TD
   N[多个 Node] -->|共同参与管理| L[多个 Library]
-  L -->|每库一个就绪执行者| A[active_node]
-  L -->|一对多| P[Pool]
+  L -->|一个机械手| A[Changer]
+  L -->|多个独立执行资源| D[Drive]
+  L -->|可选资源划分| G[Logical Library]
+  L -->|未启用逻辑库时| P[普通 Pool]
+  G -->|一对多| P
   P -->|一对多| T[Tape]
   L -->|库存中尚未分池| U[unassigned Tape]
 ```
 
 - Library 用真实 changer serial 标识，绑定该库驱动器；每库独立管理、隔离、接管及处理任务。
-- Pool 用不可复用 UUID 标识，只属于一个 Library；库内名称唯一，可变更名称。每池拥有独立文件命名空间。
+- 普通 Pool 用不可复用 UUID 标识，绑定一个物理带库；启用逻辑带库后归属该物理库中的逻辑库。名称与作用域遵循现行池协议，每池拥有独立文件命名空间。多副本池按 ADR 0004 使用固定底层池集合，不等同于跨物理库的普通池。
 - Tape 的运维选择使用库内条码；介质文件系统身份使用实际 LTFS volume UUID，不能互相替代。每盘数据带同时最多属于一个 Pool。
 - 物理库存包含未分池数据带和清洗带。库级 `tape list` 显示它们；池级列表只显示该池成员。清洗带不允许索引导入。
 - 不提供 nodegroup 实体、默认 G0、分组接口、池/驱动器分组属性或分组调度条件。
 
 ## 节点与执行权
 
-`library show` 包含 `nodes` 和 `active_node`。`nodes` 是该库参与节点的清单，区分配置身份与实际观测，不凭配置推断节点健康。`active_node` 是已完成该库接管并达到就绪状态的设备 owner；没有就绪 owner 时返回 null，不能把候选、优选目标或 Raft Leader 当作 active_node。
+`library show` 包含 `nodes` 和 `active_node`。`nodes` 是该库参与节点的报告，区分配置身份与实际观测。现役 FDB 查询的 `active_node` 来自机械手控制状态中已 fenced、executor_ready 且未停机的执行者；无此证据则为 null。它是库级观测字段，不代表所有驱动器由该节点持有，也不是数据操作执行许可。驱动器的实际执行轮次、权限和介质状态须独立核验。
 
-一个 Node 可以管理多个 Library；一个 Library 可以由多个 Node 参与管理。每库同时最多一个就绪设备 owner，不同库可有不同 owner。节点足够且路径健康时尽量分散各库的 active_node；候选不足时允许集中，不能为分散而让可服务的库不可用。健康 owner 的调整需稳定等待、空闲安全点和尽量少迁移，避免持续抖动；故障接管不等待均衡。HTTP 网关 VIP 的持有者不计作带库负载。
+一个 Node 可参与多个物理库。每座物理库的机械手独占执行，每台驱动器分别取得 Raft 多数派许可、设备 PR 和 FDB 执行轮次；同库不同设备可由不同节点承接。健康资源迁移仅在安全边界执行，避免抖动，不为均衡牺牲可用性；故障接管不等待均衡。HTTP VIP 持有者不代表任何驱动器的执行权。管理任务仍遵守 [管理命令互斥](management-task-exclusion.md) 的已批准范围；不能把逐设备并行理解为取消库级管理屏障。
 
 设备任务开始前先提交当前实例/轮次的 busy 证明，结束后报告 idle；健康迁移须在同一共识状态机消费仍有效的 idle 序号，不能用查询时的旧空闲观测绕过进行中的设备任务。所有真实转移继续执行多数派许可、接管轮次、设备 PR/fencing、恢复和就绪确认。调度目标改变不等于设备所有权已经改变；安全性优先于均衡。
 
@@ -187,7 +190,7 @@ Writing 的未写关闭另要求 actor 本轮实读证明：DP 紧邻 EOD、原�
 
 软件必须验证真实 FDB 事务、CLI/HTTP 同源、跨库/跨池拒绝、游标绑定、空池删除约束、无节点组字段、异步快速受理与任务持久性、owner 切换/重放/回滚、真实 EE index 结构和 named-root 行为，以及多库软分散的稳定与故障回退。
 
-现场必须在真实 IBM 带库验证：多库 nodes/active_node 正确、健康节点充足时 active_node 分散、池创建/列表/删除不触带、库存查询不隐式扫描 index、指定介质异步导入到 FDB 并查询最终结果、目录及原物理来源一致、正常重启后任务和结果可查询。按实际条件验证接管/再均衡，记录全部失败与未覆盖边界，不用 Holo 代替。
+现场必须在真实 IBM 带库验证：多库 nodes/active_node 观测正确、各机械手与驱动器执行权独立且无冲突、池创建/列表/删除不触带、库存查询不隐式扫描 index、指定介质异步导入到 FDB 并查询最终结果、目录及原物理来源一致、正常重启后任务和结果可查询。按实际条件验证接管/再均衡，记录全部失败与未覆盖边界，不用 Holo 代替。
 
 首版更改持久格式时先逐项归档核验受影响实验数据，再清理并重建，不实现旧分组或旧请求的读取回退；集群 FDB 系统数据和真实介质内容不得混同于应用实验元数据。
 

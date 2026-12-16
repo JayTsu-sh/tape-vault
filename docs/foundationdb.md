@@ -114,9 +114,13 @@ ltfsctl -e NODE:7401 --library SERIAL fdb control list --limit 100
 
 客户端先只读准备并核对 namespace，再用0600、不覆盖、文件与父目录 fsync 保存稳定请求，策略管理提交后等待终态，磁带导入则异步返回任务号。文件已存在时直接失败，避免把原请求覆盖成新身份。响应丢失或进程重启后保留文件，通过 control run/status 使用原 UUID 与请求代次；不得重新生成请求来猜测首次结果。保存文件损坏、符号链接或非规范 JSON 均拒绝。默认客户端构建无需 FDB SDK。
 
-策略与原生生命周期任务写入需要 writer 模式，池管理及显式 rescan、assign、move 也可在 owner-readonly 受理；非 owner 最多转发一次，登记与执行分别核对 Active 路由和 owner epoch；设备 actor 还须持有 Serving 许可才执行。FDB 先原子登记 queued 请求和队列索引，执行时把策略变更、成功/失败终态及队列移除放进同一事务。策略任务的取消与执行原子竞争；介质任务进入 running 后，取消会请求分批回滚，回滚完成才进入 cancelled。终态不可更改。业务修订冲突保存为 failed；损坏或权威变化停止本轮服务。queued/running/failed/cancelled 均不表示介质写入成功。执行器接任后自动继续未结束队列。
+策略与原生生命周期任务写入需要 writer 模式，池管理及显式 rescan、assign、move 也可在 owner-readonly 受理；非 owner 最多转发一次，登记与执行分别核对 Active 路由和 owner epoch；设备 actor 还须持有 Serving 许可才执行。FDB 先原子登记 queued 请求和队列索引，执行时把策略变更、成功/失败终态及队列移除放进同一事务。策略任务的取消与执行原子竞争；支持运行中取消的介质任务按各自协议结清原操作及必要回滚后才进入 cancelled。终态不可更改。业务修订冲突保存为 failed；损坏或权威变化停止本轮服务。queued/running/failed/cancelled 均不表示介质写入成功。执行器接任后自动继续未结束队列。
 
 每个请求是最多4 KiB的规范 JSON，字段严格为 version=1、library、namespace、epoch、operation、change。池、驱动及磁带变更带预期 revision；CLI 从当前资源读取后填入，提交前资源再次变化时失败而不覆盖。
+
+持久管理任务账本：任务与队列按 namespace、真实物理库、请求代次及 operation 隔离；请求指纹绑定完整参数。每库排队/执行索引上限为 100（`MAX_QUEUED`），超额返回 `ManagementQueueFull`，调用方有界退避。已有相同原请求优先返回原记录，不因队列已满而新建任务；同身份不同指纹拒绝。登记/状态变更、队列索引与 `task.status.changed` 通知在同一 FDB 事务内完成；读取核对原任务、队列和通知投影，不自动补齐孤立记录或以测试注入冒充真实状态。通知写入失败中止业务事务，详见 [通知协议](fdb-notifications.md)。
+
+queued 可以原子取消并移除自有索引；running 必须按任务类型的专用取消/恢复协议结清。现行通用入口对运行中的 reclaim、import、unassign、validate、online 分派相应处理，其余运行中的任务拒绝通用直接取消；不因客户端超时或取消就释放设备资源。原任务终态与回执保持可查，旧 owner 不得继续修改。实现及隔离测试见 [管理任务账本](../src/managed_catalog/control/management.rs)。
 
 同池导入或维护屏障产生的 `PoolImporting` / `PoolBusy` 是等待条件。策略请求保留原 queued 身份，执行器轮转后继续处理其他池的可执行任务，保留 Library 的 Serving 和取消入口；屏障解除后再应用原策略。同步等待超时只表示结果未定，使用原请求查询或继续等待。设备错误、损坏状态及 owner 失效仍停止本轮服务。
 
