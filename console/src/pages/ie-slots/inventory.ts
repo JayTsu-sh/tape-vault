@@ -155,7 +155,7 @@ export async function loadIeInventory(lib: LibrarySummary, signal: AbortSignal):
       warning:
         count === 0
           ? undefined
-          : `${libraryName} 未提供完整的进出口布局，${count == null ? '槽位数量未知' : count + ' 个槽位状态未知'}。`,
+          : `${libraryName} 未提供完整的运维槽位布局，${count == null ? '槽位数量未知' : count + ' 个槽位状态未知'}。`,
     };
   }
   let logical: LogicalLibraryRecord[] | null = [];
@@ -228,6 +228,7 @@ export async function prepareReturn(row: IeRow, target: string | undefined, sign
     namespace,
     barcode,
     epoch: context.window.accepting,
+    source: tape.address,
     destination: 'homeslot',
     pool: row.pool_id ?? null,
     volume: resolveTapeVolumeUuid(tape),

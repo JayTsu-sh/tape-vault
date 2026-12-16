@@ -633,6 +633,7 @@ const TapesPage: React.FC = () => {
           const poolName = resolveTapePoolName(record);
           const llName = resolveTapeLogicalLibraryName(record);
           const llId = resolveTapeLogicalLibraryId(record);
+          if(record.media_group)return <Space direction="vertical" size={0}><span>{record.storage_pool||'未加入存储池'}</span><span>{record.media_group}</span></Space>;
           if (!poolId) {
             return (
               <Space direction="vertical" size={2}>
@@ -832,7 +833,7 @@ const TapesPage: React.FC = () => {
             : [
                 {
                   key: inSharedIe ? 'move_home' : 'move_ie',
-                  label: inSharedIe ? '移回归位槽' : '移至进出口',
+                  label: inSharedIe ? '移回归位槽' : '移至运维槽位',
                   onClick: () =>
                     void handleTriggerAction(inSharedIe ? 'move_home' : 'move_ie', record),
                 },
@@ -875,7 +876,7 @@ const TapesPage: React.FC = () => {
                       void handleTriggerAction(inSharedIe ? 'move_home' : 'move_ie', record)
                     }
                   >
-                    {inSharedIe ? '移回归位槽' : '移至进出口'}
+                    {inSharedIe ? '移回归位槽' : '移至运维槽位'}
                   </Button>
                   <Dropdown menu={{ items: moreItems }} trigger={['click']} disabled={isReadOnly}>
                     <Button size="small" disabled={isReadOnly}>
@@ -1074,7 +1075,7 @@ const TapesPage: React.FC = () => {
                 { value: 'all', label: '全部位置' },
                 { value: 'homeslot', label: '存储槽' },
                 { value: 'drive', label: '驱动器' },
-                { value: 'ieslot', label: '共享 I/E' },
+                { value: 'ieslot', label: '运维槽位' },
                 { value: 'unknown', label: '位置未知' },
               ]}
             />

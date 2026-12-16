@@ -269,7 +269,7 @@ describe('OverviewPage (P01 首页概览)', () => {
       expect(
         within(screen.getByTestId('metric-card-logical-libraries')).getByText('2'),
       ).toBeInTheDocument();
-      expect(within(screen.getByTestId('metric-card-pools')).getByText('1')).toBeInTheDocument();
+      expect(within(screen.getByTestId('metric-card-storage-pools')).getByText('0')).toBeInTheDocument();
       expect(within(screen.getByTestId('metric-card-tasks')).getByText('1')).toBeInTheDocument();
 
       // Tape allocation note mentions 1 pooled-but-not_observed tape separately
@@ -280,8 +280,8 @@ describe('OverviewPage (P01 首页概览)', () => {
       expect(screen.getByTestId('storage-slot-summary')).toHaveTextContent('已占用 3 / 共 4');
 
       // Clickable metric cards navigate with scope
-      await user.click(screen.getByTestId('metric-card-pools'));
-      expect(navigated).toContain('/pools');
+      await user.click(screen.getByTestId('metric-card-storage-pools'));
+      expect(navigated).toContain('/storage-pools');
       await user.click(screen.getByTestId('metric-card-tasks'));
       expect(navigated).toContain('/tasks?status=running');
       await user.click(screen.getByTestId('metric-card-tapes'));
@@ -389,7 +389,7 @@ describe('OverviewPage (P01 首页概览)', () => {
         expect(within(screen.getByTestId('metric-card-tapes')).getByText('未采集')).toBeInTheDocument();
       });
       expect(screen.getByTestId('shared-ie-slot-summary')).toHaveTextContent('—');
-      expect(screen.getByText('暂无共享进出口库存信息')).toBeInTheDocument();
+      expect(screen.getByText('暂无运维槽位库存信息')).toBeInTheDocument();
 
       // Switch to LIB-B (confirmed empty) -> shows 0
       await user.click(await screen.findByText('库 B'));

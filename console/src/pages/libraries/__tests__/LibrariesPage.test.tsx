@@ -295,7 +295,7 @@ describe('LibrariesPage (P02 物理带库)', () => {
       expect(within(drawer).getByTestId('slot-view-robot-media')).toHaveTextContent('AA009L8');
 
       // Shared I/E section
-      expect(within(drawer).getByTestId('shared-ie-section-title')).toHaveTextContent('共享 I/E 槽位');
+      expect(within(drawer).getByTestId('shared-ie-section-title')).toHaveTextContent('运维槽位');
       expect(within(drawer).getByTestId('shared-ie-section-count')).toHaveTextContent('已占用 1 / 共 2');
       expect(within(drawer).getByText('由 库 A 内所有逻辑带库共用')).toBeInTheDocument();
 
@@ -307,7 +307,7 @@ describe('LibrariesPage (P02 物理带库)', () => {
       await waitFor(() => {
         expect(within(drawer).getByText('驱动器与存储槽位 · A1')).toBeInTheDocument();
       });
-      expect(within(drawer).getByTestId('shared-ie-section-title')).toHaveTextContent('共享 I/E 槽位');
+      expect(within(drawer).getByTestId('shared-ie-section-title')).toHaveTextContent('运维槽位');
       expect(within(drawer).getByTestId('shared-ie-section-title').textContent).not.toContain('A1');
       expect(within(drawer).getByTestId('shared-ie-section-count')).toHaveTextContent('已占用 1 / 共 2');
 
@@ -353,7 +353,7 @@ describe('LibrariesPage (P02 物理带库)', () => {
 
       // Uncollected shared I/E displays — and 暂无共享进出口库存信息
       expect(within(drawer).getByTestId('shared-ie-section-count')).toHaveTextContent('—');
-      expect(within(drawer).getByText('暂无共享进出口库存信息')).toBeInTheDocument();
+      expect(within(drawer).getByText('暂无运维槽位库存信息')).toBeInTheDocument();
     },
     20000,
   );

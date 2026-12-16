@@ -1,9 +1,10 @@
+import { previewPrefix } from './mockMode';
 import { serializeCanonicalJson } from './canonicalJson';
 import { ApiError, apiRequest, formatApiError } from './http';
 import { isManagementTask, isTerminalTaskStatus } from './tasksApi';
 import type { ManagementTask } from './tasksApi';
 
-export const PENDING_INTENTS_STORAGE_KEY = 'tape-vault.pending-intents.v1';
+export const PENDING_INTENTS_STORAGE_KEY = previewPrefix + 'tape-vault.pending-intents.v1';
 
 export type PendingIntentStatus = 'in_flight' | 'result_unknown';
 

@@ -139,7 +139,7 @@ export const SharedIeDrawer: React.FC = () => {
 
   return (
     <Drawer
-      title={`共享 I/E 槽位 · ${displayName || '物理带库'}`}
+      title={`运维槽位 · ${displayName || '物理带库'}`}
       placement="right"
       width={520}
       open={sharedIeDrawer.open}
@@ -172,7 +172,7 @@ export const SharedIeDrawer: React.FC = () => {
           type="info"
           showIcon
           message={`由 ${displayName || '当前物理带库'} 内所有逻辑带库共用`}
-          description="共享进出口归物理带库统一管理，无需分配、回收或设置逻辑带库配额。关闭此侧栏不会丢失原页面的表单输入或当前选择。"
+          description="运维槽位归物理带库统一管理，无需分配、回收或设置逻辑带库配额。关闭此侧栏不会丢失原页面的表单输入或当前选择。"
         />
 
         <div
@@ -186,7 +186,7 @@ export const SharedIeDrawer: React.FC = () => {
             borderRadius: 6,
           }}
         >
-          <Typography.Text strong>共享 I/E 占用</Typography.Text>
+          <Typography.Text strong>运维槽位占用</Typography.Text>
           <Typography.Text strong>
             {totalCount !== null && occupiedCount !== null
               ? `已占用 ${occupiedCount} / 共 ${totalCount}`
@@ -198,24 +198,24 @@ export const SharedIeDrawer: React.FC = () => {
           <Alert
             type="error"
             showIcon
-            message="无法加载共享进出口库存"
+            message="无法加载运维槽位库存"
             description={error}
           />
         )}
 
         {loading ? (
           <div style={{ textAlign: 'center', padding: '40px 0' }}>
-            <Spin tip="正在读取共享 I/E 槽位..." />
+            <Spin tip="正在读取运维槽位..." />
           </div>
         ) : slots === null ? (
           <Empty
             image={Empty.PRESENTED_IMAGE_SIMPLE}
-            description="暂无共享进出口库存信息"
+            description="暂无运维槽位库存信息"
           />
         ) : slots.length === 0 ? (
           <Empty
             image={Empty.PRESENTED_IMAGE_SIMPLE}
-            description="当前物理带库无共享 I/E 槽位"
+            description="当前物理带库无运维槽位"
           />
         ) : (
           <List
@@ -246,7 +246,7 @@ export const SharedIeDrawer: React.FC = () => {
                 >
                   <Space direction="vertical" size={4} style={{ width: '100%' }}>
                     <Space size={8} wrap>
-                      <Typography.Text strong>I/E {numLabel}</Typography.Text>
+                      <Typography.Text strong>运维槽位 {numLabel}</Typography.Text>
                       <StatusPill tone={meta.tone}>
                         {meta.icon}
                         <span>{meta.label}</span>

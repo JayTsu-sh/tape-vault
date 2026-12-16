@@ -66,7 +66,7 @@ it('shows physical I/E slots once, filters by barcode and explains cleaning medi
   expect(await screen.findByText('IE-05')).toBeInTheDocument();
   expect(screen.getAllByText('空闲')).toHaveLength(4);
   expect(screen.getByRole('button', { name: '移入库内' })).toBeDisabled();
-  fireEvent.change(screen.getByLabelText('搜索进出口'), { target: { value: 'clnu' } });
+  fireEvent.change(screen.getByLabelText('搜索运维槽位'), { target: { value: 'clnu' } });
   expect(screen.queryByText('IE-02')).toBeNull();
   fireEvent.click(screen.getByText('CLNU01L8'));
   const drawer = within(await screen.findByRole('dialog'));

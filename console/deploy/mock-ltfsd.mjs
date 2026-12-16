@@ -889,6 +889,9 @@ function handleAdmitTask(lib, envelope, res) {
   const change = envelope.change || {};
   const kind = change.kind || 'library-rescan';
 
+  const denied = topology?.scopeBlock(lib, change);
+  if (denied) return sendJson(res,409,{error:'logical_scope_required',detail:denied});
+
   // If moving to ieslot and all shared I/E slots are occupied, keep task waiting (AC14)
   if (kind === 'media-move' && (change.destination === 'ieslot' || change.destination === 'shared_ie')) {
     const sharedIe = buildSharedIeSlots(lib);
@@ -935,6 +938,8 @@ function handleAdmitTask(lib, envelope, res) {
   lib.tasks.unshift(task);
 
   scheduleTaskProgress(lib, task, () => {
+    const blocked = topology?.scopeBlock(lib, change);
+    if (blocked) throw Error(blocked);
     if (kind === 'library-rescan') {
       lib.inventory_collected_at = nowIso();
       lib.inventory_state = 'current';
@@ -944,7 +949,9 @@ function handleAdmitTask(lib, envelope, res) {
         observed_tapes: lib.tapes.filter((t) => t.presence === 'observed').length,
       };
     }
+    if (topology && kind === 'media-move' && change.drive) return topology.transfer(lib, change);
     if (kind === 'drive' && change.serial) {
+      if (topology && lib.drives.find(d=>d.serial===change.serial)?.barcode) throw Error('请先卸载磁带');
       const prev = lib.drivePolicies[change.serial] || { revision: 0, enabled: true, role: 'mrg' };
       const patch = change.patch || {};
       lib.drivePolicies[change.serial] = {
@@ -981,16 +988,21 @@ function handleAdmitTask(lib, envelope, res) {
       const tape = lib.tapes.find((t) => t.barcode === change.barcode);
       if (tape) {
         const dest = change.destination || 'homeslot';
+        if (topology && tape.location_kind === 'drive') throw Error('请先从驱动器卸载磁带');
         if (dest === 'ieslot' || dest === 'shared_ie') {
           const freeIe = buildSharedIeSlots(lib).find((s) => s.status === 'empty');
-          const addr = freeIe ? freeIe.address : lib.all_ie_slots[0];
+          if (!freeIe) throw Error('共享进出口已满');
+          if(tape.location_kind==='slot')tape.home=tape.address;
+          const addr = freeIe.address;
           const idxStr = String(addr).padStart(2, '0');
           tape.location = { kind: 'shared_ie', slot_number: addr, address: addr, label: `共享 I/E · ${idxStr}` };
           tape.location_kind = 'shared_ie';
           tape.address = addr;
         } else {
-          const freeSlot = buildStorageSlots(lib).find((s) => s.status === 'empty');
-          const addr = freeSlot ? freeSlot.address : lib.all_storage_slots[0];
+          const freeSlot = buildStorageSlots(lib).find(s => s.status === 'empty' && s.address === tape.home &&
+            (!tape.logical_library_id || tape.logical_library_id===s.logical_library_id));
+          if (!freeSlot) throw Error('没有可用归位槽');
+          const addr = freeSlot.address;
           const idxStr = String(addr).padStart(2, '0');
           tape.location = { kind: 'slot', slot_number: addr, address: addr, label: `存储槽 ${idxStr}` };
           tape.location_kind = 'slot';
@@ -1083,12 +1095,27 @@ function handleAdmitTask(lib, envelope, res) {
   return sendJson(res, 202, task);
 }
 
+const topology = process.env.MOCK_UI_ROOT ? await import('./mock-topology.mjs') : null;
+const preview = process.env.MOCK_UI_ROOT
+  ? (await import('./mock-ui.mjs')).createPreview({
+      root: process.env.MOCK_UI_ROOT, state, available, receipts:membershipReceipts,
+      sendJson, readBody, makeTaskRecord,
+    })
+  : null;
+
 const server = http.createServer(async (req, res) => {
   const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-  const pathname = urlObj.pathname;
+  const pathname = preview ? urlObj.pathname.slice(4) : urlObj.pathname;
   const method = req.method || 'GET';
 
   try {
+    if (preview) {
+      res.setHeader('X-Tape-Vault-Mode','mock');
+      res.setHeader('Cache-Control','no-store');
+      if (!urlObj.pathname.startsWith('/api/') || pathname.startsWith('/mock/')) {
+        return await preview(req,res,urlObj);
+      }
+    }
     if (method === 'GET' && pathname === '/readyz') {
       return sendJson(res, 200, { ready: true, mode: 'fdb_writer_mock', business_ready: true });
     }
@@ -1190,7 +1217,7 @@ const server = http.createServer(async (req, res) => {
         ...summary,
         inventory: {
           observed_at: lib.inventory_collected_at,
-          drives: lib.drives,
+          drives: lib.drives.map(d=>({...d,enabled:lib.drivePolicies[d.serial]?.enabled ?? true})),
           volumes: lib.tapes,
           slot_layout: {
             storage_slots: summary.storage_slots,
@@ -1253,11 +1280,19 @@ const server = http.createServer(async (req, res) => {
           logical_libraries: lib.logicalLibraries,
           items: lib.logicalLibraries,
           unallocated: computeUnallocated(lib),
+          unallocated_resources: computeUnallocated(lib),
+          creation_blocked_reason: topology?.creationBlock(lib),
+          eligible_resources: topology?.eligibleResources(lib, computeUnallocated(lib)),
+          inventory_state: lib.inventory_state,
+          inventory_collected_at: lib.inventory_collected_at,
         });
       }
       if (method === 'POST') {
         const body = await readBody(req);
         const id = body.id || crypto.randomUUID();
+        const reason = topology?.creationBlock(lib) ||
+          topology?.validateAllocation(lib, computeUnallocated(lib), body.resources);
+        if (reason) return sendJson(res,409,{error:'logical_library_conflict',detail:reason});
         const created = {
           id,
           name: body.name,
@@ -1272,6 +1307,7 @@ const server = http.createServer(async (req, res) => {
           updated_at_ms: nowMs(),
         };
         lib.logicalLibraries.push(created);
+        lib.logical_partitioning_enabled = true;
         return sendJson(res, 200, { logical_library: created, ...created });
       }
     }
@@ -1310,9 +1346,17 @@ const server = http.createServer(async (req, res) => {
           observations: { observed_at: lib.inventory_collected_at, reconciled: true },
         });
       }
+      if (method !== 'PATCH' && method !== 'DELETE')
+        return sendJson(res, 405, { error: 'method_not_allowed' });
+      const body = await readBody(req);
+      if (lib.logicalLibraries[idx] !== ll || body.revision !== ll.revision)
+        return sendJson(res, 409, { error: 'revision_conflict', detail: '逻辑带库版本已变化，请刷新后重新确认' });
       if (method === 'PATCH') {
-        const body = await readBody(req);
         const rep = body.replacement || body;
+        if (rep.resources && topology) {
+          const reason = topology.validateAllocation(lib, computeUnallocated(lib), {...ll.resources, ...rep.resources}, ll.resources);
+          if (reason) return sendJson(res,409,{error:'logical_library_conflict',detail:reason});
+        }
         ll.name = rep.name ?? ll.name;
         if (rep.resources) {
           ll.resources = {
@@ -1332,21 +1376,22 @@ const server = http.createServer(async (req, res) => {
           id: ll.id,
           status: 'succeeded',
           revision: ll.revision,
-          logical_library: ll,
+          logical_library: structuredClone(ll),
         };
         lib.logicalChanges[op] = receipt;
         return sendJson(res, 200, receipt);
       }
       if (method === 'DELETE') {
-        const hasPools = lib.pools.some((p) => p.logical_library === ll.id);
+        const hasPools = lib.pools.some((p) => p.logical_library === ll.id) ||
+          lib.tapes.some(t=>t.logical_library_id===ll.id&&t.media_group);
         if (hasPools) {
           return sendJson(res, 409, {
             error: 'logical_library_has_pools',
             detail: '该逻辑带库下仍有普通磁带池，请先处理后再删除',
           });
         }
-        const body = await readBody(req);
         lib.logicalLibraries.splice(idx, 1);
+        lib.logical_partitioning_enabled = lib.logicalLibraries.length > 0;
         const op = body.operation || crypto.randomUUID();
         const receipt = { operation: op, id: ll.id, status: 'succeeded', deleted: true };
         lib.logicalChanges[op] = receipt;
@@ -1420,7 +1465,7 @@ const server = http.createServer(async (req, res) => {
         if (found.purpose === 'cleaning') {
           return { barcode: b, status: 'blocked', eligible: false, reason: '清洗带不可加入普通磁带池' };
         }
-        if (found.pool_id || found.assignment?.pool) {
+        if (found.media_group || found.pool_id || found.assignment?.pool) {
           return { barcode: b, status: 'blocked', eligible: false, reason: '该磁带已归属其他磁带池' };
         }
         return {
@@ -1476,6 +1521,10 @@ const server = http.createServer(async (req, res) => {
         const id = body.id || crypto.randomUUID();
         const llId = llHeader || body.logical_library || null;
         const llObj = llId ? lib.logicalLibraries.find((x) => x.id === llId) : null;
+        if (topology && (lib.logical_partitioning_enabled || lib.logicalLibraries.length) &&
+            (!llObj || body.tapes?.some(barcode => topology.scopeBlock(lib, {barcode}) ||
+              !lib.tapes.some(t=>t.barcode===barcode && t.logical_library_id===llObj.id))))
+          return sendJson(res,409,{error:'logical_scope_required',detail:'请使用同一逻辑带库的资源'});
         const pool = {
           id,
           library_serial: serial,
@@ -1699,6 +1748,12 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { library_serial: serial, namespace: lib.namespace, request: body });
     }
 
+    if (preview && method === 'POST' && sub === '/mock-topology') {
+      const body=await readBody(req);
+      if(body.library!==lib.library_serial||body.namespace!==lib.namespace||body.epoch!==lib.epoch)
+        return sendJson(res,409,{error:'带库范围已变化'});
+      return handleAdmitTask(lib,body,res);
+    }
     if (method === 'POST' && sub === '/requests') {
       const body = await readBody(req);
       return handleAdmitTask(lib, body, res);

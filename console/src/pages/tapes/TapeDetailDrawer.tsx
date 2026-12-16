@@ -113,7 +113,7 @@ export function formatTapeLocation(tape: EnrichedTape): string {
       : null;
 
   if (kind === 'ieslot') {
-    return addr !== null ? `共享 I/E · ${formatSlotNumber(addr)}` : '共享 I/E';
+    return addr !== null ? `运维槽位 · ${formatSlotNumber(addr)}` : '运维槽位';
   }
   if (kind === 'homeslot') {
     return addr !== null ? `存储槽 ${formatSlotNumber(addr)}` : '存储槽';
@@ -142,8 +142,8 @@ export function formatTapeLocationWithLibrary(
   const libLabel = libraryDisplayName || getTapeLibrarySerial(tape);
   if (kind === 'ieslot' && libLabel) {
     return addr !== null
-      ? `${libLabel} · 共享 I/E ${formatSlotNumber(addr)}`
-      : `${libLabel} · 共享 I/E`;
+      ? `${libLabel} · 运维槽位 ${formatSlotNumber(addr)}`
+      : `${libLabel} · 运维槽位`;
   }
   return formatTapeLocation(tape);
 }
@@ -288,7 +288,7 @@ export const TapeDetailDrawer: React.FC<TapeDetailDrawerProps> = ({
               disabled={!canMutateDataTape}
               onClick={() => onTriggerAction(inSharedIe ? 'move_home' : 'move_ie', active)}
             >
-              {inSharedIe ? '移回归位槽' : '移至进出口'}
+              {inSharedIe ? '移回归位槽' : '移至运维槽位'}
             </Button>
             {isPooled ? (
               <Button
@@ -357,7 +357,7 @@ export const TapeDetailDrawer: React.FC<TapeDetailDrawerProps> = ({
                 type="info"
                 showIcon
                 message="当前磁带归属其他逻辑带库"
-                description={`该磁带位于共享进出口或物理库存中，仍归属${logicalLibName ? `逻辑带库「${logicalLibName}」` : '原逻辑带库'}${poolName ? `及磁带池「${poolName}」` : ''}。当前逻辑带库视图不可将其移动或纳管至本逻辑带库。`}
+                description={`该磁带位于运维槽位或物理库存中，仍归属${logicalLibName ? `逻辑带库「${logicalLibName}」` : '原逻辑带库'}${poolName ? `及磁带池「${poolName}」` : ''}。当前逻辑带库视图不可将其移动或纳管至本逻辑带库。`}
               />
             )}
 
@@ -408,7 +408,7 @@ export const TapeDetailDrawer: React.FC<TapeDetailDrawerProps> = ({
                       style={{ padding: 0, height: 'auto' }}
                       onClick={() => onOpenSharedIe(effectiveSerial)}
                     >
-                      查看共享进出口
+                      查看运维槽位
                     </Button>
                   )}
                 </Space>

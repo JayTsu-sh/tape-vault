@@ -139,7 +139,7 @@ function formatReceiptSummary(task: ManagementTask): string {
   if (typeof r.destination === 'string') {
     const destLabel =
       r.destination === 'ieslot' || r.destination === 'shared_ie'
-        ? '本库共享进出口'
+        ? '本库运维槽位'
         : r.destination === 'homeslot'
           ? '归位存储槽'
           : r.destination;
@@ -882,7 +882,7 @@ const TasksPage: React.FC = () => {
                 icon={<ExportOutlined />}
                 onClick={() => handleOpenSharedIeForTask(task)}
               >
-                查看共享进出口
+                查看运维槽位
               </Button>
             )}
           </Space>
@@ -1043,7 +1043,7 @@ const TasksPage: React.FC = () => {
                   icon={<ExportOutlined />}
                   onClick={() => handleOpenSharedIeForTask(selectedTask)}
                 >
-                  查看共享进出口
+                  查看运维槽位
                 </Button>
               )}
               {selectedTask.status === 'queued' && (
@@ -1076,7 +1076,7 @@ const TasksPage: React.FC = () => {
                       type="primary"
                       onClick={() => handleOpenSharedIeForTask(selectedTask)}
                     >
-                      查看共享进出口
+                      查看运维槽位
                     </Button>
                   ) : undefined
                 }

@@ -198,9 +198,8 @@ describe('LogicalLibrariesPage (P03)', () => {
     expect(screen.getByText('未分配驱动器')).toBeInTheDocument();
     expect(screen.getByText('未分配存储槽')).toBeInTheDocument();
     // AC13: NO I/E allocation card or table column
-    expect(screen.queryByText('未分配 I/E 槽')).not.toBeInTheDocument();
-    expect(screen.queryByText('I/E 槽')).not.toBeInTheDocument();
-    expect(screen.queryByText('共享进出口')).not.toBeInTheDocument();
+    expect(screen.queryByText('未分配运维槽位')).not.toBeInTheDocument();
+    expect(screen.queryByText('运维槽位')).not.toBeInTheDocument();
 
     // Open detail drawer
     await user.click(screen.getByRole('button', { name: '详情' }));
@@ -217,7 +216,7 @@ describe('LogicalLibrariesPage (P03)', () => {
     expect(within(drawer).queryByText(/观测节点/)).not.toBeInTheDocument();
     expect(within(drawer).queryByText(/Node 1/)).not.toBeInTheDocument();
     expect(within(drawer).queryByText(/目录命名空间/)).not.toBeInTheDocument();
-    expect(within(drawer).getByRole('button', { name: '进出口管理' })).toBeInTheDocument();
+    expect(within(drawer).getByRole('button', { name: '运维槽位管理' })).toBeInTheDocument();
   });
 
   it('4-step create wizard omits I/E controls and submits ie_slots: [] (AC13, AC16)', async () => {
@@ -255,7 +254,7 @@ describe('LogicalLibrariesPage (P03)', () => {
     await user.click(within(drawer).getByRole('button', { name: '下一步' }));
 
     // Only storage slots can be selected at this step.
-    expect(within(drawer).queryByText(/共享进出口|进出口管理|I\/E/)).not.toBeInTheDocument();
+    expect(within(drawer).queryByText(/运维槽位|共享进出口|进出口管理|I\/E/)).not.toBeInTheDocument();
     await user.click(within(drawer).getByLabelText(/存储槽\s*1003/));
     expect(within(drawer).getByLabelText(/存储槽\s*1003/)).toBeChecked();
 

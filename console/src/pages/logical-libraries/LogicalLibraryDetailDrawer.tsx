@@ -224,10 +224,10 @@ export const LogicalLibraryDetailDrawer: React.FC<LogicalLibraryDetailDrawerProp
             <Alert
               type="info"
               showIcon
-              message="进出口由所属物理带库统一管理"
+              message="运维槽位由所属物理带库统一管理"
               description={
                 <Space direction="vertical" size={6}>
-                  <span>进出口由本物理带库内的所有逻辑带库共用，无需分配。</span>
+                  <span>运维槽位由本物理带库内的所有逻辑带库共用，无需分配。</span>
                   <Button
                     type="link"
                     size="small"
@@ -236,7 +236,7 @@ export const LogicalLibraryDetailDrawer: React.FC<LogicalLibraryDetailDrawerProp
                       navigateWithScope('/ie-slots', { librarySerial, logicalLibraryId: undefined, poolId: undefined })
                     }
                   >
-                    进出口管理
+                    运维槽位管理
                   </Button>
                 </Space>
               }

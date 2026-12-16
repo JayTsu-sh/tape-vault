@@ -178,7 +178,7 @@ describe('P05 TapesPage', () => {
     expect(within(clnRow).getByText('清洗带（无数据带操作）')).toBeInTheDocument();
     expect(within(clnRow).queryByText('初始化并分配')).not.toBeInTheDocument();
     expect(within(clnRow).queryByText('导入已有数据')).not.toBeInTheDocument();
-    expect(within(clnRow).queryByText('移至进出口')).not.toBeInTheDocument();
+    expect(within(clnRow).queryByText('移至运维槽位')).not.toBeInTheDocument();
   });
 
   it('shows distinct confirmations for assign (force_format off by default), import (preserve data), and move to Shared I/E (AC09)', async () => {
@@ -290,9 +290,9 @@ describe('P05 TapesPage', () => {
 
     // Open move to Shared I/E on pooled tape -> exact copy & target
     const poolRow = screen.getByText('POOL01L8').closest('tr')!;
-    await user.click(within(poolRow).getByRole('button', { name: '移至进出口' }));
-    expect(await screen.findByText(/从存储槽 03移至库 A \(LIB-A\)的共享进出口/)).toBeInTheDocument();
-    expect(screen.getByText('本库共享进出口')).toBeInTheDocument();
+    await user.click(within(poolRow).getByRole('button', { name: '移至运维槽位' }));
+    expect(await screen.findByText(/从存储槽 03移至库 A \(LIB-A\)的运维槽位/)).toBeInTheDocument();
+    expect(screen.getByText('本库运维槽位')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '确认移动' })).toBeInTheDocument();
   });
 
@@ -378,11 +378,11 @@ describe('P05 TapesPage', () => {
     // A1 tape in Shared I/E remains visible with original pool PA & A1 ownership, and NO move/assign buttons!
     await waitFor(() => {
       const row = screen.getByText('AA001L8').closest('tr')!;
-      expect(within(row).getByText('共享 I/E · 01')).toBeInTheDocument();
+      expect(within(row).getByText('运维槽位 · 01')).toBeInTheDocument();
       expect(within(row).getByText('PA')).toBeInTheDocument();
       expect(within(row).getByText('归属 A1')).toBeInTheDocument();
       expect(within(row).queryByText('移回归位槽')).not.toBeInTheDocument();
-      expect(within(row).queryByText('移至进出口')).not.toBeInTheDocument();
+      expect(within(row).queryByText('移至运维槽位')).not.toBeInTheDocument();
     });
   });
 });

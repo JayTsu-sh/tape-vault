@@ -82,7 +82,7 @@ function LibraryIdentity({ library }: { library: LibrarySummary }) {
         <MonoText>{library.drive_serials?.join('、') || '—'}</MonoText>
       </Descriptions.Item>
       <Descriptions.Item label="存储槽">{library.num_of_slots ?? '—'}</Descriptions.Item>
-      <Descriptions.Item label="共享 I/E 槽">{library.num_of_ieslots ?? '—'}</Descriptions.Item>
+      <Descriptions.Item label="运维槽位">{library.num_of_ieslots ?? '—'}</Descriptions.Item>
     </Descriptions>
   );
 }

@@ -176,6 +176,7 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
     [listData, librarySummary],
   );
   const inventoryCurrent = inventoryState === 'current';
+  const creationBlock = mode === 'create' && listData?.creation_blocked_reason;
 
   // Compute physical library resource totals, allocated, and unallocated (drives & storage slots ONLY)
   const driveStats = useMemo(() => {
@@ -349,6 +350,7 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
   };
 
   const handleSubmit = async () => {
+    if (creationBlock) return;
     const err = validateLogicalLibraryName(name);
     if (err) {
       setNameError(err);
@@ -657,14 +659,14 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
           </Button>
         )}
         {step < CREATE_STEPS.length - 1 ? (
-          <Button type="primary" onClick={handleNextStep} disabled={submitting}>
+          <Button type="primary" onClick={handleNextStep} disabled={submitting || !!creationBlock}>
             下一步
           </Button>
         ) : (
           <Button
             type="primary"
             loading={submitting}
-            disabled={!inventoryCurrent}
+            disabled={!inventoryCurrent || !!creationBlock}
             onClick={() => {
               void handleSubmit();
             }}
@@ -763,6 +765,7 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
                 </div>
 
                 <div>
+                  {creationBlock && <Alert type="warning" message={creationBlock} />}
                   <label
                     htmlFor="ll-form-name-input"
                     style={{ display: 'block', marginBottom: 6, fontWeight: 500 }}

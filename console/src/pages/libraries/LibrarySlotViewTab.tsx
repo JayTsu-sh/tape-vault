@@ -368,7 +368,7 @@ export const LibrarySlotViewTab: React.FC<LibrarySlotViewTabProps> = ({
         size="small"
         data-testid="slot-view-shared-ie-section"
         style={{ borderColor: '#d9d9d9', background: '#fafafa' }}
-        title={<span data-testid="shared-ie-section-title">共享 I/E 槽位</span>}
+        title={<span data-testid="shared-ie-section-title">运维槽位</span>}
         extra={
           <Typography.Text strong data-testid="shared-ie-section-count">
             {ieTotal !== null && ieOccupied !== null
@@ -385,12 +385,12 @@ export const LibrarySlotViewTab: React.FC<LibrarySlotViewTabProps> = ({
           {!ieCollected || sharedIeSlots === null ? (
             <Empty
               image={Empty.PRESENTED_IMAGE_SIMPLE}
-              description="暂无共享进出口库存信息"
+              description="暂无运维槽位库存信息"
             />
           ) : sharedIeSlots.length === 0 ? (
             <Empty
               image={Empty.PRESENTED_IMAGE_SIMPLE}
-              description="当前物理带库无共享 I/E 槽位"
+              description="当前物理带库无运维槽位"
             />
           ) : (
             <List
@@ -420,7 +420,7 @@ export const LibrarySlotViewTab: React.FC<LibrarySlotViewTabProps> = ({
                     }
                   >
                     <Space size={10} wrap>
-                      <Typography.Text strong>I/E {ieLabel}</Typography.Text>
+                      <Typography.Text strong>运维槽位 {ieLabel}</Typography.Text>
                       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                         地址 <MonoText>{slot.address}</MonoText>
                       </Typography.Text>

@@ -1,3 +1,6 @@
+import { isReadOnlyConsole } from '@/services/http';
+import {mockMode} from '@/services/mockMode';
+import {useDrafts} from '../media-groups/drafts';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Button, Card, Empty, Progress, Space, Spin, Table, Tooltip, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
@@ -304,6 +307,7 @@ const OverviewPage: React.FC = () => {
   );
 
   const scopeValue = selectedLibrary ?? ALL_LIBRARIES;
+  const topologyPath = scopeValue ? `/libraries/${encodeURIComponent(scopeValue)}/manage` : '/libraries';
   const activeScopeForNav = useMemo(() => ({ librarySerial: scopeValue }), [scopeValue]);
 
   const isBusy = ctxLoading || dataLoading;
@@ -361,7 +365,7 @@ const OverviewPage: React.FC = () => {
         const stage = extractTaskStageText(task);
         return task.status === 'running' && isWaitingForSharedIe(task) ? (
           <Button type="link" size="small" onClick={() => openSharedIeDrawer(task.library_serial)}>
-            等待共享进出口空位 <RightOutlined />
+            等待运维槽位空位 <RightOutlined />
           </Button>
         ) : stage === TASK_STATUS_META[task.status]?.label ? (
           '—'
@@ -393,45 +397,67 @@ const OverviewPage: React.FC = () => {
 
   const { capacity, tapeAllocation, driveMount } = stats;
   const invValue = (n: number | null) => (stats.allUncollected ? '未采集' : n);
+  const { d: plans } = useDrafts();
   const metrics = [
     {
       key: 'libraries',
       label: '物理带库',
       icon: <DatabaseOutlined />,
+      iconClass: styles.iconLibraries,
       value: ctxError && !libraries.length ? null : stats.totalPhysicalLibraries,
     },
     {
       key: 'logical-libraries',
       label: '逻辑带库',
       icon: <AppstoreOutlined />,
+      iconClass: styles.iconLogical,
       value: stats.logicalLibraryCount,
     },
-    { key: 'drives', label: '驱动器', icon: <HddOutlined />, value: invValue(stats.driveCount) },
+    {
+      key: 'drives',
+      label: '驱动器',
+      icon: <HddOutlined />,
+      iconClass: styles.iconDrives,
+      value: invValue(stats.driveCount),
+    },
     {
       key: 'tapes',
       label: '库存磁带',
       icon: <InboxOutlined />,
+      iconClass: styles.iconTapes,
       value: invValue(stats.inventoryTapeCount),
       query: '?presence=observed',
     },
-    { key: 'pools', label: '普通磁带池', icon: <FolderOpenOutlined />, value: stats.ordinaryPoolCount },
+    {
+      key: 'storage-pools',
+      label: '存储池',
+      icon: <FolderOpenOutlined />,
+      iconClass: styles.iconPools,
+      value: isReadOnlyConsole() ? stats.ordinaryPoolCount : plans.pools.length,
+    },
     {
       key: 'tasks',
       label: '执行中任务',
       icon: <PlayCircleOutlined />,
+      iconClass: styles.iconTasks,
       value: stats.runningTaskCount,
       query: '?status=running',
     },
   ];
   const allocation = [
-    { label: '已分池', count: tapeAllocation.pooledData, color: '#306bc4' },
-    { label: '未分池', count: tapeAllocation.unpooledData, color: '#118981' },
-    { label: '归属未知', count: tapeAllocation.unknownOwnershipData, color: '#a6b4c7' },
-    { label: '清洗带', count: tapeAllocation.cleaningObserved, color: '#cf8a30' },
+    { label: '已分池', count: tapeAllocation.pooledData, color: '#2563eb' },
+    { label: '未分池', count: tapeAllocation.unpooledData, color: '#0d9488' },
+    { label: '归属未知', count: tapeAllocation.unknownOwnershipData, color: '#94a3b8' },
+    { label: '清洗带', count: tapeAllocation.cleaningObserved, color: '#d97706' },
+  ];
+  const driveStatusSegments = [
+    { label: '已装带', count: driveMount.loaded, color: '#2563eb' },
+    { label: '未装带', count: driveMount.empty, color: '#10b981' },
+    { label: '未知', count: driveMount.unknown, color: '#94a3b8' },
   ];
   const slots = [
     { key: 'storage', label: '存储槽', ...stats.storageSlots },
-    { key: 'shared-ie', label: '共享进出口 (I/E)', ...stats.sharedIeSlots },
+    { key: 'shared-ie', label: '运维槽位', ...stats.sharedIeSlots },
   ];
   const noInventory = stats.allUncollected ? '未采集' : '暂无库存信息';
   const showBytes = (n: number) => (capacity.validTapeCount ? formatCapacityBytes(n, 'decimal') : '—');
@@ -440,6 +466,7 @@ const OverviewPage: React.FC = () => {
     <div className={styles.overview}>
       <PageHeaderBar
         title="首页概览"
+        extra={!isReadOnlyConsole() && <Space><Button onClick={()=>navigateWithScope('/media-groups')}>{mockMode?'介质组':'介质组草稿'} {plans.groups.length}</Button></Space>}
         inventoryCollectedAt={stats.latestInventoryCollectedAt}
         inventoryState={stats.aggregateInventoryState}
         pageRefreshedAt={localRefreshedAt ?? pageRefreshedAt}
@@ -519,15 +546,15 @@ const OverviewPage: React.FC = () => {
 
       <Spin spinning={isBusy && stats.loadedPhysicalLibraries === 0}>
         <div className={styles.metrics}>
-          {metrics.map(({ key, label, icon, value, query }) => (
+          {metrics.map(({ key, label, icon, iconClass, value, query }) => (
             <button
               type="button"
               key={key}
               data-testid={`metric-card-${key}`}
               className={styles.metric}
-              onClick={() => navigateWithScope('/' + key + (query ?? ''), activeScopeForNav)}
+              onClick={() => navigateWithScope(['logical-libraries', 'drives', 'ie-slots'].includes(key) ? topologyPath : '/' + key + (query ?? ''), activeScopeForNav)}
             >
-              <span className={styles.icon}>{icon}</span>
+              <span className={`${styles.icon} ${iconClass}`}>{icon}</span>
               <span>{label}</span>
               <strong>{value ?? '—'}</strong>
             </button>
@@ -541,8 +568,8 @@ const OverviewPage: React.FC = () => {
             title={
               <Space size={6}>
                 数据带容量
-                <Tooltip title="仅统计已采集容量的在库数据带。多副本池引用底层普通磁带池，容量只计算一次。">
-                  <InfoCircleOutlined tabIndex={0} aria-label="容量统计说明" />
+                <Tooltip title="仅统计已采集容量的在库数据带。每盘磁带只计算一次。">
+                  <InfoCircleOutlined tabIndex={0} aria-label="容量统计说明" style={{ color: '#64748b' }} />
                 </Tooltip>
               </Space>
             }
@@ -556,24 +583,27 @@ const OverviewPage: React.FC = () => {
             }
           >
             {!stats.tapeDetailsKnown ? (
-              noInventory
+              <span className={styles.emptyNote}>{noInventory}</span>
             ) : capacity.totalObservedDataTapes === 0 ? (
-              '暂无在库数据带'
+              <span className={styles.emptyNote}>暂无在库数据带</span>
             ) : (
               <div className={styles.capacity}>
-                <Progress
-                  aria-label="已采集数据带的容量使用率"
-                  type="circle"
-                  size={92}
-                  strokeWidth={9}
-                  strokeColor="#306bc4"
-                  percent={capacity.utilizationPercent ?? 0}
-                  format={() =>
-                    capacity.utilizationPercent === null
-                      ? '—'
-                      : capacity.utilizationPercent.toFixed(1) + '%'
-                  }
-                />
+                <div className={styles.capacityRing}>
+                  <Progress
+                    aria-label="已采集数据带的容量使用率"
+                    type="circle"
+                    size={96}
+                    strokeWidth={9}
+                    trailColor="#e2e8f0"
+                    strokeColor={{ '0%': '#2563eb', '100%': '#0ea5e9' }}
+                    percent={capacity.utilizationPercent ?? 0}
+                    format={() =>
+                      capacity.utilizationPercent === null
+                        ? '—'
+                        : capacity.utilizationPercent.toFixed(1) + '%'
+                    }
+                  />
+                </div>
                 <dl className={styles.values}>
                   <div>
                     <dt>总容量</dt>
@@ -594,7 +624,7 @@ const OverviewPage: React.FC = () => {
 
           <Card title="磁带分配" size="small" data-testid="overview-card-allocation">
             {!stats.tapeDetailsKnown ? (
-              noInventory
+              <span className={styles.emptyNote}>{noInventory}</span>
             ) : (
               <>
                 <dl className={styles.values}>
@@ -609,9 +639,9 @@ const OverviewPage: React.FC = () => {
                   ))}
                 </dl>
                 <div className={styles.bar} aria-hidden="true">
-                  {allocation.map(({ label, count, color }) => (
-                    <span key={label} style={{ flex: count, background: color }} />
-                  ))}
+                  {allocation.map(({ label, count, color }) =>
+                    count > 0 ? <span key={label} style={{ flex: count, background: color }} /> : null,
+                  )}
                 </div>
                 {tapeAllocation.notObservedPooled > 0 && (
                   <button
@@ -628,22 +658,26 @@ const OverviewPage: React.FC = () => {
 
           <Card title="驱动器装载" size="small" data-testid="overview-card-drives">
             {stats.driveCount === null ? (
-              noInventory
+              <span className={styles.emptyNote}>{noInventory}</span>
             ) : (
-              <dl className={styles.values}>
-                <div>
-                  <dt>已装带</dt>
-                  <dd>{driveMount.loaded}</dd>
+              <>
+                <dl className={styles.values}>
+                  {driveStatusSegments.map(({ label, count, color }) => (
+                    <div key={label}>
+                      <dt>
+                        <i style={{ background: color }} />
+                        {label}
+                      </dt>
+                      <dd>{count}</dd>
+                    </div>
+                  ))}
+                </dl>
+                <div className={styles.bar} aria-hidden="true">
+                  {driveStatusSegments.map(({ label, count, color }) =>
+                    count > 0 ? <span key={label} style={{ flex: count, background: color }} /> : null,
+                  )}
                 </div>
-                <div>
-                  <dt>未装带</dt>
-                  <dd>{driveMount.empty}</dd>
-                </div>
-                <div>
-                  <dt>未知</dt>
-                  <dd>{driveMount.unknown}</dd>
-                </div>
-              </dl>
+              </>
             )}
           </Card>
 
@@ -652,45 +686,47 @@ const OverviewPage: React.FC = () => {
             size="small"
             data-testid="overview-card-slots"
             extra={
-              <Button type="link" size="small" onClick={() => navigateWithScope('/ie-slots', activeScopeForNav)}>
-                进出口管理 <RightOutlined />
+              <Button type="link" size="small" onClick={() => navigateWithScope(topologyPath, activeScopeForNav)}>
+                运维槽位管理 <RightOutlined />
               </Button>
             }
           >
-            {slots.map(({ key, label, occupied, total, collected }) => (
-              <div className={styles.slot} key={key}>
-                <span>{label}</span>
-                {occupied !== null && total !== null && total > 0 ? (
-                  <div className={styles.bar} aria-hidden="true">
-                    <span
-                      style={{
-                        width: (100 * occupied) / total + '%',
-                        background: occupied === total ? '#cf8a30' : '#306bc4',
-                      }}
-                    />
-                  </div>
-                ) : (
-                  <span />
-                )}
-                <span data-testid={key + '-slot-summary'}>
-                  {!collected || total === null
-                    ? '—'
-                    : occupied === null
-                      ? `共 ${total}（占用未知）`
-                      : `已占用 ${occupied} / 共 ${total}${key === 'shared-ie' ? ' · 空闲 ' + (total - occupied) : ''}`}
-                </span>
-              </div>
-            ))}
-            {!stats.sharedIeSlots.collected && (
-              <span className={styles.note}>暂无共享进出口库存信息</span>
-            )}
+            <div className={styles.slotList}>
+              {slots.map(({ key, label, occupied, total, collected }) => (
+                <div className={styles.slot} key={key}>
+                  <span className={styles.slotLabel}>{label}</span>
+                  {occupied !== null && total !== null && total > 0 ? (
+                    <div className={styles.bar} aria-hidden="true">
+                      <span
+                        style={{
+                          width: (100 * occupied) / total + '%',
+                          background: occupied === total ? '#d97706' : '#2563eb',
+                        }}
+                      />
+                    </div>
+                  ) : (
+                    <span />
+                  )}
+                  <span className={styles.slotSummary} data-testid={key + '-slot-summary'}>
+                    {!collected || total === null
+                      ? '—'
+                      : occupied === null
+                        ? `共 ${total}（占用未知）`
+                        : `已占用 ${occupied} / 共 ${total}${key === 'shared-ie' ? ' · 空闲 ' + (total - occupied) : ''}`}
+                  </span>
+                </div>
+              ))}
+              {!stats.sharedIeSlots.collected && (
+                <span className={styles.note}>暂无运维槽位库存信息</span>
+              )}
+            </div>
           </Card>
         </div>
         {/* Bottom: Recent Tasks */}
         <Card
           title="最近任务"
           size="small"
-          style={{ marginTop: 16 }}
+          className={styles.tasksCard}
           extra={
             <Button
               type="link"

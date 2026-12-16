@@ -43,6 +43,7 @@ export interface LogicalLibraryIneligibleReasons {
 }
 
 export interface LogicalLibraryListResponse {
+  creation_blocked_reason?: string | null;
   version: number;
   library_serial: string;
   namespace: string;

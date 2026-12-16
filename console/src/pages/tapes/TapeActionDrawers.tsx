@@ -172,6 +172,7 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
       namespace,
       epoch: activeEpoch,
       barcode: tape.barcode,
+      source: tape.address,
       destination,
       pool: poolId,
       volume: isPooled ? volumeUuid : null,
@@ -429,7 +430,7 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
       {/* Move to Shared I/E Confirmation Modal */}
       <Modal
         open={action === 'move_ie'}
-        title={`移至进出口：${tape.barcode}`}
+        title={`移至运维槽位：${tape.barcode}`}
         okText="确认移动"
         cancelText="取消"
         confirmLoading={submitting}
@@ -444,8 +445,8 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
           <Alert
             type="info"
             showIcon
-            message={`从${currentLocationText}移至${libLabel}的共享进出口`}
-            description="移至进出口仅代表介质位置变化，不代表已由人员取出，也不会改变磁带的磁带池或逻辑带库归属。"
+            message={`从${currentLocationText}移至${libLabel}的运维槽位`}
+            description="移至运维槽位仅代表介质位置变化，不代表已由人员取出，也不会改变磁带的磁带池或逻辑带库归属。"
           />
           <Descriptions bordered size="small" column={1}>
             <Descriptions.Item label="物理带库">{libLabel}</Descriptions.Item>
@@ -459,7 +460,7 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
               {isPooled ? `${poolName ?? '—'} (${poolId})` : '未分池'}
             </Descriptions.Item>
             <Descriptions.Item label="当前位置">{currentLocationText}</Descriptions.Item>
-            <Descriptions.Item label="目标位置">本库共享进出口</Descriptions.Item>
+            <Descriptions.Item label="目标位置">本库运维槽位</Descriptions.Item>
           </Descriptions>
         </Space>
       </Modal>

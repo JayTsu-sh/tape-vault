@@ -34,7 +34,7 @@ describe('ConsoleLayout', () => {
     jest.restoreAllMocks();
   });
 
-  it('renders 4 top-level menus, 8 main pages, ALL_LIBRARIES default selector, and zero forbidden elements (AC01)', async () => {
+  it('renders five flat menus, ALL_LIBRARIES default selector, and zero forbidden elements (AC01)', async () => {
     global.fetch = jest.fn(async (url: string) => {
       if (url === '/api/admin/libraries') {
         return jsonResponse(200, {
@@ -57,23 +57,16 @@ describe('ConsoleLayout', () => {
       expect(screen.getByText('全部物理带库')).toBeInTheDocument();
     });
 
-    // 4 top-level menus & 8 main pages
-    expect(screen.getByText('首页概览')).toBeInTheDocument();
-    expect(screen.getByText('带库管理')).toBeInTheDocument();
-    expect(screen.getByText('物理带库')).toBeInTheDocument();
-    expect(screen.getByText('逻辑带库')).toBeInTheDocument();
-    expect(screen.getByText('驱动器')).toBeInTheDocument();
-    expect(screen.getByText('进出口管理')).toBeInTheDocument();
-    expect(screen.getByText('介质管理')).toBeInTheDocument();
-    expect(screen.getByText('磁带')).toBeInTheDocument();
-    expect(screen.getByText('磁带池')).toBeInTheDocument();
-    expect(screen.getByText('任务中心')).toBeInTheDocument();
+    expect(screen.getAllByRole('menuitem').map(item => item.textContent)).toEqual([
+      '首页概览','带库','存储池','介质组','任务中心',
+    ]);
+    expect(screen.queryByLabelText('折叠侧边栏')).toBeNull();
     expect(screen.getByTestId('outlet-content')).toBeInTheDocument();
 
     // Forbidden elements must NOT exist
     expect(screen.queryByText(/集群|节点|Leader|VIP|FDB|系统管理|告警|代次/)).not.toBeInTheDocument();
 
-    await user.click(screen.getByText('磁带池'));
-    expect(mockNavigate).toHaveBeenCalledWith('/pools');
+    await user.click(screen.getByText('存储池'));
+    expect(mockNavigate).toHaveBeenCalledWith('/storage-pools');
   });
 });

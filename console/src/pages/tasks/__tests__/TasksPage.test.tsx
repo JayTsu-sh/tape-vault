@@ -442,12 +442,12 @@ describe('TasksPage (P07 任务中心)', () => {
     });
 
     // Click 查看共享进出口
-    const viewIeButtons = screen.getAllByRole('button', { name: /查看共享进出口/ });
+    const viewIeButtons = screen.getAllByRole('button', { name: /查看运维槽位/ });
     await user.click(viewIeButtons[viewIeButtons.length - 1]);
 
     // SharedIeDrawer opens showing 库 A's two occupied shared I/E slots
     await waitFor(() => {
-      expect(screen.getByText(/共享 I\/E 槽位 · 库 A/)).toBeInTheDocument();
+      expect(screen.getByText(/运维槽位 · 库 A/)).toBeInTheDocument();
       expect(screen.getByText('已占用 2 / 共 2')).toBeInTheDocument();
       expect(screen.getByText('AA001L8')).toBeInTheDocument();
       expect(screen.getByText('AA002L8')).toBeInTheDocument();

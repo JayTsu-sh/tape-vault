@@ -153,7 +153,7 @@ export function isWaitingForSharedIe(task: ManagementTask): boolean {
   if (!reason) {
     return false;
   }
-  return /共享进出口|共享\s*I\/E|shared[_\s-]?ie|ieslot/i.test(reason);
+  return /运维槽位|共享进出口|共享\s*I\/E|shared[_\s-]?ie|ieslot/i.test(reason);
 }
 
 export function extractTaskStageText(task: ManagementTask): string {

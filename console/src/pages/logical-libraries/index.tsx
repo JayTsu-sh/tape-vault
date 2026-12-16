@@ -922,7 +922,7 @@ const LogicalLibrariesPage: React.FC = () => {
         actionLabel="删除逻辑带库"
         librarySerial={deleteTarget?._librarySerial ?? ''}
         targetLabel={deleteTarget ? `${deleteTarget.name} (${deleteTarget.id})` : ''}
-        impactSummary="删除前请确认该逻辑带库下无下属普通磁带池。删除后将释放其驱动器和存储槽位划分，不影响本物理带库的共享进出口槽位。"
+        impactSummary="删除前请确认该逻辑带库下无下属普通磁带池。删除后将释放其驱动器和存储槽位划分，不影响本物理带库的运维槽位。"
         requireTypedTarget={deleteTarget?.name}
         loading={deleting}
         onCancel={() => {

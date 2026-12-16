@@ -1,4 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import { mockMode } from '@/services/mockMode';
+import { apiRequest } from '@/services/http';
+import { PENDING_INTENTS_STORAGE_KEY } from '@/services/pendingIntents';
+import { Popconfirm, message } from 'antd';
+import React, { useMemo } from 'react';
 import {
   Alert,
   Badge,
@@ -22,21 +26,12 @@ import {
   DashboardOutlined,
   DatabaseOutlined,
   FolderOpenOutlined,
-  HddOutlined,
-  SwapOutlined,
-  MenuFoldOutlined,
-  MenuUnfoldOutlined,
-  PartitionOutlined,
   ReloadOutlined,
   SyncOutlined,
   UnorderedListOutlined,
 } from '@ant-design/icons';
 import { Outlet, useLocation, useNavigate } from 'umi';
-import {
-  ALL_LIBRARIES,
-  LibraryProvider,
-  useLibraryContext,
-} from '@/context/LibraryContext';
+import { ALL_LIBRARIES, LibraryProvider, useLibraryContext } from '@/context/LibraryContext';
 import { TaskTrackerProvider, useTaskTracker } from '@/context/TaskTrackerContext';
 import { MonoText } from '@/components/MonoText';
 import { SharedIeDrawer } from '@/components/SharedIeDrawer';
@@ -47,48 +42,12 @@ import styles from './index.less';
 
 const { Header, Sider, Content } = Layout;
 
-const ROUTE_KEYS = [
-  '/overview',
-  '/libraries',
-  '/logical-libraries',
-  '/drives',
-  '/ie-slots',
-  '/tapes',
-  '/pools',
-  '/tasks',
-] as const;
-
 const NAV_ITEMS: MenuProps['items'] = [
-  {
-    key: '/overview',
-    icon: <DashboardOutlined />,
-    label: '首页概览',
-  },
-  {
-    key: 'sub-libraries',
-    icon: <DatabaseOutlined />,
-    label: '带库管理',
-    children: [
-      { key: '/libraries', icon: <DatabaseOutlined />, label: '物理带库' },
-      { key: '/logical-libraries', icon: <PartitionOutlined />, label: '逻辑带库' },
-      { key: '/drives', icon: <HddOutlined />, label: '驱动器' },
-      { key: '/ie-slots', icon: <SwapOutlined />, label: '进出口管理' },
-    ],
-  },
-  {
-    key: 'sub-media',
-    icon: <FolderOpenOutlined />,
-    label: '介质管理',
-    children: [
-      { key: '/tapes', icon: <AppstoreOutlined />, label: '磁带' },
-      { key: '/pools', icon: <DatabaseOutlined />, label: '磁带池' },
-    ],
-  },
-  {
-    key: '/tasks',
-    icon: <UnorderedListOutlined />,
-    label: '任务中心',
-  },
+  { key: '/overview', icon: <DashboardOutlined />, label: '首页概览' },
+  { key: '/libraries', icon: <DatabaseOutlined />, label: '带库' },
+  { key: '/storage-pools', icon: <AppstoreOutlined />, label: '存储池' },
+  { key: '/media-groups', icon: <FolderOpenOutlined />, label: '介质组' },
+  { key: '/tasks', icon: <UnorderedListOutlined />, label: '任务中心' },
 ];
 
 const TASK_STATUS_META: Record<ManagementTaskStatus, { label: string; tone: StatusPillTone }> = {
@@ -109,14 +68,12 @@ const TASK_KIND_LABELS: Record<string, string> = {
   'media-online': '上线磁带',
   'media-reclaim': '空间回收',
   tape: '更新磁带状态',
-  pool: '更新磁带池',
-  'pool-delete': '删除磁带池',
+  pool: '更新存储池',
+  'pool-delete': '删除存储池',
   drive: '更新驱动器设置',
 };
 
 const ShellInner: React.FC = () => {
-  const [collapsed, setCollapsed] = useState(false);
-  const [openKeys, setOpenKeys] = useState<string[]>(['sub-libraries', 'sub-media']);
   const location = useLocation();
   const navigate = useNavigate();
   const {
@@ -140,8 +97,16 @@ const ShellInner: React.FC = () => {
     clearCompletedTasks,
   } = useTaskTracker();
 
+  const path = location.pathname;
   const activeKey =
-    ROUTE_KEYS.find((route) => location.pathname.startsWith(route)) ?? '/overview';
+    ['/logical-libraries', '/drives', '/ie-slots'].includes(path) || path.startsWith('/libraries/')
+      ? '/libraries'
+      : path === '/tapes'
+        ? '/media-groups'
+        : path === '/pools'
+          ? '/storage-pools'
+          : path;
+  const scoped = !path.startsWith('/libraries/') && !['/media-groups', '/storage-pools'].includes(path);
 
   const libraryOptions = useMemo(
     () => [
@@ -171,22 +136,55 @@ const ShellInner: React.FC = () => {
     <Layout className={styles['tv-shell']}>
       <Header className={styles['tv-header']}>
         <div className={styles['tv-header-brand']}>
+          <span className={styles['tv-header-logo']} aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+              <rect x="2.5" y="4.5" width="19" height="15" rx="3" stroke="currentColor" strokeWidth="2" />
+              <circle cx="8.5" cy="12" r="2.25" stroke="currentColor" strokeWidth="1.9" />
+              <circle cx="15.5" cy="12" r="2.25" stroke="currentColor" strokeWidth="1.9" />
+              <path d="M8.5 14.25h7" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" />
+            </svg>
+          </span>
           <span className={styles['tv-header-title']}>Tape Vault 磁带库管理平台</span>
-          {isReadOnly && <Tag color="gold">只读模式</Tag>}
+          {mockMode && <Tag className={styles['tv-header-badge']}>模拟环境 · 不连接真实设备</Tag>}
+          {isReadOnly && <Tag className={styles['tv-header-badge']}>只读模式</Tag>}
         </div>
 
         <div className={styles['tv-header-controls']}>
-          <span className={styles['tv-header-label']}>物理带库:</span>
-          <Select
-            aria-label="选择物理带库"
-            style={{ minWidth: 210 }}
-            size="middle"
-            loading={loading}
-            value={selectedLibrary ?? ALL_LIBRARIES}
-            placeholder="全部物理带库"
-            onChange={(value) => selectLibrary(value)}
-            options={libraryOptions}
-          />
+          {scoped && (
+            <div className={styles['tv-header-scope']}>
+              <span className={styles['tv-header-label']}>物理带库</span>
+              <Select
+                aria-label="选择物理带库"
+                className={styles['tv-header-select']}
+                size="small"
+                loading={loading}
+                value={selectedLibrary ?? ALL_LIBRARIES}
+                placeholder="全部物理带库"
+                onChange={(value) => selectLibrary(value)}
+                options={libraryOptions}
+              />
+            </div>
+          )}
+          {mockMode && (
+            <Popconfirm
+              title="重置全部模拟数据？"
+              description="所有访问者的模拟变更将被清空，恢复初始示例。"
+              okText="确认重置"
+              onConfirm={async () => {
+                try {
+                  await apiRequest('/mock/reset', { method: 'POST' });
+                  localStorage.removeItem(PENDING_INTENTS_STORAGE_KEY);
+                  sessionStorage.removeItem('mock.tv_pool_create_receipts_v1');
+                  sessionStorage.removeItem('mock.tv_replicated_pool_receipts_v1');
+                  window.location.assign('/console/overview');
+                } catch {
+                  message.error('模拟数据重置失败');
+                }
+              }}
+            >
+              <Button ghost>重置模拟数据</Button>
+            </Popconfirm>
+          )}
           <Badge count={activeCount} size="small" offset={[-2, 2]}>
             <Button
               size="middle"
@@ -199,12 +197,7 @@ const ShellInner: React.FC = () => {
           </Badge>
           {pendingCount > 0 && (
             <Tooltip title="存在结果待确认的操作，请前往任务中心核对">
-              <Button
-                size="small"
-                danger
-                type="primary"
-                onClick={() => navigate('/tasks')}
-              >
+              <Button size="small" danger type="primary" onClick={() => navigate('/tasks')}>
                 待确认 {pendingCount}
               </Button>
             </Tooltip>
@@ -213,77 +206,52 @@ const ShellInner: React.FC = () => {
       </Header>
 
       <Layout>
-        <Sider
-          theme="light"
-          width={215}
-          collapsedWidth={64}
-          collapsible
-          collapsed={collapsed}
-          trigger={null}
-          className={styles['tv-sider']}
-        >
-          <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+        <Sider theme="light" width={220} className={styles['tv-sider']}>
+          <div className={styles['tv-sider-inner']}>
             <Menu
               mode="inline"
               selectedKeys={[activeKey]}
-              openKeys={collapsed ? undefined : openKeys}
-              onOpenChange={(keys) => setOpenKeys(keys)}
               items={NAV_ITEMS}
               className={styles['tv-sider-menu']}
               style={{ flex: 1 }}
               onClick={({ key }) => {
                 if (key.startsWith('/')) {
+                  if (selectedLibrary !== ALL_LIBRARIES) selectLibrary(ALL_LIBRARIES);
                   navigate(key);
                 }
               }}
             />
-            <div
-              role="button"
-              tabIndex={0}
-              aria-label={collapsed ? '展开侧边栏' : '折叠侧边栏'}
-              className={styles['tv-sider-trigger']}
-              onClick={() => setCollapsed((prev) => !prev)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  setCollapsed((prev) => !prev);
-                }
-              }}
-            >
-              {collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
-            </div>
           </div>
         </Sider>
 
         <Content className={styles['tv-content']}>
-          {partialFailureMessage && (
-            <Alert
-              className={styles['tv-global-banner']}
-              type="warning"
-              showIcon
-              message={partialFailureMessage}
-              action={
-                <Button
-                  size="small"
-                  icon={<ReloadOutlined />}
-                  onClick={() => void refreshAll()}
-                >
-                  重新加载
-                </Button>
-              }
-            />
-          )}
-          {banner && (
-            <Alert
-              className={styles['tv-global-banner']}
-              type={banner.severity}
-              showIcon
-              closable
-              onClose={dismissBanner}
-              message={banner.message}
-              description={banner.detail}
-            />
-          )}
-          <Outlet />
+          <div className={styles['tv-content-inner']}>
+            {partialFailureMessage && (
+              <Alert
+                className={styles['tv-global-banner']}
+                type="warning"
+                showIcon
+                message={partialFailureMessage}
+                action={
+                  <Button size="small" icon={<ReloadOutlined />} onClick={() => void refreshAll()}>
+                    重新加载
+                  </Button>
+                }
+              />
+            )}
+            {banner && (
+              <Alert
+                className={styles['tv-global-banner']}
+                type={banner.severity}
+                showIcon
+                closable
+                onClose={dismissBanner}
+                message={banner.message}
+                description={banner.detail}
+              />
+            )}
+            <Outlet />
+          </div>
         </Content>
       </Layout>
 
@@ -324,9 +292,7 @@ const ShellInner: React.FC = () => {
             renderItem={(task) => {
               const meta = TASK_STATUS_META[task.status];
               const rawKind =
-                typeof task.request?.change?.kind === 'string'
-                  ? task.request.change.kind
-                  : 'management';
+                typeof task.request?.change?.kind === 'string' ? task.request.change.kind : 'management';
               const kindLabel = TASK_KIND_LABELS[rawKind] ?? '管理任务';
               return (
                 <List.Item>
@@ -371,9 +337,51 @@ const ConsoleLayout: React.FC = () => {
       locale={zhCN}
       theme={{
         token: {
-          colorPrimary: '#2a68bf',
-          borderRadius: 6,
-          colorBgLayout: '#f0f2f5',
+          colorPrimary: '#2563eb',
+          colorInfo: '#2563eb',
+          colorSuccess: '#059669',
+          colorWarning: '#d97706',
+          colorError: '#e11d48',
+          colorTextBase: '#0f172a',
+          colorTextSecondary: '#475569',
+          colorBorderSecondary: '#e2e8f0',
+          colorBgLayout: '#f4f6f9',
+          borderRadius: 8,
+          borderRadiusLG: 10,
+          borderRadiusSM: 6,
+          fontSize: 13.5,
+        },
+        components: {
+          Card: {
+            borderRadiusLG: 10,
+            headerFontSize: 14.5,
+            headerFontSizeSM: 14,
+          },
+          Table: {
+            headerBg: '#f8fafc',
+            headerColor: '#475569',
+            rowHoverBg: '#f8fafc',
+            borderColor: '#f1f5f9',
+            headerBorderRadius: 8,
+          },
+          Button: {
+            borderRadius: 7,
+            controlHeight: 34,
+            controlHeightSM: 28,
+          },
+          Input: {
+            borderRadius: 7,
+          },
+          Select: {
+            borderRadius: 7,
+          },
+          Tag: {
+            borderRadiusSM: 6,
+          },
+          Segmented: {
+            borderRadius: 8,
+            trackBg: '#f1f5f9',
+          },
         },
       }}
     >

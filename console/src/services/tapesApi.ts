@@ -1,3 +1,4 @@
+import { mockMode } from './mockMode';
 import type { TapePresence, TapePurpose } from './types';
 import { apiRequest } from './http';
 import type { SubmitStatefulActionParams } from './pendingIntents';
@@ -40,6 +41,8 @@ export interface TapeAssignment {
 }
 
 export interface EnrichedTape {
+  media_group?:string;
+  storage_pool?:string;
   barcode: string;
   tapeid?: string | null;
   library?: string | null;
@@ -519,6 +522,7 @@ export interface BaseTapeMutationParams {
 }
 
 export interface MoveTapeParams extends BaseTapeMutationParams {
+  source?: number | null;
   destination: TapeDestination;
   pool: string | null;
   volume?: string | null;
@@ -631,7 +635,8 @@ export function buildMoveTapeMutation(
         volume: null,
       };
 
-  const destLabel = params.destination === 'ieslot' ? 'I/E 槽' : '存储槽';
+  if (mockMode) change.source = params.source ?? null;
+  const destLabel = params.destination === 'ieslot' ? '运维槽位' : '存储槽';
   return buildMutationSpec(
     params,
     'media-move',

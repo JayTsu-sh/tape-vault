@@ -130,7 +130,7 @@ function Identity({ row }: { row: IeRow }) {
         {row.libraryName}
         {row.libraryName !== row.serial && ' · ' + row.serial}
       </Descriptions.Item>
-      <Descriptions.Item label="进出口槽位">
+      <Descriptions.Item label="运维槽位">
         {label(row)} · 地址 {row.address}
       </Descriptions.Item>
       <Descriptions.Item label="槽位状态">{status(row)}</Descriptions.Item>
@@ -239,7 +239,7 @@ function ReturnDialog({
             type="error"
             showIcon
             message={error}
-            description="请关闭后刷新进出口库存，再核对目标。"
+            description="请关闭后刷新运维槽位库存，再核对目标。"
           />
         )}
       </Space>
@@ -402,9 +402,9 @@ export default function IeSlotsPage() {
   return (
     <>
       <PageHeaderBar
-        title="进出口管理"
-        breadcrumbs={[{ title: '带库管理' }, { title: '进出口管理' }]}
-        subtitle="进出口由同一物理带库的所有逻辑带库共用。表中的逻辑带库和磁带池表示磁带归属。"
+        title="运维槽位管理"
+        breadcrumbs={[{ title: '带库管理' }, { title: '运维槽位管理' }]}
+        subtitle="运维槽位由同一物理带库的所有逻辑带库共用。表中的逻辑带库和磁带池表示磁带归属。"
         inventoryCollectedAt={data.length === 1 ? data[0].observedAt : null}
         pageRefreshedAt={refreshed}
         onRefresh={() => void refreshAll()}
@@ -435,7 +435,7 @@ export default function IeSlotsPage() {
         )}
         <Row gutter={[16, 12]}>
           {[
-            ['进出口槽位总数', rows.length + missing],
+            ['运维槽位总数', rows.length + missing],
             ['空闲槽位', free],
             ['已占用槽位', occupied],
             ['状态未知', unknown],
@@ -458,13 +458,13 @@ export default function IeSlotsPage() {
           ))}
         </Row>
         <Card
-          title="共享进出口槽位"
+          title="运维槽位"
           extra={
             <Space wrap>
               <Input
                 allowClear
                 prefix={<SearchOutlined />}
-                aria-label="搜索进出口"
+                aria-label="搜索运维槽位"
                 placeholder="搜索带库、槽位或磁带条码"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
@@ -498,7 +498,7 @@ export default function IeSlotsPage() {
                       ? '没有匹配的槽位'
                       : warnings.length || error
                         ? '无法获取完整槽位信息'
-                        : '当前范围没有进出口槽位'
+                        : '当前范围没有运维槽位'
                   }
                 />
               ),

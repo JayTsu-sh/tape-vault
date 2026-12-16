@@ -48,7 +48,7 @@ interface PickerProps {
   onReady: (ready: boolean) => void;
 }
 
-function mediaType(tape: EnrichedTape) {
+export function mediaType(tape: EnrichedTape) {
   const code = tape.barcode.slice(-2);
   return tape.media_type || (MEDIA_CODES.includes(code) ? code : '未知');
 }
@@ -57,7 +57,7 @@ function position(tape: EnrichedTape) {
   const labels = {
     homeslot: '存储槽',
     drive: '驱动器',
-    ieslot: '共享 I/E',
+    ieslot: '运维槽位',
     robot: '机械手',
     unknown: '未知',
   };
@@ -71,6 +71,7 @@ export function unavailableReason(
   driveSerials?: ReadonlyMap<number, string>,
 ) {
   if (resolveTapePurpose(tape) === 'cleaning' || tape.media_type === 'CLN') return '清洗带';
+  if (tape.media_group) return '已加入介质组 ' + tape.media_group;
   if (tape.assignment || resolveTapePoolId(tape) || resolveTapePoolName(tape)) {
     return '已分配至 ' + (resolveTapePoolName(tape) || '其他磁带池');
   }
@@ -86,7 +87,7 @@ export function unavailableReason(
   )
     return '介质状态异常';
   const kind = resolveTapeLocationKind(tape);
-  if (kind === 'ieslot') return '请先从共享 I/E 移入存储槽';
+  if (kind === 'ieslot') return '请先从运维槽位移入存储槽';
   if (kind === 'robot') return '机械手占用中';
   if (kind !== 'homeslot' && kind !== 'drive') return '位置未知';
   const home = kind === 'drive' ? tape.location?.source_address : resolveTapeLocationAddress(tape);
@@ -110,7 +111,7 @@ export function unavailableReason(
   return null;
 }
 
-async function loadInventory(
+export async function loadInventory(
   serial: string,
   namespace: string,
   logicalLibrary: string | undefined,

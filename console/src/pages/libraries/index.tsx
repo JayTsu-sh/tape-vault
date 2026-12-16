@@ -1,3 +1,4 @@
+import { mockMode } from '@/services/mockMode';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
@@ -130,8 +131,8 @@ const TASK_KIND_LABELS: Record<string, string> = {
   'media-online': '上线磁带',
   'media-reclaim': '空间回收',
   tape: '更新磁带状态',
-  pool: '更新磁带池',
-  'pool-delete': '删除磁带池',
+  pool: '更新存储池',
+  'pool-delete': '删除存储池',
 };
 
 function formatTapePresence(presence?: string | null): string {
@@ -158,8 +159,8 @@ function formatTapeLocation(tape: EnrichedTape): string {
         : tape.address;
   if (kind === 'shared_ie' || kind === 'ieslot') {
     return slotNum !== null && slotNum !== undefined
-      ? `共享 I/E · ${String(slotNum).padStart(2, '0')}`
-      : '共享 I/E';
+      ? `运维槽位 · ${String(slotNum).padStart(2, '0')}`
+      : '运维槽位';
   }
   if (kind === 'drive') {
     const drv = typeof loc?.drive_serial === 'string' ? loc.drive_serial : '';
@@ -675,6 +676,11 @@ const LibrariesPage: React.FC = () => {
     [detailSerial, navigateWithScope],
   );
 
+  const openTopology = (record: LibrarySummary) =>
+    navigateWithScope('/libraries/' + encodeURIComponent(record.library_serial) + '/manage', {
+      librarySerial: record.library_serial, logicalLibraryId: undefined, poolId: undefined,
+    });
+
   const renderCountCell = (record: LibrarySummary, count: number | undefined | null) => {
     const invState = resolveInventoryState(record);
     if (invState === 'uncollected' && (count === undefined || count === null)) {
@@ -701,7 +707,7 @@ const LibrariesPage: React.FC = () => {
                 strong
                 onClick={(e) => {
                   e.stopPropagation();
-                  void loadDetail(record, 'basic');
+                  openTopology(record);
                 }}
               >
                 {hasAlias ? displayName : <MonoText>{serial}</MonoText>}
@@ -774,7 +780,7 @@ const LibrariesPage: React.FC = () => {
         renderCountCell(record, count),
     },
     {
-      title: '共享 I/E 槽数',
+      title: '运维槽位数',
       key: 'shared_ie_slots',
       render: (_, record) => {
         const invState = resolveInventoryState(record);
@@ -787,10 +793,10 @@ const LibrariesPage: React.FC = () => {
           <Button
             type="link"
             size="small"
-            aria-label={`查看 ${record.library_serial} 的进出口管理`}
+            aria-label={`查看 ${record.library_serial} 的运维槽位管理`}
             onClick={(event) => {
               event.stopPropagation();
-              navigateWithScope('/ie-slots', { librarySerial: record.library_serial, logicalLibraryId: undefined, poolId: undefined });
+              openTopology(record);
             }}
           >
             <MonoText>{count}</MonoText>
@@ -869,9 +875,9 @@ const LibrariesPage: React.FC = () => {
               size="small"
               type="link"
               icon={<EyeOutlined />}
-              onClick={() => void loadDetail(record, 'basic')}
+              onClick={() => mockMode ? openTopology(record) : void loadDetail(record, 'basic')}
             >
-              详情
+              {mockMode ? '拓扑视图' : '详情'}
             </Button>
             <Button
               size="small"
@@ -1014,7 +1020,7 @@ const LibrariesPage: React.FC = () => {
             ) : ready === false ? '暂时无法获取带库列表，请刷新重试' : '正在加载带库列表',
           }}
           onRow={(record) => ({
-            onClick: () => void loadDetail(record, 'basic'),
+            onClick: () => openTopology(record),
             style: { cursor: 'pointer' },
           })}
         />
@@ -1162,7 +1168,7 @@ const LibrariesPage: React.FC = () => {
                           ? '未采集'
                           : mergedDetailLib.num_of_slots ?? detailStorageSlots?.length ?? '—'}
                       </Descriptions.Item>
-                      <Descriptions.Item label="共享 I/E 槽数">
+                      <Descriptions.Item label="运维槽位数">
                         {detailInvState === 'uncollected'
                           ? '未采集'
                           : detailSharedIeSlots !== null
@@ -1384,7 +1390,7 @@ const LibrariesPage: React.FC = () => {
                           ),
                         },
                         {
-                          title: '磁带池',
+                          title: '存储池',
                           key: 'pool',
                           render: (_, tape) => resolveTapePoolName(tape) || '未分池',
                         },
@@ -1430,7 +1436,7 @@ const LibrariesPage: React.FC = () => {
                       }}
                     >
                       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                        逻辑带库仅划分驱动器和存储槽位；进出口由本物理带库内所有逻辑带库共用。
+                        逻辑带库仅划分驱动器和存储槽位；运维槽位由本物理带库内所有逻辑带库共用。
                       </Typography.Text>
                       <Button
                         type="link"
