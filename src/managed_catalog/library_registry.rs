@@ -1,0 +1,1153 @@
+//! Authoritative FDB registry for managed physical libraries and online
+//! onboarding operation records.
+
+use std::collections::BTreeSet;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::*;
+
+const SCHEMA_VERSION: u8 = 1;
+const CERT_LIMIT: usize = 16_384;
+const ONBOARD_FROZEN_INDEX: u64 = 1;
+const ONBOARD_INITIAL_OWNER_EPOCH: u64 = 2;
+const MAX_NAME_LEN: usize = 128;
+const MAX_REASON_LEN: usize = 1024;
+const MAX_DRIVES_PER_LIBRARY: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedPhysicalLibrary {
+    pub changer_serial: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changer_target_port: Option<String>,
+    pub drive_serials: Vec<String>,
+    pub namespace: Uuid,
+    pub operation: Uuid,
+    pub created_at_millis: u64,
+}
+
+impl ManagedPhysicalLibrary {
+    pub fn to_library_config(&self) -> crate::daemon::multilib::LibraryConfig {
+        crate::daemon::multilib::LibraryConfig {
+            changer_serial: self.changer_serial.clone(),
+            changer_target_port: self.changer_target_port.clone(),
+            drive_serials: self.drive_serials.clone(),
+        }
+    }
+
+    pub fn device_serials(&self) -> Vec<String> {
+        let mut devices = self.drive_serials.clone();
+        devices.push(self.changer_serial.clone());
+        devices.sort();
+        devices
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryOnboardPhase {
+    Onboarding,
+    Blocked,
+    Online,
+}
+
+impl LibraryOnboardPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Onboarding => "onboarding",
+            Self::Blocked => "blocked",
+            Self::Online => "online",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryOnboardRecord {
+    pub operation: Uuid,
+    pub changer_serial: String,
+    pub namespace: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changer_target_port: Option<String>,
+    pub drive_serials: Vec<String>,
+    pub phase: LibraryOnboardPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub updated_at_millis: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryOnboardInput {
+    pub operation: Uuid,
+    pub changer_serial: String,
+    pub namespace: Uuid,
+    pub name: Option<String>,
+    pub changer_target_port: Option<String>,
+    pub drive_serials: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LibraryOnboardOutcome {
+    Admitted {
+        library: ManagedPhysicalLibrary,
+        route: ActiveLibraryRoute,
+        record: LibraryOnboardRecord,
+    },
+    Resumed {
+        library: ManagedPhysicalLibrary,
+        route: ActiveLibraryRoute,
+        record: LibraryOnboardRecord,
+    },
+    Existing {
+        library: ManagedPhysicalLibrary,
+        route: ActiveLibraryRoute,
+        record: LibraryOnboardRecord,
+    },
+    Conflict(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NormalizedOnboardInput {
+    operation: Uuid,
+    changer_serial: String,
+    namespace: Uuid,
+    name: Option<String>,
+    changer_target_port: Option<String>,
+    drive_serials: Vec<String>,
+    devices: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredLibrary {
+    version: u8,
+    #[serde(flatten)]
+    library: ManagedPhysicalLibrary,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredOnboardRecord {
+    version: u8,
+    #[serde(flatten)]
+    record: LibraryOnboardRecord,
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+
+fn library_prefix() -> Vec<u8> {
+    let mut out = key(LIBRARY_REGISTRY_KIND);
+    out.extend_from_slice(b"L/");
+    out
+}
+
+pub(super) fn library_key(changer_serial: &str) -> Vec<u8> {
+    let mut out = library_prefix();
+    append_component(&mut out, changer_serial.as_bytes());
+    out
+}
+
+fn device_owner_key(device_serial: &str) -> Vec<u8> {
+    let mut out = key(LIBRARY_REGISTRY_KIND);
+    out.extend_from_slice(b"D/");
+    append_component(&mut out, device_serial.as_bytes());
+    out
+}
+
+fn onboard_operation_key(operation: Uuid) -> Vec<u8> {
+    let mut out = key(LIBRARY_ONBOARD_KIND);
+    out.extend_from_slice(b"O/");
+    out.extend_from_slice(operation.as_bytes());
+    out
+}
+
+fn onboard_serial_key(changer_serial: &str) -> Vec<u8> {
+    let mut out = key(LIBRARY_ONBOARD_KIND);
+    out.extend_from_slice(b"S/");
+    append_component(&mut out, changer_serial.as_bytes());
+    out
+}
+
+fn validate_library_name(name: Option<&str>) -> Result<Option<String>> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed != name
+        || trimmed.len() > MAX_NAME_LEN
+        || trimmed.bytes().any(|b| b == 0 || b.is_ascii_control())
+    {
+        return Err(CatalogError::Invalid(
+            "带库名称不能为空、含首尾空白、控制字符或超过 128 字节",
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn validate_onboard_input(input: LibraryOnboardInput) -> Result<NormalizedOnboardInput> {
+    if input.operation.is_nil() {
+        return Err(CatalogError::Invalid("纳管 operation UUID 不能为 nil"));
+    }
+    if input.namespace.is_nil() {
+        return Err(CatalogError::Invalid("纳管 namespace UUID 不能为 nil"));
+    }
+    control::validate_physical_serial(&input.changer_serial)?;
+    let name = validate_library_name(input.name.as_deref())?;
+    let changer_target_port = input
+        .changer_target_port
+        .as_deref()
+        .map(|port| {
+            crate::scsi::inquiry::normalize_fc_target_port(port)
+                .map_err(|_| CatalogError::Invalid("changer_target_port 必须是有效的 FC WWPN"))
+        })
+        .transpose()?;
+    if input.drive_serials.is_empty() || input.drive_serials.len() > MAX_DRIVES_PER_LIBRARY {
+        return Err(CatalogError::Invalid(
+            "纳管物理带库必须包含 1..=64 台驱动器",
+        ));
+    }
+    let mut drives = BTreeSet::new();
+    for drive in input.drive_serials {
+        control::validate_physical_serial(&drive)?;
+        if drive == input.changer_serial {
+            return Err(CatalogError::Invalid("驱动器序列号不能与机械手序列号相同"));
+        }
+        if !drives.insert(drive) {
+            return Err(CatalogError::Invalid("纳管请求的驱动器序列号重复"));
+        }
+    }
+    let drive_serials: Vec<String> = drives.into_iter().collect();
+    let mut devices = drive_serials.clone();
+    devices.push(input.changer_serial.clone());
+    devices.sort();
+    Ok(NormalizedOnboardInput {
+        operation: input.operation,
+        changer_serial: input.changer_serial,
+        namespace: input.namespace,
+        name,
+        changer_target_port,
+        drive_serials,
+        devices,
+    })
+}
+
+fn matches_record(input: &NormalizedOnboardInput, record: &LibraryOnboardRecord) -> bool {
+    record.operation == input.operation
+        && record.changer_serial == input.changer_serial
+        && record.namespace == input.namespace
+        && record.name == input.name
+        && record.changer_target_port == input.changer_target_port
+        && record.drive_serials == input.drive_serials
+}
+
+fn encode_library(library: &ManagedPhysicalLibrary) -> Vec<u8> {
+    serde_json::to_vec(&StoredLibrary {
+        version: SCHEMA_VERSION,
+        library: library.clone(),
+    })
+    .expect("managed physical library encodes")
+}
+
+fn decode_library(bytes: &[u8]) -> Result<ManagedPhysicalLibrary> {
+    let stored: StoredLibrary =
+        serde_json::from_slice(bytes).map_err(|_| CatalogError::Corrupt("受管物理带库记录损坏"))?;
+    if stored.version != SCHEMA_VERSION || stored.library.namespace.is_nil() {
+        return Err(CatalogError::Corrupt("受管物理带库记录版本或内容无效"));
+    }
+    control::validate_physical_serial(&stored.library.changer_serial)
+        .map_err(|_| CatalogError::Corrupt("受管物理带库序列号无效"))?;
+    if stored.library.drive_serials.is_empty()
+        || !stored
+            .library
+            .drive_serials
+            .windows(2)
+            .all(|pair| pair[0] < pair[1])
+    {
+        return Err(CatalogError::Corrupt("受管物理带库驱动器清单无效"));
+    }
+    Ok(stored.library)
+}
+
+fn encode_onboard_record(record: &LibraryOnboardRecord) -> Vec<u8> {
+    serde_json::to_vec(&StoredOnboardRecord {
+        version: SCHEMA_VERSION,
+        record: record.clone(),
+    })
+    .expect("library onboard record encodes")
+}
+
+fn decode_onboard_record(bytes: &[u8]) -> Result<LibraryOnboardRecord> {
+    let stored: StoredOnboardRecord =
+        serde_json::from_slice(bytes).map_err(|_| CatalogError::Corrupt("带库纳管记录损坏"))?;
+    if stored.version != SCHEMA_VERSION
+        || stored.record.operation.is_nil()
+        || stored.record.namespace.is_nil()
+    {
+        return Err(CatalogError::Corrupt("带库纳管记录版本或身份无效"));
+    }
+    Ok(stored.record)
+}
+
+fn encode_onboard_certificate(
+    namespace: Uuid,
+    operation: Uuid,
+    changer_serial: &str,
+    devices: &[String],
+) -> Vec<u8> {
+    let value = json!({
+        "version": 1,
+        "namespace": namespace.to_string(),
+        "operation": operation.to_string(),
+        "changer_serial": changer_serial,
+        "devices": devices,
+    });
+    [b"O".as_slice(), value.to_string().as_bytes()].concat()
+}
+
+fn decode_onboard_certificate(bytes: &[u8]) -> Result<(Uuid, Uuid, String, Vec<String>)> {
+    if bytes.len() > CERT_LIMIT {
+        return Err(CatalogError::Corrupt("在线纳管激活证明过大"));
+    }
+    let body = bytes
+        .strip_prefix(b"O")
+        .ok_or(CatalogError::Corrupt("在线纳管激活证明类型"))?;
+    let value: Value =
+        serde_json::from_slice(body).map_err(|_| CatalogError::Corrupt("在线纳管激活证明编码"))?;
+    if value["version"] != 1 || value.to_string().as_bytes() != body {
+        return Err(CatalogError::Corrupt("在线纳管激活证明格式"));
+    }
+    let namespace = value["namespace"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .filter(|id| !id.is_nil())
+        .ok_or(CatalogError::Corrupt("在线纳管命名空间无效"))?;
+    let operation = value["operation"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .filter(|id| !id.is_nil())
+        .ok_or(CatalogError::Corrupt("在线纳管操作 ID 无效"))?;
+    let serial = value["changer_serial"]
+        .as_str()
+        .ok_or(CatalogError::Corrupt("在线纳管带库序列号缺失"))?;
+    control::validate_physical_serial(serial)
+        .map_err(|_| CatalogError::Corrupt("在线纳管带库序列号无效"))?;
+    let devices: Vec<String> = serde_json::from_value(value["devices"].clone())
+        .map_err(|_| CatalogError::Corrupt("在线纳管设备范围无效"))?;
+    if !(2..=65).contains(&devices.len())
+        || !devices.windows(2).all(|pair| pair[0] < pair[1])
+        || !devices.iter().any(|device| device == serial)
+    {
+        return Err(CatalogError::Corrupt("在线纳管设备范围不完整"));
+    }
+    for device in &devices {
+        control::validate_physical_serial(device)
+            .map_err(|_| CatalogError::Corrupt("在线纳管设备序列号无效"))?;
+    }
+    Ok((namespace, operation, serial.to_owned(), devices))
+}
+
+pub(super) fn onboard_device_certificate(
+    certificate: &[u8],
+    ns: Uuid,
+    serial: &str,
+    devices: &[String],
+) -> Result<()> {
+    let (cert_ns, _, cert_serial, cert_devices) = decode_onboard_certificate(certificate)?;
+    if cert_ns != ns || cert_serial != serial || cert_devices != devices {
+        return Err(CatalogError::Corrupt("在线纳管逐驱激活设备与证明不符"));
+    }
+    Ok(())
+}
+
+pub(super) async fn has_managed_library_at(tr: &Transaction, serial: &str) -> Result<bool> {
+    Ok(tr.get(&library_key(serial), false).await?.is_some())
+}
+
+pub(super) async fn active_context(
+    tr: &Transaction,
+    serial: &str,
+    active: ActiveLibraryRoute,
+    certificate: &[u8],
+) -> Result<u64> {
+    let (namespace, _, cert_serial, _) = decode_onboard_certificate(certificate)?;
+    let invalid = || CatalogError::Corrupt("在线纳管激活证明或根记录不一致");
+    if cert_serial != serial
+        || active.route.namespace != namespace
+        || active.route.revision != 1
+        || active.frozen_index != ONBOARD_FROZEN_INDEX
+        || active.initial_owner_epoch != ONBOARD_INITIAL_OWNER_EPOCH
+        || Sha256::digest(certificate)[..] != active.certificate_sha256
+    {
+        return Err(invalid());
+    }
+    let route_key = routing::route_key(serial);
+    let namespace_key = namespace_key(namespace);
+    let managed_key = control::managed_key(namespace);
+    let library_key_ns = control::library_key(namespace, serial);
+    let root_key = node_key(namespace, Uuid::nil());
+    let owner_key = owner_key(serial);
+    let (route, state, managed, library, root, layout, epoch) = tokio::join!(
+        tr.get(&route_key, false),
+        tr.get(&namespace_key, false),
+        tr.get(&managed_key, false),
+        tr.get(&library_key_ns, false),
+        tr.get(&root_key, false),
+        control::require_managed_layout(tr, namespace),
+        tr.get(&owner_key, false),
+    );
+    let root_bytes = encode_node(&Node {
+        kind: NodeKind::Directory,
+        directory_version: Some(1),
+        parent: Uuid::nil(),
+        name: vec![],
+        attributes: None,
+    });
+    if route?.as_deref() != Some(routing::encode_route(active.route).as_slice())
+        || state?.as_deref() != Some(&[NamespaceState::Active as u8])
+        || managed?.as_deref() != Some(&[])
+        || library?.as_deref() != Some(&[])
+        || root?.as_deref() != Some(root_bytes.as_slice())
+    {
+        return Err(invalid());
+    }
+    layout?;
+    let epoch = epoch?.ok_or(CatalogError::Incomplete)?;
+    if epoch.len() != 8 {
+        return Err(CatalogError::Corrupt("owner epoch 编码无效"));
+    }
+    let epoch = read_u64(&epoch);
+    if epoch < active.initial_owner_epoch {
+        return Err(invalid());
+    }
+    Ok(epoch)
+}
+
+fn transition_onboard_record(
+    mut current: LibraryOnboardRecord,
+    target: LibraryOnboardPhase,
+    reason: Option<String>,
+    updated_at_millis: u64,
+) -> Result<LibraryOnboardRecord> {
+    match (current.phase, target) {
+        (LibraryOnboardPhase::Online, LibraryOnboardPhase::Online) => Ok(current),
+        (LibraryOnboardPhase::Online, _) => {
+            Err(CatalogError::Invalid("已上线带库的纳管记录不得回退状态"))
+        }
+        (LibraryOnboardPhase::Onboarding, LibraryOnboardPhase::Online) => {
+            current.phase = LibraryOnboardPhase::Online;
+            current.reason = None;
+            current.updated_at_millis = updated_at_millis;
+            Ok(current)
+        }
+        (LibraryOnboardPhase::Onboarding, LibraryOnboardPhase::Blocked)
+        | (LibraryOnboardPhase::Blocked, LibraryOnboardPhase::Blocked) => {
+            let reason = reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or(CatalogError::Invalid("blocked 状态必须记录阻塞原因"))?;
+            let truncated: String = reason.chars().take(MAX_REASON_LEN).collect();
+            current.phase = LibraryOnboardPhase::Blocked;
+            current.reason = Some(truncated);
+            current.updated_at_millis = updated_at_millis;
+            Ok(current)
+        }
+        (LibraryOnboardPhase::Blocked, LibraryOnboardPhase::Onboarding) => {
+            current.phase = LibraryOnboardPhase::Onboarding;
+            current.reason = None;
+            current.updated_at_millis = updated_at_millis;
+            Ok(current)
+        }
+        (LibraryOnboardPhase::Blocked, LibraryOnboardPhase::Online) => Err(CatalogError::Invalid(
+            "blocked 状态必须先恢复为 onboarding 才能进入 online",
+        )),
+        (LibraryOnboardPhase::Onboarding, LibraryOnboardPhase::Onboarding) => Ok(current),
+    }
+}
+
+impl ManagedCatalog {
+    /// List all managed physical libraries registered in FDB (empty when 0 libraries).
+    pub async fn list_managed_libraries(&self) -> Result<Vec<ManagedPhysicalLibrary>> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let prefix = library_prefix();
+                        let mut out = Vec::new();
+                        let mut after = None;
+                        loop {
+                            let page =
+                                read_page(&tr, &prefix, after.as_deref(), 256, false).await?;
+                            for (_, value) in page.items {
+                                out.push(decode_library(&value)?);
+                            }
+                            after = page.next;
+                            if after.is_none() {
+                                break;
+                            }
+                        }
+                        out.sort_by(|a, b| a.changer_serial.cmp(&b.changer_serial));
+                        Ok(out)
+                    }
+                    .await,
+                )
+            })
+            .await
+            .map_err(CatalogError::from)?
+    }
+
+    pub async fn get_managed_library(
+        &self,
+        changer_serial: &str,
+    ) -> Result<Option<ManagedPhysicalLibrary>> {
+        control::validate_physical_serial(changer_serial)?;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let raw = tr.get(&library_key(changer_serial), false).await?;
+                        raw.as_deref().map(decode_library).transpose()
+                    }
+                    .await,
+                )
+            })
+            .await
+            .map_err(CatalogError::from)?
+    }
+
+    /// Load all managed physical libraries together with their active FDB routes
+    /// in one consistent read transaction.
+    pub async fn list_active_managed_libraries(
+        &self,
+    ) -> Result<Vec<(ManagedPhysicalLibrary, ActiveLibraryRoute)>> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let prefix = library_prefix();
+                        let mut libraries = Vec::new();
+                        let mut after = None;
+                        loop {
+                            let page =
+                                read_page(&tr, &prefix, after.as_deref(), 256, false).await?;
+                            for (_, value) in page.items {
+                                libraries.push(decode_library(&value)?);
+                            }
+                            after = page.next;
+                            if after.is_none() {
+                                break;
+                            }
+                        }
+                        libraries.sort_by(|a, b| a.changer_serial.cmp(&b.changer_serial));
+                        let mut out = Vec::with_capacity(libraries.len());
+                        for library in libraries {
+                            let raw_route = tr
+                                .get(&routing::active_key(&library.changer_serial), false)
+                                .await?
+                                .ok_or(CatalogError::Incomplete)?;
+                            let route = routing::decode_active(&raw_route)?;
+                            out.push((library, route));
+                        }
+                        Ok(out)
+                    }
+                    .await,
+                )
+            })
+            .await
+            .map_err(CatalogError::from)?
+    }
+
+    pub async fn get_library_onboard(
+        &self,
+        operation: Uuid,
+    ) -> Result<Option<LibraryOnboardRecord>> {
+        if operation.is_nil() {
+            return Err(CatalogError::Invalid("纳管 operation UUID 不能为 nil"));
+        }
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let raw = tr.get(&onboard_operation_key(operation), false).await?;
+                        raw.as_deref().map(decode_onboard_record).transpose()
+                    }
+                    .await,
+                )
+            })
+            .await
+            .map_err(CatalogError::from)?
+    }
+
+    pub async fn get_library_onboard_by_serial(
+        &self,
+        changer_serial: &str,
+    ) -> Result<Option<LibraryOnboardRecord>> {
+        control::validate_physical_serial(changer_serial)?;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let Some(op_bytes) =
+                            tr.get(&onboard_serial_key(changer_serial), false).await?
+                        else {
+                            return Ok(None);
+                        };
+                        let operation = uuid_from(&op_bytes)?;
+                        let raw = tr
+                            .get(&onboard_operation_key(operation), false)
+                            .await?
+                            .ok_or(CatalogError::Incomplete)?;
+                        Ok(Some(decode_onboard_record(&raw)?))
+                    }
+                    .await,
+                )
+            })
+            .await
+            .map_err(CatalogError::from)?
+    }
+
+    /// Atomically admit a new physical library onboarding intent, initialize its
+    /// FDB drive-HA namespace/route with native logical-library support, and
+    /// persist both the authoritative library record and onboarding receipt.
+    pub async fn admit_library_onboard(
+        &self,
+        input: LibraryOnboardInput,
+    ) -> Result<LibraryOnboardOutcome> {
+        let input = validate_onboard_input(input)?;
+        let ts = now_millis();
+        self.db
+            .run(|tr, _| {
+                let input = &input;
+                async move {
+                    requests::retry_result(
+                        async {
+                            if let Some(raw) = tr
+                                .get(&onboard_operation_key(input.operation), false)
+                                .await?
+                            {
+                                let existing = decode_onboard_record(&raw)?;
+                                if !matches_record(input, &existing) {
+                                    return Ok(LibraryOnboardOutcome::Conflict(
+                                        "相同 operation UUID 的纳管参数与原请求不一致".into(),
+                                    ));
+                                }
+                                let lib_raw = tr
+                                    .get(&library_key(&existing.changer_serial), false)
+                                    .await?
+                                    .ok_or(CatalogError::Incomplete)?;
+                                let library = decode_library(&lib_raw)?;
+                                let route_raw = tr
+                                    .get(&routing::active_key(&existing.changer_serial), false)
+                                    .await?
+                                    .ok_or(CatalogError::Incomplete)?;
+                                let route = routing::decode_active(&route_raw)?;
+                                if existing.phase == LibraryOnboardPhase::Blocked {
+                                    let resumed = transition_onboard_record(
+                                        existing,
+                                        LibraryOnboardPhase::Onboarding,
+                                        None,
+                                        ts,
+                                    )?;
+                                    tr.set(
+                                        &onboard_operation_key(resumed.operation),
+                                        &encode_onboard_record(&resumed),
+                                    );
+                                    return Ok(LibraryOnboardOutcome::Resumed {
+                                        library,
+                                        route,
+                                        record: resumed,
+                                    });
+                                }
+                                return Ok(LibraryOnboardOutcome::Existing {
+                                    library,
+                                    route,
+                                    record: existing,
+                                });
+                            }
+
+                            let serial = &input.changer_serial;
+                            if tr.get(&library_key(serial), false).await?.is_some()
+                                || tr.get(&onboard_serial_key(serial), false).await?.is_some()
+                                || tr.get(&routing::active_key(serial), false).await?.is_some()
+                                || tr.get(&routing::route_key(serial), false).await?.is_some()
+                                || tr
+                                    .get(&routing::certificate_key(serial), false)
+                                    .await?
+                                    .is_some()
+                            {
+                                return Ok(LibraryOnboardOutcome::Conflict(format!(
+                                    "物理带库 {serial} 已纳管或正在纳管中"
+                                )));
+                            }
+
+                            for device in &input.devices {
+                                if let Some(owner) =
+                                    tr.get(&device_owner_key(device), false).await?
+                                {
+                                    let owner = String::from_utf8_lossy(&owner);
+                                    return Ok(LibraryOnboardOutcome::Conflict(format!(
+                                        "设备 {device} 已归属物理带库 {owner}"
+                                    )));
+                                }
+                            }
+
+                            if tr
+                                .get(&namespace_key(input.namespace), false)
+                                .await?
+                                .is_some()
+                            {
+                                return Ok(LibraryOnboardOutcome::Conflict(
+                                    "目标 namespace 已被占用".into(),
+                                ));
+                            }
+                            for &kind in cleanup::NAMESPACE_ROWS {
+                                let mut prefix = key(kind);
+                                prefix.extend_from_slice(input.namespace.as_bytes());
+                                if requests::prefix_has_rows(&tr, &prefix).await? {
+                                    return Ok(LibraryOnboardOutcome::Conflict(
+                                        "目标 namespace 存在未清除的目录记录".into(),
+                                    ));
+                                }
+                            }
+
+                            let certificate = encode_onboard_certificate(
+                                input.namespace,
+                                input.operation,
+                                serial,
+                                &input.devices,
+                            );
+                            let route = ActiveLibraryRoute {
+                                route: PreparedLibraryRoute {
+                                    namespace: input.namespace,
+                                    revision: 1,
+                                },
+                                frozen_index: ONBOARD_FROZEN_INDEX,
+                                certificate_sha256: Sha256::digest(&certificate).into(),
+                                initial_owner_epoch: ONBOARD_INITIAL_OWNER_EPOCH,
+                            };
+
+                            let root_bytes = encode_node(&Node {
+                                kind: NodeKind::Directory,
+                                directory_version: Some(1),
+                                parent: Uuid::nil(),
+                                name: vec![],
+                                attributes: None,
+                            });
+                            tr.set(&node_key(input.namespace, Uuid::nil()), &root_bytes);
+                            tr.set(
+                                &namespace_key(input.namespace),
+                                &[NamespaceState::Active as u8],
+                            );
+                            tr.set(&control::managed_key(input.namespace), b"");
+                            control::initialize_managed_layout(&tr, input.namespace);
+                            tr.set(&control::library_key(input.namespace, serial), b"");
+                            control::management::initialize(&tr, input.namespace);
+                            tr.set(&source_revision_key(input.namespace), &0u64.to_be_bytes());
+                            tr.set(
+                                &requests::window_key(input.namespace),
+                                &requests::encode_window(RequestWindow {
+                                    first_retained: 1,
+                                    accepting: 1,
+                                }),
+                            );
+                            maintenance::initialize(&tr, input.namespace);
+                            tr.set(&owner_key(serial), &route.initial_owner_epoch.to_be_bytes());
+                            tr.set(
+                                &routing::route_key(serial),
+                                &routing::encode_route(route.route),
+                            );
+                            tr.set(&routing::certificate_key(serial), &certificate);
+                            control::management::handoff::drive::publish_native_activation_at(
+                                &tr,
+                                input.namespace,
+                                serial,
+                                &input.devices,
+                            )
+                            .map_err(control::notifications::atomic_error)?;
+                            let mut raw_active = routing::encode_active(route);
+                            raw_active[0] = routing::DRIVE_ROUTE_VERSION;
+                            tr.set(&routing::active_key(serial), &raw_active);
+
+                            let library = ManagedPhysicalLibrary {
+                                changer_serial: serial.clone(),
+                                name: input.name.clone(),
+                                changer_target_port: input.changer_target_port.clone(),
+                                drive_serials: input.drive_serials.clone(),
+                                namespace: input.namespace,
+                                operation: input.operation,
+                                created_at_millis: ts,
+                            };
+                            let record = LibraryOnboardRecord {
+                                operation: input.operation,
+                                changer_serial: serial.clone(),
+                                namespace: input.namespace,
+                                name: input.name.clone(),
+                                changer_target_port: input.changer_target_port.clone(),
+                                drive_serials: input.drive_serials.clone(),
+                                phase: LibraryOnboardPhase::Onboarding,
+                                reason: None,
+                                updated_at_millis: ts,
+                            };
+
+                            tr.set(&library_key(serial), &encode_library(&library));
+                            for device in &input.devices {
+                                tr.set(&device_owner_key(device), serial.as_bytes());
+                            }
+                            tr.set(
+                                &onboard_operation_key(input.operation),
+                                &encode_onboard_record(&record),
+                            );
+                            tr.set(&onboard_serial_key(serial), input.operation.as_bytes());
+
+                            Ok(LibraryOnboardOutcome::Admitted {
+                                library,
+                                route,
+                                record,
+                            })
+                        }
+                        .await,
+                    )
+                }
+            })
+            .await
+            .map_err(CatalogError::from)?
+    }
+
+    pub async fn mark_library_onboard_blocked(
+        &self,
+        operation: Uuid,
+        reason: &str,
+    ) -> Result<LibraryOnboardRecord> {
+        if operation.is_nil() {
+            return Err(CatalogError::Invalid("纳管 operation UUID 不能为 nil"));
+        }
+        let reason = reason.to_owned();
+        let ts = now_millis();
+        self.db
+            .run(|tr, _| {
+                let reason = &reason;
+                async move {
+                    requests::retry_result(
+                        async {
+                            let raw = tr
+                                .get(&onboard_operation_key(operation), false)
+                                .await?
+                                .ok_or(CatalogError::Invalid("纳管操作记录不存在"))?;
+                            let current = decode_onboard_record(&raw)?;
+                            let updated = transition_onboard_record(
+                                current,
+                                LibraryOnboardPhase::Blocked,
+                                Some(reason.clone()),
+                                ts,
+                            )?;
+                            tr.set(
+                                &onboard_operation_key(operation),
+                                &encode_onboard_record(&updated),
+                            );
+                            Ok(updated)
+                        }
+                        .await,
+                    )
+                }
+            })
+            .await
+            .map_err(CatalogError::from)?
+    }
+
+    pub async fn mark_library_onboard_online(
+        &self,
+        operation: Uuid,
+    ) -> Result<LibraryOnboardRecord> {
+        if operation.is_nil() {
+            return Err(CatalogError::Invalid("纳管 operation UUID 不能为 nil"));
+        }
+        let ts = now_millis();
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let raw = tr
+                            .get(&onboard_operation_key(operation), false)
+                            .await?
+                            .ok_or(CatalogError::Invalid("纳管操作记录不存在"))?;
+                        let current = decode_onboard_record(&raw)?;
+                        let updated = transition_onboard_record(
+                            current,
+                            LibraryOnboardPhase::Online,
+                            None,
+                            ts,
+                        )?;
+                        tr.set(
+                            &onboard_operation_key(operation),
+                            &encode_onboard_record(&updated),
+                        );
+                        Ok(updated)
+                    }
+                    .await,
+                )
+            })
+            .await
+            .map_err(CatalogError::from)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_input() -> LibraryOnboardInput {
+        LibraryOnboardInput {
+            operation: Uuid::new_v4(),
+            changer_serial: "LIB-01".into(),
+            namespace: Uuid::new_v4(),
+            name: Some("primary-lib".into()),
+            changer_target_port: Some("500507630F000102".into()),
+            drive_serials: vec!["DRV-02".into(), "DRV-01".into()],
+        }
+    }
+
+    #[test]
+    fn validate_onboard_input_normalizes_drives_and_fc_port() {
+        let normalized = validate_onboard_input(sample_input()).unwrap();
+        assert_eq!(normalized.drive_serials, vec!["DRV-01", "DRV-02"]);
+        assert_eq!(normalized.devices, vec!["DRV-01", "DRV-02", "LIB-01"]);
+        assert_eq!(
+            normalized.changer_target_port.as_deref(),
+            Some("0x500507630f000102")
+        );
+    }
+
+    #[test]
+    fn validate_onboard_input_rejects_invalid_boundaries() {
+        let mut nil_op = sample_input();
+        nil_op.operation = Uuid::nil();
+        assert!(validate_onboard_input(nil_op).is_err());
+
+        let mut nil_ns = sample_input();
+        nil_ns.namespace = Uuid::nil();
+        assert!(validate_onboard_input(nil_ns).is_err());
+
+        let mut no_drives = sample_input();
+        no_drives.drive_serials.clear();
+        assert!(validate_onboard_input(no_drives).is_err());
+
+        let mut dup_drives = sample_input();
+        dup_drives.drive_serials = vec!["DRV-01".into(), "DRV-01".into()];
+        assert!(validate_onboard_input(dup_drives).is_err());
+
+        let mut same_as_changer = sample_input();
+        same_as_changer.drive_serials = vec!["LIB-01".into()];
+        assert!(validate_onboard_input(same_as_changer).is_err());
+
+        let mut bad_port = sample_input();
+        bad_port.changer_target_port = Some("not-a-wwpn".into());
+        assert!(validate_onboard_input(bad_port).is_err());
+    }
+
+    #[test]
+    fn onboard_certificate_round_trips_and_rejects_tampering() {
+        let ns = Uuid::new_v4();
+        let op = Uuid::new_v4();
+        let devices = vec!["DRV-01".to_owned(), "LIB-01".to_owned()];
+        let cert = encode_onboard_certificate(ns, op, "LIB-01", &devices);
+        assert!(onboard_device_certificate(&cert, ns, "LIB-01", &devices).is_ok());
+        assert!(onboard_device_certificate(&cert, Uuid::new_v4(), "LIB-01", &devices).is_err());
+        assert!(onboard_device_certificate(&cert, ns, "LIB-02", &devices).is_err());
+        assert!(onboard_device_certificate(&cert, ns, "LIB-01", &["LIB-01".to_owned()]).is_err());
+        assert!(decode_onboard_certificate(b"N{}").is_err());
+    }
+
+    #[test]
+    fn onboard_phase_transitions_enforce_state_machine_invariants() {
+        let base = LibraryOnboardRecord {
+            operation: Uuid::new_v4(),
+            changer_serial: "LIB-01".into(),
+            namespace: Uuid::new_v4(),
+            name: None,
+            changer_target_port: None,
+            drive_serials: vec!["DRV-01".into()],
+            phase: LibraryOnboardPhase::Onboarding,
+            reason: None,
+            updated_at_millis: 100,
+        };
+        // onboarding -> blocked requires non-empty reason
+        assert!(
+            transition_onboard_record(base.clone(), LibraryOnboardPhase::Blocked, None, 200)
+                .is_err()
+        );
+        let blocked = transition_onboard_record(
+            base.clone(),
+            LibraryOnboardPhase::Blocked,
+            Some("inventory timeout".into()),
+            200,
+        )
+        .unwrap();
+        assert_eq!(blocked.phase, LibraryOnboardPhase::Blocked);
+        assert_eq!(blocked.reason.as_deref(), Some("inventory timeout"));
+
+        // blocked cannot jump directly to online without resuming to onboarding
+        assert!(
+            transition_onboard_record(blocked.clone(), LibraryOnboardPhase::Online, None, 250)
+                .is_err()
+        );
+
+        // blocked -> onboarding clears reason
+        let resumed =
+            transition_onboard_record(blocked, LibraryOnboardPhase::Onboarding, None, 300).unwrap();
+        assert_eq!(resumed.phase, LibraryOnboardPhase::Onboarding);
+        assert_eq!(resumed.reason, None);
+
+        // onboarding -> online
+        let online =
+            transition_onboard_record(resumed, LibraryOnboardPhase::Online, None, 400).unwrap();
+        assert_eq!(online.phase, LibraryOnboardPhase::Online);
+
+        // online is terminal (idempotent online ok, downgrade rejected)
+        assert_eq!(
+            transition_onboard_record(online.clone(), LibraryOnboardPhase::Online, None, 500)
+                .unwrap()
+                .phase,
+            LibraryOnboardPhase::Online
+        );
+        assert!(
+            transition_onboard_record(
+                online.clone(),
+                LibraryOnboardPhase::Blocked,
+                Some("late err".into()),
+                500
+            )
+            .is_err()
+        );
+        assert!(
+            transition_onboard_record(online, LibraryOnboardPhase::Onboarding, None, 500).is_err()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开设备"]
+    async fn fdb_registry_admit_idempotency_transitions_and_logical_enablement() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+
+        let op = Uuid::new_v4();
+        let ns = Uuid::new_v4();
+        let serial = format!("ONB-{}", &op.simple().to_string()[..8]);
+        let drive_a = format!("DRV-A-{}", &op.simple().to_string()[..8]);
+        let drive_b = format!("DRV-B-{}", &op.simple().to_string()[..8]);
+
+        let input = LibraryOnboardInput {
+            operation: op,
+            changer_serial: serial.clone(),
+            namespace: ns,
+            name: Some("lab-lib".into()),
+            changer_target_port: Some("0x500507630f000102".into()),
+            drive_serials: vec![drive_b.clone(), drive_a.clone()],
+        };
+
+        let admitted = catalog.admit_library_onboard(input.clone()).await.unwrap();
+        let (library, route, record) = match admitted {
+            LibraryOnboardOutcome::Admitted {
+                library,
+                route,
+                record,
+            } => (library, route, record),
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        assert_eq!(library.changer_serial, serial);
+        assert_eq!(
+            library.drive_serials,
+            vec![drive_a.clone(), drive_b.clone()]
+        );
+        assert_eq!(record.phase, LibraryOnboardPhase::Onboarding);
+
+        // Listed in authoritative FDB registry + active routes
+        let listed = catalog.list_active_managed_libraries().await.unwrap();
+        assert!(
+            listed
+                .iter()
+                .any(|(lib, active)| lib.changer_serial == serial && *active == route)
+        );
+        // Recognized as drive-HA devices
+        let mut expected_devices = vec![drive_a.clone(), drive_b.clone(), serial.clone()];
+        expected_devices.sort();
+        assert_eq!(
+            catalog.drive_ha_devices(&serial, route).await.unwrap(),
+            Some(expected_devices)
+        );
+
+        // Idempotent replay with same operation & payload returns Existing
+        assert!(matches!(
+            catalog.admit_library_onboard(input.clone()).await.unwrap(),
+            LibraryOnboardOutcome::Existing { .. }
+        ));
+
+        // Same operation with mismatched payload returns Conflict
+        let mut mutated = input.clone();
+        mutated.name = Some("other-name".into());
+        assert!(matches!(
+            catalog.admit_library_onboard(mutated).await.unwrap(),
+            LibraryOnboardOutcome::Conflict(_)
+        ));
+
+        // New operation targeting same changer_serial or overlapping drive returns Conflict
+        let mut dup_serial = input.clone();
+        dup_serial.operation = Uuid::new_v4();
+        dup_serial.namespace = Uuid::new_v4();
+        assert!(matches!(
+            catalog.admit_library_onboard(dup_serial).await.unwrap(),
+            LibraryOnboardOutcome::Conflict(_)
+        ));
+
+        let dup_drive = LibraryOnboardInput {
+            operation: Uuid::new_v4(),
+            changer_serial: format!("ONB2-{}", &op.simple().to_string()[..8]),
+            namespace: Uuid::new_v4(),
+            name: None,
+            changer_target_port: None,
+            drive_serials: vec![drive_a.clone()],
+        };
+        assert!(matches!(
+            catalog.admit_library_onboard(dup_drive).await.unwrap(),
+            LibraryOnboardOutcome::Conflict(_)
+        ));
+
+        // onboarding -> blocked -> resumed -> online
+        let blocked = catalog
+            .mark_library_onboard_blocked(op, "changer fence failed")
+            .await
+            .unwrap();
+        assert_eq!(blocked.phase, LibraryOnboardPhase::Blocked);
+        assert_eq!(blocked.reason.as_deref(), Some("changer fence failed"));
+
+        let resumed = catalog.admit_library_onboard(input).await.unwrap();
+        assert!(matches!(
+            resumed,
+            LibraryOnboardOutcome::Resumed { ref record, .. }
+                if record.phase == LibraryOnboardPhase::Onboarding && record.reason.is_none()
+        ));
+
+        let online = catalog.mark_library_onboard_online(op).await.unwrap();
+        assert_eq!(online.phase, LibraryOnboardPhase::Online);
+        assert_eq!(
+            catalog
+                .get_library_onboard_by_serial(&serial)
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            LibraryOnboardPhase::Online
+        );
+    }
+}

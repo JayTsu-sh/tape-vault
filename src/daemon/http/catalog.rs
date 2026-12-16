@@ -49,7 +49,7 @@ mod upload;
 #[derive(Clone)]
 pub(super) struct Context {
     catalog: Arc<ManagedCatalog>,
-    routes: BTreeMap<String, ActiveLibraryRoute>,
+    registry: http::DynamicLibraryRegistry,
     owner: Option<DeviceRuntime>,
     notify_streams: Arc<Semaphore>,
     notify_requests: Arc<Semaphore>,
@@ -57,9 +57,37 @@ pub(super) struct Context {
     upload_budget: Option<crate::daemon::media_read::ReadStorageBudget>,
 }
 
+impl Context {
+    pub(super) fn route(&self, serial: &str) -> Option<ActiveLibraryRoute> {
+        self.registry.route(serial)
+    }
+
+    pub(super) fn contains_route(&self, serial: &str) -> bool {
+        self.registry.contains_route(serial)
+    }
+
+    pub(super) fn routes_snapshot(&self) -> BTreeMap<String, ActiveLibraryRoute> {
+        self.registry.routes_snapshot()
+    }
+
+    pub(super) fn changer(&self, serial: &str) -> Option<crate::daemon::node::SharedStatus> {
+        self.registry.changer(serial)
+    }
+
+    pub(super) fn drives_snapshot(&self) -> Vec<crate::daemon::drive::DriveHandle> {
+        self.registry.drives_snapshot()
+    }
+
+    pub(super) fn drives_for_library(
+        &self,
+        serial: &str,
+    ) -> Vec<crate::daemon::drive::DriveHandle> {
+        self.registry.drives_for_library(serial)
+    }
+}
+
 #[derive(Clone)]
 struct DeviceRuntime {
-    changers: BTreeMap<String, crate::daemon::node::SharedStatus>,
     peers: HashMap<u64, String>,
     requests: Arc<Semaphore>,
 }
@@ -150,7 +178,7 @@ async fn stat(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let Some(&expected) = ctx.routes.get(&serial) else {
+    let Some(expected) = ctx.route(&serial) else {
         return reply(StatusCode::NOT_FOUND, json!({"error": "带库未配置"}));
     };
     let (path, pool, _) = match content_scope(&request) {
@@ -212,7 +240,7 @@ async fn children(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let Some(&expected) = ctx.routes.get(&serial) else {
+    let Some(expected) = ctx.route(&serial) else {
         return reply(StatusCode::NOT_FOUND, json!({"error": "带库未配置"}));
     };
     let (path, pool, _) = match content_scope(&request) {
@@ -478,7 +506,7 @@ pub fn serve(
         listen,
         metadata_router(Arc::new(Context {
             catalog: Arc::new(catalog),
-            routes,
+            registry: http::DynamicLibraryRegistry::from_routes(routes),
             owner: None,
             notify_streams: Arc::new(Semaphore::new(64)),
             notify_requests: Arc::new(Semaphore::new(64)),
@@ -493,16 +521,23 @@ pub fn loaded_drive_status_router(
     routes: BTreeMap<String, ActiveLibraryRoute>,
     drives: Vec<crate::daemon::drive::DriveHandle>,
 ) -> Router {
+    let registry = http::DynamicLibraryRegistry::from_static(
+        routes,
+        BTreeMap::new(),
+        drives,
+        std::collections::BTreeSet::new(),
+        Vec::new(),
+        String::new(),
+    );
     metadata_router(Arc::new(Context {
         catalog,
-        routes,
+        registry,
         owner: None,
         notify_streams: Arc::new(Semaphore::new(64)),
         notify_requests: Arc::new(Semaphore::new(64)),
         admin_requests: Arc::new(Semaphore::new(32)),
         upload_budget: None,
     }))
-    .layer(axum::Extension(Arc::new(drives)))
 }
 
 pub(super) fn owner_context(
@@ -511,15 +546,28 @@ pub(super) fn owner_context(
     peers: HashMap<u64, String>,
     upload_budget: Option<crate::daemon::media_read::ReadStorageBudget>,
 ) -> Arc<Context> {
+    owner_context_with_registry(
+        catalog,
+        http::DynamicLibraryRegistry::from_routes(routes),
+        peers,
+        upload_budget,
+    )
+}
+
+pub(super) fn owner_context_with_registry(
+    catalog: Arc<ManagedCatalog>,
+    registry: http::DynamicLibraryRegistry,
+    peers: HashMap<u64, String>,
+    upload_budget: Option<crate::daemon::media_read::ReadStorageBudget>,
+) -> Arc<Context> {
     Arc::new(Context {
         catalog,
-        routes,
+        registry,
         upload_budget,
         notify_requests: Arc::new(Semaphore::new(64)),
         admin_requests: Arc::new(Semaphore::new(32)),
         notify_streams: Arc::new(Semaphore::new(64)),
         owner: Some(DeviceRuntime {
-            changers: BTreeMap::new(),
             peers,
             requests: Arc::new(Semaphore::new(32)),
         }),
@@ -583,6 +631,31 @@ pub fn drive_ha_writer_router(
     drive_ha_router(catalog, routes, peers, Some(budget), drives, changers)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn serve_drive_ha_with_registry(
+    listen: &str,
+    catalog: Arc<ManagedCatalog>,
+    registry: http::DynamicLibraryRegistry,
+    peers: HashMap<u64, String>,
+    upload_budget: Option<crate::daemon::media_read::ReadStorageBudget>,
+    control: Router,
+) -> std::io::Result<()> {
+    http::serve_router(
+        listen,
+        drive_ha_router_with_registry(catalog, registry, peers, upload_budget)?.merge(control),
+    )
+}
+
+pub fn drive_ha_router_with_registry(
+    catalog: Arc<ManagedCatalog>,
+    registry: http::DynamicLibraryRegistry,
+    peers: HashMap<u64, String>,
+    upload_budget: Option<crate::daemon::media_read::ReadStorageBudget>,
+) -> std::io::Result<Router> {
+    let ctx = owner_context_with_registry(catalog, registry, peers, upload_budget);
+    router_with_owner(ctx)
+}
+
 pub fn drive_ha_router(
     catalog: Arc<ManagedCatalog>,
     routes: BTreeMap<String, ActiveLibraryRoute>,
@@ -591,14 +664,15 @@ pub fn drive_ha_router(
     drives: Vec<crate::daemon::drive::DriveHandle>,
     changers: BTreeMap<String, crate::daemon::node::SharedStatus>,
 ) -> std::io::Result<Router> {
-    let mut ctx = owner_context(catalog, routes, peers, upload_budget);
-    Arc::get_mut(&mut ctx)
-        .unwrap()
-        .owner
-        .as_mut()
-        .unwrap()
-        .changers = changers;
-    Ok(router_with_owner(ctx)?.layer(axum::Extension(Arc::new(drives))))
+    let registry = http::DynamicLibraryRegistry::from_static(
+        routes,
+        changers,
+        drives,
+        std::collections::BTreeSet::new(),
+        Vec::new(),
+        String::new(),
+    );
+    drive_ha_router_with_registry(catalog, registry, peers, upload_budget)
 }
 
 fn content_scope(request: &Request) -> Result<(String, String, Option<String>), &'static str> {
@@ -635,7 +709,7 @@ async fn content(
             json!({"error":"method_not_allowed"}),
         );
     }
-    if !ctx.routes.contains_key(&serial) {
+    if !ctx.contains_route(&serial) {
         return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
     }
     let (path, pool, range) = match content_scope(&request) {
@@ -649,14 +723,10 @@ async fn content(
         Ok(path) => String::from_utf8(path).expect("UTF-8 path"),
         Err(e) => return invalid(&e.to_string()),
     };
-    let Some(drives) = request
-        .extensions()
-        .get::<Arc<Vec<crate::daemon::drive::DriveHandle>>>()
-        .filter(|drives| drives.iter().any(|drive| drive.library == serial))
-        .cloned()
-    else {
+    let drives = ctx.drives_for_library(&serial);
+    if drives.is_empty() {
         return unavailable("带库驱动器当前不可达");
-    };
+    }
     drive_content::read(&ctx, &serial, path, pool, range, request, &drives).await
 }
 

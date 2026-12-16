@@ -48,7 +48,11 @@ pub(super) async fn create(State(ctx): State<Arc<Context>>, request: Request) ->
         Ok(input) => input,
         Err(response) => return *response,
     };
-    match ctx.catalog.admit_replicated_pool(&input, &ctx.routes).await {
+    match ctx
+        .catalog
+        .admit_replicated_pool(&input, &ctx.routes_snapshot())
+        .await
+    {
         Ok(value) => reply(
             if matches!(
                 value["status"].as_str(),
@@ -70,7 +74,11 @@ pub(super) async fn status(State(ctx): State<Arc<Context>>, Path(id): Path<Strin
         Err(response) => return *response,
     };
     match operation(&id) {
-        Ok(id) => value_response(ctx.catalog.replicated_pool_status(id, &ctx.routes).await),
+        Ok(id) => value_response(
+            ctx.catalog
+                .replicated_pool_status(id, &ctx.routes_snapshot())
+                .await,
+        ),
         Err(error) => invalid(error),
     }
 }
@@ -107,7 +115,7 @@ pub(super) async fn files(
     };
     value_response(
         ctx.catalog
-            .replicated_pool_files(id, after.as_deref(), limit, &ctx.routes)
+            .replicated_pool_files(id, after.as_deref(), limit, &ctx.routes_snapshot())
             .await,
     )
 }
@@ -135,7 +143,7 @@ pub(super) async fn resolve(
         };
     value_response(
         ctx.catalog
-            .resolve_replicated_pool_conflict(id, &input, &ctx.routes)
+            .resolve_replicated_pool_conflict(id, &input, &ctx.routes_snapshot())
             .await,
     )
 }

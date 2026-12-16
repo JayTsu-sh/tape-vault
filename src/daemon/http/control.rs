@@ -145,12 +145,30 @@ pub fn control_router(
     libraries: BTreeMap<String, SharedStatus>,
     gateway: SharedStatus,
 ) -> Router {
-    let config = Arc::new(config);
-    let libraries = Arc::new(libraries);
+    let registry = super::DynamicLibraryRegistry::from_control(
+        config.default_library,
+        config.libraries,
+        libraries,
+    );
+    dynamic_control_router(registry, gateway)
+}
+
+/// 可热更新的 `/cluster` 控制发现路由；动态纳管新带库后无需重启即可反映最新列表。
+pub fn dynamic_control_router(
+    registry: super::DynamicLibraryRegistry,
+    gateway: SharedStatus,
+) -> Router {
     Router::new().route(
         "/cluster",
-        axum::routing::get(move || async move {
-            cluster_response(&config, &gateway, |serial| libraries.get(serial))
+        axum::routing::get(move || {
+            let registry = registry.clone();
+            let gateway = gateway.clone();
+            async move {
+                let (default_library, libraries, statuses) = registry.control_snapshot();
+                cluster_response_parts(&default_library, &libraries, &gateway, |serial| {
+                    statuses.get(serial)
+                })
+            }
         }),
     )
 }
@@ -160,9 +178,22 @@ fn cluster_response<'a>(
     gateway: &SharedStatus,
     library_status: impl Fn(&str) -> Option<&'a SharedStatus>,
 ) -> Response {
+    cluster_response_parts(
+        &config.default_library,
+        &config.libraries,
+        gateway,
+        library_status,
+    )
+}
+
+fn cluster_response_parts<'a>(
+    default_library: &str,
+    libraries: &[crate::daemon::multilib::LibraryConfig],
+    gateway: &SharedStatus,
+    library_status: impl Fn(&str) -> Option<&'a SharedStatus>,
+) -> Response {
     let status = gateway.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let libraries: Vec<_> = config
-        .libraries
+    let libraries: Vec<_> = libraries
         .iter()
         .map(|library| {
             let status = library_status(&library.changer_serial)
@@ -177,7 +208,7 @@ fn cluster_response<'a>(
         .collect();
     response(
         200,
-        json!({"id":status.id,"role":status.role,"leader":status.leader,"term":status.term,"applied_index":status.applied_index,"default_library":config.default_library,"gateway":{"executor":status.executor.as_ref().map(|e|json!({"node":e.node,"round":e.round,"fenced":e.fenced})),"executor_ready":status.executor_ready},"vips":status.vips.iter().map(|(a,r)|json!({"address":a.to_string(),"token":r.token,"holder":r.holder.as_ref().map(|h|json!({"node":h.node,"round":h.round}))})).collect::<Vec<_>>(),"libraries":libraries}),
+        json!({"id":status.id,"role":status.role,"leader":status.leader,"term":status.term,"applied_index":status.applied_index,"default_library":default_library,"gateway":{"executor":status.executor.as_ref().map(|e|json!({"node":e.node,"round":e.round,"fenced":e.fenced})),"executor_ready":status.executor_ready},"vips":status.vips.iter().map(|(a,r)|json!({"address":a.to_string(),"token":r.token,"holder":r.holder.as_ref().map(|h|json!({"node":h.node,"round":h.round}))})).collect::<Vec<_>>(),"libraries":libraries}),
     )
 }
 

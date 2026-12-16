@@ -18,6 +18,7 @@ pub(super) struct DriveService {
     pub(super) catalog: Arc<tape_rs::managed_catalog::ManagedCatalog>,
     pub(super) routes:
         std::collections::BTreeMap<String, tape_rs::managed_catalog::ActiveLibraryRoute>,
+    pub(super) managed_libraries: Option<Vec<tape_rs::daemon::multilib::LibraryConfig>>,
 }
 
 fn lock_library_devices(
@@ -70,27 +71,41 @@ pub(super) fn run_libraries(
         http::control,
         multilib::{self, GATEWAY, LibrariesConfig, LibraryRuntime},
     };
-    let value = serde_json::from_slice(&std::fs::read(args.libraries_config.as_ref().unwrap())?)
-        .map_err(|e| tape_rs::error::TapeError::Ltfs(format!("多库配置 JSON 无效：{e}")))?;
-    let config = LibrariesConfig::parse(&value)?;
-    if let Some(mode) = control {
-        if mode.audits.len() != config.libraries.len() {
-            return Err(tape_rs::error::TapeError::Ltfs(
-                "control-only 库绑定集合不符".into(),
-            ));
+    let mut ids: Vec<_> = peers.keys().copied().collect();
+    ids.sort();
+    let fdb_authoritative = args.libraries_config.is_none();
+    let config = if let Some(path) = args.libraries_config.as_ref() {
+        let value = serde_json::from_slice(&std::fs::read(path)?)
+            .map_err(|e| tape_rs::error::TapeError::Ltfs(format!("多库配置 JSON 无效：{e}")))?;
+        let config = LibrariesConfig::parse(&value)?;
+        if let Some(mode) = control {
+            if mode.audits.len() != config.libraries.len() {
+                return Err(tape_rs::error::TapeError::Ltfs(
+                    "control-only 库绑定集合不符".into(),
+                ));
+            }
+            for library in &config.libraries {
+                mode.audits
+                    .get(&library.changer_serial)
+                    .ok_or_else(|| {
+                        tape_rs::error::TapeError::Ltfs("control-only 缺少库来源绑定".into())
+                    })?
+                    .verify_startup(&args.data_dir, args.id as u64, &peers, &config)?;
+            }
+        } else {
+            config.check_manifest(&args.data_dir)?;
         }
-        for library in &config.libraries {
-            mode.audits
-                .get(&library.changer_serial)
-                .ok_or_else(|| {
-                    tape_rs::error::TapeError::Ltfs("control-only 缺少库来源绑定".into())
-                })?
-                .verify_startup(&args.data_dir, args.id as u64, &peers, &config)?;
-        }
+        config.load_additions(&args.data_dir)?
     } else {
-        config.check_manifest(&args.data_dir)?;
-    }
-    let config = config.load_additions(&args.data_dir)?;
+        let managed = drive_service
+            .and_then(|service| service.managed_libraries.clone())
+            .ok_or_else(|| {
+                tape_rs::error::TapeError::Ltfs(
+                    "缺少 --libraries-config 且未启用 FDB 权威加载".into(),
+                )
+            })?;
+        LibrariesConfig::from_managed(managed)?
+    };
     let (config, split) = {
         let mut config = config;
         let mut split = std::collections::BTreeSet::new();
@@ -145,10 +160,15 @@ pub(super) fn run_libraries(
     )?;
     let fetcher = net.fetcher();
     let validity = Duration::from_millis(args.execution_permit_ms);
-    let group = format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&config.value()).unwrap())
-    );
+    let group = if fdb_authoritative {
+        multilib::fdb_cluster_group(&ids)
+    } else {
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&config.value()).unwrap())
+        )
+    };
+    let registry = tape_rs::daemon::http::DynamicLibraryRegistry::new_empty();
     let mut contexts = BTreeMap::new();
     let mut runtimes = Vec::new();
     let mut loaded_drives = Vec::new();
@@ -240,6 +260,13 @@ pub(super) fn run_libraries(
                 mode.writable,
                 move || open_device(&provider),
             )?;
+            registry.register_library(
+                library.clone(),
+                mode.routes[serial],
+                Some(changer.status.clone()),
+                loaded_drives[first_drive..].to_vec(),
+                true,
+            );
             changer_statuses.insert(serial.clone(), changer.status.clone());
             runtimes.push(changer);
             continue;
@@ -341,16 +368,14 @@ pub(super) fn run_libraries(
             let mode = drive_service.ok_or_else(|| {
                 tape_rs::error::TapeError::NotReady("S3 入口要求 FDB owner".into())
             })?;
-            tape_rs::daemon::http::s3::serve_with_drive_ha(
+            tape_rs::daemon::http::s3::serve_with_drive_ha_registry(
                 listen,
                 mode.catalog.clone(),
-                mode.routes.clone(),
+                registry.clone(),
                 gateway.clone(),
                 s3_peer_addrs(&args, &peers),
                 mode.writable,
                 mode.storage,
-                loaded_drives.clone(),
-                split.clone(),
             )?;
         }
     }
@@ -371,23 +396,26 @@ pub(super) fn run_libraries(
                 .expect("clap 已检查 FDB 集群文件路径");
             let catalog = tape_rs::managed_catalog::ManagedCatalog::open(Some(cluster))
                 .map_err(|error| tape_rs::error::TapeError::Catalog(error.to_string()))?;
-            let control = control::control_router(
-                config.clone(),
-                runtimes
-                    .iter()
-                    .map(|runtime| (runtime.id.clone(), runtime.status.clone()))
-                    .collect(),
-                gateway.status.clone(),
-            );
-            tape_rs::daemon::http::catalog::serve_drive_ha(
+            let control = if fdb_authoritative {
+                control::dynamic_control_router(registry.clone(), gateway.status.clone())
+            } else {
+                control::control_router(
+                    config.clone(),
+                    runtimes
+                        .iter()
+                        .map(|runtime| (runtime.id.clone(), runtime.status.clone()))
+                        .collect(),
+                    gateway.status.clone(),
+                )
+            };
+            let _ = (&loaded_drives, &changer_statuses);
+            tape_rs::daemon::http::catalog::serve_drive_ha_with_registry(
                 listen,
                 Arc::new(catalog),
-                mode.routes.clone(),
+                registry.clone(),
                 client_addrs,
                 mode.writable.then_some(mode.storage),
                 control,
-                loaded_drives,
-                changer_statuses,
             )?;
         } else {
             control::serve_catalog_bootstrap(
@@ -402,8 +430,6 @@ pub(super) fn run_libraries(
             vip.start(gateway_status, gateway_files, tx.clone())?;
         }
     }
-    let mut ids: Vec<_> = peers.keys().copied().collect();
-    ids.sort();
     let store = RaftStore::open(&args.data_dir.join("raft.db"), &ids)?;
     let cfg = NodeConfig {
         id: args.id as u64,

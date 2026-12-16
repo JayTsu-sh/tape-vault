@@ -12,7 +12,7 @@ async fn action(
     if ctx.upload_budget.is_none() {
         return reply(StatusCode::METHOD_NOT_ALLOWED, json!({"error":"read_only"}));
     }
-    if !ctx.routes.contains_key(&serial) {
+    if !ctx.contains_route(&serial) {
         return reply(StatusCode::NOT_FOUND, json!({"error":"带库未配置"}));
     }
     let pool = if let Some(pool) = pool {

@@ -241,3 +241,51 @@ fn owner_readonly_requires_fdb_and_rejects_legacy_write_options() {
     legacy_write.push("--demo-write");
     assert!(Args::try_parse_from(&legacy_write).is_err());
 }
+
+#[test]
+fn fdb_owner_modes_allow_omitting_libraries_config_for_zero_library_startup() {
+    for mode in ["--fdb-owner-readonly", "--fdb-owner-writable"] {
+        let args = Args::try_parse_from([
+            "ltfsd",
+            "--id",
+            "1",
+            "--listen",
+            "127.0.0.1:7400",
+            "--peer",
+            "1=127.0.0.1:7400",
+            "--data-dir",
+            "/tmp/ltfsd-zero-lib",
+            "--fdb-cluster-file",
+            "/tmp/fdb.cluster",
+            "--client-listen",
+            "127.0.0.1:7500",
+            mode,
+        ])
+        .unwrap();
+        assert!(args.libraries_config.is_none());
+        assert!(require_startup_mode(&args).is_ok());
+
+        let with_s3 = Args::try_parse_from([
+            "ltfsd",
+            "--id",
+            "1",
+            "--listen",
+            "127.0.0.1:7400",
+            "--peer",
+            "1=127.0.0.1:7400",
+            "--data-dir",
+            "/tmp/ltfsd-zero-lib",
+            "--fdb-cluster-file",
+            "/tmp/fdb.cluster",
+            "--client-listen",
+            "127.0.0.1:7500",
+            "--s3-listen",
+            "0.0.0.0:7402",
+            "--fdb-s3",
+            mode,
+        ])
+        .unwrap();
+        assert!(with_s3.libraries_config.is_none());
+        assert!(with_s3.fdb_s3);
+    }
+}

@@ -103,7 +103,10 @@ async fn isolated_fdb_notify_http_cli_replay_failover_widen_and_backpressure() {
     let context = || {
         Arc::new(Context {
             catalog: catalog.clone(),
-            routes: BTreeMap::from([(serial.clone(), route)]),
+            registry: http::DynamicLibraryRegistry::from_routes(BTreeMap::from([(
+                serial.clone(),
+                route,
+            )])),
             owner: None,
             upload_budget: None,
             notify_streams: Arc::new(Semaphore::new(1)),
@@ -567,7 +570,7 @@ async fn isolated_fdb_notify_http_cli_replay_failover_widen_and_backpressure() {
     let unavailable_catalog = ManagedCatalog::open(cluster_file.to_str()).unwrap();
     let unavailable_ctx = Arc::new(Context {
         catalog: Arc::new(unavailable_catalog),
-        routes: ctx_b.routes.clone(),
+        registry: ctx_b.registry.clone(),
         owner: None,
         upload_budget: None,
         notify_streams: Arc::new(Semaphore::new(1)),

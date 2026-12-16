@@ -79,7 +79,7 @@ pub(super) async fn library_view(
     let mut nodes = Vec::new();
     let mut active = Value::Null;
     if let Some(owner) = &ctx.owner
-        && let Some(changer) = owner.changers.get(serial)
+        && let Some(changer) = ctx.changer(serial)
     {
         let status = changer.lock().unwrap_or_else(|e| e.into_inner());
         let peers = owner.peers.iter().collect::<BTreeMap<_, _>>();
@@ -121,12 +121,12 @@ pub(super) async fn libraries(State(ctx): State<Arc<Context>>, request: Request)
         Ok(v) => v,
         Err(e) => return invalid(e),
     };
-    if filter.is_some_and(|v| !ctx.routes.contains_key(v)) {
+    let routes = ctx.routes_snapshot();
+    if filter.is_some_and(|v| !routes.contains_key(v)) {
         return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
     }
     let mut items = Vec::new();
-    for (serial, route) in ctx
-        .routes
+    for (serial, route) in routes
         .iter()
         .filter(|(s, _)| filter.is_none_or(|f| f == s.as_str()))
     {
@@ -225,12 +225,10 @@ async fn resources(
 pub(super) async fn drives(
     State(ctx): State<Arc<Context>>,
     Path(serial): Path<String>,
-    loaded: Option<axum::Extension<Arc<Vec<crate::daemon::drive::DriveHandle>>>>,
     request: Request,
 ) -> Response {
-    if let Some(axum::Extension(loaded)) = loaded
-        && loaded.iter().any(|drive| drive.library == serial)
-    {
+    let loaded = ctx.drives_for_library(&serial);
+    if !loaded.is_empty() {
         return loaded_drives(&ctx, &serial, None, request, &loaded).await;
     }
     resources(ctx, serial, request, true, None).await
@@ -238,12 +236,10 @@ pub(super) async fn drives(
 pub(super) async fn drive(
     State(ctx): State<Arc<Context>>,
     Path((serial, target)): Path<(String, String)>,
-    loaded: Option<axum::Extension<Arc<Vec<crate::daemon::drive::DriveHandle>>>>,
     request: Request,
 ) -> Response {
-    if let Some(axum::Extension(loaded)) = loaded
-        && loaded.iter().any(|drive| drive.library == serial)
-    {
+    let loaded = ctx.drives_for_library(&serial);
+    if !loaded.is_empty() {
         return loaded_drives(&ctx, &serial, Some(&target), request, &loaded).await;
     }
     resources(ctx, serial, request, true, Some(target)).await

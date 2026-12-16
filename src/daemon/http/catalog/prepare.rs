@@ -11,7 +11,7 @@ pub(super) async fn prepare(
     if ctx.upload_budget.is_none() {
         return unavailable("未启用 FDB writer");
     }
-    let Some(&route) = ctx.routes.get(&serial) else {
+    let Some(route) = ctx.route(&serial) else {
         return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
     };
     if request.uri().query().unwrap_or("").split('&').any(|item| {
@@ -29,11 +29,7 @@ pub(super) async fn prepare(
     let Some(owner) = &ctx.owner else {
         return unavailable("未启用 owner");
     };
-    if !request
-        .extensions()
-        .get::<Arc<Vec<crate::daemon::drive::DriveHandle>>>()
-        .is_some_and(|drives| drives.iter().any(|drive| drive.library == serial))
-    {
+    if ctx.drives_for_library(&serial).is_empty() {
         return unavailable("带库驱动器当前不可达");
     }
     let Ok(_permit) = owner.requests.clone().try_acquire_owned() else {

@@ -17,7 +17,7 @@ fn busy(reason: &str) -> Box<Response> {
     Box::new(unavailable(reason))
 }
 pub(super) fn route(ctx: &Context, serial: &str) -> Result<ActiveLibraryRoute, Box<Response>> {
-    ctx.routes.get(serial).copied().ok_or_else(|| {
+    ctx.route(serial).ok_or_else(|| {
         boxed_reply(
             StatusCode::NOT_FOUND,
             json!({"error":"library_not_found","detail":"带库未配置"}),
