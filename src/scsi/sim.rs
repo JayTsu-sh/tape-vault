@@ -288,9 +288,21 @@ impl SimLibrary {
     }
 
     pub fn new(drives: usize, storage_slots: usize, ie_slots: usize) -> Self {
-        let drives = (0..drives)
-            .map(|i| DriveState {
-                serial: format!("SIMDRV{:04}", i),
+        let drive_serials = (0..drives).map(|i| format!("SIMDRV{:04}", i)).collect();
+        Self::with_serials("SIMLIB0000000001", drive_serials, storage_slots, ie_slots)
+    }
+
+    /// 构造指定机械手与驱动器序列号的模拟带库（支持多库及 VTL 拓扑测试）。
+    pub fn with_serials(
+        changer_serial: impl Into<String>,
+        drive_serials: Vec<String>,
+        storage_slots: usize,
+        ie_slots: usize,
+    ) -> Self {
+        let drives = drive_serials
+            .into_iter()
+            .map(|serial| DriveState {
+                serial,
                 cartridge: None,
                 loaded: false,
                 source_address: None,
@@ -316,13 +328,25 @@ impl SimLibrary {
                 change_revision: Some(0),
                 changer_pr: None,
                 quirks: SimQuirks::default(),
-                serial: "SIMLIB0000000001".to_string(),
+                serial: changer_serial.into(),
                 cartridges: BTreeMap::new(),
                 storage: vec![None; storage_slots],
                 ie: vec![None; ie_slots],
                 drives,
             })),
         }
+    }
+
+    pub fn changer_serial(&self) -> String {
+        lock(&self.state).serial.clone()
+    }
+
+    pub fn drive_serials(&self) -> Vec<String> {
+        lock(&self.state)
+            .drives
+            .iter()
+            .map(|d| d.serial.clone())
+            .collect()
     }
 
     /// 打开已知设备偏差的模拟。
@@ -989,8 +1013,14 @@ fn read_element_status(st: &LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
         } else {
             ""
         };
+        let serial_field_len = elems
+            .iter()
+            .filter_map(|(_, _, id)| id.as_ref().map(String::len))
+            .max()
+            .unwrap_or(10)
+            .max(10);
         let id_extra = if dvcid && *t == 4 {
-            4 + id_prefix.len() + 10
+            4 + id_prefix.len() + serial_field_len
         } else {
             0
         };
@@ -1035,10 +1065,10 @@ fn read_element_status(st: &LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
             if id_extra > 0 {
                 let off = base;
                 d[off] = 0x02;
-                d[off + 3] = (id_prefix.len() + 10) as u8;
+                d[off + 3] = (id_prefix.len() + serial_field_len) as u8;
                 d[off + 4..off + 4 + id_prefix.len()].copy_from_slice(id_prefix.as_bytes());
                 let s = id.clone().unwrap_or_default();
-                let n = s.len().min(10);
+                let n = s.len().min(serial_field_len);
                 let start = off + 4 + id_prefix.len();
                 d[start..start + n].copy_from_slice(&s.as_bytes()[..n]);
             }

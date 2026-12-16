@@ -115,7 +115,6 @@ fn sg_index(p: &std::path::Path) -> Option<u32> {
 }
 
 /// Linux's cached VPD page 0x80, read without opening the device node.
-#[cfg(feature = "fdb")]
 pub(crate) fn sysfs_unit_serial(path: &std::path::Path) -> Option<String> {
     let bytes = std::fs::read(
         std::path::Path::new("/sys/class/scsi_generic")
@@ -126,7 +125,6 @@ pub(crate) fn sysfs_unit_serial(path: &std::path::Path) -> Option<String> {
     parse_cached_unit_serial(&bytes)
 }
 
-#[cfg(feature = "fdb")]
 fn parse_cached_unit_serial(bytes: &[u8]) -> Option<String> {
     let [_, 0x80, hi, lo] = bytes.get(..4)? else {
         return None;
@@ -161,7 +159,6 @@ pub fn read_unit_serial(dev: &dyn ScsiTransport) -> Option<String> {
 mod fc_port_tests {
     use super::*;
 
-    #[cfg(feature = "fdb")]
     #[test]
     fn cached_vpd_requires_the_complete_serial_page() {
         assert_eq!(
