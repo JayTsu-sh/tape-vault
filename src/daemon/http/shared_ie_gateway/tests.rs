@@ -3905,13 +3905,29 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
         input["source_proofs"] = proof["source_proofs"].clone();
         sim.insert_cartridge(SimCartridge::blank("OCCUPYL8", 1 << 20), 1)
             .unwrap();
-        publish().await;
+        // A manual publication can race a pre-insertion sample still being
+        // committed by the actor. Wait for its own 30 s inventory cycle so
+        // the very first POST must report the occupied home.
+        let until = Instant::now() + Duration::from_secs(40);
+        loop {
+            if let Some(placement) = catalog
+                .current_storage_placement(&serial, route, "OCCUPYL8")
+                .await
+                .unwrap()
+            {
+                assert_eq!(placement.address, actual_home);
+                assert_eq!(placement.claim, changer_claim);
+                break;
+            }
+            assert!(Instant::now() < until, "missing occupied home in changer inventory");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
         let (_, receipt) = send("POST", "/admin/move-batches", input).await;
         assert_eq!(
             receipt["items"][0]["state"], "waiting_resource",
             "{receipt}"
         );
-        assert_eq!(receipt["items"][0]["reason"], "storage_unavailable");
+        assert_eq!(receipt["items"][0]["reason"], "storage_unavailable", "{receipt}");
         assert_eq!(receipt["items"][0]["target"], actual_home);
         assert_eq!(counts(), initial);
         sim.remove_test_storage(1, "OCCUPYL8");

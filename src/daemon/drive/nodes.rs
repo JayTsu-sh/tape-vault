@@ -268,7 +268,7 @@ impl Worker {
                     && crate::daemon::scheduling::barcode_density(&placement.barcode)
                         .is_some_and(|density| densities & recall_density(density) != 0)
             }) {
-                control
+                let outcome = control
                     .catalog
                     .request_drive_recall(
                         serial,
@@ -289,8 +289,16 @@ impl Worker {
                         },
                         &drives,
                     )
-                    .await
-                    .map_err(waiting)?;
+                    .await;
+                if let Err(error) = outcome {
+                    if error.recall_rejected() {
+                        return self
+                            .reject_node(task, &error.to_string())
+                            .await
+                            .map_err(lost);
+                    }
+                    return Err(waiting(error));
+                }
                 return Ok(());
             }
             after = page.next;

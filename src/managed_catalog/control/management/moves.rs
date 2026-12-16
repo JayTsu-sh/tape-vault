@@ -299,6 +299,7 @@ pub(in crate::managed_catalog::control) async fn home_at(
 }
 
 struct MovePolicy {
+    home_block: Option<(&'static str, &'static str)>,
     assignment: Option<TapeAssignment>,
     rejection: Option<(&'static str, CatalogError)>,
 }
@@ -312,9 +313,12 @@ pub(super) fn home_hold(reason: &str) -> bool {
 
 impl MovePolicy {
     fn unload_block(&self, phase: MovePhase) -> Option<(&'static str, &'static str)> {
+        if phase == MovePhase::Unloading {
+            return self.home_block;
+        }
         let (reason, error) = self.rejection.as_ref()?;
         match error.domain() {
-            CatalogError::Invalid(detail) if phase == MovePhase::Prepared || home_hold(reason) => {
+            CatalogError::Invalid(detail) if phase == MovePhase::Prepared => {
                 Some((*reason, *detail))
             }
             _ => None,
@@ -411,26 +415,25 @@ async fn move_policy_at(
     use shared_ie::history::HomeLocation;
     // Gate acquisition, command guards and arrival use the same original
     // identity and home, including disputes opened under another label.
-    let rejection = if change["destination"] == "homeslot"
+    let mut identity = None;
+    let home = if change["destination"] == "homeslot"
         && let Some(binding) = shared_ie::drive_return_binding_at(tr, serial, request).await?
     {
-        match binding.identity_rejection(tr).await? {
-            Some(rejection) => Some(rejection),
-            None => {
-                drive_home_rejection(
-                    tr,
-                    serial,
-                    request,
-                    binding.plan(),
-                    assignment.as_ref(),
-                    HomeLocation::Drive {
-                        map: &binding.plan().map,
-                        expected: Some(binding.plan().destination.address),
-                    },
-                )
-                .await?
-            }
-        }
+        // A simultaneous identity dispute cannot mask a missing reservation
+        // when granting or consuming an unload confirmation.
+        identity = binding.identity_rejection(tr).await?;
+        drive_home_rejection(
+            tr,
+            serial,
+            request,
+            binding.plan(),
+            assignment.as_ref(),
+            HomeLocation::Drive {
+                map: &binding.plan().map,
+                expected: Some(binding.plan().destination.address),
+            },
+        )
+        .await?
     } else if let Some(plan) = plan.filter(|p| {
         p.source.kind == MoveLocationKind::Drive && p.destination.kind == MoveLocationKind::Storage
     }) {
@@ -449,9 +452,16 @@ async fn move_policy_at(
     } else {
         None
     };
+    let home_block = home
+        .as_ref()
+        .and_then(|(reason, error)| match error.domain() {
+            CatalogError::Invalid(detail) => Some((*reason, *detail)),
+            _ => None,
+        });
     Ok(MovePolicy {
+        home_block,
         assignment,
-        rejection,
+        rejection: identity.or(home),
     })
 }
 
@@ -737,6 +747,7 @@ impl MoveAuthority {
 }
 
 pub(crate) struct ChangerMove {
+    pub(crate) recall_mount: Option<crate::managed_catalog::RecallMount>,
     pub(crate) waiting_for_home: bool,
     pub(crate) request: ManagementRequest,
     pub(crate) drive_return: Option<shared_ie::DriveReturnBinding>,
@@ -839,7 +850,15 @@ impl ManagedCatalog {
             let request = ManagementRequest::parse(task["request"].clone())?;
             let execution = MoveExecution::parse(task["execution"].clone(), &request)?;
             let drive_return = shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
+            let recall_mount = if execution.unload_settled() {
+                drive::settled_owner_at(&tr, ns, serial, &execution)
+                    .await?
+                    .recall_mount
+            } else {
+                None
+            };
             return Ok(Some(ChangerMove {
+                recall_mount,
                 // The issuing drive must reauthorize and nominate the original
                 // command again. A successor must first adopt the held intent.
                 waiting_for_home: task["owner_epoch"] == claim.round
@@ -872,6 +891,7 @@ impl ManagedCatalog {
         let shared_ie_addresses = shared_ie::configured_ie_at(&tr, serial).await?;
         let drive_return = shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
         Ok(Some(ChangerMove {
+            recall_mount: None,
             waiting_for_home: false,
             request,
             drive_return,
@@ -1729,6 +1749,12 @@ impl ManagedCatalog {
                         if matches!(authority, MoveAuthority::Changer(_))
                             && execution.plan.source.kind == MoveLocationKind::Drive
                         {
+                            if let Some(mount)=drive::settled_owner_at(&tr,ns,serial,&execution).await?.recall_mount
+                                && (mount.address!=plan.source.address ||
+                                    mount.identity.is_some_and(|id| !matches!(sample,MoveObservation::Changer{arrival:Some(actual),..} if id==actual)))
+                            {
+                                return Err(CatalogError::Invalid("归槽到位实物与原召回装载不符"));
+                            }
                             drive::settle_source_at(&tr, ns, serial, &execution).await?;
                         }
                         task["status"] = json!("succeeded");

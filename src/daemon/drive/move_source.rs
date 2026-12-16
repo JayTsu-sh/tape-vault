@@ -81,6 +81,10 @@ impl Worker {
         }
         let _activity = permit.begin_device_activity(claim.round)?;
         reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+        if let Err(error) = verify_identity(&active.device, work.recall_mount) {
+            active.suspend_mount(work.recall_mount);
+            return Err(error);
+        }
         let tape = TapeDrive::new(&active.device);
 
         let mount = || {
@@ -256,20 +260,16 @@ impl Worker {
             && !nominating
             && let Some(volume) = work.volume
         {
-            if active
-                .owner
-                .as_ref()
-                .is_none_or(|owner| owner.volume != volume)
-                || read_label_only(&active.device)?.volume_uuid != volume
+            index = match self
+                .verify_unload_source(active, volume, work.writer_epoch, work.recall_mount)
+                .await
             {
-                return Err(unavailable("卸载前的实际 LTFS 卷与原搬带请求不符"));
-            }
-            if let Some(epoch) = work.writer_epoch {
-                if active.writer != Some(epoch) {
-                    return Err(unavailable("写驱尚未恢复原搬带会话"));
+                Ok(index) => index,
+                Err(error) => {
+                    active.suspend_mount(work.recall_mount);
+                    return Err(error);
                 }
-                index = Some(self.verify_writer_boundary(active, epoch, volume).await?);
-            }
+            };
         }
         active.move_command = Some((operation, command));
         if !(work.phase == MovePhase::Unloading
@@ -403,6 +403,11 @@ impl Worker {
                 hold_unissued(UnloadHold::IdentityUnverified).await?;
                 return Ok(true);
             }
+            if let Err(error) = verify_identity(&active.device, work.recall_mount) {
+                hold_unissued(UnloadHold::IdentityUnverified).await?;
+                active.suspend_mount(work.recall_mount);
+                return Err(error);
+            }
             if dispatch_started.elapsed() >= std::time::Duration::from_secs(1) {
                 // A slow or retried FDB commit cannot authorize a late device
                 // call. Prove non-submission before requesting a fresh check.
@@ -411,6 +416,10 @@ impl Worker {
             }
         } else {
             reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+            if let Err(error) = verify_identity(&active.device, work.recall_mount) {
+                active.suspend_mount(work.recall_mount);
+                return Err(error);
+            }
         }
         // Do not block on logging or release sessions between the final
         // dispatch check and submission to the transport.

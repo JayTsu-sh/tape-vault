@@ -69,6 +69,8 @@ pub(crate) enum RejectedUnload<'a> {
 }
 
 pub(crate) struct DriveUnloadWork {
+    pub(crate) unload_command: Option<Uuid>,
+    pub(crate) recall_mount: Option<crate::managed_catalog::RecallMount>,
     pub(crate) request: ManagementRequest,
     pub(crate) drive_return: Option<shared_ie::DriveReturnBinding>,
     pub(crate) volume: Option<Uuid>,
@@ -330,31 +332,15 @@ impl ManagedCatalog {
         let drive_return = shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
         // While the same worker still owns the unsent command, poll only the
         // persisted prerequisites. A successor must still reconcile the intent.
-        let waiting_for_home = if execution.waiting_for_home() {
-            // A concurrent identity dispute must not mask a missing home.
-            let plan = &execution.plan;
-            let assignment = Self::verified_assignment(&tr, serial, &plan.barcode).await?;
-            use shared_ie::history::HomeLocation;
-            let address = plan.destination.address;
-            let location = if drive_return.is_some() {
-                HomeLocation::Drive {
-                    map: &plan.map,
-                    expected: Some(address),
-                }
-            } else {
-                HomeLocation::DriveSource {
-                    map: &plan.map,
-                    address,
-                }
-            };
-            drive_home_rejection(&tr, serial, &request, plan, assignment.as_ref(), location)
+        let waiting_for_home = execution.waiting_for_home()
+            && move_policy_at(&tr, serial, &request, Some(&execution.plan))
                 .await?
-                .is_some()
-        } else {
-            false
-        };
+                .home_block
+                .is_some();
         let version = tr.get_read_version().await?;
         Ok(Some(DriveUnloadWork {
+            unload_command: execution.unload.map(|s| s.command),
+            recall_mount: record.recall_mount,
             request,
             drive_return,
             volume,

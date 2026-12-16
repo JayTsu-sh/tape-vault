@@ -107,6 +107,7 @@ struct Active {
     claim: DeviceClaim,
     reload: Option<uuid::Uuid>,
     device: GuardedTransport,
+    rejection_check: Instant,
     observed_recall: Option<(uuid::Uuid, Instant)>,
     inventory_due: Instant,
     pending_inventory: Option<Snapshot>,
@@ -148,6 +149,7 @@ impl Active {
             claim,
             reload,
             device,
+            rejection_check: Instant::now(),
             observed_recall: None,
             inventory_due: Instant::now(),
             pending_inventory: None,
@@ -172,6 +174,66 @@ impl Active {
             assign_command: None,
         }
     }
+}
+
+#[cfg(test)]
+pub(super) async fn check_single_return_identity(
+    control: &DeviceCatalog,
+    claim: DeviceClaim,
+    sim: &crate::scsi::sim::SimLibrary,
+    original: uuid::Uuid,
+) {
+    let permit = Arc::new(Permission::default());
+    assert!(permit.renew(
+        claim.round,
+        Phase::Serving,
+        Instant::now() + Duration::from_secs(30)
+    ));
+    let mut device = sim.changer_as(u32::from(claim.node));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    device.share_command_log(log.clone());
+    let mut active = Active::new(
+        claim,
+        None,
+        GuardedTransport::new(Box::new(device), permit.clone(), claim.round),
+    );
+    let worker = Worker {
+        control: control.clone(),
+        drives: vec!["SIMDRV0000".into()],
+        node: claim.node,
+        events: mpsc::channel().0,
+        writable: true,
+        shared_ie: None,
+    };
+    let pending = async || {
+        !control
+            .catalog
+            .pending_move_execution_fixture(control.route.route.namespace, &control.serial)
+            .await
+            .is_null()
+    };
+    for (identity, expected_drive) in [
+        (uuid::Uuid::new_v4(), true),
+        (original, false),
+        (uuid::Uuid::new_v4(), false),
+        (original, false),
+    ] {
+        sim.change_cartridge_identity("T001L8", identity);
+        active.moves = Default::default();
+        assert!(worker.poll_move(&mut active, &permit).await.unwrap());
+        assert_eq!(sim.loaded_barcode(0).is_some(), expected_drive);
+        assert!(pending().await);
+    }
+    assert!(worker.poll_move(&mut active, &permit).await.unwrap());
+    assert!(!pending().await);
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|&&op| op == crate::scsi::cdb::opcode::MOVE_MEDIUM)
+            .count(),
+        1
+    );
 }
 
 #[cfg(test)]
@@ -698,6 +760,14 @@ impl Worker {
             active.inventory_due = Instant::now();
             return self.refresh_inventory(active, permit).await;
         };
+        if let Some(proof) = &recall.unload_rejection {
+            if proof.inventory != Some(active.claim) && Instant::now() >= active.rejection_check {
+                active.rejection_check = Instant::now() + Duration::from_secs(3);
+                let _activity = permit.begin_device_activity(active.claim.round)?;
+                verify_rejected_inventory(control, active.claim, &active.device, &recall).await?;
+            }
+            return Ok(());
+        }
         if !matches!(
             recall.phase,
             RecallPhase::Waiting
@@ -755,7 +825,12 @@ impl Worker {
                 }
             }
             RecallPhase::Unthreaded { plan }
-                if matches_eviction(&active.device, &inventory, plan, false) =>
+                if matches_eviction(
+                    &active.device,
+                    &inventory,
+                    plan,
+                    EvictionPosition::Unthreaded,
+                ) =>
             {
                 let phase = RecallPhase::Returning {
                     plan: plan.clone(),
@@ -780,7 +855,7 @@ impl Worker {
                 }
             }
             RecallPhase::Returning { plan, .. }
-                if matches_eviction(&active.device, &inventory, plan, true) =>
+                if matches_eviction(&active.device, &inventory, plan, EvictionPosition::Home) =>
             {
                 let next = if plan.eviction_only {
                     RecallPhase::Waiting
@@ -1195,7 +1270,10 @@ fn matches_inventory(
 ) -> bool {
     // Accepted can outlive the changer that confirmed the eviction.
     // Verify both cartridges in this snapshot before the second MOVE.
-    if !moved && plan.eviction.is_some() && !matches_eviction(device, inventory, plan, true) {
+    if !moved
+        && plan.eviction.is_some()
+        && !matches_eviction(device, inventory, plan, EvictionPosition::Home)
+    {
         return false;
     }
     let source = inventory
@@ -1215,12 +1293,51 @@ fn matches_inventory(
         && unique_cartridge(inventory, barcode).is_some_and(|r| r.address == loaded_address)
 }
 
+pub(super) async fn verify_rejected_inventory(
+    control: &DeviceCatalog,
+    claim: DeviceClaim,
+    device: &dyn ScsiTransport,
+    recall: &DriveRecall,
+) -> Result<()> {
+    let RecallPhase::Unthreading { plan } = &recall.phase else {
+        return Err(unavailable("退带拒绝缺少原意图"));
+    };
+    control
+        .catalog
+        .check_recall_changer(&control.serial, control.route, claim)
+        .await
+        .map_err(catalog)?;
+    reservation::verify_holder(device, claim.reservation())?;
+    let mut robot = MediumChanger::new(device);
+    let map = robot.load_address_map()?.clone();
+    let inventory = robot.read_all_status()?;
+    if plan.eviction.as_ref().is_none_or(|old| old.map != map)
+        || !matches_eviction(device, &inventory, plan, EvictionPosition::Threaded)
+    {
+        return Err(unavailable("召回退带拒绝后原装载或归槽位置待核验"));
+    }
+    reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
+    control
+        .catalog
+        .confirm_rejected_recall_inventory(&control.serial, control.route, claim, recall)
+        .await
+        .map_err(catalog)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum EvictionPosition {
+    Threaded,
+    Unthreaded,
+    Home,
+}
+
 fn matches_eviction(
     device: &dyn ScsiTransport,
     inventory: &[ElementStatus],
     plan: &RecallPlan,
-    returned: bool,
+    position: EvictionPosition,
 ) -> bool {
+    let returned = position == EvictionPosition::Home;
     let Some(old) = &plan.eviction else {
         return false;
     };
@@ -1231,7 +1348,11 @@ fn matches_eviction(
     let loaded_address = if returned { old.home } else { plan.destination };
     home.is_some_and(|r| accessible(r) && r.full == returned)
         && drive.is_some_and(|r| {
-            accessible(r)
+            // A refused UNLOAD leaves a threaded cartridge. The drive
+            // independently proves readiness and reads the label.
+            !r.exception
+                && !r.disabled
+                && r.accessible == Some(position != EvictionPosition::Threaded)
                 && r.full != returned
                 && (returned || r.source_address.is_none_or(|address| address == old.home))
         })
@@ -1290,7 +1411,12 @@ fn accepted_recall_rechecks_the_evicted_cartridge_before_loading() {
     for (address, allowed) in [(map.storage_start, true), (map.storage_start + 1, false)] {
         sim.set_drive_source_address(0, Some(address));
         assert_eq!(
-            matches_eviction(&device, &robot.read_all_status().unwrap(), &plan, false),
+            matches_eviction(
+                &device,
+                &robot.read_all_status().unwrap(),
+                &plan,
+                EvictionPosition::Unthreaded
+            ),
             allowed
         );
     }

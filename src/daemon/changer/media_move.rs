@@ -439,11 +439,13 @@ impl Worker {
             active.moves.command = None;
             return Ok(true);
         }
+        // Do not stage MOVE using a snapshot taken before the drive
+        // confirmed UNLOAD. Only the settled job carries the pinned UUID.
         if plan.source.kind == MoveLocationKind::Drive
             && job
                 .execution
                 .as_ref()
-                .is_none_or(|execution| execution.phase == MovePhase::Prepared)
+                .is_none_or(|execution| !execution.unload_settled())
         {
             return Ok(true);
         }
@@ -477,18 +479,29 @@ impl Worker {
             .await?;
             return Ok(true);
         }
+        let pinned_source = || {
+            job.recall_mount.is_none_or(|mount| {
+                mount.address == plan.source.address
+                    && mount.identity.is_none_or(|id| {
+                        active.device.element_media_identity(mount.address) == Some(id)
+                    })
+            })
+        };
+        if !pinned_source() {
+            self.note_move_failure(
+                active,
+                request,
+                true,
+                unavailable("MOVE 前无法核实原召回实物"),
+            )
+            .await?;
+            return Ok(true);
+        }
         let unloaded_generation = job
             .execution
             .as_ref()
             .and_then(|execution| execution.unloaded_generation());
         if let Some(binding) = &job.drive_return {
-            if job
-                .execution
-                .as_ref()
-                .is_none_or(|execution| !execution.unload_settled())
-            {
-                return Ok(true);
-            }
             if unloaded_generation.is_none()
                 || active.device.drive_mount_generation(binding.address()) != unloaded_generation
             {
@@ -645,6 +658,9 @@ impl Worker {
         }
         let submission = super::shared_ie::MovePreflight::default();
         let verify_source = |cdb: &[u8]| {
+            if cdb.first() == Some(&crate::scsi::cdb::opcode::MOVE_MEDIUM) && !pinned_source() {
+                return Err(unavailable("MOVE 前无法核实原召回实物"));
+            }
             if cdb.first() == Some(&crate::scsi::cdb::opcode::MOVE_MEDIUM)
                 && let Some(binding) = &job.drive_return
                 && (revision != active.device.changer_inventory_revision()
@@ -724,11 +740,28 @@ impl Worker {
         // gate remain in FDB until a complete observation commits.
         active.moves.command = None;
         let request = job.request;
-        let arrival = job.drive_return.as_ref().and_then(|binding| {
-            active
-                .device
-                .element_media_identity(binding.plan().destination.address)
-        });
+        let destination = job
+            .drive_return
+            .as_ref()
+            .map(|b| b.plan().destination.address)
+            .or_else(|| {
+                job.recall_mount
+                    .and_then(|m| m.identity)
+                    .and_then(|_| job.execution.as_ref().map(|e| e.plan.destination.address))
+            });
+        let arrival = destination.and_then(|address| active.device.element_media_identity(address));
+        if let Some(id) = job.recall_mount.and_then(|m| m.identity)
+            && (!moving || arrival != Some(id))
+        {
+            self.note_move_failure(
+                active,
+                &request,
+                true,
+                unavailable("归槽目标缺少原召回实物证明"),
+            )
+            .await?;
+            return Ok(true);
+        }
         if let Some(binding) = &job.drive_return
             && (!moving
                 || !binding.confirms_arrival(

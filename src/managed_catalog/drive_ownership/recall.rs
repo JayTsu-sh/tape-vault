@@ -22,6 +22,8 @@ pub(crate) struct DriveRecall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) write: Option<WriteRecall>,
     admitted_step: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unload_rejection: Option<RecallRejection>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -40,6 +42,32 @@ impl RecallTiming {
                 .yield_after_ms
                 .is_none_or(|after| read && after != 0 && after < self.timeout_ms)
             && (!self.writer_yield_ready || self.yield_after_ms.is_some())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecallRejection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) inventory: Option<DeviceClaim>,
+    status: u8,
+    sense: Vec<u8>,
+}
+
+impl RecallRejection {
+    fn valid(&self) -> bool {
+        self.status == 2
+            && crate::scsi::sense::SenseInfo::from_bytes(&self.sense)
+                .current_condition()
+                .is_some_and(|(key, _, _)| key == 5)
+    }
+}
+
+const RECALL_REJECTED: &str = "本次召回的 UNLOAD 已被设备拒绝";
+
+impl CatalogError {
+    pub(crate) fn recall_rejected(&self) -> bool {
+        matches!(self.domain(), Self::Invalid(RECALL_REJECTED))
     }
 }
 
@@ -232,6 +260,18 @@ fn recall_key(ns: Uuid, serial: &str) -> Vec<u8> {
     [PREFIX, b"drive-recall/1/", ns.as_bytes(), serial.as_bytes()].concat()
 }
 
+fn rejection_key(ns: Uuid, serial: &str, id: Uuid) -> Vec<u8> {
+    [
+        PREFIX,
+        b"drive-recall-rejected/1/",
+        ns.as_bytes(),
+        serial.as_bytes(),
+        b"/",
+        id.as_bytes(),
+    ]
+    .concat()
+}
+
 fn recent_read_key(ns: Uuid, serial: &str, drive: &str) -> Vec<u8> {
     [
         PREFIX,
@@ -367,7 +407,10 @@ pub(in crate::managed_catalog) async fn pending(
         }
         _ => false,
     };
-    if recall.id.is_nil()
+    if recall.unload_rejection.as_ref().is_some_and(|proof| {
+        !proof.valid()
+            || !matches!(&recall.phase,RecallPhase::Unthreading{plan} if plan.eviction.is_some())
+    }) || recall.id.is_nil()
         || recall.volume.is_nil()
         || recall.pool.is_nil()
         || !valid_timing
@@ -516,10 +559,22 @@ pub(super) async fn require_drive_fence_available(
     ns: Uuid,
     serial: &str,
     drive: &str,
-) -> Result<()> {
+) -> Result<Option<(DeviceClaim, Uuid)>> {
     if let Some(recall) = pending(tr, ns, serial).await?
         && recall.phase.plan().is_some_and(|plan| plan.drive == drive)
     {
+        if recall.unload_rejection.is_some()
+            && let RecallPhase::Unthreading { plan } = &recall.phase
+            && let Some(old) = &plan.eviction
+        {
+            let verified = recall
+                .unload_rejection
+                .as_ref()
+                .and_then(|r| r.inventory)
+                .ok_or(CatalogError::PoolBusy)?;
+            require_changer(tr, ns, serial, verified).await?;
+            return Ok(Some((plan.claim, old.volume)));
+        }
         // An offer has issued no device command. The replacement drive owner
         // must first recover its original writer, then the same recall can be offered again.
         if matches!(recall.phase, RecallPhase::Offered { .. }) {
@@ -536,7 +591,7 @@ pub(super) async fn require_drive_fence_available(
             return Err(CatalogError::PoolBusy);
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn require_target(
@@ -681,9 +736,19 @@ async fn require_plan(
     }
     if let Some(old) = &plan.eviction {
         use control::management::shared_ie::history::{HomeLocation, checked_home_address};
-        if state.recall_mount.is_some_and(|(address, identity)| {
-            address != plan.destination || old.media_identity != Some(identity)
+        if state.recall_mount.is_some_and(|mount| {
+            mount.address != plan.destination
+                || mount.volume != old.volume
+                || mount.identity.is_some() && mount.identity != old.media_identity
         }) {
+            return Err(CatalogError::OwnerFenced);
+        }
+        if matches!(expected, Phase::Reading { .. })
+            && tr
+                .get(&rejection_key(ns, serial, recall.id), false)
+                .await?
+                .is_some()
+        {
             return Err(CatalogError::OwnerFenced);
         }
         let assignment = ManagedCatalog::verified_assignment(tr, serial, &old.barcode).await?;
@@ -1191,6 +1256,26 @@ impl ManagedCatalog {
                         if let Some(recall) = pending(&tr, ns, serial).await? {
                             return Ok(Some(recall));
                         }
+                        if tr
+                            .get(&rejection_key(ns, serial, request.id), false)
+                            .await?
+                            .is_some()
+                        {
+                            // A staged upload can resume once its own drive is
+                            // empty, but cannot repeat the refused eviction.
+                            let empty = if let Some((drive, _)) =
+                                request.write.as_ref().and_then(|w| w.resume.as_ref())
+                            {
+                                current(&tr, &owner_key(ns, serial, drive))
+                                    .await?
+                                    .is_some_and(|r| r.phase == Phase::Idle)
+                            } else {
+                                false
+                            };
+                            if !empty {
+                                return Err(CatalogError::Invalid(RECALL_REJECTED));
+                            }
+                        }
                         if request
                             .write
                             .as_ref()
@@ -1225,6 +1310,7 @@ impl ManagedCatalog {
                             barcode: placement.barcode,
                             phase: RecallPhase::Waiting,
                             write: request.write.clone(),
+                            unload_rejection: None,
                             admitted_step: None,
                         };
                         require_target(&tr, ns, serial, &recall).await?;
@@ -1325,6 +1411,156 @@ impl ManagedCatalog {
         .map(|saved| saved.is_some())
     }
 
+    pub(crate) async fn record_recall_rejection(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        intent: &DriveRecall,
+        sense: &[u8],
+    ) -> Result<()> {
+        let RecallPhase::Unthreading { plan } = &intent.phase else {
+            return Err(CatalogError::OwnerFenced);
+        };
+        let proof = RecallRejection {
+            inventory: None,
+            status: 2,
+            sense: sense.to_vec(),
+        };
+        if !proof.valid() || intent.unload_rejection.is_some() || plan.eviction.is_none() {
+            return Err(CatalogError::OwnerFenced);
+        }
+        let rejected = &DriveRecall {
+            unload_rejection: Some(proof),
+            ..intent.clone()
+        };
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = inflight_namespace(&tr, serial, route).await?;
+                        let key = rejection_key(ns, serial, intent.id);
+                        if let Some(saved) = load::<DriveRecall>(&tr, &key).await? {
+                            return if &saved == rejected {
+                                Ok(())
+                            } else {
+                                Err(CatalogError::OwnerFenced)
+                            };
+                        }
+                        if pending(&tr, ns, serial).await?.as_ref() != Some(intent) {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        write(&tr, &key, rejected)?;
+                        write(&tr, &recall_key(ns, serial), rejected)
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn confirm_rejected_recall_inventory(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        changer: DeviceClaim,
+        original: &DriveRecall,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = inflight_namespace(&tr, serial, route).await?;
+                        require_changer(&tr, ns, serial, changer).await?;
+                        if pending(&tr, ns, serial).await?.as_ref() != Some(original) {
+                            return Ok(());
+                        }
+                        let mut updated = original.clone();
+                        updated
+                            .unload_rejection
+                            .as_mut()
+                            .ok_or_else(invalid)?
+                            .inventory = Some(changer);
+                        write(&tr, &recall_key(ns, serial), &updated)
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    // Never re-offer an attempted command. Only release the pending recall
+    // after the drive has verified the original mounted volume and reservation.
+    pub(crate) async fn settle_recall_rejection(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: &DriveReadOwner,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = drive_namespace(&tr, serial, route).await?;
+                        let Some(saved) = pending(&tr, ns, serial).await? else {
+                            return Ok(());
+                        };
+                        let RecallPhase::Unthreading { plan } = &saved.phase else {
+                            return Ok(());
+                        };
+                        if saved.unload_rejection.is_none() || plan.drive != owner.drive {
+                            return Ok(());
+                        }
+                        let mut original = saved.clone();
+                        let changer = original
+                            .unload_rejection
+                            .as_mut()
+                            .and_then(|r| r.inventory.take())
+                            .ok_or(CatalogError::PoolBusy)?;
+                        require_changer(&tr, ns, serial, changer).await?;
+                        let key = owner_key(ns, serial, &owner.drive);
+                        let record = current(&tr, &key).await?.ok_or(CatalogError::OwnerFenced)?;
+                        let old = plan.eviction.as_ref().ok_or_else(invalid)?;
+                        let reading = Phase::Reading {
+                            volume: owner.volume,
+                        };
+                        if old.volume != owner.volume
+                            || record.claim != owner.claim
+                            || record.recall_mount
+                                != Some(RecallMount {
+                                    address: plan.destination,
+                                    identity: old.media_identity,
+                                    volume: old.volume,
+                                })
+                            || !(record.phase == reading
+                                || (owner.claim == plan.claim
+                                    && record.phase
+                                        == (Phase::Draining {
+                                            volume: owner.volume,
+                                        })))
+                            || load::<DriveRecall>(&tr, &rejection_key(ns, serial, saved.id))
+                                .await?
+                                .as_ref()
+                                != Some(&original)
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        store(
+                            &tr,
+                            &key,
+                            Record {
+                                phase: reading,
+                                ..record
+                            },
+                        )?;
+                        tr.clear(&recall_key(ns, serial));
+                        Ok(())
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
     pub(crate) async fn start_recall_unthreading(
         &self,
         serial: &str,
@@ -1381,6 +1617,9 @@ impl ManagedCatalog {
         next: &RecallPhase,
         admission: RecallAdmission,
     ) -> Result<Option<DriveRecall>> {
+        if original.unload_rejection.is_some() {
+            return Err(CatalogError::OwnerFenced);
+        }
         let admission = &admission;
         let admitted_step = (!matches!(next, RecallPhase::Waiting)).then(Uuid::new_v4);
         self.db
@@ -1507,9 +1746,13 @@ impl ManagedCatalog {
                         let mut record =
                             require_plan(&tr, ns, serial, original, expected, phase).await?;
                         if matches!(next, RecallPhase::Offered { .. })
-                            && let Some(id) = eviction.and_then(|e| e.media_identity)
+                            && let Some(old) = eviction
                         {
-                            record.recall_mount = Some((expected.destination, id));
+                            record.recall_mount = Some(RecallMount {
+                                address: expected.destination,
+                                identity: old.media_identity,
+                                volume: old.volume,
+                            });
                             drive_change = Some(reading()?);
                         }
                         if let Some(phase) = drive_change {

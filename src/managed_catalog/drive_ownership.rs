@@ -98,6 +98,14 @@ pub(super) enum Phase {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct RecallMount {
+    pub(crate) address: u16,
+    pub(crate) identity: Option<Uuid>,
+    pub(crate) volume: Uuid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Record {
     pub(super) claim: DeviceClaim,
     pub(super) phase: Phase,
@@ -108,9 +116,9 @@ pub(super) struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) write_after_unix_ms: Option<u64>,
     // Keep the original physical cartridge across offer cancellation and
-    // fencing. An admitted drain has its own immutable recovery plan.
+    // fencing, until the drive is verified empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) recall_mount: Option<(u16, Uuid)>,
+    pub(super) recall_mount: Option<RecallMount>,
 }
 
 fn zero_densities(value: &u16) -> bool {
@@ -145,13 +153,19 @@ pub(super) async fn current(tr: &Transaction, key: &[u8]) -> Result<Option<Recor
             if matches!(record.phase, Phase::Reading { volume } | Phase::Draining { volume } if volume.is_nil()) {
                 return Err(CatalogError::Corrupt("驱动器 owner 缺少装载卷身份"));
             }
+            if let Some(mount) = record.recall_mount
+                && (mount.volume.is_nil() || mount.identity.is_some_and(|id| id.is_nil())
+                    || matches!(record.phase,Phase::Reading{volume}|Phase::Draining{volume} if volume != mount.volume))
+            {
+                return Err(CatalogError::Corrupt("驱动器原召回装载记录与占用卷不符"));
+            }
             Ok(record)
         })
         .transpose()
 }
 
 pub(super) fn store(tr: &Transaction, key: &[u8], mut record: Record) -> Result<()> {
-    if matches!(record.phase, Phase::Idle | Phase::Draining { .. }) {
+    if record.phase == Phase::Idle {
         record.recall_mount = None;
     }
     let bytes = serde_json::to_vec(&record)
@@ -317,7 +331,7 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         drive: &str,
         claim: DeviceClaim,
-    ) -> Result<Option<(u16, Uuid)>> {
+    ) -> Result<Option<RecallMount>> {
         let tr = self.db.create_trx()?;
         let ns = fencing_namespace(&tr, serial, route, drive).await?;
         require_read_role(&tr, ns, drive).await?;
@@ -347,7 +361,7 @@ impl ManagedCatalog {
                             .await?;
                         require_read_role(&tr, ns, drive).await?;
                         let key = owner_key(ns, serial, drive);
-                        recall::require_drive_fence_available(&tr, ns, serial, drive).await?;
+                        let rejected = recall::require_drive_fence_available(&tr, ns, serial, drive).await?;
                         let previous = current(&tr, &key).await?;
                         let prior = match previous {
                             Some(Record {
@@ -376,7 +390,8 @@ impl ManagedCatalog {
                             None => None,
                             Some(record) => {
                                 if record.claim.node == claim.node
-                                    || !control::management::moves::require_move_drive_record(
+                                    || !matches!(record.phase,Phase::Draining{volume} if rejected==Some((record.claim,volume)))
+                                        && !control::management::moves::require_move_drive_record(
                                         &tr, ns, serial, drive, record,
                                     )
                                     .await?
@@ -508,6 +523,27 @@ impl ManagedCatalog {
                 )
             })
             .await?
+    }
+
+    pub(crate) async fn current_recall_mount(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: &DriveReadOwner,
+    ) -> Result<Option<RecallMount>> {
+        let tr = self.db.create_trx()?;
+        let ns = drive_namespace(&tr, serial, route).await?;
+        let record = current(&tr, &owner_key(ns, serial, &owner.drive))
+            .await?
+            .filter(|r| {
+                r.claim == owner.claim
+                    && r.phase
+                        == Phase::Reading {
+                            volume: owner.volume,
+                        }
+            })
+            .ok_or(CatalogError::OwnerFenced)?;
+        Ok(record.recall_mount)
     }
 
     pub(crate) async fn active_drive_read_owner(

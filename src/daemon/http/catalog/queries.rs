@@ -344,7 +344,14 @@ async fn loaded_drives(
                 else if ready && idle.is_some() {"idle"}
                 else if ready {"ready"} else if status.executor.is_some() {"recovering"} else {"unavailable"},
             "volume":owner.map(|o|o.volume),
-            "recall":movement.map(|r|json!({"operation":r.id,"state":r.phase.state(),"volume":r.volume}))}));
+            "recall":movement.map(|r|{
+                let mut value=json!({"operation":r.id,"state":r.phase.state(),"volume":r.volume});
+                if r.unload_rejection.is_some(){
+                    value["state"]=json!("recovering");
+                    value["reason"]=json!("device_rejected");
+                }
+                value
+            })}));
     }
     let mut result = json!({"version":1,"library_serial":serial,"namespace":route.route.namespace});
     if target.is_some() {

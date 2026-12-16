@@ -19,6 +19,7 @@ impl Worker {
         active: &mut ActiveDrive,
         permission: &Permission,
         owner: &DriveReadOwner,
+        recall_mount: Option<RecallMount>,
     ) -> Result<()> {
         if !self.writable {
             // Read-only recovery still verifies the physical head before Serving.
@@ -38,6 +39,7 @@ impl Worker {
                 .map_err(catalog)?;
             let _activity = permission.begin_device_activity(active.claim.round)?;
             let checked = Guard::new(&active.device, || {
+                verify_identity(&active.device, recall_mount)?;
                 futures_executor::block_on(control.catalog.require_volume_writer(
                     &control.serial,
                     control.route,
@@ -125,6 +127,9 @@ impl Worker {
         round: u64,
         volume: uuid::Uuid,
     ) -> std::result::Result<u64, ReadError> {
+        self.require_current_mount(active)
+            .await
+            .map_err(|e| ReadError::Busy(e.to_string()))?;
         let owner = active
             .owner
             .as_ref()
@@ -209,7 +214,13 @@ impl Worker {
                     &[&self.drive],
                 )
                 .await
-                .map_err(|e| ReadError::Busy(e.to_string()))?;
+                .map_err(|e| {
+                    if e.recall_rejected() {
+                        ReadError::Deferred
+                    } else {
+                        ReadError::Busy(e.to_string())
+                    }
+                })?;
             return Ok(());
         }
         if control
@@ -258,7 +269,8 @@ impl Worker {
                 log::debug!("驱动器 {} 冷读让位检查未完成：{error}", self.drive);
             }
             if let Some((epoch, volume)) = before
-                && active.writer != Some(epoch)
+                && (active.writer != Some(epoch)
+                    || self.require_current_mount(active).await.is_err())
             {
                 for write in std::iter::once(first).chain(pending) {
                     let _ = write

@@ -83,7 +83,7 @@ pub(crate) use drive_ownership::recall::{
     DriveRecall, RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan, RecallRequest,
     WriteRecall,
 };
-pub(crate) use drive_ownership::{DriveReadOwner, ReadCatalogFence};
+pub(crate) use drive_ownership::{DriveReadOwner, ReadCatalogFence, RecallMount};
 mod ee_internal;
 mod history;
 mod import_materialize;
