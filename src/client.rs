@@ -604,6 +604,22 @@ impl Client {
         result
     }
 
+    /// 跨节点只读发现尚未纳管的候选物理带库，不受当前选库影响。
+    pub fn discover_libraries(&mut self) -> Result<Value> {
+        let selected = self.library.take();
+        let leader = self.leader.take();
+        let result = self.admin_get("/admin/libraries/discover");
+        self.library = selected;
+        self.leader = leader;
+        let value = result?;
+        if !value["candidates"].is_array() || !value["node_errors"].is_array() {
+            return Err(ClientError::Verification(
+                "带库发现响应缺少 candidates 或 node_errors 数组".into(),
+            ));
+        }
+        Ok(value)
+    }
+
     /// 某个节点的自述（不跟随 Leader）。
     pub fn node_status(&self, addr: &str) -> Result<Value> {
         // /cluster 是物理节点发现入口，不能加库或池前缀。

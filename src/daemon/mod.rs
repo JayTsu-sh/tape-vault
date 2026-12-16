@@ -12,6 +12,7 @@ mod coordinator;
 #[cfg(feature = "fdb")]
 mod device_handoff;
 pub mod directory;
+pub mod discovery;
 #[cfg(feature = "fdb")]
 pub mod drive;
 #[cfg(feature = "fdb")]

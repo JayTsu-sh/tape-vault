@@ -66,6 +66,164 @@ pub fn libraries(value: Value, output: ListOutput) -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+fn join_strings(value: &Value) -> String {
+    let items: Vec<&str> = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if items.is_empty() {
+        "-".into()
+    } else {
+        items.join(",")
+    }
+}
+
+fn format_nodes_summary(row: &Value) -> String {
+    let total_drives = row["drive_serials"].as_array().map(Vec::len).unwrap_or(0);
+    let parts: Vec<String> = row["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|node| {
+            let id = text(&node["node_id"]);
+            let ch = if node["changer_visible"].as_bool() == Some(true) {
+                "changer,"
+            } else {
+                ""
+            };
+            let visible = node["visible_drives"].as_array().map(Vec::len).unwrap_or(0);
+            format!("{id}({ch}{visible}/{total_drives})")
+        })
+        .collect();
+    if parts.is_empty() {
+        "-".into()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn format_pr_summary(row: &Value) -> String {
+    let items = row["pr_status"].as_array();
+    let Some(items) = items else {
+        return "-".into();
+    };
+    let occupied: Vec<&str> = items
+        .iter()
+        .filter(|item| item["pr_occupied"].as_bool() == Some(true))
+        .filter_map(|item| item["serial"].as_str())
+        .collect();
+    if !occupied.is_empty() {
+        return format!("occupied({})", occupied.join(","));
+    }
+    if items.iter().any(|item| item["error"].is_string()) {
+        return "error".into();
+    }
+    "clear".into()
+}
+
+fn format_blocking_reasons(row: &Value) -> String {
+    let parts: Vec<String> = row["blocking_reasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|reason| {
+            let code = text(&reason["code"]);
+            match reason["device_serial"].as_str() {
+                Some(serial) if !serial.is_empty() => format!("{code}({serial})"),
+                _ => code,
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        "-".into()
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn warn_node_errors(node_errors: &[Value]) {
+    if node_errors.is_empty() {
+        return;
+    }
+    eprintln!("警告：以下节点发现失败或超时，当前结果可能不完整：");
+    for err in node_errors {
+        let node_id = text(&err["node_id"]);
+        let endpoint = err["endpoint"].as_str().unwrap_or("-");
+        let code = text(&err["code"]);
+        let message = text(&err["message"]);
+        eprintln!("  - 节点 {node_id} ({endpoint}) [{code}]: {message}");
+    }
+}
+
+pub fn discover(value: Value, output: ListOutput) -> Result<(), Box<dyn std::error::Error>> {
+    let candidates = value["candidates"]
+        .as_array()
+        .ok_or("带库发现响应缺少 candidates 数组")?;
+    let node_errors = value["node_errors"]
+        .as_array()
+        .ok_or("带库发现响应缺少 node_errors 数组")?;
+
+    if json(&value, output.json, output.jsonpp) {
+        warn_node_errors(node_errors);
+        return Ok(());
+    }
+
+    let rows: Vec<[String; 8]> = candidates
+        .iter()
+        .map(|row| {
+            let vendor_product = format!(
+                "{} {}",
+                row["vendor"].as_str().unwrap_or(""),
+                row["product"].as_str().unwrap_or("")
+            )
+            .trim()
+            .to_owned();
+            let eligible = match row["eligible"].as_bool() {
+                Some(true) => "yes".into(),
+                Some(false) => "no".into(),
+                None => "-".into(),
+            };
+            [
+                text(&row["changer_serial"]),
+                if vendor_product.is_empty() {
+                    "-".into()
+                } else {
+                    vendor_product
+                },
+                join_strings(&row["drive_serials"]),
+                format_nodes_summary(row),
+                join_strings(&row["changer_target_ports"]),
+                format_pr_summary(row),
+                eligible,
+                format_blocking_reasons(row),
+            ]
+        })
+        .collect();
+
+    print!(
+        "{}",
+        super::table::render(
+            [
+                "Changer serial",
+                "Vendor/Product",
+                "Drives",
+                "Nodes",
+                "FC target ports",
+                "PR",
+                "Eligible",
+                "Blocking reasons",
+            ],
+            &rows,
+            &[],
+            !output.no_header
+        )
+    );
+    warn_node_errors(node_errors);
+    Ok(())
+}
+
 pub fn show(value: Value, output: ShowOutput) -> Result<(), Box<dyn std::error::Error>> {
     let payload = value.get("tape").unwrap_or(&value);
     let value = if let Some(attribute) = output.attribute {

@@ -21,6 +21,7 @@ use tokio::sync::Semaphore;
 #[cfg(feature = "fdb")]
 pub mod catalog;
 pub mod control;
+pub mod discover;
 #[cfg(any(feature = "fdb", test))]
 mod download;
 #[cfg(feature = "fdb")]

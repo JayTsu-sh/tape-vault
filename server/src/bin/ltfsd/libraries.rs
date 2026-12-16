@@ -396,6 +396,24 @@ pub(super) fn run_libraries(
                 .expect("clap 已检查 FDB 集群文件路径");
             let catalog = tape_rs::managed_catalog::ManagedCatalog::open(Some(cluster))
                 .map_err(|error| tape_rs::error::TapeError::Catalog(error.to_string()))?;
+            let discover_registry = registry.clone();
+            let discover = tape_rs::daemon::http::discover::discover_router(
+                tape_rs::daemon::http::discover::DiscoverConfig::new(
+                    args.id as u64,
+                    client_addrs.clone(),
+                    Arc::new(tape_rs::daemon::discovery::SgNodeDiscovery::new()),
+                    Arc::new(move || {
+                        let (_, libraries, _) = discover_registry.control_snapshot();
+                        libraries
+                            .into_iter()
+                            .flat_map(|lib| {
+                                std::iter::once(lib.changer_serial)
+                                    .chain(lib.drive_serials.into_iter())
+                            })
+                            .collect()
+                    }),
+                ),
+            );
             let control = if fdb_authoritative {
                 control::dynamic_control_router(registry.clone(), gateway.status.clone())
             } else {
@@ -407,7 +425,8 @@ pub(super) fn run_libraries(
                         .collect(),
                     gateway.status.clone(),
                 )
-            };
+            }
+            .merge(discover);
             let _ = (&loaded_drives, &changer_statuses);
             tape_rs::daemon::http::catalog::serve_drive_ha_with_registry(
                 listen,
