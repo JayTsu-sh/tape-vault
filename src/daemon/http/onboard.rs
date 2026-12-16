@@ -491,7 +491,30 @@ async fn handle_onboard_submit(
         Err(err) => return catalog_error_response(err),
     }
 
-    // 2. 拒绝已纳管或正由其他 operation 纳管的 changer_serial（零 FDB 写入）。
+    // 2. 拒绝正由其他 operation 纳管（onboarding/blocked）或已受管的 changer_serial（零 FDB 写入）。
+    match state
+        .config
+        .catalog
+        .get_library_onboard_by_serial(&req.changer_serial)
+        .await
+    {
+        Ok(Some(other)) if other.phase != LibraryOnboardPhase::Online => {
+            return reply(
+                StatusCode::CONFLICT,
+                json!({
+                    "error": "library_already_onboarding",
+                    "detail": format!(
+                        "物理带库 {} 正由操作 {} 纳管中（阶段：{}）",
+                        req.changer_serial,
+                        other.operation,
+                        other.phase.as_str()
+                    )
+                }),
+            );
+        }
+        Ok(_) => {}
+        Err(err) => return catalog_error_response(err),
+    }
     match state
         .config
         .catalog
@@ -504,29 +527,6 @@ async fn handle_onboard_submit(
                 json!({
                     "error": "library_already_managed",
                     "detail": format!("物理带库 {} 已受管，禁止重复纳管", req.changer_serial)
-                }),
-            );
-        }
-        Ok(None) => {}
-        Err(err) => return catalog_error_response(err),
-    }
-    match state
-        .config
-        .catalog
-        .get_library_onboard_by_serial(&req.changer_serial)
-        .await
-    {
-        Ok(Some(other)) => {
-            return reply(
-                StatusCode::CONFLICT,
-                json!({
-                    "error": "library_already_onboarding",
-                    "detail": format!(
-                        "物理带库 {} 正由操作 {} 纳管中（阶段：{}）",
-                        req.changer_serial,
-                        other.operation,
-                        other.phase.as_str()
-                    )
                 }),
             );
         }
@@ -590,13 +590,14 @@ async fn finish_admission(
         ) => {
             let lib_cfg = library.to_library_config();
             if let Err(reason) = replicate_library_scope(config, &lib_cfg).await {
+                let structured = format!("raft_replicate_failed: {reason}");
                 warn!(
-                    "物理带库 {} 纳管操作 {} Raft 复制失败，转入 blocked：{reason}",
+                    "物理带库 {} 纳管操作 {} Raft 复制失败，转入 blocked：{structured}",
                     library.changer_serial, op
                 );
                 return match config
                     .catalog
-                    .mark_library_onboard_blocked(op, &reason)
+                    .mark_library_onboard_blocked(op, &structured)
                     .await
                 {
                     Ok(blocked) => onboard_receipt(&blocked),
@@ -868,11 +869,21 @@ fn run_library_attacher(config: LibraryAttachConfig, rx: Receiver<LibraryConfig>
                     lib.drive_serials.len()
                 );
             }
-            Err(err) => {
+            Err(reason) => {
                 warn!(
-                    "节点 {} 动态挂载物理带库 {} 失败：{err}",
+                    "节点 {} 动态挂载物理带库 {} 失败：{reason}",
                     config.node_id, serial
                 );
+                if let Err(fdb_err) = rt.block_on(
+                    config
+                        .catalog
+                        .mark_library_onboard_blocked_by_serial(&serial, &reason),
+                ) {
+                    warn!(
+                        "节点 {} 写入带库 {} blocked 状态失败：{fdb_err}",
+                        config.node_id, serial
+                    );
+                }
             }
         }
     }
@@ -883,26 +894,27 @@ fn attach_single_library(
     rt: &tokio::runtime::Runtime,
     config: &LibraryAttachConfig,
     lib: &LibraryConfig,
-) -> crate::error::Result<Vec<Box<dyn Any + Send>>> {
+) -> std::result::Result<Vec<Box<dyn Any + Send>>, String> {
     let serial = &lib.changer_serial;
     let Some((managed, route)) = rt
         .block_on(config.catalog.get_active_managed_library(serial))
-        .map_err(|e| crate::error::TapeError::Catalog(e.to_string()))?
+        .map_err(|e| format!("catalog_unavailable: {e}"))?
     else {
-        return Err(crate::error::TapeError::NotReady(format!(
-            "FDB 权威清单中不存在物理带库 {serial}"
-        )));
+        return Err(format!(
+            "catalog_mismatch: FDB 权威清单中不存在物理带库 {serial}"
+        ));
     };
     let authoritative = managed.to_library_config();
     if authoritative != *lib {
-        return Err(crate::error::TapeError::NotReady(format!(
-            "Raft 复制的带库 {serial} 设备范围与 FDB 权威记录不一致"
-        )));
+        return Err(format!(
+            "catalog_mismatch: Raft 复制的带库 {serial} 设备范围与 FDB 权威记录不一致"
+        ));
     }
 
-    let locks = (config.lock_devices)(&authoritative)?;
+    let locks =
+        (config.lock_devices)(&authoritative).map_err(|e| format!("device_lock_failed: {e}"))?;
     let dir = config.data_dir.join("libraries").join(serial);
-    std::fs::create_dir_all(&dir)?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("actor_attach_failed: {e}"))?;
 
     let owner = DeviceCatalog {
         serial: serial.clone(),
@@ -917,25 +929,29 @@ fn attach_single_library(
     for drive_serial in &authoritative.drive_serials {
         let factory = Arc::clone(&config.provider_factory);
         let spec = DynamicDeviceSpec::drive(drive_serial.clone());
+        let files = FileService::with_options(
+            dir.join(format!("fdb-drive-{drive_serial}")),
+            config.policy,
+            None,
+        )
+        .map_err(|e| format!("actor_attach_failed: {e}"))?;
         let (runtime, handle) = drive::spawn_drive_actor(
             owner.clone(),
             drive_serial.clone(),
             config.node_id,
-            FileService::with_options(
-                dir.join(format!("fdb-drive-{drive_serial}")),
-                config.policy,
-                None,
-            )?,
+            files,
             config.node_tx.clone(),
             config.writable,
             move || factory.open_scoped(&spec),
-        )?;
+        )
+        .map_err(|e| format!("actor_attach_failed: {e}"))?;
         runtimes.push(runtime);
         drive_handles.push(handle);
     }
 
     if config.writable {
-        drive::spawn_local_reclaim(owner.clone(), config.node_id, drive_handles.clone())?;
+        drive::spawn_local_reclaim(owner.clone(), config.node_id, drive_handles.clone())
+            .map_err(|e| format!("actor_attach_failed: {e}"))?;
     }
 
     let factory = Arc::clone(&config.provider_factory);
@@ -948,7 +964,8 @@ fn attach_single_library(
         config.node_tx.clone(),
         config.writable,
         move || factory.open_scoped(&changer_spec),
-    )?;
+    )
+    .map_err(|e| format!("actor_attach_failed: {e}"))?;
     let changer_status = changer_rt.status.clone();
     runtimes.push(changer_rt);
 
@@ -960,10 +977,11 @@ fn attach_single_library(
             runtimes,
             reply: reply_tx,
         })
-        .map_err(|_| crate::error::TapeError::NotReady("本机 Raft 循环已停止".into()))?;
+        .map_err(|_| "actor_attach_failed: 本机 Raft 循环已停止".to_owned())?;
     reply_rx
         .recv_timeout(Duration::from_secs(10))
-        .map_err(|_| crate::error::TapeError::NotReady("等待 Raft 附加动态带库超时".into()))??;
+        .map_err(|_| "actor_attach_failed: 等待 Raft 附加动态带库超时".to_owned())?
+        .map_err(|e| format!("actor_attach_failed: {e}"))?;
 
     config.registry.register_library(
         authoritative,

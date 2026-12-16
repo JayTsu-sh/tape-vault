@@ -10,8 +10,8 @@ use crate::changer::commands::MediumChanger;
 use crate::changer::element::{ElementStatus, ElementType};
 use crate::error::Result;
 use crate::managed_catalog::{
-    CatalogError, ChangerRescanSample, DeviceClaim, DriveRecall, ManagementRequest,
-    RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan,
+    CatalogError, ChangerRescanSample, DeviceClaim, DriveRecall, LibraryOnboardPhase,
+    ManagementRequest, RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan,
 };
 use crate::scsi::reservation::{self, FenceOutcome};
 use crate::scsi::transport::ScsiTransport;
@@ -37,6 +37,16 @@ const INVENTORY_RPC_BUDGET: Duration = Duration::from_secs(5);
 fn failed_rescan(captured_at: String, mut error: String) -> ChangerRescanSample {
     error.truncate(error.floor_char_boundary(2048));
     ChangerRescanSample::Failed { captured_at, error }
+}
+
+fn is_superseded_round_error(error: &crate::error::TapeError) -> bool {
+    match error {
+        crate::error::TapeError::OwnershipLost { .. } => true,
+        crate::error::TapeError::Catalog(msg) => {
+            msg.contains("已由新的执行轮次接管") || msg.contains("OwnerFenced")
+        }
+        _ => false,
+    }
 }
 
 /// `open` 只打开本节点经核验的目标机械手 LUN。
@@ -92,6 +102,7 @@ struct Active {
     observed_recall: Option<(uuid::Uuid, Instant)>,
     inventory_due: Instant,
     pending_inventory: Option<serde_json::Value>,
+    onboarding_confirmed: bool,
     rescan_due: Instant,
     pending_rescan: Option<(ManagementRequest, ChangerRescanSample)>,
     moves: media_move::MoveProgress,
@@ -150,6 +161,7 @@ impl Worker {
             observed_recall: None,
             inventory_due: Instant::now(),
             pending_inventory: None,
+            onboarding_confirmed: false,
             rescan_due: Instant::now(),
             pending_rescan: None,
             moves: media_move::MoveProgress::default(),
@@ -259,7 +271,21 @@ impl Worker {
             return Ok(());
         }
         if active.pending_inventory.is_none() {
-            active.pending_inventory = Some(self.capture_inventory(active, permit)?.observation);
+            match self.capture_inventory(active, permit) {
+                Ok(sample) => active.pending_inventory = Some(sample.observation),
+                Err(error) => {
+                    if !is_superseded_round_error(&error) {
+                        let _ = control
+                            .catalog
+                            .mark_library_onboard_blocked_by_serial(
+                                &control.serial,
+                                &format!("initial_inventory_failed: {error}"),
+                            )
+                            .await;
+                    }
+                    return Err(error);
+                }
+            }
         } else {
             reservation::verify_holder(&active.device, claim.reservation())?;
         }
@@ -267,17 +293,47 @@ impl Worker {
             .pending_inventory
             .as_ref()
             .expect("captured inventory");
-        tokio::time::timeout_at(
+        let recorded = tokio::time::timeout_at(
             self.inventory_deadline(permit, claim.round)?,
             control
                 .catalog
                 .record_changer_inventory(&control.serial, control.route, claim, value),
         )
         .await
-        .map_err(|_| unavailable("机械手库存发布回执超时"))?
-        .map_err(catalog)?;
+        .map_err(|_| unavailable("机械手库存发布回执超时"))
+        .and_then(|res| res.map_err(catalog));
+        if let Err(error) = recorded {
+            if !is_superseded_round_error(&error) {
+                let _ = control
+                    .catalog
+                    .mark_library_onboard_blocked_by_serial(
+                        &control.serial,
+                        &format!("initial_inventory_failed: {error}"),
+                    )
+                    .await;
+            }
+            return Err(error);
+        }
         active.pending_inventory = None;
-        active.inventory_due = Instant::now() + INVENTORY_INTERVAL;
+        if !active.onboarding_confirmed {
+            match control
+                .catalog
+                .get_library_onboard_by_serial(&control.serial)
+                .await
+            {
+                Ok(None) => active.onboarding_confirmed = true,
+                Ok(Some(rec)) if rec.phase == LibraryOnboardPhase::Online => {
+                    active.onboarding_confirmed = true;
+                }
+                _ => {}
+            }
+        }
+        active.inventory_due = Instant::now()
+            + if active.onboarding_confirmed {
+                INVENTORY_INTERVAL
+            } else {
+                Duration::from_secs(1)
+            };
         Ok(())
     }
 
@@ -824,6 +880,14 @@ impl Worker {
                                 self.control.serial,
                                 round
                             );
+                            if !is_superseded_round_error(&error) {
+                                let _ = runtime.block_on(
+                                    self.control.catalog.mark_library_onboard_blocked_by_serial(
+                                        &self.control.serial,
+                                        &format!("changer_fence_failed: {error}"),
+                                    ),
+                                );
+                            }
                             permit.close(round);
                             self.event(ExecEvent::FenceFailed {
                                 round,
@@ -843,6 +907,16 @@ impl Worker {
                                 summary: "机械手 PR 已核验".into(),
                             }),
                             Err(error) => {
+                                if !is_superseded_round_error(&error) {
+                                    let _ = runtime.block_on(
+                                        self.control
+                                            .catalog
+                                            .mark_library_onboard_blocked_by_serial(
+                                                &self.control.serial,
+                                                &format!("changer_recover_failed: {error}"),
+                                            ),
+                                    );
+                                }
                                 active = None;
                                 permit.close(round);
                                 self.event(ExecEvent::Lost {

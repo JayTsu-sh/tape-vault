@@ -922,6 +922,62 @@ impl ManagedCatalog {
             .map_err(CatalogError::from)?
     }
 
+    /// Transition an in-progress `onboarding` record for `changer_serial` to `blocked`
+    /// with a structured reason, preserving all FDB library and route records.
+    /// No-op (`Ok(None)`) if the library has no onboarding record or is already `online`;
+    /// returns `Ok(Some(existing))` without overwriting if already `blocked`.
+    pub async fn mark_library_onboard_blocked_by_serial(
+        &self,
+        changer_serial: &str,
+        reason: &str,
+    ) -> Result<Option<LibraryOnboardRecord>> {
+        control::validate_physical_serial(changer_serial)?;
+        let reason = reason.to_owned();
+        let ts = now_millis();
+        self.db
+            .run(|tr, _| {
+                let reason = &reason;
+                async move {
+                    requests::retry_result(
+                        async {
+                            let Some(op_bytes) =
+                                tr.get(&onboard_serial_key(changer_serial), false).await?
+                            else {
+                                return Ok(None);
+                            };
+                            let operation = uuid_from(&op_bytes)?;
+                            let Some(raw) =
+                                tr.get(&onboard_operation_key(operation), false).await?
+                            else {
+                                return Ok(None);
+                            };
+                            let current = decode_onboard_record(&raw)?;
+                            match current.phase {
+                                LibraryOnboardPhase::Online => Ok(None),
+                                LibraryOnboardPhase::Blocked => Ok(Some(current)),
+                                LibraryOnboardPhase::Onboarding => {
+                                    let updated = transition_onboard_record(
+                                        current,
+                                        LibraryOnboardPhase::Blocked,
+                                        Some(reason.clone()),
+                                        ts,
+                                    )?;
+                                    tr.set(
+                                        &onboard_operation_key(operation),
+                                        &encode_onboard_record(&updated),
+                                    );
+                                    Ok(Some(updated))
+                                }
+                            }
+                        }
+                        .await,
+                    )
+                }
+            })
+            .await
+            .map_err(CatalogError::from)?
+    }
+
     pub async fn mark_library_onboard_online(
         &self,
         operation: Uuid,
@@ -1091,11 +1147,19 @@ mod tests {
         );
     }
 
+    fn boot_fdb() {
+        static BOOT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        BOOT.get_or_init(|| {
+            let net = unsafe { foundationdb::boot() };
+            std::mem::forget(net);
+        });
+    }
+
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开设备"]
     async fn fdb_registry_admit_idempotency_transitions_and_logical_enablement() {
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
-        let _network = unsafe { foundationdb::boot() };
+        boot_fdb();
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
 
         let op = Uuid::new_v4();
@@ -1200,6 +1264,100 @@ mod tests {
         assert_eq!(
             catalog
                 .get_library_onboard_by_serial(&serial)
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            LibraryOnboardPhase::Online
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开设备"]
+    async fn fdb_mark_blocked_by_serial_preserves_library_and_never_downgrades_online() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        boot_fdb();
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+
+        let op = Uuid::new_v4();
+        let ns = Uuid::new_v4();
+        let serial = format!("BLK-{}", &op.simple().to_string()[..8]);
+        let drive = format!("DRV-BLK-{}", &op.simple().to_string()[..8]);
+
+        // Unknown serial is a clean no-op.
+        assert!(
+            catalog
+                .mark_library_onboard_blocked_by_serial(&serial, "device_lock_failed: busy")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let input = LibraryOnboardInput {
+            operation: op,
+            changer_serial: serial.clone(),
+            namespace: ns,
+            name: Some("blocked-lib".into()),
+            changer_target_port: None,
+            drive_serials: vec![drive],
+        };
+        catalog.admit_library_onboard(input.clone()).await.unwrap();
+
+        // Transition onboarding -> blocked by serial; FDB library record must remain intact.
+        let blocked = catalog
+            .mark_library_onboard_blocked_by_serial(&serial, "device_lock_failed: lock held")
+            .await
+            .unwrap()
+            .expect("onboarding record transitions to blocked");
+        assert_eq!(blocked.phase, LibraryOnboardPhase::Blocked);
+        assert_eq!(
+            blocked.reason.as_deref(),
+            Some("device_lock_failed: lock held")
+        );
+        assert!(
+            catalog
+                .get_managed_library(&serial)
+                .await
+                .unwrap()
+                .is_some(),
+            "blocked transition must never roll back or delete FDB library record"
+        );
+        assert!(
+            catalog
+                .get_active_managed_library(&serial)
+                .await
+                .unwrap()
+                .is_some(),
+            "blocked transition must preserve active route in FDB"
+        );
+
+        // Second block call while already blocked preserves original reason.
+        let still_blocked = catalog
+            .mark_library_onboard_blocked_by_serial(&serial, "late_error: ignored")
+            .await
+            .unwrap()
+            .expect("returns existing blocked record");
+        assert_eq!(still_blocked.phase, LibraryOnboardPhase::Blocked);
+        assert_eq!(
+            still_blocked.reason.as_deref(),
+            Some("device_lock_failed: lock held")
+        );
+
+        // Resume blocked -> onboarding -> online.
+        catalog.admit_library_onboard(input).await.unwrap();
+        catalog.mark_library_onboard_online(op).await.unwrap();
+
+        // Once online, mark_library_onboard_blocked_by_serial is a no-op and never downgrades.
+        assert!(
+            catalog
+                .mark_library_onboard_blocked_by_serial(&serial, "transient_fault")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            catalog
+                .get_library_onboard(op)
                 .await
                 .unwrap()
                 .unwrap()
