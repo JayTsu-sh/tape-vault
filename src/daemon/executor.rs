@@ -69,7 +69,7 @@ impl DeviceProvider for SgProvider {
 }
 
 impl SgProvider {
-    fn open_paths(&self, paths: Vec<std::path::PathBuf>) -> Result<Vec<ManagedDevice>> {
+    pub(crate) fn open_paths(&self, paths: Vec<std::path::PathBuf>) -> Result<Vec<ManagedDevice>> {
         let mut wanted: Vec<(String, DeviceKind)> = self
             .drive_serials
             .iter()
