@@ -196,7 +196,7 @@ function Wizard({
   const lib = libraries.find((l) => l.library_serial === serial);
   const { data, error, reload } = useSnapshot(lib);
   const ll = data?.logical.find((l) => l.id === logical);
-  const ready = !!(data && !data.stale && lib?.namespace && (!data.logical.length || ll));
+  const ready = !!(data && !data.stale && !data.scopeBlock && lib?.namespace && (!data.logical.length || ll));
   const duplicate = groups.some((g) => g.name === name.trim());
   const taken = new Set(
     groups.filter((g) => g.serial === serial).flatMap((g) => g.tapes.map((t) => t.barcode!)),
@@ -272,6 +272,8 @@ function Wizard({
             <Alert message={error} type="warning" action={<Button onClick={reload}>重试</Button>} />
           ) : lib && !data ? (
             <Spin />
+          ) : data?.scopeBlock ? (
+            <Alert type="warning" message={data.scopeBlock} />
           ) : data?.logical.length ? (
             <>
               <b>逻辑带库</b>

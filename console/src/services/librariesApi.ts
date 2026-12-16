@@ -93,10 +93,11 @@ export interface InventoryLikeLibrary {
   inventory_state?: InventoryState;
   inventory_collected_at?: string | null;
   inventory?: { observed_at?: string | null } | null;
-  inventory_observation?: { observed_at?: string | null } | null;
-  num_of_volumes?: number;
-  num_of_slots?: number;
-  num_of_drives?: number;
+  inventory_owner_current?: boolean;
+  inventory_observation?: { owner_matches_current?: boolean; observed_at?: string | null } | null;
+  num_of_volumes?: number | null;
+  num_of_slots?: number | null;
+  num_of_drives?: number | null;
 }
 
 export function resolveInventoryCollectedAt(lib: InventoryLikeLibrary): string | null {
@@ -109,25 +110,12 @@ export function resolveInventoryCollectedAt(lib: InventoryLikeLibrary): string |
 }
 
 export function resolveInventoryState(lib: InventoryLikeLibrary): InventoryState {
-  if (
-    lib.inventory_state === 'current' ||
-    lib.inventory_state === 'stale' ||
-    lib.inventory_state === 'uncollected'
-  ) {
-    return lib.inventory_state;
-  }
-  if (resolveInventoryCollectedAt(lib)) {
-    return 'current';
-  }
-  if (
-    lib.inventory === null &&
-    lib.num_of_volumes === undefined &&
-    lib.num_of_slots === undefined &&
-    lib.num_of_drives === undefined
-  ) {
-    return 'uncollected';
-  }
-  return 'current';
+  if (lib.inventory === null || lib.inventory_state === 'uncollected') return 'uncollected';
+  if (lib.inventory_owner_current === false || lib.inventory_observation?.owner_matches_current === false ||
+      lib.inventory_state === 'stale') return 'stale';
+  if (lib.inventory_state === 'current' || resolveInventoryCollectedAt(lib)) return 'current';
+  return lib.inventory || [lib.num_of_drives, lib.num_of_slots, lib.num_of_volumes].some((n) => n != null)
+    ? 'current' : 'uncollected';
 }
 
 function normalizeSlotStatus(rawStatus: unknown, barcode: string | null, reserved?: boolean): SlotItemStatus {

@@ -201,6 +201,7 @@ export interface PoolTapesSummaryResponse {
 }
 
 export interface ListPoolsOptions {
+  scope?: 'physical';
   logicalLibrary?: string;
   after?: string;
   limit?: number;
@@ -287,6 +288,7 @@ export async function listPools(
 ): Promise<PoolListResponse> {
   const limit = options?.limit ?? 100;
   const query = new URLSearchParams({ limit: String(limit) });
+  if (options?.scope) query.set('scope', options.scope);
   if (options?.after) {
     query.set('after', options.after);
   }

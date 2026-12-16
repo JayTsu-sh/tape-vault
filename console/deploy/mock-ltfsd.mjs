@@ -1360,6 +1360,7 @@ const server = http.createServer(async (req, res) => {
         ll.name = rep.name ?? ll.name;
         if (rep.resources) {
           ll.resources = {
+            ie_slots: ll.resources.ie_slots ?? [],
             drives: Array.isArray(rep.resources.drives)
               ? rep.resources.drives
               : ll.resources.drives,
@@ -1391,7 +1392,7 @@ const server = http.createServer(async (req, res) => {
           });
         }
         lib.logicalLibraries.splice(idx, 1);
-        lib.logical_partitioning_enabled = lib.logicalLibraries.length > 0;
+        // Removing the last logical library does not disable partitioning.
         const op = body.operation || crypto.randomUUID();
         const receipt = { operation: op, id: ll.id, status: 'succeeded', deleted: true };
         lib.logicalChanges[op] = receipt;

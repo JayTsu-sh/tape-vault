@@ -108,6 +108,7 @@ async function fetchAllPoolsForLibrary(
 
   while (pages < MAX_OVERVIEW_PAGES) {
     const res = await listPools(serial, namespace, {
+      scope: 'physical',
       limit: 100,
       after,
       signal,

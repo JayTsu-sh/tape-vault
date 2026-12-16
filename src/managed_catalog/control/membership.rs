@@ -129,6 +129,30 @@ impl ManagedCatalog {
         Ok((states, observed(&tr, nodes).await?))
     }
 
+    pub(crate) async fn managed_library_serials(
+        &self,
+        routes: &BTreeMap<String, ActiveLibraryRoute>,
+    ) -> Result<Vec<String>> {
+        let tr = self.db.create_trx()?;
+        let mut names = Vec::new();
+        for (serial, route) in routes {
+            if let Some(raw) = tr.get(&state_key(serial), false).await? {
+                let row: Change = decode(&raw)?;
+                if row.library_serial != *serial || row.operation.is_nil() {
+                    return Err(CatalogError::Corrupt("带库纳管记录身份无效"));
+                }
+                if !row.managed {
+                    continue;
+                }
+                if row.namespace.is_some_and(|ns| ns != route.route.namespace) {
+                    return Err(CatalogError::Invalid("带库目录已变更，请核对纳管记录"));
+                }
+            }
+            names.push(serial.clone());
+        }
+        Ok(names)
+    }
+
     pub(crate) async fn require_managed_library(&self, serial: &str) -> Result<Option<Change>> {
         require_managed(&self.db.create_trx()?, serial).await
     }

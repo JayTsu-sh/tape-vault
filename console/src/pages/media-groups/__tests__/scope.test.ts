@@ -28,10 +28,10 @@ const original = global.fetch;
 afterEach(() => {
   global.fetch = original;
 });
-function mock(items: unknown[], enabled = false, status = 'current', observed_at?: string) {
+function mock(items: unknown[], enabled: boolean | null = false, status = 'current', observed_at?: string) {
   const requests = jest.fn(async (url: string, init?: RequestInit) => {
     const body = url.includes('logical-libraries')
-      ? { items, logical_partitioning_enabled: enabled, inventory: { status } }
+      ? { items, logical_partitioning_enabled: enabled ?? undefined, inventory: { status } }
       : url.endsWith('/library')
         ? { library: { ...library, inventory: { ...library.inventory, observed_at } } }
         : {
@@ -65,9 +65,18 @@ it('requires a logical scope and keeps shared I/E visible while restricting data
 });
 it('does not fall back to physical inventory on empty enabled partition or failed request', async () => {
   const calls = mock([], true);
-  await expect(readScope(scope, signal)).rejects.toThrow('逻辑划分');
+  const snapshot = await readScope(scope, signal);
+  expect(snapshot.lib.library_serial).toBe('A');
+  await expect(candidates(snapshot, '', 'ns', signal)).rejects.toThrow('逻辑划分');
   calls.mockRejectedValueOnce(Error('failed'));
   await expect(readScope(scope, signal)).rejects.toThrow();
+  expect(calls.mock.calls.some(([url]) => url.includes('/tapes'))).toBe(false);
+});
+it('旧服务未返回划分标志时仍可看拓扑，但不能查询物理库选带', async () => {
+  const calls = mock([], null);
+  const snapshot = await readScope(scope, signal);
+  expect(zones(snapshot.lib).storage).toHaveLength(3);
+  await expect(candidates(snapshot, '', 'ns', signal)).rejects.toThrow('逻辑划分');
   expect(calls.mock.calls.some(([url]) => url.includes('/tapes'))).toBe(false);
 });
 it('uses unpartitioned physical inventory and rejects incomplete layouts', async () => {

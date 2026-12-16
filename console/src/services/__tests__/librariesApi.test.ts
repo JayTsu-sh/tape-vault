@@ -356,3 +356,11 @@ describe('physical I/E inventory layout', () => {
     expect(extractSharedIeSlots({ inventory: { ...inventory, volumes: [] } })?.every(s => s.status === 'empty')).toBe(true);
   });
 });
+
+it('区分未采集、完整空库存与已失效观测', () => {
+  const observed_at = '2026-12-16T01:02:03Z';
+  expect(resolveInventoryState({ inventory: null, num_of_drives: null, num_of_slots: null, num_of_volumes: null })).toBe('uncollected');
+  expect(resolveInventoryState({ inventory: { observed_at }, num_of_volumes: 0 })).toBe('current');
+  expect(resolveInventoryState({ inventory: { observed_at }, inventory_owner_current: false })).toBe('stale');
+  expect(resolveInventoryState({ inventory_state: 'current', inventory_observation: { observed_at, owner_matches_current: false } })).toBe('stale');
+});

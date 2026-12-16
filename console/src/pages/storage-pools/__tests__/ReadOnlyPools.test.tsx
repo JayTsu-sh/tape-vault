@@ -8,7 +8,8 @@ jest.mock('@/context/LibraryContext', () => {
 });
 jest.mock('../../pools/PoolTapePicker', () => ({ loadInventory: async () => [] }));
 jest.mock('@/services/poolsApi', () => ({
-  listPools: async (serial: string, namespace: string, options: { after?: string }) => {
+  listPools: async (serial: string, namespace: string, options: { after?: string; scope?: string }) => {
+    if (options.scope !== 'physical') throw Error('缺少物理库汇总范围');
     const id = options.after ?? 'first';
     return {
       library_serial: serial,

@@ -68,6 +68,15 @@ pub(super) async fn library_view(
         view["inventory_owner_current"] =
             view["inventory_observation"]["owner_matches_current"].clone();
     }
+    view["inventory_state"] = json!(if view["inventory"].is_null() {
+        "uncollected"
+    } else if view["inventory_owner_current"] == false
+        || view["inventory_observation"]["owner_matches_current"] == false
+    {
+        "stale"
+    } else {
+        "current"
+    });
     view["num_of_volumes"] = view["inventory"]["volumes"]
         .as_array()
         .map(|v| json!(v.len()))

@@ -77,6 +77,7 @@ export function ResourcePanel({
     namespace !== lib.namespace ||
     serial !== selectedLibrarySerial ||
     epoch == null ||
+    !!snapshot.scopeBlock ||
     snapshot.stale ||
     !!snapshot.previewAt ||
     pending ||

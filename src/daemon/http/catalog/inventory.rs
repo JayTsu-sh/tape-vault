@@ -165,19 +165,23 @@ pub(super) async fn tape_with_statistics(
     Ok(tape_view(serial, status, row))
 }
 
-fn selected(ctx: &Context, serial: Option<String>) -> Result<Vec<String>, Box<Response>> {
+async fn selected(ctx: &Context, serial: Option<String>) -> Result<Vec<String>, Box<Response>> {
     match serial {
         Some(serial) if ctx.routes.contains_key(&serial) => Ok(vec![serial]),
         Some(_) => Err(Box::new(reply(
             StatusCode::NOT_FOUND,
             json!({"error":"带库未配置"}),
         ))),
-        None => Ok(ctx.routes.keys().cloned().collect()),
+        None => ctx
+            .catalog
+            .managed_library_serials(&ctx.routes)
+            .await
+            .map_err(|e| Box::new(catalog_error(e))),
     }
 }
 
 async fn list(ctx: Arc<Context>, serial: Option<String>, request: Request) -> Response {
-    let names = match selected(&ctx, serial) {
+    let names = match selected(&ctx, serial).await {
         Ok(v) => v,
         Err(e) => return *e,
     };
@@ -268,8 +272,12 @@ pub(super) async fn tapes(State(ctx): State<Arc<Context>>, request: Request) -> 
     list(ctx, None, request).await
 }
 
-fn one(ctx: &Context, serial: Option<String>) -> Result<String, Box<Response>> {
-    let names = selected(ctx, serial)?;
+async fn one(ctx: &Context, serial: Option<String>) -> Result<String, Box<Response>> {
+    // Never redirect an implicit import to a different library after removal.
+    if serial.is_none() && ctx.routes.len() != 1 {
+        return Err(Box::new(invalid("多个带库时必须指定 --library 或库路径")));
+    }
+    let names = selected(ctx, serial).await?;
     if names.len() != 1 {
         return Err(Box::new(invalid("多个带库时必须指定 --library 或库路径")));
     }
@@ -283,7 +291,7 @@ async fn import(
     pool: Uuid,
     request: Request,
 ) -> Response {
-    let serial = match one(&ctx, serial) {
+    let serial = match one(&ctx, serial).await {
         Ok(s) => s,
         Err(e) => return *e,
     };

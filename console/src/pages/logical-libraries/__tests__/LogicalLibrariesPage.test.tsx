@@ -329,15 +329,21 @@ describe('LogicalLibrariesPage (P03)', () => {
 
   it('preserves user selections on 409 conflict during edit and shows diff without I/E (AC05, AC13)', async () => {
     let patchCount = 0;
+    const patches: Array<{ revision: number; replacement: { resources: { ie_slots: number[] } } }> = [];
 
     global.fetch = makeBaseBootstrapHandler((url, init) => {
       if (url === '/api/libraries/LIB-A/admin/logical-libraries' && (init?.method ?? 'GET') === 'GET') {
-        return jsonResponse(200, LIST_FIXTURE_A);
+        return jsonResponse(200, {
+          ...LIST_FIXTURE_A,
+          items: [{ ...LIST_FIXTURE_A.items[0], revision: patchCount ? 4 : 3,
+            resources: { drives: ['D1'], storage_slots: patchCount ? [1001,1002,1003] : [1001,1002], ie_slots: [20] } }],
+        });
       }
       if (
         url === `/api/libraries/LIB-A/admin/logical-libraries/${LL_ID_A1}` &&
         init?.method === 'PATCH'
       ) {
+        patches.push(JSON.parse(String(init.body)));
         patchCount += 1;
         return jsonResponse(409, {
           error: 'logical_library_conflict',
@@ -374,6 +380,16 @@ describe('LogicalLibrariesPage (P03)', () => {
     expect(await within(drawer).findByText('资源占用情况已更新，请重新核对所选资源')).toBeInTheDocument();
     expect(within(drawer).getByLabelText('逻辑带库名称')).toHaveValue('A1-renamed');
     expect(within(drawer).getByLabelText('D2')).toBeChecked();
+    expect(patches[0].replacement.resources.ie_slots).toEqual([20]);
+    const save = within(drawer).getByRole('button', { name: '保存变更' });
+    expect(save).toBeDisabled();
+    await user.click(await within(drawer).findByRole('button', { name: '合并最新版本并核对' }));
+    await user.click(save);
+    await waitFor(() => expect(patches).toHaveLength(2));
+    expect(patches[1].revision).toBe(4);
+    expect(patches[1].replacement.resources).toEqual({
+      drives: ['D1', 'D2'], storage_slots: [1001,1002,1003], ie_slots: [20],
+    });
   });
 
   it('shows partitioning-disabled banner for library B with direct button to /pools (AC05)', async () => {

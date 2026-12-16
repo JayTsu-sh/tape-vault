@@ -25,6 +25,7 @@ import { ApiError, formatUserFacingError } from '@/services/http';
 import {
   buildCreateLogicalLibraryAction,
   buildReplaceLogicalLibraryAction,
+  listLogicalLibraries,
   resolveInventoryState,
 } from '@/services/logicalLibrariesApi';
 import type {
@@ -100,7 +101,7 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
   mode,
   availableTargets,
   initialLibrarySerial,
-  editingRecord,
+  editingRecord: initialRecord,
   onClose,
   onSuccess,
   onConflictRefresh,
@@ -108,6 +109,9 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
   const { navigateWithScope } = useLibraryContext();
   const { submitManagedMutation } = useTaskTracker();
 
+  const [editNamespace, setEditNamespace] = useState('');
+  const [editingRecord, setEditingRecord] = useState(initialRecord);
+  const [refreshed, setRefreshed] = useState<LogicalLibraryListResponse | null>(null);
   const wasOpenRef = useRef(false);
 
   const [step, setStep] = useState<number>(0);
@@ -135,6 +139,8 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
       return;
     }
 
+    setEditingRecord(initialRecord);
+    setRefreshed(null);
     setStep(0);
     setNameError(null);
     setSubmitError(null);
@@ -142,22 +148,23 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
     setFixedUuid(generateOperationUuid());
 
     const resolvedSerial =
-      (mode === 'edit' ? editingRecord?.library_serial : null) ||
+      (mode === 'edit' ? initialRecord?.library_serial : null) ||
       initialLibrarySerial ||
       availableTargets[0]?.librarySerial ||
       '';
     setTargetSerial(resolvedSerial);
+    setEditNamespace(availableTargets.find((t) => t.librarySerial === resolvedSerial)?.namespace ?? '');
 
-    if (mode === 'edit' && editingRecord) {
-      setName(editingRecord.name);
-      setSelectedDrives([...editingRecord.resources.drives]);
-      setSelectedStorageSlots([...editingRecord.resources.storage_slots]);
+    if (mode === 'edit' && initialRecord) {
+      setName(initialRecord.name);
+      setSelectedDrives([...initialRecord.resources.drives]);
+      setSelectedStorageSlots([...initialRecord.resources.storage_slots]);
     } else {
       setName('');
       setSelectedDrives([]);
       setSelectedStorageSlots([]);
     }
-  }, [open, mode, editingRecord, initialLibrarySerial, availableTargets]);
+  }, [open, mode, initialRecord, initialLibrarySerial, availableTargets]);
 
   const activeTarget = useMemo(() => {
     return (
@@ -167,7 +174,30 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
 
   const effectiveSerial = activeTarget?.librarySerial ?? targetSerial;
   const effectiveNamespace = activeTarget?.namespace ?? '';
-  const listData = activeTarget?.listData ?? null;
+  const listData = refreshed ?? activeTarget?.listData ?? null;
+  const latest = effectiveSerial === targetSerial && editNamespace === effectiveNamespace
+    ? listData?.items.find((item) => item.id === editingRecord?.id)
+    : undefined;
+  const needsReview = mode === 'edit' && (!latest || latest.revision !== editingRecord?.revision);
+  const nameConflict = editingRecord && latest && name !== editingRecord.name &&
+    latest.name !== editingRecord.name && name !== latest.name;
+
+  function mergeLatest(keepName: boolean) {
+    if (!latest || !editingRecord || !editDiff) return;
+    if (!keepName || name === editingRecord.name) setName(latest.name);
+    setSelectedDrives(uniqueSortedStrings([
+      ...latest.resources.drives.filter((d) => !editDiff.removedDrives.includes(d)),
+      ...editDiff.addedDrives,
+    ]));
+    setSelectedStorageSlots(uniqueSortedNumbers([
+      ...latest.resources.storage_slots.filter((s) => !editDiff.removedSlots.includes(s)),
+      ...editDiff.addedSlots,
+    ]));
+    setEditingRecord(latest);
+    setFixedUuid(generateOperationUuid());
+    setConflictNotice(null);
+    setSubmitError(null);
+  }
   const librarySummary = activeTarget?.librarySummary ?? null;
   const unallocated = listData?.unallocated_resources ?? null;
 
@@ -350,7 +380,7 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
   };
 
   const handleSubmit = async () => {
-    if (creationBlock) return;
+    if (creationBlock || needsReview) return;
     const err = validateLogicalLibraryName(name);
     if (err) {
       setNameError(err);
@@ -404,21 +434,19 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
           onClose();
         }
       } else if (editingRecord) {
-        const latestRecord =
-          listData?.items.find((item) => item.id === editingRecord.id) ?? editingRecord;
         const action = buildReplaceLogicalLibraryAction(
           effectiveSerial,
           effectiveNamespace,
           editingRecord.id,
           {
-            revision: latestRecord.revision,
+            revision: editingRecord.revision,
             operation: fixedUuid,
             replacement: {
               name,
               resources: {
                 drives: selectedDrives,
                 storage_slots: selectedStorageSlots,
-                ie_slots: [],
+                ie_slots: editingRecord.resources.ie_slots ?? [],
               },
             },
           },
@@ -446,7 +474,18 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
             : '资源占用情况已更新，请重新核对所选资源',
         );
         setFixedUuid(generateOperationUuid());
-        onConflictRefresh?.(effectiveSerial);
+        if (mode === 'edit') {
+          try {
+            const fresh = await listLogicalLibraries(effectiveSerial, effectiveNamespace);
+            if (fresh.library_serial !== effectiveSerial || fresh.namespace !== effectiveNamespace)
+              throw Error('带库范围已变化，请关闭后重新打开');
+            setRefreshed(fresh);
+          } catch (error) {
+            setSubmitError(formatUserFacingError(error));
+          }
+        } else {
+          onConflictRefresh?.(effectiveSerial);
+        }
       } else {
         setSubmitError(formatUserFacingError(err));
       }
@@ -686,7 +725,7 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
       <Button
         type="primary"
         loading={submitting}
-        disabled={!inventoryCurrent && Boolean(editDiff?.resourcesChanged)}
+        disabled={needsReview || (!inventoryCurrent && Boolean(editDiff?.resourcesChanged))}
         onClick={() => {
           void handleSubmit();
         }}
@@ -719,6 +758,21 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
             showIcon
             message="资源占用情况已更新，请重新核对所选资源"
             description={conflictNotice}
+          />
+        )}
+
+        {needsReview && (
+          <Alert type="warning" showIcon
+            message={latest ? `当前版本 ${latest.revision} · ${latest.name}` : '原逻辑带库已不可用，请关闭并刷新'}
+            description={latest && (
+              <Space direction="vertical">
+                <span>最新驱动器 {latest.resources.drives.join('、') || '无'}，存储槽 {latest.resources.storage_slots.join('、') || '无'}。合并后请复核差异再保存。</span>
+                <Button disabled={submitting} onClick={() => mergeLatest(true)}>
+                  {nameConflict ? '合并并保留我的名称' : '合并最新版本并核对'}
+                </Button>
+                {nameConflict && <Button disabled={submitting} onClick={() => mergeLatest(false)}>合并并采用最新名称</Button>}
+              </Space>
+            )}
           />
         )}
 

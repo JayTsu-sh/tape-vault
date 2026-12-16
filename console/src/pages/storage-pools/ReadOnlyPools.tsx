@@ -13,7 +13,7 @@ async function allPools(serial: string, namespace: string, signal: AbortSignal) 
   const cursors = new Set<string>();
   let after: string | undefined;
   do {
-    const page = await listPools(serial, namespace, { after, limit: 100, signal });
+    const page = await listPools(serial, namespace, { scope: 'physical', after, limit: 100, signal });
     if (page.namespace !== namespace || page.library_serial !== serial)
       throw Error('存储池清单与带库目录不匹配');
     for (const pool of page.items) pools.set(pool.id, pool);

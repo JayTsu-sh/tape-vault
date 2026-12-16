@@ -123,6 +123,7 @@ function Topology({ lib }: { lib: LibrarySummary }) {
           刷新
         </Button>
       </div>
+      {data.scopeBlock && <Alert type="warning" message={data.scopeBlock} />}
       <div className={styles.wrap}>
         <div className={styles.rail}>
           <Card size="small" title="带库摘要">

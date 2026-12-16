@@ -30,6 +30,7 @@ export type Snapshot = {
   logical: LogicalLibraryRecord[];
   list?: import('@/services/logicalLibrariesApi').LogicalLibraryListResponse;
   stale: boolean;
+  scopeBlock?: string;
   previewAt?: string;
 };
 export function storageCells(lib: LibraryDetailView): Cell[] | null {
@@ -154,16 +155,12 @@ export async function readScope(summary: LibrarySummary, signal: AbortSignal): P
     (lib.inventory?.library_serial && lib.inventory.library_serial !== serial)
   )
     throw Error('带库库存不匹配');
-  if (
-    !ls.items.length &&
-    (summary.logical_partitioning_enabled ||
-      lib.logical_partitioning_enabled ||
-      ls.logical_partitioning_enabled ||
-      Number(summary.logical_library_count) > 0 ||
-      Number(lib.logical_library_count) > 0)
-  )
-    throw Error('已启用逻辑划分，尚无可用逻辑带库');
-  if (isReadOnlyConsole() && lib.inventory?.volumes && !ls.items.length) {
+  const scopeBlock = !ls.items.length && (
+    ls.logical_partitioning_enabled !== false || summary.logical_partitioning_enabled ||
+    lib.logical_partitioning_enabled || Number(summary.logical_library_count) > 0 ||
+    Number(lib.logical_library_count) > 0
+  ) ? '逻辑划分状态未知或尚无可用逻辑带库，禁止按物理库选带' : undefined;
+  if (!scopeBlock && isReadOnlyConsole() && lib.inventory?.volumes && !ls.items.length) {
     const tapes = await loadInventory(serial, ns, undefined, signal);
     lib.inventory.volumes = lib.inventory.volumes.map(v => {
       const tape = tapes.find(t => t.barcode === v.barcode && t.address === v.address);
@@ -180,6 +177,7 @@ export async function readScope(summary: LibrarySummary, signal: AbortSignal): P
   return {
     lib,
     logical: ls.items,
+    scopeBlock,
     list: ls,
     previewAt,
     stale:
@@ -214,6 +212,7 @@ export function useSnapshot(summary?: LibrarySummary) {
   };
 }
 export async function candidates(snapshot: Snapshot, id: string, ns: string, signal: AbortSignal) {
+  if (snapshot.scopeBlock) throw Error(snapshot.scopeBlock);
   const logical = snapshot.logical.find((l) => l.id === id);
   if ((snapshot.logical.length || id) && !logical) throw Error('请选择有效的逻辑带库');
   if (snapshot.stale) throw Error('库存已过期，请先盘点');
@@ -254,7 +253,7 @@ export function ownerOf(cell: Cell, logical: LogicalLibraryRecord[]) {
   return logical.find((l) => belongs(cell, l));
 }
 export function compatibleScope(a: Cell, b: Cell, snapshot: Snapshot) {
-  if (!snapshot.logical.length) return !snapshot.lib.logical_partitioning_enabled;
+  if (!snapshot.logical.length) return !snapshot.scopeBlock && !snapshot.lib.logical_partitioning_enabled;
   const owner = ownerOf(a, snapshot.logical);
   return !!owner && belongs(b, owner);
 }

@@ -149,6 +149,7 @@ async fn run_queries(cluster: &str) {
     assert_eq!(value["items"][0]["library_serial"], serial);
     assert_eq!(value["items"][0]["namespace"], ns.to_string());
     assert!(value["items"][0]["inventory"].is_null());
+    assert_eq!(value["items"][0]["inventory_state"], "uncollected");
     let prefix = format!("/libraries/{serial}/admin");
     let (code, value) = request(
         &address,
@@ -233,13 +234,82 @@ async fn run_queries(cluster: &str) {
     let (status, row) = send(&address, api, None, "POST", enroll.clone()).await;
     assert_eq!(status, 200, "{row}");
     assert_eq!(row["registration_pending"], true);
-    let undo = json!({"version":1,"operation":Uuid::new_v4(),"library_serial":fc,"membership_revision":enroll["operation"]});
+    // The FC registration committed before the HTTP process learned the route.
+    let fc_ns = Uuid::new_v4();
+    let mut fc_replies = replies.clone();
+    for reply in &mut fc_replies {
+        reply["library_serial"] = json!(fc);
+    }
+    let fc_proof =
+        crate::managed_catalog::verify_native_barriers(&fc, challenge, &fc_replies).unwrap();
+    let fc_route = catalog
+        .initialize_native_library(fc_ns, &fc_proof)
+        .await
+        .unwrap();
+    let ctx = owner_context(
+        catalog.clone(),
+        BTreeMap::from([(serial.clone(), route), (fc.clone(), fc_route)]),
+        HashMap::from([(id, "a:1".into()), (id + 1, "b:2".into())]),
+        None,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let both = listener.local_addr().unwrap().to_string();
+    let two_libraries = tokio::spawn(async move {
+        axum::serve(listener, metadata_router(ctx)).await.unwrap();
+    });
     assert_eq!(
-        send(&address, &format!("{api}/{fc}"), None, "DELETE", undo)
+        send(&both, api, None, "POST", enroll.clone()).await,
+        (200, row.clone())
+    );
+    let fc_ns_text = fc_ns.to_string();
+    assert_eq!(
+        send(&both, api, Some(&fc_ns_text), "POST", enroll.clone())
             .await
             .0,
-        200
+        409
     );
+    for (library, active, barcode) in [(&fc, fc_route, "FC01L8"), (&serial, route, "Q001L8")] {
+        let observation = json!({"library_serial":library,"owner":2,"round":active.initial_owner_epoch,
+            "observed_at":crate::ltfs::label::ltfs_time_now(), "num_of_slots":1,"num_of_ieslots":1,
+            "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
+            "volumes":[{"barcode":barcode,"address":1001,"element_type":2,"medium_type":1,"source_address":null,"home_slot":1}],
+            "drives":[{"serial":"SIMDRV0000","address":1,"barcode":null}]});
+        catalog
+            .record_active_library_inventory(
+                library,
+                active,
+                active.initial_owner_epoch,
+                &observation,
+            )
+            .await
+            .unwrap();
+    }
+    let (status, before) = request(&both, "/admin/tapes?limit=1", None).await;
+    assert_eq!(status, 200, "{before}");
+    let cursor = before["next"].as_str().unwrap();
+    let undo = json!({"version":1,"operation":Uuid::new_v4(),"library_serial":fc,"membership_revision":enroll["operation"]});
+    let (status, result) = send(
+        &both,
+        &format!("{api}/{fc}"),
+        Some(&fc_ns_text),
+        "DELETE",
+        undo,
+    )
+    .await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(send(&both, api, None, "POST", enroll).await, (200, row));
+    assert_eq!(
+        request(&both, &format!("/admin/tapes?after={cursor}"), None)
+            .await
+            .0,
+        400
+    );
+    let (status, after) = request(&both, "/admin/tapes", None).await;
+    assert_eq!(status, 200, "{after}");
+    assert_eq!(after["items"].as_array().unwrap().len(), 1);
+    assert_eq!(after["items"][0]["library_serial"], serial);
+    assert!(after["inventory_available"].get(&fc).is_none());
+    two_libraries.abort();
     let epoch = route.initial_owner_epoch;
     let first_pool = crate::managed_catalog::PoolRecord {
         id: Uuid::new_v4(),
@@ -261,6 +331,20 @@ async fn run_queries(cluster: &str) {
             .await
             .unwrap();
     }
+    let pools = format!("{prefix}/pools?scope=physical&limit=1");
+    let (code, page) = request(&address, &pools, scope).await;
+    assert_eq!(code, 200, "{page}");
+    assert_eq!(page["scope"], "physical");
+    let cursor = page["next"].as_str().unwrap();
+    let (code, next) = request(&address, &format!("{pools}&after={cursor}"), scope).await;
+    assert_eq!(code, 200, "{next}");
+    assert_ne!(next["items"][0]["id"], page["items"][0]["id"]);
+    assert_eq!(
+        request(&address, &format!("{prefix}/pools?after={cursor}"), scope)
+            .await
+            .0,
+        400
+    );
     stale["membership_revision"] = add["operation"].clone();
     assert_eq!(send(&address, &target, scope, "DELETE", stale).await.0, 409);
     // Synthetic records model future native assignments. The staging-only

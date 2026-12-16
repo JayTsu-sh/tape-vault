@@ -7,8 +7,7 @@ export interface LogicalLibraryResources {
   storage_slots: number[];
   /**
    * Shared I/E rule (AC13, AC16): logical libraries never allocate I/E slots.
-   * Kept optional for backward compatibility with backend responses; write
-   * payloads always serialize `ie_slots: []`.
+   * Creation uses an empty list. Preserve any legacy allocation on replacement.
    */
   ie_slots?: number[];
 }
@@ -296,7 +295,7 @@ export async function createLogicalLibrary(
 }
 
 /**
- * Shared I/E rule (AC13, AC16): always submit `ie_slots: []` on edit/replace.
+ * Preserve legacy I/E ownership until the catalog explicitly migrates it.
  */
 export function buildReplaceLogicalLibraryBody(payload: ReplaceLogicalLibraryPayload) {
   return {
@@ -308,7 +307,7 @@ export function buildReplaceLogicalLibraryBody(payload: ReplaceLogicalLibraryPay
       resources: {
         drives: [...payload.replacement.resources.drives],
         storage_slots: [...payload.replacement.resources.storage_slots],
-        ie_slots: [] as number[],
+        ie_slots: [...(payload.replacement.resources.ie_slots ?? [])],
       },
     },
   };

@@ -212,17 +212,25 @@ async fn change(ctx: Arc<Context>, target: Option<String>, request: Request) -> 
         return invalid("请求版本或目标带库不符");
     }
     let route = ctx.routes.get(&body.library_serial).copied();
-    if let Some(route) = route {
-        if let Err(e) = pools::namespace(&headers, route) {
-            return *e;
-        }
-    } else if headers.contains_key("x-tapers-catalog-namespace") {
-        return reply(StatusCode::CONFLICT, json!({"error":"namespace_changed"}));
-    }
+    // The receipt binds the original request, even if a pending FC device
+    // acquired a route after commit. The catalog checks live scope on first use.
+    let mut values = headers.get_all("x-tapers-catalog-namespace").iter();
+    let namespace = match (values.next(), values.next()) {
+        (None, None) => None,
+        (Some(value), None) => match value
+            .to_str()
+            .ok()
+            .and_then(|s| pools::canonical_id(s).ok())
+        {
+            Some(ns) => Some(ns),
+            None => return reply(StatusCode::CONFLICT, json!({"error":"namespace_changed"})),
+        },
+        _ => return reply(StatusCode::CONFLICT, json!({"error":"namespace_changed"})),
+    };
     let change = Change {
         operation: body.operation,
         library_serial: body.library_serial,
-        namespace: route.map(|r| r.route.namespace),
+        namespace,
         revision: body.membership_revision,
         managed: target.is_none(),
         name: body.name,
@@ -235,7 +243,7 @@ async fn change(ctx: Arc<Context>, target: Option<String>, request: Request) -> 
     {
         Ok(()) => reply(
             StatusCode::OK,
-            json!({"version":1,"operation":change.operation,"library_serial":change.library_serial,"managed":change.managed,"registration_pending":change.managed && route.is_none()}),
+            json!({"version":1,"operation":change.operation,"library_serial":change.library_serial,"managed":change.managed,"registration_pending":change.managed && change.namespace.is_none()}),
         ),
         Err(e) => match e.domain() {
             CatalogError::PoolBusy | CatalogError::LibraryHandoffBusy(_) => reply(

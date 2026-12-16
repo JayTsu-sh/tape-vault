@@ -383,7 +383,7 @@ export function LibraryReviewDrawer({
       if (signal.aborted) return;
       const [logical, pools, tasks] = await Promise.all([
         listLogicalLibraries(serial, ns, signal),
-        listPools(serial, ns, { limit: 100, signal }),
+        listPools(serial, ns, { scope: 'physical', limit: 100, signal }),
         listTasks(serial, ns, undefined, 100, signal),
       ]);
       if (signal.aborted) return;
