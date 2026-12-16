@@ -498,6 +498,7 @@ async fn legacy_drive_export_closes_only_without_a_command_intent() {
                 densities: 1,
                 write_densities: 1,
                 write_after_unix_ms: None,
+                recall_mount: None,
             },
         )
         .unwrap();

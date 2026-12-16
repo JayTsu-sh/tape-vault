@@ -311,11 +311,14 @@ pub(super) fn home_hold(reason: &str) -> bool {
 }
 
 impl MovePolicy {
-    fn home_hold(&self) -> Option<&'static str> {
-        self.rejection
-            .as_ref()
-            .map(|(reason, _)| *reason)
-            .filter(|reason| home_hold(reason))
+    fn unload_block(&self, phase: MovePhase) -> Option<(&'static str, &'static str)> {
+        let (reason, error) = self.rejection.as_ref()?;
+        match error.domain() {
+            CatalogError::Invalid(detail) if phase == MovePhase::Prepared || home_hold(reason) => {
+                Some((*reason, *detail))
+            }
+            _ => None,
+        }
     }
 
     fn require_command(self, ns: Uuid, request: &ManagementRequest) -> Result<()> {
@@ -734,6 +737,7 @@ impl MoveAuthority {
 }
 
 pub(crate) struct ChangerMove {
+    pub(crate) waiting_for_home: bool,
     pub(crate) request: ManagementRequest,
     pub(crate) drive_return: Option<shared_ie::DriveReturnBinding>,
     pub(crate) execution: Option<MoveExecution>,
@@ -836,6 +840,10 @@ impl ManagedCatalog {
             let execution = MoveExecution::parse(task["execution"].clone(), &request)?;
             let drive_return = shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
             return Ok(Some(ChangerMove {
+                // The issuing drive must reauthorize and nominate the original
+                // command again. A successor must first adopt the held intent.
+                waiting_for_home: task["owner_epoch"] == claim.round
+                    && execution.waiting_for_home(),
                 request,
                 drive_return,
                 execution: Some(execution),
@@ -864,6 +872,7 @@ impl ManagedCatalog {
         let shared_ie_addresses = shared_ie::configured_ie_at(&tr, serial).await?;
         let drive_return = shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
         Ok(Some(ChangerMove {
+            waiting_for_home: false,
             request,
             drive_return,
             execution: None,

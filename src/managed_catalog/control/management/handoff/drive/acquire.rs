@@ -490,6 +490,7 @@ impl ManagedCatalog {
                                             densities: densities.0,
                                             write_densities: densities.1,
                                             write_after_unix_ms: None,
+recall_mount: None,
                                         },
                                     )?;
                                 }

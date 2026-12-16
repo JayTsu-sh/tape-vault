@@ -96,10 +96,7 @@ async fn mounted_home_requires_matching_pool_even_for_the_same_volume() {
 #[tokio::test]
 #[ignore = "需要独立 FDB_TEST_CLUSTER 和 SimLibrary"]
 async fn recall_eviction_requires_original_home_through_admission() {
-    use crate::managed_catalog::{
-        RecallCandidate, RecallCandidateKind, RecallPhase, RecallRequest, control::*,
-        drive_ownership,
-    };
+    use crate::managed_catalog::{RecallCandidate, RecallCandidateKind, RecallPhase};
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
@@ -113,50 +110,9 @@ async fn recall_eviction_requires_original_home_through_admission() {
     catalog
         .pooled_drive_fixture(ns, &serial, None, pool, old, true)
         .await;
-    let tr = catalog.db.create_trx().unwrap();
-    let key = drive_ownership::owner_key(ns, &serial, drive);
-    let mut owner = drive_ownership::current(&tr, &key).await.unwrap().unwrap();
-    owner.densities = 1;
-    drive_ownership::store(&tr, &key, owner).unwrap();
-    let volume = Uuid::new_v4();
-    let target = "T002L8";
-    tr.set(
-        &namespace_assignment_key(ns, pool, &serial, target),
-        &encode_namespace_assignment(&serial, target),
-    );
-    tr.set(
-        &assignment_key(&serial, target),
-        &encode_assignment(ns, pool, Some(volume)),
-    );
-    tr.set(&barcode_key(&serial, target), volume.as_bytes());
-    tr.set(
-        &placement_key(volume),
-        &encode_placement(&VolumePlacement {
-            namespace: ns,
-            pool_id: pool,
-            volume_id: volume,
-            library_serial: serial.clone(),
-            barcode: target.into(),
-        }),
-    );
-    tr.commit().await.unwrap();
     let recall = catalog
-        .request_drive_recall(
-            &serial,
-            route,
-            &RecallRequest {
-                id: Uuid::new_v4(),
-                volume,
-                pool,
-                timeout: Duration::from_secs(120),
-                yield_after: None,
-                write: None,
-            },
-            &[drive],
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        .request_recall_fixture(&serial, route, pool, Uuid::new_v4())
+        .await;
     let select = async |home, map: &crate::changer::element::ElementAddressMap| {
         catalog
             .select_recall_plan(
@@ -179,6 +135,11 @@ async fn recall_eviction_requires_original_home_through_admission() {
             .await
             .unwrap()
     };
+    catalog.drive_policy_fixture(&serial, false, false).await;
+    assert!(
+        select(map.storage_start, &map).await.is_none(),
+        "离线卷不得自动让驱"
+    );
     catalog.drive_policy_fixture(&serial, true, true).await;
     assert!(select(map.storage_start, &map).await.is_none());
     catalog.drive_policy_fixture(&serial, true, false).await;
@@ -1853,6 +1814,62 @@ impl ManagedCatalog {
         }
         drive_ownership::store(&tr, &key, owner).unwrap();
         tr.commit().await.unwrap();
+    }
+
+    pub(crate) async fn request_recall_fixture(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        pool: Uuid,
+        volume: Uuid,
+    ) -> crate::managed_catalog::DriveRecall {
+        use crate::managed_catalog::{RecallRequest, control::*, drive_ownership};
+        let catalog = self;
+        let ns = route.route.namespace;
+        let drive = "SIMDRV0000";
+        let tr = catalog.db.create_trx().unwrap();
+        let key = drive_ownership::owner_key(ns, serial, drive);
+        let mut owner = drive_ownership::current(&tr, &key).await.unwrap().unwrap();
+        owner.densities = 1;
+        drive_ownership::store(&tr, &key, owner).unwrap();
+        let target = "T002L8";
+        tr.set(
+            &namespace_assignment_key(ns, pool, serial, target),
+            &encode_namespace_assignment(serial, target),
+        );
+        tr.set(
+            &assignment_key(serial, target),
+            &encode_assignment(ns, pool, Some(volume)),
+        );
+        tr.set(&barcode_key(serial, target), volume.as_bytes());
+        tr.set(
+            &placement_key(volume),
+            &encode_placement(&VolumePlacement {
+                namespace: ns,
+                pool_id: pool,
+                volume_id: volume,
+                library_serial: serial.to_owned(),
+                barcode: target.into(),
+            }),
+        );
+        tr.commit().await.unwrap();
+        catalog
+            .request_drive_recall(
+                serial,
+                route,
+                &RecallRequest {
+                    id: Uuid::new_v4(),
+                    volume,
+                    pool,
+                    timeout: Duration::from_secs(120),
+                    yield_after: None,
+                    write: None,
+                },
+                &[drive],
+            )
+            .await
+            .unwrap()
+            .unwrap()
     }
 
     pub(crate) async fn drive_policy_fixture(&self, serial: &str, online: bool, blacklisted: bool) {

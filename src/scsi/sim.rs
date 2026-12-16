@@ -462,8 +462,8 @@ impl SimLibrary {
     }
 
     #[cfg(all(test, feature = "fdb"))]
-    pub(crate) fn miss_second_drive_identity(&self) {
-        lock(&self.state).drive_identity_reads_until_miss.set(2);
+    pub(crate) fn miss_drive_identity_on(&self, read: u8) {
+        lock(&self.state).drive_identity_reads_until_miss.set(read);
     }
 
     #[cfg(all(test, feature = "fdb"))]

@@ -148,6 +148,9 @@ impl Worker {
         {
             return self.refuse_unload(active, request, command).await;
         }
+        if job.waiting_for_home {
+            return Ok(true);
+        }
         let awaiting_unload = job
             .execution
             .as_ref()

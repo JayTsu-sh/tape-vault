@@ -56,6 +56,7 @@ impl ManagedCatalog {
                 densities: 0,
                 write_densities: 0,
                 write_after_unix_ms: None,
+                recall_mount: None,
             },
         )
         .unwrap();
@@ -85,6 +86,12 @@ impl ManagedCatalog {
         } else {
             tr.clear(&native);
         }
+        tr.commit().await.unwrap();
+    }
+
+    pub(crate) async fn drive_identity_fault_fixture(&self, serial: &str, identity: Uuid) {
+        let tr = self.db.create_trx().unwrap();
+        write(&tr, &physical_key(serial, 0x01, b"T001L8"), &identity).unwrap();
         tr.commit().await.unwrap();
     }
 

@@ -175,6 +175,41 @@ impl Active {
 }
 
 #[cfg(test)]
+pub(super) async fn assert_home_wait_is_quiet(
+    control: &DeviceCatalog,
+    claim: DeviceClaim,
+    sim: &crate::scsi::sim::SimLibrary,
+) {
+    let permit = Arc::new(Permission::default());
+    assert!(permit.renew(
+        claim.round,
+        Phase::Serving,
+        Instant::now() + Duration::from_secs(30)
+    ));
+    let mut device = sim.changer_as(u32::from(claim.node));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    device.share_command_log(log.clone());
+    let mut active = Active::new(
+        claim,
+        None,
+        GuardedTransport::new(Box::new(device), permit.clone(), claim.round),
+    );
+    let worker = Worker {
+        control: control.clone(),
+        drives: vec!["SIMDRV0000".into()],
+        node: claim.node,
+        events: mpsc::channel().0,
+        writable: true,
+        shared_ie: None,
+    };
+    for _ in 0..3 {
+        active.moves = Default::default();
+        assert!(worker.poll_move(&mut active, &permit).await.unwrap());
+    }
+    assert!(log.lock().unwrap().is_empty(), "等待补证不应访问设备");
+}
+
+#[cfg(test)]
 pub(super) async fn interrupt_intake_fixture(
     control: &DeviceCatalog,
     claim: DeviceClaim,

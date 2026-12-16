@@ -292,7 +292,19 @@ async fn require_drive_policy_change(
             logical_libraries::require_business_scope_at(tr, ns, serial, request.logical_library())
                 .await?;
             if change["patch"]["online"] == false || change["patch"]["blacklisted"] == true {
-                require_policy_writer_idle(tr, ns, serial, id(change, "volume")?).await?;
+                use crate::managed_catalog::{RecallPhase, drive_ownership::recall};
+                let volume = id(change, "volume")?;
+                // Serialize disabling the victim with the gap between its
+                // UNLOAD and MOVE intents. Once Returning is committed, only
+                // reconciliation of that original MOVE remains for this tape.
+                if let Some(recall) = recall::pending(tr, ns, serial).await?
+                    && let RecallPhase::Unthreading { plan } | RecallPhase::Unthreaded { plan } =
+                        recall.phase
+                    && plan.eviction.is_some_and(|old| old.volume == volume)
+                {
+                    return Err(CatalogError::PoolBusy);
+                }
+                require_policy_writer_idle(tr, ns, serial, volume).await?;
             }
         }
         "drive" => {

@@ -193,6 +193,12 @@ pub(crate) struct WriteRecall {
     pub(crate) rotate_writer: bool,
 }
 
+enum RecallAdmission {
+    Advance,
+    Unload(Option<ActiveIndexIdentity>),
+    NotIssued,
+}
+
 pub(crate) struct RecallRequest {
     pub(crate) id: Uuid,
     pub(crate) volume: Uuid,
@@ -675,9 +681,18 @@ async fn require_plan(
     }
     if let Some(old) = &plan.eviction {
         use control::management::shared_ie::history::{HomeLocation, checked_home_address};
+        if state.recall_mount.is_some_and(|(address, identity)| {
+            address != plan.destination || old.media_identity != Some(identity)
+        }) {
+            return Err(CatalogError::OwnerFenced);
+        }
         let assignment = ManagedCatalog::verified_assignment(tr, serial, &old.barcode).await?;
+        // Policy controls admission, not evidence that a previous command
+        // completed. Never let a disabled victim strand the next cartridge.
+        let issuing = matches!(expected, Phase::Reading { .. })
+            || matches!(recall.phase, RecallPhase::Unthreaded { .. });
         if !assignment.as_ref().is_some_and(|a| {
-            !a.blacklisted
+            (!issuing || a.allows_io())
                 && a.namespace == ns
                 && a.pool_id == old.pool
                 && a.volume_id == Some(old.volume)
@@ -1298,8 +1313,16 @@ impl ManagedCatalog {
         original: &DriveRecall,
         next: &RecallPhase,
     ) -> Result<bool> {
-        self.advance_drive_recall_checked(serial, route, authority, original, next, None)
-            .await
+        self.advance_drive_recall_checked(
+            serial,
+            route,
+            authority,
+            original,
+            next,
+            RecallAdmission::Advance,
+        )
+        .await
+        .map(|saved| saved.is_some())
     }
 
     pub(crate) async fn start_recall_unthreading(
@@ -1310,9 +1333,43 @@ impl ManagedCatalog {
         original: &DriveRecall,
         next: &RecallPhase,
         index: Option<ActiveIndexIdentity>,
-    ) -> Result<bool> {
-        self.advance_drive_recall_checked(serial, route, authority, original, next, index)
-            .await
+    ) -> Result<Option<DriveRecall>> {
+        self.advance_drive_recall_checked(
+            serial,
+            route,
+            authority,
+            original,
+            next,
+            RecallAdmission::Unload(index),
+        )
+        .await
+    }
+
+    // Only the caller holding the exact admission receipt, before attempting
+    // the CDB, can return this drain to preflight. Never infer non-issue on recovery.
+    pub(crate) async fn restore_unsent_recall(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        authority: DeviceClaim,
+        intent: &DriveRecall,
+    ) -> Result<()> {
+        let RecallPhase::Unthreading { plan } = &intent.phase else {
+            return Err(CatalogError::OwnerFenced);
+        };
+        let next = RecallPhase::Offered { plan: plan.clone() };
+        self.advance_drive_recall_checked(
+            serial,
+            route,
+            authority,
+            intent,
+            &next,
+            RecallAdmission::NotIssued,
+        )
+        .await?;
+        // A different saved step also settles this withdrawal. In particular
+        // a retry after a lost response must never roll back a later admission.
+        Ok(())
     }
 
     async fn advance_drive_recall_checked(
@@ -1322,8 +1379,9 @@ impl ManagedCatalog {
         authority: DeviceClaim,
         original: &DriveRecall,
         next: &RecallPhase,
-        index: Option<ActiveIndexIdentity>,
-    ) -> Result<bool> {
+        admission: RecallAdmission,
+    ) -> Result<Option<DriveRecall>> {
+        let admission = &admission;
         let admitted_step = (!matches!(next, RecallPhase::Waiting)).then(Uuid::new_v4);
         self.db
             .run(|tr, _| async move {
@@ -1334,12 +1392,12 @@ impl ManagedCatalog {
                         if saved.as_ref() != Some(original) {
                             // Only the invocation that durably advanced the step can
                             // dispatch it, including when FDB retries a lost commit reply.
-                            return Ok(admitted_step.is_some()
-                                && saved.is_some_and(|r| {
-                                    r.id == original.id
-                                        && r.phase == *next
-                                        && r.admitted_step == admitted_step
-                                }));
+                            return Ok(saved.filter(|r| {
+                                admitted_step.is_some()
+                                    && r.id == original.id
+                                    && r.phase == *next
+                                    && r.admitted_step == admitted_step
+                            }));
                         }
                         let expected = next
                             .plan()
@@ -1370,16 +1428,24 @@ impl ManagedCatalog {
                             {
                                 Phase::Idle
                             }
+                            (RecallPhase::Unthreading { .. }, RecallPhase::Offered { .. })
+                                if is_original_plan
+                                    && on_drive
+                                    && matches!(admission, RecallAdmission::NotIssued) =>
+                            {
+                                drive_change = Some(reading()?);
+                                draining()?
+                            }
                             (RecallPhase::Offered { .. }, RecallPhase::Unthreading { .. })
                                 if is_original_plan && on_drive =>
                             {
                                 let old = eviction.ok_or(CatalogError::OwnerFenced)?;
                                 if old.writer_epoch.is_some() {
+                                    let RecallAdmission::Unload(Some(index)) = admission else {
+                                        return Err(CatalogError::Incomplete);
+                                    };
                                     volume_write_binding::require_settled_eviction(
-                                        &tr,
-                                        serial,
-                                        old.volume,
-                                        index.ok_or(CatalogError::Incomplete)?,
+                                        &tr, serial, old.volume, *index,
                                     )
                                     .await?;
                                 }
@@ -1438,8 +1504,14 @@ impl ManagedCatalog {
                             ) if is_original_plan && changer == saved && on_drive => Phase::Idle,
                             _ => return Err(CatalogError::OwnerFenced),
                         };
-                        let record =
+                        let mut record =
                             require_plan(&tr, ns, serial, original, expected, phase).await?;
+                        if matches!(next, RecallPhase::Offered { .. })
+                            && let Some(id) = eviction.and_then(|e| e.media_identity)
+                        {
+                            record.recall_mount = Some((expected.destination, id));
+                            drive_change = Some(reading()?);
+                        }
                         if let Some(phase) = drive_change {
                             if phase == Phase::Idle
                                 && let Some(old) = eviction.filter(|old| old.writer_epoch.is_some())
@@ -1467,7 +1539,7 @@ impl ManagedCatalog {
                             );
                         }
                         write(&tr, &recall_key(ns, serial), &updated)?;
-                        Ok(true)
+                        Ok(Some(updated))
                     }
                     .await,
                 )

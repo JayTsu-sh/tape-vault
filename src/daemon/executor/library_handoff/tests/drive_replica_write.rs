@@ -35,6 +35,9 @@ impl ScsiTransport for Observed {
     fn identity(&self) -> &str {
         self.inner.identity()
     }
+    fn element_media_identity(&self, address: u16) -> Option<Uuid> {
+        self.inner.element_media_identity(address)
+    }
     fn execute_no_data(&self, cdb: &[u8], ms: u32) -> Result<ScsiResult> {
         self.inner.execute_no_data(cdb, ms)
     }

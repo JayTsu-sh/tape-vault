@@ -487,7 +487,7 @@ async fn gateway_scenario(robot_only: bool, identity_conflict: Option<bool>) {
                     station.change_cartridge_identity("T001L8", Uuid::new_v4());
                 }
                 if mode==DENY_RECHECK && execution["phase"]=="unloading" && execution["unload"]["settled"]==false {
-                    station.miss_second_drive_identity();
+                    station.miss_drive_identity_on(2);
                 }
                 if (matches!(mode,DENY_UNLOAD|DENY_RECHECK) && execution["phase"]=="unloading" && execution["unload"]["settled"]==false)
                     || (mode==DENY_BEFORE_MOVE && execution["unload"]["settled"]==true)

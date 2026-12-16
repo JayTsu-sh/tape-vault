@@ -107,6 +107,10 @@ pub(super) struct Record {
     pub(super) write_densities: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) write_after_unix_ms: Option<u64>,
+    // Keep the original physical cartridge across offer cancellation and
+    // fencing. An admitted drain has its own immutable recovery plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) recall_mount: Option<(u16, Uuid)>,
 }
 
 fn zero_densities(value: &u16) -> bool {
@@ -146,7 +150,10 @@ pub(super) async fn current(tr: &Transaction, key: &[u8]) -> Result<Option<Recor
         .transpose()
 }
 
-pub(super) fn store(tr: &Transaction, key: &[u8], record: Record) -> Result<()> {
+pub(super) fn store(tr: &Transaction, key: &[u8], mut record: Record) -> Result<()> {
+    if matches!(record.phase, Phase::Idle | Phase::Draining { .. }) {
+        record.recall_mount = None;
+    }
     let bytes = serde_json::to_vec(&record)
         .map_err(|_| CatalogError::Invalid("驱动器 owner 记录无法编码"))?;
     tr.set(key, &bytes);
@@ -310,19 +317,15 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         drive: &str,
         claim: DeviceClaim,
-    ) -> Result<()> {
+    ) -> Result<Option<(u16, Uuid)>> {
         let tr = self.db.create_trx()?;
         let ns = fencing_namespace(&tr, serial, route, drive).await?;
         require_read_role(&tr, ns, drive).await?;
-        if !current(&tr, &owner_key(ns, serial, drive))
+        let record = current(&tr, &owner_key(ns, serial, drive))
             .await?
-            .is_some_and(|record| {
-                record.claim == claim && matches!(record.phase, Phase::Fencing { .. })
-            })
-        {
-            return Err(CatalogError::OwnerFenced);
-        }
-        Ok(())
+            .filter(|record| record.claim == claim && matches!(record.phase, Phase::Fencing { .. }))
+            .ok_or(CatalogError::OwnerFenced)?;
+        Ok(record.recall_mount)
     }
 
     pub(crate) async fn begin_drive_read_fence(
@@ -400,6 +403,7 @@ impl ManagedCatalog {
                                 densities: 0,
                                 write_densities: 0,
                                 write_after_unix_ms: None,
+                                recall_mount: previous.and_then(|r| r.recall_mount),
                             },
                         )?;
                         Ok(prior)

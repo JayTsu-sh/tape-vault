@@ -14,15 +14,31 @@ pub(crate) enum UnloadAdmission {
     AcknowledgePreflightExit,
 }
 
+impl MoveExecution {
+    pub(super) fn waiting_for_home(&self) -> bool {
+        self.error.as_deref().is_some_and(home_hold)
+            && self.unload_check.is_none()
+            && self.unissued_unload_command().is_some()
+    }
+
+    // A nominated preflight must exit before its refusal can release the gate.
+    // Once drained, discard only the grant, never the unsent command itself.
+    fn block_unload(&mut self, reason: &'static str, detail: &str) {
+        if self.phase == MovePhase::Prepared {
+            self.stop_preflight(Some(detail));
+        } else {
+            self.unload_check = None;
+        }
+        self.error = Some(reason.into());
+    }
+}
+
 impl UnloadAdmission {
     fn matches_unissued(self, execution: &MoveExecution, command: Uuid) -> bool {
         match (execution.phase, self) {
-            (MovePhase::Prepared, Self::Nominate) => execution
-                .unload_check_command()
-                .is_none_or(|id| id == command),
-            (MovePhase::Prepared, Self::Checked(_)) => {
-                execution.unload_check_command() == Some(command)
-            }
+            // A retry can propose a fresh UUID after local authorization
+            // failed. A policy refusal stops the original FDB nomination.
+            (MovePhase::Prepared, Self::Nominate | Self::Checked(_)) => true,
             (MovePhase::Unloading, Self::RequestDispatch | Self::Dispatch) => {
                 execution.unissued_unload_command() == Some(command)
             }
@@ -314,13 +330,29 @@ impl ManagedCatalog {
         let drive_return = shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
         // While the same worker still owns the unsent command, poll only the
         // persisted prerequisites. A successor must still reconcile the intent.
-        let waiting_for_home = execution.error.as_deref().is_some_and(home_hold)
-            && execution.unload_check.is_none()
-            && execution.unissued_unload_command().is_some()
-            && move_policy_at(&tr, serial, &request, Some(&execution.plan))
+        let waiting_for_home = if execution.waiting_for_home() {
+            // A concurrent identity dispute must not mask a missing home.
+            let plan = &execution.plan;
+            let assignment = Self::verified_assignment(&tr, serial, &plan.barcode).await?;
+            use shared_ie::history::HomeLocation;
+            let address = plan.destination.address;
+            let location = if drive_return.is_some() {
+                HomeLocation::Drive {
+                    map: &plan.map,
+                    expected: Some(address),
+                }
+            } else {
+                HomeLocation::DriveSource {
+                    map: &plan.map,
+                    address,
+                }
+            };
+            drive_home_rejection(&tr, serial, &request, plan, assignment.as_ref(), location)
                 .await?
-                .home_hold()
-                .is_some();
+                .is_some()
+        } else {
+            false
+        };
         let version = tr.get_read_version().await?;
         Ok(Some(DriveUnloadWork {
             request,
@@ -398,9 +430,9 @@ impl ManagedCatalog {
                         }
                         let policy =
                             move_policy_at(&tr, serial, &request, Some(&execution.plan)).await?;
-                        if let Some(reason) = policy.home_hold() {
-                            // Revoke only an unconsumed grant. Never replace a
-                            // refusal, a stop or another command's nomination.
+                        if let Some((reason, detail)) = policy.unload_block(execution.phase) {
+                            // A refusal never replaces the original nomination or
+                            // an existing stop. Dispatch still requires its exact UUID.
                             if !execution.stopping_preflight()
                                 && !execution.unload_refused()
                                 && admission.matches_unissued(&execution, command)
@@ -410,10 +442,7 @@ impl ManagedCatalog {
                                     .await?
                                     .filter(|record| record.claim == claim)
                                     .ok_or(CatalogError::OwnerFenced)?;
-                                execution.unload_check = execution
-                                    .unload_check_command()
-                                    .map(plan::UnloadCheck::pending);
-                                execution.error = Some(reason.into());
+                                execution.block_unload(reason, detail);
                                 save(&tr, &request, &mut task, &execution).await?;
                             }
                             return Ok(false);
@@ -901,13 +930,19 @@ impl ManagedCatalog {
                         {
                             return Ok(false);
                         }
-                        let reason = if reason.is_none() && observed_command.is_some() {
-                            move_policy_at(&tr, serial, request, Some(&execution.plan))
-                                .await?
-                                .home_hold()
-                        } else {
-                            reason
-                        };
+                        if reason.is_none()
+                            && let Some((phase, command)) = observed_command
+                            && phase == execution.phase
+                            && execution.unload_check_command() == Some(command)
+                            && let Some((reason, detail)) =
+                                move_policy_at(&tr, serial, request, Some(&execution.plan))
+                                    .await?
+                                    .unload_block(phase)
+                        {
+                            execution.block_unload(reason, detail);
+                            save(&tr, request, &mut task, &execution).await?;
+                            return Ok(true);
+                        }
                         if let Some(check) = &mut execution.unload_check {
                             check.verified_by = (reason.is_none()
                                 && Some((execution.phase, check.command)) == observed_command
