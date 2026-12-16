@@ -53,9 +53,15 @@ On the real TS4300 we see: Transport `0x0000×1`, Drives `0x0001×2`, I/E `0x006
 
 `scsi/transport.rs` defines `ScsiTransport` (execute_no_data / execute_read / execute_write / identity). `ScsiDevice` implements it over `SG_IO`; `scsi/sim.rs` implements it as an in-memory library (`SimLibrary::changer()` / `SimLibrary::drive(i)`) that parses the same CDB bytes. `TapeDrive`, `MediumChanger`, `Mam`, `LtfsVolume`, `mkltfs`, `standard_inquiry` and `sync_from_device` all take `&dyn ScsiTransport`, so `&ScsiDevice` call sites coerce without change. Status classification is shared via `device::finish_command`, so filemark detection is `Ok(transferred = 0)` and BLANK CHECK is `ScsiCommand { sense_key: 0x08 }` on both. The simulator models records/filemarks per partition, buffered-vs-flushed objects (`SimLibrary::power_cut()` drops unflushed), and per-opcode fault injection (`Fault { opcode, action, after, remaining }`). Integration tests in `tests/` run the full LTFS path on it; a simulator pass never substitutes for hardware verification.
 
-### Sense flags and UNIT ATTENTION (learned on Holo-VTL)
+### Sense flags and UNIT ATTENTION
 
-`SenseInfo` parses the fixed-format SSC flags (`filemark`, `eom`, `ili`) and the INFORMATION field (only when VALID). `TapeDrive::read_block` decides by those, not by the sg residual: FILEMARK → 0 bytes; ILI with positive INFORMATION → `requested − information`. An unpatched Holo-VTL reports a filemark with only the FM bit and no residual, so relying on `transferred == 0` reads a filemark as a full buffer. `transport::retry_unit_attention` retries a bounded number of UNIT ATTENTIONs and is applied **only to position-independent commands** (TUR, REWIND, LOCATE, READ POSITION, LOAD/UNLOAD, MODE SELECT, FORMAT, MAM, all changer commands). READ/WRITE/WRITE FILEMARKS/SPACE/ERASE must never auto-retry: a UA 0x29 means position may be lost, so they surface the error and commit freezing plus recovery take over. `SimQuirks::holo_vtl()` reproduces the unpatched Holo behaviour (filemark without residual, ILLEGAL REQUEST for SPACE at BOP/EOD) and the simulator queues UAs after FORMAT (2A/01) and after a medium is moved into a drive (28/00).
+SenseInfo 解析 SSC 固定格式的 filemark、EOM、ILI 与有效 INFORMATION 字段。历史 Holo-VTL 曾在 filemark 时仅返回 FM 位而无残差；不能仅以 transferred == 0 或 sg residual 判断 EOF。短读、残差、块模式与内容长度须按当前 [TapeDrive](../../src/tape/commands.rs) 及上层校验协议解释，不得将不完整正文当作成功。
+
+[传输层](../../src/scsi/transport.rs) 的 retry_unit_attention 提供有界 UA 重试，并排除 2A/03–05 等预留失权信号；其存在不表示所有调用者或设备动作均可重试。只读状态查询在现行执行权、位置有效性及错误分类允许时可重试；直连工具依其独占设备协议处理。READ/WRITE/WRITE FILEMARKS/SPACE/ERASE 等位置相关或有副作用的命令不得通过通用 UA 重试掩盖位置丢失或未知结果。
+
+FDB 受管的 MOVE、LOAD/UNLOAD、FORMAT、MODE SELECT、MAM 写及其他有状态动作必须遵循各自已批准的持久意图、原子准入、命令检查点和取证协议；即使与正文位置无关也不能据此推导可重发。受管机械手采用 move_medium_once 等与原检查点对应的接口；不得替换为自动重试包装。出现未知结果先核验原后置条件，只有现行协议明确允许且已取得所需未执行/结清证明时才能继续原尝试。失权按下节围栏及原任务恢复合同停止新命令，不以重试重获权力。参见 [介质管理安全](../management-model.md#介质安全边界)、[异步搬带](../fdb-tape-move.md) 和 [一致性合同](../design/consistency.md)。
+
+历史 Holo 的 FORMAT 后 2A/01、介质装入后 28/00、SPACE 在 BOP/EOD 的 ILLEGAL REQUEST 等现象只作模拟器和故障分类证据，不是所有设备的行为保证。
 
 ### Volume recovery on mount (D02; low-level historical evidence, not normal managed GET)
 
@@ -86,9 +92,13 @@ The reference implementation (same build number as the EE cluster's LE) rejected
 
 实现参见 [reservation.rs](../../src/scsi/reservation.rs) 与 [逐设备模块入口](module-layout.md)。历史 LIO 两 initiator、Holo 和 Sim 结果只证明当时覆盖的场景，不替代现役逐驱动器真实带库验收；实际设备和接管结果以相应实测证据为准。
 
-### Closing the tail after a takeover
+### Closing the tail — standalone recovery and managed recovery boundaries
 
-A takeover in the middle of a write leaves the data partition with a T1 (unindexed data) or T2 (truncated index) tail, which mounts read-only. `LtfsVolume::close_tail(TailPolicy)` makes the volume consistent and writable again by **appending** an index construct at EOD that points back at the last valid DP index; it is a commit with no new files, so the IP and both VCIs are rewritten as usual. Nothing is overwritten or truncated. It refuses unless exclusivity is proven (a reservation guard key is set and `verify_holder` passes) and refuses every other restriction: T3/T4 tails, broken chain, partition conflict, view taken from the IP, unknown index elements, locked volume, file data on the IP, or a LOCATE/READ POSITION mismatch at EOD. `TailPolicy::Discard` (default) leaves the blocks unreferenced and records the range in the root xattr `tapers.abandonedBlocks`; `TailPolicy::Salvage` reads up to the first filemark and registers the bytes as a read-only file under `_ltfs_lostandfound/`. `ltfs-takeover --node N --round R [--salvage] [--report-only]` runs fence → mount → close when needed. IBM LTFS 2.4.8.3 `ltfsck` accepts the result. `tests/sim_close_tail.rs` covers it.
+历史直连 LTFS 恢复将 T1（未索引正文）和 T2（截断索引）尾部视作只读限制。底层 close_tail 的 Discard 是追加空收尾索引并记录放弃范围，不截断或覆盖已经确认的正文；Salvage 是独立的直连打捞行为。旧 IBM LTFS 2.4.8.3 互操作与 Sim 结果证明当时的底层行为，不授予现役设备操作许可。直连恢复仅适用于经授权、已安全交还且没有受管未结清任务的独占介质，不得以直连 takeover、普通 fence 或手工修尾代替受管恢复。
+
+FDB 受管卷在任何修尾前必须按原身份核对活动路由、设备执行权、实际卷/索引/前驱链、原尝试、占用及策略，并识别未结清的任务类型。普通文件批次、单节点修改、多卷 rename、回收及索引维护分别遵循 [FDB 上传与节点/rename 恢复](../foundationdb.md#上传)、[原生回收](../native-reclaim.md) 和 [介质索引维护](../design/media-and-index.md) 的现行合同；通用索引观察或修尾不能绕过节点卷占用。已发生的原 S4 先按原证据接纳，不重写；仅 T1/T2 分类、空尾或 PR 持有不能证明原尝试未发生，也不足以授权 Discard。未知较高构造、损坏或证据不足时保留原恢复占用并报告，不自动 Salvage，不修复猜测的来源。
+
+修尾本身是物理副作用。只在对应原任务的明确授权、持久检查点和现行守护下执行；采用该任务专用的未发生/关闭或提交证明，按原协议原子推进 FDB 卷头、历史和必要回执，再结清精确自有占用。其他卷的原成功结果不得因此撤销。
 
 ### ltfsd runtime
 
