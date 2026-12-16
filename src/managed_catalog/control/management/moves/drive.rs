@@ -195,7 +195,7 @@ pub(in crate::managed_catalog::control::management) async fn require_prepare_at(
     }
     let record = current(tr, &owner_key(ns, serial, drive))
         .await?
-        .filter(|record| record.phase == loaded_phase(volume))
+        .filter(|record| !record.identity_wait && record.phase == loaded_phase(volume))
         .ok_or(CatalogError::PoolBusy)?;
     if let Some(binding) = binding {
         let mount =

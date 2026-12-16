@@ -207,6 +207,7 @@ impl Worker {
                             avoid_node: None,
                             resume: Some((self.drive.clone(), self.node)),
                             member: Some(request.operation_id),
+                            upload: None,
                             node_epoch: None,
                             rotate_writer: false,
                         }),

@@ -323,6 +323,7 @@ pub(in crate::managed_catalog) async fn require_at(
     let key = owner_key(ns, serial, &owner.drive);
     if !current(tr, &key).await?.is_some_and(|r| {
         r.claim == owner.claim
+            && !r.identity_wait
             && r.phase
                 == Phase::Reading {
                     volume: owner.volume,
@@ -519,6 +520,8 @@ impl ManagedCatalog {
                         if !matches!(record.phase, Phase::Fencing { .. }) {
                             return Err(CatalogError::OwnerFenced);
                         }
+                        // Publish Reading and retire the original refusal atomically.
+                        Self::clear_rejection_at(&tr, ns, serial, owner, record).await?;
                         store(
                             &tr,
                             &key,

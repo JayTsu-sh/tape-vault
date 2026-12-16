@@ -598,32 +598,39 @@ impl Worker {
             claim: active.claim,
             volume: label.volume_uuid,
         };
-        checked.verify_proof()?;
-        control
-            .catalog
-            .confirm_drive_read_owner(
-                &control.serial,
-                control.route,
-                &owner,
-                mask.unwrap_or_default(),
-            )
-            .await
-            .map_err(catalog)?;
-        verify_identity(&active.device, recall_mount)?;
-        if recall_mount.is_some() {
-            // The old recall reserves this drive against a new writer.
-            // Settle a proven refusal before rebinding the recovered writer.
-            reservation::verify_holder_without_ua_retry(
-                &active.device,
-                active.claim.reservation(),
-            )?;
-            control
-                .catalog
-                .settle_recall_rejection(&control.serial, control.route, &owner)
-                .await
-                .map_err(catalog)?;
+        // The changer must have sampled this drive claim. Its previous
+        // confirmation is withdrawn while a new inventory is in progress.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut delay = Duration::from_millis(100);
+        loop {
+            checked.verify_proof()?;
             verify_identity(&active.device, recall_mount)?;
+            match control
+                .catalog
+                .confirm_drive_read_owner(
+                    &control.serial,
+                    control.route,
+                    &owner,
+                    mask.as_ref().copied().unwrap_or_default(),
+                )
+                .await
+            {
+                Err(error)
+                    if matches!(
+                        error.domain(),
+                        crate::managed_catalog::CatalogError::PoolBusy
+                    ) && Instant::now() < deadline
+                        && permission.allows(active.claim.round, Phase::Execution) =>
+                {
+                    let jitter =
+                        Duration::from_millis(u64::from(uuid::Uuid::new_v4().as_bytes()[0]));
+                    tokio::time::sleep(delay + jitter).await;
+                    delay = (delay * 2).min(Duration::from_secs(1));
+                }
+                result => break result.map_err(catalog)?,
+            }
         }
+        verify_identity(&active.device, recall_mount)?;
         self.recover_writer(active, permission, &owner, recall_mount)
             .await?;
         let checked = super::executor::operation_guard::Guard::new(&active.device, || {

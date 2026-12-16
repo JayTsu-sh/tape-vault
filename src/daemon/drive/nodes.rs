@@ -304,6 +304,7 @@ impl Worker {
                                 avoid_node: None,
                                 resume: None,
                                 member: None,
+                                upload: None,
                                 node_epoch: Some(task.request_epoch),
                                 rotate_writer: true,
                             }),

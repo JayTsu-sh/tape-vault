@@ -550,6 +550,18 @@ impl ManagedCatalog {
         control::logical_libraries::require_pool_inventory_ready_at(&tr, ns, serial, pool.id)
             .await?;
         require_append_pool(&tr, ns, pool.id, member, None, true).await?;
+        // A paused owner is hidden from business lookups, but the medium
+        // is still physically loaded. Filter it in the candidate page snapshot.
+        let mut excluded = std::collections::BTreeSet::new();
+        for drive in control::management::handoff::drive::devices_at(&tr, ns, serial).await? {
+            if drive != serial
+                && let Some(record) = current(&tr, &owner_key(ns, serial, &drive)).await?
+                && let Phase::Reading { volume } | Phase::Draining { volume } = record.phase
+                && (member.is_none() || record.identity_wait)
+            {
+                excluded.insert(volume);
+            }
+        }
         let prefix = control::pool_assignment_prefix(ns, pool.id);
         if after.is_some_and(|after| !after.starts_with(&prefix)) {
             return Err(CatalogError::Invalid("写卷分页不属于原池"));
@@ -567,7 +579,8 @@ impl ManagedCatalog {
             else {
                 continue;
             };
-            if writer_at(&tr, ns, volume).await?.is_none()
+            if !excluded.contains(&volume)
+                && writer_at(&tr, ns, volume).await?.is_none()
                 && appendable_at(&tr, ns, serial, volume, pool)
                     .await?
                     .is_some()
