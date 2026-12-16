@@ -356,6 +356,7 @@ pub(super) async fn admit_at(
         confirm_format,
     } = selection;
     let serial = pool.library_serial.as_str();
+    membership::require_managed(tr, serial).await?;
     management::moves::require_readable_at(tr, ns, serial).await?;
     management::require_selected_tapes_idle(tr, ns, serial, tapes).await?;
     let (observed_at, mut rows) = if tapes.is_empty() {

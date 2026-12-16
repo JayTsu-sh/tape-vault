@@ -43,6 +43,7 @@ use copy_records::{
 mod control;
 pub(crate) use control::ChangerRescanSample;
 pub use control::management::handoff::{LibraryHandoff, LibraryHandoffPhase};
+pub(crate) use control::membership;
 pub use control::notifications::tape_inventory_state;
 pub(crate) use control::reclaim::{
     DestinationHistoryContext, DriveReclaimWork, OriginalAttemptObservation,

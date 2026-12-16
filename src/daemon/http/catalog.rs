@@ -38,6 +38,8 @@ mod handoff;
 mod inventory;
 mod lifecycle;
 mod management;
+mod membership;
+pub use membership::start_fc_observer;
 mod nodes;
 mod objects;
 mod prepare;
@@ -286,7 +288,14 @@ fn metadata_router(ctx: Arc<Context>) -> Router {
             "/admin/replicated-pools/{id}/resolve",
             axum::routing::post(replicated_pools::resolve),
         )
-        .route("/admin/libraries", get(queries::libraries))
+        .route(
+            "/admin/libraries",
+            get(queries::libraries).post(membership::add),
+        )
+        .route(
+            "/admin/libraries/{serial}",
+            axum::routing::delete(membership::remove),
+        )
         .route("/libraries/{serial}/admin/library", get(queries::library))
         .route("/libraries/{serial}/admin/drives", get(queries::drives))
         .route(
@@ -466,6 +475,10 @@ fn metadata_router(ctx: Arc<Context>) -> Router {
             axum::routing::post(management::admit),
         )
         .route("/libraries/{serial}/admin/policy", get(management::policy))
+        .route_layer(axum::middleware::from_fn_with_state(
+            ctx.clone(),
+            membership::guard,
+        ))
         .with_state(ctx)
 }
 

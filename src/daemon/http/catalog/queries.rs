@@ -114,28 +114,19 @@ pub(super) async fn libraries(State(ctx): State<Arc<Context>>, request: Request)
         Ok(v) => v,
         Err(e) => return *e,
     };
-    if let Err(e) = known_query(&request, &["library"]) {
+    if let Err(e) = known_query(&request, &["library", "scope"]) {
         return *e;
     }
     let filter = match query_value(&request, "library") {
         Ok(v) => v,
         Err(e) => return invalid(e),
     };
-    if filter.is_some_and(|v| !ctx.routes.contains_key(v)) {
-        return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
-    }
-    let mut items = Vec::new();
-    for (serial, route) in ctx
-        .routes
-        .iter()
-        .filter(|(s, _)| filter.is_none_or(|f| f == s.as_str()))
-    {
-        match library_view(&ctx, serial, *route, false).await {
-            Ok(v) => items.push(v),
-            Err(e) => return pools::failure(e),
-        }
-    }
-    reply(StatusCode::OK, json!({"version":1,"items":items}))
+    let available = match query_value(&request, "scope") {
+        Ok(None | Some("managed")) => false,
+        Ok(Some("available")) if filter.is_none() => true,
+        _ => return invalid("带库查询范围无效"),
+    };
+    membership::list(&ctx, filter, available).await
 }
 pub(super) async fn library(
     State(ctx): State<Arc<Context>>,
@@ -147,10 +138,13 @@ pub(super) async fn library(
         Err(e) => return *e,
     };
     match library_view(&ctx, &serial, route, true).await {
-        Ok(v) => reply(
-            StatusCode::OK,
-            json!({"version":1,"library_serial":serial,"namespace":route.route.namespace.to_string(),"library":v}),
-        ),
+        Ok(mut v) => {
+            membership::decorate(&mut v, request.extensions().get());
+            reply(
+                StatusCode::OK,
+                json!({"version":1,"library_serial":serial,"namespace":route.route.namespace.to_string(),"library":v}),
+            )
+        }
         Err(e) => pools::failure(e),
     }
 }

@@ -18,6 +18,7 @@ pub(crate) use logical_libraries::{
 };
 
 mod management_queries;
+pub(crate) mod membership;
 
 pub(super) mod notifications;
 pub use notifications::{NotifyConnectionAction, NotifyFilter};

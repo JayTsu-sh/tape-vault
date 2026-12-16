@@ -5,6 +5,16 @@ use hyper_util::rt::TokioIo;
 use uuid::Uuid;
 
 async fn request(address: &str, path: &str, ns: Option<&str>) -> (u16, Value) {
+    send(address, path, ns, "GET", Value::Null).await
+}
+
+async fn send(
+    address: &str,
+    path: &str,
+    ns: Option<&str>,
+    method: &str,
+    body: Value,
+) -> (u16, Value) {
     let socket = tokio::net::TcpStream::connect(address).await.unwrap();
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
         .await
@@ -12,14 +22,21 @@ async fn request(address: &str, path: &str, ns: Option<&str>) -> (u16, Value) {
     let connection = tokio::spawn(async move {
         let _ = connection.await;
     });
-    let mut request = hyper::Request::builder().uri(path).header("host", address);
+    let mut request = hyper::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", address);
     if let Some(ns) = ns {
         request = request.header("x-tapers-catalog-namespace", ns);
     }
     let response = sender
         .send_request(
             request
-                .body(http_body_util::Empty::<bytes::Bytes>::new())
+                .body(Body::from(if body.is_null() {
+                    String::new()
+                } else {
+                    body.to_string()
+                }))
                 .unwrap(),
         )
         .await
@@ -112,15 +129,13 @@ async fn run_queries(cluster: &str) {
     let proof =
         crate::managed_catalog::verify_native_barriers(&serial, challenge, &replies).unwrap();
     let route = catalog.initialize_native_library(ns, &proof).await.unwrap();
-    let ctx = Arc::new(Context {
-        catalog: catalog.clone(),
-        routes: BTreeMap::from([(serial.clone(), route)]),
-        owner: None,
-        upload_budget: None,
-        notify_streams: Arc::new(Semaphore::new(1)),
-        notify_requests: Arc::new(Semaphore::new(1)),
-        admin_requests: Arc::new(Semaphore::new(32)),
-    });
+    let id = ns.as_u64_pair().0;
+    let ctx = owner_context(
+        catalog.clone(),
+        BTreeMap::from([(serial.clone(), route)]),
+        HashMap::from([(id, "a:1".into()), (id + 1, "b:2".into())]),
+        None,
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let server = tokio::spawn(async move {
@@ -147,6 +162,84 @@ async fn run_queries(cluster: &str) {
     let (code, value) = request(&address, &format!("{prefix}/tapes"), Some(&ns.to_string())).await;
     assert_eq!(code, 200);
     assert_eq!(value["items"], json!([]));
+    let api = "/admin/libraries";
+    let candidate = "/admin/libraries?scope=available";
+    let target = format!("{api}/{serial}");
+    let ns_text = ns.to_string();
+    let scope = Some(ns_text.as_str());
+    let remove = json!({"version":1,"operation":Uuid::new_v4(),"library_serial":serial,"membership_revision":Uuid::nil()});
+    assert_eq!(
+        send(&address, &target, None, "DELETE", remove.clone())
+            .await
+            .0,
+        409
+    );
+    for _ in 0..2 {
+        let (status, row) = send(&address, &target, scope, "DELETE", remove.clone()).await;
+        assert_eq!(status, 200, "{row}");
+    }
+    assert_eq!(
+        request(&address, &format!("{prefix}/context"), None)
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        request(&address, candidate, None).await.1["items"][0]["library_serial"],
+        serial
+    );
+    let add = json!({"version":1,"operation":Uuid::new_v4(),"library_serial":serial,"membership_revision":remove["operation"],"name":"主库"});
+    let (status, row) = send(&address, api, scope, "POST", add.clone()).await;
+    assert_eq!(status, 200, "{row}");
+    assert_eq!(
+        request(&address, api, None).await.1["items"][0]["name"],
+        "主库"
+    );
+    assert_eq!(
+        request(&address, &format!("{prefix}/library"), scope)
+            .await
+            .1["library"]["name"],
+        "主库"
+    );
+    assert_eq!(
+        request(&address, "/admin/libraries?scope=unknown", None)
+            .await
+            .0,
+        400
+    );
+    let mut changed = add.clone();
+    changed["name"] = json!("其他带库");
+    assert_eq!(send(&address, api, scope, "POST", changed).await.0, 409);
+    let mut stale = remove.clone();
+    stale["operation"] = json!(Uuid::new_v4());
+    assert_eq!(
+        send(&address, &target, scope, "DELETE", stale.clone())
+            .await
+            .0,
+        409
+    );
+    let fc = format!("FC-{ns}");
+    for node in [id, id + 1] {
+        let devices=serde_json::from_value(json!({fc.clone():{"scsi_vendor_id":"IBM","model":"TS4300","ports":[format!("0x{node:016x}")]}})).unwrap();
+        catalog.report_fc(node, &devices).await.unwrap();
+    }
+    let (_, page) = request(&address, candidate, None).await;
+    let device = &page["items"][0]["device"];
+    assert_eq!(device["ports"].as_array().unwrap().len(), 2);
+    let enroll = json!({"version":1,"operation":Uuid::new_v4(),"library_serial":fc,"membership_revision":Uuid::nil(),"device":device});
+    let mut wrong = enroll.clone();
+    wrong["device"]["ports"] = json!([]);
+    assert_eq!(send(&address, api, None, "POST", wrong).await.0, 409);
+    let (status, row) = send(&address, api, None, "POST", enroll.clone()).await;
+    assert_eq!(status, 200, "{row}");
+    assert_eq!(row["registration_pending"], true);
+    let undo = json!({"version":1,"operation":Uuid::new_v4(),"library_serial":fc,"membership_revision":enroll["operation"]});
+    assert_eq!(
+        send(&address, &format!("{api}/{fc}"), None, "DELETE", undo)
+            .await
+            .0,
+        200
+    );
     let epoch = route.initial_owner_epoch;
     let first_pool = crate::managed_catalog::PoolRecord {
         id: Uuid::new_v4(),
@@ -168,6 +261,8 @@ async fn run_queries(cluster: &str) {
             .await
             .unwrap();
     }
+    stale["membership_revision"] = add["operation"].clone();
+    assert_eq!(send(&address, &target, scope, "DELETE", stale).await.0, 409);
     // Synthetic records model future native assignments. The staging-only
     // assign API must continue rejecting Active namespaces; do not relax it.
     let db = foundationdb::Database::new(Some(cluster)).unwrap();

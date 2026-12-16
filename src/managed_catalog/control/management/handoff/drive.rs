@@ -209,6 +209,7 @@ impl ManagedCatalog {
                                 Err(CatalogError::Invalid("操作 ID 已用于加载"))
                             };
                         }
+                        membership::require_managed(&tr, serial).await?;
                         require_admitting(&tr, ns, serial).await?;
                         let activation = activation_at(&tr, ns, serial).await?;
                         let fallback = if let Some(release) = activation.release {

@@ -28,7 +28,7 @@ pub(crate) enum Change {
     InventoryUnavailable,
 }
 
-fn at(ns: Uuid, serial: &str, kind: u8) -> Vec<u8> {
+pub(super) fn at(ns: Uuid, serial: &str, kind: u8) -> Vec<u8> {
     let mut key = owner_key(serial);
     key.extend_from_slice(b"/logical-libraries/");
     key.extend_from_slice(ns.as_bytes());
@@ -749,6 +749,7 @@ async fn logical_mutation_epoch(
     route: ActiveLibraryRoute,
     library_epoch: Option<u64>,
 ) -> Result<(Uuid, u64)> {
+    membership::require_managed(tr, serial).await?;
     if let Some(epoch) = library_epoch {
         let ns = routing::require_runtime_active_owner(tr, serial, route, epoch).await?;
         return Ok((ns, epoch));

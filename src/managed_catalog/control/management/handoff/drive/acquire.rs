@@ -141,6 +141,7 @@ impl ManagedCatalog {
                             return Err(CatalogError::OwnerFenced);
                         }
                         require_drained_at(&tr, ns, serial).await?;
+                        membership::require_managed(&tr, serial).await?;
                         let checkpoint = AcquireCheckpoint {
                             operation,
                             release,

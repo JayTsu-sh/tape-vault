@@ -247,6 +247,7 @@ pub(super) async fn create_pool_at(
     pool: &PoolRecord,
 ) -> Result<ActivePoolCreation> {
     let serial = pool.library_serial.as_str();
+    membership::require_managed(tr, serial).await?;
     let receipt =
         (admin && !selected).then(|| pool_create_receipt_key(namespace, serial, logical, pool.id));
     if let Some(receipt) = &receipt
