@@ -1001,13 +1001,21 @@ impl ManagedCatalog {
     ) -> Result<Option<Value>> {
         let tr = self.db.create_trx()?;
         let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
-        let epoch = tr
-            .get(&owner_key(serial), false)
-            .await?
-            .ok_or(CatalogError::Incomplete)?;
-        if epoch.len() != 8 {
-            return Err(CatalogError::Corrupt("活动 owner epoch 长度"));
-        }
+        let epoch = if routing::drive_mode_at(&tr, serial).await? {
+            crate::managed_catalog::drive_ownership::recall::ready_changer_at(&tr, ns, serial)
+                .await?
+                .map(|claim| claim.round)
+                .unwrap_or(0)
+        } else {
+            let epoch = tr
+                .get(&owner_key(serial), false)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            if epoch.len() != 8 {
+                return Err(CatalogError::Corrupt("活动 owner epoch 长度"));
+            }
+            read_u64(&epoch)
+        };
         let prefix = at(ns, serial, b'l');
         if let Some(selector) = selector {
             let id = if let Ok(id) = Uuid::parse_str(selector) {
@@ -1035,7 +1043,7 @@ impl ManagedCatalog {
             if selector != record.name && selector != id.to_string() {
                 return Err(CatalogError::Corrupt("逻辑带库名称索引与主记录不符"));
             }
-            let inventory = Inventory::read(&tr, ns, serial, read_u64(&epoch)).await?;
+            let inventory = Inventory::read(&tr, ns, serial, epoch).await?;
             let revision = revision_at(&tr, ns, serial, id).await?;
             let reconciliation = reconciliation::conflict_at(&tr, ns, serial, id).await?;
             return Ok(Some(
@@ -1056,7 +1064,7 @@ impl ManagedCatalog {
                 decode(id, &raw)
             })
             .collect::<Result<Vec<_>>>()?;
-        let inventory = Inventory::read(&tr, ns, serial, read_u64(&epoch)).await?;
+        let inventory = Inventory::read(&tr, ns, serial, epoch).await?;
         let resource_prefix = at(ns, serial, b'r');
         let allocated = records
             .iter()

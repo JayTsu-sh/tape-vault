@@ -323,23 +323,29 @@ async fn fetch_peer_discovery(
     }
 }
 
-async fn handle_cluster_discover(State(state): State<Arc<DiscoverState>>) -> Response {
-    let managed = (state.config.managed_serials)();
-    let mut targets: BTreeMap<u64, Option<String>> = state
-        .config
+/// 执行一次跨节点只读设备发现并聚合候选物理带库视图。
+pub async fn collect_cluster_discovery(
+    config: &DiscoverConfig,
+    local_scans: &Arc<Semaphore>,
+) -> ClusterDiscoveryResponse {
+    let managed = (config.managed_serials)();
+    let mut targets: BTreeMap<u64, Option<String>> = config
         .peers
         .iter()
         .map(|(&id, addr)| (id, Some(addr.clone())))
         .collect();
-    targets.entry(state.config.local_node_id).or_insert(None);
+    targets.entry(config.local_node_id).or_insert(None);
 
     let mut handles = Vec::with_capacity(targets.len());
     for (node_id, endpoint) in targets {
-        let state = Arc::clone(&state);
+        let local_node_id = config.local_node_id;
+        let discovery = Arc::clone(&config.discovery);
+        let node_timeout = config.node_timeout;
+        let local_scans = Arc::clone(local_scans);
         let managed = managed.clone();
         handles.push(tokio::spawn(async move {
-            if node_id == state.config.local_node_id {
-                let Ok(_permit) = state.local_scans.clone().try_acquire_owned() else {
+            if node_id == local_node_id {
+                let Ok(_permit) = local_scans.try_acquire_owned() else {
                     return (
                         node_id,
                         endpoint.clone(),
@@ -354,22 +360,18 @@ async fn handle_cluster_discover(State(state): State<Arc<DiscoverState>>) -> Res
                 let filter = DiscoveryFilter {
                     managed_serials: managed,
                 };
-                let res = run_local_discovery(
-                    Arc::clone(&state.config.discovery),
-                    filter,
-                    state.config.node_timeout,
-                )
-                .await
-                .map_err(|(code, message)| NodeDiscoveryError {
-                    node_id,
-                    endpoint: endpoint.clone(),
-                    code: code.to_owned(),
-                    message,
-                });
+                let res = run_local_discovery(discovery, filter, node_timeout)
+                    .await
+                    .map_err(|(code, message)| NodeDiscoveryError {
+                        node_id,
+                        endpoint: endpoint.clone(),
+                        code: code.to_owned(),
+                        message,
+                    });
                 (node_id, endpoint, res)
             } else {
                 let addr = endpoint.clone().unwrap_or_default();
-                let res = fetch_peer_discovery(node_id, addr, state.config.node_timeout).await;
+                let res = fetch_peer_discovery(node_id, addr, node_timeout).await;
                 (node_id, endpoint, res)
             }
         }));
@@ -390,7 +392,11 @@ async fn handle_cluster_discover(State(state): State<Arc<DiscoverState>>) -> Res
         }
     }
 
-    let response = aggregate_cluster_discovery(reports, errors, &managed);
+    aggregate_cluster_discovery(reports, errors, &managed)
+}
+
+async fn handle_cluster_discover(State(state): State<Arc<DiscoverState>>) -> Response {
+    let response = collect_cluster_discovery(&state.config, &state.local_scans).await;
     plain_json(
         200,
         serde_json::to_value(response).expect("ClusterDiscoveryResponse serializes"),

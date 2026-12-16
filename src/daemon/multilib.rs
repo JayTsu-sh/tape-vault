@@ -1264,6 +1264,24 @@ fn poll_directories(running: &mut BTreeMap<String, Running>) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     cfg: NodeConfig,
+    config: LibrariesConfig,
+    store: RaftStore,
+    net: Box<dyn Network>,
+    fetcher: Option<Arc<dyn DirectoryFetch>>,
+    self_tx: Sender<NodeInput>,
+    inbox: Receiver<NodeInput>,
+    runtimes: Vec<LibraryRuntime>,
+) -> Result<()> {
+    run_with_library_hook(
+        cfg, config, store, net, fetcher, self_tx, inbox, runtimes, None,
+    )
+}
+
+/// 支持动态在线纳管的单一 Raft 循环；当共享 Raft 提交 `Command::RegisterLibrary` 时，
+/// 向 `on_register_library` 发送目标物理带库配置以驱动本节点动态挂载执行器与路由。
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_library_hook(
+    cfg: NodeConfig,
     mut config: LibrariesConfig,
     mut store: RaftStore,
     net: Box<dyn Network>,
@@ -1271,6 +1289,7 @@ pub fn run(
     self_tx: Sender<NodeInput>,
     inbox: Receiver<NodeInput>,
     runtimes: Vec<LibraryRuntime>,
+    on_register_library: Option<Sender<LibraryConfig>>,
 ) -> Result<()> {
     let raft_cfg = Config {
         id: cfg.id,
@@ -1545,7 +1564,16 @@ pub fn run(
                 }
             }
             Some(NodeInput::Admin { cmd, reply }) => {
-                let reject = if scope.starts_with('@') || !running.contains_key(&scope) {
+                let is_register_library = matches!(cmd, Command::RegisterLibrary { .. });
+                let reject = if is_register_library {
+                    if scope != GATEWAY || !config.dynamic {
+                        Some("动态带库注册仅支持在动态集群网关作用域提交".into())
+                    } else if shutdown.is_some() {
+                        Some("节点正在停机".into())
+                    } else {
+                        None
+                    }
+                } else if scope.starts_with('@') || !running.contains_key(&scope) {
                     Some("管理命令需要明确的已配置带库".into())
                 } else if matches!(cmd, Command::VipAcquire { .. } | Command::VipRelease { .. }) {
                     Some("禁止通过管理入口提交 VIP 命令".into())
@@ -1760,6 +1788,22 @@ pub fn run(
                 &entry.data,
                 pending.is_none(),
             )?;
+            if let Some(hook) = on_register_library.as_ref()
+                && let Ok((
+                    _,
+                    Command::RegisterLibrary {
+                        changer_serial,
+                        changer_target_port,
+                        drive_serials,
+                    },
+                )) = decode_command(&entry.data, &state.default_library)
+            {
+                let _ = hook.send(LibraryConfig {
+                    changer_serial,
+                    changer_target_port,
+                    drive_serials,
+                });
+            }
             applied = applied.max(entry.index);
             if let Ok(bytes) = <[u8; 8]>::try_from(entry.context.as_ref())
                 && let Some(reply) = waiters.remove(&u64::from_be_bytes(bytes))

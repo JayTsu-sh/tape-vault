@@ -534,6 +534,9 @@ async fn record_inventory(
     )
     .await?;
     tr.set(&inventory_key(ns, serial), &raw);
+    if version == CHANGER_INVENTORY {
+        library_registry::complete_onboarding_if_pending_at(tr, serial).await?;
+    }
     let mut names = std::collections::BTreeSet::new();
     for observation in [
         old.as_ref().map(|r| json_value(&r.observation)),
