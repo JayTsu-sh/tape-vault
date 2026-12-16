@@ -938,9 +938,22 @@ fn plan_read(
         if media.ee_alias != indexed.symlink.is_some() {
             return Err(CatalogError::Corrupt("副本来源与索引别名类型不一致"));
         }
-        let (uid, physical) = cache
-            .resolve_data_file(&indexed.path)
-            .map_err(|error| CatalogError::Cache(error.to_string()))?;
+        // Check the published data UID independently of the alias. A dangling
+        // path must not hide a missing UID behind a generic cache error.
+        let (uid, physical) = if let Some(target) = indexed.symlink.as_deref() {
+            let data = indexed_file(copy.ltfs_file_uid)?;
+            if crate::ltfs::volume::resolve_symlink(&indexed.path, target).as_deref()
+                != Some(data.path.as_str())
+            {
+                return Err(CatalogError::Corrupt("卷内符号链接与已确认正文 UID 不一致"));
+            }
+            (copy.ltfs_file_uid, data)
+        } else {
+            (media.logical_file_uid, indexed)
+        };
+        if physical.length != 0 && physical.extents.is_empty() {
+            return Err(CatalogError::Cache("非空文件缺少物理 extent".into()));
+        }
         if physical.path != media.physical_path || physical.symlink.is_some() {
             return Err(CatalogError::Corrupt("物理缓存与已确认副本数据路径不一致"));
         }
@@ -1846,6 +1859,35 @@ mod tests {
             )
             .is_err()
         );
+        let mut ee = resolved.clone();
+        let ResolvedPath::File { copy, .. } = &mut ee else {
+            unreachable!()
+        };
+        copy.media = Some(crate::managed_catalog::MediaProvenance {
+            version: (1, 0),
+            logical_file_uid: 3,
+            physical_path: "old-name".into(),
+            ee_alias: true,
+            native_symlink: false,
+        });
+        assert!(plan_read(ee.clone(), moved.as_bytes(), &cache).is_ok());
+        let mut changed = ee.clone();
+        let ResolvedPath::File { copy, .. } = &mut changed else {
+            unreachable!()
+        };
+        copy.ltfs_file_uid = 4;
+        assert!(matches!(
+            plan_read(changed, moved.as_bytes(), &cache),
+            Err(CatalogError::Corrupt(_))
+        ));
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DELETE FROM extents WHERE uid='2'; DELETE FROM files WHERE uid='2'")
+            .unwrap();
+        assert!(matches!(
+            plan_read(ee.clone(), moved.as_bytes(), &cache),
+            Err(CatalogError::Corrupt(_))
+        ));
         // Simulate an unreadable index in this test's private SQLite cache.
         rusqlite::Connection::open(&path)
             .unwrap()
@@ -1853,6 +1895,10 @@ mod tests {
             .unwrap();
         assert!(matches!(
             plan_read(resolved, moved.as_bytes(), &cache),
+            Err(CatalogError::Cache(_))
+        ));
+        assert!(matches!(
+            plan_read(ee, moved.as_bytes(), &cache),
             Err(CatalogError::Cache(_))
         ));
         drop(cache);
