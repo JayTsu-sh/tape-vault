@@ -1,0 +1,594 @@
+//! 物理带库在线纳管客户端与本地持久化请求文件。
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::*;
+
+const REQUEST_FILE_VERSION: u8 = 1;
+const MAX_REQUEST_FILE_BYTES: usize = 16 * 1024;
+const MAX_SERIAL_LEN: usize = 64;
+const MAX_NAME_LEN: usize = 128;
+
+/// 物理带库在线纳管的规范请求文件。
+///
+/// 在发送 `PUT /admin/libraries/onboard/{operation}` 前生成并持久化，
+/// 断网或结果未知时使用同一文件幂等重试或查询状态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedLibraryOnboard {
+    version: u8,
+    operation: Uuid,
+    namespace: Uuid,
+    changer_serial: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    changer_target_port: Option<String>,
+    fingerprint: String,
+}
+
+fn validate_changer_serial(serial: &str) -> Result<()> {
+    if serial.is_empty()
+        || serial.len() > MAX_SERIAL_LEN
+        || !serial
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(invalid(
+            "changer_serial 必须仅含 1..64 个字母、数字、- 或 _",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_library_name(name: &str) -> Result<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed != name
+        || trimmed.len() > MAX_NAME_LEN
+        || trimmed.bytes().any(|b| b == 0 || b.is_ascii_control())
+    {
+        return Err(invalid(
+            "带库名称不能为空、含首尾空白、控制字符或超过 128 字节",
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_target_port(port: &str) -> Result<String> {
+    crate::scsi::inquiry::normalize_fc_target_port(port)
+        .map_err(|_| invalid("changer_target_port 必须是有效的 FC WWPN"))
+}
+
+impl PreparedLibraryOnboard {
+    pub fn new(
+        changer_serial: impl Into<String>,
+        name: Option<String>,
+        changer_target_port: Option<String>,
+    ) -> Result<Self> {
+        Self::with_ids(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            changer_serial,
+            name,
+            changer_target_port,
+        )
+    }
+
+    pub fn with_ids(
+        operation: Uuid,
+        namespace: Uuid,
+        changer_serial: impl Into<String>,
+        name: Option<String>,
+        changer_target_port: Option<String>,
+    ) -> Result<Self> {
+        if operation.is_nil() {
+            return Err(invalid("纳管 operation UUID 不能为 nil"));
+        }
+        if namespace.is_nil() {
+            return Err(invalid("纳管 namespace UUID 不能为 nil"));
+        }
+        let changer_serial = changer_serial.into();
+        validate_changer_serial(&changer_serial)?;
+        if let Some(ref label) = name {
+            validate_library_name(label)?;
+        }
+        let changer_target_port = changer_target_port
+            .as_deref()
+            .map(normalize_target_port)
+            .transpose()?;
+
+        let mut prepared = Self {
+            version: REQUEST_FILE_VERSION,
+            operation,
+            namespace,
+            changer_serial,
+            name,
+            changer_target_port,
+            fingerprint: String::new(),
+        };
+        prepared.fingerprint = prepared.digest();
+        Ok(prepared)
+    }
+
+    pub fn operation(&self) -> Uuid {
+        self.operation
+    }
+
+    pub fn namespace(&self) -> Uuid {
+        self.namespace
+    }
+
+    pub fn changer_serial(&self) -> &str {
+        &self.changer_serial
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    pub fn changer_target_port(&self) -> Option<&str> {
+        self.changer_target_port.as_deref()
+    }
+
+    /// 构造 `PUT /admin/libraries/onboard/{operation}` 的规范 JSON 请求体。
+    pub fn request_body(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("changer_serial".into(), json!(self.changer_serial));
+        obj.insert("namespace".into(), json!(self.namespace.to_string()));
+        if let Some(ref name) = self.name {
+            obj.insert("name".into(), json!(name));
+        }
+        if let Some(ref port) = self.changer_target_port {
+            obj.insert("changer_target_port".into(), json!(port));
+        }
+        Value::Object(obj)
+    }
+
+    fn digest(&self) -> String {
+        let mut payload = json!({
+            "version": self.version,
+            "operation": self.operation.to_string(),
+            "namespace": self.namespace.to_string(),
+            "changer_serial": self.changer_serial,
+        });
+        if let Some(ref name) = self.name {
+            payload["name"] = json!(name);
+        }
+        if let Some(ref port) = self.changer_target_port {
+            payload["changer_target_port"] = json!(port);
+        }
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&payload).expect("JSON serializes"))
+        )
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.version != REQUEST_FILE_VERSION {
+            return Err(invalid("纳管请求文件版本无效"));
+        }
+        if self.operation.is_nil() || self.namespace.is_nil() {
+            return Err(invalid("纳管请求文件 UUID 不能为 nil"));
+        }
+        validate_changer_serial(&self.changer_serial)?;
+        if let Some(ref label) = self.name {
+            validate_library_name(label)?;
+        }
+        if let Some(ref port) = self.changer_target_port {
+            let normalized = normalize_target_port(port)?;
+            if normalized != *port {
+                return Err(invalid("纳管请求文件 changer_target_port 必须已规范化"));
+            }
+        }
+        if self.fingerprint != self.digest() {
+            return Err(invalid("纳管请求文件校验和不符"));
+        }
+        Ok(())
+    }
+
+    /// 持久化新请求文件（目标已存在或为符号链接时拒绝覆盖）。
+    pub fn save_new(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self).expect("JSON serializes");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        File::open(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )?
+        .sync_all()?;
+        Ok(())
+    }
+
+    /// 读取并校验已持久化的纳管请求文件。
+    pub fn load(path: &Path) -> Result<Self> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(invalid("纳管请求文件必须是普通文件"));
+        }
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take((MAX_REQUEST_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_REQUEST_FILE_BYTES {
+            return Err(invalid("纳管请求文件超过 16KiB"));
+        }
+        let request: Self =
+            serde_json::from_slice(&bytes).map_err(|_| invalid("纳管请求文件格式损坏"))?;
+        if serde_json::to_vec(&request).expect("JSON serializes") != bytes {
+            return Err(invalid("纳管请求文件编码不是原始规范格式"));
+        }
+        request.validate()?;
+        Ok(request)
+    }
+}
+
+fn verify_onboard_receipt(
+    value: &Value,
+    expected_operation: Uuid,
+    expected_request: Option<&PreparedLibraryOnboard>,
+) -> Result<()> {
+    if !value.is_object() {
+        return Err(ClientError::Verification("纳管回执不是 JSON 对象".into()));
+    }
+    if value["operation"] != expected_operation.to_string() {
+        return Err(ClientError::Verification(
+            "纳管回执 operation 与原请求不符".into(),
+        ));
+    }
+    let serial = value["changer_serial"]
+        .as_str()
+        .ok_or_else(|| ClientError::Verification("纳管回执缺少 changer_serial".into()))?;
+    if serial.is_empty() {
+        return Err(ClientError::Verification(
+            "纳管回执 changer_serial 不能为空".into(),
+        ));
+    }
+    let ns_str = value["namespace"]
+        .as_str()
+        .ok_or_else(|| ClientError::Verification("纳管回执缺少 namespace".into()))?;
+    let ns = Uuid::parse_str(ns_str)
+        .ok()
+        .filter(|id| !id.is_nil() && id.to_string() == ns_str)
+        .ok_or_else(|| ClientError::Verification("纳管回执 namespace UUID 无效".into()))?;
+    if !matches!(
+        value["phase"].as_str(),
+        Some("onboarding" | "blocked" | "online")
+    ) {
+        return Err(ClientError::Verification("纳管回执 phase 状态无效".into()));
+    }
+    if !value["drive_serials"].is_array()
+        || value["drive_serials"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|item| !item.is_string()))
+    {
+        return Err(ClientError::Verification(
+            "纳管回执 drive_serials 字段无效".into(),
+        ));
+    }
+    if value["updated_at_millis"].as_u64().is_none() {
+        return Err(ClientError::Verification(
+            "纳管回执缺少 updated_at_millis".into(),
+        ));
+    }
+    if let Some(req) = expected_request {
+        if serial != req.changer_serial() || ns != req.namespace() {
+            return Err(ClientError::Verification(
+                "纳管回执与原请求的带库或命名空间不符".into(),
+            ));
+        }
+        if let Some(name) = req.name()
+            && value["name"].as_str() != Some(name)
+        {
+            return Err(ClientError::Verification(
+                "纳管回执带库名称与原请求不符".into(),
+            ));
+        }
+        if let Some(port) = req.changer_target_port()
+            && value["changer_target_port"].as_str() != Some(port)
+        {
+            return Err(ClientError::Verification(
+                "纳管回执 FC 目标端口与原请求不符".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl FdbClient {
+    /// 提交或幂等重试物理带库在线纳管（`PUT /admin/libraries/onboard/{operation}`）。
+    ///
+    /// 调用前须先将 `PreparedLibraryOnboard` 持久化到本地文件；若网络中断导致结果未定，
+    /// 返回 `ClientError::Indeterminate`，可使用同一文件幂等重试或查询状态。
+    pub fn onboard_library(&self, request: &PreparedLibraryOnboard) -> Result<Value> {
+        request.validate()?;
+        let path = format!("/admin/libraries/onboard/{}", request.operation());
+        let body = serde_json::to_vec(&request.request_body()).expect("JSON serializes");
+        let response = self
+            .retry_request(
+                "PUT",
+                &path,
+                Some(&body),
+                &[("Content-Type", "application/json")],
+            )
+            .map_err(|err| match err {
+                ClientError::NoLeader(_) | ClientError::Io(_) => ClientError::Indeterminate(
+                    "物理带库纳管提交结果未定；请保留原请求文件并使用 --request 重试或查询状态"
+                        .into(),
+                ),
+                other => other,
+            })?;
+        if !matches!(response.status, 200 | 202) {
+            return Err(if (200..300).contains(&response.status) {
+                ClientError::Verification(format!(
+                    "物理带库纳管响应状态码 {} 与协议不符",
+                    response.status
+                ))
+            } else {
+                rejected(response)
+            });
+        }
+        let value = response.json();
+        verify_onboard_receipt(&value, request.operation(), Some(request))?;
+        Ok(value)
+    }
+
+    /// 从已持久化的本地请求文件加载并提交/重试物理带库在线纳管。
+    pub fn onboard_library_saved(&self, path: &Path) -> Result<Value> {
+        let request = PreparedLibraryOnboard::load(path)?;
+        self.onboard_library(&request)
+    }
+
+    /// 按 `operation` UUID 查询物理带库在线纳管状态（`GET /admin/libraries/onboard/{operation}`）。
+    ///
+    /// HTTP 404 返回 `Ok(None)`。
+    pub fn onboard_library_status(&self, operation: Uuid) -> Result<Option<Value>> {
+        if operation.is_nil() {
+            return Err(invalid("纳管 operation UUID 不能为 nil"));
+        }
+        let path = format!("/admin/libraries/onboard/{operation}");
+        let response = self.retry_request("GET", &path, None, &[])?;
+        if response.status == 404 {
+            return Ok(None);
+        }
+        if response.status != 200 {
+            return Err(if (200..300).contains(&response.status) {
+                ClientError::Verification(format!(
+                    "物理带库纳管状态查询响应码 {} 与协议不符",
+                    response.status
+                ))
+            } else {
+                rejected(response)
+            });
+        }
+        let value = response.json();
+        verify_onboard_receipt(&value, operation, None)?;
+        Ok(Some(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn prepared_onboard_validates_normalizes_and_persists_without_overwrite() {
+        let req = PreparedLibraryOnboard::new(
+            "CH-01",
+            Some("Main Library".into()),
+            Some("500507630F001111".into()),
+        )
+        .unwrap();
+        assert!(!req.operation().is_nil());
+        assert!(!req.namespace().is_nil());
+        assert_eq!(req.changer_serial(), "CH-01");
+        assert_eq!(req.name(), Some("Main Library"));
+        assert_eq!(req.changer_target_port(), Some("0x500507630f001111"));
+        assert_eq!(
+            req.request_body(),
+            json!({
+                "changer_serial": "CH-01",
+                "namespace": req.namespace().to_string(),
+                "name": "Main Library",
+                "changer_target_port": "0x500507630f001111",
+            })
+        );
+
+        let root = std::env::temp_dir().join(format!("fdb-onboard-req-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("onboard.json");
+
+        req.save_new(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let loaded = PreparedLibraryOnboard::load(&path).unwrap();
+        assert_eq!(loaded, req);
+
+        // Refuses overwrite on existing file
+        assert!(req.save_new(&path).is_err());
+
+        // Refuses symlinks on load and save_new
+        let link = root.join("link.json");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(PreparedLibraryOnboard::load(&link).is_err());
+        assert!(req.save_new(&link).is_err());
+
+        // Tampered file fails fingerprint verification
+        let mut tampered: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        tampered["changer_serial"] = json!("CH-99");
+        fs::write(&path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        assert!(PreparedLibraryOnboard::load(&path).is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prepared_onboard_rejects_invalid_inputs() {
+        assert!(PreparedLibraryOnboard::new("", None, None).is_err());
+        assert!(PreparedLibraryOnboard::new("BAD/SERIAL", None, None).is_err());
+        assert!(PreparedLibraryOnboard::new("CH-01", Some("  spaced ".into()), None).is_err());
+        assert!(PreparedLibraryOnboard::new("CH-01", Some("".into()), None).is_err());
+        assert!(PreparedLibraryOnboard::new("CH-01", None, Some("not-a-wwpn".into())).is_err());
+        assert!(
+            PreparedLibraryOnboard::with_ids(Uuid::nil(), Uuid::new_v4(), "CH-01", None, None)
+                .is_err()
+        );
+        assert!(
+            PreparedLibraryOnboard::with_ids(Uuid::new_v4(), Uuid::nil(), "CH-01", None, None)
+                .is_err()
+        );
+    }
+
+    fn sample_receipt(req: &PreparedLibraryOnboard, phase: &str, reason: Option<&str>) -> Value {
+        let mut obj = json!({
+            "operation": req.operation().to_string(),
+            "changer_serial": req.changer_serial(),
+            "namespace": req.namespace().to_string(),
+            "drive_serials": ["DR-1", "DR-2"],
+            "phase": phase,
+            "updated_at_millis": 1_700_000_000_000u64,
+        });
+        if let Some(name) = req.name() {
+            obj["name"] = json!(name);
+        }
+        if let Some(port) = req.changer_target_port() {
+            obj["changer_target_port"] = json!(port);
+        }
+        if let Some(reason) = reason {
+            obj["reason"] = json!(reason);
+        }
+        obj
+    }
+
+    #[test]
+    fn onboard_library_submits_put_and_handles_202_200_4xx_verification_and_indeterminate() {
+        let req = PreparedLibraryOnboard::new(
+            "CH-01",
+            Some("Archive".into()),
+            Some("0x500507630f001111".into()),
+        )
+        .unwrap();
+        let expected_path = format!("/admin/libraries/onboard/{}", req.operation());
+
+        // 202 Accepted (onboarding)
+        let body = sample_receipt(&req, "onboarding", None).to_string();
+        let (addr, server) =
+            super::super::tests::server(super::super::tests::response(202, &body), Duration::ZERO);
+        let client = FdbClient::new([addr]).unwrap();
+        let receipt = client.onboard_library(&req).unwrap();
+        let raw = String::from_utf8(server.join().unwrap()).unwrap();
+        assert!(raw.starts_with(&format!("PUT {expected_path} HTTP/1.1")));
+        let sent_body: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(sent_body, req.request_body());
+        assert_eq!(receipt["phase"], "onboarding");
+
+        // 200 OK (online)
+        let body = sample_receipt(&req, "online", None).to_string();
+        let (addr, server) =
+            super::super::tests::server(super::super::tests::response(200, &body), Duration::ZERO);
+        let receipt = FdbClient::new([addr])
+            .unwrap()
+            .onboard_library(&req)
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(receipt["phase"], "online");
+
+        // 412 Precondition Failed -> ClientError::Rejected
+        let (addr, server) = super::super::tests::server(
+            super::super::tests::response(
+                412,
+                r#"{"error":"preflight_failed","detail":"PR occupied"}"#,
+            ),
+            Duration::ZERO,
+        );
+        let err = FdbClient::new([addr])
+            .unwrap()
+            .onboard_library(&req)
+            .unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(err, ClientError::Rejected { status: 412, .. }));
+
+        // Mismatched receipt -> ClientError::Verification
+        let mut forged = sample_receipt(&req, "online", None);
+        forged["changer_serial"] = json!("CH-OTHER");
+        let (addr, server) = super::super::tests::server(
+            super::super::tests::response(200, &forged.to_string()),
+            Duration::ZERO,
+        );
+        let err = FdbClient::new([addr])
+            .unwrap()
+            .onboard_library(&req)
+            .unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(err, ClientError::Verification(_)));
+
+        // Unreachable endpoint -> ClientError::Indeterminate
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead.local_addr().unwrap().to_string();
+        drop(dead);
+        let err = FdbClient::new([dead_addr])
+            .unwrap()
+            .with_timeouts(Duration::ZERO, Duration::from_secs(1))
+            .onboard_library(&req)
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Indeterminate(_)));
+    }
+
+    #[test]
+    fn onboard_library_status_queries_get_and_handles_200_404_and_validation() {
+        let req = PreparedLibraryOnboard::new("CH-02", None, None).unwrap();
+        let expected_path = format!("/admin/libraries/onboard/{}", req.operation());
+
+        // 200 OK (blocked)
+        let body = sample_receipt(&req, "blocked", Some("Raft replication timed out")).to_string();
+        let (addr, server) =
+            super::super::tests::server(super::super::tests::response(200, &body), Duration::ZERO);
+        let got = FdbClient::new([addr])
+            .unwrap()
+            .onboard_library_status(req.operation())
+            .unwrap()
+            .unwrap();
+        let raw = String::from_utf8(server.join().unwrap()).unwrap();
+        assert!(raw.starts_with(&format!("GET {expected_path} HTTP/1.1")));
+        assert_eq!(got["phase"], "blocked");
+        assert_eq!(got["reason"], "Raft replication timed out");
+
+        // 404 Not Found -> Ok(None)
+        let (addr, server) = super::super::tests::server(
+            super::super::tests::response(404, r#"{"error":"onboard_not_found"}"#),
+            Duration::ZERO,
+        );
+        let got = FdbClient::new([addr])
+            .unwrap()
+            .onboard_library_status(req.operation())
+            .unwrap();
+        server.join().unwrap();
+        assert!(got.is_none());
+
+        // Nil UUID rejected before network
+        let err = FdbClient::new(["127.0.0.1:1"])
+            .unwrap()
+            .onboard_library_status(Uuid::nil())
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Io(_)));
+    }
+}
