@@ -103,6 +103,11 @@ impl Drop for ResumeIsolatedFdb {
     }
 }
 
+// 让行场景在放行左驱前还要等右驱、暂存、召回、接管和右驱回执。
+// 模拟写带从实际到达后才开始计时，至少覆盖请求转发的完整等待窗口。
+const YIELD_WAIT_SECS: u64 = 40;
+const SLOW_HTTP_TIMEOUT: Duration = Duration::from_secs(YIELD_WAIT_SECS + 5);
+
 impl Writes {
     fn observe(&self, node: u64, drive: usize, body: &[u8]) -> Result<()> {
         if !matches!(
@@ -131,7 +136,7 @@ impl Writes {
                 .release
                 .wait_timeout_while(
                     self.released.lock().unwrap(),
-                    Duration::from_secs(15),
+                    Duration::from_secs(YIELD_WAIT_SECS),
                     |released| *released & (1 << drive) == 0,
                 )
                 .unwrap();
@@ -1120,7 +1125,10 @@ fn exercise_drive_reads(scenario: Scenario, read_fdb_fault: Option<ReadFault>) {
             node: Mutex::new(sender.clone()),
             client_addrs: addresses.clone(),
             wait_timeout: Duration::from_secs(if write_yield {
-                22
+                YIELD_WAIT_SECS
+            } else if matches!(scenario, Scenario::WriteFdbFault | Scenario::WriteLoaded) {
+                // Allow the isolated FDB timeout or large upload to finish before forwarding expires.
+                35
             } else if cold {
                 12
             } else {
@@ -1289,13 +1297,7 @@ fn exercise_drive_reads(scenario: Scenario, read_fdb_fault: Option<ReadFault>) {
         );
         let path = format!("/{bucket}/file-{index}");
         if write_yield {
-            servers[&73].request_body_with_timeout(
-                "GET",
-                &path,
-                headers,
-                &[],
-                Duration::from_secs(28),
-            )
+            servers[&73].request_body_with_timeout("GET", &path, headers, &[], SLOW_HTTP_TIMEOUT)
         } else {
             servers[&73].request("GET", &path, headers)
         }
@@ -1427,8 +1429,14 @@ fn exercise_drive_reads(scenario: Scenario, read_fdb_fault: Option<ReadFault>) {
             let path = format!("/{bucket}/drive-ranges");
             let body = vec![71; 6 << 20];
             let headers = format!("Content-Length: {}\r\n", body.len());
-            let put = servers[&73].request_body("PUT", &path, Some(&headers), &body);
-            assert_eq!(put.0, 200);
+            let put = servers[&73].request_body_with_timeout(
+                "PUT",
+                &path,
+                Some(&headers),
+                &body,
+                SLOW_HTTP_TIMEOUT,
+            );
+            assert_eq!(put.0, 200, "{}", String::from_utf8_lossy(&put.2));
             let complete = servers[&73].request("GET", &path, None);
             assert_eq!(complete.2, body);
             let first = servers[&73].request("GET", &path, Some("Range: bytes=0-2097151\r\n"));
@@ -1449,11 +1457,12 @@ fn exercise_drive_reads(scenario: Scenario, read_fdb_fault: Option<ReadFault>) {
             );
         }
         if let Some(fdb) = isolated_fdb.as_ref() {
-            let response = servers[&73].request_body_raw_headers(
+            let response = servers[&73].request_body_with_timeout(
                 "PUT",
                 &format!("/{bucket}/fdb-fault"),
                 Some("Content-Length: 9\r\n"),
                 b"fdb-fault",
+                SLOW_HTTP_TIMEOUT,
             );
             assert_eq!(response.0, 503, "{}", String::from_utf8_lossy(&response.2));
             assert!(writes.fdb_paused.load(Ordering::SeqCst));
@@ -1573,7 +1582,7 @@ fn exercise_drive_reads(scenario: Scenario, read_fdb_fault: Option<ReadFault>) {
                     &format!("/{bucket}/{key}"),
                     Some(&format!("Content-Length: {}\r\n", body.len())),
                     body,
-                    Duration::from_secs(28),
+                    SLOW_HTTP_TIMEOUT,
                 )
             };
             let seen = |body: &[u8]| {
