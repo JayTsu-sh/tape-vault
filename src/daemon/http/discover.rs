@@ -17,8 +17,9 @@ use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::daemon::discovery::{
-    DiscoveredChanger, DiscoveredDrive, DiscoveryFilter, NodeDeviceDiscovery, NodeDiscoveryReport,
-    PrObservation,
+    ChangerPathBinding, DiscoveredChanger, DiscoveredDrive, DiscoveryFilter, DrivePathBinding,
+    NodeDeviceDiscovery, NodeDiscoveryReport, PrObservation,
+    evaluate_changer_port_counts_with_errors, evaluate_drive_path_binding,
 };
 
 use super::plain_json;
@@ -27,6 +28,26 @@ use super::plain_json;
 pub const DEFAULT_NODE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PEER_DISCOVERY_BODY_BYTES: usize = 4 * 1024 * 1024;
 const LOCAL_DISCOVERY_CONCURRENCY: usize = 8;
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// 单节点单条换带器路径的详细观测（含 FC 目标端口、端口读取错误及逐路径 DVCID 结果）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateChangerPath {
+    pub device_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fc_target_port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fc_target_port_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dvcid_drive_serials: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dvcid_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<PrObservation>,
+}
 
 /// 单个节点在候选物理带库中的可见性矩阵条目。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,9 +61,21 @@ pub struct CandidateNodeVisibility {
     /// 本节点每个规范化 FC Target Port WWPN 对应的换带器路径数量。
     #[serde(default)]
     pub fc_port_path_counts: BTreeMap<String, usize>,
+    /// 本节点读取或规范化 FC Target Port 失败的换带器路径数量。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fc_port_error_paths: usize,
+    /// 本节点各换带器路径的逐路径观测明细（含逐路径/逐 WWPN DVCID 与端口错误）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changer_path_details: Vec<CandidateChangerPath>,
     pub multipath_ambiguous: bool,
     pub visible_drives: Vec<String>,
     pub missing_drives: Vec<String>,
+    /// 本节点可唯一绑定的驱动器序列号（路径数严格为 1）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bindable_drives: Vec<String>,
+    /// 本节点存在多路径歧义、无法唯一绑定的驱动器序列号及路径数量。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ambiguous_drives: BTreeMap<String, usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dvcid_error: Option<String>,
 }
@@ -635,7 +668,7 @@ pub fn aggregate_cluster_discovery(
         let mut fc_ports = BTreeSet::new();
         let mut any_multipath_ambiguous = false;
         let mut first_dvcid_error: Option<String> = None;
-        let mut dvcid_sets_by_node: Vec<(u64, BTreeSet<String>)> = Vec::new();
+        let mut dvcid_sets_by_obs: Vec<(u64, BTreeSet<String>)> = Vec::new();
         let mut single_node_dvcid_duplicates: Vec<(u64, Vec<String>)> = Vec::new();
         let mut changer_by_node: BTreeMap<u64, &DiscoveredChanger> = BTreeMap::new();
 
@@ -649,7 +682,34 @@ pub fn aggregate_cluster_discovery(
             if revision.is_empty() && !ch.revision.is_empty() {
                 revision = ch.revision.clone();
             }
-            if ch.dvcid_error.is_none() {
+            let has_per_path_dvcid = ch
+                .paths
+                .iter()
+                .any(|p| p.dvcid_drive_serials.is_some() || p.dvcid_error.is_some());
+            if has_per_path_dvcid {
+                for p in &ch.paths {
+                    if let Some(err) = &p.dvcid_error
+                        && first_dvcid_error.is_none()
+                    {
+                        first_dvcid_error = Some(err.clone());
+                    }
+                    if let Some(serials) = &p.dvcid_drive_serials {
+                        let mut seen = BTreeSet::new();
+                        let mut dups = BTreeSet::new();
+                        for d in serials {
+                            if !seen.insert(d.clone()) {
+                                dups.insert(d.clone());
+                            }
+                            drive_set.insert(d.clone());
+                        }
+                        if !dups.is_empty() {
+                            single_node_dvcid_duplicates
+                                .push((*node_id, dups.into_iter().collect()));
+                        }
+                        dvcid_sets_by_obs.push((*node_id, seen));
+                    }
+                }
+            } else if ch.dvcid_error.is_none() {
                 let mut seen = BTreeSet::new();
                 let mut dups = BTreeSet::new();
                 for d in &ch.dvcid_drive_serials {
@@ -661,7 +721,7 @@ pub fn aggregate_cluster_discovery(
                 if !dups.is_empty() {
                     single_node_dvcid_duplicates.push((*node_id, dups.into_iter().collect()));
                 }
-                dvcid_sets_by_node.push((*node_id, seen));
+                dvcid_sets_by_obs.push((*node_id, seen));
             }
             for port in &ch.fc_target_ports {
                 fc_ports.insert(port.clone());
@@ -683,12 +743,18 @@ pub fn aggregate_cluster_discovery(
             let ch_opt = changer_by_node.get(node_id).copied();
             let mut visible_drives = Vec::new();
             let mut missing_drives = Vec::new();
+            let mut bindable_drives = Vec::new();
+            let mut ambiguous_drives = BTreeMap::new();
             for ds in &drive_serials {
-                if drives_by_serial
-                    .get(ds)
-                    .is_some_and(|m| m.contains_key(node_id))
-                {
+                if let Some(dr) = drives_by_serial.get(ds).and_then(|m| m.get(node_id)) {
                     visible_drives.push(ds.clone());
+                    match evaluate_drive_path_binding(dr.paths.len()) {
+                        DrivePathBinding::Unique(_) => bindable_drives.push(ds.clone()),
+                        DrivePathBinding::Ambiguous { path_count } => {
+                            ambiguous_drives.insert(ds.clone(), path_count);
+                        }
+                        DrivePathBinding::NotFound => {}
+                    }
                 } else {
                     missing_drives.push(ds.clone());
                 }
@@ -697,6 +763,8 @@ pub fn aggregate_cluster_discovery(
                 changer_paths,
                 node_fc_ports,
                 fc_port_path_counts,
+                fc_port_error_paths,
+                changer_path_details,
                 multipath_ambiguous,
                 dvcid_error,
             ) = match ch_opt {
@@ -712,15 +780,42 @@ pub fn aggregate_cluster_discovery(
                         }
                         derived
                     };
+                    let port_errors = ch
+                        .paths
+                        .iter()
+                        .filter(|p| p.fc_target_port_error.is_some())
+                        .count();
+                    let details = ch
+                        .paths
+                        .iter()
+                        .map(|p| CandidateChangerPath {
+                            device_path: p.device_path.clone(),
+                            fc_target_port: p.fc_target_port.clone(),
+                            fc_target_port_error: p.fc_target_port_error.clone(),
+                            dvcid_drive_serials: p.dvcid_drive_serials.clone(),
+                            dvcid_error: p.dvcid_error.clone(),
+                            pr: p.pr.clone(),
+                        })
+                        .collect();
                     (
                         ch.paths.iter().map(|p| p.device_path.clone()).collect(),
                         ch.fc_target_ports.clone(),
                         counts,
+                        port_errors,
+                        details,
                         ch.multipath_ambiguous,
                         ch.dvcid_error.clone(),
                     )
                 }
-                None => (Vec::new(), Vec::new(), BTreeMap::new(), false, None),
+                None => (
+                    Vec::new(),
+                    Vec::new(),
+                    BTreeMap::new(),
+                    0,
+                    Vec::new(),
+                    false,
+                    None,
+                ),
             };
             nodes.push(CandidateNodeVisibility {
                 node_id: *node_id,
@@ -729,9 +824,13 @@ pub fn aggregate_cluster_discovery(
                 changer_paths,
                 changer_target_ports: node_fc_ports,
                 fc_port_path_counts,
+                fc_port_error_paths,
+                changer_path_details,
                 multipath_ambiguous,
                 visible_drives,
                 missing_drives,
+                bindable_drives,
+                ambiguous_drives,
                 dvcid_error,
             });
         }
@@ -769,10 +868,10 @@ pub fn aggregate_cluster_discovery(
                 device_serial: Some(changer_serial.clone()),
             });
         }
-        if let Some((first_node, first_set)) = dvcid_sets_by_node.first() {
+        if let Some((first_node, first_set)) = dvcid_sets_by_obs.first() {
             let mut conflict_nodes = BTreeSet::new();
             let mut diff_serials = BTreeSet::new();
-            for (other_node, other_set) in dvcid_sets_by_node.iter().skip(1) {
+            for (other_node, other_set) in dvcid_sets_by_obs.iter().skip(1) {
                 if other_set != first_set {
                     conflict_nodes.insert(*first_node);
                     conflict_nodes.insert(*other_node);
@@ -789,7 +888,7 @@ pub fn aggregate_cluster_discovery(
                 blocking_reasons.push(BlockingReason {
                     code: "dvcid_mismatch".into(),
                     message: format!(
-                        "机械手 {changer_serial} 在不同节点读取的 DVCID 驱动器集合不一致（冲突节点：[{}]，差异驱动器：[{}]）",
+                        "机械手 {changer_serial} 在不同节点或路径读取的 DVCID 驱动器集合不一致（冲突节点：[{}]，差异驱动器：[{}]）",
                         node_list.join(", "),
                         diff_list.join(", ")
                     ),
@@ -815,6 +914,35 @@ pub fn aggregate_cluster_discovery(
             });
         }
 
+        let default_port = if changer_target_ports.len() == 1 {
+            Some(changer_target_ports[0].as_str())
+        } else {
+            None
+        };
+        let any_node_port_error = nodes
+            .iter()
+            .any(|n| n.changer_visible && n.fc_port_error_paths > 0);
+        let any_node_uniquely_binds_changer = nodes.iter().filter(|n| n.changer_visible).any(|n| {
+            matches!(
+                evaluate_changer_port_counts_with_errors(
+                    n.changer_paths.len(),
+                    &n.fc_port_path_counts,
+                    n.fc_port_error_paths,
+                    default_port,
+                ),
+                ChangerPathBinding::Unique(_)
+            )
+        });
+        if any_node_port_error && !any_node_uniquely_binds_changer {
+            blocking_reasons.push(BlockingReason {
+                code: "changer_fc_port_error".into(),
+                message: format!(
+                    "机械手 {changer_serial} 存在 FC 目标端口读取失败的路径，且无任何在线节点可唯一绑定控制路径"
+                ),
+                device_serial: Some(changer_serial.clone()),
+            });
+        }
+
         for ds in &drive_serials {
             if managed_serials.contains(ds) {
                 blocking_reasons.push(BlockingReason {
@@ -826,6 +954,21 @@ pub fn aggregate_cluster_discovery(
                 blocking_reasons.push(BlockingReason {
                     code: "drive_not_visible".into(),
                     message: format!("驱动器 {ds} 在全集群在线节点均不可见"),
+                    device_serial: Some(ds.clone()),
+                });
+            } else if !drives_by_serial.get(ds).is_some_and(|m| {
+                m.values().any(|dr| {
+                    matches!(
+                        evaluate_drive_path_binding(dr.paths.len()),
+                        DrivePathBinding::Unique(_)
+                    )
+                })
+            }) {
+                blocking_reasons.push(BlockingReason {
+                    code: "drive_path_ambiguous".into(),
+                    message: format!(
+                        "驱动器 {ds} 在所有可见节点均存在多条重复路径歧义，无法唯一绑定"
+                    ),
                     device_serial: Some(ds.clone()),
                 });
             }
@@ -914,12 +1057,16 @@ mod tests {
         drives: Vec<&str>,
         pr: PrObservation,
     ) -> DiscoveredChanger {
+        let drive_vec: Vec<String> = drives.into_iter().map(str::to_owned).collect();
         let dev_paths: Vec<DiscoveredDevicePath> = paths
             .iter()
             .map(|(p, port)| DiscoveredDevicePath {
                 device_path: (*p).to_owned(),
                 fc_target_port: port.map(str::to_owned),
+                fc_target_port_error: None,
                 pr: Some(pr.clone()),
+                dvcid_drive_serials: Some(drive_vec.clone()),
+                dvcid_error: None,
             })
             .collect();
         let fc_ports: Vec<String> = paths
@@ -944,7 +1091,7 @@ mod tests {
             fc_target_ports: fc_ports,
             fc_port_path_counts,
             multipath_ambiguous,
-            dvcid_drive_serials: drives.into_iter().map(str::to_owned).collect(),
+            dvcid_drive_serials: drive_vec,
             dvcid_error: None,
             pr,
         }
@@ -959,9 +1106,13 @@ mod tests {
             paths: vec![DiscoveredDevicePath {
                 device_path: path.to_owned(),
                 fc_target_port: None,
+                fc_target_port_error: None,
                 pr: Some(pr.clone()),
+                dvcid_drive_serials: None,
+                dvcid_error: None,
             }],
             fc_target_ports: Vec::new(),
+            multipath_ambiguous: false,
             pr,
         }
     }

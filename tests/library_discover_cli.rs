@@ -217,3 +217,98 @@ fn cli_library_discover_fails_on_http_error() {
     server.join().unwrap();
     assert!(!out.status.success(), "HTTP 500 必须让 CLI 返回失败");
 }
+
+#[test]
+fn cli_library_discover_distinguishes_unknown_and_unsupported_pr_states() {
+    let payload = json!({
+        "candidates": [
+            {
+                "changer_serial": "CH-INVIS",
+                "vendor": "IBM",
+                "product": "TS4300",
+                "revision": "1.0",
+                "drive_serials": ["DR-MISSING"],
+                "changer_target_ports": [],
+                "nodes": [
+                    {
+                        "node_id": 1,
+                        "endpoint": "10.0.0.1:7401",
+                        "changer_visible": true,
+                        "changer_paths": ["/dev/sg1"],
+                        "changer_target_ports": [],
+                        "multipath_ambiguous": false,
+                        "visible_drives": [],
+                        "missing_drives": ["DR-MISSING"]
+                    }
+                ],
+                "pr_status": [
+                    {"serial": "CH-INVIS", "kind": "changer", "visible": true, "pr_occupied": false, "pr_unsupported": false, "keys": []},
+                    {"serial": "DR-MISSING", "kind": "drive", "visible": false, "pr_occupied": false, "pr_unsupported": false, "keys": []}
+                ],
+                "eligible": false,
+                "blocking_reasons": [
+                    {"code": "drive_not_visible", "message": "驱动器 DR-MISSING 不可见", "device_serial": "DR-MISSING"}
+                ]
+            },
+            {
+                "changer_serial": "CH-NOPR",
+                "vendor": "IBM",
+                "product": "TS4300",
+                "revision": "1.0",
+                "drive_serials": ["DR-OK"],
+                "changer_target_ports": [],
+                "nodes": [
+                    {
+                        "node_id": 1,
+                        "endpoint": "10.0.0.1:7401",
+                        "changer_visible": true,
+                        "changer_paths": ["/dev/sg2"],
+                        "changer_target_ports": [],
+                        "multipath_ambiguous": false,
+                        "visible_drives": ["DR-OK"],
+                        "missing_drives": []
+                    }
+                ],
+                "pr_status": [
+                    {"serial": "CH-NOPR", "kind": "changer", "visible": true, "pr_occupied": false, "pr_unsupported": true, "keys": []},
+                    {"serial": "DR-OK", "kind": "drive", "visible": true, "pr_occupied": false, "pr_unsupported": false, "keys": []}
+                ],
+                "eligible": false,
+                "blocking_reasons": [
+                    {"code": "pr_unsupported", "message": "设备不支持 PR IN", "device_serial": "CH-NOPR"}
+                ]
+            }
+        ],
+        "node_errors": [],
+        "scanned_nodes": [1],
+        "warnings": []
+    })
+    .to_string();
+
+    let (addr, server) = serve_once("/admin/libraries/discover", 200, &payload);
+    let out = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+        .args(["-e", &addr, "library", "discover"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let invis_line = stdout
+        .lines()
+        .find(|line| line.contains("CH-INVIS"))
+        .unwrap_or_else(|| panic!("missing CH-INVIS row in:\n{stdout}"));
+    assert!(invis_line.contains("unknown"), "{invis_line}");
+    assert!(!invis_line.contains("clear"), "{invis_line}");
+
+    let nopr_line = stdout
+        .lines()
+        .find(|line| line.contains("CH-NOPR"))
+        .unwrap_or_else(|| panic!("missing CH-NOPR row in:\n{stdout}"));
+    assert!(nopr_line.contains("unsupported"), "{nopr_line}");
+    assert!(!nopr_line.contains("clear"), "{nopr_line}");
+}

@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::changer::commands::MediumChanger;
 use crate::changer::element::ElementType;
-use crate::daemon::executor::{DeviceKind, DeviceProvider, ManagedDevice, SgProvider};
+use crate::daemon::executor::{DeviceKind, DeviceProvider, ManagedDevice};
 use crate::error::{Result, TapeError};
 use crate::scsi::device::{ScsiDevice, ScsiResult};
 use crate::scsi::inquiry::{
@@ -102,14 +102,20 @@ impl PrObservation {
     }
 }
 
-/// 单个设备在节点上的可见路径及对应 FC 目标端口与 PR 观测。
+/// 单个设备在节点上的可见路径及对应 FC 目标端口、PR 与逐路径 DVCID 观测。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredDevicePath {
     pub device_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fc_target_port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fc_target_port_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr: Option<PrObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dvcid_drive_serials: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dvcid_error: Option<String>,
 }
 
 /// 节点上发现的未纳管机械手。
@@ -145,6 +151,9 @@ pub struct DiscoveredDrive {
     pub revision: String,
     pub paths: Vec<DiscoveredDevicePath>,
     pub fc_target_ports: Vec<String>,
+    /// 本节点是否观察到同一驱动器序列号的多条路径歧义（`paths.len() > 1`）。
+    #[serde(default)]
+    pub multipath_ambiguous: bool,
     pub pr: PrObservation,
 }
 
@@ -246,7 +255,18 @@ impl SgDeviceProviderFactory {
 }
 
 struct DynamicSgProvider {
-    inner: SgProvider,
+    spec: DynamicDeviceSpec,
+}
+
+/// 单条换带器路径的 FC Target Port 解析状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangerPathPort<'a> {
+    /// 已确认非 FC 路径（无 `rport-`）。
+    NonFc,
+    /// 已规范化的 FC Target Port WWPN。
+    Fc(&'a str),
+    /// 读取或规范化 FC Target Port 失败，禁止降级为非 FC 路径。
+    Error,
 }
 
 /// 单节点换带器路径绑定结果，用于统一前置校验（`validate_preflight`）与
@@ -259,6 +279,8 @@ pub enum ChangerPathBinding {
     Unique(usize),
     /// FC 换带器未指定 `changer_target_port`，禁止按 sg 顺序选择预留域。
     FcPortRequired,
+    /// 换带器存在读取或规范化 FC Target Port 失败的路径，无法确认唯一预留域。
+    PortReadError,
     /// 在目标端口（或非 FC 模式下）存在多条换带器路径，无法确认唯一预留域。
     Ambiguous {
         port: Option<String>,
@@ -266,22 +288,47 @@ pub enum ChangerPathBinding {
     },
 }
 
-/// 按各路径的规范化 FC Target Port 判定单节点换带器唯一绑定结果。
-pub fn evaluate_changer_path_binding(
-    path_ports: &[Option<&str>],
+/// 单节点驱动器路径绑定结果，用于统一前置校验与运行时动态绑定的唯一性判定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DrivePathBinding {
+    /// 本节点未匹配到目标驱动器路径。
+    NotFound,
+    /// 本节点唯一匹配 1 条驱动器路径（索引为在输入列表中的位置）。
+    Unique(usize),
+    /// 本节点存在多条匹配同一驱动器序列号的路径，无法唯一绑定。
+    Ambiguous { path_count: usize },
+}
+
+/// 按单节点驱动器路径数量判定唯一绑定结果。
+pub fn evaluate_drive_path_binding(path_count: usize) -> DrivePathBinding {
+    match path_count {
+        0 => DrivePathBinding::NotFound,
+        1 => DrivePathBinding::Unique(0),
+        path_count => DrivePathBinding::Ambiguous { path_count },
+    }
+}
+
+/// 按各路径的 FC Target Port 解析状态（区分非 FC、有效 FC WWPN 与读取错误）判定单节点换带器唯一绑定结果。
+pub fn evaluate_changer_path_binding_ports(
+    path_ports: &[ChangerPathPort<'_>],
     expected_port: Option<&str>,
 ) -> ChangerPathBinding {
+    if path_ports
+        .iter()
+        .any(|p| matches!(p, ChangerPathPort::Error))
+    {
+        return ChangerPathBinding::PortReadError;
+    }
     let mut matches = Vec::new();
     for (idx, port) in path_ports.iter().enumerate() {
         match expected_port {
-            None => {
-                if port.is_some() {
-                    return ChangerPathBinding::FcPortRequired;
-                }
-                matches.push(idx);
-            }
+            None => match port {
+                ChangerPathPort::Fc(_) => return ChangerPathBinding::FcPortRequired,
+                ChangerPathPort::NonFc => matches.push(idx),
+                ChangerPathPort::Error => unreachable!(),
+            },
             Some(expected) => {
-                if *port == Some(expected) {
+                if matches!(port, ChangerPathPort::Fc(p) if *p == expected) {
                     matches.push(idx);
                 }
             }
@@ -297,63 +344,160 @@ pub fn evaluate_changer_path_binding(
     }
 }
 
+/// 按各路径的规范化 FC Target Port 判定单节点换带器唯一绑定结果。
+pub fn evaluate_changer_path_binding(
+    path_ports: &[Option<&str>],
+    expected_port: Option<&str>,
+) -> ChangerPathBinding {
+    let ports: Vec<ChangerPathPort<'_>> = path_ports
+        .iter()
+        .map(|p| match p {
+            Some(port) => ChangerPathPort::Fc(port),
+            None => ChangerPathPort::NonFc,
+        })
+        .collect();
+    evaluate_changer_path_binding_ports(&ports, expected_port)
+}
+
 /// 按单节点换带器路径总数与各 FC WWPN 的路径计数判定唯一绑定结果。
-/// 与 [`evaluate_changer_path_binding`] 共享同一规则。
+/// 与 [`evaluate_changer_path_binding_ports`] 共享同一规则。
 pub fn evaluate_changer_port_counts(
     total_paths: usize,
     fc_port_path_counts: &BTreeMap<String, usize>,
     expected_port: Option<&str>,
 ) -> ChangerPathBinding {
+    evaluate_changer_port_counts_with_errors(total_paths, fc_port_path_counts, 0, expected_port)
+}
+
+/// 按单节点换带器路径总数、各 FC WWPN 路径计数及端口读取错误路径数判定唯一绑定结果。
+pub fn evaluate_changer_port_counts_with_errors(
+    total_paths: usize,
+    fc_port_path_counts: &BTreeMap<String, usize>,
+    fc_port_error_paths: usize,
+    expected_port: Option<&str>,
+) -> ChangerPathBinding {
     let fc_total: usize = fc_port_path_counts.values().sum();
-    let non_fc_count = total_paths.saturating_sub(fc_total);
-    let mut ports: Vec<Option<&str>> = Vec::with_capacity(total_paths);
+    let non_fc_count = total_paths.saturating_sub(fc_total.saturating_add(fc_port_error_paths));
+    let mut ports: Vec<ChangerPathPort<'_>> = Vec::with_capacity(total_paths);
+    for _ in 0..fc_port_error_paths {
+        ports.push(ChangerPathPort::Error);
+    }
     for (port, &count) in fc_port_path_counts {
         for _ in 0..count {
-            ports.push(Some(port.as_str()));
+            ports.push(ChangerPathPort::Fc(port.as_str()));
         }
     }
     for _ in 0..non_fc_count {
-        ports.push(None);
+        ports.push(ChangerPathPort::NonFc);
     }
-    evaluate_changer_path_binding(&ports, expected_port)
+    evaluate_changer_path_binding_ports(&ports, expected_port)
 }
 
-impl DeviceProvider for DynamicSgProvider {
-    fn open_all(&self) -> Result<Vec<ManagedDevice>> {
-        let expected_port = self
-            .inner
-            .changer_target_port
-            .as_deref()
-            .map(normalize_fc_target_port)
-            .transpose()?;
-        let mut changer_candidates: Vec<(PathBuf, Option<String>)> = Vec::new();
-        let mut selected = Vec::new();
+fn open_targets(
+    targets: Vec<ProbeTarget>,
+    spec: &DynamicDeviceSpec,
+    node_label: Option<u64>,
+) -> Result<Vec<ManagedDevice>> {
+    if spec.changer_serial.is_none() && spec.drive_serials.is_empty() {
+        return Ok(Vec::new());
+    }
+    let expected_port = spec
+        .changer_target_port
+        .as_deref()
+        .map(normalize_fc_target_port)
+        .transpose()?;
 
-        for path in enumerate_sg_nodes()? {
-            let Some(serial) = sysfs_unit_serial(&path) else {
-                continue;
-            };
-            if self.inner.changer_serial.as_deref() == Some(serial.as_str()) {
-                let port = fc_target_port(&path)?;
-                changer_candidates.push((path, port));
-            } else if self.inner.drive_serials.contains(&serial) {
-                selected.push(path);
-            }
+    let mut changer_candidates: Vec<(
+        String,
+        String,
+        Result<Option<String>>,
+        Box<dyn ScsiTransport + Send>,
+    )> = Vec::new();
+    let mut drive_candidates: BTreeMap<String, Vec<(String, Box<dyn ScsiTransport + Send>)>> =
+        BTreeMap::new();
+
+    for target in targets {
+        if let Some(cached) = target.cached_serial.as_deref()
+            && spec.changer_serial.as_deref() != Some(cached)
+            && !spec.drive_serials.iter().any(|d| d == cached)
+        {
+            continue;
         }
+        let Ok(dev) = (target.open)() else {
+            continue;
+        };
+        let Ok(inq) = standard_inquiry(dev.as_ref()) else {
+            continue;
+        };
+        let kind = match inq.peripheral_type {
+            PERIPHERAL_TYPE_CHANGER => DeviceKind::Changer,
+            PERIPHERAL_TYPE_TAPE => DeviceKind::Drive,
+            _ => continue,
+        };
+        let Some(serial) = read_unit_serial(dev.as_ref()) else {
+            continue;
+        };
 
-        let port_refs: Vec<Option<&str>> = changer_candidates
+        match kind {
+            DeviceKind::Changer if spec.changer_serial.as_deref() == Some(serial.as_str()) => {
+                changer_candidates.push((target.device_path, serial, target.fc_target_port, dev));
+            }
+            DeviceKind::Drive if spec.drive_serials.iter().any(|d| d == &serial) => {
+                drive_candidates
+                    .entry(serial)
+                    .or_default()
+                    .push((target.device_path, dev));
+            }
+            _ => {}
+        }
+    }
+
+    let mut found = Vec::new();
+    let node_prefix = node_label
+        .map(|id| format!("节点 {id} "))
+        .unwrap_or_default();
+
+    if let Some(expected_changer) = &spec.changer_serial {
+        let mut first_port_err: Option<String> = None;
+        let port_states: Vec<ChangerPathPort<'_>> = changer_candidates
             .iter()
-            .map(|(_, port)| port.as_deref())
+            .map(|(path, _, port_res, _)| match port_res {
+                Ok(Some(port)) => ChangerPathPort::Fc(port.as_str()),
+                Ok(None) => ChangerPathPort::NonFc,
+                Err(err) => {
+                    if first_port_err.is_none() {
+                        first_port_err = Some(format!("{path}: {err}"));
+                    }
+                    ChangerPathPort::Error
+                }
+            })
             .collect();
-        match evaluate_changer_path_binding(&port_refs, expected_port.as_deref()) {
-            ChangerPathBinding::NotFound => {}
+
+        match evaluate_changer_path_binding_ports(&port_states, expected_port.as_deref()) {
             ChangerPathBinding::Unique(idx) => {
-                selected.push(changer_candidates.swap_remove(idx).0);
+                let (path, serial, _, dev) = changer_candidates.swap_remove(idx);
+                found.push(ManagedDevice {
+                    name: format!("{serial} ({path})"),
+                    serial,
+                    kind: DeviceKind::Changer,
+                    dev,
+                });
+            }
+            ChangerPathBinding::NotFound => {
+                return Err(TapeError::NotReady(format!(
+                    "{node_prefix}找不到序列号为 {expected_changer} 的换带器（须匹配 FC 目标端口 {expected_port:?}）"
+                )));
             }
             ChangerPathBinding::FcPortRequired => {
                 return Err(TapeError::NotReady(
                     "FC 换带器必须配置 changer_target_port，禁止按 sg 顺序选择预留域".into(),
                 ));
+            }
+            ChangerPathBinding::PortReadError => {
+                return Err(TapeError::NotReady(format!(
+                    "{node_prefix}换带器 {expected_changer} 存在 FC 目标端口读取失败的路径（{}），无法确认唯一预留域",
+                    first_port_err.unwrap_or_else(|| "未知端口错误".into())
+                )));
             }
             ChangerPathBinding::Ambiguous { port, path_count } => {
                 return Err(TapeError::NotReady(match port {
@@ -364,7 +508,64 @@ impl DeviceProvider for DynamicSgProvider {
                 }));
             }
         }
-        self.inner.open_paths(selected)
+    }
+
+    let mut seen_drives = BTreeSet::new();
+    for drive_serial in &spec.drive_serials {
+        if !seen_drives.insert(drive_serial.as_str()) {
+            continue;
+        }
+        let mut candidates = drive_candidates.remove(drive_serial).unwrap_or_default();
+        match evaluate_drive_path_binding(candidates.len()) {
+            DrivePathBinding::Unique(idx) => {
+                let (path, dev) = candidates.swap_remove(idx);
+                found.push(ManagedDevice {
+                    name: format!("{drive_serial} ({path})"),
+                    serial: drive_serial.clone(),
+                    kind: DeviceKind::Drive,
+                    dev,
+                });
+            }
+            DrivePathBinding::NotFound => {
+                return Err(TapeError::NotReady(format!(
+                    "{node_prefix}找不到序列号为 {drive_serial} 的磁带驱动器"
+                )));
+            }
+            DrivePathBinding::Ambiguous { path_count } => {
+                let paths: Vec<&str> = candidates.iter().map(|(p, _)| p.as_str()).collect();
+                return Err(TapeError::NotReady(format!(
+                    "{node_prefix}驱动器 {drive_serial} 存在 {path_count} 条重复路径 [{}]，无法唯一绑定",
+                    paths.join(", ")
+                )));
+            }
+        }
+    }
+
+    Ok(found)
+}
+
+fn sg_probe_targets() -> Result<Vec<ProbeTarget>> {
+    let paths = enumerate_sg_nodes()?;
+    Ok(paths
+        .into_iter()
+        .filter_map(|path| {
+            let device_path = path.to_str()?.to_owned();
+            let cached_serial = sysfs_unit_serial(&path);
+            let fc_port = fc_target_port(&path);
+            let open_path = device_path.clone();
+            Some(ProbeTarget {
+                device_path,
+                cached_serial,
+                fc_target_port: fc_port,
+                open: Box::new(move || Ok(Box::new(ScsiDevice::open(&open_path)?))),
+            })
+        })
+        .collect())
+}
+
+impl DeviceProvider for DynamicSgProvider {
+    fn open_all(&self) -> Result<Vec<ManagedDevice>> {
+        open_targets(sg_probe_targets()?, &self.spec, None)
     }
 }
 
@@ -376,7 +577,7 @@ impl DeviceProviderFactory for SgDeviceProviderFactory {
             .map(normalize_fc_target_port)
             .transpose()?;
         Ok(Box::new(DynamicSgProvider {
-            inner: SgProvider {
+            spec: DynamicDeviceSpec {
                 changer_serial: spec.changer_serial.clone(),
                 changer_target_port: normalized_port,
                 drive_serials: spec.drive_serials.clone(),
@@ -518,128 +719,54 @@ pub struct SimDeviceProviderFactory {
 struct SimDynamicProvider {
     topology: SimTopology,
     node_id: u64,
-    changer_serial: Option<String>,
-    changer_target_port: Option<String>,
-    drive_serials: Vec<String>,
+    spec: DynamicDeviceSpec,
+}
+
+fn sim_probe_targets(topology: &SimTopology, node_id: u64) -> Vec<ProbeTarget> {
+    let endpoints = topology
+        .state
+        .lock()
+        .unwrap()
+        .nodes
+        .get(&node_id)
+        .cloned()
+        .unwrap_or_default();
+    endpoints
+        .into_iter()
+        .map(|ep| {
+            let fc_target_port = ep
+                .fc_target_port
+                .as_deref()
+                .map(normalize_fc_target_port)
+                .transpose();
+            let device_path = ep.device_path.clone();
+            let log = Arc::clone(&topology.state);
+            let opener = Arc::clone(&ep.opener);
+            ProbeTarget {
+                device_path: ep.device_path,
+                cached_serial: ep.cached_serial,
+                fc_target_port,
+                open: Box::new(move || {
+                    let inner = opener()?;
+                    Ok(Box::new(RecordingTransport {
+                        inner,
+                        node_id,
+                        device_path,
+                        log,
+                    }))
+                }),
+            }
+        })
+        .collect()
 }
 
 impl DeviceProvider for SimDynamicProvider {
     fn open_all(&self) -> Result<Vec<ManagedDevice>> {
-        let mut wanted: Vec<(String, DeviceKind)> = self
-            .drive_serials
-            .iter()
-            .map(|s| (s.clone(), DeviceKind::Drive))
-            .collect();
-        if let Some(c) = &self.changer_serial {
-            wanted.push((c.clone(), DeviceKind::Changer));
-        }
-        if wanted.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let endpoints = self
-            .topology
-            .state
-            .lock()
-            .unwrap()
-            .nodes
-            .get(&self.node_id)
-            .cloned()
-            .unwrap_or_default();
-
-        let mut changer_candidates: Vec<(
-            String,
-            String,
-            Option<String>,
-            Box<dyn ScsiTransport + Send>,
-        )> = Vec::new();
-        let mut found = Vec::new();
-
-        for ep in endpoints {
-            let port = ep
-                .fc_target_port
-                .as_deref()
-                .map(normalize_fc_target_port)
-                .transpose()?;
-            if let Some(cached) = ep.cached_serial.as_deref()
-                && self.changer_serial.as_deref() != Some(cached)
-                && !self.drive_serials.iter().any(|d| d == cached)
-            {
-                continue;
-            }
-            let inner = (ep.opener)()?;
-            let dev: Box<dyn ScsiTransport + Send> = Box::new(RecordingTransport {
-                inner,
-                node_id: self.node_id,
-                device_path: ep.device_path.clone(),
-                log: Arc::clone(&self.topology.state),
-            });
-            let Some(serial) = read_unit_serial(dev.as_ref()) else {
-                continue;
-            };
-
-            if self.changer_serial.as_deref() == Some(serial.as_str()) {
-                changer_candidates.push((ep.device_path, serial, port, dev));
-                continue;
-            }
-
-            if let Some(i) = wanted
-                .iter()
-                .position(|(s, kind)| *kind == DeviceKind::Drive && *s == serial)
-            {
-                let (s, kind) = wanted.remove(i);
-                found.push(ManagedDevice {
-                    name: format!("{} ({})", s, ep.device_path),
-                    serial: s,
-                    kind,
-                    dev,
-                });
-            }
-        }
-
-        let port_refs: Vec<Option<&str>> = changer_candidates
-            .iter()
-            .map(|(_, _, port, _)| port.as_deref())
-            .collect();
-        match evaluate_changer_path_binding(&port_refs, self.changer_target_port.as_deref()) {
-            ChangerPathBinding::NotFound => {}
-            ChangerPathBinding::Unique(idx) => {
-                let (path, serial, _, dev) = changer_candidates.swap_remove(idx);
-                if let Some(i) = wanted
-                    .iter()
-                    .position(|(s, kind)| *kind == DeviceKind::Changer && *s == serial)
-                {
-                    wanted.remove(i);
-                }
-                found.push(ManagedDevice {
-                    name: format!("{} ({})", serial, path),
-                    serial,
-                    kind: DeviceKind::Changer,
-                    dev,
-                });
-            }
-            ChangerPathBinding::FcPortRequired => {
-                return Err(TapeError::NotReady(
-                    "FC 换带器必须配置 changer_target_port，禁止按 sg 顺序选择预留域".into(),
-                ));
-            }
-            ChangerPathBinding::Ambiguous { port, path_count } => {
-                return Err(TapeError::NotReady(match port {
-                    Some(port) => format!(
-                        "FC 换带器在目标端口 {port} 下存在 {path_count} 个路径，无法确认唯一预留域"
-                    ),
-                    None => "非 FC 换带器存在多个路径，无法确认统一预留域".into(),
-                }));
-            }
-        }
-
-        if let Some((s, _)) = wanted.first() {
-            return Err(TapeError::NotReady(format!(
-                "节点 {} 找不到序列号为 {} 的设备（换带器须匹配 FC 目标端口 {:?}）",
-                self.node_id, s, self.changer_target_port
-            )));
-        }
-        Ok(found)
+        open_targets(
+            sim_probe_targets(&self.topology, self.node_id),
+            &self.spec,
+            Some(self.node_id),
+        )
     }
 }
 
@@ -653,9 +780,11 @@ impl DeviceProviderFactory for SimDeviceProviderFactory {
         Ok(Box::new(SimDynamicProvider {
             topology: self.topology.clone(),
             node_id: self.node_id,
-            changer_serial: spec.changer_serial.clone(),
-            changer_target_port: normalized_port,
-            drive_serials: spec.drive_serials.clone(),
+            spec: DynamicDeviceSpec {
+                changer_serial: spec.changer_serial.clone(),
+                changer_target_port: normalized_port,
+                drive_serials: spec.drive_serials.clone(),
+            },
         }))
     }
 }
@@ -701,23 +830,11 @@ impl SgNodeDiscovery {
 
 impl NodeDeviceDiscovery for SgNodeDiscovery {
     fn discover(&self, filter: &DiscoveryFilter) -> Result<NodeDiscoveryReport> {
-        let paths = enumerate_sg_nodes()?;
-        let targets = paths
-            .into_iter()
-            .filter_map(|path| {
-                let device_path = path.to_str()?.to_owned();
-                let cached_serial = sysfs_unit_serial(&path);
-                let fc_port = fc_target_port(&path);
-                let open_path = device_path.clone();
-                Some(ProbeTarget {
-                    device_path,
-                    cached_serial,
-                    fc_target_port: fc_port,
-                    open: Box::new(move || Ok(Box::new(ScsiDevice::open(&open_path)?))),
-                })
-            })
-            .collect();
-        Ok(discover_targets(targets, filter, Some(&self.lock_dir)))
+        Ok(discover_targets(
+            sg_probe_targets()?,
+            filter,
+            Some(&self.lock_dir),
+        ))
     }
 }
 
@@ -923,6 +1040,45 @@ fn is_skipped_serial(serial: &str, filter: &DiscoveryFilter, lock_dir: Option<&P
         || lock_dir.is_some_and(|dir| is_device_locked_in(dir, serial))
 }
 
+fn summarize_changer_dvcid(paths: &[DiscoveredDevicePath]) -> (Vec<String>, Option<String>) {
+    let mut all_serials = BTreeSet::new();
+    let mut valid_sets: Vec<(&str, BTreeSet<String>)> = Vec::new();
+    let mut first_error: Option<String> = None;
+
+    for p in paths {
+        if let Some(err) = &p.dvcid_error
+            && first_error.is_none()
+        {
+            first_error = Some(err.clone());
+        }
+        if let Some(serials) = &p.dvcid_drive_serials {
+            let set: BTreeSet<String> = serials.iter().cloned().collect();
+            for s in &set {
+                all_serials.insert(s.clone());
+            }
+            valid_sets.push((p.device_path.as_str(), set));
+        }
+    }
+
+    if first_error.is_none()
+        && let Some((first_path, first_set)) = valid_sets.first()
+    {
+        for (other_path, other_set) in valid_sets.iter().skip(1) {
+            if other_set != first_set {
+                let diff: Vec<String> =
+                    first_set.symmetric_difference(other_set).cloned().collect();
+                first_error = Some(format!(
+                    "不同控制路径（{first_path} 与 {other_path}）读取的 DVCID 驱动器集合不一致（差异：[{}]）",
+                    diff.join(", ")
+                ));
+                break;
+            }
+        }
+    }
+
+    (all_serials.into_iter().collect(), first_error)
+}
+
 fn discover_targets(
     targets: Vec<ProbeTarget>,
     filter: &DiscoveryFilter,
@@ -933,8 +1089,6 @@ fn discover_targets(
         product: String,
         revision: String,
         paths: Vec<DiscoveredDevicePath>,
-        dvcid_drive_serials: Option<Vec<String>>,
-        dvcid_error: Option<String>,
     }
     struct DriveAccum {
         vendor: String,
@@ -994,45 +1148,45 @@ fn discover_targets(
             continue;
         }
 
-        let fc_port = match target.fc_target_port {
-            Ok(port) => port,
+        let (fc_port, fc_port_error) = match target.fc_target_port {
+            Ok(port) => (port, None),
             Err(e) => {
+                let err_str = e.to_string();
                 warnings.push(format!(
                     "设备 {} ({}) FC 目标端口无效：{}",
-                    target.device_path, serial, e
+                    target.device_path, serial, err_str
                 ));
-                None
+                (None, Some(err_str))
             }
         };
 
         let pr_obs = probe_pr(dev.as_ref());
-        let path_entry = DiscoveredDevicePath {
+        let mut path_entry = DiscoveredDevicePath {
             device_path: target.device_path,
             fc_target_port: fc_port,
+            fc_target_port_error: fc_port_error,
             pr: Some(pr_obs),
+            dvcid_drive_serials: None,
+            dvcid_error: None,
         };
 
         if inq.peripheral_type == PERIPHERAL_TYPE_CHANGER {
+            // 逐控制路径（逐 WWPN）独立探测并保留 DVCID 结果，禁止首路径成功后跳过其他路径。
+            match probe_changer_dvcid(dev.as_ref()) {
+                Ok(drive_serials) => {
+                    path_entry.dvcid_drive_serials = Some(drive_serials);
+                }
+                Err(e) => {
+                    path_entry.dvcid_error = Some(e.to_string());
+                }
+            }
             let entry = changers.entry(serial).or_insert_with(|| ChangerAccum {
                 vendor: inq.vendor,
                 product: inq.product,
                 revision: inq.revision,
                 paths: Vec::new(),
-                dvcid_drive_serials: None,
-                dvcid_error: None,
             });
             entry.paths.push(path_entry);
-            if entry.dvcid_drive_serials.is_none() {
-                match probe_changer_dvcid(dev.as_ref()) {
-                    Ok(drive_serials) => {
-                        entry.dvcid_drive_serials = Some(drive_serials);
-                        entry.dvcid_error = None;
-                    }
-                    Err(e) => {
-                        entry.dvcid_error = Some(e.to_string());
-                    }
-                }
-            }
         } else {
             let entry = drives.entry(serial).or_insert_with(|| DriveAccum {
                 vendor: inq.vendor,
@@ -1051,6 +1205,7 @@ fn discover_targets(
             let fc_port_path_counts = collect_fc_port_path_counts(&acc.paths);
             let multipath_ambiguous = is_changer_multipath_ambiguous(&acc.paths, &fc_target_ports);
             let pr = aggregate_pr_observations(&acc.paths);
+            let (dvcid_drive_serials, dvcid_error) = summarize_changer_dvcid(&acc.paths);
             DiscoveredChanger {
                 serial,
                 vendor: acc.vendor,
@@ -1060,8 +1215,8 @@ fn discover_targets(
                 fc_target_ports,
                 fc_port_path_counts,
                 multipath_ambiguous,
-                dvcid_drive_serials: acc.dvcid_drive_serials.unwrap_or_default(),
-                dvcid_error: acc.dvcid_error,
+                dvcid_drive_serials,
+                dvcid_error,
                 pr,
             }
         })
@@ -1071,6 +1226,7 @@ fn discover_targets(
         .into_iter()
         .map(|(serial, acc)| {
             let fc_target_ports = collect_fc_ports(&acc.paths);
+            let multipath_ambiguous = acc.paths.len() > 1;
             let pr = aggregate_pr_observations(&acc.paths);
             DiscoveredDrive {
                 serial,
@@ -1079,6 +1235,7 @@ fn discover_targets(
                 revision: acc.revision,
                 paths: acc.paths,
                 fc_target_ports,
+                multipath_ambiguous,
                 pr,
             }
         })
@@ -1094,44 +1251,11 @@ fn discover_targets(
 
 impl NodeDeviceDiscovery for SimNodeDiscovery {
     fn discover(&self, filter: &DiscoveryFilter) -> Result<NodeDiscoveryReport> {
-        let endpoints = self
-            .topology
-            .state
-            .lock()
-            .unwrap()
-            .nodes
-            .get(&self.node_id)
-            .cloned()
-            .unwrap_or_default();
-        let targets = endpoints
-            .into_iter()
-            .map(|ep| {
-                let fc_target_port = ep
-                    .fc_target_port
-                    .as_deref()
-                    .map(normalize_fc_target_port)
-                    .transpose();
-                let node_id = self.node_id;
-                let device_path = ep.device_path.clone();
-                let log = Arc::clone(&self.topology.state);
-                let opener = Arc::clone(&ep.opener);
-                ProbeTarget {
-                    device_path: ep.device_path,
-                    cached_serial: ep.cached_serial,
-                    fc_target_port,
-                    open: Box::new(move || {
-                        let inner = opener()?;
-                        Ok(Box::new(RecordingTransport {
-                            inner,
-                            node_id,
-                            device_path,
-                            log,
-                        }))
-                    }),
-                }
-            })
-            .collect();
-        Ok(discover_targets(targets, filter, self.lock_dir.as_deref()))
+        Ok(discover_targets(
+            sim_probe_targets(&self.topology, self.node_id),
+            filter,
+            self.lock_dir.as_deref(),
+        ))
     }
 }
 
@@ -1786,5 +1910,266 @@ mod tests {
         );
         let dup_err = dup.dvcid_error.as_deref().expect("应记录重复 DVCID 错误");
         assert!(dup_err.contains("DRV-SAME"), "{dup_err}");
+    }
+
+    #[test]
+    fn rejects_duplicate_drive_paths_regardless_of_sg_order_and_enforces_peripheral_type() {
+        let lib = SimLibrary::with_serials("SHARED-SER-01", vec!["DRV-DUP-01".into()], 2, 1);
+        lib.enable_changer_pr();
+
+        // (a) 同一驱动器序列号在单节点出现两条 /dev/sg* 路径，正序与倒序均必须拒绝绑定
+        for paths in [("/dev/sg1", "/dev/sg2"), ("/dev/sg9", "/dev/sg3")] {
+            let topo = SimTopology::new();
+            topo.attach_drive(1, paths.0, &lib, 0, 1, None);
+            topo.attach_drive(1, paths.1, &lib, 0, 1, None);
+
+            let report = topo
+                .discovery_for(1)
+                .discover(&DiscoveryFilter::default())
+                .expect("discovery should succeed");
+            assert_eq!(report.drives.len(), 1);
+            assert_eq!(report.drives[0].paths.len(), 2);
+            assert!(
+                report.drives[0].multipath_ambiguous,
+                "重复驱动器路径必须标记 multipath_ambiguous"
+            );
+
+            let err = topo
+                .provider_factory_for(1)
+                .open_scoped(&DynamicDeviceSpec::drive("DRV-DUP-01"))
+                .err()
+                .expect("重复驱动器路径禁止静默选取首个 sg 节点");
+            assert!(err.to_string().contains("重复路径"), "{err}");
+        }
+
+        // (b) 同一序列号但外设类型不匹配（请求驱动器但 LUN 是换带器 0x08，或反之）必须拒绝
+        let topo = SimTopology::new();
+        topo.attach_changer(1, "/dev/sg10", &lib, 1, None);
+        topo.attach_drive(1, "/dev/sg11", &lib, 0, 1, None);
+
+        let factory = topo.provider_factory_for(1);
+        // 换带器序列号 SHARED-SER-01 不能作为驱动器打开
+        assert!(
+            factory
+                .open_scoped(&DynamicDeviceSpec::drive("SHARED-SER-01"))
+                .is_err(),
+            "peripheral_type=0x08 的换带器不得被当作驱动器绑定"
+        );
+        // 驱动器序列号 DRV-DUP-01 不能作为换带器打开
+        assert!(
+            factory
+                .open_scoped(&DynamicDeviceSpec::changer("DRV-DUP-01", None))
+                .is_err(),
+            "peripheral_type=0x01 的驱动器不得被当作换带器绑定"
+        );
+    }
+
+    #[test]
+    fn runtime_falls_back_to_live_vpd_when_sysfs_cache_missing_and_propagates_fc_port_errors() {
+        let lib = SimLibrary::with_serials("CH-NOCACHE-01", vec!["DRV-NOCACHE-01".into()], 2, 1);
+        lib.enable_changer_pr();
+
+        // 模拟生产路径：sysfs vpd_pg80 缓存缺失（cached_serial = None），但实时 VPD 0x80 INQUIRY 成功
+        let lib_ch = lib.clone();
+        let lib_dr = lib.clone();
+        let discovery_targets = vec![
+            ProbeTarget {
+                device_path: "/dev/sg1".into(),
+                cached_serial: None,
+                fc_target_port: Ok(None),
+                open: Box::new(move || Ok(Box::new(lib_ch.changer_as(1)))),
+            },
+            ProbeTarget {
+                device_path: "/dev/sg2".into(),
+                cached_serial: None,
+                fc_target_port: Ok(None),
+                open: Box::new(move || Ok(Box::new(lib_dr.drive_as(0, 1)))),
+            },
+        ];
+        let report = discover_targets(discovery_targets, &DiscoveryFilter::default(), None);
+        assert_eq!(report.changers.len(), 1);
+        assert_eq!(report.changers[0].serial, "CH-NOCACHE-01");
+        assert_eq!(report.drives.len(), 1);
+        assert_eq!(report.drives[0].serial, "DRV-NOCACHE-01");
+
+        let lib_ch = lib.clone();
+        let lib_dr = lib.clone();
+        let runtime_targets = vec![
+            ProbeTarget {
+                device_path: "/dev/sg1".into(),
+                cached_serial: None,
+                fc_target_port: Ok(None),
+                open: Box::new(move || Ok(Box::new(lib_ch.changer_as(1)))),
+            },
+            ProbeTarget {
+                device_path: "/dev/sg2".into(),
+                cached_serial: None,
+                fc_target_port: Ok(None),
+                open: Box::new(move || Ok(Box::new(lib_dr.drive_as(0, 1)))),
+            },
+        ];
+        let opened = open_targets(
+            runtime_targets,
+            &DynamicDeviceSpec::library("CH-NOCACHE-01", None, vec!["DRV-NOCACHE-01".into()]),
+            None,
+        )
+        .expect("sysfs vpd_pg80 缺失时运行时须回退到实时 VPD 0x80 并成功绑定");
+        assert_eq!(opened.len(), 2);
+
+        // FC 目标端口读取错误在发现与运行时均须区别于非 FC 设备，不得降级为 None
+        let lib_err1 = lib.clone();
+        let err_discovery = discover_targets(
+            vec![ProbeTarget {
+                device_path: "/dev/sg3".into(),
+                cached_serial: Some("CH-NOCACHE-01".into()),
+                fc_target_port: Err(TapeError::NotReady("port_name 读取失败".into())),
+                open: Box::new(move || Ok(Box::new(lib_err1.changer_as(1)))),
+            }],
+            &DiscoveryFilter::default(),
+            None,
+        );
+        assert_eq!(err_discovery.changers.len(), 1);
+        assert!(err_discovery.changers[0].paths[0].fc_target_port.is_none());
+        assert!(
+            err_discovery.changers[0].paths[0]
+                .fc_target_port_error
+                .is_some(),
+            "发现阶段不得将 FC 端口读取错误静默降级为非 FC 设备"
+        );
+
+        let lib_err2 = lib.clone();
+        let runtime_err = open_targets(
+            vec![ProbeTarget {
+                device_path: "/dev/sg3".into(),
+                cached_serial: Some("CH-NOCACHE-01".into()),
+                fc_target_port: Err(TapeError::NotReady("port_name 读取失败".into())),
+                open: Box::new(move || Ok(Box::new(lib_err2.changer_as(1)))),
+            }],
+            &DynamicDeviceSpec::changer("CH-NOCACHE-01", None),
+            None,
+        )
+        .err()
+        .expect("运行时遇 FC 端口读取错误必须拒绝绑定");
+        assert!(
+            runtime_err.to_string().contains("FC 目标端口"),
+            "{runtime_err}"
+        );
+    }
+
+    #[test]
+    fn probes_and_preserves_per_wwpn_dvcid_without_short_circuiting() {
+        use crate::scsi::sense::SenseInfo;
+
+        struct FailingDvcidChanger {
+            serial: &'static str,
+        }
+        impl ScsiTransport for FailingDvcidChanger {
+            fn identity(&self) -> &str {
+                self.serial
+            }
+            fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+                unreachable!()
+            }
+            fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+                unreachable!()
+            }
+            fn execute_read(&self, cdb: &[u8], out: &mut [u8], _: u32) -> Result<ScsiResult> {
+                match cdb[0] {
+                    opcode::INQUIRY if cdb[1] & 0x01 == 0 => {
+                        out.fill(0);
+                        out[0] = PERIPHERAL_TYPE_CHANGER;
+                        out[4] = 91;
+                        out[8..16].copy_from_slice(b"IBM     ");
+                        out[16..32].copy_from_slice(b"3573-TL         ");
+                        out[32..36].copy_from_slice(b"0001");
+                        Ok(ScsiResult {
+                            status: 0,
+                            sense: SenseInfo::from_bytes(&[]),
+                            transferred: 96,
+                            duration_ms: 0,
+                        })
+                    }
+                    opcode::INQUIRY => {
+                        out.fill(0);
+                        out[0] = PERIPHERAL_TYPE_CHANGER;
+                        out[1] = 0x80;
+                        let s = self.serial.as_bytes();
+                        out[2..4].copy_from_slice(&(s.len() as u16).to_be_bytes());
+                        out[4..4 + s.len()].copy_from_slice(s);
+                        Ok(ScsiResult {
+                            status: 0,
+                            sense: SenseInfo::from_bytes(&[]),
+                            transferred: 4 + s.len(),
+                            duration_ms: 0,
+                        })
+                    }
+                    opcode::PERSISTENT_RESERVE_IN => {
+                        out.fill(0);
+                        Ok(ScsiResult {
+                            status: 0,
+                            sense: SenseInfo::from_bytes(&[]),
+                            transferred: 8,
+                            duration_ms: 0,
+                        })
+                    }
+                    opcode::MODE_SENSE_10 => Err(TapeError::ScsiCommand {
+                        status: 0x02,
+                        sense_key: 0x02,
+                        asc: 0x04,
+                        ascq: 0x01,
+                        sense: None,
+                    }),
+                    other => panic!("unexpected opcode 0x{other:02x}"),
+                }
+            }
+        }
+
+        let lib = SimLibrary::with_serials("CH-DUAL-WWPN", vec!["DRV-WWPN-01".into()], 2, 1);
+        lib.enable_changer_pr();
+
+        let topo = SimTopology::new();
+        // WWPN A 成功返回 DVCID，WWPN B 读取 DVCID 失败
+        topo.attach_changer(1, "/dev/sg1", &lib, 1, Some("0x5000e1117018600a"));
+        topo.attach_custom(
+            1,
+            "/dev/sg2",
+            Some("CH-DUAL-WWPN".into()),
+            Some("0x5000e1117018600b"),
+            || {
+                Ok(Box::new(FailingDvcidChanger {
+                    serial: "CH-DUAL-WWPN",
+                }))
+            },
+        );
+
+        let report = topo
+            .discovery_for(1)
+            .discover(&DiscoveryFilter::default())
+            .expect("discovery should succeed");
+        assert_eq!(report.changers.len(), 1);
+        let ch = &report.changers[0];
+        assert_eq!(ch.paths.len(), 2);
+
+        let path_a = ch
+            .paths
+            .iter()
+            .find(|p| p.fc_target_port.as_deref() == Some("0x5000e1117018600a"))
+            .unwrap();
+        assert_eq!(
+            path_a.dvcid_drive_serials.as_deref(),
+            Some(&["DRV-WWPN-01".to_string()][..])
+        );
+        assert!(path_a.dvcid_error.is_none());
+
+        let path_b = ch
+            .paths
+            .iter()
+            .find(|p| p.fc_target_port.as_deref() == Some("0x5000e1117018600b"))
+            .unwrap();
+        assert!(path_b.dvcid_drive_serials.is_none());
+        assert!(
+            path_b.dvcid_error.is_some(),
+            "WWPN B 不得跳过 DVCID 探测或继承 WWPN A 的结果"
+        );
     }
 }

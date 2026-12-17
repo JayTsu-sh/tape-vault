@@ -2761,3 +2761,157 @@ async fn concurrent_same_operation_put_is_idempotent_and_payload_mismatch_confli
     );
     task2.abort();
 }
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn explicit_wwpn_dvcid_failure_returns_412_with_zero_fdb_writes() {
+    use tape_rs::error::TapeError;
+    use tape_rs::scsi::cdb::opcode;
+    use tape_rs::scsi::device::ScsiResult;
+    use tape_rs::scsi::sense::SenseInfo;
+    use tape_rs::scsi::transport::ScsiTransport;
+
+    struct FailingDvcidChanger {
+        serial: String,
+    }
+    impl ScsiTransport for FailingDvcidChanger {
+        fn identity(&self) -> &str {
+            &self.serial
+        }
+        fn execute_no_data(&self, _: &[u8], _: u32) -> tape_rs::error::Result<ScsiResult> {
+            unreachable!()
+        }
+        fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> tape_rs::error::Result<ScsiResult> {
+            unreachable!()
+        }
+        fn execute_read(
+            &self,
+            cdb: &[u8],
+            out: &mut [u8],
+            _: u32,
+        ) -> tape_rs::error::Result<ScsiResult> {
+            match cdb[0] {
+                opcode::INQUIRY if cdb[1] & 0x01 == 0 => {
+                    out.fill(0);
+                    out[0] = 0x08;
+                    out[4] = 91;
+                    out[8..16].copy_from_slice(b"IBM     ");
+                    out[16..32].copy_from_slice(b"3573-TL         ");
+                    out[32..36].copy_from_slice(b"0001");
+                    Ok(ScsiResult {
+                        status: 0,
+                        sense: SenseInfo::from_bytes(&[]),
+                        transferred: 96,
+                        duration_ms: 0,
+                    })
+                }
+                opcode::INQUIRY => {
+                    out.fill(0);
+                    out[0] = 0x08;
+                    out[1] = 0x80;
+                    let s = self.serial.as_bytes();
+                    out[2..4].copy_from_slice(&(s.len() as u16).to_be_bytes());
+                    out[4..4 + s.len()].copy_from_slice(s);
+                    Ok(ScsiResult {
+                        status: 0,
+                        sense: SenseInfo::from_bytes(&[]),
+                        transferred: 4 + s.len(),
+                        duration_ms: 0,
+                    })
+                }
+                opcode::PERSISTENT_RESERVE_IN => {
+                    out.fill(0);
+                    Ok(ScsiResult {
+                        status: 0,
+                        sense: SenseInfo::from_bytes(&[]),
+                        transferred: 8,
+                        duration_ms: 0,
+                    })
+                }
+                opcode::MODE_SENSE_10 => Err(TapeError::ScsiCommand {
+                    status: 0x02,
+                    sense_key: 0x02,
+                    asc: 0x04,
+                    ascq: 0x01,
+                    sense: None,
+                }),
+                other => panic!("unexpected opcode 0x{other:02x}"),
+            }
+        }
+    }
+
+    let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    boot_fdb();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
+
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+    let lib_serial = format!("WWPNFAIL-{suffix}");
+    let drv_serial = format!("DRVWWPN-{suffix}");
+    let sim_lib = SimLibrary::with_serials(lib_serial.clone(), vec![drv_serial], 2, 1);
+    sim_lib.enable_changer_pr();
+
+    let wwpn_a = "0x5000e1117018600a";
+    let wwpn_b = "0x5000e1117018600b";
+    let topology = SimTopology::new();
+    // 节点 1 同时看到双 WWPN：WWPN A 成功返回 DVCID，WWPN B 读取 DVCID 失败
+    topology.attach_changer(1, "/dev/sg10", &sim_lib, 1, Some(wwpn_a));
+    let failing_serial = lib_serial.clone();
+    topology.attach_custom(
+        1,
+        "/dev/sg11",
+        Some(lib_serial.clone()),
+        Some(wwpn_b),
+        move || {
+            Ok(Box::new(FailingDvcidChanger {
+                serial: failing_serial.clone(),
+            }))
+        },
+    );
+    topology.attach_drive(1, "/dev/sg12", &sim_lib, 0, 1, None);
+
+    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
+    let addr = cluster.follower_addr();
+
+    let op_b = Uuid::new_v4();
+    let ns_b = Uuid::new_v4();
+    let (st, fail_body) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/onboard/{op_b}"),
+        &[],
+        Some(&json!({
+            "version": 1,
+            "changer_serial": lib_serial,
+            "namespace": ns_b,
+            "changer_target_port": wwpn_b
+        })),
+    )
+    .await;
+    assert_eq!(
+        st, 412,
+        "显式选择 DVCID 失败的 WWPN B 必须返回 412，实际 {st}: {fail_body}"
+    );
+    assert!(
+        fail_body["blocking_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["code"] == "dvcid_failed"),
+        "应报告 dvcid_failed：{fail_body}"
+    );
+    // 确认零 FDB 写入
+    assert!(
+        catalog.get_library_onboard(op_b).await.unwrap().is_none(),
+        "412 失败不得写入 onboard 操作记录"
+    );
+    assert!(
+        catalog
+            .get_managed_library(&lib_serial)
+            .await
+            .unwrap()
+            .is_none(),
+        "412 失败不得写入受管带库记录"
+    );
+
+    cluster.shutdown();
+}

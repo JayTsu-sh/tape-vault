@@ -2,7 +2,7 @@
 //! 跨节点 Raft 范围复制与动态运行时挂载器。
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -23,13 +23,15 @@ use uuid::Uuid;
 
 use crate::daemon::changer;
 use crate::daemon::discovery::{
-    ChangerPathBinding, DeviceProviderFactory, DynamicDeviceSpec, evaluate_changer_port_counts,
+    ChangerPathBinding, DeviceProviderFactory, DynamicDeviceSpec,
+    evaluate_changer_port_counts_with_errors,
 };
 use crate::daemon::drive;
 use crate::daemon::executor::DeviceCatalog;
 use crate::daemon::file_service::{BatchPolicy, FileService};
 use crate::daemon::http::discover::{
-    self, BlockingReason, ClusterDiscoveryResponse, DiscoverConfig,
+    self, BlockingReason, CandidateChangerPath, CandidateNodeVisibility, ClusterDiscoveryResponse,
+    DiscoverConfig,
 };
 use crate::daemon::http::{DynamicLibraryRegistry, json_reply as reply};
 use crate::daemon::media_read::ReadStorageBudget;
@@ -140,6 +142,127 @@ pub fn onboard_router(config: OnboardConfig) -> Router {
         .with_state(state)
 }
 
+fn derive_dvcid_for_paths(
+    changer_serial: &str,
+    paths: &[(u64, &CandidateChangerPath)],
+) -> std::result::Result<Vec<String>, PreflightFailure> {
+    if paths.is_empty() {
+        return Err(PreflightFailure {
+            status: StatusCode::PRECONDITION_FAILED,
+            error: "preflight_failed",
+            detail: format!("机械手 {changer_serial} 在目标控制路径上缺少有效的 DVCID 观测"),
+            blocking_reasons: vec![BlockingReason {
+                code: "dvcid_failed".into(),
+                message: format!("机械手 {changer_serial} 在目标控制路径上缺少有效的 DVCID 观测"),
+                device_serial: Some(changer_serial.to_owned()),
+            }],
+        });
+    }
+
+    let mut sets: Vec<(u64, &str, BTreeSet<String>)> = Vec::new();
+    for (node_id, path) in paths {
+        if let Some(err) = &path.dvcid_error {
+            let msg = format!(
+                "机械手 {changer_serial} 在节点 {node_id} 路径 {} 读取 DVCID 驱动器列表失败：{err}",
+                path.device_path
+            );
+            return Err(PreflightFailure {
+                status: StatusCode::PRECONDITION_FAILED,
+                error: "preflight_failed",
+                detail: msg.clone(),
+                blocking_reasons: vec![BlockingReason {
+                    code: "dvcid_failed".into(),
+                    message: msg,
+                    device_serial: Some(changer_serial.to_owned()),
+                }],
+            });
+        }
+        let Some(serials) = &path.dvcid_drive_serials else {
+            let msg = format!(
+                "机械手 {changer_serial} 在节点 {node_id} 路径 {} 未返回有效的 DVCID 驱动器列表",
+                path.device_path
+            );
+            return Err(PreflightFailure {
+                status: StatusCode::PRECONDITION_FAILED,
+                error: "preflight_failed",
+                detail: msg.clone(),
+                blocking_reasons: vec![BlockingReason {
+                    code: "dvcid_failed".into(),
+                    message: msg,
+                    device_serial: Some(changer_serial.to_owned()),
+                }],
+            });
+        };
+        let mut seen = BTreeSet::new();
+        let mut dups = BTreeSet::new();
+        for s in serials {
+            if !seen.insert(s.clone()) {
+                dups.insert(s.clone());
+            }
+        }
+        if !dups.is_empty() {
+            let dup_list: Vec<String> = dups.into_iter().collect();
+            let msg = format!(
+                "机械手 {changer_serial} 在节点 {node_id} 路径 {} 报告了重复的 DVCID 驱动器序列号：{dup_list:?}",
+                path.device_path
+            );
+            return Err(PreflightFailure {
+                status: StatusCode::PRECONDITION_FAILED,
+                error: "preflight_failed",
+                detail: msg.clone(),
+                blocking_reasons: vec![BlockingReason {
+                    code: "dvcid_duplicate_serial".into(),
+                    message: msg,
+                    device_serial: Some(changer_serial.to_owned()),
+                }],
+            });
+        }
+        sets.push((*node_id, path.device_path.as_str(), seen));
+    }
+
+    let (first_node, first_path, first_set) = &sets[0];
+    let mut conflict_nodes = BTreeSet::new();
+    let mut diff_serials = BTreeSet::new();
+    for (other_node, _other_path, other_set) in sets.iter().skip(1) {
+        if other_set != first_set {
+            conflict_nodes.insert(*first_node);
+            conflict_nodes.insert(*other_node);
+            for s in first_set.symmetric_difference(other_set) {
+                diff_serials.insert(s.clone());
+            }
+        }
+    }
+    if !conflict_nodes.is_empty() {
+        let node_list: Vec<String> = conflict_nodes.into_iter().map(|n| n.to_string()).collect();
+        let diff_list: Vec<String> = diff_serials.into_iter().collect();
+        let msg = format!(
+            "机械手 {changer_serial} 在目标控制路径（参考节点 {first_node} {first_path}）读取的 DVCID 驱动器集合不一致（冲突节点：[{}]，差异驱动器：[{}]）",
+            node_list.join(", "),
+            diff_list.join(", ")
+        );
+        return Err(PreflightFailure {
+            status: StatusCode::PRECONDITION_FAILED,
+            error: "preflight_failed",
+            detail: msg.clone(),
+            blocking_reasons: vec![BlockingReason {
+                code: "dvcid_mismatch".into(),
+                message: msg,
+                device_serial: Some(changer_serial.to_owned()),
+            }],
+        });
+    }
+
+    Ok(first_set.iter().cloned().collect())
+}
+
+fn node_uniquely_binds_drive(node: &CandidateNodeVisibility, drive_serial: &str) -> bool {
+    if !node.bindable_drives.is_empty() || !node.ambiguous_drives.is_empty() {
+        node.bindable_drives.iter().any(|d| d == drive_serial)
+    } else {
+        node.visible_drives.iter().any(|d| d == drive_serial)
+    }
+}
+
 /// 对跨节点只读发现结果执行严格的前置纳管校验（纯逻辑，无 I/O、无 FDB 写入）。
 pub fn validate_preflight(
     discovery: &ClusterDiscoveryResponse,
@@ -176,10 +299,36 @@ pub fn validate_preflight(
         });
     }
 
+    let has_per_path_dvcid = candidate.nodes.iter().any(|n| {
+        n.changer_path_details
+            .iter()
+            .any(|p| p.dvcid_drive_serials.is_some() || p.dvcid_error.is_some())
+    });
+
+    let reevaluated_for_explicit_port = |code: &str| {
+        requested_port.is_some()
+            && has_per_path_dvcid
+            && matches!(
+                code,
+                "dvcid_failed"
+                    | "dvcid_mismatch"
+                    | "dvcid_duplicate_serial"
+                    | "no_drives_found"
+                    | "changer_fc_port_error"
+                    | "drive_not_visible"
+                    | "drive_path_ambiguous"
+                    | "pr_occupied"
+                    | "pr_unsupported"
+                    | "pr_probe_error"
+            )
+    };
+
     let non_multipath_blockers: Vec<BlockingReason> = candidate
         .blocking_reasons
         .iter()
-        .filter(|r| r.code != "changer_multipath_ambiguous")
+        .filter(|r| {
+            r.code != "changer_multipath_ambiguous" && !reevaluated_for_explicit_port(&r.code)
+        })
         .cloned()
         .collect();
     if !non_multipath_blockers.is_empty() {
@@ -208,7 +357,206 @@ pub fn validate_preflight(
         });
     }
 
-    if candidate.drive_serials.is_empty() {
+    let has_multipath = candidate.changer_target_ports.len() > 1
+        || candidate.nodes.iter().any(|n| n.multipath_ambiguous);
+
+    let (effective_port, effective_drive_serials) = match requested_port {
+        Some(port) => {
+            if !candidate.changer_target_ports.iter().any(|p| p == port) {
+                return Err(PreflightFailure {
+                    status: StatusCode::PRECONDITION_FAILED,
+                    error: "preflight_failed",
+                    detail: format!(
+                        "指定的 changer_target_port={port} 未在机械手 {changer_serial} 的在线 FC 路径中出现"
+                    ),
+                    blocking_reasons: vec![BlockingReason {
+                        code: "changer_target_port_not_found".into(),
+                        message: format!(
+                            "机械手 {changer_serial} 不存在目标 FC 端口 {port}（可见端口：{:?}）",
+                            candidate.changer_target_ports
+                        ),
+                        device_serial: Some(changer_serial.to_owned()),
+                    }],
+                });
+            }
+            let mut any_unique = false;
+            let mut max_ambiguous_paths = 0usize;
+            let mut any_port_error = false;
+            for n in candidate.nodes.iter().filter(|n| n.changer_visible) {
+                match evaluate_changer_port_counts_with_errors(
+                    n.changer_paths.len(),
+                    &n.fc_port_path_counts,
+                    n.fc_port_error_paths,
+                    Some(port),
+                ) {
+                    ChangerPathBinding::Unique(_) => {
+                        any_unique = true;
+                        break;
+                    }
+                    ChangerPathBinding::Ambiguous { path_count, .. } => {
+                        max_ambiguous_paths = max_ambiguous_paths.max(path_count);
+                    }
+                    ChangerPathBinding::PortReadError => {
+                        any_port_error = true;
+                    }
+                    ChangerPathBinding::NotFound | ChangerPathBinding::FcPortRequired => {}
+                }
+            }
+            if !any_unique {
+                if max_ambiguous_paths > 1 {
+                    return Err(PreflightFailure {
+                        status: StatusCode::PRECONDITION_FAILED,
+                        error: "preflight_failed",
+                        detail: format!(
+                            "机械手 {changer_serial} 在目标 FC 端口 {port} 下没有任何在线节点可唯一绑定（至少存在 {max_ambiguous_paths} 条重复路径）"
+                        ),
+                        blocking_reasons: vec![BlockingReason {
+                            code: "changer_target_port_ambiguous".into(),
+                            message: format!(
+                                "机械手 {changer_serial} 在目标 FC 端口 {port} 下存在多条路径（{max_ambiguous_paths} 条），无法确认唯一预留域"
+                            ),
+                            device_serial: Some(changer_serial.to_owned()),
+                        }],
+                    });
+                }
+                if any_port_error {
+                    return Err(PreflightFailure {
+                        status: StatusCode::PRECONDITION_FAILED,
+                        error: "preflight_failed",
+                        detail: format!(
+                            "机械手 {changer_serial} 存在 FC 目标端口读取失败的路径，无法在端口 {port} 上唯一绑定"
+                        ),
+                        blocking_reasons: vec![BlockingReason {
+                            code: "changer_fc_port_error".into(),
+                            message: format!(
+                                "机械手 {changer_serial} 存在 FC 目标端口读取失败的路径，无法确认唯一预留域"
+                            ),
+                            device_serial: Some(changer_serial.to_owned()),
+                        }],
+                    });
+                }
+                return Err(PreflightFailure {
+                    status: StatusCode::PRECONDITION_FAILED,
+                    error: "preflight_failed",
+                    detail: format!(
+                        "机械手 {changer_serial} 在目标 FC 端口 {port} 上没有任何在线节点可见"
+                    ),
+                    blocking_reasons: vec![BlockingReason {
+                        code: "changer_target_port_not_found".into(),
+                        message: format!("机械手 {changer_serial} 在目标 FC 端口 {port} 上不可见"),
+                        device_serial: Some(changer_serial.to_owned()),
+                    }],
+                });
+            }
+
+            let drives = if has_per_path_dvcid {
+                let selected_paths: Vec<(u64, &CandidateChangerPath)> = candidate
+                    .nodes
+                    .iter()
+                    .filter(|n| n.changer_visible)
+                    .flat_map(|n| {
+                        n.changer_path_details
+                            .iter()
+                            .filter(|p| p.fc_target_port.as_deref() == Some(port))
+                            .map(move |p| (n.node_id, p))
+                    })
+                    .collect();
+                derive_dvcid_for_paths(changer_serial, &selected_paths)?
+            } else {
+                candidate.drive_serials.clone()
+            };
+
+            (Some(port.to_owned()), drives)
+        }
+        None => {
+            if has_multipath {
+                return Err(PreflightFailure {
+                    status: StatusCode::PRECONDITION_FAILED,
+                    error: "preflight_failed",
+                    detail: format!(
+                        "机械手 {changer_serial} 存在多条控制路径，纳管时须通过 changer_target_port 指定唯一 FC 目标端口"
+                    ),
+                    blocking_reasons: vec![BlockingReason {
+                        code: "changer_multipath_ambiguous".into(),
+                        message: format!(
+                            "机械手 {changer_serial} 存在多条控制路径，纳管时须通过 changer_target_port 指定唯一 FC 目标端口"
+                        ),
+                        device_serial: Some(changer_serial.to_owned()),
+                    }],
+                });
+            }
+            let effective = if candidate.changer_target_ports.len() == 1 {
+                Some(candidate.changer_target_ports[0].clone())
+            } else {
+                None
+            };
+            let mut any_unique = false;
+            let mut any_port_error = false;
+            for n in candidate.nodes.iter().filter(|n| n.changer_visible) {
+                match evaluate_changer_port_counts_with_errors(
+                    n.changer_paths.len(),
+                    &n.fc_port_path_counts,
+                    n.fc_port_error_paths,
+                    effective.as_deref(),
+                ) {
+                    ChangerPathBinding::Unique(_) => {
+                        any_unique = true;
+                        break;
+                    }
+                    ChangerPathBinding::PortReadError => {
+                        any_port_error = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !any_unique {
+                if any_port_error {
+                    return Err(PreflightFailure {
+                        status: StatusCode::PRECONDITION_FAILED,
+                        error: "preflight_failed",
+                        detail: format!(
+                            "机械手 {changer_serial} 存在 FC 目标端口读取失败的路径，无在线节点可唯一绑定"
+                        ),
+                        blocking_reasons: vec![BlockingReason {
+                            code: "changer_fc_port_error".into(),
+                            message: format!(
+                                "机械手 {changer_serial} 存在 FC 目标端口读取失败的路径，无法确认唯一预留域"
+                            ),
+                            device_serial: Some(changer_serial.to_owned()),
+                        }],
+                    });
+                }
+                return Err(PreflightFailure {
+                    status: StatusCode::PRECONDITION_FAILED,
+                    error: "preflight_failed",
+                    detail: format!("机械手 {changer_serial} 没有任何在线节点可唯一绑定控制路径"),
+                    blocking_reasons: vec![BlockingReason {
+                        code: "changer_multipath_ambiguous".into(),
+                        message: format!(
+                            "机械手 {changer_serial} 没有任何在线节点可唯一绑定控制路径"
+                        ),
+                        device_serial: Some(changer_serial.to_owned()),
+                    }],
+                });
+            }
+
+            let drives = if has_per_path_dvcid {
+                let all_paths: Vec<(u64, &CandidateChangerPath)> = candidate
+                    .nodes
+                    .iter()
+                    .filter(|n| n.changer_visible)
+                    .flat_map(|n| n.changer_path_details.iter().map(move |p| (n.node_id, p)))
+                    .collect();
+                derive_dvcid_for_paths(changer_serial, &all_paths)?
+            } else {
+                candidate.drive_serials.clone()
+            };
+
+            (effective, drives)
+        }
+    };
+
+    if effective_drive_serials.is_empty() {
         return Err(PreflightFailure {
             status: StatusCode::PRECONDITION_FAILED,
             error: "preflight_failed",
@@ -221,9 +569,55 @@ pub fn validate_preflight(
         });
     }
 
+    // 校验每台驱动器至少有 1 个在线节点满足运行时唯一绑定规则（单节点路径数严格为 1）。
+    let mut drive_bind_blockers = Vec::new();
+    for ds in &effective_drive_serials {
+        let any_bindable = candidate
+            .nodes
+            .iter()
+            .any(|n| node_uniquely_binds_drive(n, ds));
+        if !any_bindable {
+            let max_ambiguous = candidate
+                .nodes
+                .iter()
+                .filter_map(|n| n.ambiguous_drives.get(ds).copied())
+                .max();
+            if let Some(path_count) = max_ambiguous {
+                drive_bind_blockers.push(BlockingReason {
+                    code: "drive_path_ambiguous".into(),
+                    message: format!(
+                        "驱动器 {ds} 在所有可见节点均存在多条重复路径（最多 {path_count} 条），无法唯一绑定"
+                    ),
+                    device_serial: Some(ds.clone()),
+                });
+            } else {
+                drive_bind_blockers.push(BlockingReason {
+                    code: "drive_not_visible".into(),
+                    message: format!("驱动器 {ds} 在全集群在线节点均不可见"),
+                    device_serial: Some(ds.clone()),
+                });
+            }
+        }
+    }
+    if !drive_bind_blockers.is_empty() {
+        return Err(PreflightFailure {
+            status: StatusCode::PRECONDITION_FAILED,
+            error: "preflight_failed",
+            detail: drive_bind_blockers[0].message.clone(),
+            blocking_reasons: drive_bind_blockers,
+        });
+    }
+
     // 纵深防御：核对所有目标设备（机械手 + 全部驱动器）均至少在 1 个在线节点可见且 PR 空闲。
+    let effective_drive_set: BTreeSet<&str> =
+        effective_drive_serials.iter().map(String::as_str).collect();
     let mut pr_blockers = Vec::new();
     for pr in &candidate.pr_status {
+        let in_scope =
+            pr.serial == changer_serial || effective_drive_set.contains(pr.serial.as_str());
+        if !in_scope {
+            continue;
+        }
         if !pr.visible {
             pr_blockers.push(BlockingReason {
                 code: "drive_not_visible".into(),
@@ -277,136 +671,10 @@ pub fn validate_preflight(
         });
     }
 
-    let has_multipath = candidate.changer_target_ports.len() > 1
-        || candidate.nodes.iter().any(|n| n.multipath_ambiguous);
-
-    let effective_port = match requested_port {
-        Some(port) => {
-            if !candidate.changer_target_ports.iter().any(|p| p == port) {
-                return Err(PreflightFailure {
-                    status: StatusCode::PRECONDITION_FAILED,
-                    error: "preflight_failed",
-                    detail: format!(
-                        "指定的 changer_target_port={port} 未在机械手 {changer_serial} 的在线 FC 路径中出现"
-                    ),
-                    blocking_reasons: vec![BlockingReason {
-                        code: "changer_target_port_not_found".into(),
-                        message: format!(
-                            "机械手 {changer_serial} 不存在目标 FC 端口 {port}（可见端口：{:?}）",
-                            candidate.changer_target_ports
-                        ),
-                        device_serial: Some(changer_serial.to_owned()),
-                    }],
-                });
-            }
-            let mut any_unique = false;
-            let mut max_ambiguous_paths = 0usize;
-            for n in candidate.nodes.iter().filter(|n| n.changer_visible) {
-                match evaluate_changer_port_counts(
-                    n.changer_paths.len(),
-                    &n.fc_port_path_counts,
-                    Some(port),
-                ) {
-                    ChangerPathBinding::Unique(_) => {
-                        any_unique = true;
-                        break;
-                    }
-                    ChangerPathBinding::Ambiguous { path_count, .. } => {
-                        max_ambiguous_paths = max_ambiguous_paths.max(path_count);
-                    }
-                    ChangerPathBinding::NotFound | ChangerPathBinding::FcPortRequired => {}
-                }
-            }
-            if !any_unique {
-                if max_ambiguous_paths > 1 {
-                    return Err(PreflightFailure {
-                        status: StatusCode::PRECONDITION_FAILED,
-                        error: "preflight_failed",
-                        detail: format!(
-                            "机械手 {changer_serial} 在目标 FC 端口 {port} 下没有任何在线节点可唯一绑定（至少存在 {max_ambiguous_paths} 条重复路径）"
-                        ),
-                        blocking_reasons: vec![BlockingReason {
-                            code: "changer_target_port_ambiguous".into(),
-                            message: format!(
-                                "机械手 {changer_serial} 在目标 FC 端口 {port} 下存在多条路径（{max_ambiguous_paths} 条），无法确认唯一预留域"
-                            ),
-                            device_serial: Some(changer_serial.to_owned()),
-                        }],
-                    });
-                }
-                return Err(PreflightFailure {
-                    status: StatusCode::PRECONDITION_FAILED,
-                    error: "preflight_failed",
-                    detail: format!(
-                        "机械手 {changer_serial} 在目标 FC 端口 {port} 上没有任何在线节点可见"
-                    ),
-                    blocking_reasons: vec![BlockingReason {
-                        code: "changer_target_port_not_found".into(),
-                        message: format!("机械手 {changer_serial} 在目标 FC 端口 {port} 上不可见"),
-                        device_serial: Some(changer_serial.to_owned()),
-                    }],
-                });
-            }
-            Some(port.to_owned())
-        }
-        None => {
-            if has_multipath {
-                return Err(PreflightFailure {
-                    status: StatusCode::PRECONDITION_FAILED,
-                    error: "preflight_failed",
-                    detail: format!(
-                        "机械手 {changer_serial} 存在多条控制路径，纳管时须通过 changer_target_port 指定唯一 FC 目标端口"
-                    ),
-                    blocking_reasons: vec![BlockingReason {
-                        code: "changer_multipath_ambiguous".into(),
-                        message: format!(
-                            "机械手 {changer_serial} 存在多条控制路径，纳管时须通过 changer_target_port 指定唯一 FC 目标端口"
-                        ),
-                        device_serial: Some(changer_serial.to_owned()),
-                    }],
-                });
-            }
-            let effective = if candidate.changer_target_ports.len() == 1 {
-                Some(candidate.changer_target_ports[0].clone())
-            } else {
-                None
-            };
-            let any_unique = candidate
-                .nodes
-                .iter()
-                .filter(|n| n.changer_visible)
-                .any(|n| {
-                    matches!(
-                        evaluate_changer_port_counts(
-                            n.changer_paths.len(),
-                            &n.fc_port_path_counts,
-                            effective.as_deref(),
-                        ),
-                        ChangerPathBinding::Unique(_)
-                    )
-                });
-            if !any_unique {
-                return Err(PreflightFailure {
-                    status: StatusCode::PRECONDITION_FAILED,
-                    error: "preflight_failed",
-                    detail: format!("机械手 {changer_serial} 没有任何在线节点可唯一绑定控制路径"),
-                    blocking_reasons: vec![BlockingReason {
-                        code: "changer_multipath_ambiguous".into(),
-                        message: format!(
-                            "机械手 {changer_serial} 没有任何在线节点可唯一绑定控制路径"
-                        ),
-                        device_serial: Some(changer_serial.to_owned()),
-                    }],
-                });
-            }
-            effective
-        }
-    };
-
     Ok(ValidatedPreflight {
         changer_serial: candidate.changer_serial.clone(),
         changer_target_port: effective_port,
-        drive_serials: candidate.drive_serials.clone(),
+        drive_serials: effective_drive_serials,
     })
 }
 
@@ -1550,9 +1818,13 @@ mod tests {
                 changer_paths: vec!["/dev/sg1".into()],
                 changer_target_ports: Vec::new(),
                 fc_port_path_counts: std::collections::BTreeMap::new(),
+                fc_port_error_paths: 0,
+                changer_path_details: Vec::new(),
                 multipath_ambiguous: false,
                 visible_drives: vec!["DRV-01".into(), "DRV-02".into()],
                 missing_drives: Vec::new(),
+                bindable_drives: vec!["DRV-01".into(), "DRV-02".into()],
+                ambiguous_drives: std::collections::BTreeMap::new(),
                 dvcid_error: None,
             }],
             pr_status: vec![
@@ -1741,6 +2013,228 @@ mod tests {
             err.blocking_reasons[0].code,
             "changer_target_port_ambiguous"
         );
+    }
+
+    #[test]
+    fn preflight_rejects_ambiguous_drive_paths_and_fc_port_read_errors_with_412() {
+        use crate::daemon::discovery::{
+            DiscoveredChanger, DiscoveredDevicePath, DiscoveredDrive, NodeDiscoveryReport,
+            PrObservation,
+        };
+        use crate::daemon::http::discover::aggregate_cluster_discovery;
+
+        let ok_pr = PrObservation {
+            pr_occupied: false,
+            pr_unsupported: false,
+            generation: Some(1),
+            keys: Vec::new(),
+            holder_key: None,
+            holder_type: None,
+            error: None,
+        };
+
+        // 1. 驱动器在唯一在线节点存在两条重复路径 -> 412 drive_path_ambiguous
+        let dup_drive_report = NodeDiscoveryReport {
+            changers: vec![DiscoveredChanger {
+                serial: "CH-DRV-AMB".into(),
+                vendor: "IBM".into(),
+                product: "3573-TL".into(),
+                revision: "1.0".into(),
+                paths: vec![DiscoveredDevicePath {
+                    device_path: "/dev/sg1".into(),
+                    fc_target_port: None,
+                    fc_target_port_error: None,
+                    pr: Some(ok_pr.clone()),
+                    dvcid_drive_serials: Some(vec!["DRV-AMB-01".into()]),
+                    dvcid_error: None,
+                }],
+                fc_target_ports: Vec::new(),
+                fc_port_path_counts: BTreeMap::new(),
+                multipath_ambiguous: false,
+                dvcid_drive_serials: vec!["DRV-AMB-01".into()],
+                dvcid_error: None,
+                pr: ok_pr.clone(),
+            }],
+            drives: vec![DiscoveredDrive {
+                serial: "DRV-AMB-01".into(),
+                vendor: "IBM".into(),
+                product: "ULT3580-TD8".into(),
+                revision: "1.0".into(),
+                paths: vec![
+                    DiscoveredDevicePath {
+                        device_path: "/dev/sg2".into(),
+                        fc_target_port: None,
+                        fc_target_port_error: None,
+                        pr: Some(ok_pr.clone()),
+                        dvcid_drive_serials: None,
+                        dvcid_error: None,
+                    },
+                    DiscoveredDevicePath {
+                        device_path: "/dev/sg3".into(),
+                        fc_target_port: None,
+                        fc_target_port_error: None,
+                        pr: Some(ok_pr.clone()),
+                        dvcid_drive_serials: None,
+                        dvcid_error: None,
+                    },
+                ],
+                fc_target_ports: Vec::new(),
+                multipath_ambiguous: true,
+                pr: ok_pr.clone(),
+            }],
+            skipped_managed_serials: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let disc = aggregate_cluster_discovery(
+            vec![(1, None, dup_drive_report)],
+            Vec::new(),
+            &BTreeSet::new(),
+        );
+        let err = validate_preflight(&disc, "CH-DRV-AMB", None).unwrap_err();
+        assert_eq!(err.status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(err.blocking_reasons[0].code, "drive_path_ambiguous");
+
+        // 2. 换带器 FC 目标端口读取失败 -> 不得降级为非 FC，必须返回 412 changer_fc_port_error
+        let port_err_report = NodeDiscoveryReport {
+            changers: vec![DiscoveredChanger {
+                serial: "CH-PORT-ERR".into(),
+                vendor: "IBM".into(),
+                product: "3573-TL".into(),
+                revision: "1.0".into(),
+                paths: vec![DiscoveredDevicePath {
+                    device_path: "/dev/sg1".into(),
+                    fc_target_port: None,
+                    fc_target_port_error: Some("port_name I/O error".into()),
+                    pr: Some(ok_pr.clone()),
+                    dvcid_drive_serials: Some(vec!["DRV-OK-01".into()]),
+                    dvcid_error: None,
+                }],
+                fc_target_ports: Vec::new(),
+                fc_port_path_counts: BTreeMap::new(),
+                multipath_ambiguous: false,
+                dvcid_drive_serials: vec!["DRV-OK-01".into()],
+                dvcid_error: None,
+                pr: ok_pr.clone(),
+            }],
+            drives: vec![DiscoveredDrive {
+                serial: "DRV-OK-01".into(),
+                vendor: "IBM".into(),
+                product: "ULT3580-TD8".into(),
+                revision: "1.0".into(),
+                paths: vec![DiscoveredDevicePath {
+                    device_path: "/dev/sg2".into(),
+                    fc_target_port: None,
+                    fc_target_port_error: None,
+                    pr: Some(ok_pr.clone()),
+                    dvcid_drive_serials: None,
+                    dvcid_error: None,
+                }],
+                fc_target_ports: Vec::new(),
+                multipath_ambiguous: false,
+                pr: ok_pr,
+            }],
+            skipped_managed_serials: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let disc = aggregate_cluster_discovery(
+            vec![(1, None, port_err_report)],
+            Vec::new(),
+            &BTreeSet::new(),
+        );
+        let err = validate_preflight(&disc, "CH-PORT-ERR", None).unwrap_err();
+        assert_eq!(err.status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(err.blocking_reasons[0].code, "changer_fc_port_error");
+    }
+
+    #[test]
+    fn preflight_explicit_wwpn_rejects_dvcid_failure_on_selected_port_without_inheriting_other_port()
+     {
+        use crate::daemon::discovery::{
+            DiscoveredChanger, DiscoveredDevicePath, DiscoveredDrive, NodeDiscoveryReport,
+            PrObservation,
+        };
+        use crate::daemon::http::discover::aggregate_cluster_discovery;
+
+        let ok_pr = PrObservation {
+            pr_occupied: false,
+            pr_unsupported: false,
+            generation: Some(1),
+            keys: Vec::new(),
+            holder_key: None,
+            holder_type: None,
+            error: None,
+        };
+        let wwpn_a = "0x5000e1117018600a";
+        let wwpn_b = "0x5000e1117018600b";
+        let mut counts = BTreeMap::new();
+        counts.insert(wwpn_a.to_owned(), 1);
+        counts.insert(wwpn_b.to_owned(), 1);
+
+        let report = NodeDiscoveryReport {
+            changers: vec![DiscoveredChanger {
+                serial: "CH-DUAL-WWPN".into(),
+                vendor: "IBM".into(),
+                product: "3573-TL".into(),
+                revision: "1.0".into(),
+                paths: vec![
+                    DiscoveredDevicePath {
+                        device_path: "/dev/sg1".into(),
+                        fc_target_port: Some(wwpn_a.into()),
+                        fc_target_port_error: None,
+                        pr: Some(ok_pr.clone()),
+                        dvcid_drive_serials: Some(vec!["DRV-A01".into()]),
+                        dvcid_error: None,
+                    },
+                    DiscoveredDevicePath {
+                        device_path: "/dev/sg2".into(),
+                        fc_target_port: Some(wwpn_b.into()),
+                        fc_target_port_error: None,
+                        pr: Some(ok_pr.clone()),
+                        dvcid_drive_serials: None,
+                        dvcid_error: Some("SCSI NOT READY on WWPN B".into()),
+                    },
+                ],
+                fc_target_ports: vec![wwpn_a.into(), wwpn_b.into()],
+                fc_port_path_counts: counts,
+                multipath_ambiguous: true,
+                dvcid_drive_serials: vec!["DRV-A01".into()],
+                dvcid_error: Some("SCSI NOT READY on WWPN B".into()),
+                pr: ok_pr.clone(),
+            }],
+            drives: vec![DiscoveredDrive {
+                serial: "DRV-A01".into(),
+                vendor: "IBM".into(),
+                product: "ULT3580-TD8".into(),
+                revision: "1.0".into(),
+                paths: vec![DiscoveredDevicePath {
+                    device_path: "/dev/sg3".into(),
+                    fc_target_port: None,
+                    fc_target_port_error: None,
+                    pr: Some(ok_pr.clone()),
+                    dvcid_drive_serials: None,
+                    dvcid_error: None,
+                }],
+                fc_target_ports: Vec::new(),
+                multipath_ambiguous: false,
+                pr: ok_pr,
+            }],
+            skipped_managed_serials: Vec::new(),
+            warnings: Vec::new(),
+        };
+
+        let disc =
+            aggregate_cluster_discovery(vec![(1, None, report)], Vec::new(), &BTreeSet::new());
+
+        // 显式指定 WWPN B：不得继承 WWPN A 的 DVCID，必须返回 412 dvcid_failed
+        let err = validate_preflight(&disc, "CH-DUAL-WWPN", Some(wwpn_b)).unwrap_err();
+        assert_eq!(err.status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(err.blocking_reasons[0].code, "dvcid_failed");
+
+        // 显式指定 WWPN A：WWPN A 的 DVCID 与路径绑定均正常，允许通过
+        let valid = validate_preflight(&disc, "CH-DUAL-WWPN", Some(wwpn_a))
+            .expect("WWPN A DVCID 正常时显式指定 WWPN A 应通过前置校验");
+        assert_eq!(valid.changer_target_port.as_deref(), Some(wwpn_a));
+        assert_eq!(valid.drive_serials, vec!["DRV-A01"]);
     }
 
     #[test]

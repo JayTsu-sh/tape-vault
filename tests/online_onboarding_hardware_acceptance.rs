@@ -1,7 +1,8 @@
 //! 显式门控的物理带库 / Holo 实验室在线发现与动态纳管验收测试入口。
 //!
-//! 本文件中的所有测试均标记 `#[ignore]` 且额外要求环境变量
-//! `TAPE_RS_LAB_ONBOARD_ACCEPTANCE=1`，绝不进入默认 `cargo test`。
+//! 本文件中的真实硬件/实验室验收测试均标记 `#[ignore]` 且额外要求环境变量
+//! `TAPE_RS_LAB_ONBOARD_ACCEPTANCE=1`，绝不进入默认 `cargo test`；
+//! 纯 JSON 响应解析辅助函数的单元测试不接触硬件，随默认 `cargo test` 执行。
 //!
 //! ## 环境区分（Holo 与物理带库分开报告）
 //! - `TAPE_RS_LAB_KIND=physical` 或 `TAPE_RS_LAB_KIND=holo`（必填，写入验收报告）
@@ -46,6 +47,27 @@ use serde_json::json;
 use tape_rs::client::Client;
 use tape_rs::client::fdb::{FdbClient, PreparedLibraryOnboard};
 use tape_rs::daemon::discovery::{DiscoveryFilter, NodeDeviceDiscovery, SgNodeDiscovery};
+
+fn library_inventory_contains(
+    payload: &serde_json::Value,
+    changer_serial: &str,
+) -> Result<bool, String> {
+    let items = payload
+        .get("items")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("/admin/libraries 应返回 items 数组，实际为：{payload}"))?;
+    for item in items {
+        let serial = item
+            .get("library_serial")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("/admin/libraries 条目缺少有效的 library_serial：{item}"))?;
+        if serial == changer_serial {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 fn require_lab_gate() -> String {
     assert_eq!(
@@ -190,14 +212,10 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
     let fdb_client = FdbClient::new(endpoints.clone()).expect("构造 FdbClient 失败");
 
     // 1. 验证 0 库或目标带库尚未纳管
-    let before = client.libraries().expect("查询初始 /cluster 失败");
-    let before_libs = before["libraries"]
-        .as_array()
-        .expect("/cluster 应返回 libraries 数组");
+    let before = client.libraries().expect("查询初始 /admin/libraries 失败");
     assert!(
-        !before_libs
-            .iter()
-            .any(|l| l["changer_serial"].as_str() == Some(changer_serial.as_str())),
+        !library_inventory_contains(&before, &changer_serial)
+            .expect("/admin/libraries 响应格式无效"),
         "目标带库 {changer_serial} 已处于纳管状态，请先使用干净的 0 库实验室环境"
     );
 
@@ -247,15 +265,14 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
         }
     };
 
-    // 5. 确认热纳管后 /cluster 立即包含该带库
-    let after = client.libraries().expect("纳管后查询 /cluster 失败");
+    // 5. 确认热纳管后 /admin/libraries 立即包含该带库
+    let after = client
+        .libraries()
+        .expect("纳管后查询 /admin/libraries 失败");
     assert!(
-        after["libraries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|l| l["changer_serial"].as_str() == Some(changer_serial.as_str())),
-        "纳管完成后 /cluster 未出现 {changer_serial}：{after}"
+        library_inventory_contains(&after, &changer_serial)
+            .expect("纳管后 /admin/libraries 响应格式无效"),
+        "纳管完成后 /admin/libraries 未出现 {changer_serial}：{after}"
     );
 
     // 6. 可选：执行实验室重启命令并验证重启后无需静态配置即可从 FDB 持久恢复
@@ -273,10 +290,7 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
         let restart_deadline = Instant::now() + Duration::from_secs(120);
         loop {
             if let Ok(restarted) = client.libraries()
-                && restarted["libraries"].as_array().is_some_and(|libs| {
-                    libs.iter()
-                        .any(|l| l["changer_serial"].as_str() == Some(changer_serial.as_str()))
-                })
+                && library_inventory_contains(&restarted, &changer_serial).unwrap_or(false)
             {
                 restart_verified = true;
                 break;
@@ -305,4 +319,43 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
         }))
         .unwrap()
     );
+}
+
+#[test]
+fn library_inventory_contains_handles_empty_items() {
+    let empty = json!({ "items": [] });
+    assert_eq!(library_inventory_contains(&empty, "CH-01"), Ok(false));
+}
+
+#[test]
+fn library_inventory_contains_matches_single_library_response() {
+    let payload = json!({
+        "items": [
+            {
+                "name": "lab-ts4300",
+                "model": "3573-TL",
+                "library_serial": "55L3A78011W9LL01",
+                "active_node": 1
+            }
+        ]
+    });
+    assert_eq!(
+        library_inventory_contains(&payload, "55L3A78011W9LL01"),
+        Ok(true)
+    );
+    assert_eq!(
+        library_inventory_contains(&payload, "OTHER-SERIAL"),
+        Ok(false)
+    );
+}
+
+#[test]
+fn library_inventory_contains_rejects_wrong_json_shapes() {
+    let cluster_shape = json!({
+        "libraries": [{ "changer_serial": "55L3A78011W9LL01" }]
+    });
+    assert!(library_inventory_contains(&cluster_shape, "55L3A78011W9LL01").is_err());
+
+    let missing_serial = json!({ "items": [{ "name": "no-serial" }] });
+    assert!(library_inventory_contains(&missing_serial, "55L3A78011W9LL01").is_err());
 }

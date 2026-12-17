@@ -109,6 +109,9 @@ fn format_pr_summary(row: &Value) -> String {
     let Some(items) = items else {
         return "-".into();
     };
+    if items.is_empty() {
+        return "unknown".into();
+    }
     let occupied: Vec<&str> = items
         .iter()
         .filter(|item| item["pr_occupied"].as_bool() == Some(true))
@@ -117,10 +120,36 @@ fn format_pr_summary(row: &Value) -> String {
     if !occupied.is_empty() {
         return format!("occupied({})", occupied.join(","));
     }
+    if items
+        .iter()
+        .any(|item| item["pr_occupied"].as_bool() == Some(true))
+    {
+        return "occupied".into();
+    }
     if items.iter().any(|item| item["error"].is_string()) {
         return "error".into();
     }
-    "clear".into()
+    if items
+        .iter()
+        .any(|item| item["pr_unsupported"].as_bool() == Some(true))
+    {
+        return "unsupported".into();
+    }
+    if items
+        .iter()
+        .any(|item| item["visible"].as_bool() != Some(true))
+    {
+        return "unknown".into();
+    }
+    if items.iter().all(|item| {
+        item["visible"].as_bool() == Some(true)
+            && item["pr_occupied"].as_bool() == Some(false)
+            && item["pr_unsupported"].as_bool() == Some(false)
+            && item["error"].is_null()
+    }) {
+        return "clear".into();
+    }
+    "unknown".into()
 }
 
 fn format_blocking_reasons(row: &Value) -> String {
@@ -410,4 +439,56 @@ pub fn tape(
         None
     };
     show(fdb.tape_inventory_entry(&serial, pool, barcode)?, output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_pr_summary;
+    use serde_json::json;
+
+    #[test]
+    fn format_pr_summary_distinguishes_clear_occupied_error_unsupported_and_unknown() {
+        let clear = json!({
+            "pr_status": [
+                {"serial": "CH-1", "visible": true, "pr_occupied": false, "pr_unsupported": false},
+                {"serial": "DR-1", "visible": true, "pr_occupied": false, "pr_unsupported": false}
+            ]
+        });
+        assert_eq!(format_pr_summary(&clear), "clear");
+
+        let invisible = json!({
+            "pr_status": [
+                {"serial": "CH-1", "visible": true, "pr_occupied": false, "pr_unsupported": false},
+                {"serial": "DR-MISSING", "visible": false, "pr_occupied": false, "pr_unsupported": false}
+            ]
+        });
+        assert_eq!(format_pr_summary(&invisible), "unknown");
+
+        let unsupported = json!({
+            "pr_status": [
+                {"serial": "CH-1", "visible": true, "pr_occupied": false, "pr_unsupported": true},
+                {"serial": "DR-1", "visible": true, "pr_occupied": false, "pr_unsupported": false}
+            ]
+        });
+        assert_eq!(format_pr_summary(&unsupported), "unsupported");
+
+        let probe_err = json!({
+            "pr_status": [
+                {"serial": "CH-1", "visible": true, "pr_occupied": false, "pr_unsupported": false, "error": "SCSI error"},
+                {"serial": "DR-1", "visible": true, "pr_occupied": false, "pr_unsupported": true}
+            ]
+        });
+        assert_eq!(format_pr_summary(&probe_err), "error");
+
+        let occupied = json!({
+            "pr_status": [
+                {"serial": "CH-1", "visible": true, "pr_occupied": false, "pr_unsupported": true},
+                {"serial": "DR-1", "visible": true, "pr_occupied": true, "pr_unsupported": false}
+            ]
+        });
+        assert_eq!(format_pr_summary(&occupied), "occupied(DR-1)");
+
+        let empty = json!({"pr_status": []});
+        assert_eq!(format_pr_summary(&empty), "unknown");
+    }
 }
