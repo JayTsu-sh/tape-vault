@@ -64,7 +64,7 @@ ltfsd --id "$NODE" --listen "$RAFT_LISTEN" \
   --verify-acquire-operation "$RELOAD" --confirm-acquire-commands-drained
 ```
 
-如果原设备的 sysfs VPD 序列号缺失，可在上述核验命令中为每条已确认属于目标范围的候选路径添加 `--offline-sg-path /dev/sgN`。离线核验会在发出 PR IN 前确认实时序列号、设备类型、路径唯一性及机械手目标端口。
+如果原设备的 sysfs VPD 序列号缺失，可在上述核验命令中为每条已确认属于目标范围的候选路径添加 `--offline-sg-path /dev/sgN`。离线核验会在发出 PR IN 前确认实时序列号、设备类型、路径唯一性及机械手目标端口。显式候选路径仍须读取实时身份，若缓存和实时返回的序列号冲突则拒绝核验并报告路径。
 
 ## 逐驱动器设备管理
 

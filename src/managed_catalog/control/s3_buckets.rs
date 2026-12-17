@@ -13,7 +13,7 @@ struct Binding {
 }
 
 pub(crate) enum S3BucketLookup {
-    Found(PoolRecord, Option<Uuid>),
+    Found(PoolRecord, Option<Uuid>, ActiveLibraryRoute),
     MissingIndex,
     Ineligible,
 }
@@ -91,6 +91,10 @@ async fn verify(
     route: ActiveLibraryRoute,
 ) -> Result<Option<PoolRecord>> {
     let ns = routing::require_expected_active_namespace(tr, &binding.serial, Some(route)).await?;
+    verify_pool(tr, binding, ns).await
+}
+
+async fn verify_pool(tr: &Transaction, binding: &Binding, ns: Uuid) -> Result<Option<PoolRecord>> {
     if binding.namespace != ns {
         return Ok(None);
     }
@@ -124,10 +128,28 @@ impl ManagedCatalog {
         tr.commit().await.unwrap();
     }
 
+    #[cfg(test)]
+    pub(crate) async fn replace_s3_test_active_row(
+        &self,
+        serial: &str,
+        value: Option<Vec<u8>>,
+    ) -> Option<Vec<u8>> {
+        let tr = self.db.create_trx().unwrap();
+        let key = routing::active_key(serial);
+        let prior = tr.get(&key, false).await.unwrap().map(|raw| raw.to_vec());
+        if let Some(value) = value {
+            tr.set(&key, &value);
+        } else {
+            tr.clear(&key);
+        }
+        tr.commit().await.unwrap();
+        prior
+    }
+
     pub(crate) async fn indexed_s3_bucket(
         &self,
         name: &str,
-        routes: &std::collections::BTreeMap<String, ActiveLibraryRoute>,
+        allowed: Option<&std::collections::BTreeMap<String, ActiveLibraryRoute>>,
     ) -> Result<S3BucketLookup> {
         let tr = self.db.create_trx()?;
         let Some(raw) = tr.get(&index_key(name), false).await? else {
@@ -137,15 +159,31 @@ impl ManagedCatalog {
         if name_for_pool(&binding.serial, binding.pool, binding.logical) != name {
             return Err(CatalogError::Corrupt("S3 桶名与索引不符"));
         }
-        let Some(&route) = routes.get(&binding.serial) else {
-            return Ok(S3BucketLookup::Ineligible);
+        let (expected, managed) = match allowed {
+            Some(routes) => match routes.get(&binding.serial) {
+                Some(&route) => (Some(route), None),
+                None => return Ok(S3BucketLookup::Ineligible),
+            },
+            None => {
+                let Some(raw) = tr
+                    .get(&library_registry::library_key(&binding.serial), false)
+                    .await?
+                else {
+                    return Ok(S3BucketLookup::Ineligible);
+                };
+                let library = library_registry::decode_library(&raw)?;
+                if library.changer_serial != binding.serial {
+                    return Err(CatalogError::Corrupt("S3 桶索引与受管带库身份不符"));
+                }
+                (None, Some(library))
+            }
         };
-        let pool = verify(&tr, &binding, route).await?;
-        Ok(match pool {
-            Some(pool) => S3BucketLookup::Found(pool, binding.logical),
-            None if binding.namespace != route.route.namespace => S3BucketLookup::MissingIndex,
-            None => S3BucketLookup::Ineligible,
-        })
+        let (route, _, _) =
+            routing::require_expected_active_route(&tr, &binding.serial, expected).await?;
+        if managed.is_some_and(|library| library.namespace != route.route.namespace) {
+            return Err(CatalogError::Corrupt("S3 带库的活动路由与受管清单不符"));
+        }
+        indexed_pool(&tr, &binding, route).await
     }
 
     /// Resolve the hash of a pre-index pool by projecting only its ID and
@@ -232,4 +270,19 @@ impl ManagedCatalog {
             })
             .await?
     }
+}
+
+async fn indexed_pool(
+    tr: &Transaction,
+    binding: &Binding,
+    route: ActiveLibraryRoute,
+) -> Result<S3BucketLookup> {
+    let ns = route.route.namespace;
+    if binding.namespace != ns {
+        return Ok(S3BucketLookup::MissingIndex);
+    }
+    Ok(match verify_pool(tr, binding, ns).await? {
+        Some(pool) => S3BucketLookup::Found(pool, binding.logical, route),
+        None => S3BucketLookup::Ineligible,
+    })
 }

@@ -62,6 +62,19 @@ impl FdbClient {
         body: Option<&[u8]>,
         headers: &[(&str, &str)],
     ) -> Result<Response> {
+        self.retry_request_accepting(method, route, body, headers, |_| true)
+    }
+
+    /// Try other endpoints when a response does not speak the requested protocol.
+    /// Preserve such a response if no endpoint can return an accepted answer.
+    pub(super) fn retry_request_accepting(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<&[u8]>,
+        headers: &[(&str, &str)],
+        accept: impl Fn(&Response) -> bool,
+    ) -> Result<Response> {
         let mut scoped_headers;
         let headers = if let Some(logical) = self.file_logical_scope()
             && route.starts_with("/v1/fdb/")
@@ -105,11 +118,14 @@ impl FdbClient {
                 self.transport.retry_for
             };
         let mut attempt = 0;
+        let mut unmatched = None;
+        let exhausted = || connection_error("重试预算已耗尽");
         loop {
+            let mut unmatched_endpoints = 0;
             for endpoint in &self.transport.endpoints {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(connection_error("重试预算已耗尽"));
+                    return unmatched.ok_or_else(exhausted);
                 }
                 let result = rt.block_on(async {
                     tokio::time::timeout(
@@ -120,7 +136,11 @@ impl FdbClient {
                 });
                 match result {
                     Ok(Ok(response)) if !matches!(response.status, 429 | 503 | 504) => {
-                        return Ok(response);
+                        if accept(&response) {
+                            return Ok(response);
+                        }
+                        unmatched = Some(response);
+                        unmatched_endpoints += 1;
                     }
                     Ok(Err(error)) if !matches!(error, ClientError::NoLeader(_)) => {
                         return Err(error);
@@ -129,8 +149,11 @@ impl FdbClient {
                 }
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if single_attempt || remaining.is_zero() {
-                return Err(connection_error("重试预算已耗尽"));
+            if single_attempt
+                || remaining.is_zero()
+                || unmatched_endpoints == self.transport.endpoints.len()
+            {
+                return unmatched.ok_or_else(exhausted);
             }
             std::thread::sleep(retry_delay(attempt).min(remaining));
             attempt = attempt.saturating_add(1);

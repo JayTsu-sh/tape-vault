@@ -549,6 +549,57 @@ fn cli_library_onboard_status_displays_progress_blocked_reason_online_receipt_an
 }
 
 #[test]
+fn onboard_status_skips_a_generic_not_found_and_preserves_unknown_result() {
+    let operation = Uuid::new_v4().to_string();
+    let (metadata, first_log, first) = serve_sequence(vec![(404, "not found".into())]);
+    let body = json!({
+        "operation": operation,
+        "changer_serial": "CH-FAILOVER",
+        "namespace": Uuid::new_v4().to_string(),
+        "drive_serials": ["D1"],
+        "phase": "online",
+        "updated_at_millis": 1,
+    });
+    let (owner, owner_log, second) = serve_sequence(vec![(200, body.to_string())]);
+    let output = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+        .args([
+            "-e",
+            &metadata,
+            "-e",
+            &owner,
+            "library",
+            "onboard-status",
+            &operation,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    first.join().unwrap();
+    second.join().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        body
+    );
+    let path = format!("/admin/libraries/onboard/{operation}");
+    assert_eq!(first_log.lock().unwrap()[0].path, path);
+    assert_eq!(owner_log.lock().unwrap()[0].path, path);
+
+    let (metadata, _, server) = serve_sequence(vec![(404, r#"{"error":"not_found"}"#.into())]);
+    let output = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+        .args(["-e", &metadata, "library", "onboard-status", &operation])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("操作结果尚未确认"));
+}
+
+#[test]
 fn cli_rejects_removed_fdb_init_and_native_barrier_subcommands() {
     for argv in [
         &[

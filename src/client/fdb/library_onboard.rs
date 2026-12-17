@@ -422,7 +422,7 @@ impl FdbClient {
 
     /// 按 `operation` UUID 查询物理带库在线纳管状态（`GET /admin/libraries/onboard/{operation}`）。
     ///
-    /// HTTP 404 返回 `Ok(None)`。
+    /// 只有服务端的 `onboard_not_found` 回执表示操作不存在。
     pub fn onboard_library_status(&self, operation: Uuid) -> Result<Option<Value>> {
         self.onboard_library_status_checked(operation, None)
     }
@@ -445,9 +445,20 @@ impl FdbClient {
             return Err(invalid("纳管 operation UUID 不能为 nil"));
         }
         let path = format!("/admin/libraries/onboard/{operation}");
-        let response = self.retry_request("GET", &path, None, &[])?;
+        let missing_operation = |response: &Response| {
+            response.status == 404 && response.json()["error"] == "onboard_not_found"
+        };
+        let response = self.retry_request_accepting("GET", &path, None, &[], |response| {
+            response.status != 404 || missing_operation(response)
+        })?;
         if response.status == 404 {
-            return Ok(None);
+            return if missing_operation(&response) {
+                Ok(None)
+            } else {
+                Err(ClientError::NoLeader(
+                    "当前端点未提供物理带库纳管状态接口，操作结果尚未确认".into(),
+                ))
+            };
         }
         if response.status != 200 {
             return Err(if (200..300).contains(&response.status) {

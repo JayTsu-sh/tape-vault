@@ -36,6 +36,8 @@ struct QuiescedDevice {
     prior: DeviceClaim,
     // Every conditional REGISTER still capable of changing the prior key.
     targets: Vec<DeviceClaim>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    target_issues: Vec<(DeviceClaim, Uuid)>,
 }
 
 async fn load_quiesced_device(tr: &Transaction, key: &[u8]) -> Result<Option<QuiescedDevice>> {
@@ -87,13 +89,8 @@ async fn admit_quiesced_rekey(
         // All other targets used the old key and can no longer take effect.
         saved.prior = holder;
         saved.targets.clear();
+        saved.target_issues.clear();
     }
-    if saved.targets.len() >= 64 {
-        return Err(CatalogError::Invalid(
-            "同节点 PR 换键多次结果未确认，需要核验原设备状态",
-        ));
-    }
-    saved.targets.push(successor);
     tr.set(&key, &serde_json::to_vec(&saved).unwrap());
     Ok(saved.prior)
 }
@@ -402,7 +399,7 @@ async fn resume_interrupted_fence(
         .ok_or(CatalogError::OwnerFenced)?;
     let saved = load_quiesced_device(tr, &quiesced_device_key(ns, serial, device))
         .await?
-        .filter(|saved| saved.prior == prior && saved.targets.contains(&interrupted))
+        .filter(|saved| saved.prior == prior)
         .ok_or(CatalogError::OwnerFenced)?;
     saved
         .confirmed_holder(observed)
@@ -816,6 +813,70 @@ pub(in crate::managed_catalog) async fn require_at(
 }
 
 impl ManagedCatalog {
+    pub(crate) async fn update_quiesced_rekey_target(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        device: &str,
+        prior: DeviceClaim,
+        claim: DeviceClaim,
+        issue: Uuid,
+        dispatch: bool,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        let key = quiesced_device_key(ns, serial, device);
+                        let mut saved = load_quiesced_device(&tr, &key)
+                            .await?
+                            .filter(|saved| saved.prior == prior && prior.node == claim.node)
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        if dispatch {
+                            let allowed = if serial == device {
+                                recall::changer_fencing_at(&tr, ns, serial).await? == Some(claim)
+                            } else {
+                                current(&tr, &owner_key(ns, serial, device))
+                                    .await?
+                                    .is_some_and(|record| {
+                                        record.claim == claim
+                                            && record.phase == Phase::Fencing { prior: Some(prior) }
+                                    })
+                            };
+                            if !allowed {
+                                return Err(CatalogError::OwnerFenced);
+                            }
+                            if saved.target_issues.contains(&(claim, issue)) {
+                                return Ok(());
+                            }
+                            if saved.targets.contains(&claim) {
+                                return Err(CatalogError::OwnerFenced);
+                            }
+                            if saved.targets.len() >= 64 {
+                                return Err(CatalogError::Invalid(
+                                    "同节点 PR 换键多次结果未确认，需要核验原设备状态",
+                                ));
+                            }
+                            saved.targets.push(claim);
+                            saved.target_issues.push((claim, issue));
+                        } else if saved.target_issues.contains(&(claim, issue)) {
+                            saved.targets.retain(|&target| target != claim);
+                            saved.target_issues.retain(|&saved| saved != (claim, issue));
+                        } else if saved.targets.contains(&claim) {
+                            return Err(CatalogError::OwnerFenced);
+                        } else {
+                            return Ok(());
+                        }
+                        tr.set(&key, &serde_json::to_vec(&saved).unwrap());
+                        Ok(())
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
     pub(crate) async fn update_ordinary_device_fence(
         &self,
         serial: &str,
@@ -992,6 +1053,7 @@ impl ManagedCatalog {
                             &serde_json::to_vec(&QuiescedDevice {
                                 prior: claim,
                                 targets: Vec::new(),
+                                target_issues: Vec::new(),
                             })
                             .unwrap(),
                         );

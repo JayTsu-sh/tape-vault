@@ -708,7 +708,10 @@ mod query_tests {
                 .is_some()
             );
             assert!(matches!(
-                catalog.indexed_s3_bucket(&bucket, &routes).await.unwrap(),
+                catalog
+                    .indexed_s3_bucket(&bucket, Some(&routes))
+                    .await
+                    .unwrap(),
                 S3BucketLookup::Ineligible
             ));
         }

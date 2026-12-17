@@ -47,7 +47,7 @@ ltfsctl -e NODE:7401 library onboard-status --request onboard.json
 
 发现只读取设备、驱动器装载状态和 PR。开始纳管前，须从选定机械手控制路径确认全部驱动器为空，可以保留槽位中的磁带。使用发现返回的机械手序列号，存在多条 FC 控制路径时通过 `--changer-target-port WWPN` 指定目标端口。提交前 CLI 将操作 UUID、namespace 和请求参数保存到同目录的草稿，先同步文件，再原子发布并同步父目录。结果未知或故障排除后，用 `ltfsctl -e NODE:7401 library onboard --request onboard.json` 接续原操作。重试也会在发送 PUT 前同步原请求文件和父目录。
 
-`library onboard` 和 `library onboard-status` 拒绝全局 `--library` 参数。发起纳管时指定机械手序列号，接续时使用原请求文件。查询状态可以指定操作 UUID 或原请求文件。使用 `onboard-status --request` 时，CLI 会将回执中的名称及原请求 WWPN 与请求文件核对。自动选定的有效 WWPN 可在回执中查看。
+`library onboard` 和 `library onboard-status` 拒绝全局 `--library` 参数。发起纳管时指定机械手序列号，接续时使用原请求文件。查询状态可以指定操作 UUID 或原请求文件。使用 `onboard-status --request` 时，CLI 会将回执中的名称及原请求 WWPN 与请求文件核对。自动选定的有效 WWPN 可在回执中查看。查询遇到通用 HTTP 404 时会继续尝试其他已配置端点，只有返回 `onboard_not_found` 表示该操作记录不存在。
 
 选定的控制路径须返回可核验的完整 DVCID 驱动器序列号和可持久化的库存。存储槽、I/E 槽和驱动器合计最多 4,096 项，完整库存记录编码后最多 90,000 字节。预检和正式采集均校验这些条件。
 

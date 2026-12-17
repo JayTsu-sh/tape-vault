@@ -18,7 +18,75 @@ struct FenceTransport<'a> {
     issue: uuid::Uuid,
     issued: Cell<bool>,
     retrying_register: Cell<bool>,
-    initial: bool,
+    mode: FenceMode,
+}
+
+#[derive(Clone, Copy)]
+enum FenceMode {
+    Initial,
+    Ordinary,
+    Quiesced(DeviceClaim),
+}
+
+impl FenceTransport<'_> {
+    fn update(&self, update: InitialRegistrationUpdate) -> Result<()> {
+        let dispatch = matches!(update, InitialRegistrationUpdate::Issue);
+        let catalog_ref = &self.control.catalog;
+        let serial = &self.control.serial;
+        let route = self.control.route;
+        match self.mode {
+            FenceMode::Initial => {
+                futures_executor::block_on(catalog_ref.update_initial_registration(
+                    serial,
+                    route,
+                    self.serial,
+                    self.claim,
+                    self.issue,
+                    update,
+                ))
+            }
+            FenceMode::Ordinary => {
+                futures_executor::block_on(catalog_ref.update_ordinary_device_fence(
+                    serial,
+                    route,
+                    self.serial,
+                    self.claim,
+                    self.issue,
+                    dispatch,
+                ))
+            }
+            FenceMode::Quiesced(prior) => {
+                futures_executor::block_on(catalog_ref.update_quiesced_rekey_target(
+                    serial,
+                    route,
+                    self.serial,
+                    prior,
+                    self.claim,
+                    self.issue,
+                    dispatch,
+                ))
+            }
+        }
+        .map_err(catalog)
+    }
+
+    fn finish<T>(&self, result: Result<T>) -> Result<T> {
+        // The retry loop returned directly from REGISTER and every dispatched
+        // attempt was rejected with UNIT ATTENTION. A successful REGISTER or
+        // any other ambiguous dispatch already cleared this local flag.
+        if self.retrying_register.get()
+            && matches!(
+                &result,
+                Err(TapeError::ScsiCommand {
+                    sense_key: 0x06,
+                    ..
+                })
+            )
+        {
+            self.update(InitialRegistrationUpdate::Reject)?;
+        }
+        result
+    }
 }
 
 impl ScsiTransport for FenceTransport<'_> {
@@ -49,78 +117,45 @@ impl ScsiTransport for FenceTransport<'_> {
         let registering = pr_out
             && cdb.get(1).is_some_and(|action| action & 0x1f == 0)
             && data.get(8..16) == Some(self.claim.reservation().0.to_be_bytes().as_slice());
-        if !self.initial {
-            if pr_out && (!self.issued.get() || registering && self.retrying_register.get()) {
-                let update = |dispatch| {
-                    futures_executor::block_on(self.control.catalog.update_ordinary_device_fence(
-                        &self.control.serial,
-                        self.control.route,
-                        self.serial,
-                        self.claim,
-                        self.issue,
-                        dispatch,
-                    ))
-                    .map_err(catalog)
-                };
-                if !self.issued.get() {
-                    update(true)?;
-                    self.issued.set(true);
-                }
-                self.retrying_register.set(false);
-                return match self.io.execute_write_with_dispatch(cdb, data, timeout) {
-                    ScsiWriteDispatch::NotDispatched(error) => {
-                        update(false)?;
-                        Err(error)
-                    }
-                    ScsiWriteDispatch::Dispatched(result) => {
-                        self.retrying_register.set(
-                            registering
-                                && matches!(
-                                    &result,
-                                    Err(TapeError::ScsiCommand {
-                                        sense_key: 0x06,
-                                        ..
-                                    })
-                                ),
-                        );
-                        result
-                    }
-                };
+        let track = match self.mode {
+            FenceMode::Ordinary => {
+                pr_out && (!self.issued.get() || registering && self.retrying_register.get())
             }
-            return self.io.execute_write(cdb, data, timeout);
-        }
-        if !registering {
-            return self.io.execute_write(cdb, data, timeout);
-        }
-        let persist = |update| {
-            futures_executor::block_on(self.control.catalog.update_initial_registration(
-                &self.control.serial,
-                self.control.route,
-                self.serial,
-                self.claim,
-                self.issue,
-                update,
-            ))
-            .map_err(catalog)
+            FenceMode::Initial | FenceMode::Quiesced(_) => registering,
         };
+        if !track {
+            return self.io.execute_write(cdb, data, timeout);
+        }
         if !self.issued.get() {
-            // UNIT ATTENTION retries belong to the same logical REGISTER.
-            persist(InitialRegistrationUpdate::Issue)?;
+            // UNIT ATTENTION retries belong to this same logical dispatch.
+            self.update(InitialRegistrationUpdate::Issue)?;
             self.issued.set(true);
         }
+        self.retrying_register.set(false);
         let result = match self.io.execute_write_with_dispatch(cdb, data, timeout) {
             ScsiWriteDispatch::NotDispatched(error) => {
-                // Prior retries of this call could only have returned UNIT ATTENTION,
-                // which did not execute REGISTER.
-                persist(InitialRegistrationUpdate::Reject)?;
+                self.update(InitialRegistrationUpdate::Reject)?;
                 return Err(error);
             }
             ScsiWriteDispatch::Dispatched(result) => result,
         };
-        match &result {
-            Ok(_) => persist(InitialRegistrationUpdate::Confirm)?,
-            Err(TapeError::ReservationConflict { .. }) => {
-                persist(InitialRegistrationUpdate::Reject)?;
+        self.retrying_register.set(
+            registering
+                && matches!(
+                    &result,
+                    Err(TapeError::ScsiCommand {
+                        sense_key: 0x06,
+                        ..
+                    }),
+                ),
+        );
+        match (&result, self.mode) {
+            (Ok(_), FenceMode::Initial) => self.update(InitialRegistrationUpdate::Confirm)?,
+            (
+                Err(TapeError::ReservationConflict { .. }),
+                FenceMode::Initial | FenceMode::Quiesced(_),
+            ) => {
+                self.update(InitialRegistrationUpdate::Reject)?;
             }
             _ => {}
         }
@@ -137,7 +172,14 @@ pub(super) fn fence_after_intent(
     observed: &reservation::PrStatus,
 ) -> Result<reservation::FenceOutcome> {
     let next = claim.reservation();
-    let transport = |initial| FenceTransport {
+    let mode = match plan {
+        DeviceFencePlan::Initial { .. } => FenceMode::Initial,
+        DeviceFencePlan::Existing(Some(prior)) if prior.node == claim.node => {
+            FenceMode::Quiesced(prior)
+        }
+        DeviceFencePlan::Existing(_) => FenceMode::Ordinary,
+    };
+    let transport = FenceTransport {
         io: device,
         control,
         serial,
@@ -145,21 +187,20 @@ pub(super) fn fence_after_intent(
         issue: uuid::Uuid::new_v4(),
         issued: Cell::new(false),
         retrying_register: Cell::new(false),
-        initial,
+        mode,
     };
-    match plan {
-        DeviceFencePlan::Initial { local, .. } => {
-            reservation::fence_initial_registrations(&transport(true), &observed.keys, local, next)
+    let result = match (plan, mode) {
+        (DeviceFencePlan::Initial { local, .. }, _) => {
+            reservation::fence_initial_registrations(&transport, &observed.keys, local, next)
         }
-        DeviceFencePlan::Existing(Some(prior)) if prior.node == claim.node => {
-            reservation::rekey_quiesced(device, prior.reservation(), next)
+        (_, FenceMode::Quiesced(prior)) => {
+            reservation::rekey_quiesced(&transport, prior.reservation(), next)
         }
-        DeviceFencePlan::Existing(prior) => reservation::fence_expected(
-            &transport(false),
-            next,
-            prior.map(DeviceClaim::reservation),
-        ),
-    }
+        (DeviceFencePlan::Existing(prior), _) => {
+            reservation::fence_expected(&transport, next, prior.map(DeviceClaim::reservation))
+        }
+    };
+    transport.finish(result)
 }
 
 #[tokio::test]
@@ -996,6 +1037,130 @@ async fn initial_fence_does_not_reserve_after_inconsistent_pr_readback() {
             .unwrap();
         assert!(matches!(
             fence_after_intent(&control, &drive, &examine, next, retry, &saved).unwrap(),
+            reservation::FenceOutcome::Fenced { .. }
+        ));
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
+async fn unit_attention_exhaustion_and_unissued_quiesced_fences_can_resume() {
+    use crate::managed_catalog::ManagedCatalog;
+    use crate::scsi::{
+        cdb::opcode,
+        sim::{Fault, FaultAction, SimLibrary},
+    };
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+    for (served, same_node) in [(false, false), (true, false), (true, true)] {
+        let ns = Uuid::new_v4();
+        let serial = format!("REG-RETRY-{ns}");
+        let drive = format!("DRV-{ns}");
+        let route = catalog
+            .onboard_test_library_with_drives(&serial, ns, &[&drive])
+            .await
+            .unwrap();
+        let control = DeviceCatalog {
+            serial,
+            route,
+            catalog: catalog.clone(),
+            storage: Default::default(),
+        };
+        let lib = SimLibrary::new(1, 1, 1);
+        if served {
+            let claim = DeviceClaim { node: 1, round: 1 };
+            let device = lib.drive_as(0, 1);
+            let before = reservation::read_handoff_status(&device).unwrap();
+            let plan = catalog
+                .begin_drive_read_fence(&control.serial, route, &drive, claim, &before)
+                .await
+                .unwrap();
+            assert!(matches!(
+                fence_after_intent(&control, &drive, &device, claim, plan, &before).unwrap(),
+                reservation::FenceOutcome::Fenced { .. }
+            ));
+            catalog
+                .begin_drive_read_recovery(&control.serial, route, &drive, claim)
+                .await
+                .unwrap();
+            catalog
+                .confirm_idle_read_drive(&control.serial, route, &drive, claim, (0, 0))
+                .await
+                .unwrap();
+            catalog
+                .record_quiesced_device(&control.serial, route, &drive, claim)
+                .await
+                .unwrap();
+        }
+        let node = if same_node { 1 } else { 2 };
+        let rounds = if same_node { 64 } else { 1 };
+        for round in 2..2 + rounds {
+            let claim = DeviceClaim { node, round };
+            let device = lib.drive_as(0, u32::from(node));
+            let before = reservation::read_handoff_status(&device).unwrap();
+            let plan = catalog
+                .begin_drive_read_fence(&control.serial, route, &drive, claim, &before)
+                .await
+                .unwrap();
+            let (fault_op, action, remaining, writes) = if same_node {
+                (
+                    opcode::PERSISTENT_RESERVE_IN,
+                    FaultAction::HostError(3),
+                    1,
+                    0,
+                )
+            } else {
+                (
+                    opcode::PERSISTENT_RESERVE_OUT,
+                    FaultAction::CheckCondition {
+                        sense_key: 6,
+                        asc: 0x29,
+                        ascq: 0,
+                    },
+                    9,
+                    9,
+                )
+            };
+            device.inject(Fault {
+                opcode: fault_op,
+                action,
+                after: 0,
+                remaining,
+            });
+            let error =
+                fence_after_intent(&control, &drive, &device, claim, plan, &before).unwrap_err();
+            assert!(if same_node {
+                matches!(error, TapeError::ScsiHost(3))
+            } else {
+                matches!(error, TapeError::ScsiCommand { sense_key: 6, .. })
+            });
+            assert_eq!(
+                device
+                    .command_log()
+                    .iter()
+                    .filter(|&&op| op == opcode::PERSISTENT_RESERVE_OUT)
+                    .count(),
+                writes
+            );
+            assert_eq!(reservation::read_handoff_status(&device).unwrap(), before);
+        }
+
+        let claim = DeviceClaim {
+            node,
+            round: 2 + rounds,
+        };
+        let device = lib.drive_as(0, u32::from(node));
+        let before = reservation::read_handoff_status(&device).unwrap();
+        let plan = catalog
+            .begin_drive_read_fence(&control.serial, route, &drive, claim, &before)
+            .await
+            .unwrap();
+        assert!(matches!(
+            fence_after_intent(&control, &drive, &device, claim, plan, &before).unwrap(),
             reservation::FenceOutcome::Fenced { .. }
         ));
     }

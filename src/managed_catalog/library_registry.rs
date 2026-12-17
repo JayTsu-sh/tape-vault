@@ -267,7 +267,7 @@ fn onboard_indexed_record(
     Ok(record)
 }
 
-const ONBOARD_READY_PAGE_SIZE: usize = 64;
+const ONBOARD_READ_BATCH_SIZE: usize = 64;
 
 async fn first_pending_onboard_in_snapshot<Read, Bytes>(
     serials: &[&str],
@@ -277,7 +277,7 @@ where
     Read: std::future::Future<Output = Result<Option<Bytes>>>,
     Bytes: AsRef<[u8]>,
 {
-    for page in serials.chunks(ONBOARD_READY_PAGE_SIZE) {
+    for page in serials.chunks(ONBOARD_READ_BATCH_SIZE) {
         // Transaction::get starts network I/O immediately. Issue each group
         // before awaiting in input order, using one conflict-tracked snapshot.
         let indexes: Vec<_> = page
@@ -312,6 +312,67 @@ pub(super) async fn pending_onboard_at(
     Ok(onboard_by_serial_at(tr, serial)
         .await?
         .filter(|record| record.phase != LibraryOnboardPhase::Online))
+}
+
+async fn onboard_scope_conflict<Point, Scan, Bytes>(
+    input: &NormalizedOnboardInput,
+    start_point: impl Fn(Vec<u8>) -> Point,
+    start_scan: impl Fn(Vec<u8>) -> Scan,
+) -> Result<Option<String>>
+where
+    Point: std::future::Future<Output = Result<Option<Bytes>>>,
+    Scan: std::future::Future<Output = Result<bool>>,
+    Bytes: AsRef<[u8]>,
+{
+    for devices in input.devices.chunks(ONBOARD_READ_BATCH_SIZE) {
+        // FoundationDB starts the reads on creation, while awaiting in the
+        // canonical device order keeps overlap diagnostics deterministic.
+        let owners: Vec<_> = devices
+            .iter()
+            .map(|device| start_point(device_owner_key(device)))
+            .collect();
+        for (device, owner) in devices.iter().zip(owners) {
+            if let Some(owner) = owner.await? {
+                let owner = String::from_utf8_lossy(owner.as_ref());
+                return Ok(Some(format!("设备 {device} 已归属物理带库 {owner}")));
+            }
+        }
+    }
+
+    if start_point(namespace_key(input.namespace)).await?.is_some() {
+        return Ok(Some("目标 namespace 已被占用".into()));
+    }
+    for kinds in cleanup::NAMESPACE_ROWS.chunks(ONBOARD_READ_BATCH_SIZE) {
+        let prefixes: Vec<_> = kinds
+            .iter()
+            .map(|&kind| {
+                let mut prefix = key(kind);
+                prefix.extend_from_slice(input.namespace.as_bytes());
+                start_scan(prefix)
+            })
+            .collect();
+        for first in prefixes {
+            if first.await? {
+                return Ok(Some("目标 namespace 存在未清除的目录记录".into()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn onboard_conflict_at(
+    tr: &Transaction,
+    input: &NormalizedOnboardInput,
+) -> Result<Option<String>> {
+    onboard_scope_conflict(
+        input,
+        |key| {
+            let read = tr.get(&key, false);
+            async move { Ok(read.await?) }
+        },
+        |prefix| requests::prefix_has_rows(tr, &prefix),
+    )
+    .await
 }
 
 fn validate_library_name(name: Option<&str>) -> Result<Option<String>> {
@@ -1092,34 +1153,8 @@ impl ManagedCatalog {
                                 )));
                             }
 
-                            for device in &input.devices {
-                                if let Some(owner) =
-                                    tr.get(&device_owner_key(device), false).await?
-                                {
-                                    let owner = String::from_utf8_lossy(&owner);
-                                    return Ok(LibraryOnboardOutcome::Conflict(format!(
-                                        "设备 {device} 已归属物理带库 {owner}"
-                                    )));
-                                }
-                            }
-
-                            if tr
-                                .get(&namespace_key(input.namespace), false)
-                                .await?
-                                .is_some()
-                            {
-                                return Ok(LibraryOnboardOutcome::Conflict(
-                                    "目标 namespace 已被占用".into(),
-                                ));
-                            }
-                            for &kind in cleanup::NAMESPACE_ROWS {
-                                let mut prefix = key(kind);
-                                prefix.extend_from_slice(input.namespace.as_bytes());
-                                if requests::prefix_has_rows(&tr, &prefix).await? {
-                                    return Ok(LibraryOnboardOutcome::Conflict(
-                                        "目标 namespace 存在未清除的目录记录".into(),
-                                    ));
-                                }
+                            if let Some(reason) = onboard_conflict_at(&tr, input).await? {
+                                return Ok(LibraryOnboardOutcome::Conflict(reason));
                             }
 
                             let certificate = encode_onboard_certificate(
@@ -1788,13 +1823,111 @@ impl ManagedCatalog {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；不访问设备"]
+    async fn max_drive_onboard_batches_latency_and_preserves_conflict_reads() {
+        use super::*;
+        use std::time::Duration;
+
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let input = || {
+            let namespace = Uuid::new_v4();
+            LibraryOnboardInput {
+                operation: Uuid::new_v4(),
+                changer_serial: format!("CH-BATCH-{namespace}"),
+                namespace,
+                name: None,
+                changer_target_port: None,
+                requested_changer_target_port: None,
+                drive_serials: (0..64).map(|i| format!("D-{namespace}-{i:02}")).collect(),
+            }
+        };
+        let delayed_input = input();
+        let normalized = validate_onboard_input(delayed_input.clone()).unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        let conflict = tokio::time::timeout(
+            Duration::from_secs(2),
+            onboard_scope_conflict(
+                &normalized,
+                |key| {
+                    let read = tr.get(&key, false);
+                    let delayed = tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        Ok(read.await?)
+                    });
+                    async move { delayed.await.unwrap() }
+                },
+                |prefix| {
+                    let read = requests::prefix_has_rows(&tr, &prefix);
+                    let delayed = tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        read.await
+                    });
+                    async move { delayed.await.unwrap() }
+                },
+            ),
+        )
+        .await
+        .expect("满配设备与 namespace 检查应能在事务预算内完成")
+        .unwrap();
+        assert_eq!(conflict, None);
+        assert!(
+            matches!(catalog.admit_library_onboard(delayed_input).await.unwrap(),
+            LibraryOnboardOutcome::Admitted { library, .. } if library.drive_serials.len() == 64)
+        );
+
+        for device_race in [true, false] {
+            let request = input();
+            let normalized = validate_onboard_input(request.clone()).unwrap();
+            let validation = catalog.db.create_trx().unwrap();
+            assert_eq!(
+                onboard_conflict_at(&validation, &normalized).await.unwrap(),
+                None
+            );
+            let contender = catalog.db.create_trx().unwrap();
+            let expected = if device_race {
+                contender.set(
+                    &device_owner_key(normalized.devices.last().unwrap()),
+                    b"OTHER-LIB",
+                );
+                "OTHER-LIB"
+            } else {
+                let kind = *cleanup::NAMESPACE_ROWS.last().unwrap();
+                let mut row = key(kind);
+                row.extend_from_slice(request.namespace.as_bytes());
+                row.push(1);
+                contender.set(&row, b"occupied");
+                "目标 namespace 存在未清除的目录记录"
+            };
+            contender.commit().await.unwrap();
+            validation.set(
+                &onboard_operation_key(request.operation),
+                b"must not commit",
+            );
+            assert_eq!(validation.commit().await.unwrap_err().code(), 1020);
+            assert!(
+                matches!(catalog.admit_library_onboard(request.clone()).await.unwrap(),
+                LibraryOnboardOutcome::Conflict(reason) if reason.contains(expected))
+            );
+            assert!(
+                catalog
+                    .get_library_onboard(request.operation)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn readiness_onboard_receipts_are_pipelined_in_scope_order() {
         use super::*;
         use std::collections::BTreeMap;
         use std::sync::Arc;
         use std::time::Duration;
 
-        let serials: Vec<_> = (0..ONBOARD_READY_PAGE_SIZE * 2 + 2)
+        let serials: Vec<_> = (0..ONBOARD_READ_BATCH_SIZE * 2 + 2)
             .map(|i| format!("LIB-{i:04}"))
             .collect();
         let scope: Vec<_> = serials.iter().map(String::as_str).collect();
@@ -1802,7 +1935,7 @@ mod tests {
             let mut rows = BTreeMap::new();
             for (i, serial) in scope.iter().enumerate() {
                 let operation = Uuid::new_v4();
-                let phase = if blocked_at_tail && i >= ONBOARD_READY_PAGE_SIZE * 2 {
+                let phase = if blocked_at_tail && i >= ONBOARD_READ_BATCH_SIZE * 2 {
                     LibraryOnboardPhase::Blocked
                 } else {
                     LibraryOnboardPhase::Online
@@ -1843,7 +1976,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 result.as_ref().map(|record| record.changer_serial.as_str()),
-                blocked_at_tail.then(|| scope[ONBOARD_READY_PAGE_SIZE * 2])
+                blocked_at_tail.then(|| scope[ONBOARD_READ_BATCH_SIZE * 2])
             );
         }
     }

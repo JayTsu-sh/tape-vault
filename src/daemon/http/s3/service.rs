@@ -370,7 +370,7 @@ async fn buckets(s: &FdbS3) -> S3Result<BTreeMap<String, Bucket>> {
     Ok(all)
 }
 
-async fn ordinary_bucket(s: &FdbS3, name: &str) -> S3Result<Bucket> {
+async fn ordinary_bucket(s: &mut FdbS3, name: &str) -> S3Result<Bucket> {
     if !name.strip_prefix("pool-").is_some_and(|hash| {
         hash.len() == 56
             && hash
@@ -381,19 +381,24 @@ async fn ordinary_bucket(s: &FdbS3, name: &str) -> S3Result<Bucket> {
     }
     let found = s
         .catalog
-        .indexed_s3_bucket(name, &s.routes)
+        .indexed_s3_bucket(name, (!s.dynamic_routes).then_some(&s.routes))
         .await
         .map_err(catalog_error)?;
     use crate::managed_catalog::S3BucketLookup;
     let missing = || S3Error::new(404, "NoSuchBucket", "指定 bucket 不存在");
     let (pool, logical_library) = match found {
-        S3BucketLookup::Found(pool, logical) => (pool, logical),
-        S3BucketLookup::MissingIndex => s
-            .catalog
-            .legacy_s3_bucket(name, &s.routes)
-            .await
-            .map_err(catalog_error)?
-            .ok_or_else(missing)?,
+        S3BucketLookup::Found(pool, logical, route) => {
+            s.routes.insert(pool.library_serial.clone(), route);
+            (pool, logical)
+        }
+        S3BucketLookup::MissingIndex => {
+            s.refresh_catalog_routes().await?;
+            s.catalog
+                .legacy_s3_bucket(name, &s.routes)
+                .await
+                .map_err(catalog_error)?
+                .ok_or_else(missing)?
+        }
         S3BucketLookup::Ineligible => return Err(missing()),
     };
     Ok(Bucket {
@@ -459,7 +464,7 @@ async fn dispatch(State(mut s): State<FdbS3>, req: Request) -> Response {
         }
     }
 }
-async fn dispatch_inner(mut s: FdbS3, req: Request) -> S3Result<Response> {
+async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
     let q = query(req.uri().query().unwrap_or(""))?;
     let is_rename = q.contains_key("renameObject");
     let drive_mutation = s.drive_writes && matches!(req.method().as_str(), "DELETE" | "PUT");
@@ -502,12 +507,11 @@ async fn dispatch_inner(mut s: FdbS3, req: Request) -> S3Result<Response> {
         .clone()
         .try_acquire_owned()
         .map_err(|_| S3Error::new(503, "SlowDown", "S3 并发请求已达上限"))?;
-    s.refresh_catalog_routes().await?;
     dispatch_bucket_request(s, req, q, bucket, key, permit).await
 }
 
 async fn dispatch_bucket_request(
-    s: FdbS3,
+    mut s: FdbS3,
     req: Request,
     q: BTreeMap<String, String>,
     bucket: String,
@@ -518,6 +522,7 @@ async fn dispatch_bucket_request(
         && let Ok(pool) = Uuid::parse_str(id)
         && pool.to_string() == id
     {
+        s.refresh_catalog_routes().await?;
         if !s
             .catalog
             .replica_bucket_exists(pool, &s.routes)
@@ -531,7 +536,7 @@ async fn dispatch_bucket_request(
     let scope = if bucket.is_empty() {
         None
     } else {
-        Some(ordinary_bucket(&s, &bucket).await?)
+        Some(ordinary_bucket(&mut s, &bucket).await?)
     };
     if req.headers().contains_key(replica::OPERATION) {
         return Err(S3Error::new(
@@ -619,6 +624,7 @@ async fn dispatch_bucket_request(
     if req.method() != "GET" || q.keys().any(|k| k != "x-id") {
         return Err(S3Error::new(501, "NotImplemented", "仅支持 ListBuckets"));
     }
+    s.refresh_catalog_routes().await?;
     let all = buckets(&s).await?;
     if local_round(&ctx) != Some(round) {
         return Err(unavailable("统一入口多数派许可已失效"));
@@ -1773,12 +1779,32 @@ mod tests {
         s.refresh_catalog_routes().await.unwrap();
         check_routes(&s).await.unwrap();
         let b_ns = Uuid::new_v4();
-        catalog
-            .onboard_test_library(&format!("S3-B-{b_ns}"), b_ns)
-            .await
-            .unwrap();
+        let b_serial = format!("S3-B-{b_ns}");
+        catalog.onboard_test_library(&b_serial, b_ns).await.unwrap();
         assert_eq!(check_routes(&s).await.unwrap_err().status, 503);
         let bucket = logical_bucket_name(&serial, logical, pool.id);
+        // A full registry scan would fail on B. Indexed requests only use A,
+        // including when the local registry has not attached any route yet.
+        let b_active = catalog
+            .replace_s3_test_active_row(&b_serial, None)
+            .await
+            .unwrap();
+        assert!(s.clone().refresh_catalog_routes().await.is_err());
+        let mut unattached = s.clone();
+        unattached.routes.clear();
+        let response = dispatch_inner(
+            unattached,
+            Request::builder()
+                .method("HEAD")
+                .uri(format!("/{bucket}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        catalog
+            .replace_s3_test_active_row(&b_serial, Some(b_active))
+            .await;
+        assert_eq!(response.unwrap().status(), 200);
         let send = async |state: FdbS3, method: &str, q| {
             let request = Request::builder()
                 .method(method)
@@ -1800,11 +1826,18 @@ mod tests {
         s.routes.retain(|library, _| library == &serial);
         // Reopen a pool created before the bucket index existed.
         catalog.forget_s3_bucket_index_for_test(&bucket).await;
-        assert_eq!(ordinary_bucket(&s, &bucket).await.unwrap().pool, pool.id);
+        assert_eq!(
+            ordinary_bucket(&mut s, &bucket).await.unwrap().pool,
+            pool.id
+        );
         assert!(matches!(
-            catalog.indexed_s3_bucket(&bucket, &s.routes).await.unwrap(),
-            crate::managed_catalog::S3BucketLookup::Found(_, _)
+            catalog
+                .indexed_s3_bucket(&bucket, Some(&s.routes))
+                .await
+                .unwrap(),
+            crate::managed_catalog::S3BucketLookup::Found(_, _, _)
         ));
+        s.routes.retain(|library, _| library == &serial);
         let create = async |n| {
             let new_pool = PoolRecord {
                 id: Uuid::new_v4(),
@@ -1862,6 +1895,7 @@ mod tests {
                 .status,
             405
         );
+        s.dynamic_routes = false;
         s.routes.get_mut(&serial).unwrap().route.revision += 1;
         assert_eq!(
             send(s, "HEAD", BTreeMap::new()).await.unwrap_err().status,
