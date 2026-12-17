@@ -133,21 +133,30 @@ impl Coordinator {
                 "控制/执行分离需要非空设备组和至少 100ms 的执行许可".into(),
             ));
         }
-        let permission = Arc::new(Permission::default());
-        permission.enable_activity(id, instance);
+        let coordinator = Self::scheduler(id, instance, cfg, cooldown);
+        coordinator.permission.enable_activity(id, instance);
         exec.send(ExecRequest::AttachPermission {
-            permission: permission.clone(),
+            permission: coordinator.permission.clone(),
         })
         .map_err(|_| TapeError::Ltfs("设备执行线程已退出".into()))?;
+        Ok(coordinator)
+    }
+
+    pub(super) fn scheduler(
+        id: u64,
+        instance: u64,
+        cfg: CoordinationConfig,
+        cooldown: Duration,
+    ) -> Self {
         let now = Instant::now();
-        Ok(Self {
+        Self {
             id,
             instance,
             cfg,
             scope: None,
             cooldown,
             cooldown_until: now,
-            permission,
+            permission: Arc::new(Permission::default()),
             capabilities: BTreeMap::new(),
             drives: 0,
             up: 0,
@@ -166,7 +175,7 @@ impl Coordinator {
             next_report: now,
             next_assign: now,
             placement: None,
-        })
+        }
     }
 
     pub(super) fn set_scope(&mut self, scope: String) {
@@ -601,6 +610,16 @@ impl Coordinator {
                 }
             }
         }
+        self.schedule(node, ctl, directory_ready);
+    }
+
+    pub(super) fn schedule(
+        &mut self,
+        node: &mut RawNode<RaftStorageView>,
+        ctl: &ControlState,
+        directory_ready: bool,
+    ) {
+        let now = Instant::now();
         if node.raft.state == StateRole::Leader && now >= self.next_assign {
             let healthy_owner = ctl.executor.as_ref().is_some_and(|e| {
                 self.fresh(ctl, e.node, now)

@@ -214,6 +214,34 @@ pub(crate) fn fence_expected(
     fence_inner(dev, key, FenceTarget::Known(prior))
 }
 
+/// Rekey only after the old local executor has durably certified a clean stop.
+#[cfg(feature = "fdb")]
+pub(crate) fn rekey_quiesced(
+    dev: &dyn ScsiTransport,
+    prior: ReservationKey,
+    next: ReservationKey,
+) -> Result<FenceOutcome> {
+    let before = read_handoff_status(dev)?;
+    if !FenceTarget::Known(Some(prior)).matches(&before, None) {
+        return Ok(FenceOutcome::Unconfirmed {
+            reason: "停机轮次原持久预留未确认".into(),
+            status: Some(before),
+        });
+    }
+    // REGISTER with the prior key is conditional on this exact I_T nexus.
+    pr_out(dev, SA_OUT_REGISTER, 0, prior.0, next.0)?;
+    let after = read_handoff_status(dev)?;
+    if FenceTarget::Known(Some(next)).matches(&after, None) && after.generation != before.generation
+    {
+        Ok(FenceOutcome::Fenced { before, after })
+    } else {
+        Ok(FenceOutcome::Unconfirmed {
+            reason: "停机设备轮次更新后的持久预留未确认".into(),
+            status: Some(after),
+        })
+    }
+}
+
 enum FenceTarget {
     Any,
     #[cfg(feature = "fdb")]

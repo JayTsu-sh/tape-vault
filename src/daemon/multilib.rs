@@ -55,6 +55,8 @@ pub struct LibraryConfig {
 pub enum LibraryHookEvent {
     /// 新物理带库的 `Command::RegisterLibrary` 日志条目已提交并应用。
     Register(LibraryConfig),
+    /// 共享 Raft Leader 等待候选刷新后，设备仍无健康的执行节点。
+    NoDeviceCandidate { serial: String, device: String },
     /// 落后节点通过 `ClusterState::restore` 安装了 Raft 快照，
     /// 需对照 FDB 权威带库清单与快照中恢复的带库作用域补齐本地挂载。
     ReconcileFromSnapshot {
@@ -937,6 +939,14 @@ pub fn run_with_library_hook(
                 .collect()
         })
         .unwrap_or_default();
+    // 未能本地挂载的设备仍参与集群调度。本机没有执行器或执行许可。
+    #[cfg(feature = "fdb")]
+    let mut no_candidate_since = BTreeMap::<String, Instant>::new();
+    let mut remote_schedulers = BTreeMap::<String, Coordinator>::new();
+    let validity = cfg
+        .coordination
+        .as_ref()
+        .map(|coordination| coordination.validity);
     let mut running = BTreeMap::new();
     for runtime in runtimes {
         let coordination = CoordinationConfig {
@@ -1288,16 +1298,70 @@ pub fn run_with_library_hook(
         if node.raft.state != StateRole::Leader {
             waiters.clear();
         }
-        let placement_input = running
+        remote_schedulers
+            .retain(|id, _| state.controls.contains_key(id) && !running.contains_key(id));
+        if config.dynamic
+            && let Some(validity) = validity
+        {
+            for (id, control) in &state.controls {
+                if id == GATEWAY || running.contains_key(id) {
+                    continue;
+                }
+                let scheduler = remote_schedulers.entry(id.clone()).or_insert_with(|| {
+                    let mut scheduler = Coordinator::scheduler(
+                        cfg.id,
+                        0,
+                        CoordinationConfig {
+                            group: id.clone(),
+                            validity,
+                        },
+                        cfg.cooldown,
+                    );
+                    scheduler.set_scope(id.clone());
+                    scheduler
+                });
+                scheduler.observe(control, true);
+            }
+        }
+        let placement_input: BTreeMap<_, _> = running
             .iter()
             .filter(|(id, _)| id.as_str() != GATEWAY)
-            .map(|(id, r)| {
-                (
-                    id.clone(),
-                    r.coordinator.placement_input(&state.controls[id]),
-                )
-            })
+            .map(|(id, r)| (id, &r.coordinator))
+            .chain(remote_schedulers.iter())
+            .map(|(id, coordinator)| (id.clone(), coordinator.placement_input(&state.controls[id])))
             .collect();
+        #[cfg(feature = "fdb")]
+        if let (Some(hook), Some(validity)) = (&on_register_library, validity) {
+            if node.raft.state == StateRole::Leader && shutdown.is_none() {
+                let now = Instant::now();
+                no_candidate_since.retain(|id, _| {
+                    placement_input
+                        .get(id)
+                        .is_some_and(|scope| scope.candidates.is_empty())
+                });
+                for (id, placement) in &placement_input {
+                    let control = &state.controls[id];
+                    if !placement.candidates.is_empty() || control.executor.is_some() {
+                        no_candidate_since.remove(id);
+                        continue;
+                    }
+                    let since = no_candidate_since.entry(id.clone()).or_insert(now);
+                    if now.duration_since(*since) >= validity * 2 {
+                        let (serial, device) = id
+                            .strip_prefix("@drive/")
+                            .and_then(|scope| scope.split_once('/'))
+                            .unwrap_or((id, id));
+                        let _ = hook.send(LibraryHookEvent::NoDeviceCandidate {
+                            serial: serial.to_owned(),
+                            device: device.to_owned(),
+                        });
+                        *since = now;
+                    }
+                }
+            } else {
+                no_candidate_since.clear();
+            }
+        }
         #[cfg(feature = "fdb")]
         let plan =
             placement::with_reclaim_pairs(placement_input, reclaim_placements.values().cloned());
@@ -1324,6 +1388,18 @@ pub fn run_with_library_hook(
                 pending.is_none() && applied >= directory_floor,
                 &r.runtime.exec,
                 &mut r.local,
+            );
+        }
+        for (id, scheduler) in &mut remote_schedulers {
+            let control = &state.controls[id];
+            scheduler.set_placement(
+                plan.get(id)
+                    .map(|node| (*node, control.candidates[node].instance)),
+            );
+            scheduler.schedule(
+                &mut node,
+                control,
+                pending.is_none() && applied >= directory_floor,
             );
         }
         let (snapshot, entries, reads) = on_ready(&mut node, &mut store, net.as_ref())?;

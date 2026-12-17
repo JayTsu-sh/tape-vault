@@ -1,46 +1,12 @@
 # ltfsd 多带库与统一 HTTP 入口
 
-当前版本的多库业务服务使用 FDB owner。本文记录早期 Raft/SQLite 多库实现及其验收，设备序列号和离线配置变更规则仍适用。当前启动模式和业务接口见 [FoundationDB](foundationdb.md#运行模式)。
+一个 `ltfsd` 节点使用一份 `raft.db` 和一组 Raft 成员。FDB 保存受管清单、设备范围和业务目录。机械手及每台驱动器独立取得执行权，单个设备失去通路时可由其他具备路径的节点接管。池、条码和目录在库内隔离。启动参数见 [FoundationDB 运行模式](foundationdb.md#运行模式)。
 
-多库模式在一个 ltfsd 进程中运行一个 Raft 节点、一个控制日志和一组集群成员。每个带库各有设备 owner、执行线程、PR 隔离、ReadIndex 执行许可、文件暂存区和目录。两个库可以由同一个节点持有，也可以由不同节点持有；单个库失去完整设备通路时只撤销该库的资格。
+## 在线发现与纳管
 
-管理状态与目录更新都由同一 Raft 日志复制。SQLite 是各节点的持久副本及目录投影，不需要另设集中数据库。库间允许相同池名、池 UUID、条码和文件路径；这些资源通过库标识区分。
+服务可在 0 台受管带库时启动。在运行中的集群执行 `ltfsctl library discover` 查看未受管候选、节点可见性、FC 路径和 PR 占用。管理员通过 `ltfsctl library onboard SERIAL` 显式提交，使用 `ltfsctl library onboard-status` 查询原回执。完整命令见[在线纳管物理带库](foundationdb.md#在线纳管物理带库)。
 
-## 以真实序列号配置带库
-
-三个节点提供相同的 `--libraries-config /path/libraries.json`；该参数与 `--changer-serial`、`--drive-serial` 互斥。例如当前实验室的两个物理库：
-
-```json
-{
-  "default_library": "55L3A7802K19LL01",
-  "libraries": [
-    {
-      "changer_serial": "55L3A7802K19LL01",
-      "drive_serials": ["11EB4A80F1"]
-    },
-    {
-      "changer_serial": "55L3A78011W9LL01",
-      "drive_serials": ["117018605B", "117018606F"]
-    }
-  ]
-}
-```
-
-带库的唯一标识是 `changer_serial`，使用 1–64 个字母、数字、`-` 或 `_`；不接受自定义 `id` 或 l8/l9 别名。`default_library` 也必须填写实际 changer 序列号，设备序列号禁止在库间重复。设备由 VPD 序列号识别，不把动态的 `/dev/sgN` 作为身份。配置的驱动须属于对应库；执行器沿用原设备发现与 PR 流程，库存映射使用 changer 返回的驱动 DVCID。本次现场在接管前逐库核实了真实 DVCID 归属。同主机的设备序列号锁仍禁止不同进程操作同一设备。
-
-未提供多库参数时仍运行单库模式。多库默认库的目录位于根目录 `directory.db` / `spool/`，其他库使用 `libraries/<serial>/`。Raft 日志作用域、控制快照键及目录路径均使用同一个真实序列号；`raft.db` 始终只有一份。此前用 l8/l9 标识的多库配置、目录和快照不做兼容迁移，不得直接更改旧目录中的 manifest 或覆盖旧状态。
-
-下列离线 Raft 配置命令需要原 `--fdb-cluster-file`。启动前会核对已激活库的 FDB 设备集合。对已配置库的驱动添加、替换或移除会在写入本地配置前被拒绝。这类变更需要协调更新 FDB 设备身份及物理库范围。
-
-多库配置规范化后保存在数据目录的 `libraries.json`。后续启动校验默认库、库集合及设备对应关系，禁止隐式更换。新增库可在**全部 Raft 节点正常停机且日志追齐**后逐节点显式执行 `ltfsd --add-libraries-offline --libraries-config <新配置>`（同时提供该节点原有的 `--id`、`--listen`、`--peer`、`--data-dir`）；三个节点必须使用相同的新配置和程序版本，并核对命令打印的变更前 Raft 提交索引一致。此命令只更新该节点的配置记录，不打开设备或启动服务。旧库及驱动序列号必须原样保留，新库数据目录须为空；旧快照中的库继续保留，新库从空控制状态和空目录开始。记录文件 `libraries-addition.json` 允许节点接收变更前的控制/目录快照，并支持连续多次配置变更。确认三个节点均完成变更后，正常启动服务并核对每个库的真实设备身份与 owner。在线增删库及移除旧库仍不支持，不能直接编辑持久化 manifest 冒充迁移。启用多库后必须用多库参数启动，不能用旧单库进程解释新的日志或快照。升级须停止并升级全部成员，不支持混合版本运行。
-
-`--expand-libraries-offline` 和别名 `--add-libraries-offline` 可以新增库，保留原库及原驱动集合。新增库须使用真实 VPD 序列号，且不能与已有库共享设备身份。离线配置命令保留旧控制快照的回放能力。
-
-`--replace-drive-offline` 和 `--remove-drive-offline` 会在写入本地状态前拒绝现有设备集合变化。启用逐驱动器后，现场替换或退役驱动需要协调更新物理设备范围、Raft 配置和 FDB 激活身份。
-
-B 库在三物理节点隔离候选中完成一次逻辑驱动移除，并仅用保留驱动读回 `AA0013L8` 的既有文件；退役驱动仍在库内，候选被设备策略禁止访问它。[验收范围与证据](multi-library-drive-removal-physical-20261022.md)。
-
-离线配置变更要求本节点已有完整的 `raft.db` 和 HardState；缺失这些文件时命令会拒绝执行，不能把空节点当作追齐的成员。
+带库以机械手 VPD 序列号标识，驱动器归属通过机械手 DVCID 核对。FDB 在同一个事务登记整库及其路由，共享 Raft 分发设备范围，节点在线挂载执行器。首次库存完整且设备就绪后，库进入 `online`，管理员即可划分逻辑带库与池。已受管库的移除、换驱和增减驱不在该接口范围。
 
 ## 固定 VIP
 
@@ -55,7 +21,10 @@ B 库在三物理节点隔离候选中完成一次逻辑驱动移除，并仅用
 | 路径 | 作用 |
 | --- | --- |
 | `GET /admin/libraries`、`GET /cluster` | 列出带库序列号（id 与 changer_serial 同值）、各库 owner、就绪状态；同时给出入口与 VIP 信息 |
-| `GET /readyz` | 当前节点是否拥有有效的统一入口许可 |
+| `GET /readyz` | 当前节点的带库服务就绪状态，可用 `?library=SERIAL` 查询单库 |
+| `GET /admin/libraries/discover` | 跨节点只读发现候选带库 |
+| `PUT /admin/libraries/onboard/{operation}` | 显式提交或接续整库纳管 |
+| `GET /admin/libraries/onboard/{operation}` | 查询原操作的进度和回执 |
 | `/libraries/<serial>/admin/...` | 该库的管理接口，沿用原接口语义 |
 | `/libraries/<serial>/files/<path>` | 该库的上传、读取、删除 |
 | `/libraries/<serial>/stat/<path>`、`/libraries/<serial>/list` | 该库的文件查询 |

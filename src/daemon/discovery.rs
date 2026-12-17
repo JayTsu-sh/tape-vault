@@ -1965,6 +1965,58 @@ mod tests {
     }
 
     #[test]
+    fn discovery_and_runtime_reject_truncated_live_serial_matching_expected_prefix() {
+        struct TruncatedSerial(Box<dyn ScsiTransport + Send>);
+        impl ScsiTransport for TruncatedSerial {
+            fn identity(&self) -> &str {
+                self.0.identity()
+            }
+
+            fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+                panic!("无效 VPD 身份的路径不能执行设备命令");
+            }
+
+            fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+                panic!("无效 VPD 身份的路径不能执行写设备命令");
+            }
+
+            fn execute_read(
+                &self,
+                cdb: &[u8],
+                data: &mut [u8],
+                timeout: u32,
+            ) -> Result<ScsiResult> {
+                assert_eq!(cdb[0], crate::scsi::cdb::opcode::INQUIRY);
+                let mut result = self.0.execute_read(cdb, data, timeout)?;
+                if cdb[1] & 1 != 0 {
+                    assert_eq!(cdb[2], 0x80);
+                    result.transferred -= 1;
+                }
+                Ok(result)
+            }
+        }
+
+        let library = SimLibrary::with_serials("CH-TRUNC", vec!["DRV-ALIAS0".into()], 2, 1);
+        let targets = || {
+            let library = library.clone();
+            vec![ProbeTarget {
+                device_path: "/dev/sg9".into(),
+                cached_serial: None,
+                fc_target_port: Ok(None),
+                open: Box::new(move || {
+                    Ok(Box::new(TruncatedSerial(Box::new(library.drive_as(0, 1)))))
+                }),
+            }]
+        };
+        assert!(
+            discover_targets(targets(), &DiscoveryFilter::default(), None)
+                .drives
+                .is_empty()
+        );
+        assert!(open_targets(targets(), &DynamicDeviceSpec::drive("DRV-ALIAS"), None).is_err());
+    }
+
+    #[test]
     fn runtime_falls_back_to_live_vpd_when_sysfs_cache_missing_and_propagates_fc_port_errors() {
         let lib = SimLibrary::with_serials("CH-NOCACHE-01", vec!["DRV-NOCACHE-01".into()], 2, 1);
         lib.enable_changer_pr();

@@ -1254,6 +1254,30 @@ pub struct StartupAttachments {
     pub skipped_libraries: Vec<String>,
 }
 
+fn validate_attachment_scope(
+    rt: &tokio::runtime::Runtime,
+    catalog: &ManagedCatalog,
+    managed: &ManagedPhysicalLibrary,
+    route: ActiveLibraryRoute,
+) -> std::result::Result<(), String> {
+    let serial = &managed.changer_serial;
+    if route.route.namespace != managed.namespace {
+        return Err(format!(
+            "catalog_mismatch: 带库 {serial} 的 namespace 与活动路由不符"
+        ));
+    }
+    match rt.block_on(catalog.drive_ha_devices(serial, route)) {
+        Ok(Some(devices)) if devices == managed.device_serials() => Ok(()),
+        Ok(Some(_)) => Err(format!(
+            "catalog_mismatch: 带库 {serial} 的登记设备与逐驱动器 FDB 路由不符"
+        )),
+        Ok(None) => Err(format!(
+            "catalog_mismatch: 带库 {serial} 缺少逐驱动器 FDB 活动路由"
+        )),
+        Err(err) => Err(format!("catalog_unavailable: {err}")),
+    }
+}
+
 /// 启动阶段按库隔离挂载所有 FDB 受管带库：
 /// 若某台带库（例如处于 `blocked` 状态或已 `online` 但本机设备锁暂被占用）的设备锁或执行器拉起失败，
 /// 保留其 FDB 权威记录、在仍未上线时记录 `blocked` 原因，绝不启动无锁执行器
@@ -1272,52 +1296,20 @@ pub fn attach_startup_libraries(
     for (managed, route) in entries {
         let serial = &managed.changer_serial;
         let lib_cfg = managed.to_library_config();
-        let expected_devices = managed.device_serials();
-        match rt.block_on(config.catalog.drive_ha_devices(serial, *route)) {
-            Ok(Some(devices)) if devices == expected_devices => {}
-            Ok(Some(_)) => {
-                let reason =
-                    format!("catalog_mismatch: 带库 {serial} 的实际配置与逐驱动器 FDB 路由不符");
-                warn!(
-                    "节点 {} 启动挂载隔离带库 {serial}：{reason}",
-                    config.node_id
-                );
-                let _ = rt.block_on(
-                    config
-                        .catalog
-                        .mark_library_onboard_blocked_by_serial(serial, &reason),
-                );
-                skipped_libraries.push(serial.clone());
-                continue;
+        if let Err(reason) = validate_attachment_scope(rt, &config.catalog, managed, *route) {
+            warn!(
+                "节点 {} 启动挂载隔离带库 {serial}：{reason}",
+                config.node_id
+            );
+            if let Err(err) = rt.block_on(
+                config
+                    .catalog
+                    .mark_library_onboard_blocked_by_serial(serial, &reason),
+            ) {
+                warn!("带库 {serial} 写入 blocked 状态失败：{err}");
             }
-            Ok(None) => {
-                let reason = format!("catalog_mismatch: 带库 {serial} 缺少逐驱动器 FDB 活动路由");
-                warn!(
-                    "节点 {} 启动挂载隔离带库 {serial}：{reason}",
-                    config.node_id
-                );
-                let _ = rt.block_on(
-                    config
-                        .catalog
-                        .mark_library_onboard_blocked_by_serial(serial, &reason),
-                );
-                skipped_libraries.push(serial.clone());
-                continue;
-            }
-            Err(err) => {
-                let reason = format!("catalog_unavailable: {err}");
-                warn!(
-                    "节点 {} 启动挂载隔离带库 {serial}：{reason}",
-                    config.node_id
-                );
-                let _ = rt.block_on(
-                    config
-                        .catalog
-                        .mark_library_onboard_blocked_by_serial(serial, &reason),
-                );
-                skipped_libraries.push(serial.clone());
-                continue;
-            }
+            skipped_libraries.push(serial.clone());
+            continue;
         }
 
         let lib_locks = match (config.lock_devices)(&lib_cfg) {
@@ -1494,6 +1486,19 @@ trait AttachBackend {
     fn list_managed(
         &self,
     ) -> std::result::Result<Vec<(ManagedPhysicalLibrary, ActiveLibraryRoute)>, String>;
+    fn managed_serials_page(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> std::result::Result<Vec<String>, String> {
+        Ok(self
+            .list_managed()?
+            .into_iter()
+            .map(|(managed, _)| managed.changer_serial)
+            .filter(|serial| after.is_none_or(|after| serial.as_str() > after))
+            .take(limit)
+            .collect())
+    }
     fn mark_blocked(&self, serial: &str, reason: &str);
     fn prepare_attachment(
         &self,
@@ -1529,6 +1534,20 @@ impl AttachBackend for ProductionAttachBackend {
             .map_err(|e| format!("catalog_unavailable: {e}"))
     }
 
+    fn managed_serials_page(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> std::result::Result<Vec<String>, String> {
+        self.rt
+            .block_on(
+                self.config
+                    .catalog
+                    .managed_library_serials_page(after, limit),
+            )
+            .map_err(|err| err.to_string())
+    }
+
     fn mark_blocked(&self, serial: &str, reason: &str) {
         if let Err(fdb_err) = self.rt.block_on(
             self.config
@@ -1547,6 +1566,7 @@ impl AttachBackend for ProductionAttachBackend {
         managed: &ManagedPhysicalLibrary,
         route: ActiveLibraryRoute,
     ) -> std::result::Result<PendingAttachment, String> {
+        validate_attachment_scope(&self.rt, &self.config.catalog, managed, route)?;
         let authoritative = managed.to_library_config();
         let locks = (self.config.lock_devices)(&authoritative)
             .map_err(|e| format!("device_lock_failed: {e}"))?;
@@ -1714,24 +1734,102 @@ fn finalize_attachment(
     info!("节点 {node_id} 已动态挂载并注册物理带库 {serial}（驱动器 {drive_count} 台）");
 }
 
-fn schedule_retry(
-    retry_queue: &mut BTreeMap<String, RetryEntry>,
-    serial: String,
+struct RetryQueue {
+    entries: BTreeMap<String, RetryEntry>,
+    limit: usize,
     base_backoff: Duration,
-) {
-    let now = Instant::now();
-    if let Some(entry) = retry_queue.get_mut(&serial) {
-        let next = (entry.backoff.saturating_mul(2)).min(RETRY_MAX_BACKOFF);
-        entry.backoff = next;
-        entry.next_attempt = now + next;
-    } else if retry_queue.len() < MAX_RETRY_QUEUE_LEN {
-        retry_queue.insert(
-            serial,
-            RetryEntry {
-                next_attempt: now + base_backoff,
-                backoff: base_backoff,
-            },
-        );
+    reconcile_at: Option<Instant>,
+    cursor: Option<String>,
+    rescan: bool,
+}
+
+impl RetryQueue {
+    fn new(limit: usize, base_backoff: Duration) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            limit,
+            base_backoff,
+            reconcile_at: None,
+            cursor: None,
+            rescan: false,
+        }
+    }
+
+    fn schedule(&mut self, serial: String) {
+        let now = Instant::now();
+        if let Some(entry) = self.entries.get_mut(&serial) {
+            entry.backoff = entry.backoff.saturating_mul(2).min(RETRY_MAX_BACKOFF);
+            entry.next_attempt = now + entry.backoff;
+        } else if self.has_capacity() {
+            self.entries.insert(
+                serial,
+                RetryEntry {
+                    next_attempt: now + self.base_backoff,
+                    backoff: self.base_backoff,
+                },
+            );
+        } else {
+            if self.reconcile_at.is_none() {
+                warn!("带库挂载重试队列已满，容量释放后从 FDB 补齐未挂载的库");
+                self.reconcile_at = Some(now);
+            } else if self.cursor.as_ref().is_some_and(|cursor| &serial <= cursor) {
+                self.rescan = true;
+            }
+        }
+    }
+
+    fn defer_failed(&mut self, serial: String) {
+        if self.reconcile_at.is_some() {
+            // Give this slot to the next registry page even if this library
+            // remains unavailable. Revisit skipped earlier entries next pass.
+            self.entries.remove(&serial);
+            if self.cursor.as_ref().is_none_or(|cursor| &serial <= cursor) {
+                self.rescan = true;
+            }
+        } else {
+            self.schedule(serial);
+        }
+    }
+
+    fn has_capacity(&self) -> bool {
+        self.entries.len() < self.limit
+    }
+
+    fn reconcile(
+        &mut self,
+        backend: &dyn AttachBackend,
+        registry: &DynamicLibraryRegistry,
+        pending: &BTreeMap<String, PendingAttachment>,
+    ) {
+        if !self.has_capacity() || self.reconcile_at.is_none_or(|at| at > Instant::now()) {
+            return;
+        }
+        let limit = self.limit - self.entries.len();
+        match backend.managed_serials_page(self.cursor.as_deref(), limit) {
+            Ok(serials) => {
+                let exhausted = serials.len() < limit;
+                for serial in serials {
+                    self.cursor = Some(serial.clone());
+                    if !self.entries.contains_key(&serial)
+                        && !registry.contains_route(&serial)
+                        && !pending.contains_key(&serial)
+                    {
+                        self.schedule(serial);
+                    }
+                }
+                if exhausted {
+                    self.cursor = None;
+                    self.reconcile_at = std::mem::take(&mut self.rescan).then(Instant::now);
+                }
+            }
+            Err(reason) => {
+                warn!(
+                    "节点 {} 补齐 FDB 带库挂载重试失败：{reason}",
+                    backend.node_id()
+                );
+                self.reconcile_at = Some(Instant::now() + RETRY_MAX_BACKOFF);
+            }
+        }
     }
 }
 
@@ -1740,8 +1838,7 @@ fn poll_pending_attachments(
     backend: &dyn AttachBackend,
     pending: &mut BTreeMap<String, PendingAttachment>,
     held_locks: &mut BTreeMap<String, Vec<Box<dyn Any + Send>>>,
-    retry_queue: &mut BTreeMap<String, RetryEntry>,
-    retry_base_backoff: Duration,
+    retry_queue: &mut RetryQueue,
 ) {
     let mut settled = Vec::new();
     for (serial, att) in pending.iter() {
@@ -1761,7 +1858,7 @@ fn poll_pending_attachments(
         if let Some(att) = pending.remove(&serial) {
             match outcome {
                 Ok(()) => {
-                    retry_queue.remove(&serial);
+                    retry_queue.entries.remove(&serial);
                     finalize_attachment(registry, held_locks, backend.node_id(), att);
                 }
                 Err(reason) => {
@@ -1771,7 +1868,7 @@ fn poll_pending_attachments(
                         backend.node_id()
                     );
                     backend.mark_blocked(&serial, &reason);
-                    schedule_retry(retry_queue, serial, retry_base_backoff);
+                    retry_queue.schedule(serial);
                 }
             }
         }
@@ -1844,18 +1941,18 @@ fn poll_retry_queue(
     ack_timeout: Duration,
     pending: &mut BTreeMap<String, PendingAttachment>,
     held_locks: &mut BTreeMap<String, Vec<Box<dyn Any + Send>>>,
-    retry_queue: &mut BTreeMap<String, RetryEntry>,
-    retry_base_backoff: Duration,
+    retry_queue: &mut RetryQueue,
 ) {
     let now = Instant::now();
     let due: Vec<String> = retry_queue
+        .entries
         .iter()
         .filter(|(_, entry)| entry.next_attempt <= now)
         .map(|(serial, _)| serial.clone())
         .collect();
     for serial in due {
         if registry.contains_route(&serial) || pending.contains_key(&serial) {
-            retry_queue.remove(&serial);
+            retry_queue.entries.remove(&serial);
             continue;
         }
         match backend.load_managed(&serial) {
@@ -1872,22 +1969,22 @@ fn poll_retry_queue(
                     AttachAttemptOutcome::AlreadyPresent
                     | AttachAttemptOutcome::Attached
                     | AttachAttemptOutcome::Pending => {
-                        retry_queue.remove(&serial);
+                        retry_queue.entries.remove(&serial);
                     }
                     AttachAttemptOutcome::Failed => {
-                        schedule_retry(retry_queue, serial, retry_base_backoff);
+                        retry_queue.defer_failed(serial);
                     }
                 }
             }
             Ok(None) => {
-                retry_queue.remove(&serial);
+                retry_queue.entries.remove(&serial);
             }
             Err(reason) => {
                 warn!(
                     "节点 {} 后台重试读取 FDB 带库 {serial} 失败：{reason}",
                     backend.node_id()
                 );
-                schedule_retry(retry_queue, serial, retry_base_backoff);
+                retry_queue.defer_failed(serial);
             }
         }
     }
@@ -1914,7 +2011,7 @@ fn run_library_attacher(
         registry,
         rx,
         DEFAULT_ATTACH_ACK_TIMEOUT,
-        RETRY_BASE_BACKOFF,
+        RetryQueue::new(MAX_RETRY_QUEUE_LEN, RETRY_BASE_BACKOFF),
         initial_retry_serials,
         &backend,
     );
@@ -1924,16 +2021,15 @@ fn run_library_attacher_loop(
     registry: DynamicLibraryRegistry,
     rx: Receiver<LibraryHookEvent>,
     ack_timeout: Duration,
-    retry_base_backoff: Duration,
+    mut retry_queue: RetryQueue,
     initial_retry_serials: Vec<String>,
     backend: &dyn AttachBackend,
 ) {
     let mut held_locks: BTreeMap<String, Vec<Box<dyn Any + Send>>> = BTreeMap::new();
     let mut pending: BTreeMap<String, PendingAttachment> = BTreeMap::new();
-    let mut retry_queue: BTreeMap<String, RetryEntry> = BTreeMap::new();
     for serial in initial_retry_serials {
         if !registry.contains_route(&serial) {
-            schedule_retry(&mut retry_queue, serial, retry_base_backoff);
+            retry_queue.schedule(serial);
         }
     }
     loop {
@@ -1943,7 +2039,6 @@ fn run_library_attacher_loop(
             &mut pending,
             &mut held_locks,
             &mut retry_queue,
-            retry_base_backoff,
         );
         poll_retry_queue(
             &registry,
@@ -1952,20 +2047,26 @@ fn run_library_attacher_loop(
             &mut pending,
             &mut held_locks,
             &mut retry_queue,
-            retry_base_backoff,
         );
+        retry_queue.reconcile(backend, &registry, &pending);
         let wait = {
             let mut next: Option<Duration> = if pending.is_empty() {
                 None
             } else {
                 Some(PENDING_POLL_INTERVAL)
             };
-            if let Some(earliest) = retry_queue.values().map(|e| e.next_attempt).min() {
+            if let Some(earliest) = retry_queue.entries.values().map(|e| e.next_attempt).min() {
                 let until = earliest.saturating_duration_since(Instant::now());
                 next = Some(match next {
                     Some(cur) => cur.min(until),
                     None => until,
                 });
+            }
+            if retry_queue.has_capacity()
+                && let Some(at) = retry_queue.reconcile_at
+            {
+                let until = at.saturating_duration_since(Instant::now());
+                next = Some(next.map_or(until, |current| current.min(until)));
             }
             next
         };
@@ -1989,13 +2090,12 @@ fn run_library_attacher_loop(
             &mut pending,
             &mut held_locks,
             &mut retry_queue,
-            retry_base_backoff,
         );
         match event {
             LibraryHookEvent::Register(lib) => {
                 let serial = lib.changer_serial.clone();
                 if registry.contains_route(&serial) || pending.contains_key(&serial) {
-                    retry_queue.remove(&serial);
+                    retry_queue.entries.remove(&serial);
                     continue;
                 }
                 match backend.load_managed(&serial) {
@@ -2023,10 +2123,10 @@ fn run_library_attacher_loop(
                             AttachAttemptOutcome::AlreadyPresent
                             | AttachAttemptOutcome::Attached
                             | AttachAttemptOutcome::Pending => {
-                                retry_queue.remove(&serial);
+                                retry_queue.entries.remove(&serial);
                             }
                             AttachAttemptOutcome::Failed => {
-                                schedule_retry(&mut retry_queue, serial, retry_base_backoff);
+                                retry_queue.schedule(serial);
                             }
                         }
                     }
@@ -2045,9 +2145,15 @@ fn run_library_attacher_loop(
                             backend.node_id()
                         );
                         backend.mark_blocked(&serial, &reason);
-                        schedule_retry(&mut retry_queue, serial, retry_base_backoff);
+                        retry_queue.schedule(serial);
                     }
                 }
+            }
+            LibraryHookEvent::NoDeviceCandidate { serial, device } => {
+                backend.mark_blocked(
+                    &serial,
+                    &format!("device_not_visible({device}): 暂无可唯一绑定设备的在线执行节点"),
+                );
             }
             LibraryHookEvent::ReconcileFromSnapshot { restored_serials } => {
                 info!(
@@ -2071,10 +2177,10 @@ fn run_library_attacher_loop(
                                 AttachAttemptOutcome::AlreadyPresent
                                 | AttachAttemptOutcome::Attached
                                 | AttachAttemptOutcome::Pending => {
-                                    retry_queue.remove(&serial);
+                                    retry_queue.entries.remove(&serial);
                                 }
                                 AttachAttemptOutcome::Failed => {
-                                    schedule_retry(&mut retry_queue, serial, retry_base_backoff);
+                                    retry_queue.schedule(serial);
                                 }
                             }
                         }
@@ -2086,7 +2192,7 @@ fn run_library_attacher_loop(
                         );
                         for serial in restored_serials {
                             if !registry.contains_route(&serial) {
-                                schedule_retry(&mut retry_queue, serial, retry_base_backoff);
+                                retry_queue.schedule(serial);
                             }
                         }
                     }
@@ -2100,7 +2206,6 @@ fn run_library_attacher_loop(
         &mut pending,
         &mut held_locks,
         &mut retry_queue,
-        retry_base_backoff,
     );
     drop(pending);
     drop(held_locks);
@@ -2790,7 +2895,7 @@ mod tests {
                 reg_clone,
                 rx,
                 Duration::from_millis(50),
-                Duration::from_millis(50),
+                RetryQueue::new(MAX_RETRY_QUEUE_LEN, Duration::from_millis(50)),
                 Vec::new(),
                 &backend,
             );
@@ -3010,7 +3115,7 @@ mod tests {
                 reg_clone,
                 rx,
                 Duration::from_millis(500),
-                Duration::from_secs(60),
+                RetryQueue::new(MAX_RETRY_QUEUE_LEN, Duration::from_secs(60)),
                 Vec::new(),
                 &backend,
             );
@@ -3052,6 +3157,7 @@ mod tests {
 
         struct LockRetryBackend {
             managed: ManagedPhysicalLibrary,
+            permanently_blocked: ManagedPhysicalLibrary,
             route: ActiveLibraryRoute,
             lock_held: Arc<AtomicBool>,
             attempts: Arc<AtomicUsize>,
@@ -3067,7 +3173,9 @@ mod tests {
                 serial: &str,
             ) -> std::result::Result<Option<(ManagedPhysicalLibrary, ActiveLibraryRoute)>, String>
             {
-                if serial == self.managed.changer_serial {
+                if serial == self.permanently_blocked.changer_serial {
+                    Ok(Some((self.permanently_blocked.clone(), self.route)))
+                } else if serial == self.managed.changer_serial {
                     Ok(Some((self.managed.clone(), self.route)))
                 } else {
                     Ok(None)
@@ -3078,7 +3186,10 @@ mod tests {
                 &self,
             ) -> std::result::Result<Vec<(ManagedPhysicalLibrary, ActiveLibraryRoute)>, String>
             {
-                Ok(vec![(self.managed.clone(), self.route)])
+                Ok(vec![
+                    (self.permanently_blocked.clone(), self.route),
+                    (self.managed.clone(), self.route),
+                ])
             }
 
             fn mark_blocked(&self, _serial: &str, _reason: &str) {}
@@ -3089,7 +3200,9 @@ mod tests {
                 route: ActiveLibraryRoute,
             ) -> std::result::Result<PendingAttachment, String> {
                 self.attempts.fetch_add(1, Ordering::AcqRel);
-                if self.lock_held.load(Ordering::Acquire) {
+                if managed.changer_serial == self.permanently_blocked.changer_serial
+                    || self.lock_held.load(Ordering::Acquire)
+                {
                     return Err("device_lock_failed: held by another process".into());
                 }
                 let (reply_tx, reply_rx) = mpsc::channel();
@@ -3129,6 +3242,10 @@ mod tests {
         let lock_held = Arc::new(AtomicBool::new(true));
         let attempts = Arc::new(AtomicUsize::new(0));
         let backend = LockRetryBackend {
+            permanently_blocked: ManagedPhysicalLibrary {
+                changer_serial: "LIB-BLOCKED-RETRY".into(),
+                ..managed.clone()
+            },
             managed,
             route,
             lock_held: lock_held.clone(),
@@ -3144,8 +3261,8 @@ mod tests {
                 reg_clone,
                 rx,
                 Duration::from_millis(500),
-                Duration::from_millis(30),
-                vec!["LIB-ONLINE-RETRY".into()],
+                RetryQueue::new(1, Duration::from_millis(30)),
+                vec!["LIB-BLOCKED-RETRY".into(), "LIB-ONLINE-RETRY".into()],
                 &backend,
             );
         });
@@ -3179,6 +3296,7 @@ mod tests {
             Some("already-online")
         );
 
+        assert!(!registry.contains_route("LIB-BLOCKED-RETRY"));
         drop(tx);
         handle.join().unwrap();
     }

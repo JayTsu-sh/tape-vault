@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::error::{Result, TapeError};
@@ -134,6 +135,7 @@ pub struct GuardedTransport {
     inner: Box<dyn ScsiTransport + Send>,
     permission: Arc<Permission>,
     round: u64,
+    command_unconfirmed: AtomicBool,
 }
 
 impl GuardedTransport {
@@ -146,6 +148,24 @@ impl GuardedTransport {
             inner,
             permission,
             round,
+            command_unconfirmed: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(super) fn commands_confirmed(&self) -> bool {
+        !self.command_unconfirmed.load(Ordering::Acquire)
+    }
+
+    fn check_completion(&self, result: &Result<ScsiResult>) {
+        if matches!(
+            result,
+            Err(TapeError::Io(_)
+                | TapeError::Nix(_)
+                | TapeError::ScsiHost(_)
+                | TapeError::ScsiDriver(_))
+        ) {
+            self.command_unconfirmed.store(true, Ordering::Release);
         }
     }
 
@@ -172,14 +192,18 @@ impl GuardedTransport {
 impl ScsiTransport for GuardedTransport {
     fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult> {
         self.check(cdb)?;
-        let result = self.inner.execute_no_data(cdb, timeout_ms)?;
+        let result = self.inner.execute_no_data(cdb, timeout_ms);
+        self.check_completion(&result);
+        let result = result?;
         self.check(cdb)?;
         Ok(result)
     }
 
     fn execute_read(&self, cdb: &[u8], buf: &mut [u8], timeout_ms: u32) -> Result<ScsiResult> {
         self.check(cdb)?;
-        let result = self.inner.execute_read(cdb, buf, timeout_ms)?;
+        let result = self.inner.execute_read(cdb, buf, timeout_ms);
+        self.check_completion(&result);
+        let result = result?;
         self.check(cdb)?;
         Ok(result)
     }
@@ -196,7 +220,9 @@ impl ScsiTransport for GuardedTransport {
                 detail: "持有期间禁止重新注册 PR".into(),
             });
         }
-        let result = self.inner.execute_write(cdb, buf, timeout_ms)?;
+        let result = self.inner.execute_write(cdb, buf, timeout_ms);
+        self.check_completion(&result);
+        let result = result?;
         self.check(cdb)?;
         Ok(result)
     }

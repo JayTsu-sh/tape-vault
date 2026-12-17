@@ -434,7 +434,7 @@ async fn changer_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<C
         changer.claim.validate()?;
         if let Some(old) = changer.previous {
             old.validate()?;
-            if old.node == changer.claim.node || old.round >= changer.claim.round {
+            if old.round >= changer.claim.round {
                 return Err(invalid());
             }
         }
@@ -829,20 +829,30 @@ impl ManagedCatalog {
                             Some(old) if old.claim == claim && !old.ready => {
                                 return Ok(old.previous);
                             }
-                            Some(old)
-                                if old.ready
-                                    && old.claim.node != claim.node
-                                    && old.claim.round < claim.round =>
-                            {
-                                Some(old.claim)
+                            Some(old) if old.ready && old.claim.round < claim.round => {
+                                if old.claim.node == claim.node {
+                                    Some(
+                                        super::admit_quiesced_rekey(
+                                            &tr, ns, serial, serial, old.claim, claim, observed,
+                                        )
+                                        .await?,
+                                    )
+                                } else {
+                                    Some(old.claim)
+                                }
                             }
                             Some(old) if !old.ready && old.claim.round < claim.round => {
-                                confirmed_fence_predecessor(
+                                super::resume_interrupted_fence(
+                                    &tr,
+                                    ns,
+                                    serial,
+                                    serial,
                                     claim,
                                     old.claim,
                                     old.previous,
                                     observed,
-                                )?
+                                )
+                                .await?
                             }
                             Some(_) => return Err(CatalogError::OwnerFenced),
                             None => None,
@@ -883,6 +893,9 @@ impl ManagedCatalog {
                             .await?
                             .filter(|c| c.claim == claim)
                             .ok_or(CatalogError::OwnerFenced)?;
+                        if saved.previous.is_some_and(|prior| prior.node == claim.node) {
+                            tr.clear(&super::quiesced_device_key(ns, serial, serial));
+                        }
                         write(
                             &tr,
                             &changer_key(ns, serial),
@@ -942,7 +955,6 @@ impl ManagedCatalog {
                                 ..record
                             },
                         )?;
-                        library_registry::try_complete_onboarding_at(&tr, serial).await?;
                         Ok(())
                     }
                     .await,

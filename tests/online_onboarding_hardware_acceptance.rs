@@ -223,17 +223,18 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
     let discovered = client
         .discover_libraries()
         .expect("调用 GET /admin/libraries/discover 失败");
-    let candidate = discovered["candidates"]
-        .as_array()
-        .expect("discover 应返回 candidates 数组")
-        .iter()
-        .find(|c| c["changer_serial"].as_str() == Some(changer_serial.as_str()))
-        .unwrap_or_else(|| panic!("集群只读发现未找到目标机械手 {changer_serial}：{discovered}"));
-    assert_eq!(
-        candidate["eligible"].as_bool(),
-        Some(true),
-        "目标带库 {changer_serial} 不可纳管：{candidate}"
-    );
+    let discovery = serde_json::from_value(discovered).expect("发现响应格式无效");
+    let port = changer_port
+        .as_deref()
+        .map(tape_rs::scsi::inquiry::normalize_fc_target_port)
+        .transpose()
+        .expect("TAPE_RS_LAB_CHANGER_PORT 无效");
+    tape_rs::daemon::http::onboard::validate_preflight(
+        &discovery,
+        &changer_serial,
+        port.as_deref(),
+    )
+    .expect("目标带库未通过只读纳管预检");
 
     // 3. 落盘请求文件并提交幂等在线纳管
     let req_dir =

@@ -527,10 +527,11 @@ fn main() {
             .client_listen
             .as_deref()
             .expect("clap 已检查 HTTP 地址");
-        if let Err(error) = tape_rs::daemon::http::catalog::serve(
+        if let Err(error) = tape_rs::daemon::http::catalog::serve_metadata_scoped(
             listen,
             catalog,
             fdb_routes.expect("FDB 目录权威预检已经通过"),
+            args.changer_serial,
         ) {
             eprintln!("FDB 元数据 HTTP 监听失败：{error}");
             std::process::exit(2);

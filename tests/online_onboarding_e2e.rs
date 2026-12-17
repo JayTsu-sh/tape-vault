@@ -79,6 +79,12 @@ type LockDevicesHook = Arc<
         + Sync,
 >;
 
+type NodeLockDevicesHook = Arc<
+    dyn Fn(u64, &multilib::LibraryConfig) -> tape_rs::error::Result<Vec<Box<dyn Any + Send>>>
+        + Send
+        + Sync,
+>;
+
 impl ClusterHarness {
     async fn start_zero_library(catalog: Arc<ManagedCatalog>, topology: SimTopology) -> Self {
         Self::start_zero_library_with_lock(catalog, topology, Arc::new(|_| Ok(Vec::new()))).await
@@ -99,6 +105,23 @@ impl ClusterHarness {
         catalog: Arc<ManagedCatalog>,
         topology: SimTopology,
         lock_devices: LockDevicesHook,
+        load_suffix_from_fdb: Option<&str>,
+    ) -> Self {
+        Self::start_with_node_locks(
+            root,
+            catalog,
+            topology,
+            Arc::new(move |_, cfg| lock_devices(cfg)),
+            load_suffix_from_fdb,
+        )
+        .await
+    }
+
+    async fn start_with_node_locks(
+        root: PathBuf,
+        catalog: Arc<ManagedCatalog>,
+        topology: SimTopology,
+        lock_devices: NodeLockDevicesHook,
         load_suffix_from_fdb: Option<&str>,
     ) -> Self {
         let ids = vec![1u64, 2, 3];
@@ -175,7 +198,10 @@ impl ClusterHarness {
                 registry: registry.clone(),
                 node_tx: tx.clone(),
                 provider_factory,
-                lock_devices: lock_devices.clone(),
+                lock_devices: {
+                    let lock_devices = lock_devices.clone();
+                    Arc::new(move |cfg| lock_devices(id, cfg))
+                },
             };
             let startup = std::thread::scope(|s| {
                 s.spawn(|| {
@@ -444,6 +470,10 @@ async fn wait_onboard_blocked(addr: SocketAddr, op: Uuid) -> Value {
 }
 
 async fn wait_onboard_online(addr: SocketAddr, op: Uuid) -> Value {
+    wait_onboard_phase_online(addr, op, false).await
+}
+
+async fn wait_onboard_phase_online(addr: SocketAddr, op: Uuid, allow_blocked: bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let (st, body) = http_request(
@@ -458,8 +488,8 @@ async fn wait_onboard_online(addr: SocketAddr, op: Uuid) -> Value {
         if body["phase"] == "online" {
             return body;
         }
-        assert_ne!(
-            body["phase"], "blocked",
+        assert!(
+            allow_blocked || body["phase"] != "blocked",
             "onboarding unexpectedly blocked: {body}"
         );
         if Instant::now() >= deadline {
@@ -1351,7 +1381,7 @@ async fn node_restart_reloads_online_and_resumes_interrupted_onboarding_from_fdb
     let restarted_addr = restarted.follower_addr();
 
     // 5. Interrupted `onboarding` Library B automatically resumes from FDB checkpoints to `online`!
-    let online_b = wait_onboard_online(restarted_addr, op_b).await;
+    let online_b = wait_onboard_phase_online(restarted_addr, op_b, true).await;
     assert_eq!(online_b["phase"], "online");
 
     // 6. Both already-online Library A and resumed Library B are loaded and routable on every node.
@@ -2618,6 +2648,26 @@ async fn restart_isolates_blocked_library_lock_conflict_while_online_library_rec
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
+    let (status, global) = http_request(r_addr, "GET", "/readyz", &[], None).await;
+    assert_eq!(status, 503, "{global}");
+    assert!(
+        global["missing_libraries"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(lib_b_serial))
+    );
+    let (status, scoped) = http_request(
+        r_addr,
+        "GET",
+        &format!("/readyz?library={lib_b_serial}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(status, 503, "{scoped}");
+    let (status, _) = http_request(r_addr, "GET", "/readyz?library=UNKNOWN-TEST", &[], None).await;
+    assert_eq!(status, 404);
+
     // Library B's FDB records remain intact and blocked.
     assert!(
         catalog
@@ -2994,6 +3044,40 @@ async fn metadata_only_router_refreshes_routes_after_online_onboarding() {
     .await;
     assert_eq!(st, 404);
 
+    let scoped_serial = format!("SCOPE-{suffix}");
+    let scoped_op = Uuid::new_v4();
+    catalog
+        .admit_library_onboard(LibraryOnboardInput {
+            operation: scoped_op,
+            changer_serial: scoped_serial.clone(),
+            namespace: Uuid::new_v4(),
+            name: None,
+            changer_target_port: None,
+            requested_changer_target_port: None,
+            drive_serials: vec![format!("DRVSC-{suffix}")],
+        })
+        .await
+        .unwrap();
+    catalog
+        .mark_library_onboard_online(scoped_op)
+        .await
+        .unwrap();
+    let (_, scoped_route) = catalog
+        .get_active_managed_library(&scoped_serial)
+        .await
+        .unwrap()
+        .unwrap();
+    let scoped_router = catalog::metadata_only_scoped_router(
+        catalog.clone(),
+        BTreeMap::from([(scoped_serial.clone(), scoped_route)]),
+        Some(scoped_serial.clone()),
+    );
+    let scoped_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let scoped_addr = scoped_listener.local_addr().unwrap();
+    let scoped_task = tokio::spawn(async move {
+        axum::serve(scoped_listener, scoped_router).await.unwrap();
+    });
+
     // Onboard a new library in FDB without restarting the metadata-only router.
     let op = Uuid::new_v4();
     let ns = Uuid::new_v4();
@@ -3038,6 +3122,21 @@ async fn metadata_only_router_refreshes_routes_after_online_onboarding() {
         "newly onboarded library missing from /admin/libraries: {list_body}"
     );
 
+    let (status, scoped) = http_request(scoped_addr, "GET", "/admin/libraries", &[], None).await;
+    assert_eq!(status, 200, "{scoped}");
+    let scoped_items = scoped["items"].as_array().unwrap();
+    assert_eq!(scoped_items.len(), 1);
+    assert_eq!(scoped_items[0]["library_serial"], scoped_serial);
+    let (status, _) = http_request(
+        scoped_addr,
+        "GET",
+        &format!("/libraries/{lib_serial}/admin/library"),
+        &[("x-tapers-catalog-namespace", ns_header.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
+    scoped_task.abort();
     task.abort();
 }
 
@@ -3114,6 +3213,273 @@ async fn lost_raft_replication_ack_when_already_online_returns_200_ok() {
 
     task.abort();
     let _ = node_thread.join();
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn leader_without_local_device_lock_still_assigns_follower() {
+    let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    boot_fdb();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+    let serial = format!("LEAD-{suffix}");
+    let lib = SimLibrary::with_serials(serial.clone(), vec![format!("DRVL-{suffix}")], 2, 1);
+    lib.enable_changer_pr();
+    let topology = SimTopology::new();
+    attach_sim_library(&topology, &lib, 10, &[None]);
+    let failed_node = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let lock_failures = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let lock_hook: NodeLockDevicesHook = {
+        let failed_node = failed_node.clone();
+        let lock_failures = lock_failures.clone();
+        Arc::new(move |id, _| {
+            if failed_node.load(Ordering::Acquire) == id {
+                lock_failures.fetch_add(1, Ordering::Relaxed);
+                return Err(tape_rs::error::TapeError::NotReady(
+                    "Leader 本机锁冲突".into(),
+                ));
+            }
+            Ok(Vec::new())
+        })
+    };
+    let root = std::env::temp_dir().join(format!("onboard-e2e-{}", Uuid::new_v4()));
+    let cluster =
+        ClusterHarness::start_with_node_locks(root, catalog, topology, lock_hook, None).await;
+    let addr = cluster.follower_addr();
+    let follower = cluster.nodes.iter().find(|node| node.addr == addr).unwrap();
+    let leader = follower.gateway_status.lock().unwrap().leader;
+    assert_ne!(leader, 0);
+    failed_node.store(leader, Ordering::Release);
+    let op = Uuid::new_v4();
+    let (status, body) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/onboard/{op}"),
+        &[],
+        Some(&json!({"version": 1, "changer_serial": serial, "namespace": Uuid::new_v4()})),
+    )
+    .await;
+    assert_eq!(status, 202, "{body}");
+    wait_onboard_phase_online(addr, op, true).await;
+    assert_eq!(follower.gateway_status.lock().unwrap().leader, leader);
+    assert_ne!(lock_failures.load(Ordering::Acquire), 0);
+    cluster.shutdown();
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn path_disappearing_after_preflight_blocks_then_recovers() {
+    let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    boot_fdb();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+    let serial = format!("MISSING-{suffix}");
+    let drive = format!("DRVMISSING-{suffix}");
+    let lib = SimLibrary::with_serials(serial.clone(), vec![drive.clone()], 2, 1);
+    lib.enable_changer_pr();
+    let topology = SimTopology::new();
+    let disconnected = Arc::new(AtomicBool::new(false));
+    for id in 1..=3 {
+        topology.attach_changer(id, "/dev/sg10", &lib, id as u32, None);
+    }
+    let drive_lib = lib.clone();
+    let disconnected_path = disconnected.clone();
+    topology.attach_custom(1, "/dev/sg11", Some(drive.clone()), None, move || {
+        if disconnected_path.load(Ordering::Acquire) {
+            Err(tape_rs::error::TapeError::NotReady(
+                "模拟唯一设备路径断开".into(),
+            ))
+        } else {
+            Ok(Box::new(drive_lib.drive_as(0, 1)))
+        }
+    });
+    let trigger = Arc::new(AtomicBool::new(true));
+    let lock_hook: LockDevicesHook = {
+        let disconnected = disconnected.clone();
+        Arc::new(move |_| {
+            if trigger.swap(false, Ordering::AcqRel) {
+                disconnected.store(true, Ordering::Release);
+            }
+            Ok(Vec::new())
+        })
+    };
+    let cluster = ClusterHarness::start_zero_library_with_lock(catalog, topology, lock_hook).await;
+    let addr = cluster.follower_addr();
+    let op = Uuid::new_v4();
+    let (status, body) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/onboard/{op}"),
+        &[],
+        Some(&json!({"version": 1, "changer_serial": serial, "namespace": Uuid::new_v4()})),
+    )
+    .await;
+    assert_eq!(status, 202, "{body}");
+    let blocked = wait_onboard_blocked(addr, op).await;
+    assert!(
+        blocked["reason"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("device_not_visible({drive})")),
+        "{blocked}"
+    );
+    disconnected.store(false, Ordering::Release);
+    wait_onboard_phase_online(addr, op, true).await;
+    cluster.shutdown();
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn only_visible_node_restarts_with_the_same_device_paths() {
+    use tape_rs::scsi::device::ScsiResult;
+    use tape_rs::scsi::transport::ScsiTransport;
+
+    #[derive(Default)]
+    enum DelayedRegister {
+        #[default]
+        Disarmed,
+        Armed,
+        Pending(Vec<u8>, Vec<u8>),
+        Completed,
+    }
+    struct DriveWithDelayedRegister {
+        drive: Box<dyn ScsiTransport + Send>,
+        delay: Arc<Mutex<DelayedRegister>>,
+    }
+    impl ScsiTransport for DriveWithDelayedRegister {
+        fn identity(&self) -> &str {
+            self.drive.identity()
+        }
+
+        fn execute_no_data(
+            &self,
+            cdb: &[u8],
+            timeout_ms: u32,
+        ) -> tape_rs::error::Result<ScsiResult> {
+            self.drive.execute_no_data(cdb, timeout_ms)
+        }
+
+        fn execute_read(
+            &self,
+            cdb: &[u8],
+            data: &mut [u8],
+            timeout_ms: u32,
+        ) -> tape_rs::error::Result<ScsiResult> {
+            self.drive.execute_read(cdb, data, timeout_ms)
+        }
+
+        fn execute_write(
+            &self,
+            cdb: &[u8],
+            data: &[u8],
+            timeout_ms: u32,
+        ) -> tape_rs::error::Result<ScsiResult> {
+            if cdb[0] == tape_rs::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT && cdb[1] & 0x1f == 0 {
+                let mut delay = self.delay.lock().unwrap();
+                match &*delay {
+                    DelayedRegister::Armed => {
+                        *delay = DelayedRegister::Pending(cdb.to_vec(), data.to_vec());
+                        return Err(tape_rs::error::TapeError::ScsiHost(3));
+                    }
+                    DelayedRegister::Pending(original, parameters) => {
+                        self.drive.execute_write(original, parameters, timeout_ms)?;
+                        *delay = DelayedRegister::Completed;
+                    }
+                    DelayedRegister::Disarmed | DelayedRegister::Completed => {}
+                }
+            }
+            self.drive.execute_write(cdb, data, timeout_ms)
+        }
+    }
+
+    let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    boot_fdb();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+    let serial = format!("SOLO-{suffix}");
+    let lib = SimLibrary::with_serials(serial.clone(), vec![format!("DRVS-{suffix}")], 2, 1);
+    lib.enable_changer_pr();
+    let topology = SimTopology::new();
+    topology.attach_changer(1, "/dev/sg10", &lib, 1, None);
+    let delayed = Arc::new(Mutex::new(DelayedRegister::default()));
+    let drive_lib = lib.clone();
+    let delay = delayed.clone();
+    topology.attach_custom(
+        1,
+        "/dev/sg11",
+        Some(lib.drive_serials()[0].clone()),
+        None,
+        move || {
+            Ok(Box::new(DriveWithDelayedRegister {
+                drive: Box::new(drive_lib.drive_as(0, 1)),
+                delay: delay.clone(),
+            }))
+        },
+    );
+    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology.clone()).await;
+    let op = Uuid::new_v4();
+    let addr = cluster.nodes[0].addr;
+    let (status, body) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/onboard/{op}"),
+        &[],
+        Some(&json!({"version": 1, "changer_serial": serial, "namespace": Uuid::new_v4()})),
+    )
+    .await;
+    assert_eq!(status, 202, "{body}");
+    wait_onboard_online(addr, op).await;
+    let original_drive = reservation::read_status(&lib.drive_as(0, 1))
+        .unwrap()
+        .holder
+        .unwrap()
+        .0;
+    let original_changer = reservation::read_status(&lib.changer_as(1))
+        .unwrap()
+        .holder
+        .unwrap()
+        .0;
+    let root = cluster.shutdown_keep_data();
+    // 延迟第一轮条件换键，直到下一轮选定了旧 PR 键并尝试发出自己的换键。
+    *delayed.lock().unwrap() = DelayedRegister::Armed;
+
+    let restarted = ClusterHarness::start_from_fdb_in_dir(
+        root,
+        catalog,
+        topology,
+        Arc::new(|_| Ok(Vec::new())),
+        Some(suffix),
+    )
+    .await;
+    let addr = restarted.nodes[0].addr;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (status, body) =
+            http_request(addr, "GET", &format!("/readyz?library={serial}"), &[], None).await;
+        let drive = reservation::read_status(&lib.drive_as(0, 1))
+            .unwrap()
+            .holder
+            .unwrap()
+            .0;
+        let changer = reservation::read_status(&lib.changer_as(1))
+            .unwrap()
+            .holder
+            .unwrap()
+            .0;
+        if status == 200 && drive != original_drive && changer != original_changer {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{status} {body}, drive={drive:x} changer={changer:x}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(matches!(
+        *delayed.lock().unwrap(),
+        DelayedRegister::Completed
+    ));
+    restarted.shutdown();
 }
 
 #[tokio::test]

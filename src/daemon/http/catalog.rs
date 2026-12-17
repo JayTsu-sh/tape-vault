@@ -128,12 +128,14 @@ fn path_library_serial(path: &str) -> Option<&str> {
 }
 
 async fn refresh_metadata_only_routes_middleware(
-    State(ctx): State<Arc<Context>>,
+    State((ctx, scope)): State<(Arc<Context>, Option<String>)>,
     request: Request,
     next: axum::middleware::Next,
 ) -> Response {
     let path = request.uri().path();
-    if let Some(serial) = path_library_serial(path) {
+    if let Some(serial) = scope.as_deref() {
+        ctx.refresh_metadata_route(serial).await;
+    } else if let Some(serial) = path_library_serial(path) {
         if !ctx.contains_route(serial) {
             ctx.refresh_metadata_route(serial).await;
         }
@@ -558,6 +560,17 @@ pub fn metadata_only_router(
     catalog: Arc<ManagedCatalog>,
     routes: BTreeMap<String, ActiveLibraryRoute>,
 ) -> Router {
+    metadata_only_scoped_router(catalog, routes, None)
+}
+
+pub fn metadata_only_scoped_router(
+    catalog: Arc<ManagedCatalog>,
+    mut routes: BTreeMap<String, ActiveLibraryRoute>,
+    scope: Option<String>,
+) -> Router {
+    if let Some(serial) = scope.as_deref() {
+        routes.retain(|id, _| id == serial);
+    }
     let ctx = Arc::new(Context {
         catalog,
         registry: http::DynamicLibraryRegistry::from_routes(routes),
@@ -568,7 +581,7 @@ pub fn metadata_only_router(
         upload_budget: None,
     });
     metadata_router(ctx.clone()).layer(axum::middleware::from_fn_with_state(
-        ctx,
+        (ctx, scope),
         refresh_metadata_only_routes_middleware,
     ))
 }
@@ -578,7 +591,19 @@ pub fn serve(
     catalog: ManagedCatalog,
     routes: BTreeMap<String, ActiveLibraryRoute>,
 ) -> std::io::Result<()> {
-    http::serve_router(listen, metadata_only_router(Arc::new(catalog), routes))
+    serve_metadata_scoped(listen, catalog, routes, None)
+}
+
+pub fn serve_metadata_scoped(
+    listen: &str,
+    catalog: ManagedCatalog,
+    routes: BTreeMap<String, ActiveLibraryRoute>,
+    scope: Option<String>,
+) -> std::io::Result<()> {
+    http::serve_router(
+        listen,
+        metadata_only_scoped_router(Arc::new(catalog), routes, scope),
+    )
 }
 
 pub fn loaded_drive_status_router(

@@ -122,18 +122,19 @@ pub(crate) fn sysfs_unit_serial(path: &std::path::Path) -> Option<String> {
             .join("device/vpd_pg80"),
     )
     .ok()?;
-    parse_cached_unit_serial(&bytes)
+    parse_unit_serial(&bytes)
 }
 
-fn parse_cached_unit_serial(bytes: &[u8]) -> Option<String> {
+fn parse_unit_serial(bytes: &[u8]) -> Option<String> {
     let [_, 0x80, hi, lo] = bytes.get(..4)? else {
         return None;
     };
     let len = usize::from(u16::from_be_bytes([*hi, *lo]));
     let value = std::str::from_utf8(bytes.get(4..4 + len)?)
         .ok()?
-        .trim_matches(|c: char| c == '\0' || c.is_whitespace());
-    (!value.is_empty()).then(|| value.to_owned())
+        .trim_matches(['\0', ' ']);
+    (!value.is_empty() && value.bytes().all(|byte| (0x20..=0x7e).contains(&byte)))
+        .then(|| value.to_owned())
 }
 
 /// 读 VPD page 0x80 (Unit Serial Number)，返回 trim 后的非空字符串；失败或为空返回 None。
@@ -141,18 +142,7 @@ pub fn read_unit_serial(dev: &dyn ScsiTransport) -> Option<String> {
     let cdb_bytes = cdb::inquiry_vpd(0x80, 252);
     let mut buf = [0u8; 252];
     let result = dev.execute_read(&cdb_bytes, &mut buf, 10_000).ok()?;
-    if result.transferred < 4 || buf[1] != 0x80 {
-        return None;
-    }
-    let page_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
-    let end = (4 + page_len).min(result.transferred);
-    if end <= 4 {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&buf[4..end])
-        .trim_matches(|c: char| c == '\0' || c.is_whitespace())
-        .to_string();
-    if s.is_empty() { None } else { Some(s) }
+    parse_unit_serial(buf.get(..result.transferred)?)
 }
 
 #[cfg(test)]
@@ -162,11 +152,12 @@ mod fc_port_tests {
     #[test]
     fn cached_vpd_requires_the_complete_serial_page() {
         assert_eq!(
-            parse_cached_unit_serial(b"\x01\x80\0\x06DRIVE ").as_deref(),
+            parse_unit_serial(b"\x01\x80\0\x06DRIVE ").as_deref(),
             Some("DRIVE")
         );
-        assert_eq!(parse_cached_unit_serial(b"\x01\x80\0\x06DRIVE"), None);
-        assert_eq!(parse_cached_unit_serial(b"\x01\x83\0\x05DRIVE"), None);
+        assert_eq!(parse_unit_serial(b"\x01\x80\0\x06DRIVE"), None);
+        assert_eq!(parse_unit_serial(b"\x01\x83\0\x05DRIVE"), None);
+        assert_eq!(parse_unit_serial(b"\x01\x80\0\x07DRIVE\xc2\xa0"), None);
     }
 
     #[test]

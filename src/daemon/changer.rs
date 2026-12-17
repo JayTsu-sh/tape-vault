@@ -11,7 +11,8 @@ use crate::changer::element::{ElementStatus, ElementType};
 use crate::error::Result;
 use crate::managed_catalog::{
     CatalogError, ChangerRescanSample, DeviceClaim, DriveRecall, LibraryOnboardPhase,
-    ManagementRequest, RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan,
+    ManagementRequest, ONBOARD_CHECK_WINDOW, OnboardCheck, RecallCandidate, RecallCandidateKind,
+    RecallPhase, RecallPlan,
 };
 use crate::scsi::reservation::{self, FenceOutcome};
 use crate::scsi::transport::ScsiTransport;
@@ -117,7 +118,8 @@ struct Active {
     inventory_due: Instant,
     pending_inventory: Option<serde_json::Value>,
     onboarding_confirmed: bool,
-    onboard_lease_due: Instant,
+    onboard_check: Option<(OnboardCheck, Instant)>,
+    onboard_inventory_ready: bool,
     rescan_due: Instant,
     pending_rescan: Option<(ManagementRequest, ChangerRescanSample)>,
     moves: media_move::MoveProgress,
@@ -135,60 +137,69 @@ impl Worker {
         let _ = self.events.send(NodeInput::Exec(event));
     }
 
-    async fn refresh_onboard_lease(&self, active: &mut Active, permit: &Permission) {
-        if active.onboarding_confirmed || Instant::now() < active.onboard_lease_due {
-            return;
+    async fn check_onboard_devices(&self, active: &mut Active, permit: &Permission) -> Result<()> {
+        if active.onboarding_confirmed || !active.onboard_inventory_ready {
+            return Ok(());
         }
-        let Some(deadline) = permit.deadline(active.claim.round, Phase::Serving) else {
-            return;
+        let Some(permit_deadline) = permit.deadline(active.claim.round, Phase::Serving) else {
+            return Ok(());
         };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return;
-        }
-        let ttl_millis = remaining.as_millis().min(u64::MAX as u128) as u64;
-        match tokio::time::timeout(
-            Duration::from_millis(500),
-            self.control.catalog.refresh_onboard_device_lease(
-                &self.control.serial,
-                &self.control.serial,
-                active.claim,
-                ttl_millis,
-            ),
-        )
-        .await
+        let now = Instant::now();
+        if let Some((check, deadline)) = active.onboard_check
+            && now < deadline
         {
-            Ok(Ok(true)) => active.onboarding_confirmed = true,
-            Ok(Ok(false)) => {
-                active.onboard_lease_due = Instant::now()
-                    + (remaining / 3).clamp(Duration::from_millis(200), Duration::from_secs(1));
+            if let Err(error) =
+                reservation::verify_holder(&active.device, active.claim.reservation())
+            {
+                self.clear_onboard_proof(active).await;
+                active.onboard_check = None;
+                return Err(error);
             }
-            Ok(Err(error)) => {
-                log::debug!(
-                    "带库 {} 机械手刷新纳管活体租约失败：{error}",
-                    self.control.serial
-                );
-                active.onboard_lease_due = Instant::now() + Duration::from_millis(250);
+            let result = self
+                .control
+                .catalog
+                .finish_onboard_check(&self.control.serial, check, deadline.min(permit_deadline))
+                .await;
+            match result {
+                Ok(online) => active.onboarding_confirmed = online,
+                Err(error) => log::debug!("带库 {} 纳管就绪核对失败：{error}", self.control.serial),
             }
-            Err(_) => {
-                active.onboard_lease_due = Instant::now() + Duration::from_millis(250);
+        } else if permit_deadline.saturating_duration_since(now) >= ONBOARD_CHECK_WINDOW {
+            let check = OnboardCheck {
+                id: uuid::Uuid::new_v4(),
+                changer: active.claim,
+            };
+            let result = tokio::time::timeout(
+                ONBOARD_CHECK_WINDOW,
+                self.control
+                    .catalog
+                    .start_onboard_check(&self.control.serial, check),
+            )
+            .await;
+            match result {
+                Ok(Ok(true)) => active.onboard_check = Some((check, now + ONBOARD_CHECK_WINDOW)),
+                Ok(Ok(false)) => active.onboarding_confirmed = true,
+                Ok(Err(error)) => {
+                    log::debug!("带库 {} 开始纳管就绪核对失败：{error}", self.control.serial)
+                }
+                Err(_) => {}
             }
         }
+        Ok(())
     }
 
-    async fn clear_onboard_lease(&self, active: &Active) {
-        if active.onboarding_confirmed {
-            return;
+    async fn clear_onboard_proof(&self, active: &Active) {
+        if !active.onboarding_confirmed {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                self.control.catalog.clear_onboard_proof(
+                    &self.control.serial,
+                    &self.control.serial,
+                    active.claim,
+                ),
+            )
+            .await;
         }
-        let _ = tokio::time::timeout(
-            Duration::from_millis(500),
-            self.control.catalog.clear_onboard_device_lease(
-                &self.control.serial,
-                &self.control.serial,
-                active.claim,
-            ),
-        )
-        .await;
     }
 
     async fn fence(
@@ -215,11 +226,17 @@ impl Worker {
                 .begin_recall_changer(&control.serial, control.route, claim, &observed)
                 .await
                 .map_err(catalog)?;
-            match reservation::fence_expected(
-                &device,
-                claim.reservation(),
-                previous.map(DeviceClaim::reservation),
-            )? {
+            let outcome = match previous {
+                Some(prior) if prior.node == claim.node => {
+                    reservation::rekey_quiesced(&device, prior.reservation(), claim.reservation())
+                }
+                prior => reservation::fence_expected(
+                    &device,
+                    claim.reservation(),
+                    prior.map(DeviceClaim::reservation),
+                ),
+            }?;
+            match outcome {
                 FenceOutcome::Fenced { .. } => {}
                 FenceOutcome::Unconfirmed { reason, .. } => return Err(unavailable(reason)),
                 _ => return Err(unavailable("机械手持久预留未确认")),
@@ -233,7 +250,8 @@ impl Worker {
             inventory_due: Instant::now(),
             pending_inventory: None,
             onboarding_confirmed: false,
-            onboard_lease_due: Instant::now(),
+            onboard_check: None,
+            onboard_inventory_ready: false,
             rescan_due: Instant::now(),
             pending_rescan: None,
             moves: media_move::MoveProgress::default(),
@@ -325,6 +343,7 @@ impl Worker {
         if Instant::now() < active.inventory_due {
             return Ok(());
         }
+        active.onboard_inventory_ready = false;
         active.inventory_due = Instant::now() + INVENTORY_RPC_BUDGET;
         let claim = active.claim;
         let control = &self.control;
@@ -397,6 +416,7 @@ impl Worker {
             return Err(error);
         }
         active.pending_inventory = None;
+        active.onboard_inventory_ready = true;
         if !active.onboarding_confirmed {
             match control
                 .catalog
@@ -495,7 +515,10 @@ impl Worker {
     }
 
     async fn tick(&self, active: &mut Active, permit: &Permission) -> Result<()> {
-        self.refresh_onboard_lease(active, permit).await;
+        if !active.onboarding_confirmed {
+            self.refresh_inventory(active, permit).await?;
+            self.check_onboard_devices(active, permit).await?;
+        }
         if active.pending_rescan.is_some() {
             self.poll_rescan(active, permit).await?;
             return Ok(());
@@ -926,6 +949,7 @@ impl Worker {
                     Ok(Ok(true)) => {
                         if let Some((a, permit)) = active.take().zip(permission.as_deref()) {
                             permit.close(a.claim.round);
+                            runtime.block_on(self.clear_onboard_proof(&a));
                             self.event(ExecEvent::Lost {
                                 round: a.claim.round,
                                 reason: "机械手已确认交还".into(),
@@ -951,7 +975,9 @@ impl Worker {
                     let Some(permit) = permission.as_ref() else {
                         continue;
                     };
-                    active = None;
+                    if let Some(old) = active.take() {
+                        runtime.block_on(self.clear_onboard_proof(&old));
+                    }
                     match runtime.block_on(self.fence(round, permit, open.as_ref())) {
                         Ok(changer) => {
                             active = Some(changer);
@@ -1010,8 +1036,9 @@ impl Worker {
                                         self.control.serial
                                     );
                                 }
-                                active = None;
                                 permit.close(round);
+                                runtime.block_on(self.clear_onboard_proof(a));
+                                active = None;
                                 self.event(ExecEvent::Lost {
                                     round,
                                     reason: error.to_string(),
@@ -1026,7 +1053,7 @@ impl Worker {
                         .is_some_and(|a| round.is_none_or(|r| r == a.claim.round))
                         && let (Some(a), Some(permit)) = (active.take(), permission.as_ref())
                     {
-                        runtime.block_on(self.clear_onboard_lease(&a));
+                        runtime.block_on(self.clear_onboard_proof(&a));
                         permit.close(a.claim.round);
                     }
                 }
@@ -1039,8 +1066,9 @@ impl Worker {
                     {
                         if reservation::ownership_lost(&error) {
                             let round = a.claim.round;
-                            active = None;
                             permit.close(round);
+                            runtime.block_on(self.clear_onboard_proof(a));
+                            active = None;
                             self.event(ExecEvent::Lost {
                                 round,
                                 reason: error.to_string(),
@@ -1054,7 +1082,29 @@ impl Worker {
             }
         };
         if let (Some(a), Some(permit)) = (active.take(), permission.as_deref()) {
-            runtime.block_on(self.clear_onboard_lease(&a));
+            runtime.block_on(self.clear_onboard_proof(&a));
+            if shutdown.is_some()
+                && !permit.device_busy(a.claim.round)
+                && a.device.commands_confirmed()
+                && permit.allows(a.claim.round, Phase::Serving)
+                && reservation::verify_holder(&a.device, a.claim.reservation()).is_ok()
+            {
+                permit.close(a.claim.round);
+                if let Ok(Err(error)) = runtime.block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_millis(500),
+                        self.control.catalog.record_quiesced_device(
+                            &self.control.serial,
+                            self.control.route,
+                            &self.control.serial,
+                            a.claim,
+                        ),
+                    )
+                    .await
+                }) {
+                    log::debug!("设备纳管停机证明未写入：{error}");
+                }
+            }
             permit.close(a.claim.round);
         }
         stop.store(true, Ordering::Release);

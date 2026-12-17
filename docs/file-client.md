@@ -225,7 +225,7 @@ Rust Client::change_metadata(path, MetadataChange) 对应 POST /metadata?path=..
 
 ### 多带库的固定入口
 
-`ltfsd --libraries-config` 启用同一 Raft 集群的多库管理。客户端访问固定 VIP，使用 `/libraries/<serial>/files/...`、`/libraries/<serial>/admin/...` 等路径使用真实 changer 序列号选择库；入口将请求转到对应 owner 或控制 Leader。原路径仍访问显式指定的默认库。两库可以由同一节点或不同节点持有，调用方无需跟踪节点。配置、兼容迁移、查询及故障返回语义见 [多带库说明](multi-library.md)。
+`ltfsd` 根据 FDB 权威清单在同一 Raft 集群管理多个物理带库。客户端访问固定 VIP，使用 `/libraries/<serial>/files/...`、`/libraries/<serial>/admin/...` 等路径使用真实 changer 序列号选择库；入口将请求转到对应 owner 或控制 Leader。原路径仍访问显式指定的默认库。两库可以由同一节点或不同节点持有，调用方无需跟踪节点。在线纳管、查询及故障返回语义见 [多带库说明](multi-library.md)。
 
 FUSE 和 `ltfsctl` 可通过 `--library <真实 changer 序列号>` 选择目标库；每个挂载固定一个库。带库不再使用自定义 l8/l9 别名，新配置无需填写 id；多库旧别名状态不兼容。两个挂载的完整示例及配置见[多带库说明](multi-library.md#fuse-与命令行选库)。
 

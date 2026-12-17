@@ -98,6 +98,7 @@ pub use physical::{
     ActiveFileIntent, PreparedActiveFile, prepare_active_file, prepare_committed_active_file,
 };
 mod library_registry;
+pub(crate) use library_registry::{ONBOARD_CHECK_WINDOW, OnboardCheck};
 mod native_init;
 pub use library_registry::{
     LibraryOnboardInput, LibraryOnboardOutcome, LibraryOnboardPhase, LibraryOnboardRecord,

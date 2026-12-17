@@ -2,7 +2,7 @@
 
 范围：将 B 库 `55L3A78011W9LL01` 的驱动 `117018605B` 从 ltfsd 配置中移除，保留 `117018606F`。这是**逻辑退役**：旧驱动仍在物理带库内，且内有原来的 `8A0042L8`；未做拔线、拆机或设备完全缺席测试。A 库 `55L3A7802K19LL01` 继续由 EE 管理，本次候选没有获准访问 A 的 SG 设备。正式 17421 服务未替换。
 
-软件实现是 `ltfsd --remove-drive-offline SERIAL --libraries-config <新配置>`。它要求三节点停机、同一库仅移除一台非末台驱动，拒绝未提交日志、错误序列号、同时增删驱动和伪造记录。配置变更写入原有链式记录；旧快照及日志回放丢弃该驱动策略，将指向它的排队/运行管理任务标为 `indeterminate`，含旧驱动的库存观测失效。被移除的序列号不得在后续配置里复用。
+本次隔离验收在三节点停机后进行。逻辑退役仅影响指定库的一台驱动器，废止其策略与原库存观测，并把指向它的排队或运行任务标为结果未定。
 
 软件检查：完整串行 `cargo test -- --test-threads=1` 为 500 passed、0 failed、4 ignored；`cargo fmt --all -- --check`、`cargo check --all-targets`、`cargo clippy --all-targets --all-features -- -D warnings` 和 `git diff --check` 均通过。完整测试日志为 `/work/tmp/tape-rs-test-drive-remove-20261022.log`。在源自 207 的历史数据目录**本地副本**上实际运行新二进制，变更链从两步增长至三步，提交索引 `1002771`；Raft、两库目录和目录快照的 SHA256 均保持不变。[本地副本结果](../.scratch/ltfs-ha/probes/results/drive-remove-local-20261022/probe-success.json)不是硬件验收。
 

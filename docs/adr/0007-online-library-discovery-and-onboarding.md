@@ -4,7 +4,7 @@
 
 ## Considered Options
 
-- **继续沿用静态 `libraries.json` + 三节点 bootstrap 冻结屏障 + 离线扩容**：部署后必须手工在各节点维护一致的 `libraries.json`，首次建库需跑 `quiesce`/`freeze` + `ltfsctl fdb init`，新增带库需全集群停机执行 `--expand-libraries-offline`。随着服务转向先部署后通过 API/CLI 纳管带库，这套静态配置与离线激活路径成为运维障碍；本次决定不保留历史兼容包袱，彻底移除 `--libraries-config`、`--expand-libraries-offline`、bootstrap 模式及 `ltfsctl fdb init`。
+- **维持逐节点配置与停机扩容**：这要求管理员在每个节点同步设备清单，首次启用和扩容都涉及额外的维护窗口。FDB 权威清单支持先部署服务，再由管理员在线纳管。
 - **允许纳管时只选部分驱动器子集，或自动创建 `default` 逻辑带库**：本次迭代不包含在线增删驱动器，子集纳管会导致剩余驱动器无法在线补录；自动建 `default` 逻辑带库会增加后续拆分的缩容步骤。因此改为**整库全量纳管**（机械手 + DVCID 关联的全部驱动器 + 全部槽位），且新纳管带库原生启用逻辑带库能力、初始资源全为未分配资源，由管理员按需用 `logical-library create` 划分。
 - **自动纳管发现到的带库，或强抢已有 PR 预留**：为防止误接管外部应用（如 IBM EE 或另一套集群）正在使用的带库与磁带，拒绝自动纳管，且前置校验若发现目标机械手或任一驱动器存在非空 PR 注册/持有者时一律拒绝。
 
@@ -15,5 +15,5 @@
   - 替代 [ADR 0003](0003-logical-library-resource-boundary.md) 中“已有物理带库需停机离线启用逻辑带库并建立默认逻辑带库”的前提；新纳管的物理带库原生处于已启用逻辑带库状态，初始全部资源为未分配资源，逻辑带库的资源边界与共享机械手约束保持不变。
 - **发现与纳管的故障边界**：
   - 发现接口（`GET /admin/libraries/discover`）对各节点并行扫描设有限超时，单节点离线或扫描超时时降级返回健康节点汇总结果，并在 `node_errors` 中显式标注故障原因；每台目标设备至少被 1 个在线节点可见、且多条 FC 控制路径已通过 `changer_target_port` 消歧后才允许纳管。
-  - 纳管接口（`PUT /admin/libraries/onboard/{operation}`）区分前置校验拒绝（返回 `4xx`、不写 FDB）与落盘后的异步状态机（`onboarding` → `blocked` / `online`）；意图落盘后绝不静默回滚，也禁止用新 `operation` UUID 重复纳管同一物理带库，排障后按原 `operation` 原地恢复至首次完整库存观测完成。
+  - 纳管接口（`PUT /admin/libraries/onboard/{operation}`）区分前置校验拒绝（返回 `4xx`、不写 FDB）与落盘后的异步状态机（`onboarding` → `blocked` / `online`）；意图落盘后绝不静默回滚，也禁止用新 `operation` UUID 重复纳管同一物理带库，排障后按原 `operation` 接续。机械手须成功发布匹配登记设备范围的完整库存，并在同一短时核验内确认机械手与每台驱动器的 PR 和多数派执行权，回执才能进入 `online`。
 - **范围边界**：在线解管/移除物理带库，以及对已纳管物理带库的在线换驱/增减驱不在本次范围内。

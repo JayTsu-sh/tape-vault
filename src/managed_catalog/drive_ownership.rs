@@ -29,6 +29,113 @@ fn confirmed_fence_predecessor(
     }
 }
 
+fn quiesced_device_key(ns: Uuid, serial: &str, device: &str) -> Vec<u8> {
+    let mut out = key(LIBRARY_ONBOARD_KIND);
+    out.extend_from_slice(b"Q/");
+    out.extend_from_slice(ns.as_bytes());
+    append_component(&mut out, serial.as_bytes());
+    append_component(&mut out, device.as_bytes());
+    out
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct QuiescedDevice {
+    prior: DeviceClaim,
+    // Every conditional REGISTER still capable of changing the prior key.
+    targets: Vec<DeviceClaim>,
+}
+
+async fn load_quiesced_device(tr: &Transaction, key: &[u8]) -> Result<Option<QuiescedDevice>> {
+    tr.get(key, false)
+        .await?
+        .map(|raw| {
+            serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("设备停机证明损坏"))
+        })
+        .transpose()
+}
+
+impl QuiescedDevice {
+    fn confirmed_holder(&self, observed: &PrStatus) -> Result<DeviceClaim> {
+        let (holder, PR_TYPE_EXCLUSIVE_ACCESS) =
+            observed.holder.ok_or(CatalogError::OwnerFenced)?
+        else {
+            return Err(CatalogError::OwnerFenced);
+        };
+        if observed.keys.as_slice() != [holder] {
+            return Err(CatalogError::OwnerFenced);
+        }
+        std::iter::once(&self.prior)
+            .chain(&self.targets)
+            .copied()
+            .find(|claim| claim.node == self.prior.node && claim.reservation().0 == holder)
+            .ok_or(CatalogError::OwnerFenced)
+    }
+}
+
+async fn admit_quiesced_rekey(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    device: &str,
+    prior: DeviceClaim,
+    successor: DeviceClaim,
+    observed: &PrStatus,
+) -> Result<DeviceClaim> {
+    let key = quiesced_device_key(ns, serial, device);
+    let mut saved = load_quiesced_device(tr, &key)
+        .await?
+        .ok_or(CatalogError::OwnerFenced)?;
+    if saved.prior != prior || prior.node != successor.node {
+        return Err(CatalogError::OwnerFenced);
+    }
+    let holder = saved.confirmed_holder(observed)?;
+    if holder != prior {
+        // A delayed REGISTER can succeed after its caller lost the receipt.
+        // All other targets used the old key and can no longer take effect.
+        saved.prior = holder;
+        saved.targets.clear();
+    }
+    if saved.targets.len() >= 64 {
+        return Err(CatalogError::Invalid(
+            "同节点 PR 换键多次结果未确认，需要核验原设备状态",
+        ));
+    }
+    saved.targets.push(successor);
+    tr.set(&key, &serde_json::to_vec(&saved).unwrap());
+    Ok(saved.prior)
+}
+
+async fn resume_interrupted_fence(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    device: &str,
+    successor: DeviceClaim,
+    interrupted: DeviceClaim,
+    prior: Option<DeviceClaim>,
+    observed: &PrStatus,
+) -> Result<Option<DeviceClaim>> {
+    if interrupted.node == successor.node {
+        let prior = prior.ok_or(CatalogError::OwnerFenced)?;
+        return admit_quiesced_rekey(tr, ns, serial, device, prior, successor, observed)
+            .await
+            .map(Some);
+    }
+    if let Ok(holder) = confirmed_fence_predecessor(successor, interrupted, prior, observed) {
+        return Ok(holder);
+    }
+    // A different node can abort a delayed REGISTER's exact owner. This is
+    // allowed only for a key in the original stopped nexus's durable proof.
+    let prior = prior
+        .filter(|p| p.node == interrupted.node)
+        .ok_or(CatalogError::OwnerFenced)?;
+    let saved = load_quiesced_device(tr, &quiesced_device_key(ns, serial, device))
+        .await?
+        .filter(|saved| saved.prior == prior && saved.targets.contains(&interrupted))
+        .ok_or(CatalogError::OwnerFenced)?;
+    saved.confirmed_holder(observed).map(Some)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DriveReadOwner {
     pub(crate) drive: String,
@@ -134,7 +241,7 @@ pub(super) async fn current(tr: &Transaction, key: &[u8]) -> Result<Option<Recor
             record.claim.validate()?;
             if let Phase::Fencing { prior: Some(prior) } = record.phase {
                 prior.validate()?;
-                if prior.round >= record.claim.round || prior.node == record.claim.node {
+                if prior.round >= record.claim.round {
                     return Err(CatalogError::Corrupt("驱动器隔离意图的前一 owner 无效"));
                 }
             }
@@ -304,25 +411,81 @@ pub(in crate::managed_catalog) async fn require_at(
 }
 
 impl ManagedCatalog {
-    pub(crate) async fn require_drive_read_fence(
+    pub(crate) async fn begin_drive_read_recovery(
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
         drive: &str,
         claim: DeviceClaim,
     ) -> Result<()> {
-        let tr = self.db.create_trx()?;
-        let ns = fencing_namespace(&tr, serial, route, drive).await?;
-        require_read_role(&tr, ns, drive).await?;
-        if !current(&tr, &owner_key(ns, serial, drive))
-            .await?
-            .is_some_and(|record| {
-                record.claim == claim && matches!(record.phase, Phase::Fencing { .. })
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = fencing_namespace(&tr, serial, route, drive).await?;
+                        require_read_role(&tr, ns, drive).await?;
+                        let record = current(&tr, &owner_key(ns, serial, drive))
+                            .await?
+                            .filter(|record| record.claim == claim)
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        let Phase::Fencing { prior } = record.phase else {
+                            return Err(CatalogError::OwnerFenced);
+                        };
+                        if prior.is_some_and(|prior| prior.node == claim.node) {
+                            // Past this durable point the worker may issue media CDBs.
+                            // A later same-node round must not inherit the stop proof.
+                            tr.clear(&quiesced_device_key(ns, serial, drive));
+                        }
+                        Ok(())
+                    }
+                    .await,
+                )
             })
-        {
-            return Err(CatalogError::OwnerFenced);
-        }
-        Ok(())
+            .await?
+    }
+
+    /// The exclusive local worker has stopped issuing device commands and
+    /// verified the original PR. A later round may rekey that same nexus.
+    pub(crate) async fn record_quiesced_device(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        device: &str,
+        claim: DeviceClaim,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        if serial == device {
+                            if recall::inventory_changer_at(&tr, ns, serial).await? != Some(claim) {
+                                return Err(CatalogError::OwnerFenced);
+                            }
+                        } else {
+                            recall::require_drive_fence_available(&tr, ns, serial, device).await?;
+                            let owner = current(&tr, &owner_key(ns, serial, device)).await?;
+                            if !owner.is_some_and(|owner| {
+                                owner.claim == claim
+                                    && matches!(owner.phase, Phase::Idle | Phase::Reading { .. })
+                            }) {
+                                return Err(CatalogError::OwnerFenced);
+                            }
+                        }
+                        tr.set(
+                            &quiesced_device_key(ns, serial, device),
+                            &serde_json::to_vec(&QuiescedDevice {
+                                prior: claim,
+                                targets: Vec::new(),
+                            })
+                            .unwrap(),
+                        );
+                        Ok(())
+                    }
+                    .await,
+                )
+            })
+            .await?
     }
 
     pub(crate) async fn begin_drive_read_fence(
@@ -359,16 +522,21 @@ impl ManagedCatalog {
                                 claim: interrupted,
                                 phase: Phase::Fencing { prior },
                                 ..
-                            }) => confirmed_fence_predecessor(claim, interrupted, prior, observed)?,
+                            }) => resume_interrupted_fence(
+                                &tr, ns, serial, drive, claim, interrupted, prior, observed,
+                            ).await?,
                             Some(Record {
                                 claim: saved,
                                 phase: Phase::Reading { .. } | Phase::Idle,
                                 ..
                             }) => {
                                 if saved.node == claim.node {
-                                    return Err(CatalogError::OwnerFenced);
+                                    Some(admit_quiesced_rekey(
+                                        &tr, ns, serial, drive, saved, claim, observed,
+                                    ).await?)
+                                } else {
+                                    Some(saved)
                                 }
-                                Some(saved)
                             }
                             None => None,
                             Some(record) => {
@@ -484,7 +652,6 @@ impl ManagedCatalog {
                             volume: owner.volume,
                         };
                         if record.phase == phase {
-                            library_registry::try_complete_onboarding_at(&tr, serial).await?;
                             return Ok(());
                         }
                         if !matches!(record.phase, Phase::Fencing { .. }) {
@@ -500,7 +667,6 @@ impl ManagedCatalog {
                                 ..record
                             },
                         )?;
-                        library_registry::try_complete_onboarding_at(&tr, serial).await?;
                         Ok(())
                     }
                     .await,

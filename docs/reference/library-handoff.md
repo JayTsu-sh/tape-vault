@@ -47,7 +47,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIBRARY" library handoff-status \
 ```sh
 ltfsd --id "$NODE" --listen "$RAFT_LISTEN" \
   --peer "$PEER1" --peer "$PEER2" --peer "$PEER3" \
-  --data-dir "$DATA_DIR" --libraries-config "$LIBRARIES" --fdb-cluster-file "$FDB" \
+  --data-dir "$DATA_DIR" --fdb-cluster-file "$FDB" \
   --verify-library-release-offline "$LIBRARY" \
   --handoff-namespace "$NAMESPACE" --verify-release-operation "$RELEASE"
 ```
@@ -57,7 +57,7 @@ ltfsd --id "$NODE" --listen "$RAFT_LISTEN" \
 ```sh
 ltfsd --id "$NODE" --listen "$RAFT_LISTEN" \
   --peer "$PEER1" --peer "$PEER2" --peer "$PEER3" \
-  --data-dir "$DATA_DIR" --libraries-config "$LIBRARIES" --fdb-cluster-file "$FDB" \
+  --data-dir "$DATA_DIR" --fdb-cluster-file "$FDB" \
   --verify-library-acquire-offline "$LIBRARY" --handoff-namespace "$NAMESPACE" \
   --verify-acquire-operation "$RELOAD" --confirm-acquire-commands-drained
 ```

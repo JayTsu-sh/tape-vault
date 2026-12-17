@@ -11,27 +11,40 @@ pub(super) async fn ready(State(ctx): State<Arc<Context>>, request: Request) -> 
         },
     };
     let routes = ctx.routes_snapshot();
+    let missing = match scope {
+        Some(serial) if routes.contains_key(serial) => Vec::new(),
+        Some(serial) if ctx.owner.is_some() => {
+            match ctx.catalog.get_managed_library(serial).await {
+                Ok(Some(_)) => vec![serial.to_owned()],
+                Ok(None) => Vec::new(),
+                Err(error) => return catalog_error(error),
+            }
+        }
+        None if ctx.owner.is_some() || routes.is_empty() => {
+            match ctx.catalog.list_managed_libraries().await {
+                Ok(managed) => managed
+                    .into_iter()
+                    .map(|lib| lib.changer_serial)
+                    .filter(|serial| !routes.contains_key(serial))
+                    .collect(),
+                Err(error) => return catalog_error(error),
+            }
+        }
+        _ => Vec::new(),
+    };
+    if !missing.is_empty() {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "ready": false,
+                "error": "libraries_unattached",
+                "detail": format!("本地尚未挂载 FDB 受管带库：{}", missing.join(", ")),
+                "missing_libraries": missing,
+            }),
+        );
+    }
     if scope.is_some_and(|serial| !routes.contains_key(serial)) {
         return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
-    }
-    if routes.is_empty() {
-        match ctx.catalog.list_managed_libraries().await {
-            Ok(managed) if managed.is_empty() => {}
-            Ok(managed) => {
-                let missing: Vec<String> =
-                    managed.into_iter().map(|lib| lib.changer_serial).collect();
-                return reply(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    json!({
-                        "ready": false,
-                        "error": "libraries_unattached",
-                        "detail": format!("本地尚未挂载 FDB 受管带库：{}", missing.join(", ")),
-                        "missing_libraries": missing,
-                    }),
-                );
-            }
-            Err(error) => return unavailable(&format!("FDB 目录不可用：{error}")),
-        }
     }
     for (serial, expected) in routes
         .iter()

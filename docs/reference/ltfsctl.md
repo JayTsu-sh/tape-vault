@@ -38,7 +38,6 @@
 - [ltfsctl fdb drive](#ltfsctl-fdb-drive)
 - [ltfsctl fdb drive show](#ltfsctl-fdb-drive-show)
 - [ltfsctl fdb drive set](#ltfsctl-fdb-drive-set)
-- [ltfsctl fdb init](#ltfsctl-fdb-init)
 - [ltfsctl fdb stat](#ltfsctl-fdb-stat)
 - [ltfsctl fdb list](#ltfsctl-fdb-list)
 - [ltfsctl fdb children](#ltfsctl-fdb-children)
@@ -51,7 +50,9 @@
 - [ltfsctl list](#ltfsctl-list)
 - [ltfsctl cluster](#ltfsctl-cluster)
 - [ltfsctl library](#ltfsctl-library)
-- [ltfsctl library native-barrier](#ltfsctl-library-native-barrier)
+- [ltfsctl library discover](#ltfsctl-library-discover)
+- [ltfsctl library onboard](#ltfsctl-library-onboard)
+- [ltfsctl library onboard-status](#ltfsctl-library-onboard-status)
 - [ltfsctl library list](#ltfsctl-library-list)
 - [ltfsctl library show](#ltfsctl-library-show)
 - [ltfsctl library rescan](#ltfsctl-library-rescan)
@@ -310,7 +311,6 @@ Commands:
   fs        文件、目录和链接变更；先保存逻辑请求，再提交或查询原请求
   control   FDB 持久化管理任务：查询、重试及取消原请求
   drive     FDB 驱动器策略
-  init      从三节点冻结屏障初始化全新空目录；需 fdb 特性，不导入旧目录、不操作磁带
   stat      查询库级命名空间的路径元数据（不读磁带）
   list      按 S3 ListObjectsV2 规则列举池内对象；完整对象键字典序
   children  库级目录的一页直接子项；内部诊断用途
@@ -654,23 +654,6 @@ Options:
   -h, --help                   Print help
 ```
 
-## ltfsctl fdb init
-
-三节点的冻结水位、物理库序列号和驱动器配置必须一致。初始化一次性发布空 FoundationDB 目录与逐驱动器路由。启动设备服务后，机械手和每台驱动器分别取得本轮许可与持久预留。设备为空或尚未连接时，可以先完成目录初始化。
-
-```text
-从三节点冻结屏障初始化全新空目录；需 fdb 特性，不导入旧目录、不操作磁带
-
-Usage: ltfsctl fdb init [OPTIONS] --cluster-file <CLUSTER_FILE> --namespace <NAMESPACE>
-
-Options:
-      --cluster-file <CLUSTER_FILE>
-  -l, --library <LIBRARY>            目标带库的真实 changer 序列号；省略时访问默认库
-      --namespace <NAMESPACE>        稳定初始化身份；重复执行必须使用同一 UUID
-  -p, --pool <POOL>                  目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                         Print help
-```
-
 ## ltfsctl fdb stat
 
 ```text
@@ -861,7 +844,9 @@ Options:
 Usage: ltfsctl --endpoint <ENDPOINTS> library [OPTIONS] <COMMAND>
 
 Commands:
-  native-barrier  从单一物理节点读取已冻结空目录屏障，不写FDB或磁带
+  discover        跨节点只读发现候选物理带库
+  onboard         显式提交整库在线纳管
+  onboard-status  查询在线纳管状态
   list            列出集群内所有带库
   show            查询一台带库；单库可省略，多库须指定此参数或 --library
   rescan          显式刷新当前库的设备库存
@@ -876,19 +861,17 @@ Options:
   -h, --help               Print help
 ```
 
-## ltfsctl library native-barrier
+## ltfsctl library discover
 
-```text
-从单一物理节点读取已冻结空目录屏障，不写FDB或磁带
+`ltfsctl library discover [--json | --jsonpp]` 只读查询候选物理带库、节点可见性、FC 多路径及 PR 状态。
 
-Usage: ltfsctl library native-barrier [OPTIONS] --challenge <CHALLENGE>
+## ltfsctl library onboard
 
-Options:
-      --challenge <CHALLENGE>
-  -l, --library <LIBRARY>      目标带库的真实 changer 序列号；省略时访问默认库
-  -p, --pool <POOL>            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-  -h, --help                   Print help
-```
+`ltfsctl library onboard SERIAL [--name NAME] [--changer-target-port WWPN] [--request FILE]` 提交整库纳管，并先保存原请求。使用 `ltfsctl library onboard --request FILE` 重试原操作。
+
+## ltfsctl library onboard-status
+
+`ltfsctl library onboard-status OPERATION` 或 `ltfsctl library onboard-status --request FILE` 查询原操作的进度、阻塞原因及终态回执。
 
 ## ltfsctl library list
 

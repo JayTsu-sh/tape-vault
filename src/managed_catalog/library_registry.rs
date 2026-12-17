@@ -152,13 +152,19 @@ struct StoredOnboardRecord {
     record: LibraryOnboardRecord,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct StoredOnboardDeviceLease {
-    version: u8,
-    node: u8,
-    round: u64,
-    expires_at_millis: u64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct OnboardCheck {
+    pub id: Uuid,
+    pub changer: DeviceClaim,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct OnboardDriveProof {
+    check: Uuid,
+    claim: DeviceClaim,
+}
+
+pub(crate) const ONBOARD_CHECK_WINDOW: std::time::Duration = std::time::Duration::from_millis(750);
 
 fn now_millis() -> u64 {
     SystemTime::now()
@@ -201,47 +207,44 @@ fn onboard_serial_key(changer_serial: &str) -> Vec<u8> {
     out
 }
 
-fn onboard_device_lease_key(changer_serial: &str, device_serial: &str) -> Vec<u8> {
+fn onboard_check_key(serial: &str) -> Vec<u8> {
     let mut out = key(LIBRARY_ONBOARD_KIND);
-    out.extend_from_slice(b"L/");
-    append_component(&mut out, changer_serial.as_bytes());
-    append_component(&mut out, device_serial.as_bytes());
+    out.extend_from_slice(b"C/");
+    append_component(&mut out, serial.as_bytes());
     out
 }
 
-fn encode_onboard_device_lease(lease: &StoredOnboardDeviceLease) -> Vec<u8> {
-    serde_json::to_vec(lease).expect("onboard device lease encodes")
+fn onboard_drive_proof_key(serial: &str, drive: &str) -> Vec<u8> {
+    let mut out = key(LIBRARY_ONBOARD_KIND);
+    out.extend_from_slice(b"P/");
+    append_component(&mut out, serial.as_bytes());
+    append_component(&mut out, drive.as_bytes());
+    out
 }
 
-fn decode_onboard_device_lease(bytes: &[u8]) -> Result<StoredOnboardDeviceLease> {
-    let lease: StoredOnboardDeviceLease = serde_json::from_slice(bytes)
-        .map_err(|_| CatalogError::Corrupt("带库纳管设备活体租约损坏"))?;
-    if lease.version != SCHEMA_VERSION {
-        return Err(CatalogError::Corrupt("带库纳管设备活体租约版本无效"));
-    }
-    Ok(lease)
-}
-
-async fn has_live_onboard_lease_at(
+async fn read_onboard_proof<T: serde::de::DeserializeOwned>(
     tr: &Transaction,
-    changer_serial: &str,
-    device_serial: &str,
-    expected: DeviceClaim,
-    now: u64,
-) -> Result<bool> {
-    let Some(raw) = tr
-        .get(
-            &onboard_device_lease_key(changer_serial, device_serial),
-            false,
-        )
+    key: &[u8],
+) -> Result<Option<T>> {
+    tr.get(key, false)
         .await?
-    else {
-        return Ok(false);
+        .map(|raw| {
+            serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("带库纳管就绪证明损坏"))
+        })
+        .transpose()
+}
+
+async fn pending_onboard_at(
+    tr: &Transaction,
+    serial: &str,
+) -> Result<Option<LibraryOnboardRecord>> {
+    let Some(op_bytes) = tr.get(&onboard_serial_key(serial), false).await? else {
+        return Ok(None);
     };
-    let lease = decode_onboard_device_lease(&raw)?;
-    Ok(lease.node == expected.node
-        && lease.round == expected.round
-        && lease.expires_at_millis > now)
+    let key = onboard_operation_key(uuid_from(&op_bytes)?);
+    let record = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
+    let record = decode_onboard_record(&record)?;
+    Ok((record.phase != LibraryOnboardPhase::Online).then_some(record))
 }
 
 fn validate_library_name(name: Option<&str>) -> Result<Option<String>> {
@@ -448,61 +451,34 @@ pub(super) async fn has_managed_library_at(tr: &Transaction, serial: &str) -> Re
     Ok(tr.get(&library_key(serial), false).await?.is_some())
 }
 
-/// Atomically transition a pending `onboarding` or `blocked` record for `serial`
-/// to `online` only when BOTH:
-/// 1. The changer has a current valid fenced/ready claim in FDB AND a recorded
-///    complete inventory whose observed drives match the registered library's
-///    `drive_serials`; AND
-/// 2. Every registered drive in `ManagedPhysicalLibrary.drive_serials` has a
-///    current valid fenced/ready claim in FDB (`Phase::Idle` or `Phase::Reading`).
-///
-/// Called atomically both when the changer records complete inventory and when
-/// any drive publishes its fenced/ready claim in FDB. Returns `Ok(true)` if the
-/// record transitioned to `online` in this transaction.
-pub(in crate::managed_catalog) async fn try_complete_onboarding_at(
+/// Publish only for the changer's current check and its full, matching drive set.
+async fn try_complete_onboarding_at(
     tr: &Transaction,
     serial: &str,
+    check: OnboardCheck,
+    deadline: std::time::Instant,
 ) -> Result<bool> {
-    let Some(op_bytes) = tr.get(&onboard_serial_key(serial), false).await? else {
-        return Ok(false);
+    let Some(current) = pending_onboard_at(tr, serial).await? else {
+        return Ok(true);
     };
-    let operation = uuid_from(&op_bytes)?;
-    let Some(raw) = tr.get(&onboard_operation_key(operation), false).await? else {
-        return Ok(false);
-    };
-    let current = decode_onboard_record(&raw)?;
-    if !matches!(
-        current.phase,
-        LibraryOnboardPhase::Onboarding | LibraryOnboardPhase::Blocked
-    ) {
+    if read_onboard_proof::<OnboardCheck>(tr, &onboard_check_key(serial)).await? != Some(check) {
         return Ok(false);
     }
-    let Some(lib_raw) = tr.get(&library_key(serial), false).await? else {
-        return Ok(false);
-    };
-    let managed = decode_library(&lib_raw)?;
-    let ns = managed.namespace;
-
-    let now = now_millis();
-
-    let Some(changer_claim) = drive_ownership::recall::inventory_changer_at(tr, ns, serial).await?
-    else {
-        return Ok(false);
-    };
-    if !has_live_onboard_lease_at(tr, serial, serial, changer_claim, now).await? {
+    let ns = current.namespace;
+    if drive_ownership::recall::inventory_changer_at(tr, ns, serial).await? != Some(check.changer) {
         return Ok(false);
     }
     let Some(observed_drives) =
-        control::library_observations::changer_inventory_drives_at(tr, ns, serial, changer_claim)
+        control::library_observations::changer_inventory_drives_at(tr, ns, serial, check.changer)
             .await?
     else {
         return Ok(false);
     };
-    if observed_drives != managed.drive_serials {
+    if observed_drives != current.drive_serials {
         return Ok(false);
     }
 
-    for drive in &managed.drive_serials {
+    for drive in &current.drive_serials {
         let Some(record) =
             drive_ownership::current(tr, &drive_ownership::owner_key(ns, serial, drive)).await?
         else {
@@ -511,19 +487,29 @@ pub(in crate::managed_catalog) async fn try_complete_onboarding_at(
         if !matches!(
             record.phase,
             drive_ownership::Phase::Idle | drive_ownership::Phase::Reading { .. }
-        ) {
-            return Ok(false);
-        }
-        if !has_live_onboard_lease_at(tr, serial, drive, record.claim, now).await? {
+        ) || read_onboard_proof::<OnboardDriveProof>(tr, &onboard_drive_proof_key(serial, drive))
+            .await?
+            != Some(OnboardDriveProof {
+                check: check.id,
+                claim: record.claim,
+            })
+        {
             return Ok(false);
         }
     }
-
-    let updated = transition_onboard_record(current, LibraryOnboardPhase::Online, None, now)?;
+    if deadline <= std::time::Instant::now() {
+        return Ok(false);
+    }
+    let updated =
+        transition_onboard_record(current, LibraryOnboardPhase::Online, None, now_millis())?;
     tr.set(
-        &onboard_operation_key(operation),
+        &onboard_operation_key(updated.operation),
         &encode_onboard_record(&updated),
     );
+    tr.clear(&onboard_check_key(serial));
+    for drive in &updated.drive_serials {
+        tr.clear(&onboard_drive_proof_key(serial, drive));
+    }
     Ok(true)
 }
 
@@ -658,6 +644,21 @@ impl ManagedCatalog {
             })
             .await
             .map_err(CatalogError::from)?
+    }
+
+    /// Bounded scan for reconciling local attachments against the FDB registry.
+    pub(crate) async fn managed_library_serials_page(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let tr = self.db.create_trx()?;
+        let after = after.map(library_key);
+        let page = read_page(&tr, &library_prefix(), after.as_deref(), limit, false).await?;
+        page.items
+            .into_iter()
+            .map(|(_, value)| Ok(decode_library(&value)?.changer_serial))
+            .collect()
     }
 
     pub async fn get_managed_library(
@@ -1150,50 +1151,33 @@ impl ManagedCatalog {
             .map_err(CatalogError::from)?
     }
 
-    /// Refresh a device's live execution-permit lease during pending onboarding.
-    /// Returns `Ok(true)` once the library is `online` (or has no pending onboarding record,
-    /// meaning the caller can stop refreshing); returns `Ok(false)` while onboarding is still
-    /// pending. Atomically attempts `try_complete_onboarding_at` in the same transaction.
-    pub(crate) async fn refresh_onboard_device_lease(
+    pub(crate) async fn start_onboard_check(
         &self,
-        changer_serial: &str,
-        device_serial: &str,
-        claim: DeviceClaim,
-        ttl_millis: u64,
+        serial: &str,
+        check: OnboardCheck,
     ) -> Result<bool> {
-        control::validate_physical_serial(changer_serial)?;
-        control::validate_physical_serial(device_serial)?;
-        let ts = now_millis();
-        let expires_at_millis = ts.saturating_add(ttl_millis.max(1));
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let Some(op_bytes) =
-                            tr.get(&onboard_serial_key(changer_serial), false).await?
-                        else {
-                            return Ok(true);
+                        let Some(record) = pending_onboard_at(&tr, serial).await? else {
+                            return Ok(false);
                         };
-                        let operation = uuid_from(&op_bytes)?;
-                        let Some(raw) = tr.get(&onboard_operation_key(operation), false).await?
-                        else {
-                            return Ok(true);
-                        };
-                        let current = decode_onboard_record(&raw)?;
-                        if current.phase == LibraryOnboardPhase::Online {
-                            return Ok(true);
+                        if drive_ownership::recall::inventory_changer_at(
+                            &tr,
+                            record.namespace,
+                            serial,
+                        )
+                        .await?
+                            != Some(check.changer)
+                        {
+                            return Err(CatalogError::OwnerFenced);
                         }
-                        let lease = StoredOnboardDeviceLease {
-                            version: SCHEMA_VERSION,
-                            node: claim.node,
-                            round: claim.round,
-                            expires_at_millis,
-                        };
                         tr.set(
-                            &onboard_device_lease_key(changer_serial, device_serial),
-                            &encode_onboard_device_lease(&lease),
+                            &onboard_check_key(serial),
+                            &serde_json::to_vec(&check).unwrap(),
                         );
-                        try_complete_onboarding_at(&tr, changer_serial).await
+                        Ok(true)
                     }
                     .await,
                 )
@@ -1202,24 +1186,118 @@ impl ManagedCatalog {
             .map_err(CatalogError::from)?
     }
 
-    /// Best-effort clear of a device's onboarding liveness lease when the actor
-    /// gracefully stops or loses its execution permit while onboarding is pending.
-    pub(crate) async fn clear_onboard_device_lease(
+    pub(crate) async fn current_onboard_check(
         &self,
-        changer_serial: &str,
-        device_serial: &str,
+        serial: &str,
+    ) -> Result<(bool, Option<OnboardCheck>)> {
+        let tr = self.db.create_trx()?;
+        let pending = pending_onboard_at(&tr, serial).await?.is_some();
+        let check = if pending {
+            read_onboard_proof(&tr, &onboard_check_key(serial)).await?
+        } else {
+            None
+        };
+        Ok((pending, check))
+    }
+
+    pub(crate) async fn publish_onboard_drive_proof(
+        &self,
+        serial: &str,
+        drive: &str,
         claim: DeviceClaim,
-    ) -> Result<()> {
-        control::validate_physical_serial(changer_serial)?;
-        control::validate_physical_serial(device_serial)?;
+        check: OnboardCheck,
+    ) -> Result<bool> {
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
-                        let key = onboard_device_lease_key(changer_serial, device_serial);
-                        if let Some(raw) = tr.get(&key, false).await? {
-                            let lease = decode_onboard_device_lease(&raw)?;
-                            if lease.node == claim.node && lease.round == claim.round {
+                        let Some(record) = pending_onboard_at(&tr, serial).await? else {
+                            return Ok(false);
+                        };
+                        if read_onboard_proof::<OnboardCheck>(&tr, &onboard_check_key(serial))
+                            .await?
+                            != Some(check)
+                        {
+                            return Ok(false);
+                        }
+                        let owner = drive_ownership::current(
+                            &tr,
+                            &drive_ownership::owner_key(record.namespace, serial, drive),
+                        )
+                        .await?;
+                        if !owner.is_some_and(|owner| {
+                            owner.claim == claim
+                                && matches!(
+                                    owner.phase,
+                                    drive_ownership::Phase::Idle
+                                        | drive_ownership::Phase::Reading { .. }
+                                )
+                        }) {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        let proof = OnboardDriveProof {
+                            check: check.id,
+                            claim,
+                        };
+                        tr.set(
+                            &onboard_drive_proof_key(serial, drive),
+                            &serde_json::to_vec(&proof).unwrap(),
+                        );
+                        Ok(true)
+                    }
+                    .await,
+                )
+            })
+            .await
+            .map_err(CatalogError::from)?
+    }
+
+    pub(crate) async fn finish_onboard_check(
+        &self,
+        serial: &str,
+        check: OnboardCheck,
+        deadline: std::time::Instant,
+    ) -> Result<bool> {
+        let tr = self.db.create_trx()?;
+        let budget = deadline.saturating_duration_since(std::time::Instant::now());
+        let timeout_ms = budget.as_millis().min(i32::MAX as u128) as i32;
+        if timeout_ms == 0 {
+            return Ok(false);
+        }
+        tr.set_option(foundationdb::options::TransactionOption::Timeout(
+            timeout_ms,
+        ))?;
+        let online = try_complete_onboarding_at(&tr, serial, check, deadline).await?;
+        if online {
+            tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        }
+        Ok(online)
+    }
+
+    pub(crate) async fn clear_onboard_proof(
+        &self,
+        serial: &str,
+        device: &str,
+        claim: DeviceClaim,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        if device == serial {
+                            let key = onboard_check_key(serial);
+                            if read_onboard_proof::<OnboardCheck>(&tr, &key)
+                                .await?
+                                .is_some_and(|check| check.changer == claim)
+                            {
+                                tr.clear(&key);
+                            }
+                        } else {
+                            let key = onboard_drive_proof_key(serial, device);
+                            if read_onboard_proof::<OnboardDriveProof>(&tr, &key)
+                                .await?
+                                .is_some_and(|proof| proof.claim == claim)
+                            {
                                 tr.clear(&key);
                             }
                         }
@@ -1658,19 +1736,6 @@ mod tests {
         })
         .unwrap();
         assert!(!matches_record(&diff_name, &first_record));
-    }
-
-    #[test]
-    fn onboard_device_lease_roundtrip() {
-        let lease = StoredOnboardDeviceLease {
-            version: SCHEMA_VERSION,
-            node: 2,
-            round: 42,
-            expires_at_millis: 9_999_999,
-        };
-        let encoded = encode_onboard_device_lease(&lease);
-        let decoded = decode_onboard_device_lease(&encoded).unwrap();
-        assert_eq!(decoded, lease);
     }
 
     fn boot_fdb() {

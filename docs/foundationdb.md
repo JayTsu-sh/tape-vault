@@ -18,7 +18,7 @@ FDB 是活动命名空间中的文件、池、物理副本和管理任务的权�
 
 导入依据可信 LTFS 索引、卷身份和目录核验建立副本，所有已注册池均生成池根，包括没有分配磁带的空池。激活前核验完整命名空间和副本来源；未通过核验的目录不可见。新增上传只使用已归属、扫描就绪并有可信来源的卷；不自动认领、格式化或擦除介质。
 
-SQLite 仍用于本地 `raft.db`、原生初始化的目录证明、LTFS 索引缓存与作业暂存，以及独占设备的单机工具。集群文件、池、物理副本及管理任务的业务记录由 FDB 保存。
+SQLite 仍用于本地 `raft.db`、LTFS 索引缓存与作业暂存，以及独占设备的单机工具。集群文件、池、物理副本及管理任务的业务记录由 FDB 保存。
 
 ## 运行模式
 
@@ -33,40 +33,23 @@ SQLite 仍用于本地 `raft.db`、原生初始化的目录证明、LTFS 索引�
 - `--fdb-owner-writable` 提供逐驱动器读写和介质管理，接管时核对原未确认 S4。
 - `--fdb-s3 --s3-listen 0.0.0.0:7402`：开放匿名 path-style S3；只读 owner 提供读取；可写 owner 支持 PutObject、DeleteObject 和 RenameObject。
 
-owner 模式要求 FDB 集群文件、多库配置及客户端 HTTP 地址。S3 端口须与各节点 `--s3-port` 一致。FDB owner 模式可显式共用 `--http-vip` 与 `--http-vip-interface`。多库 VIP 沿用 Raft 入口 owner 的多数派许可和严格撤址确认，FDB 数据仍通过原 `/v1/fdb` 路由访问；共享 `/cluster` 控制发现及规范库、池、磁带管理入口，不开放旧 SQLite 文件或管理写入路由。owner-readonly 的文件内容只读，仍允许持久池管理以及显式 rescan、assign、move；import、unassign、validate、online 等介质生命周期任务和文件写入需要 owner-writable。metadata-readonly 不执行管理变更。S3 同时指定 `--fdb-s3`。这些开关不构成现场操作授权。
+owner 模式要求 FDB 集群文件、Raft 成员配置及客户端 HTTP 地址。S3 端口须与各节点 `--s3-port` 一致。FDB owner 模式可显式共用 `--http-vip` 与 `--http-vip-interface`。多库 VIP 沿用 Raft 入口 owner 的多数派许可和严格撤址确认，FDB 数据仍通过原 `/v1/fdb` 路由访问；共享 `/cluster` 控制发现及规范库、池、磁带管理入口，不开放旧 SQLite 文件或管理写入路由。owner-readonly 的文件内容只读，仍允许持久池管理以及显式 rescan、assign、move；import、unassign、validate、online 等介质生命周期任务和文件写入需要 owner-writable。metadata-readonly 不执行管理变更。S3 同时指定 `--fdb-s3`。这些开关不构成现场操作授权。
 
-## 原生初始化
+## 在线纳管物理带库
 
-全新空带库先完成三节点 Raft 的 `catalog/current/quiesce` 与 `catalog/current/freeze` 控制屏障；冻结时必须没有设备 owner、未完成目录投影或活动任务。管理 POST 仍要求显式 `confirm=true`，freeze 还须提供已提交的 `quiesce_index`。这些操作须使用明确的带库作用域，等待全部节点应用冻结水位。
-
-三个节点用原 `--id`、`--listen`、`--peer` 和 `--data-dir`，并提供 `--libraries-config`、`--client-listen` 与 `--fdb-cluster-file`。省略 FDB 服务模式时，只有 FDB 可达且配置中的库均无 Active 路由，才启动初始化控制面。该模式不启用 VIP、设备执行器、文件 API 或业务暂存区。向各节点的 HTTP 地址查询控制状态和屏障，并在明确的库作用域内提交 quiesce、freeze。保留的 SQLite 投影用于核对空目录及冻结水位。
+以显式 FDB owner 模式启动各节点，提供 `--id`、`--listen`、`--peer`、`--data-dir`、`--client-listen` 和 `--fdb-cluster-file`。节点从 FDB 加载受管带库及设备范围。受管清单为空时，控制面可直接启动。
 
 ```sh
-ltfsctl -e NODE:7401 --library SERIAL admin post /admin/catalog/current/quiesce \
-  --body '{"confirm":true}'
-# 将 123 替换为上一步返回的 quiesce_index
-ltfsctl -e NODE:7401 --library SERIAL admin post /admin/catalog/current/freeze \
-  --body '{"confirm":true,"quiesce_index":123}'
+ltfsctl -e NODE:7401 library discover
+ltfsctl -e NODE:7401 library onboard SERIAL --request onboard.json
+ltfsctl -e NODE:7401 library onboard-status --request onboard.json
 ```
 
-`ltfsctl fdb init` 直接连接 FDB，应使用 `cargo build --release -p tape-rs --features fdb --bin ltfsctl` 构建管理版。使用固定且非 nil 的 namespace UUID：
+发现只查询设备及其 PR 状态。使用发现返回的机械手序列号，存在多条 FC 控制路径时通过 `--changer-target-port WWPN` 指定目标端口。提交前 CLI 保存操作 UUID、namespace 和请求参数。结果未知或故障排除后，用 `ltfsctl -e NODE:7401 library onboard --request onboard.json` 接续原操作。
 
-```sh
-ltfsctl -e NODE1:7401 -e NODE2:7401 -e NODE3:7401 --library SERIAL fdb init \
-  --cluster-file /path/to/fdb.cluster --namespace NAMESPACE_UUID
-```
+纳管以一个 FDB 事务登记整库设备、空根目录和逐驱动器路由。节点取得设备执行权并完成首次完整库存后，纳管回执进入 `online`。新库已启用逻辑带库能力，驱动器、存储槽和 I/E 槽均待分配。创建逻辑带库及池后，可显式接入既有 LTFS 介质或初始化空白介质。具体接口见[多带库说明](multi-library.md#在线发现与纳管)和[逻辑带库说明](reference/logical-libraries.md)。
 
-命令直接读取三个指定节点的 `GET /libraries/SERIAL/admin/catalog/current/native-barrier?challenge=CHALLENGE_UUID`，要求同一成员配置、term、leader、暂停和冻结水位，以及机械手和驱动器序列号集合。三个不同节点均须应用冻结记录，且设备执行器、池与磁带目录均为空。管理节点地址的认证沿用部署侧管理网络边界。初始化只读取控制状态并写入 FDB。
-
-FDB 在一个事务中建立空根、物理带库、请求窗口、维护状态和 Active 路由。初始化要求未使用且没有孤立记录的 namespace，不降低已有 owner epoch。初始 epoch 为冻结水位加一；设备执行器随后仍须取得有效的新 Raft 轮次、PR 和 Serving 许可。此流程无需导出 SQLite 目录。
-
-重试必须使用相同带库与 namespace。已有成功结果通过完整原生激活证明核对后返回，保留后来推进的 owner epoch；成功后无需再次读取已重启节点的冻结屏障。已有其他 namespace、导入来源、损坏证明或根记录均拒绝覆盖。当前激活证明明确区分原生与介质导入来源，不接受无来源前缀的原型编码。
-
-受管 namespace 必须有布局版本2标记。磁带反向归属键固定包含 namespace、版本2、池 UUID、带库和条码，使空池检查可以按池进行有界查询。原生与导入初始化均只建立新布局；活动路由、owner 接任与归属操作拒绝缺失、旧版本1或未知版本，不自动回填。初始化也拒绝无 namespace 主记录却残留归属、写前预约或其他所属记录的状态。首版不读取旧反向键，原型开发数据须清除并重建，不提供迁移或兼容路径。
-
-初始化后目录为空，可启动 owner、创建 Active 池，并通过原生介质接入任务登记已有干净 Full 或完整增量链的 LTFS 磁带。通过显式确认的 tape assign 初始化空白介质，其他运维命令见下文管理模型。
-
-先正常停止三个初始化控制实例，再以显式 FDB owner 模式启动。初始化实例在路由激活后仍保持无设备运行。
+受管 namespace 必须有布局版本 2 标记。磁带反向归属键包含 namespace、布局版本、池 UUID、带库和条码，使空池检查可按池进行有界查询。目录及设备执行权通过活动路由核验。开发环境验证使用隔离 FDB 和新建测试数据。
 
 ## Active 池
 
@@ -447,7 +430,7 @@ FUSE 共用的客户端文件身份已区分 Raft、LTFS 与 FDB，FDB 身份包
 
 多副本管理和 FUSE rename 已接入同一持久改名入口。
 
-仍需逐项完成：FUSE rename、非空池及介质生命周期任务、空白介质初始化、任务历史回收、完整S3/VIP接线、持续备份/恢复、FDB唯一权威启动和故障恢复、百万/亿级端到端、writer外存索引和属性对象GC。原生初始化、Active 池创建、重命名与空池删除已提供入口，后续管理须直接使用首版 FDB 模型。真实磁带的写入/恢复验收与纯软件结果分开记录，不用SimLibrary或Holo结果代替物理验收。
+仍需逐项完成：FUSE rename、非空池及介质生命周期任务、空白介质初始化、任务历史回收、完整S3/VIP接线、持续备份/恢复、FDB唯一权威启动和故障恢复、百万/亿级端到端、writer外存索引和属性对象GC。在线纳管、Active 池创建、重命名与空池删除已提供入口，后续管理须直接使用首版 FDB 模型。真实磁带的写入/恢复验收与纯软件结果分开记录，不用SimLibrary或Holo结果代替物理验收。
 
 
 ## 文件系统写入与验收顺序
