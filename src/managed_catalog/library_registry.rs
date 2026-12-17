@@ -1628,12 +1628,30 @@ impl ManagedCatalog {
         serial: &str,
         namespace: Uuid,
     ) -> Result<ActiveLibraryRoute> {
+        self.init_test_whole_library_route_with_drives(
+            serial,
+            namespace,
+            &[format!("DRV-{namespace}")],
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn init_test_whole_library_route_with_drives(
+        &self,
+        serial: &str,
+        namespace: Uuid,
+        drives: &[String],
+    ) -> Result<ActiveLibraryRoute> {
         if namespace.is_nil() {
             return Err(CatalogError::Invalid("namespace 不能为 nil"));
         }
-        control::validate_physical_serial(serial)?;
+        validate_onboard_scope(serial, drives)?;
         let serial = serial.to_owned();
-        let certificate = encode_onboard_certificate(namespace, Uuid::new_v4(), &serial, &[]);
+        let mut devices = drives.to_vec();
+        devices.push(serial.clone());
+        devices.sort_unstable();
+        let certificate = encode_onboard_certificate(namespace, Uuid::new_v4(), &serial, &devices);
         let route = ActiveLibraryRoute {
             route: PreparedLibraryRoute {
                 namespace,

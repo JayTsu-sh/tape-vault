@@ -70,7 +70,7 @@ struct Args {
     /// 已发起且待核验的原交还操作 UUID
     #[arg(long, requires = "verify_library_release_offline", value_name = "UUID")]
     verify_release_operation: Option<uuid::Uuid>,
-    /// 已完成整库交还并停止所有成员后，预览现有 pool 的离线迁移
+    /// 已登记设备范围的物理库在完成整库交还后预览逻辑库离线启用
     #[arg(long, value_name = "SERIAL", requires_all = ["fdb_cluster_file", "logical_library_namespace", "logical_library_operation", "logical_library_release"],
         conflicts_with_all = ["verify_library_release_offline", "fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode"])]
     activate_logical_library_offline: Option<String>,
@@ -391,12 +391,9 @@ fn main() {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            let library = runtime
-                .block_on(catalog.get_managed_library(serial))
-                .map_err(|e| TapeError::Catalog(e.to_string()))?
-                .ok_or_else(|| TapeError::NotReady(format!("FDB 中不存在已纳管带库 {serial}")))?
-                .to_library_config();
             if args.activate_logical_library_offline.is_some() {
+                let library = runtime
+                    .block_on(executor::logical_activation_device_scope(&catalog, serial))?;
                 let namespace = args.logical_library_namespace.unwrap();
                 let operation = args.logical_library_operation.unwrap();
                 let release = args.logical_library_release.unwrap();
@@ -433,6 +430,11 @@ fn main() {
                 );
                 return Ok(());
             }
+            let library = runtime
+                .block_on(catalog.get_managed_library(serial))
+                .map_err(|e| TapeError::Catalog(e.to_string()))?
+                .ok_or_else(|| TapeError::NotReady(format!("FDB 中不存在已纳管带库 {serial}")))?
+                .to_library_config();
             let namespace = args.handoff_namespace.unwrap();
             let provider = executor::OfflineSgProvider::new(
                 SgProvider {

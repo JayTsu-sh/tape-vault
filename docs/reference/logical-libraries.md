@@ -10,7 +10,7 @@ ltfsctl -e HOST:7401 -l LIBRARY logical-library create archive-a \
 ltfsctl -e HOST:7401 -l LIBRARY logical-library show archive-a --namespace NAMESPACE_UUID
 ```
 
-在线纳管的物理库已启用逻辑带库能力。已有活动路由的旧库可按[首次启用已有物理带库](#首次启用已有物理带库)处理。创建前生成并保存 UUID 与选择的全部资源。新增或移除资源需要当前完整库存证明资源为空，且没有未结清动作或 home 引用。可以重复使用 `--drive`、`--storage-slot` 和 `--ie-slot` 指定同类资源。创建响应丢失时，按原 UUID 查询，或用相同 UUID 和完整参数重试。重复分配和篡改原请求都会返回冲突。创建只登记共享目录中的资源归属。
+在线纳管的物理库已启用逻辑带库能力。只有原活动路由的旧库须遵守[版本边界](#旧库版本边界)。创建前生成并保存 UUID 与选择的全部资源。新增或移除资源需要当前完整库存证明资源为空，且没有未结清动作或 home 引用。可以重复使用 `--drive`、`--storage-slot` 和 `--ie-slot` 指定同类资源。创建响应丢失时，按原 UUID 查询，或用相同 UUID 和完整参数重试。重复分配和篡改原请求都会返回冲突。创建只登记共享目录中的资源归属。
 
 HTTP 使用 `/libraries/{serial}/admin/logical-libraries` 的 `GET` 和 `POST`。详情使用 `GET /libraries/{serial}/admin/logical-libraries/{selector}`，选择器为名称或 UUID。所有请求携带 `x-tapers-catalog-namespace`。`POST` 的 JSON 包含 `version`、`id`、`name` 和 `resources`，资源对象包含 `drives`、`storage_slots` 和 `ie_slots` 三个数组。首次成功返回 201，重试成功返回 200。Rust 客户端提供 `FdbClient::create_logical_library`、`list_logical_libraries` 和 `logical_library`。
 
@@ -68,26 +68,10 @@ S3 通过 `ListBuckets` 查找逻辑带库下的 pool 名称。应用也可用 R
 
 重新加载取得设备后，执行器先采集完整库存，再把原加载操作推进至 `online`。库存缺失或设备身份不符时，保留原加载操作及原因。介质跨逻辑库或 home 不符时，相关逻辑库的读写与介质操作暂停。通过 `logical-library show` 或 `list` 的 `reconciliation` 字段查看相关条码、原因和原加载 UUID。原 pool 归属及整库交还回执继续可查。库存恢复一致并经完整观测核对后，相关业务可继续。[整库交还手册](library-handoff.md)
 
-## 首次启用已有物理带库
+## 旧库版本边界
 
-未启用逻辑库时，普通 pool、文件和介质业务使用物理库范围。首次切换前，在原版本结清已有的业务请求及未知设备动作，然后进入维护窗口。启用后的 pool、文件及介质业务都使用显式逻辑库范围。
+现行 owner 服务从 FDB 的已纳管清单取得设备范围。只有旧 Active 路由、缺少已纳管设备清单的库，须继续使用支持该路由的版本维护。历史 namespace、pool 和交还回执应保留。离线启用命令在打开设备前拒绝这种旧库。对同一序列号使用在线纳管也会因已有 Active 路由而拒绝。
 
-在线纳管的新物理库已启用逻辑带库能力，可直接创建逻辑带库。本节离线启用命令仅适用于已有有效 FDB 路由且尚未启用该能力的库。
+首次配置或启用时保存槽位起始地址、数量及驱动器地址和序列号的对应关系。重新取得设备后，受布局变化影响的逻辑库暂停业务。恢复原布局并核对完整库存后恢复业务。已经启用、但尚未保存原始布局的物理库，在升级前先重扫库存并整库交还。升级后重新取得设备时，系统用原启用回执核验交还前的库存，再以该布局核对当前设备。
 
-在维护窗口停发新的业务，确认全部任务结清。完成整库交还并保存回执 UUID。停止所有能够访问该物理库的执行器，确认此前发出的设备命令已经结清。候选版本要在所有节点准备完毕。离线命令要求原设备组的 PR 注册与持有者均已清空，并加载当前完整库存。
-
-在任一停机成员上，用其原 `--id`、`--listen`、`--peer`、`--data-dir` 和 `--fdb-cluster-file` 参数运行以下命令，保留生成的启用 UUID 和预览的 `plan_sha256`。
-
-```sh
-ltfsd <原节点参数> --activate-logical-library-offline LIBRARY \
-  --logical-library-namespace NAMESPACE_UUID \
-  --logical-library-release RELEASE_UUID --logical-library-operation ACTIVATION_UUID
-```
-
-核对预览中的 pool 与资源后，追加 `--commit-logical-library-plan PLAN_SHA256`。命令重新采集库存并核对摘要，然后用同一 FDB 事务发布 `default`、资源和既有 pool 的归属、启用状态及回执。`default` 使用启用 UUID。原有 pool、卷和文件保持原身份，物理资源先归入 `default`。之后可释放当前为空闲且无 home 引用的资源，并划分给新的逻辑库。
-
-执行节点仍在线、设备访问无法核实或原任务未结清时，预览仍列出 pool、阻塞原因和可用的历史库存。`inventory_provenance` 标明库存来源，此时 `plan_sha256` 为空。排除阻塞后按原 UUID 重新预览，提交时重新核验设备、库存、任务和计划。
-
-首次配置或启用时保存槽位起始地址、数量及驱动器地址和序列号的对应关系。重新取得设备后，受布局变化影响的逻辑库暂停业务，即使旧地址仍在当前范围内。恢复原布局并核对完整库存后恢复业务。已经启用、但尚未保存原始布局的物理库，在升级前先重扫库存并整库交还。升级后重新取得设备时，系统用原启用回执核验交还前的库存，再以该布局核对当前设备。
-
-同一 UUID 和计划可查询原结果。HTTP 使用 `GET /libraries/{serial}/admin/logical-libraries/activation/{operation}`，携带 `x-tapers-catalog-namespace`。启用后使用支持逻辑库的版本启动全部成员，使用原交还 UUID 重新加载，并用 `default` 范围读回原文件核对摘要。新的路由版本要求显式逻辑库范围，也使旧执行器无法通过原路由准入。[逻辑带库 ADR](../adr/0003-logical-library-resource-boundary.md)
+历史启用回执仍可通过 HTTP `GET /libraries/{serial}/admin/logical-libraries/activation/{operation}` 查询，携带 `x-tapers-catalog-namespace`。[逻辑带库 ADR](../adr/0003-logical-library-resource-boundary.md)

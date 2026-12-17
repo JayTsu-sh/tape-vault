@@ -442,6 +442,17 @@ async fn changer_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<C
     Ok(value)
 }
 
+pub(super) async fn changer_fencing_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<DeviceClaim>> {
+    Ok(changer_at(tr, ns, serial)
+        .await?
+        .filter(|changer| !changer.ready)
+        .map(|changer| changer.claim))
+}
+
 pub(in crate::managed_catalog) async fn store_acquired_changer_at(
     tr: &Transaction,
     ns: Uuid,
@@ -877,6 +888,7 @@ impl ManagedCatalog {
                                 ready: false,
                             },
                         )?;
+                        super::track_ordinary_fence(&tr, ns, serial, serial, claim, &plan);
                         Ok(plan)
                     }
                     .await,
@@ -904,7 +916,7 @@ impl ManagedCatalog {
                             .await?
                             .filter(|c| c.claim == claim)
                             .ok_or(CatalogError::OwnerFenced)?;
-                        super::finish_initial_fence(&tr, ns, serial, serial, claim).await?;
+                        super::finish_device_fence(&tr, ns, serial, serial, claim).await?;
                         if saved.previous.is_some_and(|prior| prior.node == claim.node) {
                             tr.clear(&super::quiesced_device_key(ns, serial, serial));
                         }

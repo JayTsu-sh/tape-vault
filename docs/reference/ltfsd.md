@@ -41,7 +41,7 @@ Options:
       --verify-release-operation <UUID>
           已发起且待核验的原交还操作 UUID
       --activate-logical-library-offline <SERIAL>
-          已完成整库交还并停止所有成员后，预览现有 pool 的离线迁移
+          已登记设备范围的物理库在完成整库交还后预览逻辑库离线启用
       --logical-library-namespace <UUID>
           首次启用的当前 FDB namespace
       --logical-library-operation <UUID>

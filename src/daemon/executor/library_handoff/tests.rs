@@ -79,7 +79,7 @@ async fn logical_activation_requires_original_release_and_stable_inventory() {
     let ns = Uuid::new_v4();
     let serial = format!("ACTIVATE-{ns}");
     let route = catalog
-        .init_test_whole_library_route(&serial, ns)
+        .init_test_whole_library_route_with_drives(&serial, ns, &["SIMDRV0000".into()])
         .await
         .unwrap();
     catalog
@@ -181,6 +181,21 @@ async fn logical_activation_requires_original_release_and_stable_inventory() {
         .update_library_handoff(route, &release, &released)
         .await
         .unwrap();
+    let cli_error = logical_activation_device_scope(&catalog, &serial)
+        .await
+        .unwrap_err();
+    assert!(
+        cli_error.to_string().contains("只有旧 FDB Active 路由"),
+        "{cli_error}"
+    );
+    assert_eq!(
+        catalog.active_library_route(&serial).await.unwrap(),
+        Some(route)
+    );
+    assert_eq!(
+        catalog.library_handoff(&serial, route, None).await.unwrap(),
+        Some(released.clone())
+    );
     let external = provider.1.drive_as(0, 3);
     let external_key = ReservationKey(0x1234);
     reservation::reserve_for_reload(&external, external_key).unwrap();

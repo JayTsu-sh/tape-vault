@@ -39,8 +39,12 @@
 //! - `TAPE_RS_LAB_LIBRARY_NAME=<可选，显示名称>`
 //! - `TAPE_RS_LAB_RESTART_CMD=<可选，用于自动重启集群并验证重启后 FDB 持久恢复的命令>`
 //! - `TAPE_RS_LAB_RESTART_ENDPOINTS=<可选，预期重启的节点地址，默认全部 HTTP 节点>`
+//! - `TAPE_RS_LAB_INSTANCE_PROBE=<启用重启验收时必填，只读实例取证程序的路径>`
+//!   程序按参数接收本次要重启的各节点地址，输出 JSON，例如
+//!   `{"10.10.2.71:7401":{"node_id":1,"instance":"当前 ltfsd 的 systemd InvocationID"}}`。
+//!   `instance` 应来自目标节点上正在服务的进程，每次进程启动时变化。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "fdb")]
 use std::path::PathBuf;
 #[cfg(feature = "fdb")]
@@ -94,7 +98,72 @@ fn runtime_recovered(view: &serde_json::Value, previous_inventory: &str) -> bool
         && library["inventory_observation"]["owner_matches_current"] == true
         && library["inventory_observation"]["observed_at"]
             .as_str()
-            .is_some_and(|observed_at| observed_at > previous_inventory)
+            .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+            .zip(chrono::DateTime::parse_from_rfc3339(previous_inventory).ok())
+            .is_some_and(|(current, previous)| current > previous)
+}
+
+#[derive(PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodeInstance {
+    node_id: u8,
+    instance: String,
+}
+
+fn parse_node_instances(
+    stdout: &[u8],
+    endpoints: &[String],
+) -> Result<BTreeMap<String, NodeInstance>, String> {
+    let evidence: BTreeMap<String, NodeInstance> = serde_json::from_slice(stdout)
+        .map_err(|error| format!("重启所需进程证据格式无效：{error}"))?;
+    let ids: BTreeSet<_> = evidence.values().map(|sample| sample.node_id).collect();
+    if ids.len() != endpoints.len()
+        || ids.contains(&0)
+        || evidence.len() != endpoints.len()
+        || endpoints
+            .iter()
+            .any(|endpoint| !evidence.contains_key(endpoint))
+        || evidence.values().any(|sample| {
+            sample.instance.is_empty()
+                || sample.instance.len() > 128
+                || sample.instance.trim() != sample.instance
+                || sample.instance.chars().any(char::is_control)
+        })
+    {
+        return Err("重启证据须覆盖全部指定节点，每个节点有唯一 node_id 和有效进程实例标识".into());
+    }
+    Ok(evidence)
+}
+
+fn all_nodes_restarted(
+    before: &BTreeMap<String, NodeInstance>,
+    after: &BTreeMap<String, NodeInstance>,
+) -> bool {
+    !before.is_empty()
+        && before.len() == after.len()
+        && before.iter().all(|(endpoint, previous)| {
+            after.get(endpoint).is_some_and(|current| {
+                current.node_id == previous.node_id && current.instance != previous.instance
+            })
+        })
+}
+
+#[cfg(feature = "fdb")]
+fn read_node_instances(
+    program: &std::path::Path,
+    endpoints: &[String],
+) -> Result<BTreeMap<String, NodeInstance>, String> {
+    let output = std::process::Command::new(program)
+        .args(endpoints)
+        .output()
+        .map_err(|error| format!("执行 TAPE_RS_LAB_INSTANCE_PROBE 失败：{error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "TAPE_RS_LAB_INSTANCE_PROBE 退出失败：{}",
+            output.status
+        ));
+    }
+    parse_node_instances(&output.stdout, endpoints)
 }
 
 fn validate_drive_pr(
@@ -248,6 +317,34 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
         .map(ToOwned::to_owned)
         .collect();
     assert!(!endpoints.is_empty(), "TAPE_RS_LAB_ENDPOINTS 不能为空");
+    let restart = std::env::var("TAPE_RS_LAB_RESTART_CMD")
+        .ok()
+        .map(|command| {
+            let program =
+                PathBuf::from(std::env::var_os("TAPE_RS_LAB_INSTANCE_PROBE").expect(
+                    "设置重启命令时须提供 TAPE_RS_LAB_INSTANCE_PROBE，以逐节点证明进程已重启",
+                ));
+            assert!(
+                program.is_file(),
+                "TAPE_RS_LAB_INSTANCE_PROBE 须指向取证程序文件"
+            );
+            let selected: Vec<_> = std::env::var("TAPE_RS_LAB_RESTART_ENDPOINTS")
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|endpoint| !endpoint.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_else(|_| endpoints.clone());
+            assert!(
+                !selected.is_empty()
+                    && selected.iter().all(|endpoint| endpoints.contains(endpoint))
+                    && selected.iter().collect::<BTreeSet<_>>().len() == selected.len(),
+                "重启节点须是 TAPE_RS_LAB_ENDPOINTS 中不重复的地址"
+            );
+            (command, program, selected)
+        });
     let changer_serial =
         std::env::var("TAPE_RS_LAB_CHANGER_SERIAL").expect("须设置 TAPE_RS_LAB_CHANGER_SERIAL");
     let changer_port = std::env::var("TAPE_RS_LAB_CHANGER_PORT").ok();
@@ -319,22 +416,7 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
 
     // 6. 可选：执行实验室重启命令并验证重启后无需静态配置即可从 FDB 持久恢复
     let mut restart_verified = false;
-    if let Ok(restart_cmd) = std::env::var("TAPE_RS_LAB_RESTART_CMD") {
-        let restart_endpoints: Vec<_> = match std::env::var("TAPE_RS_LAB_RESTART_ENDPOINTS") {
-            Ok(endpoints) => endpoints
-                .split(',')
-                .map(str::trim)
-                .filter(|endpoint| !endpoint.is_empty())
-                .map(str::to_owned)
-                .collect(),
-            Err(_) => endpoints.clone(),
-        };
-        assert!(
-            !restart_endpoints.is_empty()
-                && restart_endpoints
-                    .iter()
-                    .all(|endpoint| endpoints.contains(endpoint))
-        );
+    if let Some((restart_cmd, instance_probe, restart_endpoints)) = restart {
         let namespace = prepared.namespace().to_string();
         let clients: Vec<_> = restart_endpoints
             .iter()
@@ -346,6 +428,8 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
             .as_str()
             .expect("重启前缺少库存时间")
             .to_owned();
+        let original_instances = read_node_instances(&instance_probe, &restart_endpoints)
+            .unwrap_or_else(|error| panic!("重启前无法核验目标节点实例：{error}"));
         let status = std::process::Command::new("sh")
             .arg("-c")
             .arg(&restart_cmd)
@@ -357,7 +441,11 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
         );
         let restart_deadline = Instant::now() + Duration::from_secs(120);
         loop {
-            if clients.iter().all(|client| {
+            let current_instances = read_node_instances(&instance_probe, &restart_endpoints);
+            let instances_changed = current_instances
+                .as_ref()
+                .map(|current| all_nodes_restarted(&original_instances, current));
+            let runtime_ready = clients.iter().all(|client| {
                 client
                     .onboard_library_status(prepared.operation())
                     .is_ok_and(|receipt| {
@@ -371,13 +459,21 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
                     && client
                         .library(&changer_serial, &namespace)
                         .is_ok_and(|view| runtime_recovered(&view, &previous_inventory))
-            }) {
+            });
+            if matches!(instances_changed, Ok(true))
+                && runtime_ready
+                && read_node_instances(&instance_probe, &restart_endpoints).is_ok_and(|after| {
+                    current_instances
+                        .as_ref()
+                        .is_ok_and(|before| *before == after)
+                })
+            {
                 restart_verified = true;
                 break;
             }
             assert!(
                 Instant::now() < restart_deadline,
-                "重启后等待带库 {changer_serial} 从 FDB 恢复超时"
+                "带库 {changer_serial} 重启验收超时，全部目标节点实例已变化：{instances_changed:?}，库存已更新且运行时已恢复：{runtime_ready}"
             );
             std::thread::sleep(Duration::from_secs(2));
         }
@@ -411,6 +507,43 @@ fn persisted_registration_and_inventory_cannot_pass_restart_without_runtime() {
     view["library"]["local_attached"] = json!(true);
     assert!(!runtime_recovered(&view, "2026-12-17T10:00:01Z"));
     assert!(runtime_recovered(&view, "2026-12-17T10:00:00Z"));
+}
+
+#[test]
+fn successful_command_and_fresh_inventory_do_not_prove_restart_of_every_node() {
+    let endpoints = vec!["a:7401".to_owned(), "b:7401".to_owned()];
+    let parse = |value: serde_json::Value| {
+        parse_node_instances(&serde_json::to_vec(&value).unwrap(), &endpoints).unwrap()
+    };
+    let snapshot = |a, b| {
+        json!({
+            "a:7401": {"node_id": 1, "instance": a},
+            "b:7401": {"node_id": 2, "instance": b},
+        })
+    };
+    let original = parse(snapshot("instance-a", "instance-b"));
+    let view = json!({"library": {
+        "active_node": 1, "local_attached": true,
+        "inventory_observation": {"observed_at": "2026-12-17T10:00:31Z", "owner_matches_current": true}
+    }});
+    let command = std::process::Command::new("true").status().unwrap();
+    assert!(command.success());
+    assert!(runtime_recovered(&view, "2026-12-17T10:00:00Z"));
+    assert!(!all_nodes_restarted(
+        &original,
+        &parse(snapshot("instance-a", "instance-b"))
+    ));
+    assert!(!all_nodes_restarted(
+        &original,
+        &parse(snapshot("new-a", "instance-b"))
+    ));
+    assert!(all_nodes_restarted(
+        &original,
+        &parse(snapshot("new-a", "new-b"))
+    ));
+    let aliases =
+        br#"{"a:7401":{"node_id":1,"instance":"new-a"},"b:7401":{"node_id":1,"instance":"new-b"}}"#;
+    assert!(parse_node_instances(aliases, &endpoints).is_err());
 }
 
 #[test]

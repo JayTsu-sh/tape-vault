@@ -92,6 +92,7 @@ async fn isolated_fdb_notify_http_cli_replay_failover_widen_and_backpressure() {
                 serial.clone(),
                 route,
             )])),
+            discover_replica_member_routes: false,
             owner: None,
             upload_budget: None,
             notify_streams: Arc::new(Semaphore::new(1)),
@@ -556,6 +557,7 @@ async fn isolated_fdb_notify_http_cli_replay_failover_widen_and_backpressure() {
     let unavailable_ctx = Arc::new(Context {
         catalog: Arc::new(unavailable_catalog),
         registry: ctx_b.registry.clone(),
+        discover_replica_member_routes: false,
         owner: None,
         upload_budget: None,
         notify_streams: Arc::new(Semaphore::new(1)),

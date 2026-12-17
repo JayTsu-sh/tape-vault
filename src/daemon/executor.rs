@@ -383,8 +383,8 @@ pub(crate) use library_handoff::OfflineLogicalLibraryInventory;
 pub(super) use library_handoff::require_handoff_released;
 #[cfg(feature = "fdb")]
 pub use library_handoff::{
-    activate_logical_library_offline, verify_library_acquire_offline,
-    verify_library_release_offline,
+    activate_logical_library_offline, logical_activation_device_scope,
+    verify_library_acquire_offline, verify_library_release_offline,
 };
 
 /// Shared catalog identity for independently fenced physical actors.

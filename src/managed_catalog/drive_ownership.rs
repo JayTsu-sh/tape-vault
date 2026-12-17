@@ -6,26 +6,19 @@ use crate::scsi::reservation::{PR_TYPE_EXCLUSIVE_ACCESS, PrStatus, ReservationKe
 
 pub(super) mod recall;
 
-fn confirmed_fence_predecessor(
+fn confirmed_interrupted_holder(
     successor: DeviceClaim,
     interrupted: DeviceClaim,
-    prior: Option<DeviceClaim>,
     observed: &PrStatus,
-) -> Result<Option<DeviceClaim>> {
-    if interrupted.node == successor.node {
-        return Err(CatalogError::OwnerFenced);
-    }
-    match observed.holder {
-        Some((key, PR_TYPE_EXCLUSIVE_ACCESS)) if observed.keys.as_slice() == [key] => {
-            [Some(interrupted), prior]
-                .into_iter()
-                .flatten()
-                .find(|claim| claim.node != successor.node && claim.reservation().0 == key)
-                .map(Some)
-                .ok_or(CatalogError::OwnerFenced)
-        }
-        None if prior.is_none() && observed.keys.is_empty() => Ok(None),
-        _ => Err(CatalogError::OwnerFenced),
+) -> Result<DeviceClaim> {
+    let key = interrupted.reservation().0;
+    if interrupted.node != successor.node
+        && observed.holder == Some((key, PR_TYPE_EXCLUSIVE_ACCESS))
+        && observed.keys.as_slice() == [key]
+    {
+        Ok(interrupted)
+    } else {
+        Err(CatalogError::OwnerFenced)
     }
 }
 
@@ -114,6 +107,50 @@ fn initial_fence_key(ns: Uuid, serial: &str, device: &str) -> Vec<u8> {
     out
 }
 
+fn ordinary_fence_key(ns: Uuid, serial: &str, device: &str) -> Vec<u8> {
+    let mut out = key(LIBRARY_ONBOARD_KIND);
+    out.extend_from_slice(b"F/");
+    out.extend_from_slice(ns.as_bytes());
+    append_component(&mut out, serial.as_bytes());
+    append_component(&mut out, device.as_bytes());
+    out
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OrdinaryFence {
+    claim: DeviceClaim,
+    issue: Option<Uuid>,
+}
+
+async fn ordinary_fence_at(tr: &Transaction, key: &[u8]) -> Result<Option<OrdinaryFence>> {
+    tr.get(key, false)
+        .await?
+        .map(|raw| {
+            serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("普通设备隔离意图损坏"))
+        })
+        .transpose()
+}
+
+fn track_ordinary_fence(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    device: &str,
+    claim: DeviceClaim,
+    plan: &DeviceFencePlan,
+) {
+    let key = ordinary_fence_key(ns, serial, device);
+    if matches!(plan, DeviceFencePlan::Existing(prior) if prior.is_none_or(|p| p.node != claim.node))
+    {
+        tr.set(
+            &key,
+            &serde_json::to_vec(&OrdinaryFence { claim, issue: None }).unwrap(),
+        );
+    } else {
+        tr.clear(&key);
+    }
+}
+
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct InitialFenceAttempt {
     claim: DeviceClaim,
@@ -155,7 +192,7 @@ pub(crate) enum InitialRegistrationUpdate {
     Reject,
 }
 
-async fn finish_initial_fence(
+async fn finish_device_fence(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
@@ -174,6 +211,7 @@ async fn finish_initial_fence(
         }
         tr.clear(&key);
     }
+    tr.clear(&ordinary_fence_key(ns, serial, device));
     Ok(())
 }
 
@@ -320,14 +358,42 @@ async fn resume_interrupted_fence(
         tr.set(&initial_key, &serde_json::to_vec(&attempts).unwrap());
         return Ok(plan);
     }
+    if let Some(saved) = ordinary_fence_at(tr, &ordinary_fence_key(ns, serial, device)).await? {
+        if saved.claim != interrupted {
+            return Err(CatalogError::OwnerFenced);
+        }
+        if saved.issue.is_some() {
+            // A prior-holder-only read cannot exclude a still pending REGISTER.
+            return confirmed_interrupted_holder(successor, interrupted, observed)
+                .map(|holder| DeviceFencePlan::Existing(Some(holder)));
+        }
+        if let Some(prior) = prior {
+            let key = prior.reservation().0;
+            if observed.holder != Some((key, PR_TYPE_EXCLUSIVE_ACCESS))
+                || observed.keys.as_slice() != [key]
+            {
+                return Err(CatalogError::OwnerFenced);
+            }
+            // The new transaction invalidates the old claim before its first
+            // PR OUT could obtain durable dispatch authorization.
+            if prior.node == successor.node {
+                return admit_quiesced_rekey(tr, ns, serial, device, prior, successor, observed)
+                    .await
+                    .map(|holder| DeviceFencePlan::Existing(Some(holder)));
+            }
+            return Ok(DeviceFencePlan::Existing(Some(prior)));
+        }
+    }
     if interrupted.node == successor.node {
         let prior = prior.ok_or(CatalogError::OwnerFenced)?;
         return admit_quiesced_rekey(tr, ns, serial, device, prior, successor, observed)
             .await
             .map(|holder| DeviceFencePlan::Existing(Some(holder)));
     }
-    if let Ok(holder) = confirmed_fence_predecessor(successor, interrupted, prior, observed) {
-        return Ok(DeviceFencePlan::Existing(holder));
+    // Old Fencing records have no ordinary marker. The original holder alone
+    // cannot prove that the interrupted claim did not dispatch its REGISTER.
+    if let Ok(holder) = confirmed_interrupted_holder(successor, interrupted, observed) {
+        return Ok(DeviceFencePlan::Existing(Some(holder)));
     }
     // A different node can abort a delayed REGISTER's exact owner. This is
     // allowed only for a key in the original stopped nexus's durable proof.
@@ -572,7 +638,7 @@ pub(super) fn store(tr: &Transaction, key: &[u8], record: Record) -> Result<()> 
 
 #[cfg(test)]
 #[test]
-fn interrupted_fence_requires_an_exact_known_registration_from_a_different_node() {
+fn interrupted_fence_requires_exclusive_holder_from_the_interrupted_node() {
     let prior = DeviceClaim { node: 1, round: 10 };
     let interrupted = DeviceClaim { node: 2, round: 20 };
     let successor = DeviceClaim { node: 3, round: 30 };
@@ -581,39 +647,68 @@ fn interrupted_fence_requires_an_exact_known_registration_from_a_different_node(
         keys: vec![claim.reservation().0],
         holder: Some((claim.reservation().0, PR_TYPE_EXCLUSIVE_ACCESS)),
     };
-    for observed in [prior, interrupted] {
-        assert_eq!(
-            confirmed_fence_predecessor(successor, interrupted, Some(prior), &report(observed))
-                .unwrap(),
-            Some(observed)
-        );
-    }
-    let foreign = DeviceClaim { node: 4, round: 12 };
+    assert_eq!(
+        confirmed_interrupted_holder(successor, interrupted, &report(interrupted)).unwrap(),
+        interrupted
+    );
     let mut extra = report(interrupted);
-    extra.keys.push(foreign.reservation().0);
-    for observed in [report(foreign), extra] {
-        assert!(
-            confirmed_fence_predecessor(successor, interrupted, Some(prior), &observed).is_err()
-        );
-    }
-    let same_node = DeviceClaim { node: 2, round: 30 };
-    assert!(
-        confirmed_fence_predecessor(same_node, interrupted, Some(prior), &report(interrupted))
-            .is_err()
-    );
-    assert!(
-        confirmed_fence_predecessor(same_node, interrupted, Some(prior), &report(prior)).is_err()
-    );
+    extra.keys.push(prior.reservation().0);
     let empty = PrStatus {
         generation: 1,
         keys: Vec::new(),
         holder: None,
     };
-    assert_eq!(
-        confirmed_fence_predecessor(successor, interrupted, None, &empty).unwrap(),
-        None
-    );
-    assert!(confirmed_fence_predecessor(successor, interrupted, Some(prior), &empty).is_err());
+    for observed in [report(prior), extra, empty] {
+        assert!(confirmed_interrupted_holder(successor, interrupted, &observed).is_err());
+    }
+    let same_node = DeviceClaim { node: 2, round: 30 };
+    assert!(confirmed_interrupted_holder(same_node, interrupted, &report(interrupted)).is_err());
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；不访问设备"]
+async fn legacy_fencing_without_dispatch_marker_cannot_reuse_only_the_prior_holder() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let ns = Uuid::new_v4();
+    let serial = format!("OLD-FENCE-{ns}");
+    let drive = format!("DRV-{ns}");
+    let route = catalog
+        .onboard_test_library_with_drives(&serial, ns, &[&drive])
+        .await
+        .unwrap();
+    let prior = DeviceClaim { node: 1, round: 10 };
+    let interrupted = DeviceClaim { node: 2, round: 20 };
+    let successor = DeviceClaim { node: 3, round: 30 };
+    let tr = catalog.db.create_trx().unwrap();
+    store(
+        &tr,
+        &owner_key(ns, &serial, &drive),
+        Record {
+            claim: interrupted,
+            phase: Phase::Fencing { prior: Some(prior) },
+            densities: 0,
+            write_densities: 0,
+            write_after_unix_ms: None,
+        },
+    )
+    .unwrap();
+    tr.commit().await.unwrap();
+    let observed = |claim: DeviceClaim| PrStatus {
+        generation: 1,
+        keys: vec![claim.reservation().0],
+        holder: Some((claim.reservation().0, PR_TYPE_EXCLUSIVE_ACCESS)),
+    };
+    assert!(matches!(
+        catalog
+            .begin_drive_read_fence(&serial, route, &drive, successor, &observed(prior))
+            .await,
+        Err(error) if matches!(error.domain(), CatalogError::OwnerFenced)
+    ));
+    assert!(matches!(catalog.begin_drive_read_fence(
+        &serial, route, &drive, successor, &observed(interrupted),
+    ).await.unwrap(), DeviceFencePlan::Existing(Some(holder)) if holder == interrupted));
 }
 
 pub(super) async fn read_namespace(
@@ -721,6 +816,56 @@ pub(in crate::managed_catalog) async fn require_at(
 }
 
 impl ManagedCatalog {
+    pub(crate) async fn update_ordinary_device_fence(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        device: &str,
+        claim: DeviceClaim,
+        issue: Uuid,
+        dispatch: bool,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        let key = ordinary_fence_key(ns, serial, device);
+                        let mut attempt = ordinary_fence_at(&tr, &key)
+                            .await?
+                            .filter(|attempt| attempt.claim == claim)
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        if dispatch {
+                            let fencing = if device == serial {
+                                recall::changer_fencing_at(&tr, ns, serial).await? == Some(claim)
+                            } else {
+                                current(&tr, &owner_key(ns, serial, device))
+                                    .await?
+                                    .is_some_and(|record| {
+                                        record.claim == claim
+                                            && matches!(record.phase, Phase::Fencing { .. })
+                                    })
+                            };
+                            if !fencing {
+                                return Err(CatalogError::OwnerFenced);
+                            }
+                        }
+                        match (dispatch, attempt.issue) {
+                            (true, Some(saved)) if saved == issue => return Ok(()),
+                            (false, None) => return Ok(()),
+                            (true, None) => attempt.issue = Some(issue),
+                            (false, Some(saved)) if saved == issue => attempt.issue = None,
+                            _ => return Err(CatalogError::OwnerFenced),
+                        }
+                        tr.set(&key, &serde_json::to_vec(&attempt).unwrap());
+                        Ok(())
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
     pub(crate) async fn update_initial_registration(
         &self,
         serial: &str,
@@ -800,7 +945,7 @@ impl ManagedCatalog {
                         let Phase::Fencing { prior } = record.phase else {
                             return Err(CatalogError::OwnerFenced);
                         };
-                        finish_initial_fence(&tr, ns, serial, drive, claim).await?;
+                        finish_device_fence(&tr, ns, serial, drive, claim).await?;
                         if prior.is_some_and(|prior| prior.node == claim.node) {
                             // Past this durable point the worker may issue media CDBs.
                             // A later same-node round must not inherit the stop proof.
@@ -945,6 +1090,7 @@ impl ManagedCatalog {
                                 write_after_unix_ms: None,
                             },
                         )?;
+                        track_ordinary_fence(&tr, ns, serial, drive, claim, &plan);
                         Ok(plan)
                     }
                     .await,

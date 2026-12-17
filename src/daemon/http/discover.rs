@@ -18,8 +18,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::daemon::discovery::{
     ChangerPathBinding, DiscoveredChanger, DiscoveredDrive, DiscoveryFilter, DrivePathBinding,
-    NodeDeviceDiscovery, NodeDiscoveryReport, PrObservation,
-    evaluate_changer_port_counts_with_errors, evaluate_drive_path_binding,
+    DynamicDeviceSpec, NodeDeviceDiscovery, NodeDiscoveryReport, PrObservation,
+    UnresolvedDevicePath, evaluate_changer_port_counts_with_errors, evaluate_drive_path_binding,
 };
 
 use super::plain_json;
@@ -86,8 +86,19 @@ pub struct CandidateNodeVisibility {
     /// 本节点存在多路径歧义、无法唯一绑定的驱动器序列号及路径数量。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ambiguous_drives: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_devices: Vec<UnresolvedDevicePath>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dvcid_error: Option<String>,
+}
+
+impl CandidateNodeVisibility {
+    pub(super) fn unresolved_path(&self, spec: &DynamicDeviceSpec) -> Option<&str> {
+        self.unresolved_devices
+            .iter()
+            .find(|path| path.may_match(spec))
+            .map(|path| path.device_path.as_str())
+    }
 }
 
 /// 候选物理带库中单台设备（机械手或驱动器）的跨节点汇总 PR 占用状态。
@@ -749,7 +760,7 @@ pub fn aggregate_cluster_discovery(
         let changer_target_ports: Vec<String> = fc_ports.into_iter().collect();
 
         let mut nodes = Vec::new();
-        for (node_id, endpoint, _) in &node_reports {
+        for (node_id, endpoint, report) in &node_reports {
             let ch_opt = changer_by_node.get(node_id).copied();
             let mut visible_drives = Vec::new();
             let mut missing_drives = Vec::new();
@@ -759,7 +770,14 @@ pub fn aggregate_cluster_discovery(
                 if let Some(dr) = drives_by_serial.get(ds).and_then(|m| m.get(node_id)) {
                     visible_drives.push(ds.clone());
                     match evaluate_drive_path_binding(dr.paths.len()) {
-                        DrivePathBinding::Unique(_) => bindable_drives.push(ds.clone()),
+                        DrivePathBinding::Unique(_)
+                            if !report.unresolved_devices.iter().any(|path| {
+                                path.may_match(&DynamicDeviceSpec::drive(ds.clone()))
+                            }) =>
+                        {
+                            bindable_drives.push(ds.clone())
+                        }
+                        DrivePathBinding::Unique(_) => {}
                         DrivePathBinding::Ambiguous { path_count } => {
                             ambiguous_drives.insert(ds.clone(), path_count);
                         }
@@ -842,6 +860,7 @@ pub fn aggregate_cluster_discovery(
                 missing_drives,
                 bindable_drives,
                 ambiguous_drives,
+                unresolved_devices: report.unresolved_devices.clone(),
                 dvcid_error,
             });
         }
@@ -952,20 +971,35 @@ pub fn aggregate_cluster_discovery(
         } else {
             None
         };
+        let scope =
+            DynamicDeviceSpec::changer(changer_serial.clone(), default_port.map(str::to_owned));
+        let changer_has_unresolved_path = nodes
+            .iter()
+            .any(|n| n.changer_visible && n.unresolved_path(&scope).is_some());
         let any_node_port_error = nodes
             .iter()
             .any(|n| n.changer_visible && n.fc_port_error_paths > 0);
         let any_node_uniquely_binds_changer = nodes.iter().filter(|n| n.changer_visible).any(|n| {
-            matches!(
-                evaluate_changer_port_counts_with_errors(
-                    n.changer_paths.len(),
-                    &n.fc_port_path_counts,
-                    n.fc_port_error_paths,
-                    default_port,
-                ),
-                ChangerPathBinding::Unique(_)
-            )
+            n.unresolved_path(&scope).is_none()
+                && matches!(
+                    evaluate_changer_port_counts_with_errors(
+                        n.changer_paths.len(),
+                        &n.fc_port_path_counts,
+                        n.fc_port_error_paths,
+                        default_port,
+                    ),
+                    ChangerPathBinding::Unique(_)
+                )
         });
+        if changer_has_unresolved_path && !any_node_uniquely_binds_changer {
+            blocking_reasons.push(BlockingReason {
+                code: "changer_identity_unresolved".into(),
+                message: format!(
+                    "机械手 {changer_serial} 存在身份未确认的可能路径，且无在线节点可唯一绑定"
+                ),
+                device_serial: Some(changer_serial.clone()),
+            });
+        }
         if any_node_port_error && !any_node_uniquely_binds_changer {
             blocking_reasons.push(BlockingReason {
                 code: "changer_fc_port_error".into(),
@@ -989,14 +1023,22 @@ pub fn aggregate_cluster_discovery(
                     message: format!("驱动器 {ds} 在全集群在线节点均不可见"),
                     device_serial: Some(ds.clone()),
                 });
-            } else if !drives_by_serial.get(ds).is_some_and(|m| {
-                m.values().any(|dr| {
-                    matches!(
-                        evaluate_drive_path_binding(dr.paths.len()),
-                        DrivePathBinding::Unique(_)
-                    )
-                })
-            }) {
+            } else if !nodes.iter().any(|n| n.bindable_drives.contains(ds)) {
+                let scope = DynamicDeviceSpec::drive(ds.clone());
+                if let Some(path) = nodes
+                    .iter()
+                    .filter(|n| n.visible_drives.contains(ds))
+                    .find_map(|n| n.unresolved_path(&scope))
+                {
+                    blocking_reasons.push(BlockingReason {
+                        code: "drive_identity_unresolved".into(),
+                        message: format!(
+                            "驱动器 {ds} 存在身份未确认的可能路径 {path}，且无在线节点可唯一绑定"
+                        ),
+                        device_serial: Some(ds.clone()),
+                    });
+                    continue;
+                }
                 blocking_reasons.push(BlockingReason {
                     code: "drive_path_ambiguous".into(),
                     message: format!(
@@ -1233,6 +1275,7 @@ mod tests {
                 drive("DR-9", "/dev/sg10", clear_pr()),
             ],
             skipped_managed_serials: Vec::new(),
+            unresolved_devices: Vec::new(),
             warnings: Vec::new(),
         };
         let n2 = NodeDiscoveryReport {
@@ -1247,6 +1290,7 @@ mod tests {
                 drive("DR-2", "/dev/sg6", clear_pr()),
             ],
             skipped_managed_serials: Vec::new(),
+            unresolved_devices: Vec::new(),
             warnings: Vec::new(),
         };
 
@@ -1290,12 +1334,14 @@ mod tests {
             )],
             drives: vec![drive("DR-A", "/dev/sg2", clear_pr())],
             skipped_managed_serials: Vec::new(),
+            unresolved_devices: Vec::new(),
             warnings: Vec::new(),
         };
         let n2 = NodeDiscoveryReport {
             changers: Vec::new(),
             drives: vec![drive("DR-B", "/dev/sg5", clear_pr())],
             skipped_managed_serials: Vec::new(),
+            unresolved_devices: Vec::new(),
             warnings: Vec::new(),
         };
 
@@ -1303,6 +1349,7 @@ mod tests {
             changers: Vec::new(),
             drives: Vec::new(),
             skipped_managed_serials: Vec::new(),
+            unresolved_devices: Vec::new(),
             warnings: Vec::new(),
         };
 
@@ -1345,6 +1392,7 @@ mod tests {
                 occupied_pr("0x0000123456789abc"),
             )],
             skipped_managed_serials: Vec::new(),
+            unresolved_devices: Vec::new(),
             warnings: Vec::new(),
         };
 
@@ -1397,6 +1445,7 @@ mod tests {
                 drive("DR-B", "/dev/sg3", clear_pr()),
             ],
             skipped_managed_serials: Vec::new(),
+            unresolved_devices: Vec::new(),
             warnings: Vec::new(),
         };
         let n2 = NodeDiscoveryReport {
@@ -1411,6 +1460,7 @@ mod tests {
                 drive("DR-C", "/dev/sg6", clear_pr()),
             ],
             skipped_managed_serials: Vec::new(),
+            unresolved_devices: Vec::new(),
             warnings: Vec::new(),
         };
         let res = aggregate_cluster_discovery(
@@ -1438,6 +1488,7 @@ mod tests {
             )],
             drives: vec![drive("DR-DUP", "/dev/sg2", clear_pr())],
             skipped_managed_serials: Vec::new(),
+            unresolved_devices: Vec::new(),
             warnings: Vec::new(),
         };
         let dup_res =
@@ -1462,6 +1513,7 @@ mod tests {
             )],
             drives: vec![drive("DR-1", "/dev/sg2", clear_pr())],
             skipped_managed_serials: Vec::new(),
+            unresolved_devices: Vec::new(),
             warnings: Vec::new(),
         };
         let res = aggregate_cluster_discovery(vec![(1, None, n1)], Vec::new(), &BTreeSet::new());

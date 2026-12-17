@@ -3966,6 +3966,7 @@ async fn concurrent_other_operation_wins_while_preflight_is_running() {
                 changers: vec![],
                 drives: vec![],
                 skipped_managed_serials: vec![],
+                unresolved_devices: Vec::new(),
                 warnings: vec![],
             })
         }
@@ -4488,4 +4489,126 @@ async fn preflight_rejects_wrong_dvcid_suffix_and_unpersistable_inventory() {
         );
         cluster.shutdown();
     }
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn unidentified_tape_path_blocks_unique_binding_until_another_node_can_bind() {
+    use tape_rs::daemon::discovery::DynamicDeviceSpec;
+    use tape_rs::scsi::{
+        cdb::opcode, device::ScsiResult, sim::SimTransport, transport::ScsiTransport,
+    };
+
+    struct ShortVpd(SimTransport);
+    impl ScsiTransport for ShortVpd {
+        fn identity(&self) -> &str {
+            self.0.identity()
+        }
+
+        fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> tape_rs::error::Result<ScsiResult> {
+            self.0.execute_no_data(cdb, timeout)
+        }
+
+        fn execute_read(
+            &self,
+            cdb: &[u8],
+            out: &mut [u8],
+            timeout: u32,
+        ) -> tape_rs::error::Result<ScsiResult> {
+            let mut reply = self.0.execute_read(cdb, out, timeout)?;
+            if cdb[0] == opcode::INQUIRY && cdb[1] & 1 != 0 && cdb[2] == 0x80 {
+                reply.transferred = 2;
+            }
+            Ok(reply)
+        }
+
+        fn execute_write(
+            &self,
+            cdb: &[u8],
+            data: &[u8],
+            timeout: u32,
+        ) -> tape_rs::error::Result<ScsiResult> {
+            self.0.execute_write(cdb, data, timeout)
+        }
+    }
+
+    boot_fdb();
+    let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
+    let suffix = Uuid::new_v4().simple().to_string();
+    let serial = format!("UNRESOLVED-{suffix}");
+    let drive = format!("DRV-{suffix}");
+    let devices = SimLibrary::with_serials(serial.clone(), vec![drive.clone()], 4, 1);
+    devices.enable_changer_pr();
+    let topology = SimTopology::new();
+    let port = "0x500507630f001111";
+    topology.attach_changer(1, "/dev/sg10", &devices, 1, Some(port));
+    topology.attach_drive(1, "/dev/sg11", &devices, 0, 1, None);
+    topology.attach_custom(1, "/dev/sg12", None, None, {
+        let devices = devices.clone();
+        move || Ok(Box::new(ShortVpd(devices.drive_as(0, 1))))
+    });
+    let scope = DynamicDeviceSpec::drive(&drive);
+    assert!(
+        topology
+            .provider_factory_for(1)
+            .open_scoped(&scope)
+            .is_err()
+    );
+    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology.clone()).await;
+    let addr = cluster.follower_addr();
+    let (status, response) =
+        http_request(addr, "GET", "/admin/libraries/discover", &[], None).await;
+    assert_eq!(status, 200, "{response}");
+    let candidate = response["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["changer_serial"] == serial)
+        .unwrap();
+    assert_eq!(candidate["eligible"], false, "{candidate}");
+    assert!(
+        candidate["blocking_reasons"]
+            .to_string()
+            .contains("drive_identity_unresolved")
+    );
+    let operation = Uuid::new_v4();
+    let path = format!("/admin/libraries/onboard/{operation}");
+    let body = json!({
+        "version": 1, "changer_serial": serial, "namespace": Uuid::new_v4(),
+        "changer_target_port": port,
+    });
+    let (status, response) = http_request(addr, "PUT", &path, &[], Some(&body)).await;
+    assert_eq!(status, 412, "{response}");
+    assert!(
+        response.to_string().contains("drive_identity_unresolved"),
+        "{response}"
+    );
+    assert!(
+        catalog
+            .get_library_onboard(operation)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        catalog
+            .get_managed_library(&serial)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        topology
+            .command_log()
+            .iter()
+            .all(|(_, _, op)| *op != opcode::PERSISTENT_RESERVE_OUT)
+    );
+
+    topology.attach_drive(2, "/dev/sg11", &devices, 0, 2, None);
+    assert!(topology.provider_factory_for(2).open_scoped(&scope).is_ok());
+    let (status, response) = http_request(addr, "PUT", &path, &[], Some(&body)).await;
+    assert_eq!(status, 202, "{response}");
+    wait_onboard_phase_online(addr, operation, true).await;
+    cluster.shutdown();
 }

@@ -117,6 +117,7 @@ async fn run_queries(cluster: &str) {
             serial.clone(),
             route,
         )])),
+        discover_replica_member_routes: false,
         owner: None,
         upload_budget: None,
         notify_streams: Arc::new(Semaphore::new(1)),
@@ -492,6 +493,7 @@ async fn run_queries(cluster: &str) {
             String::new(),
         ),
         upload_budget: None,
+        discover_replica_member_routes: false,
         owner: Some(DeviceRuntime {
             peers: HashMap::from([
                 (1, "a:7411".into()),
@@ -628,6 +630,7 @@ async fn run_queries(cluster: &str) {
             serial.clone(),
             route,
         )])),
+        discover_replica_member_routes: false,
         owner: None,
         upload_budget: None,
         notify_streams: Arc::new(Semaphore::new(1)),

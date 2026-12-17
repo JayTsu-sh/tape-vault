@@ -295,10 +295,30 @@ fn derive_dvcid_for_paths(
 }
 
 fn node_uniquely_binds_drive(node: &CandidateNodeVisibility, drive_serial: &str) -> bool {
+    if node
+        .unresolved_path(&DynamicDeviceSpec::drive(drive_serial))
+        .is_some()
+    {
+        return false;
+    }
     if !node.bindable_drives.is_empty() || !node.ambiguous_drives.is_empty() {
         node.bindable_drives.iter().any(|d| d == drive_serial)
     } else {
         node.visible_drives.iter().any(|d| d == drive_serial)
+    }
+}
+
+fn changer_identity_unresolved(serial: &str, path: &str) -> PreflightFailure {
+    let detail = format!("机械手 {serial} 存在身份未确认的可能路径 {path}，且无在线节点可唯一绑定");
+    PreflightFailure {
+        status: StatusCode::PRECONDITION_FAILED,
+        error: "preflight_failed",
+        blocking_reasons: vec![BlockingReason {
+            code: "changer_identity_unresolved".into(),
+            message: detail.clone(),
+            device_serial: Some(serial.to_owned()),
+        }],
+        detail,
     }
 }
 
@@ -355,8 +375,10 @@ pub fn validate_preflight(
                     | "dvcid_duplicate_serial"
                     | "no_drives_found"
                     | "changer_fc_port_error"
+                    | "changer_identity_unresolved"
                     | "drive_not_visible"
                     | "drive_path_ambiguous"
+                    | "drive_identity_unresolved"
                     | "drive_loaded"
                     | "pr_occupied"
                     | "pr_unsupported"
@@ -423,7 +445,13 @@ pub fn validate_preflight(
             let mut any_unique = false;
             let mut max_ambiguous_paths = 0usize;
             let mut any_port_error = false;
+            let scope = DynamicDeviceSpec::changer(changer_serial, Some(port.to_owned()));
+            let mut unresolved_path = None;
             for n in candidate.nodes.iter().filter(|n| n.changer_visible) {
+                if let Some(path) = n.unresolved_path(&scope) {
+                    unresolved_path.get_or_insert(path);
+                    continue;
+                }
                 match evaluate_changer_port_counts_with_errors(
                     n.changer_paths.len(),
                     &n.fc_port_path_counts,
@@ -444,6 +472,9 @@ pub fn validate_preflight(
                 }
             }
             if !any_unique {
+                if let Some(path) = unresolved_path {
+                    return Err(changer_identity_unresolved(changer_serial, path));
+                }
                 if max_ambiguous_paths > 1 {
                     return Err(PreflightFailure {
                         status: StatusCode::PRECONDITION_FAILED,
@@ -533,7 +564,13 @@ pub fn validate_preflight(
             };
             let mut any_unique = false;
             let mut any_port_error = false;
+            let scope = DynamicDeviceSpec::changer(changer_serial, effective.clone());
+            let mut unresolved_path = None;
             for n in candidate.nodes.iter().filter(|n| n.changer_visible) {
+                if let Some(path) = n.unresolved_path(&scope) {
+                    unresolved_path.get_or_insert(path);
+                    continue;
+                }
                 match evaluate_changer_port_counts_with_errors(
                     n.changer_paths.len(),
                     &n.fc_port_path_counts,
@@ -551,6 +588,9 @@ pub fn validate_preflight(
                 }
             }
             if !any_unique {
+                if let Some(path) = unresolved_path {
+                    return Err(changer_identity_unresolved(changer_serial, path));
+                }
                 if any_port_error {
                     return Err(PreflightFailure {
                         status: StatusCode::PRECONDITION_FAILED,
@@ -618,6 +658,22 @@ pub fn validate_preflight(
             .iter()
             .any(|n| node_uniquely_binds_drive(n, ds));
         if !any_bindable {
+            let scope = DynamicDeviceSpec::drive(ds.clone());
+            if let Some(path) = candidate
+                .nodes
+                .iter()
+                .filter(|n| n.visible_drives.contains(ds))
+                .find_map(|n| n.unresolved_path(&scope))
+            {
+                drive_bind_blockers.push(BlockingReason {
+                    code: "drive_identity_unresolved".into(),
+                    message: format!(
+                        "驱动器 {ds} 存在身份未确认的可能路径 {path}，且无在线节点可唯一绑定"
+                    ),
+                    device_serial: Some(ds.clone()),
+                });
+                continue;
+            }
             let max_ambiguous = candidate
                 .nodes
                 .iter()
@@ -2472,6 +2528,7 @@ mod tests {
                 missing_drives: Vec::new(),
                 bindable_drives: vec!["DRV-01".into(), "DRV-02".into()],
                 ambiguous_drives: std::collections::BTreeMap::new(),
+                unresolved_devices: Vec::new(),
                 dvcid_error: None,
             }],
             pr_status: vec![
@@ -2751,6 +2808,7 @@ mod tests {
                 pr: ok_pr.clone(),
             }],
             skipped_managed_serials: Vec::new(),
+            unresolved_devices: Vec::new(),
             warnings: Vec::new(),
         };
         let disc = aggregate_cluster_discovery(
@@ -2804,6 +2862,7 @@ mod tests {
                 pr: ok_pr,
             }],
             skipped_managed_serials: Vec::new(),
+            unresolved_devices: Vec::new(),
             warnings: Vec::new(),
         };
         let disc = aggregate_cluster_discovery(
@@ -2892,6 +2951,7 @@ mod tests {
                 pr: ok_pr,
             }],
             skipped_managed_serials: Vec::new(),
+            unresolved_devices: Vec::new(),
             warnings: Vec::new(),
         };
 

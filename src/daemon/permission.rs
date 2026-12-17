@@ -209,22 +209,36 @@ impl ScsiTransport for GuardedTransport {
     }
 
     fn execute_write(&self, cdb: &[u8], buf: &[u8], timeout_ms: u32) -> Result<ScsiResult> {
-        self.check(cdb)?;
+        self.execute_write_with_dispatch(cdb, buf, timeout_ms)
+            .into_result()
+    }
+
+    fn execute_write_with_dispatch(
+        &self,
+        cdb: &[u8],
+        buf: &[u8],
+        timeout_ms: u32,
+    ) -> crate::scsi::transport::ScsiWriteDispatch {
+        use crate::scsi::transport::ScsiWriteDispatch::{Dispatched, NotDispatched};
+        if let Err(error) = self.check(cdb) {
+            return NotDispatched(error);
+        }
         if cdb.first() == Some(&0x5f)
             && matches!(cdb.get(1).map(|v| v & 0x1f), Some(0x00 | 0x06))
             && !self.permission.allows(self.round, Phase::Fencing)
             && buf.get(8..16) != Some(&[0u8; 8][..])
         {
-            return Err(TapeError::OwnershipLost {
+            return NotDispatched(TapeError::OwnershipLost {
                 device: self.identity().into(),
                 detail: "持有期间禁止重新注册 PR".into(),
             });
         }
         let result = self.inner.execute_write(cdb, buf, timeout_ms);
         self.check_completion(&result);
-        let result = result?;
-        self.check(cdb)?;
-        Ok(result)
+        Dispatched(result.and_then(|result| {
+            self.check(cdb)?;
+            Ok(result)
+        }))
     }
 
     fn medium_change_token(&self) -> Option<[u8; 32]> {

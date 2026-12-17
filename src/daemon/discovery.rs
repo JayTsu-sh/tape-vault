@@ -168,6 +168,45 @@ pub struct NodeDiscoveryReport {
     pub drives: Vec<DiscoveredDrive>,
     pub skipped_managed_serials: Vec<String>,
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_devices: Vec<UnresolvedDevicePath>,
+}
+
+/// A visible path whose serial could not be established during discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnresolvedDevicePath {
+    pub device_path: String,
+    pub peripheral_type: Option<u8>,
+    pub fc_target_port: std::result::Result<Option<String>, String>,
+}
+
+impl UnresolvedDevicePath {
+    pub(crate) fn may_match(&self, spec: &DynamicDeviceSpec) -> bool {
+        unresolved_path_may_match(
+            self.peripheral_type,
+            self.fc_target_port.as_ref().ok(),
+            spec,
+        )
+    }
+}
+
+fn unresolved_path_may_match(
+    peripheral_type: Option<u8>,
+    fc_target_port: Option<&Option<String>>,
+    spec: &DynamicDeviceSpec,
+) -> bool {
+    // Drives are scoped by serial. HCTL and WWPN cannot exclude a drive alias.
+    let can_be_drive = matches!(peripheral_type, None | Some(PERIPHERAL_TYPE_TAPE));
+    if can_be_drive && !spec.drive_serials.is_empty() {
+        return true;
+    }
+    let can_be_changer = matches!(peripheral_type, None | Some(PERIPHERAL_TYPE_CHANGER));
+    can_be_changer
+        && spec.changer_serial.is_some()
+        && match (&spec.changer_target_port, fc_target_port) {
+            (Some(expected), Some(actual)) => actual.as_ref() == Some(expected),
+            _ => true,
+        }
 }
 
 /// 节点发现过滤器：排除本集群已纳管的设备序列号。
@@ -432,13 +471,19 @@ fn open_targets(
             target.open,
             target.cached_serial.as_deref(),
             target.sg_identity.as_ref(),
+            || {},
         ) {
             Ok(Some(probed)) => probed,
             Ok(None) => continue,
             Err(error) if target.cached_serial.is_some() || target.sg_identity.is_some() => {
                 return Err(error);
             }
-            Err(_) => continue,
+            Err(error) => {
+                if unresolved_path_may_match(None, target.fc_target_port.as_ref().ok(), spec) {
+                    return Err(error);
+                }
+                continue;
+            }
         };
         let kind = match inq.peripheral_type {
             PERIPHERAL_TYPE_CHANGER => DeviceKind::Changer,
@@ -590,18 +635,7 @@ impl SgPathIdentity {
     }
 
     fn may_match(&self, spec: &DynamicDeviceSpec) -> bool {
-        // 驱动器只按序列号绑定。不同的 HCTL 或 FC 端口仍可能通向同一驱动器。
-        let can_be_drive = matches!(self.peripheral_type, None | Some(PERIPHERAL_TYPE_TAPE));
-        let can_be_changer = matches!(self.peripheral_type, None | Some(PERIPHERAL_TYPE_CHANGER));
-        if can_be_drive && !spec.drive_serials.is_empty() {
-            return true;
-        }
-        can_be_changer
-            && spec.changer_serial.is_some()
-            && match (&spec.changer_target_port, &self.wwpn) {
-                (Some(expected), Ok(actual)) => actual.as_ref() == Some(expected),
-                _ => true,
-            }
+        unresolved_path_may_match(self.peripheral_type, self.wwpn.as_ref().ok(), spec)
     }
 
     fn may_be_tape_device(&self) -> bool {
@@ -1391,6 +1425,7 @@ fn probe_target_identity(
     open: ProbeOpen,
     cached: Option<&str>,
     sg_identity: Option<&SgPathIdentity>,
+    on_cache_conflict: impl FnOnce(),
 ) -> Result<Option<ProbedIdentity>> {
     let dev =
         open().map_err(|error| TapeError::NotReady(format!("打开设备 {path} 失败：{error}")))?;
@@ -1422,6 +1457,7 @@ fn probe_target_identity(
     if let Some(cached) = cached
         && cached != serial
     {
+        on_cache_conflict();
         if let Some(identity) = sg_identity {
             remember_sg_serial(PathBuf::from(path), identity.clone(), None);
         }
@@ -1685,10 +1721,23 @@ fn discover_targets(
     let mut changers: BTreeMap<String, ChangerAccum> = BTreeMap::new();
     let mut drives: BTreeMap<String, DriveAccum> = BTreeMap::new();
     let mut unresolved_paths = BTreeMap::<String, Vec<DiscoveredDevicePath>>::new();
+    let mut unresolved_devices = Vec::new();
     let mut skipped = BTreeSet::new();
     let mut warnings = Vec::new();
 
     for target in targets {
+        let unresolved_device = || UnresolvedDevicePath {
+            device_path: target.device_path.clone(),
+            peripheral_type: target
+                .sg_identity
+                .as_ref()
+                .and_then(|id| id.peripheral_type),
+            fc_target_port: target
+                .fc_target_port
+                .as_ref()
+                .map(Clone::clone)
+                .map_err(ToString::to_string),
+        };
         let cached_guard = if let Some(serial) = target.cached_serial.as_deref() {
             if filter.managed_serials.contains(serial) {
                 skipped.insert(serial.to_owned());
@@ -1706,16 +1755,31 @@ fn discover_targets(
             None
         };
 
+        let mut cache_conflict = false;
         let (dev, inq, serial) = match probe_target_identity(
             &target.device_path,
             target.open,
             target.cached_serial.as_deref(),
             target.sg_identity.as_ref(),
+            || cache_conflict = true,
         ) {
             Ok(Some(probed)) => probed,
-            Ok(None) => continue,
+            Ok(None) => {
+                if target
+                    .sg_identity
+                    .as_ref()
+                    .is_some_and(|id| id.peripheral_type.is_none())
+                {
+                    // The scoped census cannot use an unrecorded live type to exclude this path.
+                    unresolved_devices.push(unresolved_device());
+                }
+                continue;
+            }
             Err(error) => {
                 let message = error.to_string();
+                if cache_conflict || target.cached_serial.is_none() {
+                    unresolved_devices.push(unresolved_device());
+                }
                 if let Some(serial) = target.cached_serial {
                     unresolved_paths
                         .entry(serial)
@@ -1888,6 +1952,7 @@ fn discover_targets(
         drives,
         skipped_managed_serials: skipped.into_iter().collect(),
         warnings,
+        unresolved_devices,
     }
 }
 
