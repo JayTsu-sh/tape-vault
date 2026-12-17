@@ -47,6 +47,7 @@ fn multi_node_full_discovery_excludes_managed_library_and_stays_readonly() {
     let managed_lib = SimLibrary::with_serials("CH-MGD", vec!["DR-M1".into()], 4, 1);
     let candidate_lib =
         SimLibrary::with_serials("CH-NEW", vec!["DR-N1".into(), "DR-N2".into()], 4, 1);
+    candidate_lib.enable_changer_pr();
 
     let topo = SimTopology::new();
     for (node_id, initiator) in [(1u64, 1u32), (2u64, 2u32)] {
@@ -116,6 +117,7 @@ fn multi_node_full_discovery_excludes_managed_library_and_stays_readonly() {
 #[test]
 fn partial_visibility_across_nodes_aggregates_matrix_and_remains_eligible() {
     let lib = SimLibrary::with_serials("CH-PART", vec!["DR-P1".into(), "DR-P2".into()], 4, 1);
+    lib.enable_changer_pr();
     let topo = SimTopology::new();
     topo.attach_changer(1, "/dev/sg1", &lib, 1, Some("0x500507630f002222"));
     topo.attach_drive(1, "/dev/sg2", &lib, 0, 1, None);
@@ -160,6 +162,7 @@ fn partial_visibility_across_nodes_aggregates_matrix_and_remains_eligible() {
 #[test]
 fn degrades_to_200_with_node_errors_when_peer_is_down_or_times_out() {
     let lib = SimLibrary::with_serials("CH-DEG", vec!["DR-D1".into()], 2, 1);
+    lib.enable_changer_pr();
     let topo = SimTopology::new();
     topo.attach_changer(1, "/dev/sg1", &lib, 1, None);
     topo.attach_drive(1, "/dev/sg2", &lib, 0, 1, None);
@@ -212,6 +215,7 @@ fn degrades_to_200_with_node_errors_when_peer_is_down_or_times_out() {
 #[test]
 fn detects_external_pr_occupancy_and_fc_multipath_ambiguity_over_http() {
     let lib = SimLibrary::with_serials("CH-PR", vec!["DR-PR1".into()], 2, 1);
+    lib.enable_changer_pr();
     // 外部应用（initiator 99）在驱动器上持有 PR 预留
     let ext_drive = lib.drive_as(0, 99);
     let ext_key = ReservationKey::new(9, 1);

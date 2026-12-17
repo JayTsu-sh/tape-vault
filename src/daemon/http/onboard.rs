@@ -21,7 +21,9 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::daemon::changer;
-use crate::daemon::discovery::{DeviceProviderFactory, DynamicDeviceSpec};
+use crate::daemon::discovery::{
+    ChangerPathBinding, DeviceProviderFactory, DynamicDeviceSpec, evaluate_changer_port_counts,
+};
 use crate::daemon::drive;
 use crate::daemon::executor::DeviceCatalog;
 use crate::daemon::file_service::{BatchPolicy, FileService};
@@ -102,9 +104,12 @@ pub struct OnboardConfig {
 impl OnboardConfig {
     pub fn new(
         catalog: Arc<ManagedCatalog>,
-        discover: DiscoverConfig,
+        mut discover: DiscoverConfig,
         node_tx: Sender<NodeInput>,
     ) -> Self {
+        if discover.authoritative_managed_serials.is_none() {
+            discover = discover.with_catalog(Arc::clone(&catalog));
+        }
         Self {
             catalog,
             discover,
@@ -228,6 +233,15 @@ pub fn validate_preflight(
                 message: format!("设备 {} 存在外部持久预留（PR）占用", pr.serial),
                 device_serial: Some(pr.serial.clone()),
             });
+        } else if pr.pr_unsupported {
+            pr_blockers.push(BlockingReason {
+                code: "pr_unsupported".into(),
+                message: format!(
+                    "设备 {} 不支持 PERSISTENT RESERVE IN，无法确认其 PR 状态",
+                    pr.serial
+                ),
+                device_serial: Some(pr.serial.clone()),
+            });
         } else if let Some(err) = &pr.error {
             pr_blockers.push(BlockingReason {
                 code: "pr_probe_error".into(),
@@ -282,11 +296,41 @@ pub fn validate_preflight(
                     }],
                 });
             }
-            let visible_on_port = candidate
-                .nodes
-                .iter()
-                .any(|n| n.changer_visible && n.changer_target_ports.iter().any(|p| p == port));
-            if !visible_on_port {
+            let mut any_unique = false;
+            let mut max_ambiguous_paths = 0usize;
+            for n in candidate.nodes.iter().filter(|n| n.changer_visible) {
+                match evaluate_changer_port_counts(
+                    n.changer_paths.len(),
+                    &n.fc_port_path_counts,
+                    Some(port),
+                ) {
+                    ChangerPathBinding::Unique(_) => {
+                        any_unique = true;
+                        break;
+                    }
+                    ChangerPathBinding::Ambiguous { path_count, .. } => {
+                        max_ambiguous_paths = max_ambiguous_paths.max(path_count);
+                    }
+                    ChangerPathBinding::NotFound | ChangerPathBinding::FcPortRequired => {}
+                }
+            }
+            if !any_unique {
+                if max_ambiguous_paths > 1 {
+                    return Err(PreflightFailure {
+                        status: StatusCode::PRECONDITION_FAILED,
+                        error: "preflight_failed",
+                        detail: format!(
+                            "机械手 {changer_serial} 在目标 FC 端口 {port} 下没有任何在线节点可唯一绑定（至少存在 {max_ambiguous_paths} 条重复路径）"
+                        ),
+                        blocking_reasons: vec![BlockingReason {
+                            code: "changer_target_port_ambiguous".into(),
+                            message: format!(
+                                "机械手 {changer_serial} 在目标 FC 端口 {port} 下存在多条路径（{max_ambiguous_paths} 条），无法确认唯一预留域"
+                            ),
+                            device_serial: Some(changer_serial.to_owned()),
+                        }],
+                    });
+                }
                 return Err(PreflightFailure {
                     status: StatusCode::PRECONDITION_FAILED,
                     error: "preflight_failed",
@@ -319,11 +363,40 @@ pub fn validate_preflight(
                     }],
                 });
             }
-            if candidate.changer_target_ports.len() == 1 {
+            let effective = if candidate.changer_target_ports.len() == 1 {
                 Some(candidate.changer_target_ports[0].clone())
             } else {
                 None
+            };
+            let any_unique = candidate
+                .nodes
+                .iter()
+                .filter(|n| n.changer_visible)
+                .any(|n| {
+                    matches!(
+                        evaluate_changer_port_counts(
+                            n.changer_paths.len(),
+                            &n.fc_port_path_counts,
+                            effective.as_deref(),
+                        ),
+                        ChangerPathBinding::Unique(_)
+                    )
+                });
+            if !any_unique {
+                return Err(PreflightFailure {
+                    status: StatusCode::PRECONDITION_FAILED,
+                    error: "preflight_failed",
+                    detail: format!("机械手 {changer_serial} 没有任何在线节点可唯一绑定控制路径"),
+                    blocking_reasons: vec![BlockingReason {
+                        code: "changer_multipath_ambiguous".into(),
+                        message: format!(
+                            "机械手 {changer_serial} 没有任何在线节点可唯一绑定控制路径"
+                        ),
+                        device_serial: Some(changer_serial.to_owned()),
+                    }],
+                });
             }
+            effective
         }
     };
 
@@ -1080,6 +1153,7 @@ mod tests {
                 changer_visible: true,
                 changer_paths: vec!["/dev/sg1".into()],
                 changer_target_ports: Vec::new(),
+                fc_port_path_counts: std::collections::BTreeMap::new(),
                 multipath_ambiguous: false,
                 visible_drives: vec!["DRV-01".into(), "DRV-02".into()],
                 missing_drives: Vec::new(),
@@ -1161,7 +1235,14 @@ mod tests {
         let mut cand = base_candidate();
         cand.eligible = false;
         cand.changer_target_ports = vec!["0x500507630f001111".into(), "0x500507630f002222".into()];
+        cand.nodes[0].changer_paths = vec!["/dev/sg1".into(), "/dev/sg2".into()];
         cand.nodes[0].changer_target_ports = cand.changer_target_ports.clone();
+        cand.nodes[0]
+            .fc_port_path_counts
+            .insert("0x500507630f001111".into(), 1);
+        cand.nodes[0]
+            .fc_port_path_counts
+            .insert("0x500507630f002222".into(), 1);
         cand.nodes[0].multipath_ambiguous = true;
         cand.blocking_reasons.push(BlockingReason {
             code: "changer_multipath_ambiguous".into(),
@@ -1196,10 +1277,73 @@ mod tests {
         let mut cand = base_candidate();
         cand.changer_target_ports = vec!["0x500507630f001111".into()];
         cand.nodes[0].changer_target_ports = cand.changer_target_ports.clone();
+        cand.nodes[0]
+            .fc_port_path_counts
+            .insert("0x500507630f001111".into(), 1);
         let valid = validate_preflight(&wrap(cand), "CH-01", None).unwrap();
         assert_eq!(
             valid.changer_target_port.as_deref(),
             Some("0x500507630f001111")
+        );
+    }
+
+    #[test]
+    fn preflight_rejects_pr_unsupported_with_412() {
+        let mut cand = base_candidate();
+        cand.pr_status[0].pr_unsupported = true;
+        cand.pr_status[0].generation = None;
+        let err = validate_preflight(&wrap(cand), "CH-01", None).unwrap_err();
+        assert_eq!(err.status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(err.blocking_reasons[0].code, "pr_unsupported");
+    }
+
+    #[test]
+    fn preflight_rejects_dvcid_mismatch_and_duplicate_with_412() {
+        let mut cand = base_candidate();
+        cand.eligible = false;
+        cand.blocking_reasons.push(BlockingReason {
+            code: "dvcid_mismatch".into(),
+            message: "节点 1 与节点 2 DVCID 不一致".into(),
+            device_serial: Some("CH-01".into()),
+        });
+        let err = validate_preflight(&wrap(cand), "CH-01", None).unwrap_err();
+        assert_eq!(err.status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(err.blocking_reasons[0].code, "dvcid_mismatch");
+
+        let mut dup = base_candidate();
+        dup.eligible = false;
+        dup.blocking_reasons.push(BlockingReason {
+            code: "dvcid_duplicate_serial".into(),
+            message: "重复 DVCID".into(),
+            device_serial: Some("CH-01".into()),
+        });
+        let err = validate_preflight(&wrap(dup), "CH-01", None).unwrap_err();
+        assert_eq!(err.status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(err.blocking_reasons[0].code, "dvcid_duplicate_serial");
+    }
+
+    #[test]
+    fn preflight_rejects_dual_hba_same_wwpn_even_when_port_explicitly_requested() {
+        let mut cand = base_candidate();
+        cand.eligible = false;
+        cand.changer_target_ports = vec!["0x500507630f001111".into()];
+        cand.nodes[0].changer_paths = vec!["/dev/sg1".into(), "/dev/sg2".into()];
+        cand.nodes[0].changer_target_ports = vec!["0x500507630f001111".into()];
+        cand.nodes[0]
+            .fc_port_path_counts
+            .insert("0x500507630f001111".into(), 2);
+        cand.nodes[0].multipath_ambiguous = true;
+        cand.blocking_reasons.push(BlockingReason {
+            code: "changer_multipath_ambiguous".into(),
+            message: "multipath".into(),
+            device_serial: Some("CH-01".into()),
+        });
+
+        let err = validate_preflight(&wrap(cand), "CH-01", Some("0x500507630f001111")).unwrap_err();
+        assert_eq!(err.status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(
+            err.blocking_reasons[0].code,
+            "changer_target_port_ambiguous"
         );
     }
 

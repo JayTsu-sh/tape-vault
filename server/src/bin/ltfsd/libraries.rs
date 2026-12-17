@@ -416,7 +416,8 @@ pub(super) fn run_libraries(
                         })
                         .collect()
                 }),
-            );
+            )
+            .with_catalog(catalog.clone());
             let discover = tape_rs::daemon::http::discover::discover_router(discover_cfg.clone());
             let onboard = tape_rs::daemon::http::onboard::onboard_router(
                 tape_rs::daemon::http::onboard::OnboardConfig::new(

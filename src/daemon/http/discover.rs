@@ -4,6 +4,8 @@
 //! - 集群聚合发现接口：`GET /admin/libraries/discover`
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +14,7 @@ use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::daemon::discovery::{
     DiscoveredChanger, DiscoveredDrive, DiscoveryFilter, NodeDeviceDiscovery, NodeDiscoveryReport,
@@ -35,6 +37,9 @@ pub struct CandidateNodeVisibility {
     pub changer_visible: bool,
     pub changer_paths: Vec<String>,
     pub changer_target_ports: Vec<String>,
+    /// 本节点每个规范化 FC Target Port WWPN 对应的换带器路径数量。
+    #[serde(default)]
+    pub fc_port_path_counts: BTreeMap<String, usize>,
     pub multipath_ambiguous: bool,
     pub visible_drives: Vec<String>,
     pub missing_drives: Vec<String>,
@@ -116,6 +121,13 @@ pub const LOCAL_DISCOVERY_PATH: &str = "/internal/discovery/local";
 /// 集群聚合发现路径。
 pub const CLUSTER_DISCOVERY_PATH: &str = "/admin/libraries/discover";
 
+/// 权威已纳管设备序列号异步查询回调（如从 FDB `ManagedCatalog::list_managed_libraries` 读取）。
+pub type AuthoritativeManagedSerialsFn = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = std::result::Result<BTreeSet<String>, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// 发现路由配置：本节点身份、集群节点 HTTP 地址、本机发现器与已纳管序列号来源。
 #[derive(Clone)]
 pub struct DiscoverConfig {
@@ -123,6 +135,9 @@ pub struct DiscoverConfig {
     pub peers: HashMap<u64, String>,
     pub discovery: Arc<dyn NodeDeviceDiscovery>,
     pub managed_serials: Arc<dyn Fn() -> BTreeSet<String> + Send + Sync>,
+    /// 可选的权威已纳管设备序列号查询器。设置后，任何节点打开 `/dev/sg*` 之前必须先成功读取
+    /// 并与本地已纳管序列号合并；若查询失败（如 FDB 不可达），则立即返回错误且禁止盲目探测设备。
+    pub authoritative_managed_serials: Option<AuthoritativeManagedSerialsFn>,
     pub node_timeout: Duration,
     pub local_scans: Arc<Semaphore>,
 }
@@ -139,9 +154,57 @@ impl DiscoverConfig {
             peers,
             discovery,
             managed_serials,
+            authoritative_managed_serials: None,
             node_timeout: DEFAULT_NODE_DISCOVERY_TIMEOUT,
             local_scans: Arc::new(Semaphore::new(LOCAL_DISCOVERY_CONCURRENCY)),
         }
+    }
+
+    /// 注入自定义权威已纳管设备序列号异步查询器（供生产 FDB 或故障注入测试使用）。
+    pub fn with_authoritative_managed_serials(
+        mut self,
+        loader: AuthoritativeManagedSerialsFn,
+    ) -> Self {
+        self.authoritative_managed_serials = Some(loader);
+        self
+    }
+
+    /// 绑定 FDB `ManagedCatalog`：每次本机扫描前先读取 `list_managed_libraries` 并与本地列表合并。
+    #[cfg(feature = "fdb")]
+    pub fn with_catalog(mut self, catalog: Arc<crate::managed_catalog::ManagedCatalog>) -> Self {
+        self.authoritative_managed_serials = Some(Arc::new(move || {
+            let catalog = Arc::clone(&catalog);
+            Box::pin(async move {
+                let libs = catalog
+                    .list_managed_libraries()
+                    .await
+                    .map_err(|e| format!("读取 FDB 受管带库清单失败：{e}"))?;
+                Ok(libs
+                    .into_iter()
+                    .flat_map(|lib| {
+                        std::iter::once(lib.changer_serial).chain(lib.drive_serials.into_iter())
+                    })
+                    .collect())
+            })
+        }));
+        self
+    }
+
+    /// 合并本地已纳管序列号与权威（FDB）已纳管序列号；权威查询失败时拒绝盲目探测。
+    pub async fn resolve_managed_serials(&self) -> std::result::Result<BTreeSet<String>, String> {
+        let mut serials = (self.managed_serials)();
+        if let Some(loader) = &self.authoritative_managed_serials {
+            let authoritative = tokio::time::timeout(self.node_timeout, (loader)())
+                .await
+                .map_err(|_| {
+                    format!(
+                        "读取权威已纳管设备清单超过 {}ms 超时",
+                        self.node_timeout.as_millis()
+                    )
+                })??;
+            serials.extend(authoritative);
+        }
+        Ok(serials)
     }
 }
 
@@ -163,8 +226,14 @@ async fn run_local_discovery(
     discovery: Arc<dyn NodeDeviceDiscovery>,
     filter: DiscoveryFilter,
     timeout: Duration,
+    permit: OwnedSemaphorePermit,
 ) -> std::result::Result<NodeDiscoveryReport, (&'static str, String)> {
-    let handle = tokio::task::spawn_blocking(move || discovery.discover(&filter));
+    // 将 permit 移入阻塞扫描闭包，确保即使外层 timeout 提前返回，
+    // 许可也保持占用直到阻塞扫描真正退出，防止慢扫描无限堆积。
+    let handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        discovery.discover(&filter)
+    });
     match tokio::time::timeout(timeout, handle).await {
         Ok(Ok(Ok(report))) => Ok(report),
         Ok(Ok(Err(err))) => Err(("scan_failed", err.to_string())),
@@ -177,7 +246,19 @@ async fn run_local_discovery(
 }
 
 async fn handle_local_discover(State(state): State<Arc<DiscoverState>>) -> Response {
-    let Ok(_permit) = state.config.local_scans.clone().try_acquire_owned() else {
+    let managed_serials = match state.config.resolve_managed_serials().await {
+        Ok(serials) => serials,
+        Err(detail) => {
+            return plain_json(
+                503,
+                json!({
+                    "error": "catalog_unavailable",
+                    "detail": detail
+                }),
+            );
+        }
+    };
+    let Ok(permit) = state.config.local_scans.clone().try_acquire_owned() else {
         return plain_json(
             503,
             json!({
@@ -186,13 +267,12 @@ async fn handle_local_discover(State(state): State<Arc<DiscoverState>>) -> Respo
             }),
         );
     };
-    let filter = DiscoveryFilter {
-        managed_serials: (state.config.managed_serials)(),
-    };
+    let filter = DiscoveryFilter { managed_serials };
     match run_local_discovery(
         Arc::clone(&state.config.discovery),
         filter,
         state.config.node_timeout,
+        permit,
     )
     .await
     {
@@ -284,6 +364,24 @@ async fn fetch_peer_discovery(
                 ),
             ));
         }
+        if status.as_u16() == 503
+            && serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .and_then(|e| e.as_str())
+                        .map(|s| s == "catalog_unavailable")
+                })
+                .unwrap_or(false)
+        {
+            return Err(err(
+                "catalog_unavailable",
+                format!(
+                    "节点 {endpoint} 无法确认权威受管设备清单：{}",
+                    String::from_utf8_lossy(&bytes)
+                ),
+            ));
+        }
         if !status.is_success() {
             return Err(err(
                 "http_error",
@@ -328,7 +426,11 @@ pub async fn collect_cluster_discovery(
     config: &DiscoverConfig,
     local_scans: &Arc<Semaphore>,
 ) -> ClusterDiscoveryResponse {
-    let managed = (config.managed_serials)();
+    let managed_res = config.resolve_managed_serials().await;
+    let managed_for_aggregate = match &managed_res {
+        Ok(serials) => serials.clone(),
+        Err(_) => (config.managed_serials)(),
+    };
     let mut targets: BTreeMap<u64, Option<String>> = config
         .peers
         .iter()
@@ -342,10 +444,25 @@ pub async fn collect_cluster_discovery(
         let discovery = Arc::clone(&config.discovery);
         let node_timeout = config.node_timeout;
         let local_scans = Arc::clone(local_scans);
-        let managed = managed.clone();
+        let managed_res = managed_res.clone();
         handles.push(tokio::spawn(async move {
             if node_id == local_node_id {
-                let Ok(_permit) = local_scans.try_acquire_owned() else {
+                let managed = match managed_res {
+                    Ok(managed) => managed,
+                    Err(message) => {
+                        return (
+                            node_id,
+                            endpoint.clone(),
+                            Err(NodeDiscoveryError {
+                                node_id,
+                                endpoint,
+                                code: "catalog_unavailable".to_owned(),
+                                message,
+                            }),
+                        );
+                    }
+                };
+                let Ok(permit) = local_scans.try_acquire_owned() else {
                     return (
                         node_id,
                         endpoint.clone(),
@@ -360,7 +477,7 @@ pub async fn collect_cluster_discovery(
                 let filter = DiscoveryFilter {
                     managed_serials: managed,
                 };
-                let res = run_local_discovery(discovery, filter, node_timeout)
+                let res = run_local_discovery(discovery, filter, node_timeout, permit)
                     .await
                     .map_err(|(code, message)| NodeDiscoveryError {
                         node_id,
@@ -392,7 +509,7 @@ pub async fn collect_cluster_discovery(
         }
     }
 
-    aggregate_cluster_discovery(reports, errors, &managed)
+    aggregate_cluster_discovery(reports, errors, &managed_for_aggregate)
 }
 
 async fn handle_cluster_discover(State(state): State<Arc<DiscoverState>>) -> Response {
@@ -430,14 +547,14 @@ fn merge_device_pr(serial: &str, kind: &str, observations: &[&PrObservation]) ->
     let mut generation = None;
     let mut error = None;
     let mut pr_occupied = false;
-    let mut all_unsupported = true;
+    let mut any_unsupported = false;
 
     for obs in observations {
         if obs.pr_occupied {
             pr_occupied = true;
         }
-        if !obs.pr_unsupported {
-            all_unsupported = false;
+        if obs.pr_unsupported {
+            any_unsupported = true;
         }
         if generation.is_none() {
             generation = obs.generation;
@@ -459,7 +576,7 @@ fn merge_device_pr(serial: &str, kind: &str, observations: &[&PrObservation]) ->
         kind: kind.to_owned(),
         visible: true,
         pr_occupied,
-        pr_unsupported: all_unsupported && error.is_none(),
+        pr_unsupported: any_unsupported && !pr_occupied && error.is_none(),
         generation,
         keys: keys.into_iter().collect(),
         holder_key,
@@ -518,6 +635,8 @@ pub fn aggregate_cluster_discovery(
         let mut fc_ports = BTreeSet::new();
         let mut any_multipath_ambiguous = false;
         let mut first_dvcid_error: Option<String> = None;
+        let mut dvcid_sets_by_node: Vec<(u64, BTreeSet<String>)> = Vec::new();
+        let mut single_node_dvcid_duplicates: Vec<(u64, Vec<String>)> = Vec::new();
         let mut changer_by_node: BTreeMap<u64, &DiscoveredChanger> = BTreeMap::new();
 
         for (node_id, ch) in &observations {
@@ -530,8 +649,19 @@ pub fn aggregate_cluster_discovery(
             if revision.is_empty() && !ch.revision.is_empty() {
                 revision = ch.revision.clone();
             }
-            for d in &ch.dvcid_drive_serials {
-                drive_set.insert(d.clone());
+            if ch.dvcid_error.is_none() {
+                let mut seen = BTreeSet::new();
+                let mut dups = BTreeSet::new();
+                for d in &ch.dvcid_drive_serials {
+                    if !seen.insert(d.clone()) {
+                        dups.insert(d.clone());
+                    }
+                    drive_set.insert(d.clone());
+                }
+                if !dups.is_empty() {
+                    single_node_dvcid_duplicates.push((*node_id, dups.into_iter().collect()));
+                }
+                dvcid_sets_by_node.push((*node_id, seen));
             }
             for port in &ch.fc_target_ports {
                 fc_ports.insert(port.clone());
@@ -563,14 +693,34 @@ pub fn aggregate_cluster_discovery(
                     missing_drives.push(ds.clone());
                 }
             }
-            let (changer_paths, node_fc_ports, multipath_ambiguous, dvcid_error) = match ch_opt {
-                Some(ch) => (
-                    ch.paths.iter().map(|p| p.device_path.clone()).collect(),
-                    ch.fc_target_ports.clone(),
-                    ch.multipath_ambiguous,
-                    ch.dvcid_error.clone(),
-                ),
-                None => (Vec::new(), Vec::new(), false, None),
+            let (
+                changer_paths,
+                node_fc_ports,
+                fc_port_path_counts,
+                multipath_ambiguous,
+                dvcid_error,
+            ) = match ch_opt {
+                Some(ch) => {
+                    let counts = if !ch.fc_port_path_counts.is_empty() {
+                        ch.fc_port_path_counts.clone()
+                    } else {
+                        let mut derived = BTreeMap::new();
+                        for p in &ch.paths {
+                            if let Some(port) = &p.fc_target_port {
+                                *derived.entry(port.clone()).or_insert(0) += 1;
+                            }
+                        }
+                        derived
+                    };
+                    (
+                        ch.paths.iter().map(|p| p.device_path.clone()).collect(),
+                        ch.fc_target_ports.clone(),
+                        counts,
+                        ch.multipath_ambiguous,
+                        ch.dvcid_error.clone(),
+                    )
+                }
+                None => (Vec::new(), Vec::new(), BTreeMap::new(), false, None),
             };
             nodes.push(CandidateNodeVisibility {
                 node_id: *node_id,
@@ -578,6 +728,7 @@ pub fn aggregate_cluster_discovery(
                 changer_visible: ch_opt.is_some(),
                 changer_paths,
                 changer_target_ports: node_fc_ports,
+                fc_port_path_counts,
                 multipath_ambiguous,
                 visible_drives,
                 missing_drives,
@@ -599,20 +750,59 @@ pub fn aggregate_cluster_discovery(
         }
 
         let mut blocking_reasons = Vec::new();
-        if drive_serials.is_empty() {
-            if let Some(err) = first_dvcid_error {
+        let mut has_dvcid_blocker = false;
+        if let Some(err) = first_dvcid_error {
+            has_dvcid_blocker = true;
+            blocking_reasons.push(BlockingReason {
+                code: "dvcid_failed".into(),
+                message: format!("机械手 {changer_serial} 读取 DVCID 驱动器列表失败：{err}"),
+                device_serial: Some(changer_serial.clone()),
+            });
+        }
+        for (node_id, dups) in single_node_dvcid_duplicates {
+            has_dvcid_blocker = true;
+            blocking_reasons.push(BlockingReason {
+                code: "dvcid_duplicate_serial".into(),
+                message: format!(
+                    "机械手 {changer_serial} 在节点 {node_id} 报告了重复的 DVCID 驱动器序列号：{dups:?}"
+                ),
+                device_serial: Some(changer_serial.clone()),
+            });
+        }
+        if let Some((first_node, first_set)) = dvcid_sets_by_node.first() {
+            let mut conflict_nodes = BTreeSet::new();
+            let mut diff_serials = BTreeSet::new();
+            for (other_node, other_set) in dvcid_sets_by_node.iter().skip(1) {
+                if other_set != first_set {
+                    conflict_nodes.insert(*first_node);
+                    conflict_nodes.insert(*other_node);
+                    for s in first_set.symmetric_difference(other_set) {
+                        diff_serials.insert(s.clone());
+                    }
+                }
+            }
+            if !conflict_nodes.is_empty() {
+                has_dvcid_blocker = true;
+                let node_list: Vec<String> =
+                    conflict_nodes.into_iter().map(|n| n.to_string()).collect();
+                let diff_list: Vec<String> = diff_serials.into_iter().collect();
                 blocking_reasons.push(BlockingReason {
-                    code: "dvcid_failed".into(),
-                    message: format!("机械手 {changer_serial} 读取 DVCID 驱动器列表失败：{err}"),
-                    device_serial: Some(changer_serial.clone()),
-                });
-            } else {
-                blocking_reasons.push(BlockingReason {
-                    code: "no_drives_found".into(),
-                    message: format!("机械手 {changer_serial} 未通过 DVCID 报告任何关联驱动器"),
+                    code: "dvcid_mismatch".into(),
+                    message: format!(
+                        "机械手 {changer_serial} 在不同节点读取的 DVCID 驱动器集合不一致（冲突节点：[{}]，差异驱动器：[{}]）",
+                        node_list.join(", "),
+                        diff_list.join(", ")
+                    ),
                     device_serial: Some(changer_serial.clone()),
                 });
             }
+        }
+        if drive_serials.is_empty() && !has_dvcid_blocker {
+            blocking_reasons.push(BlockingReason {
+                code: "no_drives_found".into(),
+                message: format!("机械手 {changer_serial} 未通过 DVCID 报告任何关联驱动器"),
+                device_serial: Some(changer_serial.clone()),
+            });
         }
 
         if changer_target_ports.len() > 1 || any_multipath_ambiguous {
@@ -646,6 +836,15 @@ pub fn aggregate_cluster_discovery(
                 blocking_reasons.push(BlockingReason {
                     code: "pr_occupied".into(),
                     message: format!("设备 {} 存在外部持久预留（PR）占用", pr.serial),
+                    device_serial: Some(pr.serial.clone()),
+                });
+            } else if pr.pr_unsupported {
+                blocking_reasons.push(BlockingReason {
+                    code: "pr_unsupported".into(),
+                    message: format!(
+                        "设备 {} 不支持 PERSISTENT RESERVE IN，无法确认其 PR 状态",
+                        pr.serial
+                    ),
                     device_serial: Some(pr.serial.clone()),
                 });
             } else if let Some(err) = &pr.error {
@@ -729,9 +928,13 @@ mod tests {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let multipath_ambiguous = fc_ports.len() > 1
-            || (dev_paths.len() > 1 && fc_ports.is_empty())
-            || (dev_paths.len() > 1 && dev_paths.iter().any(|p| p.fc_target_port.is_none()));
+        let mut fc_port_path_counts = BTreeMap::new();
+        for p in &dev_paths {
+            if let Some(port) = &p.fc_target_port {
+                *fc_port_path_counts.entry(port.clone()).or_insert(0) += 1;
+            }
+        }
+        let multipath_ambiguous = fc_ports.len() > 1 || dev_paths.len() > 1;
         DiscoveredChanger {
             serial: serial.to_owned(),
             vendor: "IBM".to_owned(),
@@ -739,6 +942,7 @@ mod tests {
             revision: "1.0".to_owned(),
             paths: dev_paths,
             fc_target_ports: fc_ports,
+            fc_port_path_counts,
             multipath_ambiguous,
             dvcid_drive_serials: drives.into_iter().map(str::to_owned).collect(),
             dvcid_error: None,
@@ -932,6 +1136,188 @@ mod tests {
         assert!(
             codes.contains(&("changer_multipath_ambiguous", Some("CH-BLOCKED"))),
             "codes: {codes:?}"
+        );
+    }
+
+    #[test]
+    fn detects_cross_node_dvcid_conflict_and_single_node_duplicate_dvcid() {
+        let n1 = NodeDiscoveryReport {
+            changers: vec![changer(
+                "CH-CONFLICT",
+                vec![("/dev/sg1", Some("0x500507630f001111"))],
+                vec!["DR-A", "DR-B"],
+                clear_pr(),
+            )],
+            drives: vec![
+                drive("DR-A", "/dev/sg2", clear_pr()),
+                drive("DR-B", "/dev/sg3", clear_pr()),
+            ],
+            skipped_managed_serials: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let n2 = NodeDiscoveryReport {
+            changers: vec![changer(
+                "CH-CONFLICT",
+                vec![("/dev/sg4", Some("0x500507630f001111"))],
+                vec!["DR-A", "DR-C"],
+                clear_pr(),
+            )],
+            drives: vec![
+                drive("DR-A", "/dev/sg5", clear_pr()),
+                drive("DR-C", "/dev/sg6", clear_pr()),
+            ],
+            skipped_managed_serials: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let res = aggregate_cluster_discovery(
+            vec![(1, None, n1), (2, None, n2)],
+            Vec::new(),
+            &BTreeSet::new(),
+        );
+        let cand = &res.candidates[0];
+        assert!(!cand.eligible);
+        let mismatch = cand
+            .blocking_reasons
+            .iter()
+            .find(|r| r.code == "dvcid_mismatch")
+            .expect("应产生 dvcid_mismatch 阻塞原因");
+        assert!(mismatch.message.contains('1') && mismatch.message.contains('2'));
+        assert!(mismatch.message.contains("DR-B") && mismatch.message.contains("DR-C"));
+
+        // 单节点重复 DVCID 序列号
+        let dup_node = NodeDiscoveryReport {
+            changers: vec![changer(
+                "CH-DUP",
+                vec![("/dev/sg1", None)],
+                vec!["DR-DUP", "DR-DUP"],
+                clear_pr(),
+            )],
+            drives: vec![drive("DR-DUP", "/dev/sg2", clear_pr())],
+            skipped_managed_serials: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let dup_res =
+            aggregate_cluster_discovery(vec![(1, None, dup_node)], Vec::new(), &BTreeSet::new());
+        assert!(!dup_res.candidates[0].eligible);
+        assert!(
+            dup_res.candidates[0]
+                .blocking_reasons
+                .iter()
+                .any(|r| r.code == "dvcid_duplicate_serial")
+        );
+    }
+
+    #[test]
+    fn marks_pr_unsupported_as_ineligible_with_structured_reason() {
+        let n1 = NodeDiscoveryReport {
+            changers: vec![changer(
+                "CH-NOPR",
+                vec![("/dev/sg1", None)],
+                vec!["DR-1"],
+                PrObservation::unsupported(),
+            )],
+            drives: vec![drive("DR-1", "/dev/sg2", clear_pr())],
+            skipped_managed_serials: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let res = aggregate_cluster_discovery(vec![(1, None, n1)], Vec::new(), &BTreeSet::new());
+        let cand = &res.candidates[0];
+        assert!(!cand.eligible);
+        assert!(
+            cand.blocking_reasons.iter().any(
+                |r| r.code == "pr_unsupported" && r.device_serial.as_deref() == Some("CH-NOPR")
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn holds_semaphore_permit_until_timed_out_blocking_scan_finishes() {
+        use std::sync::mpsc;
+
+        struct BlockingDiscovery {
+            started: mpsc::Sender<()>,
+            release: std::sync::Mutex<mpsc::Receiver<()>>,
+        }
+        impl NodeDeviceDiscovery for BlockingDiscovery {
+            fn discover(
+                &self,
+                _filter: &DiscoveryFilter,
+            ) -> crate::error::Result<NodeDiscoveryReport> {
+                let _ = self.started.send(());
+                let _ = self.release.lock().unwrap().recv();
+                Ok(NodeDiscoveryReport::default())
+            }
+        }
+
+        let (start_tx, start_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let discovery: Arc<dyn NodeDeviceDiscovery> = Arc::new(BlockingDiscovery {
+            started: start_tx,
+            release: std::sync::Mutex::new(release_rx),
+        });
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.clone().try_acquire_owned().unwrap();
+
+        let err = run_local_discovery(
+            discovery,
+            DiscoveryFilter::default(),
+            Duration::from_millis(40),
+            permit,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, "timeout");
+        // 确保阻塞任务已进入执行
+        start_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        // 超时返回后，阻塞扫描尚未结束，信号量许可必须仍被占用
+        assert_eq!(sem.available_permits(), 0);
+        assert!(sem.clone().try_acquire_owned().is_err());
+
+        // 放行阻塞扫描，等待许可释放
+        release_tx.send(()).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while sem.available_permits() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "阻塞扫描结束后信号量许可应释放"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sem.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn authoritative_managed_serials_failure_aborts_local_probe_without_scsi_commands() {
+        use crate::daemon::discovery::SimTopology;
+        use crate::scsi::sim::SimLibrary;
+
+        let lib = SimLibrary::with_serials("CH-AUTH", vec!["DR-AUTH".into()], 2, 1);
+        lib.enable_changer_pr();
+        let topo = SimTopology::new();
+        topo.attach_changer(1, "/dev/sg1", &lib, 1, None);
+        topo.attach_drive(1, "/dev/sg2", &lib, 0, 1, None);
+
+        let cfg = DiscoverConfig::new(
+            1,
+            HashMap::new(),
+            Arc::new(topo.discovery_for(1)),
+            Arc::new(BTreeSet::new),
+        )
+        .with_authoritative_managed_serials(Arc::new(|| {
+            Box::pin(async { Err("FDB cluster unreachable".to_owned()) })
+        }));
+
+        let resp = collect_cluster_discovery(&cfg, &cfg.local_scans).await;
+        assert!(resp.scanned_nodes.is_empty());
+        assert!(resp.candidates.is_empty());
+        assert_eq!(resp.node_errors.len(), 1);
+        assert_eq!(resp.node_errors[0].node_id, 1);
+        assert_eq!(resp.node_errors[0].code, "catalog_unavailable");
+        assert!(
+            topo.command_log().is_empty(),
+            "FDB 不可达时禁止盲目探测设备: {:?}",
+            topo.command_log()
         );
     }
 }

@@ -259,7 +259,8 @@ impl ClusterHarness {
                         })
                         .collect()
                 }),
-            );
+            )
+            .with_catalog(catalog.clone());
             let app = catalog::drive_ha_router_with_registry(
                 catalog.clone(),
                 registry.clone(),
@@ -1875,4 +1876,423 @@ async fn node_restart_auto_resumes_blocked_onboarding_to_online_without_manual_p
     assert_eq!(show_json["library"]["name"], "Auto-Resumed Vault");
 
     restarted.shutdown();
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn preflight_rejects_pr_unsupported_and_truncated_read_keys_with_412_zero_fdb_writes() {
+    use tape_rs::scsi::cdb::opcode;
+    use tape_rs::scsi::device::ScsiResult;
+    use tape_rs::scsi::sense::SenseInfo;
+    use tape_rs::scsi::transport::ScsiTransport;
+
+    let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    boot_fdb();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+
+    // (a) 机械手未开启 PR -> pr_unsupported == true -> 412 且零 FDB 写入
+    let nopr_serial = format!("NOPR-{suffix}");
+    let nopr_drv = format!("DRVNOPR-{suffix}");
+    let nopr_lib = SimLibrary::with_serials(nopr_serial.clone(), vec![nopr_drv], 2, 1);
+
+    // (b) 驱动器返回完整 8 字节 READ KEYS 头（声称 additional length = 8）但截断为 0 字节 key
+    let trunc_serial = format!("TRPR-{suffix}");
+    let trunc_drv = format!("DRVTRPR-{suffix}");
+    let trunc_lib = SimLibrary::with_serials(trunc_serial.clone(), vec![trunc_drv.clone()], 2, 1);
+    trunc_lib.enable_changer_pr();
+
+    struct TruncatedKeysDrive {
+        serial: String,
+    }
+    impl ScsiTransport for TruncatedKeysDrive {
+        fn identity(&self) -> &str {
+            &self.serial
+        }
+        fn execute_no_data(&self, _: &[u8], _: u32) -> tape_rs::error::Result<ScsiResult> {
+            unreachable!()
+        }
+        fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> tape_rs::error::Result<ScsiResult> {
+            unreachable!()
+        }
+        fn execute_read(
+            &self,
+            cdb: &[u8],
+            out: &mut [u8],
+            _: u32,
+        ) -> tape_rs::error::Result<ScsiResult> {
+            match cdb[0] {
+                opcode::INQUIRY if cdb[1] & 0x01 == 0 => {
+                    out.fill(0);
+                    out[0] = 0x01;
+                    out[4] = 91;
+                    out[8..16].copy_from_slice(b"IBM     ");
+                    out[16..32].copy_from_slice(b"ULT3580-TD8     ");
+                    out[32..36].copy_from_slice(b"0001");
+                    Ok(ScsiResult {
+                        status: 0,
+                        sense: SenseInfo::from_bytes(&[]),
+                        transferred: 96,
+                        duration_ms: 0,
+                    })
+                }
+                opcode::INQUIRY => {
+                    out.fill(0);
+                    out[0] = 0x01;
+                    out[1] = 0x80;
+                    let s = self.serial.as_bytes();
+                    out[2..4].copy_from_slice(&(s.len() as u16).to_be_bytes());
+                    out[4..4 + s.len()].copy_from_slice(s);
+                    Ok(ScsiResult {
+                        status: 0,
+                        sense: SenseInfo::from_bytes(&[]),
+                        transferred: 4 + s.len(),
+                        duration_ms: 0,
+                    })
+                }
+                opcode::PERSISTENT_RESERVE_IN => {
+                    out.fill(0);
+                    out[0..4].copy_from_slice(&1u32.to_be_bytes());
+                    out[4..8].copy_from_slice(&8u32.to_be_bytes());
+                    Ok(ScsiResult {
+                        status: 0,
+                        sense: SenseInfo::from_bytes(&[]),
+                        transferred: 8,
+                        duration_ms: 0,
+                    })
+                }
+                other => panic!("unexpected opcode 0x{other:02x}"),
+            }
+        }
+    }
+
+    let topology = SimTopology::new();
+    attach_sim_library(&topology, &nopr_lib, 10, &[None]);
+    for node in [1u64, 2, 3] {
+        topology.attach_changer(node, "/dev/sg30", &trunc_lib, node as u32, None);
+        let drv_serial = trunc_drv.clone();
+        topology.attach_custom(
+            node,
+            "/dev/sg31",
+            Some(trunc_drv.clone()),
+            None,
+            move || {
+                Ok(Box::new(TruncatedKeysDrive {
+                    serial: drv_serial.clone(),
+                }))
+            },
+        );
+    }
+
+    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
+    let addr = cluster.follower_addr();
+
+    let op1 = Uuid::new_v4();
+    let (st1, body1) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/onboard/{op1}"),
+        &[],
+        Some(&json!({
+            "version": 1,
+            "changer_serial": nopr_serial,
+            "namespace": Uuid::new_v4(),
+        })),
+    )
+    .await;
+    assert_eq!(st1, 412, "pr_unsupported 必须返回 412: {body1}");
+    assert!(
+        body1["blocking_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["code"] == "pr_unsupported"),
+        "{body1}"
+    );
+    assert!(catalog.get_library_onboard(op1).await.unwrap().is_none());
+    assert!(
+        catalog
+            .get_managed_library(&nopr_serial)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let op2 = Uuid::new_v4();
+    let (st2, body2) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/onboard/{op2}"),
+        &[],
+        Some(&json!({
+            "version": 1,
+            "changer_serial": trunc_serial,
+            "namespace": Uuid::new_v4(),
+        })),
+    )
+    .await;
+    assert_eq!(st2, 412, "截断 READ KEYS 描述符必须返回 412: {body2}");
+    assert!(
+        body2["blocking_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["code"] == "pr_probe_error"),
+        "{body2}"
+    );
+    assert!(catalog.get_library_onboard(op2).await.unwrap().is_none());
+    assert!(
+        catalog
+            .get_managed_library(&trunc_serial)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    cluster.shutdown();
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn preflight_rejects_cross_node_dvcid_conflict_and_duplicate_dte_with_412_zero_fdb_writes() {
+    let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    boot_fdb();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+
+    // 跨节点 DVCID 冲突：节点 1 报告 [A, B]，节点 2 报告 [A, C]
+    let conflict_serial = format!("DVCX-{suffix}");
+    let drv_a = format!("DRVA-{suffix}");
+    let drv_b = format!("DRVB-{suffix}");
+    let drv_c = format!("DRVC-{suffix}");
+    let lib_n1 = SimLibrary::with_serials(
+        conflict_serial.clone(),
+        vec![drv_a.clone(), drv_b.clone()],
+        2,
+        1,
+    );
+    lib_n1.enable_changer_pr();
+    let lib_n2 = SimLibrary::with_serials(
+        conflict_serial.clone(),
+        vec![drv_a.clone(), drv_c.clone()],
+        2,
+        1,
+    );
+    lib_n2.enable_changer_pr();
+
+    // 单节点重复 DTE 序列号：同一机械手两个 DTE 报告相同驱动器序列号
+    let dup_serial = format!("DVCD-{suffix}");
+    let drv_dup = format!("DRVDUP-{suffix}");
+    let lib_dup = SimLibrary::with_serials(
+        dup_serial.clone(),
+        vec![drv_dup.clone(), drv_dup.clone()],
+        2,
+        1,
+    );
+    lib_dup.enable_changer_pr();
+
+    let topology = SimTopology::new();
+    topology.attach_changer(1, "/dev/sg1", &lib_n1, 1, None);
+    topology.attach_drive(1, "/dev/sg2", &lib_n1, 0, 1, None);
+    topology.attach_drive(1, "/dev/sg3", &lib_n1, 1, 1, None);
+    topology.attach_changer(2, "/dev/sg1", &lib_n2, 2, None);
+    topology.attach_drive(2, "/dev/sg2", &lib_n2, 0, 2, None);
+    topology.attach_drive(2, "/dev/sg3", &lib_n2, 1, 2, None);
+
+    topology.attach_changer(1, "/dev/sg10", &lib_dup, 1, None);
+    topology.attach_drive(1, "/dev/sg11", &lib_dup, 0, 1, None);
+
+    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
+    let addr = cluster.follower_addr();
+
+    let op1 = Uuid::new_v4();
+    let (st1, body1) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/onboard/{op1}"),
+        &[],
+        Some(&json!({
+            "version": 1,
+            "changer_serial": conflict_serial,
+            "namespace": Uuid::new_v4(),
+        })),
+    )
+    .await;
+    assert_eq!(st1, 412, "跨节点 DVCID 冲突必须返回 412: {body1}");
+    assert!(
+        body1["blocking_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["code"] == "dvcid_mismatch"),
+        "{body1}"
+    );
+    assert!(catalog.get_library_onboard(op1).await.unwrap().is_none());
+    assert!(
+        catalog
+            .get_managed_library(&conflict_serial)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let op2 = Uuid::new_v4();
+    let (st2, body2) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/onboard/{op2}"),
+        &[],
+        Some(&json!({
+            "version": 1,
+            "changer_serial": dup_serial,
+            "namespace": Uuid::new_v4(),
+        })),
+    )
+    .await;
+    assert_eq!(st2, 412, "单节点重复 DTE 序列号必须返回 412: {body2}");
+    assert!(
+        body2["blocking_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["code"] == "dvcid_failed"),
+        "{body2}"
+    );
+    assert!(catalog.get_library_onboard(op2).await.unwrap().is_none());
+    assert!(
+        catalog
+            .get_managed_library(&dup_serial)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    cluster.shutdown();
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn preflight_rejects_dual_hba_same_wwpn_with_412_even_with_explicit_port_zero_fdb_writes() {
+    let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    boot_fdb();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+
+    let lib_serial = format!("DHBA-{suffix}");
+    let drv_serial = format!("DRVDHBA-{suffix}");
+    let sim_lib = SimLibrary::with_serials(lib_serial.clone(), vec![drv_serial], 2, 1);
+    sim_lib.enable_changer_pr();
+
+    let wwpn = "0x5000e11170186099";
+    let topology = SimTopology::new();
+    // 所有在线节点均通过双 HBA 看到同一 WWPN 的两条机械手路径 -> 没有任何节点可唯一绑定
+    for node in [1u64, 2, 3] {
+        topology.attach_changer(node, "/dev/sg10", &sim_lib, node as u32, Some(wwpn));
+        topology.attach_changer(node, "/dev/sg11", &sim_lib, node as u32, Some(wwpn));
+        topology.attach_drive(node, "/dev/sg12", &sim_lib, 0, node as u32, None);
+    }
+
+    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
+    let addr = cluster.follower_addr();
+
+    let op = Uuid::new_v4();
+    let (st, body) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/onboard/{op}"),
+        &[],
+        Some(&json!({
+            "version": 1,
+            "changer_serial": lib_serial,
+            "namespace": Uuid::new_v4(),
+            "changer_target_port": wwpn,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st, 412,
+        "双 HBA 同 WWPN 即使显式指定端口也必须返回 412: {body}"
+    );
+    assert!(
+        body["blocking_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["code"] == "changer_target_port_ambiguous"),
+        "{body}"
+    );
+    assert!(catalog.get_library_onboard(op).await.unwrap().is_none());
+    assert!(
+        catalog
+            .get_managed_library(&lib_serial)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    cluster.shutdown();
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn discovery_skips_fdb_registered_devices_even_when_local_registry_is_empty() {
+    use tape_rs::managed_catalog::LibraryOnboardInput;
+    use tape_rs::scsi::cdb::opcode;
+
+    let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    boot_fdb();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+
+    let fdb_serial = format!("FDBREG-{suffix}");
+    let fdb_drv = format!("DRVFDB-{suffix}");
+    let fdb_lib = SimLibrary::with_serials(fdb_serial.clone(), vec![fdb_drv.clone()], 2, 1);
+    fdb_lib.enable_changer_pr();
+
+    // 先在 FDB 写入纳管意图，而集群各节点的本地 DynamicLibraryRegistry 为空
+    catalog
+        .admit_library_onboard(LibraryOnboardInput {
+            operation: Uuid::new_v4(),
+            changer_serial: fdb_serial.clone(),
+            namespace: Uuid::new_v4(),
+            name: None,
+            changer_target_port: None,
+            requested_changer_target_port: None,
+            drive_serials: vec![fdb_drv.clone()],
+        })
+        .await
+        .unwrap();
+
+    let topology = SimTopology::new();
+    attach_sim_library(&topology, &fdb_lib, 10, &[None]);
+
+    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology.clone()).await;
+    let addr = cluster.follower_addr();
+
+    let (st, disc_body) = http_request(addr, "GET", "/admin/libraries/discover", &[], None).await;
+    assert_eq!(st, 200, "discover 应成功返回: {disc_body}");
+    assert!(
+        disc_body["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["changer_serial"] != fdb_serial),
+        "FDB 已登记的带库不应再作为候选出现: {disc_body}"
+    );
+
+    // 核对 SimTopology 命令日志：不得向 FDB 已登记设备发出任何 PR IN 或 READ ELEMENT STATUS
+    for (node, path, op) in topology.command_log() {
+        assert_ne!(
+            op,
+            opcode::PERSISTENT_RESERVE_IN,
+            "FDB 已登记设备不得收到 PERSISTENT RESERVE IN: node={node} path={path}"
+        );
+        assert_ne!(
+            op,
+            opcode::READ_ELEMENT_STATUS,
+            "FDB 已登记设备不得收到 READ ELEMENT STATUS: node={node} path={path}"
+        );
+    }
+
+    cluster.shutdown();
 }

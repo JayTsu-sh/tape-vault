@@ -480,9 +480,10 @@ pub fn release_and_unregister(dev: &dyn ScsiTransport, key: ReservationKey) -> R
     pr_out(dev, SA_OUT_REGISTER, 0, key.0, 0)
 }
 
-/// 交还和加载须拒绝截断的注册表。普通 HA 接管继续使用原读回策略。
-#[cfg(any(feature = "fdb", test))]
-pub(crate) fn read_handoff_status(dev: &dyn ScsiTransport) -> Result<PrStatus> {
+/// 严格读取设备 PR 注册表与预留持有者：
+/// 校验 8 字节响应头、描述符附加长度对齐与截断、两次 READ 间 generation 一致性，
+/// 以及预留持有者键必须存在于已注册键列表中。
+pub fn read_strict_status(dev: &dyn ScsiTransport) -> Result<PrStatus> {
     let keys = pr_in(dev, SA_IN_READ_KEYS)?;
     let reservation = pr_in(dev, SA_IN_READ_RESERVATION)?;
     for (raw, descriptor) in [
@@ -527,6 +528,12 @@ pub(crate) fn read_handoff_status(dev: &dyn ScsiTransport) -> Result<PrStatus> {
         ));
     }
     Ok(status)
+}
+
+/// 交还和加载须拒绝截断的注册表。普通 HA 接管继续使用原读回策略。
+#[cfg(any(feature = "fdb", test))]
+pub(crate) fn read_handoff_status(dev: &dyn ScsiTransport) -> Result<PrStatus> {
+    read_strict_status(dev)
 }
 
 /// 外部应用交回后，使用设备约束的 REGISTER 和 RESERVE 获取预留。
