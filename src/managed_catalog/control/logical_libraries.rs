@@ -28,7 +28,7 @@ pub(crate) enum Change {
     InventoryUnavailable,
 }
 
-pub(super) fn at(ns: Uuid, serial: &str, kind: u8) -> Vec<u8> {
+fn at(ns: Uuid, serial: &str, kind: u8) -> Vec<u8> {
     let mut key = owner_key(serial);
     key.extend_from_slice(b"/logical-libraries/");
     key.extend_from_slice(ns.as_bytes());
@@ -749,7 +749,6 @@ async fn logical_mutation_epoch(
     route: ActiveLibraryRoute,
     library_epoch: Option<u64>,
 ) -> Result<(Uuid, u64)> {
-    membership::require_managed(tr, serial).await?;
     if let Some(epoch) = library_epoch {
         let ns = routing::require_runtime_active_owner(tr, serial, route, epoch).await?;
         return Ok((ns, epoch));
@@ -1080,7 +1079,6 @@ impl ManagedCatalog {
             items.push(item);
         }
         Ok(Some(json!({"items": items,
-            "logical_partitioning_enabled":logical_business_enabled_at(&tr, serial).await?,
             "inventory": inventory.view(None), "unallocated_resources": available})))
     }
 }
@@ -1325,213 +1323,6 @@ impl ManagedCatalog {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    #[ignore = "需要显式隔离FDB_TEST_CLUSTER；不访问设备"]
-    async fn logical_inventory_preserves_legacy_ie_and_lists_physical_pools() {
-        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
-        let _network = unsafe { foundationdb::boot() };
-        let c = ManagedCatalog::open(Some(&cluster)).unwrap();
-        let ns = Uuid::new_v4();
-        let serial = format!("LOGICAL-{ns}");
-        let challenge = Uuid::new_v4();
-        let replies=(1..=3).map(|id|json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":id,"term":7,"leader":2,"role":if id==2{"Leader"}else{"Follower"},"members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect::<Vec<_>>();
-        let route = c
-            .initialize_native_library(
-                ns,
-                &crate::managed_catalog::verify_native_barriers(&serial, challenge, &replies)
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let owner = route.initial_owner_epoch;
-        let view = c
-            .logical_library_view(&serial, route, None)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(view["logical_partitioning_enabled"], false);
-        c.enable_logical_business_fixture(&serial).await.unwrap();
-
-        let view = c
-            .logical_library_view(&serial, route, None)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(view["logical_partitioning_enabled"], true);
-        assert_eq!(view["items"], json!([]));
-        let pool = PoolRecord {
-            id: Uuid::new_v4(),
-            library_serial: serial.clone(),
-            name: "assign-test".into(),
-            file_limit: 100,
-            created_at_millis: Utc::now().timestamp_millis().try_into().unwrap(),
-            policy: PoolPolicy::default(),
-            revision: 1,
-        };
-        use crate::logical_library::{CreateLogicalLibrary, LogicalLibraryResources};
-        let logical = Uuid::new_v4();
-        let observation = json!({"library_serial":serial,"owner":2,"round":owner,
-        "observed_at": crate::ltfs::label::ltfs_time_now(),"volumes":[],
-        "drives":[{"serial":"SIMDRV0000","address":1,"barcode":null},
-                  {"serial":"SIMDRV0001","address":2,"barcode":null}],
-        "num_of_slots":3,"num_of_ieslots":1,"slot_layout":{"storage_start":1001,"ie_start":101},
-        "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001"});
-        c.record_active_library_inventory(&serial, route, owner, &observation)
-            .await
-            .unwrap();
-        let temporary = Uuid::new_v4();
-        let created = c
-            .create_logical_library(
-                &serial,
-                route,
-                Some(owner),
-                CreateLogicalLibrary {
-                    version: 1,
-                    id: temporary,
-                    name: "temporary".into(),
-                    resources: LogicalLibraryResources {
-                        drives: vec!["SIMDRV0000".into()],
-                        storage_slots: vec![1001],
-                        ie_slots: vec![],
-                    },
-                },
-            )
-            .await
-            .unwrap();
-        assert!(matches!(created, Creation::Created(_)));
-        let removed = c
-            .change_logical_library(
-                &serial,
-                route,
-                Some(owner),
-                temporary,
-                ChangeLogicalLibrary {
-                    version: 1,
-                    operation: Uuid::new_v4(),
-                    revision: 1,
-                    replacement: None,
-                },
-            )
-            .await
-            .unwrap();
-        assert!(matches!(removed, Change::Applied(_)));
-        let view = c
-            .logical_library_view(&serial, route, None)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(view["logical_partitioning_enabled"], true);
-        assert_eq!(view["items"], json!([]));
-        let other = Uuid::new_v4();
-        for (id, name, drive, slot) in [
-            (logical, "assign-local", "SIMDRV0000", 1001),
-            (other, "assign-other", "SIMDRV0001", 1002),
-        ] {
-            let creation = c
-                .create_logical_library(
-                    &serial,
-                    route,
-                    Some(owner),
-                    CreateLogicalLibrary {
-                        version: 1,
-                        id,
-                        name: name.into(),
-                        resources: LogicalLibraryResources {
-                            drives: vec![drive.into()],
-                            storage_slots: vec![slot],
-                            ie_slots: if id == logical { vec![101] } else { vec![] },
-                        },
-                    },
-                )
-                .await
-                .unwrap();
-            assert!(matches!(creation, Creation::Created(_)));
-        }
-        c.create_admin_pool(&serial, route, owner, Some(logical), &pool)
-            .await
-            .unwrap();
-        let second = PoolRecord {
-            id: Uuid::new_v4(),
-            name: "second".into(),
-            ..pool.clone()
-        };
-        c.create_admin_pool(&serial, route, owner, Some(other), &second)
-            .await
-            .unwrap();
-        let ie = slot_key(&at(ns, &serial, b'r'), b'i', 101);
-        let owner_before =
-            c.db.create_trx()
-                .unwrap()
-                .get(&ie, false)
-                .await
-                .unwrap()
-                .unwrap()
-                .to_vec();
-        assert_eq!(owner_before, logical.as_bytes());
-        let updated = c
-            .change_logical_library(
-                &serial,
-                route,
-                Some(owner),
-                logical,
-                ChangeLogicalLibrary {
-                    version: 1,
-                    revision: 1,
-                    operation: Uuid::new_v4(),
-                    replacement: Some(crate::logical_library::ReplaceLogicalLibrary {
-                        name: "renamed".into(),
-                        resources: LogicalLibraryResources {
-                            drives: vec!["SIMDRV0000".into()],
-                            storage_slots: vec![1001],
-                            ie_slots: vec![101],
-                        },
-                    }),
-                },
-            )
-            .await
-            .unwrap();
-        assert!(matches!(updated, Change::Applied(_)));
-        let view = c
-            .logical_library_view(&serial, route, Some("renamed"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            view["logical_library"]["resources"]["ie_slots"],
-            json!([101])
-        );
-        assert_eq!(
-            c.db.create_trx()
-                .unwrap()
-                .get(&ie, false)
-                .await
-                .unwrap()
-                .unwrap()
-                .to_vec(),
-            owner_before
-        );
-        assert!(
-            c.admin_pool_page(&serial, route, None, None, 1)
-                .await
-                .is_err()
-        );
-        let first = c.physical_pool_page(&serial, route, None, 1).await.unwrap();
-        assert!(first.next.is_some());
-        let last = c
-            .physical_pool_page(&serial, route, first.next.as_deref(), 1)
-            .await
-            .unwrap();
-        let mut items = first.items;
-        items.extend(last.items);
-        assert_eq!(items.len(), 2);
-        for (id, scope) in [(pool.id, logical), (second.id, other)] {
-            assert!(
-                items
-                    .iter()
-                    .any(|p| p["id"] == json!(id) && p["logical_library_id"] == json!(scope))
-            );
-        }
-    }
     #[test]
     fn returned_cartridge_does_not_occupy_its_previous_storage_slot() {
         let removed = LogicalLibraryResources {

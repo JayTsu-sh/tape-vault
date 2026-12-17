@@ -18,7 +18,6 @@ pub(crate) use logical_libraries::{
 };
 
 mod management_queries;
-pub(crate) mod membership;
 
 pub(super) mod notifications;
 pub use notifications::{NotifyConnectionAction, NotifyFilter};
@@ -945,43 +944,6 @@ impl ManagedCatalog {
         after: Option<&[u8]>,
         limit: usize,
     ) -> Result<Page<PoolRecord>> {
-        let tr = self.db.create_trx()?;
-        Self::active_pool_page_at(&tr, serial, route, after, limit).await
-    }
-
-    /// Physical management reads include all published pools and their scope.
-    /// Read bindings in the same transaction as the page, without changing write scope.
-    pub(crate) async fn physical_pool_page(
-        &self,
-        serial: &str,
-        route: ActiveLibraryRoute,
-        after: Option<&[u8]>,
-        limit: usize,
-    ) -> Result<Page<serde_json::Value>> {
-        let tr = self.db.create_trx()?;
-        let page = Self::active_pool_page_at(&tr, serial, route, after, limit).await?;
-        let mut items = Vec::with_capacity(page.items.len());
-        for pool in page.items {
-            let mut item = pool.to_json()?;
-            item["logical_library_id"] = serde_json::json!(
-                logical_libraries::pool_library_at(&tr, route.route.namespace, serial, pool.id)
-                    .await?
-            );
-            items.push(item);
-        }
-        Ok(Page {
-            items,
-            next: page.next,
-        })
-    }
-
-    async fn active_pool_page_at(
-        tr: &Transaction,
-        serial: &str,
-        route: ActiveLibraryRoute,
-        after: Option<&[u8]>,
-        limit: usize,
-    ) -> Result<Page<PoolRecord>> {
         validate_physical_serial(serial)?;
         if !(1..=100).contains(&limit) {
             return Err(CatalogError::Invalid("池分页大小必须在 1..=100"));
@@ -992,16 +954,17 @@ impl ManagedCatalog {
         {
             return Err(CatalogError::Invalid("池分页游标无效"));
         }
-        routing::require_expected_active_namespace(tr, serial, Some(route)).await?;
-        let page = read_page(tr, &prefix, after, limit, true).await?;
+        let tr = self.db.create_trx()?;
+        routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        let page = read_page(&tr, &prefix, after, limit, true).await?;
         let mut items = Vec::new();
         for (key, value) in page.items {
             let pool = decode_pool(uuid_from(&key[prefix.len()..])?, &value)?;
             if pool.library_serial == serial
-                && !selected_pool::is_unpublished_at(tr, route.route.namespace, pool.id).await?
+                && !selected_pool::is_unpublished_at(&tr, route.route.namespace, pool.id).await?
             {
-                require_pool_library(tr, route.route.namespace, pool.id, serial).await?;
-                active_pools::require_indexes(tr, route.route.namespace, &pool).await?;
+                require_pool_library(&tr, route.route.namespace, pool.id, serial).await?;
+                active_pools::require_indexes(&tr, route.route.namespace, &pool).await?;
                 items.push(pool);
             }
         }

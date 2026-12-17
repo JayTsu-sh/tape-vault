@@ -163,13 +163,6 @@ pub(super) async fn list(
         Ok(logical) => logical,
         Err(error) => return *error,
     };
-    let physical = match query_value(&request, "scope") {
-        Ok(None) => false,
-        Ok(Some("physical")) if logical.is_none() => true,
-        _ => return invalid("物理带库汇总查询不能指定逻辑库或其他范围"),
-    };
-    // A nil UUID is never a valid logical selector. Reserve it for management cursors.
-    let cursor_scope = if physical { Some(Uuid::nil()) } else { logical };
     let limit = match query_value(&request, "limit") {
         Ok(None) => 100,
         Ok(Some(text)) => match text.parse::<usize>() {
@@ -180,28 +173,12 @@ pub(super) async fn list(
     };
     let after = match query_value(&request, "after") {
         Ok(None) => None,
-        Ok(Some(text)) => match decode_pool_cursor(&serial, expected, cursor_scope, text) {
+        Ok(Some(text)) => match decode_pool_cursor(&serial, expected, logical, text) {
             Ok(raw) => Some(raw),
             Err(response) => return *response,
         },
         Err(e) => return invalid(e),
     };
-    if physical {
-        return match ctx
-            .catalog
-            .physical_pool_page(&serial, expected, after.as_deref(), limit)
-            .await
-        {
-            Ok(page) => reply(
-                StatusCode::OK,
-                json!({
-                    "library_serial":serial, "namespace":expected.route.namespace, "scope":"physical",
-                    "items":page.items, "next":page.next.map(|v| pool_cursor(&serial, expected, cursor_scope, &v)),
-                }),
-            ),
-            Err(e) => failure(e),
-        };
-    }
     match ctx
         .catalog
         .admin_pool_page(&serial, expected, logical, after.as_deref(), limit)

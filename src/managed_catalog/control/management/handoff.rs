@@ -488,7 +488,6 @@ impl ManagedCatalog {
                         }
                         require_drained_at(&tr, ns, serial).await?;
                         require_protected_route(&tr, serial).await?;
-                        membership::require_managed(&tr, serial).await?;
                         save(&tr, original);
                         Ok(original.clone())
                     }
@@ -554,7 +553,6 @@ impl ManagedCatalog {
                         if updated.phase == LibraryHandoffPhase::Online {
                             logical_libraries::require_acquire_reconciliation(&tr, updated).await?;
                         }
-                        membership::require_managed(&tr, serial).await?;
                         save(&tr, updated);
                         Ok(())
                     }

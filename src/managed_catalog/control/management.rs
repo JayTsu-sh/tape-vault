@@ -525,7 +525,6 @@ pub(super) async fn enqueue_at(
     serial: &str,
     request: &ManagementRequest,
 ) -> Result<Value> {
-    membership::require_managed(tr, serial).await?;
     let ns = request.namespace();
     let queued = read_page(
         tr,

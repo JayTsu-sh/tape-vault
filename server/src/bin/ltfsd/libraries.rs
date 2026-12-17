@@ -379,10 +379,6 @@ pub(super) fn run_libraries(
                     .collect(),
                 gateway.status.clone(),
             );
-            tape_rs::daemon::http::catalog::start_fc_observer(
-                mode.catalog.clone(),
-                args.id as u64,
-            )?;
             tape_rs::daemon::http::catalog::serve_drive_ha(
                 listen,
                 Arc::new(catalog),

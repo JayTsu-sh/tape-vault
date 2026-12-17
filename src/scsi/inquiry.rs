@@ -25,10 +25,7 @@ pub fn fc_target_port(path: &std::path::Path) -> Result<Option<String>> {
     fc_target_port_in(std::path::Path::new("/sys"), path)
 }
 
-pub(crate) fn fc_target_port_in(
-    root: &std::path::Path,
-    path: &std::path::Path,
-) -> Result<Option<String>> {
+fn fc_target_port_in(root: &std::path::Path, path: &std::path::Path) -> Result<Option<String>> {
     if !is_sg_node(path) {
         return Err(crate::error::TapeError::Ltfs("无效 sg 设备路径".into()));
     }
@@ -130,7 +127,7 @@ pub(crate) fn sysfs_unit_serial(path: &std::path::Path) -> Option<String> {
 }
 
 #[cfg(feature = "fdb")]
-pub(crate) fn parse_cached_unit_serial(bytes: &[u8]) -> Option<String> {
+fn parse_cached_unit_serial(bytes: &[u8]) -> Option<String> {
     let [_, 0x80, hi, lo] = bytes.get(..4)? else {
         return None;
     };
