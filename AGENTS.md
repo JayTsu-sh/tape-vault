@@ -46,6 +46,12 @@
 | CLI/HTTP/S3/FUSE、部署及管理 | [CLI](docs/cli-reference.md)、[S3](docs/s3.md)、[FDB](docs/foundationdb.md)、[交还](docs/reference/library-handoff.md) 中的相关接口 |
 | Issue 工作流 | [Issue tracker](docs/agents/issue-tracker.md)、[triage](docs/agents/triage-labels.md) |
 
+## 分批审查与合入
+
+- 从最新 GitHub `main` 按可独立构建、验证和回退的业务范围拆分批次，每批使用独立分支和工作树。记录基线、来源提交、依赖及验收条件。持久格式、跨节点协议、设备守护和相关调用方须保持兼容，无法安全拆分时一起交付。
+- 每批审查与主线共同祖先以来的全部差异，含未提交和未跟踪文件。分别核对工程规范和需求，沿调用链排查同类问题。修复后执行回归测试和独立复审，按影响范围完成现场验证并记录证据。审查或必要验证未通过的批次保留待办，无依赖的批次继续推进。
+- 获得合入授权后，核对远端仓库、主线和已验证的提交，逐批合入并确认 GitHub `main` 的实际结果。保护原分支和本地改动，将剩余批次依赖顺序理清后依次 rebase 到最新主线。复查冲突和跨批次调用，重跑受影响的验证。已合入且未受影响的内容退出常规差异审查。
+
 ## 工作与交接
 
 - 默认 main，用户指定分支优先。确认目标工作树、`git status --short`、分支及提交，保护已有改动。新会话用 `git worktree list --porcelain` 确认目录；继续任务、查询进展、部署或现场验证时读 [.scratch/ltfs-ha/handoff-to-codex.md](.scratch/ltfs-ha/handoff-to-codex.md) 最新相关条目，必要时读 local/handoff-history.md（若存在）。历史日期和 cwd 单独不能确定接续分支。冲突时核实分支及交接，不 checkout/reset 覆盖用户工作；迁移同步更新接续入口。
