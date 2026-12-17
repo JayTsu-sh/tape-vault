@@ -941,7 +941,9 @@ impl ManagedCatalog {
                                 write_densities: densities.1,
                                 ..record
                             },
-                        )
+                        )?;
+                        library_registry::try_complete_onboarding_at(&tr, serial).await?;
+                        Ok(())
                     }
                     .await,
                 )

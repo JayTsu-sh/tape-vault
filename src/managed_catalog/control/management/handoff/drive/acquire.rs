@@ -487,6 +487,8 @@ impl ManagedCatalog {
                                             write_after_unix_ms: None,
                                         },
                                     )?;
+                                    library_registry::try_complete_onboarding_at(&tr, serial)
+                                        .await?;
                                 }
                                 _ => return Err(CatalogError::OwnerFenced),
                             }

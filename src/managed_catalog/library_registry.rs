@@ -115,6 +115,17 @@ pub enum LibraryOnboardOutcome {
     Conflict(String),
 }
 
+/// Atomic FDB snapshot lookup result for `PUT /admin/libraries/onboard/{operation}`.
+/// Always prioritizes matching `operation` over `changer_serial` conflicts so
+/// concurrent identical `PUT` requests never misclassify their own operation as a conflict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OnboardLookupState {
+    ExistingOperation(LibraryOnboardRecord),
+    SerialOnboardingByOther(LibraryOnboardRecord),
+    SerialAlreadyManaged(ManagedPhysicalLibrary),
+    Available,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NormalizedOnboardInput {
     operation: Uuid,
@@ -389,34 +400,75 @@ pub(super) async fn has_managed_library_at(tr: &Transaction, serial: &str) -> Re
 }
 
 /// Atomically transition a pending `onboarding` or `blocked` record for `serial`
-/// to `online` within the same FDB transaction that persists the changer's
-/// initial complete inventory observation. No-op if the library is already online
-/// or has no onboarding record.
-pub(in crate::managed_catalog) async fn complete_onboarding_if_pending_at(
+/// to `online` only when BOTH:
+/// 1. The changer has a current valid fenced/ready claim in FDB AND a recorded
+///    complete inventory whose observed drives match the registered library's
+///    `drive_serials`; AND
+/// 2. Every registered drive in `ManagedPhysicalLibrary.drive_serials` has a
+///    current valid fenced/ready claim in FDB (`Phase::Idle` or `Phase::Reading`).
+///
+/// Called atomically both when the changer records complete inventory and when
+/// any drive publishes its fenced/ready claim in FDB. Returns `Ok(true)` if the
+/// record transitioned to `online` in this transaction.
+pub(in crate::managed_catalog) async fn try_complete_onboarding_at(
     tr: &Transaction,
     serial: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let Some(op_bytes) = tr.get(&onboard_serial_key(serial), false).await? else {
-        return Ok(());
+        return Ok(false);
     };
     let operation = uuid_from(&op_bytes)?;
     let Some(raw) = tr.get(&onboard_operation_key(operation), false).await? else {
-        return Ok(());
+        return Ok(false);
     };
     let current = decode_onboard_record(&raw)?;
     if !matches!(
         current.phase,
         LibraryOnboardPhase::Onboarding | LibraryOnboardPhase::Blocked
     ) {
-        return Ok(());
+        return Ok(false);
     }
+    let Some(lib_raw) = tr.get(&library_key(serial), false).await? else {
+        return Ok(false);
+    };
+    let managed = decode_library(&lib_raw)?;
+    let ns = managed.namespace;
+
+    let Some(changer_claim) = drive_ownership::recall::inventory_changer_at(tr, ns, serial).await?
+    else {
+        return Ok(false);
+    };
+    let Some(observed_drives) =
+        control::library_observations::changer_inventory_drives_at(tr, ns, serial, changer_claim)
+            .await?
+    else {
+        return Ok(false);
+    };
+    if observed_drives != managed.drive_serials {
+        return Ok(false);
+    }
+
+    for drive in &managed.drive_serials {
+        let Some(record) =
+            drive_ownership::current(tr, &drive_ownership::owner_key(ns, serial, drive)).await?
+        else {
+            return Ok(false);
+        };
+        if !matches!(
+            record.phase,
+            drive_ownership::Phase::Idle | drive_ownership::Phase::Reading { .. }
+        ) {
+            return Ok(false);
+        }
+    }
+
     let updated =
         transition_onboard_record(current, LibraryOnboardPhase::Online, None, now_millis())?;
     tr.set(
         &onboard_operation_key(operation),
         &encode_onboard_record(&updated),
     );
-    Ok(())
+    Ok(true)
 }
 
 pub(super) async fn active_context(
@@ -684,6 +736,54 @@ impl ManagedCatalog {
                             .await?
                             .ok_or(CatalogError::Incomplete)?;
                         Ok(Some(decode_onboard_record(&raw)?))
+                    }
+                    .await,
+                )
+            })
+            .await
+            .map_err(CatalogError::from)?
+    }
+
+    /// Read `operation` and `changer_serial` onboarding/managed state in one
+    /// consistent FDB transaction snapshot, always prioritizing an existing
+    /// record for `operation`.
+    pub async fn lookup_onboard_state(
+        &self,
+        operation: Uuid,
+        changer_serial: &str,
+    ) -> Result<OnboardLookupState> {
+        if operation.is_nil() {
+            return Err(CatalogError::Invalid("纳管 operation UUID 不能为 nil"));
+        }
+        control::validate_physical_serial(changer_serial)?;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        if let Some(raw) = tr.get(&onboard_operation_key(operation), false).await? {
+                            return Ok(OnboardLookupState::ExistingOperation(
+                                decode_onboard_record(&raw)?,
+                            ));
+                        }
+                        if let Some(op_bytes) =
+                            tr.get(&onboard_serial_key(changer_serial), false).await?
+                        {
+                            let other_op = uuid_from(&op_bytes)?;
+                            let raw = tr
+                                .get(&onboard_operation_key(other_op), false)
+                                .await?
+                                .ok_or(CatalogError::Incomplete)?;
+                            let other = decode_onboard_record(&raw)?;
+                            if other.phase != LibraryOnboardPhase::Online {
+                                return Ok(OnboardLookupState::SerialOnboardingByOther(other));
+                            }
+                        }
+                        if let Some(raw_lib) = tr.get(&library_key(changer_serial), false).await? {
+                            return Ok(OnboardLookupState::SerialAlreadyManaged(decode_library(
+                                &raw_lib,
+                            )?));
+                        }
+                        Ok(OnboardLookupState::Available)
                     }
                     .await,
                 )

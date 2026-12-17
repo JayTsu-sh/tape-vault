@@ -2,9 +2,10 @@
 //! 跨节点 Raft 范围复制与动态运行时挂载器。
 
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::Duration;
 
@@ -32,12 +33,14 @@ use crate::daemon::http::discover::{
 };
 use crate::daemon::http::{DynamicLibraryRegistry, json_reply as reply};
 use crate::daemon::media_read::ReadStorageBudget;
-use crate::daemon::multilib::LibraryConfig;
+use crate::daemon::multilib::{LibraryConfig, LibraryHookEvent, LibraryRuntime};
 use crate::daemon::net::{AdminReply, NodeInput};
+use crate::daemon::node::SharedStatus;
 use crate::daemon::state::Command;
 use crate::managed_catalog::{
-    CatalogError, LibraryOnboardInput, LibraryOnboardOutcome, LibraryOnboardPhase,
-    LibraryOnboardRecord, ManagedCatalog,
+    ActiveLibraryRoute, CatalogError, LibraryOnboardInput, LibraryOnboardOutcome,
+    LibraryOnboardPhase, LibraryOnboardRecord, ManagedCatalog, ManagedPhysicalLibrary,
+    OnboardLookupState,
 };
 
 /// 物理带库在线纳管提交与查询路径。
@@ -519,6 +522,56 @@ fn request_matches_existing(
         && existing.requested_changer_target_port.as_deref() == normalized_port
 }
 
+async fn handle_existing_operation(
+    config: &OnboardConfig,
+    op: Uuid,
+    req: &OnboardLibraryRequest,
+    normalized_port: Option<&str>,
+    existing: LibraryOnboardRecord,
+) -> Response {
+    if !request_matches_existing(req, normalized_port, &existing) {
+        return reply(
+            StatusCode::CONFLICT,
+            json!({
+                "error": "onboard_conflict",
+                "detail": "相同 operation UUID 的纳管参数与原请求不一致"
+            }),
+        );
+    }
+    match existing.phase {
+        LibraryOnboardPhase::Online => onboard_receipt(&existing),
+        LibraryOnboardPhase::Onboarding => {
+            let lib_cfg = LibraryConfig {
+                changer_serial: existing.changer_serial.clone(),
+                changer_target_port: existing.changer_target_port.clone(),
+                drive_serials: existing.drive_serials.clone(),
+            };
+            if let Err(err) = replicate_library_scope(config, &lib_cfg).await {
+                warn!(
+                    "物理带库 {} 纳管操作 {} 重放期间 Raft 范围复制失败：{err}",
+                    existing.changer_serial, op
+                );
+            }
+            onboard_receipt(&existing)
+        }
+        LibraryOnboardPhase::Blocked => {
+            let resumed = config
+                .catalog
+                .admit_library_onboard(LibraryOnboardInput {
+                    operation: op,
+                    changer_serial: existing.changer_serial.clone(),
+                    namespace: existing.namespace,
+                    name: existing.name.clone(),
+                    changer_target_port: existing.changer_target_port.clone(),
+                    requested_changer_target_port: existing.requested_changer_target_port.clone(),
+                    drive_serials: existing.drive_serials.clone(),
+                })
+                .await;
+            finish_admission(config, op, resumed).await
+        }
+    }
+}
+
 async fn handle_onboard_submit(
     State(state): State<Arc<OnboardState>>,
     Path(operation): Path<String>,
@@ -553,66 +606,25 @@ async fn handle_onboard_submit(
         }
     };
 
-    // 1. 先检查同一 operation 是否已有持久记录（幂等重放 / blocked 原地恢复）。
-    match state.config.catalog.get_library_onboard(op).await {
-        Ok(Some(existing)) => {
-            if !request_matches_existing(&req, normalized_port.as_deref(), &existing) {
-                return reply(
-                    StatusCode::CONFLICT,
-                    json!({
-                        "error": "onboard_conflict",
-                        "detail": "相同 operation UUID 的纳管参数与原请求不一致"
-                    }),
-                );
-            }
-            match existing.phase {
-                LibraryOnboardPhase::Online => return onboard_receipt(&existing),
-                LibraryOnboardPhase::Onboarding => {
-                    let lib_cfg = LibraryConfig {
-                        changer_serial: existing.changer_serial.clone(),
-                        changer_target_port: existing.changer_target_port.clone(),
-                        drive_serials: existing.drive_serials.clone(),
-                    };
-                    if let Err(err) = replicate_library_scope(&state.config, &lib_cfg).await {
-                        warn!(
-                            "物理带库 {} 纳管操作 {} 重放期间 Raft 范围复制失败：{err}",
-                            existing.changer_serial, op
-                        );
-                    }
-                    return onboard_receipt(&existing);
-                }
-                LibraryOnboardPhase::Blocked => {
-                    let resumed = state
-                        .config
-                        .catalog
-                        .admit_library_onboard(LibraryOnboardInput {
-                            operation: op,
-                            changer_serial: existing.changer_serial.clone(),
-                            namespace: existing.namespace,
-                            name: existing.name.clone(),
-                            changer_target_port: existing.changer_target_port.clone(),
-                            requested_changer_target_port: existing
-                                .requested_changer_target_port
-                                .clone(),
-                            drive_serials: existing.drive_serials.clone(),
-                        })
-                        .await;
-                    return finish_admission(&state.config, op, resumed).await;
-                }
-            }
-        }
-        Ok(None) => {}
-        Err(err) => return catalog_error_response(err),
-    }
-
-    // 2. 拒绝正由其他 operation 纳管（onboarding/blocked）或已受管的 changer_serial（零 FDB 写入）。
+    // 1. 在单次 FDB 事务快照中同时核对 operation 与 changer_serial，
+    //    始终优先匹配同一 operation（避免并发相同 PUT 误判为 409）。
     match state
         .config
         .catalog
-        .get_library_onboard_by_serial(&req.changer_serial)
+        .lookup_onboard_state(op, &req.changer_serial)
         .await
     {
-        Ok(Some(other)) if other.phase != LibraryOnboardPhase::Online => {
+        Ok(OnboardLookupState::ExistingOperation(existing)) => {
+            return handle_existing_operation(
+                &state.config,
+                op,
+                &req,
+                normalized_port.as_deref(),
+                existing,
+            )
+            .await;
+        }
+        Ok(OnboardLookupState::SerialOnboardingByOther(other)) => {
             return reply(
                 StatusCode::CONFLICT,
                 json!({
@@ -626,16 +638,7 @@ async fn handle_onboard_submit(
                 }),
             );
         }
-        Ok(_) => {}
-        Err(err) => return catalog_error_response(err),
-    }
-    match state
-        .config
-        .catalog
-        .get_managed_library(&req.changer_serial)
-        .await
-    {
-        Ok(Some(_)) => {
+        Ok(OnboardLookupState::SerialAlreadyManaged(_)) => {
             return reply(
                 StatusCode::CONFLICT,
                 json!({
@@ -644,11 +647,11 @@ async fn handle_onboard_submit(
                 }),
             );
         }
-        Ok(None) => {}
+        Ok(OnboardLookupState::Available) => {}
         Err(err) => return catalog_error_response(err),
     }
 
-    // 3. 实时跨节点只读发现 + 严格前置校验（任何失败均返回 4xx 且零 FDB 写入）。
+    // 2. 实时跨节点只读发现 + 严格前置校验（任何失败均返回 4xx 且零 FDB 写入）。
     let discovery = discover::collect_cluster_discovery(
         &state.config.discover,
         &state.config.discover.local_scans,
@@ -658,6 +661,21 @@ async fn handle_onboard_submit(
         match validate_preflight(&discovery, &req.changer_serial, normalized_port.as_deref()) {
             Ok(valid) => valid,
             Err(failure) => {
+                // 若并发的同一 operation 在发现窗口内已抢先落盘，直接按幂等重放/冲突语义返回。
+                match state.config.catalog.get_library_onboard(op).await {
+                    Ok(Some(existing)) => {
+                        return handle_existing_operation(
+                            &state.config,
+                            op,
+                            &req,
+                            normalized_port.as_deref(),
+                            existing,
+                        )
+                        .await;
+                    }
+                    Ok(None) => {}
+                    Err(err) => return catalog_error_response(err),
+                }
                 return reply(
                     failure.status,
                     json!({
@@ -670,7 +688,7 @@ async fn handle_onboard_submit(
             }
         };
 
-    // 4. FDB 原子意图落盘 + 初始化驱动器级 HA 路由与原生逻辑带库支持。
+    // 3. FDB 原子意图落盘 + 初始化驱动器级 HA 路由与原生逻辑带库支持。
     let outcome = state
         .config
         .catalog
@@ -953,89 +971,255 @@ pub struct LibraryAttachConfig {
         Arc<dyn Fn(&LibraryConfig) -> crate::error::Result<Vec<Box<dyn Any + Send>>> + Send + Sync>,
 }
 
-/// 启动后台动态物理带库挂载线程：接收来自共享 Raft 的 `LibraryConfig` 事件，
+const DEFAULT_ATTACH_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+const PENDING_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// 启动阶段按库隔离挂载的返回结果：仅包含成功获得设备锁并拉起执行器的带库。
+pub struct StartupAttachments {
+    pub attached_configs: Vec<LibraryConfig>,
+    pub runtimes: Vec<LibraryRuntime>,
+    pub locks: Vec<Box<dyn Any + Send>>,
+}
+
+/// 启动阶段按库隔离挂载所有 FDB 受管带库：
+/// 若某台带库（例如处于 `blocked` 状态）的设备锁或执行器拉起失败，
+/// 保留其 FDB 权威记录、在仍未上线时记录 `blocked` 原因，绝不启动无锁执行器
+/// 或注册到 `DynamicLibraryRegistry`，同时让其他健康带库与控制面正常启动服务。
+pub fn attach_startup_libraries(
+    rt: &tokio::runtime::Runtime,
+    config: &LibraryAttachConfig,
+    entries: &[(ManagedPhysicalLibrary, ActiveLibraryRoute)],
+) -> StartupAttachments {
+    let mut attached_configs = Vec::new();
+    let mut runtimes = Vec::new();
+    let mut locks = Vec::new();
+
+    for (managed, route) in entries {
+        let serial = &managed.changer_serial;
+        let lib_cfg = managed.to_library_config();
+        let expected_devices = managed.device_serials();
+        match rt.block_on(config.catalog.drive_ha_devices(serial, *route)) {
+            Ok(Some(devices)) if devices == expected_devices => {}
+            Ok(Some(_)) => {
+                let reason =
+                    format!("catalog_mismatch: 带库 {serial} 的实际配置与逐驱动器 FDB 路由不符");
+                warn!(
+                    "节点 {} 启动挂载隔离带库 {serial}：{reason}",
+                    config.node_id
+                );
+                let _ = rt.block_on(
+                    config
+                        .catalog
+                        .mark_library_onboard_blocked_by_serial(serial, &reason),
+                );
+                continue;
+            }
+            Ok(None) => {
+                let reason = format!("catalog_mismatch: 带库 {serial} 缺少逐驱动器 FDB 活动路由");
+                warn!(
+                    "节点 {} 启动挂载隔离带库 {serial}：{reason}",
+                    config.node_id
+                );
+                let _ = rt.block_on(
+                    config
+                        .catalog
+                        .mark_library_onboard_blocked_by_serial(serial, &reason),
+                );
+                continue;
+            }
+            Err(err) => {
+                let reason = format!("catalog_unavailable: {err}");
+                warn!(
+                    "节点 {} 启动挂载隔离带库 {serial}：{reason}",
+                    config.node_id
+                );
+                let _ = rt.block_on(
+                    config
+                        .catalog
+                        .mark_library_onboard_blocked_by_serial(serial, &reason),
+                );
+                continue;
+            }
+        }
+
+        let lib_locks = match (config.lock_devices)(&lib_cfg) {
+            Ok(guards) => guards,
+            Err(err) => {
+                let reason = format!("device_lock_failed: {err}");
+                warn!(
+                    "节点 {} 启动挂载带库 {serial} 设备锁失败，隔离该带库（其他带库与控制面继续启动）：{reason}",
+                    config.node_id
+                );
+                if let Err(fdb_err) = rt.block_on(
+                    config
+                        .catalog
+                        .mark_library_onboard_blocked_by_serial(serial, &reason),
+                ) {
+                    warn!(
+                        "节点 {} 启动阶段写入带库 {serial} blocked 状态失败：{fdb_err}",
+                        config.node_id
+                    );
+                }
+                continue;
+            }
+        };
+
+        match spawn_library_actors(config, &lib_cfg, *route) {
+            Ok((lib_runtimes, changer_status, drive_handles)) => {
+                config.registry.register_library(
+                    lib_cfg.clone(),
+                    *route,
+                    Some(changer_status),
+                    drive_handles,
+                    true,
+                );
+                config
+                    .registry
+                    .set_library_name(serial, managed.name.clone());
+                attached_configs.push(lib_cfg);
+                runtimes.extend(lib_runtimes);
+                locks.extend(lib_locks);
+            }
+            Err(reason) => {
+                drop(lib_locks);
+                warn!(
+                    "节点 {} 启动挂载带库 {serial} 执行器失败，隔离该带库（其他带库与控制面继续启动）：{reason}",
+                    config.node_id
+                );
+                let _ = rt.block_on(
+                    config
+                        .catalog
+                        .mark_library_onboard_blocked_by_serial(serial, &reason),
+                );
+            }
+        }
+    }
+
+    StartupAttachments {
+        attached_configs,
+        runtimes,
+        locks,
+    }
+}
+
+/// 启动后台动态物理带库挂载线程：接收来自共享 Raft 的 `LibraryHookEvent` 事件，
 /// 从 FDB 核对权威路由后获取设备锁、拉起驱动器与机械手执行器、附加到 Raft 并注册到动态路由表。
 pub fn spawn_library_attacher(
     config: LibraryAttachConfig,
-) -> std::io::Result<(Sender<LibraryConfig>, thread::JoinHandle<()>)> {
-    let (tx, rx) = mpsc::channel::<LibraryConfig>();
+) -> std::io::Result<(Sender<LibraryHookEvent>, thread::JoinHandle<()>)> {
+    let (tx, rx) = mpsc::channel::<LibraryHookEvent>();
     let handle = thread::Builder::new()
         .name(format!("ltfsd-attach-n{}", config.node_id))
         .spawn(move || run_library_attacher(config, rx))?;
     Ok((tx, handle))
 }
 
-fn run_library_attacher(config: LibraryAttachConfig, rx: Receiver<LibraryConfig>) {
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            warn!("动态带库挂载线程无法创建 Tokio 运行时：{err}");
-            return;
-        }
-    };
-    let mut held_locks: Vec<Box<dyn Any + Send>> = Vec::new();
-    while let Ok(lib) = rx.recv() {
-        let serial = lib.changer_serial.clone();
-        if config.registry.contains_route(&serial) {
-            continue;
-        }
-        match attach_single_library(&rt, &config, &lib) {
-            Ok(locks) => {
-                held_locks.extend(locks);
-                info!(
-                    "节点 {} 已动态挂载并注册物理带库 {}（驱动器 {} 台）",
-                    config.node_id,
-                    serial,
-                    lib.drive_serials.len()
-                );
-            }
-            Err(reason) => {
-                warn!(
-                    "节点 {} 动态挂载物理带库 {} 失败：{reason}",
-                    config.node_id, serial
-                );
-                if let Err(fdb_err) = rt.block_on(
-                    config
-                        .catalog
-                        .mark_library_onboard_blocked_by_serial(&serial, &reason),
-                ) {
-                    warn!(
-                        "节点 {} 写入带库 {} blocked 状态失败：{fdb_err}",
-                        config.node_id, serial
-                    );
-                }
-            }
-        }
-    }
-    drop(held_locks);
+struct PendingAttachment {
+    authoritative: LibraryConfig,
+    route: ActiveLibraryRoute,
+    name: Option<String>,
+    changer_status: SharedStatus,
+    drive_handles: Vec<drive::DriveHandle>,
+    locks: Vec<Box<dyn Any + Send>>,
+    reply_rx: Receiver<crate::error::Result<()>>,
 }
 
-fn attach_single_library(
-    rt: &tokio::runtime::Runtime,
-    config: &LibraryAttachConfig,
-    lib: &LibraryConfig,
-) -> std::result::Result<Vec<Box<dyn Any + Send>>, String> {
-    let serial = &lib.changer_serial;
-    let Some((managed, route)) = rt
-        .block_on(config.catalog.get_active_managed_library(serial))
-        .map_err(|e| format!("catalog_unavailable: {e}"))?
-    else {
-        return Err(format!(
-            "catalog_mismatch: FDB 权威清单中不存在物理带库 {serial}"
-        ));
-    };
-    let authoritative = managed.to_library_config();
-    if authoritative != *lib {
-        return Err(format!(
-            "catalog_mismatch: Raft 复制的带库 {serial} 设备范围与 FDB 权威记录不一致"
-        ));
+trait AttachBackend {
+    fn node_id(&self) -> u8;
+    fn load_managed(
+        &self,
+        serial: &str,
+    ) -> std::result::Result<Option<(ManagedPhysicalLibrary, ActiveLibraryRoute)>, String>;
+    fn list_managed(
+        &self,
+    ) -> std::result::Result<Vec<(ManagedPhysicalLibrary, ActiveLibraryRoute)>, String>;
+    fn mark_blocked(&self, serial: &str, reason: &str);
+    fn prepare_attachment(
+        &self,
+        managed: &ManagedPhysicalLibrary,
+        route: ActiveLibraryRoute,
+    ) -> std::result::Result<PendingAttachment, String>;
+}
+
+struct ProductionAttachBackend {
+    rt: tokio::runtime::Runtime,
+    config: LibraryAttachConfig,
+}
+
+impl AttachBackend for ProductionAttachBackend {
+    fn node_id(&self) -> u8 {
+        self.config.node_id
     }
 
-    let locks =
-        (config.lock_devices)(&authoritative).map_err(|e| format!("device_lock_failed: {e}"))?;
+    fn load_managed(
+        &self,
+        serial: &str,
+    ) -> std::result::Result<Option<(ManagedPhysicalLibrary, ActiveLibraryRoute)>, String> {
+        self.rt
+            .block_on(self.config.catalog.get_active_managed_library(serial))
+            .map_err(|e| format!("catalog_unavailable: {e}"))
+    }
+
+    fn list_managed(
+        &self,
+    ) -> std::result::Result<Vec<(ManagedPhysicalLibrary, ActiveLibraryRoute)>, String> {
+        self.rt
+            .block_on(self.config.catalog.list_active_managed_libraries())
+            .map_err(|e| format!("catalog_unavailable: {e}"))
+    }
+
+    fn mark_blocked(&self, serial: &str, reason: &str) {
+        if let Err(fdb_err) = self.rt.block_on(
+            self.config
+                .catalog
+                .mark_library_onboard_blocked_by_serial(serial, reason),
+        ) {
+            warn!(
+                "节点 {} 写入带库 {serial} blocked 状态失败：{fdb_err}",
+                self.config.node_id
+            );
+        }
+    }
+
+    fn prepare_attachment(
+        &self,
+        managed: &ManagedPhysicalLibrary,
+        route: ActiveLibraryRoute,
+    ) -> std::result::Result<PendingAttachment, String> {
+        let authoritative = managed.to_library_config();
+        let locks = (self.config.lock_devices)(&authoritative)
+            .map_err(|e| format!("device_lock_failed: {e}"))?;
+        let (runtimes, changer_status, drive_handles) =
+            spawn_library_actors(&self.config, &authoritative, route)?;
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.config
+            .node_tx
+            .send(NodeInput::AttachRuntimes {
+                library: authoritative.clone(),
+                runtimes,
+                reply: reply_tx,
+            })
+            .map_err(|_| "actor_attach_failed: 本机 Raft 循环已停止".to_owned())?;
+
+        Ok(PendingAttachment {
+            authoritative,
+            route,
+            name: managed.name.clone(),
+            changer_status,
+            drive_handles,
+            locks,
+            reply_rx,
+        })
+    }
+}
+
+fn spawn_library_actors(
+    config: &LibraryAttachConfig,
+    authoritative: &LibraryConfig,
+    route: ActiveLibraryRoute,
+) -> std::result::Result<(Vec<LibraryRuntime>, SharedStatus, Vec<drive::DriveHandle>), String> {
+    let serial = &authoritative.changer_serial;
     let dir = config.data_dir.join("libraries").join(serial);
     std::fs::create_dir_all(&dir).map_err(|e| format!("actor_attach_failed: {e}"))?;
 
@@ -1092,29 +1276,241 @@ fn attach_single_library(
     let changer_status = changer_rt.status.clone();
     runtimes.push(changer_rt);
 
-    let (reply_tx, reply_rx) = mpsc::channel();
-    config
-        .node_tx
-        .send(NodeInput::AttachRuntimes {
-            library: authoritative.clone(),
-            runtimes,
-            reply: reply_tx,
-        })
-        .map_err(|_| "actor_attach_failed: 本机 Raft 循环已停止".to_owned())?;
-    reply_rx
-        .recv_timeout(Duration::from_secs(10))
-        .map_err(|_| "actor_attach_failed: 等待 Raft 附加动态带库超时".to_owned())?
-        .map_err(|e| format!("actor_attach_failed: {e}"))?;
+    Ok((runtimes, changer_status, drive_handles))
+}
 
-    config.registry.register_library(
-        authoritative,
-        route,
-        Some(changer_status),
-        drive_handles,
+fn finalize_attachment(
+    registry: &DynamicLibraryRegistry,
+    held_locks: &mut BTreeMap<String, Vec<Box<dyn Any + Send>>>,
+    node_id: u8,
+    att: PendingAttachment,
+) {
+    let serial = att.authoritative.changer_serial.clone();
+    let drive_count = att.authoritative.drive_serials.len();
+    registry.register_library(
+        att.authoritative,
+        att.route,
+        Some(att.changer_status),
+        att.drive_handles,
         true,
     );
-    config.registry.set_library_name(serial, managed.name);
-    Ok(locks)
+    registry.set_library_name(&serial, att.name);
+    held_locks.insert(serial.clone(), att.locks);
+    info!("节点 {node_id} 已动态挂载并注册物理带库 {serial}（驱动器 {drive_count} 台）");
+}
+
+fn poll_pending_attachments(
+    registry: &DynamicLibraryRegistry,
+    backend: &dyn AttachBackend,
+    pending: &mut BTreeMap<String, PendingAttachment>,
+    held_locks: &mut BTreeMap<String, Vec<Box<dyn Any + Send>>>,
+) {
+    let mut settled = Vec::new();
+    for (serial, att) in pending.iter() {
+        match att.reply_rx.try_recv() {
+            Ok(Ok(())) => settled.push((serial.clone(), Ok(()))),
+            Ok(Err(err)) => {
+                settled.push((serial.clone(), Err(format!("actor_attach_failed: {err}"))))
+            }
+            Err(TryRecvError::Disconnected) => settled.push((
+                serial.clone(),
+                Err("actor_attach_failed: 本机 Raft 循环已停止".to_owned()),
+            )),
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+    for (serial, outcome) in settled {
+        if let Some(att) = pending.remove(&serial) {
+            match outcome {
+                Ok(()) => finalize_attachment(registry, held_locks, backend.node_id(), att),
+                Err(reason) => {
+                    drop(att);
+                    warn!(
+                        "节点 {} 挂起的带库 {serial} 动态挂载最终失败：{reason}",
+                        backend.node_id()
+                    );
+                    backend.mark_blocked(&serial, &reason);
+                }
+            }
+        }
+    }
+}
+
+fn start_or_queue_attachment(
+    registry: &DynamicLibraryRegistry,
+    backend: &dyn AttachBackend,
+    ack_timeout: Duration,
+    pending: &mut BTreeMap<String, PendingAttachment>,
+    held_locks: &mut BTreeMap<String, Vec<Box<dyn Any + Send>>>,
+    managed: &ManagedPhysicalLibrary,
+    route: ActiveLibraryRoute,
+) {
+    let serial = managed.changer_serial.clone();
+    if registry.contains_route(&serial) || pending.contains_key(&serial) {
+        return;
+    }
+    match backend.prepare_attachment(managed, route) {
+        Ok(att) => match att.reply_rx.recv_timeout(ack_timeout) {
+            Ok(Ok(())) => finalize_attachment(registry, held_locks, backend.node_id(), att),
+            Ok(Err(err)) => {
+                let reason = format!("actor_attach_failed: {err}");
+                drop(att);
+                warn!(
+                    "节点 {} 动态挂载物理带库 {serial} 被 Raft 拒绝：{reason}",
+                    backend.node_id()
+                );
+                backend.mark_blocked(&serial, &reason);
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let reason = "actor_attach_failed: 本机 Raft 循环已停止".to_owned();
+                drop(att);
+                warn!(
+                    "节点 {} 动态挂载物理带库 {serial} 失败：{reason}",
+                    backend.node_id()
+                );
+                backend.mark_blocked(&serial, &reason);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                warn!(
+                    "节点 {} 等待 Raft 附加物理带库 {serial} 超过 {:?}，保留设备锁与执行器句柄直至结果结清",
+                    backend.node_id(),
+                    ack_timeout
+                );
+                pending.insert(serial, att);
+            }
+        },
+        Err(reason) => {
+            warn!(
+                "节点 {} 动态挂载物理带库 {serial} 失败：{reason}",
+                backend.node_id()
+            );
+            backend.mark_blocked(&serial, &reason);
+        }
+    }
+}
+
+fn run_library_attacher(config: LibraryAttachConfig, rx: Receiver<LibraryHookEvent>) {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            warn!("动态带库挂载线程无法创建 Tokio 运行时：{err}");
+            return;
+        }
+    };
+    let registry = config.registry.clone();
+    let backend = ProductionAttachBackend { rt, config };
+    run_library_attacher_loop(registry, rx, DEFAULT_ATTACH_ACK_TIMEOUT, &backend);
+}
+
+fn run_library_attacher_loop(
+    registry: DynamicLibraryRegistry,
+    rx: Receiver<LibraryHookEvent>,
+    ack_timeout: Duration,
+    backend: &dyn AttachBackend,
+) {
+    let mut held_locks: BTreeMap<String, Vec<Box<dyn Any + Send>>> = BTreeMap::new();
+    let mut pending: BTreeMap<String, PendingAttachment> = BTreeMap::new();
+    loop {
+        poll_pending_attachments(&registry, backend, &mut pending, &mut held_locks);
+        let event = if pending.is_empty() {
+            match rx.recv() {
+                Ok(ev) => Some(ev),
+                Err(_) => break,
+            }
+        } else {
+            match rx.recv_timeout(PENDING_POLL_INTERVAL) {
+                Ok(ev) => Some(ev),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        };
+        let Some(event) = event else {
+            continue;
+        };
+        poll_pending_attachments(&registry, backend, &mut pending, &mut held_locks);
+        match event {
+            LibraryHookEvent::Register(lib) => {
+                let serial = lib.changer_serial.clone();
+                if registry.contains_route(&serial) || pending.contains_key(&serial) {
+                    continue;
+                }
+                match backend.load_managed(&serial) {
+                    Ok(Some((managed, route))) => {
+                        if managed.to_library_config() != lib {
+                            let reason = format!(
+                                "catalog_mismatch: Raft 复制的带库 {serial} 设备范围与 FDB 权威记录不一致"
+                            );
+                            warn!(
+                                "节点 {} 动态挂载物理带库 {serial} 失败：{reason}",
+                                backend.node_id()
+                            );
+                            backend.mark_blocked(&serial, &reason);
+                            continue;
+                        }
+                        start_or_queue_attachment(
+                            &registry,
+                            backend,
+                            ack_timeout,
+                            &mut pending,
+                            &mut held_locks,
+                            &managed,
+                            route,
+                        );
+                    }
+                    Ok(None) => {
+                        let reason =
+                            format!("catalog_mismatch: FDB 权威清单中不存在物理带库 {serial}");
+                        warn!(
+                            "节点 {} 动态挂载物理带库 {serial} 失败：{reason}",
+                            backend.node_id()
+                        );
+                        backend.mark_blocked(&serial, &reason);
+                    }
+                    Err(reason) => {
+                        warn!(
+                            "节点 {} 动态挂载物理带库 {serial} 失败：{reason}",
+                            backend.node_id()
+                        );
+                        backend.mark_blocked(&serial, &reason);
+                    }
+                }
+            }
+            LibraryHookEvent::ReconcileFromSnapshot { restored_serials } => {
+                info!(
+                    "节点 {} 快照恢复触发带库挂载对账（快照缺失带库：{:?}）",
+                    backend.node_id(),
+                    restored_serials
+                );
+                match backend.list_managed() {
+                    Ok(entries) => {
+                        for (managed, route) in entries {
+                            start_or_queue_attachment(
+                                &registry,
+                                backend,
+                                ack_timeout,
+                                &mut pending,
+                                &mut held_locks,
+                                &managed,
+                                route,
+                            );
+                        }
+                    }
+                    Err(reason) => {
+                        warn!(
+                            "节点 {} 快照恢复后读取 FDB 受管带库清单失败：{reason}",
+                            backend.node_id()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    poll_pending_attachments(&registry, backend, &mut pending, &mut held_locks);
+    drop(pending);
+    drop(held_locks);
 }
 
 #[cfg(test)]
@@ -1456,5 +1852,174 @@ mod tests {
         rec.phase = LibraryOnboardPhase::Online;
         rec.reason = None;
         assert_eq!(onboard_receipt(&rec).status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn delayed_attach_runtimes_retains_locks_prevents_duplicates_and_finishes_on_ack() {
+        use crate::daemon::node::RaftNodeStatus;
+        use crate::managed_catalog::PreparedLibraryRoute;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct DropFlagGuard(Arc<AtomicBool>);
+        impl Drop for DropFlagGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        struct FakeBackend {
+            managed: ManagedPhysicalLibrary,
+            route: ActiveLibraryRoute,
+            prepare_calls: Arc<AtomicUsize>,
+            lock_dropped: Arc<AtomicBool>,
+            reply_txs: Arc<Mutex<Vec<Sender<crate::error::Result<()>>>>>,
+            blocked_calls: Arc<Mutex<Vec<(String, String)>>>,
+        }
+
+        impl AttachBackend for FakeBackend {
+            fn node_id(&self) -> u8 {
+                1
+            }
+
+            fn load_managed(
+                &self,
+                serial: &str,
+            ) -> std::result::Result<Option<(ManagedPhysicalLibrary, ActiveLibraryRoute)>, String>
+            {
+                if serial == self.managed.changer_serial {
+                    Ok(Some((self.managed.clone(), self.route)))
+                } else {
+                    Ok(None)
+                }
+            }
+
+            fn list_managed(
+                &self,
+            ) -> std::result::Result<Vec<(ManagedPhysicalLibrary, ActiveLibraryRoute)>, String>
+            {
+                Ok(vec![(self.managed.clone(), self.route)])
+            }
+
+            fn mark_blocked(&self, serial: &str, reason: &str) {
+                self.blocked_calls
+                    .lock()
+                    .unwrap()
+                    .push((serial.to_owned(), reason.to_owned()));
+            }
+
+            fn prepare_attachment(
+                &self,
+                managed: &ManagedPhysicalLibrary,
+                route: ActiveLibraryRoute,
+            ) -> std::result::Result<PendingAttachment, String> {
+                self.prepare_calls.fetch_add(1, Ordering::AcqRel);
+                let (reply_tx, reply_rx) = mpsc::channel();
+                self.reply_txs.lock().unwrap().push(reply_tx);
+                Ok(PendingAttachment {
+                    authoritative: managed.to_library_config(),
+                    route,
+                    name: managed.name.clone(),
+                    changer_status: Arc::new(Mutex::new(RaftNodeStatus::default())),
+                    drive_handles: Vec::new(),
+                    locks: vec![Box::new(DropFlagGuard(self.lock_dropped.clone()))],
+                    reply_rx,
+                })
+            }
+        }
+
+        let managed = ManagedPhysicalLibrary {
+            changer_serial: "LIB-DELAY".into(),
+            name: Some("delayed".into()),
+            changer_target_port: None,
+            drive_serials: vec!["DRV-DELAY-1".into()],
+            namespace: Uuid::new_v4(),
+            operation: Uuid::new_v4(),
+            created_at_millis: 1,
+        };
+        let route = ActiveLibraryRoute {
+            route: PreparedLibraryRoute {
+                namespace: managed.namespace,
+                revision: 1,
+            },
+            frozen_index: 1,
+            certificate_sha256: [0u8; 32],
+            initial_owner_epoch: 2,
+        };
+        let lib_cfg = managed.to_library_config();
+        let registry = DynamicLibraryRegistry::new_empty();
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let lock_dropped = Arc::new(AtomicBool::new(false));
+        let reply_txs = Arc::new(Mutex::new(Vec::new()));
+        let blocked_calls = Arc::new(Mutex::new(Vec::new()));
+
+        let backend = FakeBackend {
+            managed,
+            route,
+            prepare_calls: prepare_calls.clone(),
+            lock_dropped: lock_dropped.clone(),
+            reply_txs: reply_txs.clone(),
+            blocked_calls: blocked_calls.clone(),
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let reg_clone = registry.clone();
+        let handle = thread::spawn(move || {
+            run_library_attacher_loop(reg_clone, rx, Duration::from_millis(50), &backend);
+        });
+
+        // 1. Trigger initial attachment; Raft ack will NOT arrive before the 50ms timeout.
+        tx.send(LibraryHookEvent::Register(lib_cfg.clone()))
+            .unwrap();
+        thread::sleep(Duration::from_millis(120));
+
+        assert_eq!(prepare_calls.load(Ordering::Acquire), 1);
+        assert!(
+            !lock_dropped.load(Ordering::Acquire),
+            "device locks must be retained while AttachRuntimes is still pending"
+        );
+        assert!(
+            !registry.contains_route("LIB-DELAY"),
+            "library must not be registered before Raft acknowledges AttachRuntimes"
+        );
+
+        // 2. Duplicate Register / ReconcileFromSnapshot while pending must NOT spawn a second attempt!
+        tx.send(LibraryHookEvent::Register(lib_cfg.clone()))
+            .unwrap();
+        tx.send(LibraryHookEvent::ReconcileFromSnapshot {
+            restored_serials: vec!["LIB-DELAY".into()],
+        })
+        .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            prepare_calls.load(Ordering::Acquire),
+            1,
+            "duplicate attachment must be suppressed while previous attempt is still pending"
+        );
+        assert!(!lock_dropped.load(Ordering::Acquire));
+
+        // 3. Once Raft finally acknowledges Ok(()), registry is updated and locks remain held!
+        let reply_tx = reply_txs.lock().unwrap().remove(0);
+        reply_tx.send(Ok(())).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !registry.contains_route("LIB-DELAY") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "registry did not register library after delayed AttachRuntimes ack"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            !lock_dropped.load(Ordering::Acquire),
+            "device locks must remain held after library is registered"
+        );
+        assert!(blocked_calls.lock().unwrap().is_empty());
+
+        drop(tx);
+        handle.join().unwrap();
+        assert!(
+            lock_dropped.load(Ordering::Acquire),
+            "locks are cleanly released on attacher shutdown"
+        );
     }
 }

@@ -10,7 +10,7 @@ mod management_policy;
 mod management_request;
 pub use management_request::ManagementRequest;
 
-mod library_observations;
+pub(super) mod library_observations;
 pub(crate) use library_observations::ChangerRescanSample;
 pub(super) mod logical_libraries;
 pub(crate) use logical_libraries::{

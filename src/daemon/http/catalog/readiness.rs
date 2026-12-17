@@ -15,8 +15,22 @@ pub(super) async fn ready(State(ctx): State<Arc<Context>>, request: Request) -> 
         return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
     }
     if routes.is_empty() {
-        if let Err(error) = ctx.catalog.list_managed_libraries().await {
-            return unavailable(&format!("FDB 目录不可用：{error}"));
+        match ctx.catalog.list_managed_libraries().await {
+            Ok(managed) if managed.is_empty() => {}
+            Ok(managed) => {
+                let missing: Vec<String> =
+                    managed.into_iter().map(|lib| lib.changer_serial).collect();
+                return reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({
+                        "ready": false,
+                        "error": "libraries_unattached",
+                        "detail": format!("本地尚未挂载 FDB 受管带库：{}", missing.join(", ")),
+                        "missing_libraries": missing,
+                    }),
+                );
+            }
+            Err(error) => return unavailable(&format!("FDB 目录不可用：{error}")),
         }
     }
     for (serial, expected) in routes

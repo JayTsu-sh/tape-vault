@@ -149,6 +149,16 @@ pub(super) fn unavailable(reason: impl Into<String>) -> TapeError {
     TapeError::NotReady(reason.into())
 }
 
+fn is_superseded_round_error(error: &TapeError) -> bool {
+    match error {
+        TapeError::OwnershipLost { .. } => true,
+        TapeError::Catalog(msg) => {
+            msg.contains("已由新的执行轮次接管") || msg.contains("OwnerFenced")
+        }
+        _ => false,
+    }
+}
+
 impl Worker {
     fn event(&self, event: ExecEvent) {
         let _ = self.events.send(NodeInput::Exec(event));
@@ -923,6 +933,20 @@ impl Worker {
                             self.event(ExecEvent::Fenced { round });
                         }
                         Err(error) => {
+                            if !is_superseded_round_error(&error)
+                                && let Err(fdb_err) = runtime.block_on(
+                                    self.control.catalog.mark_library_onboard_blocked_by_serial(
+                                        &self.control.serial,
+                                        &format!("drive_fence_failed({}): {error}", self.drive),
+                                    ),
+                                )
+                            {
+                                log::warn!(
+                                    "带库 {} 驱动器 {} 在阶段 drive_fence 写入 blocked 状态失败（原错误：{error}；FDB 错误：{fdb_err}）",
+                                    self.control.serial,
+                                    self.drive
+                                );
+                            }
                             if let Some(permit) = permission.as_ref() {
                                 permit.close(round);
                             }
@@ -957,6 +981,20 @@ impl Worker {
                             });
                         }
                         Err(error) => {
+                            if !is_superseded_round_error(&error)
+                                && let Err(fdb_err) = runtime.block_on(
+                                    self.control.catalog.mark_library_onboard_blocked_by_serial(
+                                        &self.control.serial,
+                                        &format!("drive_recover_failed({}): {error}", self.drive),
+                                    ),
+                                )
+                            {
+                                log::warn!(
+                                    "带库 {} 驱动器 {} 在阶段 drive_recover 写入 blocked 状态失败（原错误：{error}；FDB 错误：{fdb_err}）",
+                                    self.control.serial,
+                                    self.drive
+                                );
+                            }
                             active = None;
                             permit.close(round);
                             self.event(ExecEvent::Lost {

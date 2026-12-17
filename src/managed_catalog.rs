@@ -101,7 +101,7 @@ mod library_registry;
 mod native_init;
 pub use library_registry::{
     LibraryOnboardInput, LibraryOnboardOutcome, LibraryOnboardPhase, LibraryOnboardRecord,
-    ManagedPhysicalLibrary,
+    ManagedPhysicalLibrary, OnboardLookupState,
 };
 mod requests;
 mod reservation;

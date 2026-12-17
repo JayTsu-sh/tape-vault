@@ -50,6 +50,19 @@ pub struct LibraryConfig {
     pub drive_serials: Vec<String>,
 }
 
+/// 动态带库挂载钩子事件：由共享 Raft 循环在提交 `RegisterLibrary` 或通过快照追齐时发出。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LibraryHookEvent {
+    /// 新物理带库的 `Command::RegisterLibrary` 日志条目已提交并应用。
+    Register(LibraryConfig),
+    /// 落后节点通过 `ClusterState::restore` 安装了 Raft 快照，
+    /// 需对照 FDB 权威带库清单与快照中恢复的带库作用域补齐本地挂载。
+    ReconcileFromSnapshot {
+        /// 快照 `controls` 中存在但本节点 `running` 尚未挂载的非 `@` 带库序列号。
+        restored_serials: Vec<String>,
+    },
+}
+
 impl LibraryConfig {
     pub fn http_prefix(&self) -> String {
         format!(
@@ -799,8 +812,8 @@ pub fn run(
     )
 }
 
-/// 支持动态在线纳管的单一 Raft 循环；当共享 Raft 提交 `Command::RegisterLibrary` 时，
-/// 向 `on_register_library` 发送目标物理带库配置以驱动本节点动态挂载执行器与路由。
+/// 支持动态在线纳管的单一 Raft 循环；当共享 Raft 提交 `Command::RegisterLibrary` 或
+/// 通过快照追齐时，向 `on_register_library` 发送事件以驱动本节点动态挂载执行器与路由。
 #[allow(clippy::too_many_arguments)]
 pub fn run_with_library_hook(
     cfg: NodeConfig,
@@ -811,7 +824,7 @@ pub fn run_with_library_hook(
     self_tx: Sender<NodeInput>,
     inbox: Receiver<NodeInput>,
     runtimes: Vec<LibraryRuntime>,
-    on_register_library: Option<Sender<LibraryConfig>>,
+    on_register_library: Option<Sender<LibraryHookEvent>>,
 ) -> Result<()> {
     let raft_cfg = Config {
         id: cfg.id,
@@ -1297,6 +1310,12 @@ pub fn run_with_library_hook(
                     .into(),
                 });
             }
+            if let Some(hook) = on_register_library.as_ref()
+                && config.dynamic
+            {
+                let restored_serials = missing_library_serials(&state, &running);
+                let _ = hook.send(LibraryHookEvent::ReconcileFromSnapshot { restored_serials });
+            }
         }
         for entry in entries {
             if entry.get_entry_type() != EntryType::EntryNormal || entry.data.is_empty() {
@@ -1320,11 +1339,11 @@ pub fn run_with_library_hook(
                     },
                 )) = decode_command(&entry.data, &state.default_library)
             {
-                let _ = hook.send(LibraryConfig {
+                let _ = hook.send(LibraryHookEvent::Register(LibraryConfig {
                     changer_serial,
                     changer_target_port,
                     drive_serials,
-                });
+                }));
             }
             applied = applied.max(entry.index);
             if let Ok(bytes) = <[u8; 8]>::try_from(entry.context.as_ref())
@@ -1427,6 +1446,18 @@ pub fn run_with_library_hook(
     }
 }
 
+fn missing_library_serials(
+    state: &ClusterState,
+    running: &BTreeMap<String, Running>,
+) -> Vec<String> {
+    state
+        .controls
+        .keys()
+        .filter(|id| !id.starts_with('@') && !running.contains_key(*id))
+        .cloned()
+        .collect()
+}
+
 fn apply_entry(
     state: &mut ClusterState,
     running: &mut BTreeMap<String, Running>,
@@ -1444,6 +1475,23 @@ fn apply_entry(
             .ok_or_else(|| invalid(format!("日志引用未配置的库 {scope}")))?
     };
     let outcome = control.apply(index, &command);
+    if state.dynamic
+        && let Command::RegisterLibrary {
+            changer_serial,
+            drive_serials,
+            ..
+        } = &command
+    {
+        state.controls.entry(changer_serial.clone()).or_default();
+        #[cfg(feature = "fdb")]
+        for drive in drive_serials {
+            if let Ok(drive_scope) = super::drive::scope(changer_serial, drive) {
+                state.controls.entry(drive_scope).or_default();
+            }
+        }
+        #[cfg(not(feature = "fdb"))]
+        let _ = drive_serials;
+    }
     state.reconcile_drive_replacements(&scope)?;
     if write
         && let Some(r) = running
@@ -3051,6 +3099,182 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(25));
         }
+
+        for tx in txs.values() {
+            let _ = tx.send(NodeInput::Shutdown);
+        }
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lagging_follower_snapshot_catchup_invokes_library_reconcile_hook() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct PartitionNet {
+            txs: HashMap<u64, Sender<NodeInput>>,
+            isolate_node3: Arc<AtomicBool>,
+        }
+        impl Network for PartitionNet {
+            fn send(&self, msg: raft::eraftpb::Message) {
+                if self.isolate_node3.load(Ordering::Acquire) && (msg.to == 3 || msg.from == 3) {
+                    return;
+                }
+                if let Some(tx) = self.txs.get(&msg.to) {
+                    let _ = tx.send(NodeInput::Raft(Box::new(msg)));
+                }
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("multilib-snap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let ids = vec![1u64, 2, 3];
+        let group = fdb_cluster_group(&ids);
+        let isolate_node3 = Arc::new(AtomicBool::new(true));
+        let mut txs = HashMap::new();
+        let mut rxs = HashMap::new();
+        for &id in &ids {
+            let (tx, rx) = mpsc::channel();
+            txs.insert(id, tx);
+            rxs.insert(id, rx);
+        }
+
+        let mut gateway_statuses = HashMap::new();
+        let mut hook_rxs = HashMap::new();
+        let mut handles = Vec::new();
+        for &id in &ids {
+            let dir = root.join(format!("n{id}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = RaftStore::open(&dir.join("raft.db"), &ids).unwrap();
+            let tx = txs[&id].clone();
+            let rx = rxs.remove(&id).unwrap();
+            let gw_status = Arc::new(Mutex::new(crate::daemon::node::RaftNodeStatus::default()));
+            gateway_statuses.insert(id, gw_status.clone());
+            let (exec_tx, exec_rx) = mpsc::channel();
+            let (ev_tx, ev_rx) = mpsc::channel();
+            let gw_files = FileService::control_only(None);
+            std::thread::spawn(move || {
+                run_gateway(Box::new(GatewayProvider), exec_rx, ev_tx, gw_files)
+            });
+            let fwd = tx.clone();
+            std::thread::spawn(move || {
+                for ev in ev_rx {
+                    if fwd.send(NodeInput::Exec(ev)).is_err() {
+                        break;
+                    }
+                }
+            });
+            let gw_runtime = LibraryRuntime {
+                id: GATEWAY.into(),
+                group: format!("{group}:gateway"),
+                drives: 0,
+                directory_file: None,
+                exec: exec_tx,
+                status: gw_status,
+            };
+            let (hook_tx, hook_rx) = mpsc::channel();
+            hook_rxs.insert(id, hook_rx);
+            let cfg = NodeConfig {
+                id,
+                peers: ids.clone(),
+                tick: Duration::from_millis(20),
+                election_ticks: 5,
+                heartbeat_ticks: 1,
+                status_file: None,
+                directory_file: None,
+                cooldown: Duration::from_millis(50),
+                snapshot: super::super::raft_store::SnapshotPolicy {
+                    entries: 4,
+                    bytes: 16 << 20,
+                },
+                shutdown_grace: Duration::from_secs(2),
+                drives: 0,
+                coordination: Some(CoordinationConfig {
+                    group: group.clone(),
+                    validity: Duration::from_secs(3),
+                }),
+            };
+            let net = Box::new(PartitionNet {
+                txs: txs.clone(),
+                isolate_node3: isolate_node3.clone(),
+            });
+            handles.push(std::thread::spawn(move || {
+                run_with_library_hook(
+                    cfg,
+                    LibrariesConfig::empty(),
+                    store,
+                    net,
+                    None,
+                    tx,
+                    rx,
+                    vec![gw_runtime],
+                    Some(hook_tx),
+                )
+            }));
+        }
+
+        // Wait for quorum (nodes 1 & 2) to elect a leader while node 3 is isolated.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let leader_id = loop {
+            if let Some(leader) = [1u64, 2].iter().find_map(|id| {
+                let st = gateway_statuses[id].lock().unwrap();
+                (st.leader != 0 && st.executor_ready).then_some(st.leader)
+            }) {
+                break leader;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "quorum did not elect leader while node 3 isolated"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+
+        // Commit RegisterLibrary and enough subsequent entries to force snapshot compaction on leader.
+        for _ in 0..8 {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            txs[&leader_id]
+                .send(NodeInput::Admin {
+                    cmd: Command::RegisterLibrary {
+                        changer_serial: "LIB-SNAP".into(),
+                        changer_target_port: None,
+                        drive_serials: vec!["DRV-SNAP-1".into()],
+                    },
+                    reply: reply_tx,
+                })
+                .unwrap();
+            let reply = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                matches!(reply, AdminReply::Ok(_)),
+                "unexpected admin reply: {reply:?}"
+            );
+        }
+        // Give leader a moment to finish compacting snapshot.
+        std::thread::sleep(Duration::from_millis(150));
+
+        // Heal partition: node 3 must catch up via Raft snapshot and emit ReconcileFromSnapshot!
+        isolate_node3.store(false, Ordering::Release);
+        let hook_rx3 = hook_rxs.remove(&3).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_reconcile = false;
+        while Instant::now() < deadline {
+            match hook_rx3.recv_timeout(Duration::from_millis(100)) {
+                Ok(LibraryHookEvent::ReconcileFromSnapshot { restored_serials })
+                    if restored_serials.iter().any(|s| s == "LIB-SNAP") =>
+                {
+                    saw_reconcile = true;
+                    break;
+                }
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            saw_reconcile,
+            "lagging follower did not emit ReconcileFromSnapshot with LIB-SNAP after snapshot catch-up"
+        );
 
         for tx in txs.values() {
             let _ = tx.send(NodeInput::Shutdown);

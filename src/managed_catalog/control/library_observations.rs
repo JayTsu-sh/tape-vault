@@ -535,7 +535,7 @@ async fn record_inventory(
     .await?;
     tr.set(&inventory_key(ns, serial), &raw);
     if version == CHANGER_INVENTORY {
-        library_registry::complete_onboarding_if_pending_at(tr, serial).await?;
+        library_registry::try_complete_onboarding_at(tr, serial).await?;
     }
     let mut names = std::collections::BTreeSet::new();
     for observation in [
@@ -568,6 +568,33 @@ pub(super) async fn matches_changer_inventory_at(
             && record.owner_epoch == claim.round
             && record.observation.owner == u64::from(claim.node)
     }))
+}
+
+/// Return the sorted drive serials observed in the current changer inventory
+/// for `claim`, or `None` if no matching `CHANGER_INVENTORY` observation exists.
+pub(in crate::managed_catalog) async fn changer_inventory_drives_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    claim: DeviceClaim,
+) -> Result<Option<Vec<String>>> {
+    let Some(record) = inventory_at(tr, ns, serial).await? else {
+        return Ok(None);
+    };
+    if record.version != CHANGER_INVENTORY
+        || record.owner_epoch != claim.round
+        || record.observation.owner != u64::from(claim.node)
+    {
+        return Ok(None);
+    }
+    let mut drives: Vec<String> = record
+        .observation
+        .drives
+        .into_iter()
+        .map(|d| d.serial)
+        .collect();
+    drives.sort();
+    Ok(Some(drives))
 }
 
 pub(super) async fn management_inventory_at(

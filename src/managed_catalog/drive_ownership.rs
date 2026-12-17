@@ -484,6 +484,7 @@ impl ManagedCatalog {
                             volume: owner.volume,
                         };
                         if record.phase == phase {
+                            library_registry::try_complete_onboarding_at(&tr, serial).await?;
                             return Ok(());
                         }
                         if !matches!(record.phase, Phase::Fencing { .. }) {
@@ -498,7 +499,9 @@ impl ManagedCatalog {
                                 write_densities: densities.1,
                                 ..record
                             },
-                        )
+                        )?;
+                        library_registry::try_complete_onboarding_at(&tr, serial).await?;
+                        Ok(())
                     }
                     .await,
                 )
