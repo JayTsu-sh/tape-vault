@@ -177,7 +177,6 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
       namespace,
       epoch: activeEpoch,
       barcode: tape.barcode,
-      source: tape.address,
       destination,
       pool: poolId,
       volume: isPooled ? volumeUuid : null,

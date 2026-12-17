@@ -15,10 +15,8 @@ import {
   Space,
   Table,
   Tag,
-  Tooltip,
   Typography,
 } from 'antd';
-import { mockMode } from '@/services/mockMode';
 import { useLibraryContext } from '@/context/LibraryContext';
 import { capacity, poolCapacity, useDrafts } from '../media-groups/drafts';
 import type { Plan } from '../media-groups/drafts';
@@ -68,15 +66,13 @@ function EditableStoragePools() {
         </div>
       </div>
       <Card>
-        {!mockMode && (
-          <Alert
-            type="info"
-            showIcon
-            style={{ marginBottom: 16 }}
-            message="存储池接口尚未接入，草稿仅保存在当前浏览器。"
-          />
-        )}
-        <Table<Plan>
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="存储池接口尚未接入，草稿仅保存在当前浏览器。"
+        />
+      <Table<Plan>
           rowKey="name"
           loading={busy}
           dataSource={d.pools}
@@ -104,17 +100,15 @@ function EditableStoragePools() {
             {
               title: '操作',
               render: (_, p) => (
-                <Tooltip title={p.bound ? '仍有已分配磁带，暂不可删除' : undefined}>
-                  <Popconfirm
-                    title="删除存储池并保留介质组？"
-                    disabled={p.bound || busy}
-                    onConfirm={() => save({ ...d, pools: d.pools.filter((v) => v !== p) })}
-                  >
-                    <Button type="link" danger disabled={p.bound || busy}>
-                      删除
-                    </Button>
-                  </Popconfirm>
-                </Tooltip>
+                <Popconfirm
+                  title="删除存储池并保留介质组？"
+                  disabled={busy}
+                  onConfirm={() => save({ ...d, pools: d.pools.filter((v) => v !== p) })}
+                >
+                  <Button type="link" danger disabled={busy}>
+                    删除
+                  </Button>
+                </Popconfirm>
               ),
             },
           ]}
@@ -128,7 +122,7 @@ function EditableStoragePools() {
         width={640}
         open={creating}
         onCancel={() => create(false)}
-        okText={mockMode ? '创建存储池' : '保存本地草稿'}
+        okText="保存本地草稿"
         confirmLoading={busy}
         okButtonProps={{ disabled: !draft.name || duplicate || incomplete || busy }}
         onOk={async () => {

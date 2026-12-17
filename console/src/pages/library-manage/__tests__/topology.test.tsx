@@ -1,7 +1,7 @@
 import React from 'react';
 import { render } from '@testing-library/react';
 import Grid from '../Grid';
-import { belongs, compatibleScope } from '../inventory';
+import { belongs } from '../inventory';
 import type { Cell, Snapshot } from '../inventory';
 
 const snapshot = {
@@ -39,11 +39,4 @@ test('高亮逻辑库时保留其他槽位，单选独立，共享进出口没�
     'false',
   ]);
   expect(belongs({ ...shared, address: 1 }, snapshot.logical[0])).toBe(false);
-});
-
-test('有分区时装载限同一逻辑库，归属缺失不可回退', () => {
-  expect(compatibleScope(slot, drive, snapshot)).toBe(true);
-  expect(compatibleScope(other, drive, snapshot)).toBe(false);
-  expect(compatibleScope(shared, drive, snapshot)).toBe(false);
-  expect(compatibleScope(slot, drive, { ...snapshot, logical: [] })).toBe(false);
 });

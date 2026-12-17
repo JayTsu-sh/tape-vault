@@ -1,5 +1,4 @@
 import { isReadOnlyConsole } from '@/services/http';
-import {mockMode} from '@/services/mockMode';
 import {useDrafts} from '../media-groups/drafts';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Button, Card, Empty, Progress, Space, Spin, Table, Tooltip, Typography } from 'antd';
@@ -459,7 +458,7 @@ const OverviewPage: React.FC = () => {
     <div className={styles.overview}>
       <PageHeaderBar
         title="首页概览"
-        extra={!isReadOnlyConsole() && <Space><Button onClick={()=>navigateWithScope('/media-groups')}>{mockMode?'介质组':'介质组草稿'} {plans.groups.length}</Button></Space>}
+        extra={!isReadOnlyConsole() && <Space><Button onClick={()=>navigateWithScope('/media-groups')}>介质组草稿 {plans.groups.length}</Button></Space>}
         inventoryCollectedAt={stats.latestInventoryCollectedAt}
         inventoryState={stats.aggregateInventoryState}
         pageRefreshedAt={localRefreshedAt ?? pageRefreshedAt}

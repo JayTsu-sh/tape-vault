@@ -1,5 +1,4 @@
 import { isReadOnlyConsole } from '@/services/http';
-import { mockMode } from '@/services/mockMode';
 import React, { useState, useEffect, useRef } from 'react';
 import {
   Alert,
@@ -244,13 +243,13 @@ function Wizard({
   const valid =
     ready && !!name.trim() && !duplicate && selected.every((t) => !taken.has(t.barcode!));
   return (
-    <Card title="新建介质组" extra={<Tag color="gold">{mockMode ? '模拟环境' : '本地草稿'}</Tag>}>
+    <Card title="新建介质组" extra={<Tag color="gold">本地草稿</Tag>}>
       {selectionError && <Alert type="warning" message={selectionError} />}
       <Steps
         size="small"
         style={{ maxWidth: 750, margin: '0 auto 28px' }}
         current={step}
-        items={['基本信息', '选择磁带', mockMode ? '核对信息' : '核对草稿'].map((title) => ({
+        items={['基本信息', '选择磁带', '核对草稿'].map((title) => ({
           title,
         }))}
       />
@@ -375,11 +374,7 @@ function Wizard({
               <Alert
                 showIcon
                 type="info"
-                message={
-                  mockMode
-                    ? '将创建模拟介质组，展开介质组可查看成员。'
-                    : '仅保存到当前浏览器，不占用磁带，不会初始化或移动介质。'
-                }
+                message="仅保存到当前浏览器，不占用磁带，不会初始化或移动介质。"
               />
             </>
           )}
@@ -394,7 +389,7 @@ function Wizard({
           loading={checking}
           onClick={() => step === 2 ? void saveSelection() : go(step + 1)}
         >
-          {step === 2 ? (mockMode ? '创建介质组' : '保存本地草稿') : '下一步'}
+          {step === 2 ? '保存本地草稿' : '下一步'}
         </Button>
       </div>
     </Card>
@@ -447,19 +442,17 @@ function EditableGroups() {
         </div>
       </div>
       <Card>
-        {!mockMode && (
-          <Alert
-            type="info"
-            showIcon
-            style={{ marginBottom: 16 }}
-            message="介质组接口尚未接入。选带使用真实库存，草稿仅保存在当前浏览器。"
-          />
-        )}
-        <Table<Group>
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="介质组接口尚未接入。选带使用真实库存，草稿仅保存在当前浏览器。"
+        />
+      <Table<Group>
           rowKey="name"
           dataSource={d.groups}
           scroll={{ x: 920 }}
-          locale={{ emptyText: <Empty description={mockMode ? '暂无介质组' : '暂无介质组草稿'} /> }}
+          locale={{ emptyText: <Empty description="暂无介质组草稿" /> }}
           expandable={{
             expandedRowRender: (g) =>
               g.tapes.map((t) => (
@@ -501,14 +494,14 @@ function EditableGroups() {
             { title: '磁带', render: (_, g) => types(g.tapes) },
             { title: '容量', render: (_, g) => capacity(g.tapes) },
             {
-              title: mockMode ? '存储池' : '存储池草稿',
+              title: '存储池草稿',
               render: (_, g) => owner(g)?.name || '未加入',
             },
             {
               title: '操作',
               render: (_, g) => (
                 <Popconfirm
-                  title={mockMode ? '删除模拟介质组？' : '删除介质组草稿？'}
+                  title="删除介质组草稿？"
                   disabled={!!owner(g)}
                   onConfirm={() => save({ ...d, groups: d.groups.filter((x) => x !== g) })}
                 >

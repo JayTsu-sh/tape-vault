@@ -1,4 +1,3 @@
-import { previewPrefix } from './mockMode';
 import { apiRequest } from './http';
 import type { ApiResponse } from './http';
 import { buildManagementRequest } from './tasksApi';
@@ -704,8 +703,8 @@ export async function getReplicatedPool(
   return data as ReplicatedPoolRecord;
 }
 
-const POOL_CREATE_RECEIPTS_KEY = previewPrefix + 'tv_pool_create_receipts_v1';
-const REPLICATED_POOL_RECEIPTS_KEY = previewPrefix + 'tv_replicated_pool_receipts_v1';
+const POOL_CREATE_RECEIPTS_KEY = 'tv_pool_create_receipts_v1';
+const REPLICATED_POOL_RECEIPTS_KEY = 'tv_replicated_pool_receipts_v1';
 
 export interface SavedPoolCreateReceipt {
   id: string;

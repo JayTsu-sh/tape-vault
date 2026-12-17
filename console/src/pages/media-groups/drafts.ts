@@ -1,6 +1,4 @@
-import { mockMode } from '@/services/mockMode';
-import { apiRequest, formatUserFacingError } from '@/services/http';
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
 import { message } from 'antd';
 import { formatCapacityBytes } from '@/services/tapesApi';
 import type { Cell } from '../library-manage/inventory';
@@ -17,7 +15,6 @@ export interface Group {
 export interface Plan {
   name: string;
   groups: string[];
-  bound?: boolean;
 }
 export interface Drafts {
   groups: Group[];
@@ -80,29 +77,11 @@ export function validate(d: Drafts, previous?: Drafts) {
     }
   }
 }
-type Preview = { revision: string; resources: Drafts };
 export function useDrafts() {
-  const revision = useRef('');
-  const [busy, loading] = useState(mockMode);
+  const [busy, setBusy] = useState(true);
   const [error, fail] = useState('');
   const [d, set] = useState<Drafts>({ groups: [], pools: [] });
   useEffect(() => {
-    if (mockMode) {
-      const ctrl = new AbortController();
-      void apiRequest<Preview>('/mock/resources', { signal: ctrl.signal })
-        .then(({ data }) => {
-          if (ctrl.signal.aborted) return;
-          revision.current = data.revision;
-          set(data.resources);
-        })
-        .catch((e) => {
-          if (!ctrl.signal.aborted) fail(formatUserFacingError(e));
-        })
-        .finally(() => {
-          if (!ctrl.signal.aborted) loading(false);
-        });
-      return () => ctrl.abort();
-    }
     const reload = (e: StorageEvent) => {
       if (e.key && e.key !== key) return;
       refresh();
@@ -116,30 +95,11 @@ export function useDrafts() {
       }
     };
     refresh();
+    setBusy(false);
     window.addEventListener('storage', reload);
     return () => window.removeEventListener('storage', reload);
   }, []);
   const save = async (next: Drafts) => {
-    if (mockMode) {
-      if (!revision.current || busy) return false;
-      loading(true);
-      try {
-        validate(next, d);
-        const { data } = await apiRequest<Preview>('/mock/resources', {
-          method: 'PUT',
-          body: { revision: revision.current, resources: next },
-        });
-        revision.current = data.revision;
-        set(data.resources);
-        message.success('模拟数据已更新');
-        return true;
-      } catch (e) {
-        message.error(formatUserFacingError(e));
-        return false;
-      } finally {
-        loading(false);
-      }
-    }
     try {
       const current = readDrafts();
       if (JSON.stringify(d) !== JSON.stringify(current)) {

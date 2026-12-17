@@ -27,7 +27,6 @@ import {
   TASK_STATUS_LABELS,
 } from '@/services/tasksApi';
 import { isUnknownOutcomeError } from '@/services/pendingIntents';
-import { previewPrefix } from '@/services/mockMode';
 import { ApiError, formatUserFacingError } from '@/services/http';
 import type { LibrarySummary } from '@/services/types';
 
@@ -36,7 +35,7 @@ import { availableLibraries, changeMembership } from '@/services/libraryMembersh
 type MembershipRequest = { operation: string; library: LibrarySummary; managed: boolean };
 
 function useMembershipChange(scope: string) {
-  const key = previewPrefix + 'tape-vault.membership.' + scope;
+  const key = 'tape-vault.membership.' + scope;
   const [original, setOriginal] = useState<MembershipRequest | null>(() => {
     try { return JSON.parse(localStorage.getItem(key) ?? 'null'); } catch { return null; }
   });

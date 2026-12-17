@@ -215,9 +215,6 @@ function Topology({ lib }: { lib: LibrarySummary }) {
           edit={() => showForm('edit')}
           reload={refresh}
           deleted={refresh}
-          drives={drives}
-          storage={storage ?? []}
-          ie={ie ?? []}
         />
         {form && lib.namespace && (
           <LogicalLibraryFormDrawer

@@ -71,7 +71,6 @@ export function unavailableReason(
   driveSerials?: ReadonlyMap<number, string>,
 ) {
   if (resolveTapePurpose(tape) === 'cleaning' || tape.media_type === 'CLN') return '清洗带';
-  if (tape.media_group) return '已加入介质组 ' + tape.media_group;
   if (tape.assignment || resolveTapePoolId(tape) || resolveTapePoolName(tape)) {
     return '已分配至 ' + (resolveTapePoolName(tape) || '其他磁带池');
   }

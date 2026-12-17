@@ -261,7 +261,6 @@ export async function prepareReturn(row: IeRow, target: string | undefined, sign
     namespace,
     barcode,
     epoch: context.window.accepting,
-    source: tape.address,
     destination: 'homeslot',
     pool: row.pool_id ?? null,
     volume: resolveTapeVolumeUuid(tape),

@@ -668,7 +668,6 @@ const TapesPage: React.FC = () => {
           const poolName = resolveTapePoolName(record);
           const llName = resolveTapeLogicalLibraryName(record);
           const llId = resolveTapeLogicalLibraryId(record);
-          if(record.media_group)return <Space direction="vertical" size={0}><span>{record.storage_pool||'未加入存储池'}</span><span>{record.media_group}</span></Space>;
           if (!poolId) {
             return (
               <Space direction="vertical" size={2}>

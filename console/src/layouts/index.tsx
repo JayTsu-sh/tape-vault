@@ -1,7 +1,3 @@
-import { mockMode } from '@/services/mockMode';
-import { apiRequest } from '@/services/http';
-import { PENDING_INTENTS_STORAGE_KEY } from '@/services/pendingIntents';
-import { Popconfirm, message } from 'antd';
 import React, { useMemo } from 'react';
 import {
   Alert,
@@ -145,7 +141,6 @@ const ShellInner: React.FC = () => {
             </svg>
           </span>
           <span className={styles['tv-header-title']}>Tape Vault 磁带库管理平台</span>
-          {mockMode && <Tag className={styles['tv-header-badge']}>模拟环境 · 不连接真实设备</Tag>}
           {isReadOnly && <Tag className={styles['tv-header-badge']}>只读模式</Tag>}
         </div>
 
@@ -164,26 +159,6 @@ const ShellInner: React.FC = () => {
                 options={libraryOptions}
               />
             </div>
-          )}
-          {mockMode && (
-            <Popconfirm
-              title="重置全部模拟数据？"
-              description="所有访问者的模拟变更将被清空，恢复初始示例。"
-              okText="确认重置"
-              onConfirm={async () => {
-                try {
-                  await apiRequest('/mock/reset', { method: 'POST' });
-                  localStorage.removeItem(PENDING_INTENTS_STORAGE_KEY);
-                  sessionStorage.removeItem('mock.tv_pool_create_receipts_v1');
-                  sessionStorage.removeItem('mock.tv_replicated_pool_receipts_v1');
-                  window.location.assign('/console/overview');
-                } catch {
-                  message.error('模拟数据重置失败');
-                }
-              }}
-            >
-              <Button ghost>重置模拟数据</Button>
-            </Popconfirm>
           )}
           <Badge count={activeCount} size="small" offset={[-2, 2]}>
             <Button

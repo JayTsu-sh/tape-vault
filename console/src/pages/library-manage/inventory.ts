@@ -252,8 +252,3 @@ export function belongs(cell: Cell, logical: LogicalLibraryRecord) {
 export function ownerOf(cell: Cell, logical: LogicalLibraryRecord[]) {
   return logical.find((l) => belongs(cell, l));
 }
-export function compatibleScope(a: Cell, b: Cell, snapshot: Snapshot) {
-  if (!snapshot.logical.length) return !snapshot.scopeBlock && !snapshot.lib.logical_partitioning_enabled;
-  const owner = ownerOf(a, snapshot.logical);
-  return !!owner && belongs(b, owner);
-}

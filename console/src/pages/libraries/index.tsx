@@ -1,4 +1,3 @@
-import { mockMode } from '@/services/mockMode';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
@@ -930,9 +929,9 @@ const LibrariesPage: React.FC = () => {
               size="small"
               type="link"
               icon={<EyeOutlined />}
-              onClick={() => mockMode ? openTopology(record) : void loadDetail(record, 'basic')}
+              onClick={() => void loadDetail(record, 'basic')}
             >
-              {mockMode ? '拓扑视图' : '详情'}
+              详情
             </Button>
             <Button
               size="small"
