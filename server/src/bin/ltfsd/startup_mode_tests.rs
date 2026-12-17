@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn startup_without_a_business_mode_is_rejected_and_owner_starts_without_libraries_config() {
+fn startup_without_a_business_mode_is_rejected_and_legacy_flags_are_removed() {
     let mut argv = vec![
         "ltfsd",
         "--id",
@@ -23,11 +23,25 @@ fn startup_without_a_business_mode_is_rejected_and_owner_starts_without_librarie
     assert!(require_startup_mode(&args).is_err());
     argv.push("--fdb-owner-writable");
     let args = Args::try_parse_from(&argv).unwrap();
-    assert!(args.libraries_config.is_none());
     assert!(require_startup_mode(&args).is_ok());
+
+    for legacy in [
+        &["--libraries-config", "/tmp/libraries.json"][..],
+        &["--expand-libraries-offline"][..],
+        &["--add-libraries-offline"][..],
+        &["--replace-drive-offline", "D1=D2"][..],
+        &["--remove-drive-offline", "D1"][..],
+    ] {
+        let mut with_legacy = argv.clone();
+        with_legacy.extend_from_slice(legacy);
+        assert!(
+            Args::try_parse_from(&with_legacy).is_err(),
+            "legacy flag {legacy:?} must be rejected"
+        );
+    }
+
     argv.extend(["--http-vip", "127.0.0.2", "--http-vip-interface", "lo"]);
     let args = Args::try_parse_from(&argv).unwrap();
-    assert!(args.libraries_config.is_none());
     assert!(require_startup_mode(&args).is_ok());
 }
 
@@ -42,8 +56,6 @@ fn offline_acquire_requires_the_original_operation_and_drain_confirmation() {
         "127.0.0.1:7400",
         "--data-dir",
         "/tmp/node",
-        "--libraries-config",
-        "/tmp/libraries.json",
         "--fdb-cluster-file",
         "/tmp/fdb.cluster",
         "--verify-library-acquire-offline",
@@ -69,8 +81,6 @@ fn verify_release_requires_original_identity_and_offline_peers() {
         "127.0.0.1:7400",
         "--data-dir",
         "/tmp/node",
-        "--libraries-config",
-        "/tmp/libraries.json",
         "--fdb-cluster-file",
         "/tmp/fdb.cluster",
         "--verify-library-release-offline",
@@ -235,7 +245,7 @@ fn owner_readonly_requires_fdb_and_rejects_legacy_write_options() {
 }
 
 #[test]
-fn fdb_owner_modes_allow_omitting_libraries_config_for_zero_library_startup() {
+fn fdb_owner_modes_support_zero_library_startup() {
     for mode in ["--fdb-owner-readonly", "--fdb-owner-writable"] {
         let args = Args::try_parse_from([
             "ltfsd",
@@ -254,7 +264,6 @@ fn fdb_owner_modes_allow_omitting_libraries_config_for_zero_library_startup() {
             mode,
         ])
         .unwrap();
-        assert!(args.libraries_config.is_none());
         assert!(require_startup_mode(&args).is_ok());
 
         let with_s3 = Args::try_parse_from([
@@ -277,7 +286,6 @@ fn fdb_owner_modes_allow_omitting_libraries_config_for_zero_library_startup() {
             mode,
         ])
         .unwrap();
-        assert!(with_s3.libraries_config.is_none());
         assert!(with_s3.fdb_s3);
     }
 }

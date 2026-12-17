@@ -517,3 +517,40 @@ fn cli_library_onboard_status_displays_progress_blocked_reason_online_receipt_an
 
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn cli_rejects_removed_fdb_init_and_native_barrier_subcommands() {
+    for argv in [
+        &[
+            "-e",
+            "127.0.0.1:1",
+            "--library",
+            "CH-1",
+            "fdb",
+            "init",
+            "--cluster-file",
+            "/tmp/fdb.cluster",
+            "--namespace",
+            "00000000-0000-0000-0000-000000000001",
+        ][..],
+        &[
+            "-e",
+            "127.0.0.1:1",
+            "--library",
+            "CH-1",
+            "library",
+            "native-barrier",
+            "--challenge",
+            "00000000-0000-0000-0000-000000000001",
+        ][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+            .args(argv)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "legacy subcommand {argv:?} must be rejected"
+        );
+    }
+}

@@ -70,14 +70,6 @@ Options:
           FDB owner 单文件上传/下载暂存上限（MiB；默认 131072）
       --fdb-read-headroom-mib <FDB_READ_HEADROOM_MIB>
           FDB owner 本地读取预留文件系统余量（MiB；默认 1024，可为 0）
-      --libraries-config <LIBRARIES_CONFIG>
-          带库 JSON 配置（default_library、libraries）；空库初始化使用同一配置
-      --expand-libraries-offline
-          全集群停机后逐节点执行，将新带库写入本地 Raft 配置记录后退出
-      --replace-drive-offline <OLD=NEW>
-          记录原离线换驱参数，格式 OLD=NEW；活动设备变更需要 FDB 身份迁移
-      --remove-drive-offline <SERIAL>
-          记录原离线退役参数，使用真实 VPD 序列号；活动设备变更需要 FDB 身份迁移
       --changer-serial <CHANGER_SERIAL>
           仅元数据模式可用，查询单个真实带库的 FDB 路由
       --batch-mib <BATCH_MIB>
