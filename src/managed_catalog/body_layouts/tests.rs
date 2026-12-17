@@ -599,6 +599,61 @@ async fn namespace_cleanup_owns_layout_domain_and_rejects_orphan_reinitializatio
     }
 }
 
+struct BodyOnly(std::cell::Cell<usize>);
+impl crate::scsi::transport::ScsiTransport for BodyOnly {
+    fn identity(&self) -> &str {
+        "fixed body"
+    }
+    fn execute_read(
+        &self,
+        cdb: &[u8],
+        buf: &mut [u8],
+        _: u32,
+    ) -> crate::error::Result<crate::scsi::device::ScsiResult> {
+        use crate::scsi::cdb;
+        match self.0.get() {
+            0 => {
+                assert_eq!(cdb, cdb::read_position());
+                buf.fill(0);
+                self.0.set(1);
+                body_response(20)
+            }
+            2 => {
+                assert_eq!(cdb, cdb::read_6(false, 64 * 1024));
+                buf[0] = b'x';
+                self.0.set(3);
+                body_response(1)
+            }
+            _ => panic!("unexpected extra read {cdb:?}"),
+        }
+    }
+    fn execute_no_data(
+        &self,
+        cdb: &[u8],
+        _: u32,
+    ) -> crate::error::Result<crate::scsi::device::ScsiResult> {
+        assert_eq!(self.0.replace(2), 1);
+        assert_eq!(cdb, crate::scsi::cdb::locate_16(1, 100, true, false));
+        body_response(0)
+    }
+    fn execute_write(
+        &self,
+        _: &[u8],
+        _: &[u8],
+        _: u32,
+    ) -> crate::error::Result<crate::scsi::device::ScsiResult> {
+        panic!("unexpected write")
+    }
+}
+fn body_response(transferred: usize) -> crate::error::Result<crate::scsi::device::ScsiResult> {
+    Ok(crate::scsi::device::ScsiResult {
+        status: 0,
+        sense: crate::scsi::sense::SenseInfo::from_bytes(&[]),
+        transferred,
+        duration_ms: 1,
+    })
+}
+
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；校验内存布局和已发布对象预取"]
 async fn inline_read_plan_verifies_fdb_and_prefetch_requires_current_head() {
@@ -609,6 +664,8 @@ async fn inline_read_plan_verifies_fdb_and_prefetch_requires_current_head() {
     catalog.begin_import(namespace).await.unwrap();
     let mut proof = verified(layout(1));
     proof.receipt.namespace = namespace;
+    let digest: [u8; 32] = Sha256::digest(b"x").into();
+    proof.receipt.content_digest = ContentDigest::Sha256(digest);
     proof.receipt.copy_id = derive_copy_id(&proof.receipt);
     let binding = catalog
         .stage_test_body_layout(Uuid::new_v4(), &proof)
@@ -635,20 +692,69 @@ async fn inline_read_plan_verifies_fdb_and_prefetch_requires_current_head() {
         copy_id: binding.copy,
     };
     let tr = catalog.db.create_trx().unwrap();
-    store_upload_digests_at(&tr, &proof.receipt, &[[17; 32]])
+    store_upload_digests_at(&tr, &proof.receipt, &[digest])
         .await
         .unwrap();
     let key = head_key(namespace, binding.file);
     tr.set(&key, &encode_head(&head));
     tr.commit().await.unwrap();
+    catalog
+        .require_cold_read_layout(namespace, binding.file, &head)
+        .await
+        .unwrap();
+    // Cold body I/O is directed solely by the FDB plan. The transport accepts
+    // one positioning check, the original extent and one payload read.
+    let label =
+        crate::ltfs::label::LtfsLabel::new(plan.volume(), 'b', plan.block_size(), "test".into());
+    let device = BodyOnly(std::cell::Cell::new(0));
+    let mut body = Vec::new();
+    crate::ltfs::volume::read_extent_plan_sequential_to_writer(
+        &device,
+        &label,
+        plan.path(),
+        plan.length(),
+        plan.extents(),
+        &mut body,
+    )
+    .unwrap();
+    assert_eq!(body, b"x");
+    assert_eq!(
+        binding.content_digest,
+        ContentDigest::Sha256(Sha256::digest(&body).into())
+    );
+    assert_eq!(device.0.get(), 3);
     let (prefetched, checksums) = catalog
         .prefetch_whole_checksums(namespace, binding.file, &head)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(prefetched, binding);
-    assert_eq!(checksums.digests, [[17; 32]]);
+    assert_eq!(checksums.digests, [digest]);
+
+    // 保持当前版本，单独验证布局损坏。
+    let object = chunk_key(namespace, binding.manifest, 0);
+    let original = proof.layout.chunk(binding.manifest, 0).unwrap();
+    let mut damaged = original.clone();
+    *damaged.last_mut().unwrap() ^= 1;
     let tr = catalog.db.create_trx().unwrap();
+    tr.set(&object, &damaged);
+    tr.commit().await.unwrap();
+    assert!(matches!(
+        catalog
+            .require_cold_read_layout(namespace, binding.file, &head)
+            .await,
+        Err(CatalogError::Corrupt(_))
+    ));
+    assert!(
+        catalog
+            .prepare_inline_body_read_plan_at(&binding, &ordinary, maximum)
+            .await
+            .is_err()
+    );
+
+    // 恢复完整布局，仅让原读取版本过期。
+    let tr = catalog.db.create_trx().unwrap();
+    tr.set(&object, &original);
     tr.set(
         &key,
         &encode_head(&FileHead {
@@ -656,23 +762,19 @@ async fn inline_read_plan_verifies_fdb_and_prefetch_requires_current_head() {
             ..head.clone()
         }),
     );
-    let object = chunk_key(namespace, binding.manifest, 0);
-    let mut bytes = proof.layout.chunk(binding.manifest, 0).unwrap();
-    *bytes.last_mut().unwrap() ^= 1;
-    tr.set(&object, &bytes);
     tr.commit().await.unwrap();
+    assert!(matches!(
+        catalog
+            .require_cold_read_layout(namespace, binding.file, &head)
+            .await,
+        Err(CatalogError::MediaUnavailable)
+    ));
     assert!(
         catalog
             .prefetch_whole_checksums(namespace, binding.file, &head)
             .await
             .unwrap()
             .is_none()
-    );
-    assert!(
-        catalog
-            .prepare_inline_body_read_plan_at(&binding, &ordinary, maximum)
-            .await
-            .is_err()
     );
 }
 
