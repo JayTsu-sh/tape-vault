@@ -12,10 +12,10 @@
 
 | 来源 | 已记录的要求 | 没有由此选定的实现细节 |
 | --- | --- | --- |
-| [18：QG 失效表，第 185 行](/work/jay/tape-rs/.scratch/ltfs-ha/issues/18-raft-execution-contract.md:185) | 到期仍未取得可接受多数派证据，或无法可信判断时效，则失效；已过期不能续用旧轮次 | 没有定义 Pending/Confirmed，也没有规定结果必须向所有读者公开后才算接受 |
-| [18：过期与续期竞争，第 196 行](/work/jay/tape-rs/.scratch/ltfs-ha/issues/18-raft-execution-contract.md:196) | 接受新证据前检查原截止；不得借迟到结果掩盖过期；明确原子更新/交付机制待设计 | 接受的并发生效点仍未定；不等于“调用返回或最后描述符写入必须早于 D” |
-| [18：RQ，第 291—299 行](/work/jay/tape-rs/.scratch/ltfs-ha/issues/18-raft-execution-contract.md:291) | safe/apply/上下文匹配；截止来自原 t0+T；请求在途不延期；过期终止；一条资格请求在途 | “证据尚未完成”与“全部证据完成后证明尚未公开”没有被明确规定为相同状态 |
-| [第 30 轮后加解释](/work/jay/tape-rs/.scratch/ltfs-ha/renewal-time-evidence.md:1)及[18 后加段落，第 533 行](/work/jay/tape-rs/.scratch/ltfs-ha/issues/18-raft-execution-contract.md:533) | 把 P 明确定为非接受，否决无人观察时 C>D 的分支 | 这是后续设计解释；不是前面用户逐项接受的原始 C<D 条件 |
+| [18：QG 失效表，第 185 行](../../.scratch/ltfs-ha/issues/18-raft-execution-contract.md#已接受的失效与保持规则) | 到期仍未取得可接受多数派证据，或无法可信判断时效，则失效；已过期不能续用旧轮次 | 没有定义 Pending/Confirmed，也没有规定结果必须向所有读者公开后才算接受 |
+| [18：过期与续期竞争，第 196 行](../../.scratch/ltfs-ha/issues/18-raft-execution-contract.md#续期必须来自可核验的新证据) | 接受新证据前检查原截止；不得借迟到结果掩盖过期；明确原子更新/交付机制待设计 | 接受的并发生效点仍未定；不等于“调用返回或最后描述符写入必须早于 D” |
+| [18：RQ，第 291—299 行](../../.scratch/ltfs-ha/issues/18-raft-execution-contract.md#已裁定周期多数派确认与保守期限刷新) | safe/apply/上下文匹配；截止来自原 t0+T；请求在途不延期；过期终止；一条资格请求在途 | “证据尚未完成”与“全部证据完成后证明尚未公开”没有被明确规定为相同状态 |
+| [第 30 轮后加解释](../../.scratch/ltfs-ha/renewal-time-evidence.md)及[18 后加段落，第 533 行](../../.scratch/ltfs-ha/issues/18-raft-execution-contract.md#自动推进发布后时间证明与保持原到期契约) | 把 P 明确定为非接受，否决无人观察时 C>D 的分支 | 这是后续设计解释；不是前面用户逐项接受的原始 C<D 条件 |
 
 因此可以重新选择接受点，但必须保持原要求的可观察行为。若未来另行明确要求“确认对读者公开本身必须在 D 前”，则本候选不满足；那是需要单独记录的更强产品要求。
 

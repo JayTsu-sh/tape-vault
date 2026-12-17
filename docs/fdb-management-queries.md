@@ -1,6 +1,6 @@
 # 原生 FDB 带库与磁带查询
 
-`library list/show` 和 `tape list/show` 直接使用原生 FDB 管理查询。读取不调用 EE、不发设备命令、不刷新库存、不修改归属，也不回退 SQLite。设备库存由当前 owner 的周期采集提供；显式 rescan、导入及管理变更属于其他操作。
+`library list/show` 和 `tape list/show` 直接使用原生 FDB 管理查询。读取不调用 EE、不发设备命令、不刷新库存、不修改归属，也不回退 SQLite。设备库存由机械手执行者采集；显式 rescan、导入及管理变更属于其他操作。
 
 ## 命令
 
@@ -28,8 +28,6 @@ Tape 管理分页默认及最大 100 条（limit 为 1–100），与 S3 ListObj
 
 `active_node` 及逐设备执行权的现役含义统一见 [节点与执行权](management-model.md#节点与执行权)。库级观测不是设备租约或实时 I/O 可用性的证明；实际数据操作仍执行原有许可、PR 和 FDB 栅栏核验。
 
-`GET /readyz?library=SERIAL` 是数据服务就绪探针。受管机械操作（包括空闲读挂载自动退带）持有持久屏障时，仍返回503，正文包含 `ready=false`、`reason=library_busy`、`retryable=true` 及原库、owner、round。这表示该次检查被机械操作阻挡，不能据此判定owner失权，也不能据此获得执行许可。参与节点保留owner原503正文；不会把该原因改成笼统的owner不可服务。执行资格、路由或FDB不可核实时仍失败，不能只按 `retryable` 字段认定安全。维护结束后仍核验全部原有前提，满足才返回200。
-
 `library list` 的 inventory 是采样节点/轮次/时间摘要；`library show` 包含完整 volumes/drives。两者都有库存计数和年龄，库存缺失时计数与年龄为 null，不能将未知显示为空库。库存与巡检由不同事务依次发布，合法的中间记录对可以有不同采样时间。
 
 Tape 清单合并已观测的物理条码与 FDB 分配记录，包含未分配实带（包括清洗带）及已分配但当前库存未观测到的盘。池过滤仅返回该库该池的管理归属。`presence` 区分 `unknown`、`observed`、`not_observed`；后者仅表示那次库存中未发现，不自动推断磁带已导出或丢失。
@@ -39,6 +37,14 @@ Tape 清单合并已观测的物理条码与 FDB 分配记录，包含未分配�
 `assignment` 保留池、volume、online、blacklisted、offline_message 及修订号，`location` 与 `observation` 保留物理观测及来源。磁带 list/show 的顶层 `offline_message` 与归属中的同名字段来自同一 FDB 查询；上线会按原管理流程清除说明。online 是管理策略，不等于介质健康或当前可读；没有单盘采集事实时 health/capacity 为 null，不推断健康、零容量或可写。metadata volume 绑定也不单独证明文件索引已导入或 S3 内容可读。
 
 查询验证活动路由、缓存/通知证明、所读取的归属索引、池和卷反向绑定。损坏返回 500 且不可重试，临时 FDB 不可用返回 503；不自动补字段、修复记录或从本地状态伪造成功。查询并发沿用有界管理预算。实际设备操作与异步任务仍须单独验收。
+
+## 数据服务就绪探针
+
+`GET /readyz?library=SERIAL` 只检查指定库。省略查询参数时检查配置的全部路由。未知序列号返回 404。FDB 元数据只读模式检查目录路由，owner 模式还检查交还状态及可服务的驱动器。成功返回 200，正文含 `ready=true` 和 `mode`。一次成功不会授予执行许可，也不保证可写容量。
+
+当前 FDB 路径遇到路由不可用、交还中或没有可服务驱动器等情况时返回 503，正文可只有 `error`。本地无可服务驱动器时可探测远端，按状态码判断可用性。监控不能依赖远端错误正文透传，也不能据一次 503 推断 owner 失权。详见[探针实现](../src/daemon/http/catalog/readiness.rs)。
+
+**忙碌响应的验收要求。** [历史版本 3bc8cf2 的实测](physical-acceptance-20261108.md#机械暂忙就绪诊断修复与实带补验3bc8cf2)覆盖了以下行为，逐驱动器路径仍需单独验证。当受管机械操作（含空闲读挂载自动退带）的持久屏障阻挡本次检查时，目标为返回 503，携带 `ready=false`、`reason=library_busy`、`retryable=true` 及原库、owner、round。参与节点应保留原 503 正文。验收需区分本地忙、远端忙、其他驱动器仍可服务及依赖不可核验。维护结束后仍须重新检查所有前提，不能只凭 `retryable` 认定安全。
 
 ## 真实 B 库验收（2026-11-06）
 

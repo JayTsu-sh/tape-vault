@@ -2,7 +2,7 @@
 
 命令语法、选项、异步任务与常用流程见[命令行参考手册](cli-reference.md)。
 
-当前受管 SDK/HTTP 合同见 [FoundationDB](foundationdb.md)、[ADR 0006](adr/0006-managed-tape-read-layout-admission.md)；当前部署与接续以 [最新交接](../.scratch/ltfs-ha/handoff-to-codex.md) 为准。以下接口与工作流以现行规范为准；历史实验不覆盖现行 FDB 协议。
+当前受管 SDK/HTTP 合同见 [FoundationDB](foundationdb.md)、[ADR 0006 正文布局与摘要准入](adr/0006-managed-tape-read-layout-admission.md)；当前部署与接续以 [最新交接](../.scratch/ltfs-ha/handoff-to-codex.md) 为准。以下接口与工作流以现行规范为准；历史实验不覆盖现行 FDB 协议。
 
 `ltfsctl`、Rust 文件 SDK 和 FDB 模式的 `tape-fuse` 通过 ltfsd 的 FDB HTTP 接口访问带库。节点地址可重复指定。Rust 使用 `tape_rs::client::fdb::FdbClient::new(endpoints)?`，请求显式选择真实带库序列号和池 UUID。FUSE 在挂载时固定 namespace 和池。HTTP 和 S3 的统一入口可使用 [ltfsd 内置 HTTP VIP](http-vip.md)。
 
@@ -10,7 +10,7 @@
 
 写入候选及自动装载遵循 FDB 池策略、介质/驱动兼容性、容量与文件数预算、原卷绑定和恢复屏障。现行执行边界见 [FoundationDB 上传](foundationdb.md#上传)，调度优化目标见 [介质与索引](design/media-and-index.md)。尚未绑定的请求可按协议规划目标；已绑定或结果未知的操作先恢复原尝试，不自动换带重发。不要将历史条码排序、LRU 或整库 owner 当作当前调度合同。
 
-HTTP 接入使用 axum / Hyper。文件上传按块接收；下载遵循原版本与物理来源校验。S3 已批准的分块流式校验和整对象校验回退见 [ADR 0006](adr/0006-managed-tape-read-layout-admission.md)。请求断开或等待超时后，使用原请求身份查询持久状态。上传和转发限制见 [FoundationDB](foundationdb.md#上传) 与 [S3 接口](s3.md)。
+HTTP 接入使用 axum / Hyper。文件上传按块接收；下载遵循原版本与物理来源校验。S3 已批准的分块流式校验和整对象校验回退见 [ADR 0006 正文布局与摘要准入](adr/0006-managed-tape-read-layout-admission.md)。请求断开或等待超时后，使用原请求身份查询持久状态。上传和转发限制见 [FoundationDB](foundationdb.md#上传) 与 [S3 接口](s3.md)。
 
 设备接管时，驱动器内仍有盒带不代表介质已经上带。新 owner 在设备隔离完成后显式执行 LOAD 并等待就绪，再识别和恢复卷；这覆盖计划停机已执行 UNLOAD、但没有把盒带移回槽位的情况。磁带恢复时间还包含机械定位和索引链检查，HTTP 就绪不等于池里已有可写磁带。
 
@@ -21,7 +21,7 @@ HTTP 接入使用 axum / Hyper。文件上传按块接收；下载遵循原版�
 
 ## 集群 HTTP 管理接口
 
-本页只维护文件 SDK/FUSE 的使用与语义。资源及介质管理见 [管理模型](management-model.md)、[CLI](cli-reference.md)、[FDB 管理任务](foundationdb.md#管理策略与持久化任务) 和 [管理查询](fdb-management-queries.md)。现场容量的历史验证见 [报告](../.scratch/ltfs-ha/reports/admin-capacity-physical-20261020.html)，不代替当前模型的现场验收。
+本页只维护文件 SDK/FUSE 的使用与语义。资源及介质管理见 [管理模型](management-model.md)、[CLI](cli-reference.md)、[FDB 管理任务](foundationdb.md#管理策略与持久化任务) 和 [管理查询](fdb-management-queries.md)。现场容量的历史验证见 [报告（存档索引）](research/physical-evidence-index.md#admin-capacity-physical-20261020)，不代替当前模型的现场验收。
 
 ## 文件客户端使用
 
@@ -41,12 +41,12 @@ tape-fuse -e NODE1:7401 -e NODE2:7401 -e NODE3:7401 \
 ## 完成语义
 
 - `ltfsctl fdb upload` 通过原回执确认物理提交和 FDB 发布。删除也等待相应提交，介质空间由独立回收任务处理。
-- FDB 挂载的 `flush`、`close` 和 `fsync` 等待 S4 和原回执。结果未确认时保留原请求日志并报告错误。
+- 应用需要归档确认时显式调用 `fsync` 并检查返回值。FDB 写句柄的 `flush` 会等待 S4 和原回执。关闭可能触发 `flush`，但句柄释放仍会保留未确认的上传，不能单凭 `close` 成功确认落带。恢复沿用原请求日志。
 - 删除响应丢失会返回结果未定，不自动按路径重发，避免删除随后创建的新版本。
 - 写入支持 `O_RDWR`、非截断打开、任意偏移覆盖、`O_APPEND` 和任意长度截断；多个写句柄共享内容及上传状态。非截断写首次需要完整下载旧内容。`O_EXCL` 提供只创建保护。
-- 服务端读取只选择已提交文件；只有服务端在途版本且没有本地文件时返回 `EBUSY`。首次读打开下载整个已提交文件，因此可能等待磁带读取。 受管正文的布局与摘要准入以 [ADR 0006](adr/0006-managed-tape-read-layout-admission.md) 为准；缺少满足当前合同的可信布局或摘要时不得用仅长度校验的历史路径冒充合法读取。错误或部分正文不发布为完整缓存。同一 inode 的本地句柄共享内容，本挂载写入在 fsync/close 前可读；覆盖和截断对旧句柄及映射可见。删除后已有句柄继续引用旧文件，同名重建使用新 inode。
+- 服务端读取只选择已提交文件；只有服务端在途版本且没有本地文件时返回 `EBUSY`。首次读打开下载整个已提交文件，因此可能等待磁带读取。 受管正文的布局与摘要准入以 [ADR 0006 正文布局与摘要准入](adr/0006-managed-tape-read-layout-admission.md) 为准；缺少满足当前合同的可信布局或摘要时不得用仅长度校验的历史路径冒充合法读取。错误或部分正文不发布为完整缓存。同一 inode 的本地句柄共享内容，本挂载写入在 fsync/close 前可读；覆盖和截断对旧句柄及映射可见。删除后已有句柄继续引用旧文件，同名重建使用新 inode。
 - `mkdir`/`rmdir` 等待 LTFS 索引提交；空目录跨挂载和节点接管保留。`mkdir` 要求父目录存在，`rmdir` 拒绝非空目录及在途子路径。目录流在打开时取快照。
-- `rename` 使用带版本条件的持久双路径请求。源和目标涉及多个卷时，所有参与卷完成各自的提交屏障后才发布改名。支持同类型目标替换及 `RENAME_NOREPLACE`，目录替换要求目标为空。详见 [FDB rename](foundationdb.md#fuse-rename-持久改名)。
+- `rename` 使用带版本条件的持久双路径请求。源和目标涉及多个卷时，所有参与卷完成各自的提交屏障后才发布改名。支持同类型目标替换及 `RENAME_NOREPLACE`，目录替换要求目标为空。详见 [FDB rename](fdb-rename.md#fuse-rename-持久改名)。
 
 `user.tape.state=local` 表示本地内容尚未上传，不能据此认为已归档。其他 user.tape 属性描述服务端已提交版本。
 
@@ -54,7 +54,7 @@ tape-fuse -e NODE1:7401 -e NODE2:7401 -e NODE3:7401 \
 
 ## 当前限制与验证范围
 
-当前提供 `user.tape.state`、`user.tape.generation`、`user.tape.version`（FDB namespace、inode 和逻辑版本）、`user.tape.barcode`、`user.tape.sha256`，并透传已提交文件的索引修改时间与文件 xattr。索引 xattr 名称放在 `user.` 命名空间，已有该前缀则不重复添加；内置 `user.tape.*` 属性优先。文本按 UTF-8 返回，Base64 值解码为字节，损坏编码返回 EIO。原生目录的修改时间已透传；合成根目录、旧缓存推导的目录及缺失或非法时间回退为 Unix epoch。HTTP 下载已去掉 256 MiB 上限：设备线程分块写入服务端暂存目录下的匿名临时文件，完成后由 HTTP 异步任务流式发送。临时文件在最后一个句柄关闭时自动回收；服务端需要容纳并发下载的临时磁盘空间。S3 单范围读取按已发布 FDB 布局及必要物理证据执行，验证规则见 [S3 接口](s3.md) 与 [ADR 0006](adr/0006-managed-tape-read-layout-admission.md)。采用内核页缓存和默认 write-through，不启用异步 writeback-cache，也不再依赖 `FUSE_DIRECT_IO_ALLOW_MMAP`。每次 open 不设置 KEEP_CACHE，避免无条件复用旧页；支持读写混合打开；共享可写映射不属于当前承诺或 LE 官方只读 mmap 支持范围。
+当前提供 `user.tape.state`、`user.tape.generation`、`user.tape.version`（FDB namespace、inode 和逻辑版本）、`user.tape.barcode`、`user.tape.sha256`，并透传已提交文件的索引修改时间与文件 xattr。索引 xattr 名称放在 `user.` 命名空间，已有该前缀则不重复添加；内置 `user.tape.*` 属性优先。文本按 UTF-8 返回，Base64 值解码为字节，损坏编码返回 EIO。原生目录的修改时间已透传；合成根目录、旧缓存推导的目录及缺失或非法时间回退为 Unix epoch。HTTP 下载已去掉 256 MiB 上限：设备线程分块写入服务端暂存目录下的匿名临时文件，完成后由 HTTP 异步任务流式发送。临时文件在最后一个句柄关闭时自动回收；服务端需要容纳并发下载的临时磁盘空间。S3 单范围读取按已发布 FDB 布局及必要物理证据执行，验证规则见 [S3 接口](s3.md) 与 [ADR 0006 正文布局与摘要准入](adr/0006-managed-tape-read-layout-admission.md)。采用内核页缓存和默认 write-through，不启用异步 writeback-cache，也不再依赖 `FUSE_DIRECT_IO_ALLOW_MMAP`。每次 open 不设置 KEEP_CACHE，避免无条件复用旧页；支持读写混合打开；共享可写映射不属于当前承诺或 LE 官方只读 mmap 支持范围。
 
 纯软件测试覆盖删除提交、接管、墓碑回收、删除响应丢失不重放，257 MiB 文件上传/下载逐字节校验、提交等待超时后的查询、提前文件标记拒绝短读，以及适配器的关闭/同步、随机写、多写句柄、追加、截断、目录和错误映射。可显式运行使用内存后端的内核挂载测试，不接触磁带：
 
@@ -64,7 +64,7 @@ cargo test -p tape-fuse -- --ignored
 
 2026-10-20 已在物理节点显式运行四项默认忽略用例：内核 VIP 地址生命周期、VIP 进程暂停/恢复/退出/强杀、增量 XML 导出及官方 XSD 校验、百万文件索引解析，均通过。VIP 使用隔离网络中的真实内核、HTTP 和 ARP，控制日志提交按用例模拟；本轮不访问磁带。结果、资源测量、清理核验及复用步骤见[验收摘要](../.scratch/ltfs-ha/reports/ignored-four-physical-20261020-summary.html)。默认测试的环境门控保持不变。
 
-2026-11-04 已在209的真实内核FUSE和A库AA0017L8上验证显式FDB模式的创建、读写、fsync、随机写/追加/截断、多句柄、目录与文件改名、二进制xattr、链接、删除/同名重建及全新缓存重挂；独立S3读回的长度和摘要一致。首轮发现并修复了删除历史head导致后续rename误判的问题，原任务接续与剩余检查通过。见[FUSE物理验收报告](../.scratch/ltfs-ha/reports/fuse-fdb-physical-20261104.md)。写入中故障迁移和断电未在本轮测试。此前Holo范围作为[历史记录](../.scratch/ltfs-ha/holo-file-client-20260924.md)保留。
+2026-11-04 已在209的真实内核FUSE和A库AA0017L8上验证显式FDB模式的创建、读写、fsync、随机写/追加/截断、多句柄、目录与文件改名、二进制xattr、链接、删除/同名重建及全新缓存重挂；独立S3读回的长度和摘要一致。首轮发现并修复了删除历史head导致后续rename误判的问题，原任务接续与剩余检查通过。见[FUSE物理验收报告（存档索引）](research/physical-evidence-index.md#fuse-fdb-physical-20261104)。写入中故障迁移和断电未在本轮测试。此前Holo范围作为[历史记录](../.scratch/ltfs-ha/holo-file-client-20260924.md)保留。
 
 
 ## 元数据与文件身份
@@ -75,7 +75,7 @@ FDB 文件缓存即使 SHA-256 相同，也核对 namespace、inode 和逻辑版
 
 `Backend::list_dir` 返回 `DirectoryListing`，携带本次捕获的目录版本和子项；`DirItem.version` 携带后端提供的子项版本。FDB 列举保留真实父子身份，目录项与 lookup 使用相同的本地 inode；原目录被同名重建后，旧 inode 的列举与子项查询返回 ESTALE；子项查询前后均核对 FDB 父目录身份，同一父 inode 仅版本变化仍可查询。原生 LTFS 当前列举没有提供这些版本，明确保留 None。所有调用方直接使用当前接口。
 
-FDB 已提供[显式挂载入口](foundationdb.md#fdb-挂载)，固定 namespace 与池，保留原属性并按登记算法核验下载。默认内核只读；指定专用 `--fdb-journal-dir` 后持久保存原操作并支持普通文件创建、覆盖和原操作恢复。FDB 的 flush 同步确认原 S4 与完整回执，未知结果冻结原正文，根 `user.ltfs.sync` 继续原上传；不追加原生后端的完整检查点。FDB 已支持目录、链接、删除、属性和 xattr 修改。Rust SDK、[rename CLI](foundationdb.md#rename-cli) 和 FUSE 均使用双路径改名及持久原日志。FUSE 改名前提交源文件及子树的脏数据，成功后保留源 inode 并更新打开 writer 的完整版本条件；结果未定时冻结路径操作和写入，根 `user.ltfs.sync` 继续同一原请求。
+FDB 已提供[显式挂载入口](foundationdb.md#fdb-挂载)，固定 namespace 与池，保留原属性并按登记算法核验下载。默认内核只读；指定专用 `--fdb-journal-dir` 后持久保存原操作并支持普通文件创建、覆盖和原操作恢复。FDB 的 flush 同步确认原 S4 与完整回执，未知结果冻结原正文，根 `user.ltfs.sync` 继续原上传；不追加原生后端的完整检查点。FDB 已支持目录、链接、删除、属性和 xattr 修改。Rust SDK、[rename CLI](fdb-rename.md#rename-cli) 和 FUSE 均使用双路径改名及持久原日志。FUSE 改名前提交源文件及子树的脏数据，成功后保留源 inode 并更新打开 writer 的完整版本条件；结果未定时冻结路径操作和写入，根 `user.ltfs.sync` 继续同一原请求。
 
 ## 历史验证证据
 

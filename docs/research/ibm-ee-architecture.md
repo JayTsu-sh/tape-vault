@@ -4,7 +4,7 @@
 
 ## 来源、范围与结论
 
-唯一主要来源为用户提供的 [IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf](</work/jay/tape-rs/IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf>)：IBM Redbooks，SG24-8333-09，Tenth Edition，**March 2022**，适用 V1 R3 M2 Fix Level 2。版本依据 PDF 第 3–4 页，不以 PDF 元数据中的 2025 年制作时间替代出版时间。共 360 页；以下“PDF 页”为从 1 开始的物理页，正文印刷页加 24。原文件 SHA-256：`642c9242c8a00d1bd4c34242de6cd4a06c3dc68f8f5ece5dcd2b3fa6fb476bcf`。
+唯一主要来源为用户提供的 [IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf](<../../IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf>)：IBM Redbooks，SG24-8333-09，Tenth Edition，**March 2022**，适用 V1 R3 M2 Fix Level 2。版本依据 PDF 第 3–4 页，不以 PDF 元数据中的 2025 年制作时间替代出版时间。共 360 页；以下“PDF 页”为从 1 开始的物理页，正文印刷页加 24。原文件 SHA-256：`642c9242c8a00d1bd4c34242de6cd4a06c3dc68f8f5ece5dcd2b3fa6fb476bcf`。
 
 限定阅读 §1.3、§1.4、§3.7/§3.7.4、§5.1.4、§6.6–§6.7，以及与调度、失败任务有关的 §1.2.1/§6.14；第 9 章恢复流程由主地图另行核对。本报告未联网替换版本，未读取项目业务代码，未访问真实设备。
 
@@ -14,21 +14,21 @@
 
 ## 八条关键事实及其边界
 
-1. **EE 的基础包含共享文件系统身份。** §1.3 明确要求 Spectrum Scale；同一 EE cluster 的节点可以看到同一 Scale 文件系统中的相同 inode。控制节点管理关联带库的访问请求，MMM 在每库同一时刻只运行一个实例。但这种“单个 MMM”不等于整个数据路径只有一个工作的节点。[§1.3，印刷 p9–10 / PDF 33–34](</work/jay/tape-rs/IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=33>)；[§1.3.3，印刷 p14 / PDF 38](</work/jay/tape-rs/IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=38>)。
+1. **EE 的基础包含共享文件系统身份。** §1.3 明确要求 Spectrum Scale；同一 EE cluster 的节点可以看到同一 Scale 文件系统中的相同 inode。控制节点管理关联带库的访问请求，MMM 在每库同一时刻只运行一个实例。但这种“单个 MMM”不等于整个数据路径只有一个工作的节点。[§1.3，印刷 p9–10 / PDF 33–34](<../../IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=33>)；[§1.3.3，印刷 p14 / PDF 38](<../../IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=38>)。
 
-2. **HSM、MMM、LE 的职责不同。** HSM 的一般模型是迁走数据、留 stub，并在访问时回迁；MMM 选择队列任务、磁带和驱动并启动工作；LE 通过文件系统接口访问磁带空间，处理文件对象及其命名空间元数据。原书没有把这些直接命名为本项目的 Rust 模块，也没有证明本项目必须使用 LE 的挂载接口。[§1.3.2–§1.3.4，印刷 p13–14 / PDF 37–38](</work/jay/tape-rs/IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=37>)。
+2. **HSM、MMM、LE 的职责不同。** HSM 的一般模型是迁走数据、留 stub，并在访问时回迁；MMM 选择队列任务、磁带和驱动并启动工作；LE 通过文件系统接口访问磁带空间，处理文件对象及其命名空间元数据。原书没有把这些直接命名为本项目的 Rust 模块，也没有证明本项目必须使用 LE 的挂载接口。[§1.3.2–§1.3.4，印刷 p13–14 / PDF 37–38](<../../IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=37>)。
 
-3. **MMM 的调度不是无条件先来先服务。** 选择受 node group、格式代际兼容性、mount limit 和驱动用途约束；多块候选带时尝试使用已装载且驱动可用的磁带。控制节点还维护驱动/磁带目录、逐带剩余空间估计并分配新数据空间。书中这些职责可以启发本项目，但不直接提供本项目 DP/IP 索引收尾预算的正确公式或原子实现。[§1.3.3，印刷 p13–14 / PDF 37–38](</work/jay/tape-rs/IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=37>)。
+3. **MMM 的调度不是无条件先来先服务。** 选择受 node group、格式代际兼容性、mount limit 和驱动用途约束；多块候选带时尝试使用已装载且驱动可用的磁带。控制节点还维护驱动/磁带目录、逐带剩余空间估计并分配新数据空间。书中这些职责可以启发本项目，但不直接提供本项目 DP/IP 索引收尾预算的正确公式或原子实现。[§1.3.3，印刷 p13–14 / PDF 37–38](<../../IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=37>)。
 
-4. **EE 的多节点扩展并非当前 A/B 热备设计。** §1.4 的单库多节点配置要求每个节点有自身、不与其他节点共享的驱动集合；多节点的目的包括提高存取性能。§6.7 中控制服务的切换不能被解释成“备用节点自动接管原节点的同一组驱动、暂存数据和未完成上传”。[§1.4，印刷 p15–16 / PDF 39–40](</work/jay/tape-rs/IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=39>)；[§6.7，印刷 p153–154 / PDF 177–178](</work/jay/tape-rs/IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=177>)。
+4. **EE 的多节点扩展并非当前 A/B 热备设计。** §1.4 的单库多节点配置要求每个节点有自身、不与其他节点共享的驱动集合；多节点的目的包括提高存取性能。§6.7 中控制服务的切换不能被解释成“备用节点自动接管原节点的同一组驱动、暂存数据和未完成上传”。[§1.4，印刷 p15–16 / PDF 39–40](<../../IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=39>)；[§6.7，印刷 p153–154 / PDF 177–178](<../../IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=177>)。
 
-5. **共享 metadata 是明确的部署前提，不是可忽略的实现细节。** EE metadata 目录所在 GPFS 文件系统必须预先创建、挂载，并能由 cluster 所有 EE 节点访问；受 HSM 管理的 GPFS 文件系统还要求 DMAPI。§6.6 将 `.global`、`.lib` 数据库置于 GPFS 下 `.ltfsee/config`，描述本地数据库备份用于重建。这些事实不等于原书规定了本项目需要同步复制 RAM/SSD 暂存，也不是“任意本地 SQLite 自动替代共享 GPFS”的证据。[§5.1.4，印刷 p104–105 / PDF 128–129](</work/jay/tape-rs/IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=128>)；[§6.6，印刷 p152 / PDF 176](</work/jay/tape-rs/IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=176>)。
+5. **共享 metadata 是明确的部署前提，不是可忽略的实现细节。** EE metadata 目录所在 GPFS 文件系统必须预先创建、挂载，并能由 cluster 所有 EE 节点访问；受 HSM 管理的 GPFS 文件系统还要求 DMAPI。§6.6 将 `.global`、`.lib` 数据库置于 GPFS 下 `.ltfsee/config`，描述本地数据库备份用于重建。这些事实不等于原书规定了本项目需要同步复制 RAM/SSD 暂存，也不是“任意本地 SQLite 自动替代共享 GPFS”的证据。[§5.1.4，印刷 p104–105 / PDF 128–129](<../../IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=128>)；[§6.6，印刷 p152 / PDF 176](<../../IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=176>)。
 
-6. **监控和自动恢复是按组件区分的。** §6.7 的 monitor daemon 监控 MMM、LE、其他监控进程及 GPFS/HSM 等依赖；部分组件支持自动恢复。MMM 失效时先尝试本地重启，失败后切至冗余控制节点；不是所有被监控的依赖都有自动恢复动作。**该节没有给出足以验证本项目脑裂隔离、外部 fencing、写入所有权交接或在途 SCSI 安全性的协议。** 不能用它替换本项目既有安全门槛，也不能据此新增本项目默认重启策略。[§6.7.1，印刷 p153–154 / PDF 177–178](</work/jay/tape-rs/IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=177>)。
+6. **监控和自动恢复是按组件区分的。** §6.7 的 monitor daemon 监控 MMM、LE、其他监控进程及 GPFS/HSM 等依赖；部分组件支持自动恢复。MMM 失效时先尝试本地重启，失败后切至冗余控制节点；不是所有被监控的依赖都有自动恢复动作。**该节没有给出足以验证本项目脑裂隔离、外部 fencing、写入所有权交接或在途 SCSI 安全性的协议。** 不能用它替换本项目既有安全门槛，也不能据此新增本项目默认重启策略。[§6.7.1，印刷 p153–154 / PDF 177–178](<../../IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=177>)。
 
-7. **性能数字依赖工作负载与硬件，尤其受文件大小影响。** §3.7.4 要求实际客户硬件测量；示例基于特定 x3850、QLogic 8 Gb FC、NUMA 配置和 TS1150/LTO7。表 3-3/3-4 是多驱动合计传输率，不是单驱动保证、提交持久化吞吐或本项目 SLO；其最小测试文件为 5 MiB，不能据此代表本项目更小文件的极端归档。§3.7 的 metadata sizing 又与文件数、块大小等相关，其 GPFS 公式不能拿来计算本项目 LTFS index 大小。[§3.7，印刷 p61–62 / PDF 85–86](</work/jay/tape-rs/IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=85>)；[§3.7.4，印刷 p65–69 / PDF 89–93](</work/jay/tape-rs/IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=89>)。
+7. **性能数字依赖工作负载与硬件，尤其受文件大小影响。** §3.7.4 要求实际客户硬件测量；示例基于特定 x3850、QLogic 8 Gb FC、NUMA 配置和 TS1150/LTO7。表 3-3/3-4 是多驱动合计传输率，不是单驱动保证、提交持久化吞吐或本项目 SLO；其最小测试文件为 5 MiB，不能据此代表本项目更小文件的极端归档。§3.7 的 metadata sizing 又与文件数、块大小等相关，其 GPFS 公式不能拿来计算本项目 LTFS index 大小。[§3.7，印刷 p61–62 / PDF 85–86](<../../IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=85>)；[§3.7.4，印刷 p65–69 / PDF 89–93](<../../IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=89>)。
 
-8. **恢复服务不等于恢复旧任务；调度优化也有语义边界。** 书中控制节点 failover 后，原运行任务可为 aborted，需要手工重新提交；它另外提供任务历史，不应被本项目借鉴成已取消的回执功能。读回调度可按磁带和文件起始块排序，但集中到达的请求才有优化空间；RAO 还依赖支持的驱动、额外计算，不能认为地址递增就是所有布局的最优寻道。这里的历史重交和读取优先策略属于 EE 行为，不直接决定本项目的安全重传、写入公平性或接口契约。[§1.2.1，印刷 p7–8 / PDF 31–32](</work/jay/tape-rs/IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=31>)；[§6.14，印刷 p190 / PDF 214](</work/jay/tape-rs/IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=214>)；[§6.14.4，印刷 p193 / PDF 217](</work/jay/tape-rs/IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=217>)。
+8. **恢复服务不等于恢复旧任务；调度优化也有语义边界。** 书中控制节点 failover 后，原运行任务可为 aborted，需要手工重新提交；它另外提供任务历史，不应被本项目借鉴成已取消的回执功能。读回调度可按磁带和文件起始块排序，但集中到达的请求才有优化空间；RAO 还依赖支持的驱动、额外计算，不能认为地址递增就是所有布局的最优寻道。这里的历史重交和读取优先策略属于 EE 行为，不直接决定本项目的安全重传、写入公平性或接口契约。[§1.2.1，印刷 p7–8 / PDF 31–32](<../../IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=31>)；[§6.14，印刷 p190 / PDF 214](<../../IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=214>)；[§6.14.4，印刷 p193 / PDF 217](<../../IBM Spectrum Archive 企业版 V1.3.2.2 1.pdf#page=217>)。
 
 ## 差异矩阵：如何用于地图
 

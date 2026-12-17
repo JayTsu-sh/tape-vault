@@ -2,7 +2,7 @@
 
 运行时必须与 GPFS/EE 解耦：FDB 是目录、归属、异步任务及通知的权威；S3、FUSE、导入与已分配卷刷新直接使用本项目的 SCSI/LTFS 链路。`-P` 指池内逻辑路径，不能要求 GPFS 挂载、DMAPI 或 HSM stub。真实 EE 环境只用于对照研究，具体边界及独立运行验收见 [ADR：GPFS 独立运行时](adr/0002-gpfs-independent-runtime.md)。
 
-状态：管理模型于 2026-11-04 经用户确认；当时指定的 13 项 CLI/HTTP 的限定实带验收见[现场报告](../.scratch/ltfs-ha/reports/management-model-physical-20261104.md)，不能作为后续逐驱动器版本的全量验收。本文件保留管理业务约束；现役执行权与资源归属分别以 [ADR 0005](adr/0005-drive-level-ha.md)、[逻辑库 ADR 0003](adr/0003-logical-library-resource-boundary.md) 和 [池 ADR 0004](adr/0004-physical-and-replicated-pools.md) 为准，具体接口以 [FDB 规范](foundationdb.md) 与当前 CLI 为准。领域词汇见 [CONTEXT.md](../CONTEXT.md)。
+状态：管理模型于 2026-11-04 经用户确认；当时指定的 13 项 CLI/HTTP 的限定实带验收见[现场报告（存档索引）](research/physical-evidence-index.md#management-model-physical-20261104)，不能作为后续逐驱动器版本的全量验收。本文件保留管理业务约束；现役执行权与资源归属分别以 [ADR 0005](adr/0005-drive-level-ha.md)、[逻辑库 ADR 0003](adr/0003-logical-library-resource-boundary.md) 和 [池 ADR 0004](adr/0004-physical-and-replicated-pools.md) 为准，具体接口以 [FDB 规范](foundationdb.md) 与当前 CLI 为准。领域词汇见 [CONTEXT.md](../CONTEXT.md)。
 
 ## 关系和身份
 
@@ -35,6 +35,16 @@ flowchart TD
 ## 运维 CLI
 
 命令、参数、示例及恢复方式统一维护在 [CLI 参考](cli-reference.md) 的带库、池、磁带及异步任务章节。业务范围及不可绕过的介质安全要求见下文；FDB 请求格式、队列及发布协议见 [管理策略与持久化任务](foundationdb.md#管理策略与持久化任务)。多库环境的池操作与导入须明确选库；池名仅为选择器，原请求固定 UUID、namespace 和必要 revision。移除重复的 `fdb pool`、`fdb tape` 及节点组入口，不保留兼容别名。
+
+### 与 IBM EE 命令的关系
+
+IBM EE 命令参考用于研究业务语义、介质互操作和异常处理。本项目按用户要完成的操作定义接口和验收条件，命令名称、参数和数量无需与 `eeadm` 一一对应。
+
+- 相关操作可以共用入口。例如 `tape import` 同时处理首次导入和已分配卷的索引刷新。
+- 相近名称须核对副作用。`tape move -L ieslot` 只负责搬带和交接，不执行 EE 导出涉及的 GPFS 文件处理。
+- [GPFS/HSM 生命周期](adr/0002-gpfs-independent-runtime.md)和[旧 nodegroup 管理](adr/0001-library-pool-tape-management.md)不作为当前命令覆盖要求。保留读取 EE 介质所需的格式兼容能力。
+
+评估差距时先定位已批准的项目要求，再核对现有入口能否完成该业务和故障恢复。仅缺少同名命令不能判定功能缺失。
 
 ## 首版命令覆盖清单
 
@@ -214,7 +224,7 @@ TapeAlert 可能因 LOG SENSE 读取而被消费。执行器一次完整读取�
 监控仅使用 tape-rs 自身的 ScsiTransport → ScsiDevice → Linux SG_IO，以及本项目的 SCSI CDB、库存和响应解析实现。不得调用 IBM EE/LE 的 eeadm、leadm、HTTP/REST、私有接口或常驻进程；也不读取 EE 缓存来作为本项目的监控状态来源。EE 只作为文档和行为调研参考，运行时不需要安装或启动 EE/LE。CLI/HTTP 管理查询从本项目 FDB 监控记录取数。
 
 
-真实设备状态构造、识别时效与当前未验证的故障条件，见 [实带状态矩阵报告](../.scratch/ltfs-ha/reports/tape-monitor-states-physical-20261104.md)。策略状态的可见延迟、真实装载/索引核验耗时、后台采样周期应分别判断，不混为一个30秒时限。
+真实设备状态构造、识别时效与当前未验证的故障条件，见 [实带状态矩阵报告（存档索引）](research/physical-evidence-index.md#tape-monitor-states-physical-20261104)。策略状态的可见延迟、真实装载/索引核验耗时、后台采样周期应分别判断，不混为一个30秒时限。
 
 
 ## 外部状态通知
