@@ -196,7 +196,7 @@ const LibrariesPage: React.FC = () => {
     refreshAll,
     navigateWithScope,
   } = useLibraryContext();
-  const { submitManagedMutation, subscribeTaskTerminal } = useTaskTracker();
+  const { pendingIntents, submitManagedMutation, subscribeTaskTerminal } = useTaskTracker();
 
   const [pageError, setPageError] = useState<string | null>(null);
   const [pageNotice, setPageNotice] = useState<{
@@ -238,6 +238,9 @@ const LibrariesPage: React.FC = () => {
 
   // Handoff Status Lookup Drawer state
   const [statusTarget, setStatusTarget] = useState<LibrarySummary | null>(null);
+  const lookupSeq = useRef(0);
+  const lookupAbort = useRef<AbortController | null>(null);
+  useEffect(() => () => lookupAbort.current?.abort(), []);
   const [lookupOperation, setLookupOperation] = useState('');
   const [lookupResult, setLookupResult] = useState<LibraryHandoff | null>(null);
   const [lookupLoading, setLookupLoading] = useState(false);
@@ -585,7 +588,19 @@ const LibrariesPage: React.FC = () => {
     setAcquireSubmitting(true);
     try {
       const namespace = await resolveNamespace(target);
-      const operation = generateOperationUuid();
+      const blocked = [lookupResult, handoffByLibrary[target.library_serial]].find((row) =>
+        row?.phase === 'blocked' && row.library_serial === target.library_serial &&
+        row.namespace === namespace && row.release === trimmedRelease);
+      const pending = pendingIntents.find((intent) => {
+        if (intent.kind !== 'library-handoff-acquire' ||
+            intent.librarySerial !== target.library_serial || intent.namespace !== namespace) return false;
+        try {
+          return JSON.parse(intent.body).release === trimmedRelease;
+        } catch {
+          return false;
+        }
+      });
+      const operation = blocked?.operation ?? pending?.operation ?? generateOperationUuid();
       const path = handoffPath(target.library_serial, operation);
       const outcome = await submitManagedMutation<LibraryHandoff>({
         operation,
@@ -624,6 +639,9 @@ const LibrariesPage: React.FC = () => {
   }, [
     acquireReleaseUuid,
     acquireTarget,
+    lookupResult,
+    handoffByLibrary,
+    pendingIntents,
     recordHandoffReceipt,
     resolveNamespace,
     submitManagedMutation,
@@ -631,6 +649,9 @@ const LibrariesPage: React.FC = () => {
 
   const openStatusDrawer = useCallback(
     (record: LibrarySummary) => {
+      lookupSeq.current++;
+      lookupAbort.current?.abort();
+      setLookupLoading(false);
       const last = handoffByLibrary[record.library_serial] ?? null;
       setStatusTarget(record);
       setLookupOperation(last?.operation ?? lastReleaseByLibrary[record.library_serial] ?? '');
@@ -649,20 +670,27 @@ const LibrariesPage: React.FC = () => {
       setLookupError('请输入要查询的带库交还操作编号');
       return;
     }
+    const seq = ++lookupSeq.current;
+    lookupAbort.current?.abort();
+    const controller = new AbortController();
+    lookupAbort.current = controller;
     setLookupLoading(true);
     setLookupError(null);
     try {
       const namespace = await resolveNamespace(statusTarget);
-      const receipt = await getLibraryHandoff(statusTarget.library_serial, namespace, op);
-      recordHandoffReceipt(receipt);
+      const receipt = await getLibraryHandoff(statusTarget.library_serial, namespace, op, { signal: controller.signal });
+      if (seq !== lookupSeq.current) return;
+      if (receipt.library_serial !== statusTarget.library_serial ||
+          receipt.namespace !== namespace || receipt.operation !== op) throw Error('回执与查询目标不符');
       setLookupResult(receipt);
     } catch (err) {
+      if (seq !== lookupSeq.current) return;
       setLookupResult(null);
       setLookupError(formatUserFacingError(err));
     } finally {
-      setLookupLoading(false);
+      if (seq === lookupSeq.current) setLookupLoading(false);
     }
-  }, [lookupOperation, recordHandoffReceipt, resolveNamespace, statusTarget]);
+  }, [lookupOperation, resolveNamespace, statusTarget]);
 
   const handleOpenTapeFromDetail = useCallback(
     (barcode: string) => {
@@ -1663,7 +1691,7 @@ const LibrariesPage: React.FC = () => {
         width={580}
         open={statusTarget !== null}
         destroyOnClose
-        onClose={() => setStatusTarget(null)}
+        onClose={() => { lookupSeq.current++; lookupAbort.current?.abort(); setLookupLoading(false); setStatusTarget(null); }}
       >
         <Space direction="vertical" size={16} style={{ width: '100%' }}>
           <Form layout="vertical">
@@ -1672,7 +1700,7 @@ const LibrariesPage: React.FC = () => {
                 <Input
                   id="handoff-lookup-operation"
                   value={lookupOperation}
-                  onChange={(e) => setLookupOperation(e.target.value)}
+                  onChange={(e) => { lookupSeq.current++; lookupAbort.current?.abort(); setLookupLoading(false); setLookupResult(null); setLookupOperation(e.target.value); }}
                   placeholder="输入整库交还或重新接管的操作编号"
                   disabled={lookupLoading}
                   autoComplete="off"
@@ -1729,7 +1757,10 @@ const LibrariesPage: React.FC = () => {
                 </Descriptions.Item>
               </Descriptions>
 
-              {lookupResult.phase === 'released' && statusTarget && (
+              {!isReadOnly && statusTarget && lookupResult.library_serial === statusTarget.library_serial &&
+                (lookupResult.phase === 'blocked' && lookupResult.release ||
+                  lookupResult.phase === 'released' &&
+                  handoffByLibrary[statusTarget.library_serial]?.operation === lookupResult.operation) && (
                 <Button
                   type="primary"
                   icon={<ImportOutlined />}
@@ -1737,11 +1768,11 @@ const LibrariesPage: React.FC = () => {
                     const target = statusTarget;
                     setStatusTarget(null);
                     setAcquireTarget(target);
-                    setAcquireReleaseUuid(lookupResult.operation);
+                    setAcquireReleaseUuid(lookupResult.release ?? lookupResult.operation);
                     setAcquireError(null);
                   }}
                 >
-                  使用此回执发起重新接管 (Acquire)
+                  {lookupResult.phase === 'blocked' ? '继续原接管操作' : '使用此回执发起重新接管 (Acquire)'}
                 </Button>
               )}
             </>

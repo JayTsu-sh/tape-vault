@@ -199,7 +199,7 @@ function Wizard({
   const ready = !!(data && !data.stale && !data.scopeBlock && lib?.namespace && (!data.logical.length || ll));
   const duplicate = groups.some((g) => g.name === name.trim());
   const taken = new Set(
-    groups.filter((g) => g.serial === serial).flatMap((g) => g.tapes.map((t) => t.barcode!)),
+    groups.filter((g) => g.serial === serial && g.namespace === lib?.namespace).flatMap((g) => g.tapes.map((t) => t.barcode!)),
   );
   const valid =
     ready && !!name.trim() && !duplicate && selected.every((t) => !taken.has(t.barcode!));

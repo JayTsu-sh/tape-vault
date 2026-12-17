@@ -486,6 +486,27 @@ describe('tapesApi', () => {
       expect(isTapeOwnedByOtherLogicalLibrary(sharedIeTape, 'll-a1')).toBe(false);
     });
 
+    it('继续读取有下一页的库，保留各库自己的游标', async () => {
+      const fetchMock = jest.fn(async (url: string) => {
+        const path = new URL(url, 'http://localhost');
+        const serial = path.pathname.split('/')[3];
+        const hasCursor = path.searchParams.get('after') === 'A-next';
+        return jsonResponse(200, {
+          library_serial: serial, namespace: NS,
+          items: [{ barcode: hasCursor ? 'T101L8' : 'T001L8' }],
+          next: serial === 'LIB-A' && !hasCursor ? 'A-next' : null,
+        });
+      });
+      global.fetch = fetchMock as unknown as typeof fetch;
+      const targets = ['LIB-A', 'LIB-B'].map((library_serial) => ({ library_serial, namespace: NS }));
+      const first = await listTapesAcrossLibraries(targets);
+      expect(first.items).toHaveLength(2);
+      const second = await listTapesAcrossLibraries(targets, { after: first.nextByLibrary });
+      expect(second.items.map((item) => item.barcode)).toEqual(['T101L8']);
+      expect(second.hasMore).toBe(false);
+      expect(fetchMock.mock.calls).toHaveLength(3);
+    });
+
     it('aggregates tapes across libraries and reports partial failure without dropping loaded libraries (AC12)', async () => {
       const fetchMock = jest
         .fn()

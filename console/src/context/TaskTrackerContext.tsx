@@ -228,10 +228,27 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
     });
   }, []);
 
+  const submittingResources = useRef(new Set<string>());
+
   const submitManagedMutation = useCallback(
     async <T = ManagementTask>(
       params: SubmitStatefulActionParams,
     ): Promise<StatefulActionOutcome<T>> => {
+      const resource = (kind: string, serial: string, namespace: string, barcode?: unknown) => {
+        if (kind !== 'logical-library-create' && (kind !== 'media-move' || !barcode)) return null;
+        return JSON.stringify([serial, namespace, kind, barcode ?? null]);
+      };
+      const parse = (body: unknown) => typeof body === 'string' ? JSON.parse(body) : body;
+      const key = resource(params.kind, params.librarySerial, params.namespace, parse(params.body)?.change?.barcode);
+      if (key && (submittingResources.current.has(key) ||
+        [...loadPendingIntents(storage), ...pendingIntents].some((intent) =>
+          intent.operation !== params.operation &&
+          resource(intent.kind, intent.librarySerial, intent.namespace, parse(intent.body)?.change?.barcode) === key) ||
+        trackedTasksRef.current.some((task) => !isTerminalTaskStatus(task.status) &&
+          resource(String(task.request?.change?.kind ?? ''), task.library_serial, task.namespace, task.request?.change?.barcode) === key))) {
+        throw Error('该资源已有未结束的操作，请核对原操作');
+      }
+      if (key) submittingResources.current.add(key);
       try {
         const result = await submitStatefulAction<T>(params, storage);
         syncPendingFromStorage();
@@ -259,9 +276,11 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
       } catch (err) {
         syncPendingFromStorage();
         throw err;
+      } finally {
+        if (key) submittingResources.current.delete(key);
       }
     },
-    [api, mergeInMemoryPendingIntent, renderJumpButton, storage, syncPendingFromStorage, trackTask],
+    [api, mergeInMemoryPendingIntent, pendingIntents, renderJumpButton, storage, syncPendingFromStorage, trackTask],
   );
 
   const retryIntent = useCallback(

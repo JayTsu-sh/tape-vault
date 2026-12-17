@@ -166,6 +166,11 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
       setValidationError('当前已分池磁带缺少最新状态版本，请刷新后重试');
       return;
     }
+    const verifiedScope = tapeLogicalLibId ?? pools.find((p) => p.id === poolId)?.logical_library_id;
+    if (logicalLibrary && verifiedScope !== logicalLibrary) {
+      setValidationError('无法核对磁带的逻辑带库归属，请刷新后重试');
+      return;
+    }
     setValidationError(null);
     const spec = buildMoveTapeMutation({
       serial: librarySerial,
@@ -177,7 +182,7 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
       pool: poolId,
       volume: isPooled ? volumeUuid : null,
       revision: isPooled ? revision : null,
-      logicalLibrary: tapeLogicalLibId ?? logicalLibrary,
+      logicalLibrary: verifiedScope ?? undefined,
     });
     await onSubmitMutation(spec);
     onClose();

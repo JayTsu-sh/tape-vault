@@ -1308,7 +1308,7 @@ const server = http.createServer(async (req, res) => {
         };
         lib.logicalLibraries.push(created);
         lib.logical_partitioning_enabled = true;
-        return sendJson(res, 200, { logical_library: created, ...created });
+        return sendJson(res, 200, { logical_library: created, ...created, library_serial: serial, namespace: lib.namespace });
       }
     }
 
@@ -1374,6 +1374,8 @@ const server = http.createServer(async (req, res) => {
         const op = body.operation || crypto.randomUUID();
         const receipt = {
           operation: op,
+          library_serial: serial,
+          namespace: lib.namespace,
           id: ll.id,
           status: 'succeeded',
           revision: ll.revision,
@@ -1394,7 +1396,7 @@ const server = http.createServer(async (req, res) => {
         lib.logicalLibraries.splice(idx, 1);
         // Removing the last logical library does not disable partitioning.
         const op = body.operation || crypto.randomUUID();
-        const receipt = { operation: op, id: ll.id, status: 'succeeded', deleted: true };
+        const receipt = { operation: op, library_serial: serial, namespace: lib.namespace, id: ll.id, status: 'succeeded', deleted: true };
         lib.logicalChanges[op] = receipt;
         return sendJson(res, 200, receipt);
       }

@@ -1,8 +1,8 @@
+import { storageCells } from '../library-manage/inventory';
 import { resolveDriveMountState } from '@/services/drivesApi';
 import type { DriveItem } from '@/services/drivesApi';
 import {
   computeSharedIeSummary,
-  extractStorageSlots,
   resolveInventoryCollectedAt,
   resolveInventoryState,
 } from '@/services/librariesApi';
@@ -309,12 +309,13 @@ export function computeOverviewAggregate(
     }
 
     // Storage slots (deduplicated per physical library)
-    const storageSlots = extractStorageSlots(mergedLib);
+    const storageSlots = storageCells({ ...mergedLib, library_serial: entry.library.library_serial });
     if (storageSlots !== null) {
       storageCollected = true;
       storageTotal += storageSlots.length;
+      storageOccupiedKnown &&= storageSlots.every((slot) => slot.status !== '未知');
       storageOccupied += storageSlots.filter(
-        (slot) => slot.status === 'data' || slot.status === 'cleaning' || slot.status === 'reserved',
+        (slot) => ['已占用', '清洗带', '已预留'].includes(slot.status),
       ).length;
     } else if (typeof mergedLib.num_of_slots === 'number') {
       storageCollected = true;

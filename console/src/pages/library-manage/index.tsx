@@ -236,7 +236,6 @@ function Topology({ lib }: { lib: LibrarySummary }) {
             editingRecord={form === 'edit' ? (logical ?? null) : null}
             onClose={() => showForm(undefined)}
             onSuccess={refresh}
-            onConflictRefresh={refresh}
           />
         )}
       </div>

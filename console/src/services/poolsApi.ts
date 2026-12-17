@@ -201,7 +201,6 @@ export interface PoolTapesSummaryResponse {
 }
 
 export interface ListPoolsOptions {
-  scope?: 'physical';
   logicalLibrary?: string;
   after?: string;
   limit?: number;
@@ -288,7 +287,6 @@ export async function listPools(
 ): Promise<PoolListResponse> {
   const limit = options?.limit ?? 100;
   const query = new URLSearchParams({ limit: String(limit) });
-  if (options?.scope) query.set('scope', options.scope);
   if (options?.after) {
     query.set('after', options.after);
   }
@@ -301,6 +299,54 @@ export async function listPools(
     },
   );
   return res.data;
+}
+
+/** Management views read each business scope with its own opaque cursor. */
+export async function listLibraryPools(
+  serial: string,
+  namespace: string,
+  logical: import('./logicalLibrariesApi').LogicalLibraryListResponse,
+  signal: AbortSignal,
+  maxPages = 1000,
+) {
+  if (logical.library_serial !== serial || logical.namespace !== namespace ||
+      !Array.isArray(logical.items) || logical.items.some((l) => !l.id || (l.library_serial && l.library_serial !== serial))) {
+    throw Error('逻辑带库清单与带库目录不匹配');
+  }
+  const scopes = [...new Set(logical.items.map((l) => l.id))];
+  if (!scopes.length && logical.logical_partitioning_enabled) {
+    throw Error('已启用逻辑划分，尚无可查询的逻辑带库');
+  }
+  const pools = new Map<string, PoolRecord>();
+  let pages = 0;
+  for (const logicalLibrary of scopes.length ? scopes : [undefined]) {
+    const cursors = new Set<string>();
+    let after: string | undefined;
+    do {
+      if (pages >= maxPages) return { items: [...pools.values()], truncated: true };
+      const page = await listPools(serial, namespace, { logicalLibrary, after, limit: 100, signal });
+      pages += 1;
+      if (page.namespace !== namespace || page.library_serial !== serial ||
+          (page.logical_library != null && page.logical_library !== logicalLibrary)) {
+        throw Error('存储池清单与带库范围不匹配');
+      }
+      for (const pool of page.items) {
+        const previous = pools.get(pool.id);
+        if (!pool.id || (pool.library_serial && pool.library_serial !== serial) ||
+            (pool.logical_library_id != null && pool.logical_library_id !== logicalLibrary) ||
+            (previous && previous.logical_library_id !== logicalLibrary)) {
+          throw Error('存储池归属已变化，请刷新后重试');
+        }
+        pools.set(pool.id, { ...pool, logical_library_id: logicalLibrary });
+      }
+      after = page.next || undefined;
+      if (after) {
+        if (cursors.has(after)) throw Error('存储池分页游标重复');
+        cursors.add(after);
+      }
+    } while (after);
+  }
+  return { items: [...pools.values()], truncated: false };
 }
 
 export async function getPool(

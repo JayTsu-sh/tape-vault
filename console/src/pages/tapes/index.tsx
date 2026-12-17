@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Button,
@@ -130,6 +130,7 @@ const TapesPage: React.FC = () => {
   const [submitting, setSubmitting] = useState<boolean>(false);
 
   const currentCursor = cursorStack[cursorStack.length - 1];
+  const actionScopeRef = useRef(0);
   const fetchSeqRef = useRef<number>(0);
   const llSeqRef = useRef<number>(0);
   const poolSeqRef = useRef<number>(0);
@@ -155,7 +156,8 @@ const TapesPage: React.FC = () => {
   );
 
   // Reset filters, cursors, and drawers when active physical library changes (AC02)
-  useEffect(() => {
+  useLayoutEffect(() => {
+    actionScopeRef.current++;
     fetchSeqRef.current += 1;
     llSeqRef.current += 1;
     poolSeqRef.current += 1;
@@ -171,7 +173,7 @@ const TapesPage: React.FC = () => {
     setDetailTape(null);
     setActiveAction(null);
     setActionError(null);
-  }, [selectedLibrary]);
+  }, [selectedLibrary, namespace]);
 
   // Load logical libraries dropdown for concrete physical library (discarding stale responses)
   useEffect(() => {
@@ -281,6 +283,7 @@ const TapesPage: React.FC = () => {
           }
 
           const crossResult = await listTapesAcrossLibraries(targets, {
+            after: currentCursor ? JSON.parse(currentCursor) : undefined,
             limit: 100,
             signal,
           });
@@ -302,7 +305,7 @@ const TapesPage: React.FC = () => {
           }
 
           setTapes(crossResult.items);
-          setNextCursor(null);
+          setNextCursor(crossResult.hasMore ? JSON.stringify(crossResult.nextByLibrary) : null);
           setPageRefreshedAt(new Date().toISOString());
           return;
         }
@@ -342,6 +345,10 @@ const TapesPage: React.FC = () => {
         setPageRefreshedAt(new Date().toISOString());
       } catch (err) {
         if (!signal?.aborted && fetchSeqRef.current === seq) {
+          setTapes([]);
+          setNextCursor(null);
+          setDetailTape(null);
+          setActiveAction(null);
           setListError(formatUserFacingError(err));
         }
       } finally {
@@ -398,6 +405,7 @@ const TapesPage: React.FC = () => {
 
   const handleTriggerAction = useCallback(
     async (action: TapeActionType, tape: EnrichedTape) => {
+      const requestSeq = actionScopeRef.current;
       if (resolveTapePurpose(tape) === 'cleaning') {
         setActionError('清洗带不支持数据带操作');
         return;
@@ -447,6 +455,7 @@ const TapesPage: React.FC = () => {
         }
       }
 
+      if (requestSeq !== actionScopeRef.current) return;
       setActionError(null);
       setActiveAction({
         type: action,
@@ -902,12 +911,24 @@ const TapesPage: React.FC = () => {
     ],
   );
 
+  const clearTapeScope = () => {
+    fetchSeqRef.current++;
+    setTapes([]);
+    setNextCursor(null);
+    setDetailTape(null);
+    setActiveAction(null);
+    setActionError(null);
+  };
   const handlePoolFilterChange = (val: string) => {
+    if (val === selectedPool) return;
+    clearTapeScope();
     setSelectedPool(val);
     setCursorStack([undefined]);
   };
 
   const handleLogicalLibraryChange = (val: string) => {
+    if (val === selectedLogicalLibrary) return;
+    clearTapeScope();
     setSelectedLogicalLibrary(val);
     setSelectedPool('');
     setCursorStack([undefined]);
@@ -915,12 +936,14 @@ const TapesPage: React.FC = () => {
 
   const handleNextPage = () => {
     if (nextCursor) {
+      clearTapeScope();
       setCursorStack((prev) => [...prev, nextCursor]);
     }
   };
 
   const handlePrevPage = () => {
-    setCursorStack((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
+    clearTapeScope();
+    setCursorStack((prev) => prev.slice(0, -1));
   };
 
   const detailSerial = detailTape ? getTapeLibrarySerial(detailTape, selectedLibrarySerial) : null;
@@ -1141,18 +1164,16 @@ const TapesPage: React.FC = () => {
           >
             <Typography.Text type="secondary">
               当前已加载 {tapes.length} 盘，筛选后显示 {filteredTapes.length} 盘
-              {!isAllLibraries ? `（第 ${cursorStack.length} 页）` : '（跨库汇总视图）'}
+              {isAllLibraries ? '（跨库汇总）' : ''}（第 {cursorStack.length} 页）
             </Typography.Text>
-            {!isAllLibraries && (
-              <Space>
+            <Space>
                 <Button disabled={cursorStack.length <= 1 || loading} onClick={handlePrevPage}>
                   上一页
                 </Button>
                 <Button disabled={!nextCursor || loading} onClick={handleNextPage}>
                   下一页
                 </Button>
-              </Space>
-            )}
+            </Space>
           </div>
         </Space>
       </Card>

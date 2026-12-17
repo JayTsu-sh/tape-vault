@@ -367,18 +367,43 @@ describe('pendingIntents ledger', () => {
     storage.setItem(PENDING_INTENTS_STORAGE_KEY, JSON.stringify([handoffIntent]));
 
     global.fetch = jest.fn(async () =>
-      jsonResponse(200, { phase: 'releasing', operation: handoffIntent.operation }),
+      jsonResponse(200, { phase: 'releasing', operation: handoffIntent.operation, library_serial: 'LIB01', namespace: NS }),
     ) as unknown as typeof fetch;
     const releasingRes = await queryPendingIntentStatus(handoffIntent, storage);
     expect(releasingRes.state).toBe('active');
     expect(loadPendingIntents(storage)).toHaveLength(1);
 
     global.fetch = jest.fn(async () =>
-      jsonResponse(200, { phase: 'released', operation: handoffIntent.operation }),
+      jsonResponse(200, { phase: 'released', operation: handoffIntent.operation, library_serial: 'LIB01', namespace: NS }),
     ) as unknown as typeof fetch;
     const releasedRes = await queryPendingIntentStatus(handoffIntent, storage);
     expect(releasedRes.state).toBe('terminal');
     expect(loadPendingIntents(storage)).toEqual([]);
+  });
+
+  it('保留非匹配回执和未知请求重试被拒绝的原操作', async () => {
+    const storage = createMemoryStorage();
+    const params = {
+      operation: OP, librarySerial: 'LIB01', namespace: NS, epoch: 5,
+      kind: 'library-rescan', summary: '盘点', method: 'POST' as const,
+      path: '/libraries/LIB01/admin/library/rescan',
+      body: buildManagementRequest({
+        library: 'LIB01', namespace: NS, epoch: 5, operation: OP, change: { kind: 'library-rescan' },
+      }),
+    };
+    global.fetch = jest.fn(async () => jsonResponse(202, {
+      library_serial: 'LIB01', namespace: NS, epoch: 5, operation: 'different', status: 'queued',
+    })) as unknown as typeof fetch;
+    expect((await submitStatefulAction(params, storage)).outcome).toBe('unknown');
+    const [saved] = loadPendingIntents(storage);
+    for (const status of [409, 429]) {
+      global.fetch = jest.fn(async () => jsonResponse(status, { error: 'request_conflict' })) as unknown as typeof fetch;
+      expect((await retryPendingIntent(saved, storage)).outcome).toBe('unknown');
+      expect(loadPendingIntents(storage)[0].body).toBe(saved.body);
+    }
+    global.fetch = jest.fn(async () => jsonResponse(404, { error: 'library_not_found' })) as unknown as typeof fetch;
+    expect((await queryPendingIntentStatus(saved, storage)).state).toBe('unknown');
+    expect(loadPendingIntents(storage)[0].serverNotFound).toBeFalsy();
   });
 
   it('catches Storage errors and reports persistenceError on unknown outcome', async () => {

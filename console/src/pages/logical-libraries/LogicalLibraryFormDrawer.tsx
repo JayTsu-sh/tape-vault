@@ -55,7 +55,6 @@ export interface LogicalLibraryFormDrawerProps {
   editingRecord: LogicalLibraryRecord | null;
   onClose: () => void;
   onSuccess: (info?: { operation: string; logicalLibraryId: string; librarySerial: string }) => void;
-  onConflictRefresh?: (librarySerial: string) => void;
 }
 
 function uniqueSortedStrings(list: string[]): string[] {
@@ -104,7 +103,6 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
   editingRecord: initialRecord,
   onClose,
   onSuccess,
-  onConflictRefresh,
 }) => {
   const { navigateWithScope } = useLibraryContext();
   const { submitManagedMutation } = useTaskTracker();
@@ -178,6 +176,10 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
   const latest = effectiveSerial === targetSerial && editNamespace === effectiveNamespace
     ? listData?.items.find((item) => item.id === editingRecord?.id)
     : undefined;
+  const unavailableDrives = mode === 'create' && refreshed
+    ? selectedDrives.filter((drive) => !refreshed.unallocated_resources?.drives.includes(drive)) : [];
+  const unavailableSlots = mode === 'create' && refreshed
+    ? selectedStorageSlots.filter((slot) => !refreshed.unallocated_resources?.storage_slots.includes(slot)) : [];
   const needsReview = mode === 'edit' && (!latest || latest.revision !== editingRecord?.revision);
   const nameConflict = editingRecord && latest && name !== editingRecord.name &&
     latest.name !== editingRecord.name && name !== latest.name;
@@ -333,6 +335,7 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
 
   const handleTargetLibraryChange = (nextSerial: string) => {
     setTargetSerial(nextSerial);
+    setRefreshed(null);
     setSelectedDrives([]);
     setSelectedStorageSlots([]);
     setSubmitError(null);
@@ -393,6 +396,12 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
 
     if (!effectiveSerial || !effectiveNamespace) {
       setSubmitError('所属物理带库上下文未就绪，请稍后重试');
+      return;
+    }
+
+    if (unavailableDrives.length || unavailableSlots.length) {
+      setSubmitError('原选择中有资源已被占用，请返回上一步重新选择');
+      setStep(1);
       return;
     }
 
@@ -474,17 +483,13 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
             : '资源占用情况已更新，请重新核对所选资源',
         );
         setFixedUuid(generateOperationUuid());
-        if (mode === 'edit') {
-          try {
-            const fresh = await listLogicalLibraries(effectiveSerial, effectiveNamespace);
-            if (fresh.library_serial !== effectiveSerial || fresh.namespace !== effectiveNamespace)
-              throw Error('带库范围已变化，请关闭后重新打开');
-            setRefreshed(fresh);
-          } catch (error) {
-            setSubmitError(formatUserFacingError(error));
-          }
-        } else {
-          onConflictRefresh?.(effectiveSerial);
+        try {
+          const fresh = await listLogicalLibraries(effectiveSerial, effectiveNamespace);
+          if (fresh.library_serial !== effectiveSerial || fresh.namespace !== effectiveNamespace)
+            throw Error('带库范围已变化，请关闭后重新打开');
+          setRefreshed(fresh);
+        } catch (error) {
+          setSubmitError(formatUserFacingError(error));
         }
       } else {
         setSubmitError(formatUserFacingError(err));
@@ -758,6 +763,17 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
             showIcon
             message="资源占用情况已更新，请重新核对所选资源"
             description={conflictNotice}
+          />
+        )}
+
+        {(unavailableDrives.length > 0 || unavailableSlots.length > 0) && (
+          <Alert type="warning" showIcon message="所选资源已不可分配"
+            description={[...unavailableDrives, ...unavailableSlots.map((slot) => `存储槽 ${slot}`)].join('、')}
+            action={<Button onClick={() => {
+              setSelectedDrives((prev) => prev.filter((drive) => !unavailableDrives.includes(drive)));
+              setSelectedStorageSlots((prev) => prev.filter((slot) => !unavailableSlots.includes(slot)));
+              setStep(1);
+            }}>移除不可用选择</Button>}
           />
         )}
 

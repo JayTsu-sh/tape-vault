@@ -9,7 +9,7 @@ import {
 } from '@/services/librariesApi';
 import { listLogicalLibraries } from '@/services/logicalLibrariesApi';
 import type { LogicalLibraryRecord } from '@/services/logicalLibrariesApi';
-import { getPool } from '@/services/poolsApi';
+import { getPool, listLibraryPools } from '@/services/poolsApi';
 import {
   buildMoveTapeMutation,
   getLibraryTape,
@@ -98,14 +98,22 @@ async function enrich(
     };
     if (cleaning) return result;
     if (pool && !result.logical_library_id) {
-      const detail = await getPool(row.serial, row.namespace, pool, undefined, { signal });
+      if (!logical) throw Error('无法核对磁带池的逻辑带库范围');
+      const listed = await listLibraryPools(row.serial, row.namespace, {
+        version: 1, library_serial: row.serial, namespace: row.namespace, items: logical,
+      }, signal);
+      if (listed.truncated) throw Error('存储池清单未读取完整');
+      const match = listed.items.find((item) => item.id === pool);
+      if (!match) throw Error('无法核对磁带池归属，请刷新。');
+      const detail = await getPool(row.serial, row.namespace, pool, match.logical_library_id ?? undefined, { signal });
       checkScope(detail, row.serial, row.namespace);
-      if (detail.pool.id !== pool || detail.pool.library_serial !== row.serial)
+      if (detail.pool.id !== pool || detail.pool.library_serial !== row.serial ||
+          (detail.pool.logical_library_id ?? detail.logical_library ?? match.logical_library_id) !== match.logical_library_id)
         throw new Error('磁带池归属不一致，请刷新。');
       result.pool_name = detail.pool.name;
       result.logical_library_id =
         detail.pool.logical_library_id ??
-        detail.logical_library ??
+        detail.logical_library ?? match.logical_library_id ??
         logical?.find((l) => l.pools?.some((p) => p.id === pool))?.id;
       result.logical_library_name = detail.pool.logical_library_name;
     }
@@ -142,7 +150,7 @@ export async function loadIeInventory(lib: LibrarySummary, signal: AbortSignal):
   const observedAt = resolveInventoryCollectedAt(detail);
   const slots = extractSharedIeSlots(detail);
   const libraryName = getLibraryDisplayName(lib);
-  const stale =
+  let stale =
     resolveInventoryState(detail) !== 'current' ||
     detail.inventory_owner_current === false ||
     detail.inventory_observation?.owner_matches_current === false;
@@ -163,6 +171,8 @@ export async function loadIeInventory(lib: LibrarySummary, signal: AbortSignal):
     try {
       const result = await listLogicalLibraries(serial, ns, signal);
       checkScope(result, serial, ns);
+      stale ||= [result.inventory_state, result.inventory?.status]
+        .some((state) => state === 'stale' || state === 'uncollected');
       logical = result.items;
       if (
         !logical.length &&
@@ -213,6 +223,17 @@ export async function prepareReturn(row: IeRow, target: string | undefined, sign
   const { serial, namespace, barcode } = row;
   const context = await fetchLibraryContext(serial, signal);
   checkScope(context, serial, namespace);
+  const logical = await listLogicalLibraries(serial, namespace, signal);
+  checkScope(logical, serial, namespace);
+  if ([logical.inventory_state, logical.inventory?.status]
+      .some((state) => state === 'stale' || state === 'uncollected')) {
+    throw Error('库存已过期，请先重新盘点');
+  }
+  const targetScope = row.logical_library_id ?? target;
+  if (targetScope ? !logical.items.some((item) => item.id === targetScope)
+    : logical.items.length > 0 || logical.logical_partitioning_enabled) {
+    throw Error('逻辑带库范围已变化，请刷新后重新确认');
+  }
   const tape = await readMedium(row, signal);
   if (
     resolveTapePurpose(tape) !== 'data' ||

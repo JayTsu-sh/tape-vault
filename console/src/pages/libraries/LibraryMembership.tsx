@@ -17,7 +17,7 @@ import { SearchOutlined } from '@ant-design/icons';
 import { MonoText } from '@/components/MonoText';
 import { getLibraryDisplayName } from '@/services/librariesApi';
 import { listLogicalLibraries } from '@/services/logicalLibrariesApi';
-import { listPools } from '@/services/poolsApi';
+import { listLibraryPools } from '@/services/poolsApi';
 import {
   generateOperationUuid,
   extractTaskTarget,
@@ -381,14 +381,15 @@ export function LibraryReviewDrawer({
     async function check() {
       const ns = await resolveNamespace(library);
       if (signal.aborted) return;
+      const logicalList = listLogicalLibraries(serial, ns, signal);
       const [logical, pools, tasks] = await Promise.all([
-        listLogicalLibraries(serial, ns, signal),
-        listPools(serial, ns, { scope: 'physical', limit: 100, signal }),
+        logicalList,
+        logicalList.then((list) => listLibraryPools(serial, ns, list, signal)),
         listTasks(serial, ns, undefined, 100, signal),
       ]);
       if (signal.aborted) return;
       if (
-        [logical, pools, tasks].some(
+        [logical, tasks].some(
           (page) =>
             page.namespace !== ns || page.library_serial !== serial || !Array.isArray(page.items),
         )
@@ -398,7 +399,7 @@ export function LibraryReviewDrawer({
       setReview({
         logical: logical.items.map((item) => item.name || item.id),
         pools: pools.items.map((item) => item.name || item.id),
-        morePools: !!pools.next,
+        morePools: pools.truncated,
         tasks: tasks.items
           .filter((t) => t.status === 'queued' || t.status === 'running')
           .map((t) =>

@@ -10,6 +10,7 @@ export type CapacityUnit = 'decimal' | 'binary';
 export type TapeDestination = 'homeslot' | 'ieslot';
 
 export interface TapePoolSummary {
+  logical_library_id?: string | null;
   id: string;
   name: string;
   library_serial?: string;
@@ -302,10 +303,7 @@ export function isTapeOwnedByOtherLogicalLibrary(
     return explicitLl !== activeLogicalLibraryId;
   }
   const poolId = resolveTapePoolId(tape);
-  if (poolId && activeLogicalLibraryPoolIds && activeLogicalLibraryPoolIds.size > 0) {
-    return !activeLogicalLibraryPoolIds.has(poolId);
-  }
-  return false;
+  return poolId ? !activeLogicalLibraryPoolIds?.has(poolId) : isTapeInSharedIe(tape);
 }
 
 export interface CrossLibraryTapesTarget {
@@ -318,16 +316,20 @@ export interface CrossLibraryTapesResult {
   loadedLibraries: string[];
   failedLibraries: Array<{ library_serial: string; error: unknown }>;
   hasMore: boolean;
+  nextByLibrary: Record<string, string>;
 }
 
 export async function listTapesAcrossLibraries(
   targets: CrossLibraryTapesTarget[],
-  options?: { limit?: number; signal?: AbortSignal },
+  options?: { limit?: number; signal?: AbortSignal; after?: Record<string, string> },
 ): Promise<CrossLibraryTapesResult> {
+  const key = (target: CrossLibraryTapesTarget) => JSON.stringify([target.library_serial, target.namespace]);
+  const selected = targets.filter((target) => !options?.after || options.after[key(target)]);
   const settled = await Promise.allSettled(
-    targets.map((target) =>
+    selected.map((target) =>
       listLibraryTapes(target.library_serial, target.namespace, {
         limit: options?.limit ?? 100,
+        after: options?.after?.[key(target)],
         signal: options?.signal,
       }).then((res) => ({
         serial: target.library_serial,
@@ -339,26 +341,35 @@ export async function listTapesAcrossLibraries(
   const items: EnrichedTape[] = [];
   const loadedLibraries: string[] = [];
   const failedLibraries: Array<{ library_serial: string; error: unknown }> = [];
-  let hasMore = false;
+  const nextByLibrary: Record<string, string> = {};
+  const seen = new Set<string>();
 
   settled.forEach((result, idx) => {
-    const serial = targets[idx].library_serial;
+    const target = selected[idx];
+    const serial = target.library_serial;
+    const scope = key(target);
     if (result.status === 'fulfilled') {
       loadedLibraries.push(serial);
-      if (result.value.res.next) {
-        hasMore = true;
+      const page = result.value.res;
+      if (page.library_serial !== serial || page.namespace !== target.namespace ||
+          (page.next && page.next === options?.after?.[scope])) {
+        loadedLibraries.pop();
+        failedLibraries.push({ library_serial: serial, error: Error('磁带分页范围或游标无效') });
+        return;
       }
-      const tagged = (result.value.res.items ?? []).map((item) => ({
-        ...item,
-        library_serial: item.library_serial || item.library || serial,
-      }));
-      items.push(...tagged);
+      if (page.next) nextByLibrary[scope] = page.next;
+      for (const item of page.items) {
+        const identity = JSON.stringify([scope, item.barcode]);
+        if (seen.has(identity)) continue;
+        seen.add(identity);
+        items.push({ ...item, library_serial: serial, namespace: target.namespace });
+      }
     } else {
       failedLibraries.push({ library_serial: serial, error: result.reason });
     }
   });
 
-  return { items, loadedLibraries, failedLibraries, hasMore };
+  return { items, loadedLibraries, failedLibraries, nextByLibrary, hasMore: Object.keys(nextByLibrary).length > 0 };
 }
 
 export function resolveTapePoolId(tape: EnrichedTape): string | null {

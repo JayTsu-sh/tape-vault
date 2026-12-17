@@ -298,27 +298,6 @@ const LogicalLibrariesPage: React.FC = () => {
     };
   }, [fetchLists]);
 
-  const refreshLibraryBySerial = useCallback(
-    async (serial: string) => {
-      const entry = listByLibrary[serial];
-      const ns = entry?.namespace || (serial === selectedLibrarySerial ? namespace : null);
-      if (!ns) {
-        void fetchLists();
-        return;
-      }
-      try {
-        const result = await fetchSingleLibraryList(serial, ns);
-        setListByLibrary((prev) => ({
-          ...prev,
-          [serial]: { data: result.data, namespace: result.namespace },
-        }));
-      } catch {
-        // Keep existing state on background refresh failure
-      }
-    },
-    [listByLibrary, selectedLibrarySerial, namespace, fetchLists, fetchSingleLibraryList],
-  );
-
   const singleListEntry =
     !isAllLibraries && selectedLibrarySerial ? listByLibrary[selectedLibrarySerial] ?? null : null;
 
@@ -898,9 +877,6 @@ const LogicalLibrariesPage: React.FC = () => {
             }));
           }
           void fetchLists();
-        }}
-        onConflictRefresh={(serial) => {
-          void refreshLibraryBySerial(serial);
         }}
       />
 

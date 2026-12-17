@@ -141,6 +141,8 @@ it('shows the removal check error and lets the user recheck dependencies', async
   expect(modal().getByRole('button', { name: '确认移除管理' })).toBeDisabled();
   fireEvent.click(modal().getByRole('button', { name: /重\s*试/ }));
   await modal().findByText(/仍有关联磁带池/);
+  const poolRequest = requests.mock.calls.find(([url]) => url.includes('/pools?'));
+  expect(new Headers(poolRequest?.[1]?.headers).get('x-tapers-logical-library')).toBe('ll');
   expect(modal().getByRole('button', { name: '确认移除管理' })).toBeDisabled();
 });
 

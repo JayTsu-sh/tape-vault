@@ -41,7 +41,7 @@ describe('OverviewPage (P01 首页概览)', () => {
     'renders 6 clickable metric cards, capacity coverage (AC08), tape allocation, deduplicated shared I/E (AC13), and no internal topology text (AC01)',
     async () => {
       const navigated: string[] = [];
-      const fetchMock = jest.fn(async (url: string) => {
+      const fetchMock = jest.fn(async (url: string, init?: RequestInit) => {
         if (url === '/api/admin/libraries') {
           return jsonResponse(200, {
             version: 1,
@@ -188,6 +188,8 @@ describe('OverviewPage (P01 首页概览)', () => {
           });
         }
         if (url.startsWith('/api/libraries/LIB-A/admin/pools')) {
+          const scope = new Headers(init?.headers).get('x-tapers-logical-library');
+          if (scope === 'll-a2') return jsonResponse(200, { library_serial: 'LIB-A', namespace: NS_A, items: [] });
           return jsonResponse(200, {
             library_serial: 'LIB-A',
             namespace: NS_A,
@@ -271,6 +273,10 @@ describe('OverviewPage (P01 首页概览)', () => {
       ).toBeInTheDocument();
       expect(within(screen.getByTestId('metric-card-storage-pools')).getByText('0')).toBeInTheDocument();
       expect(within(screen.getByTestId('metric-card-tasks')).getByText('1')).toBeInTheDocument();
+
+      const poolCalls = fetchMock.mock.calls.filter(([url]) => url.includes('/admin/pools?'));
+      expect(poolCalls.map(([, init]) => new Headers(init?.headers).get('x-tapers-logical-library')))
+        .toEqual(expect.arrayContaining(['ll-a1', 'll-a2']));
 
       // Tape allocation note mentions 1 pooled-but-not_observed tape separately
       expect(screen.getByText(/另有 1 盘已分池磁带本次未发现/)).toBeInTheDocument();

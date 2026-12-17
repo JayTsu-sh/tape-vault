@@ -31,7 +31,7 @@ import { getLibraryDetail, getLibraryDisplayName, resolveInventoryState } from '
 import type { LibraryDetailView } from '@/services/librariesApi';
 import { listLogicalLibraries } from '@/services/logicalLibrariesApi';
 import type { LogicalLibraryRecord } from '@/services/logicalLibrariesApi';
-import { listPools } from '@/services/poolsApi';
+import { listLibraryPools } from '@/services/poolsApi';
 import type { PoolRecord } from '@/services/poolsApi';
 import { formatCapacityBytes, listLibraryTapes } from '@/services/tapesApi';
 import type { EnrichedTape } from '@/services/tapesApi';
@@ -97,33 +97,20 @@ async function fetchAllTapesForLibrary(
   return { items, truncated: true };
 }
 
-async function fetchAllPoolsForLibrary(
-  serial: string,
-  namespace: string,
-  signal: AbortSignal,
-): Promise<{ items: PoolRecord[]; truncated: boolean }> {
-  const items: PoolRecord[] = [];
+async function fetchOverviewTasks(serial: string, namespace: string, signal: AbortSignal) {
+  const tasks = new Map<string, ManagementTask>();
+  const cursors = new Set<string>();
   let after: string | undefined;
-  let pages = 0;
-
-  while (pages < MAX_OVERVIEW_PAGES) {
-    const res = await listPools(serial, namespace, {
-      scope: 'physical',
-      limit: 100,
-      after,
-      signal,
-    });
-    if (Array.isArray(res.items)) {
-      items.push(...res.items);
-    }
-    pages += 1;
-    if (!res.next) {
-      return { items, truncated: false };
-    }
-    after = res.next;
+  for (let page = 0; page < MAX_OVERVIEW_PAGES; page++) {
+    const result = await listTasks(serial, namespace, after, 100, signal);
+    if (result.library_serial !== serial || result.namespace !== namespace)
+      throw Error('任务列表与带库范围不匹配');
+    for (const task of result.items) tasks.set(`${task.epoch}/${task.operation}`, task);
+    after = result.next || undefined;
+    if (!after || cursors.has(after)) break;
+    cursors.add(after);
   }
-
-  return { items, truncated: true };
+  return { items: [...tasks.values()], next: after };
 }
 
 const OverviewPage: React.FC = () => {
@@ -192,20 +179,24 @@ const OverviewPage: React.FC = () => {
               throw new Error('无法获取物理带库目录上下文');
             }
 
+            const poolNamespace = namespace;
+            const logicalList = listLogicalLibraries(serial, namespace, controller.signal);
             const initialInvState = resolveInventoryState(lib);
 
             const [detailRes, logicalRes, drivesRes, tapesRes, poolsRes, tasksRes] =
               await Promise.allSettled([
                 getLibraryDetail(serial, namespace, controller.signal),
-                listLogicalLibraries(serial, namespace, controller.signal),
+                logicalList,
                 initialInvState === 'uncollected'
                   ? Promise.resolve(null)
                   : listDrives(serial, namespace, undefined, controller.signal),
                 initialInvState === 'uncollected'
                   ? Promise.resolve(null)
                   : fetchAllTapesForLibrary(serial, namespace, controller.signal),
-                fetchAllPoolsForLibrary(serial, namespace, controller.signal),
-                listTasks(serial, namespace, undefined, 100, controller.signal),
+                logicalList.then((logical) =>
+                  listLibraryPools(serial, poolNamespace, logical, controller.signal, MAX_OVERVIEW_PAGES),
+                ),
+                fetchOverviewTasks(serial, namespace, controller.signal),
               ]);
 
             if (reqSeqRef.current !== seq) {
@@ -725,7 +716,7 @@ const OverviewPage: React.FC = () => {
         </div>
         {/* Bottom: Recent Tasks */}
         <Card
-          title="最近任务"
+          title={Object.values(loadedBySerial).some((entry) => entry.tasksTruncated) ? "已加载任务（部分数据）" : "最近任务"}
           size="small"
           className={styles.tasksCard}
           extra={

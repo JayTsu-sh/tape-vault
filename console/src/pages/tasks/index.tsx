@@ -524,7 +524,7 @@ const TasksPage: React.FC = () => {
   // AC11: Cancel queued task; on race/conflict (e.g. 409 already running), re-query original task
   const handleCancelTask = useCallback(
     async (task: ManagementTask) => {
-      if (task.status !== 'queued') {
+      if (isReadOnly || task.status !== 'queued') {
         return;
       }
       const targetSerial = task.library_serial || selectedLibrarySerial;
@@ -536,13 +536,19 @@ const TasksPage: React.FC = () => {
         return;
       }
 
+      const matchesTask = (row: ManagementTask) =>
+        row?.library_serial === targetSerial && row.namespace === targetNs &&
+        row.epoch === task.epoch && row.operation === task.operation &&
+        Object.prototype.hasOwnProperty.call(TASK_STATUS_LABELS, row.status);
       setCancellingOp(task.operation);
       try {
         const updated = await cancelTask(targetSerial, targetNs, task.epoch, task.operation);
+        if (!matchesTask(updated)) throw Error('取消回执与原任务不符');
         applyUpdatedTask(updated);
-        msgApi.success('任务已取消');
+        if (updated.status === 'cancelled') msgApi.success('任务已取消');
+        else msgApi.warning(`任务状态为${TASK_STATUS_LABELS[updated.status]}，未确认取消`);
       } catch (err) {
-        if (err instanceof ApiError && err.status === 409) {
+        if (!(err instanceof ApiError) || [400, 409].includes(err.status) || err.isNetworkError || err.status >= 500) {
           try {
             const refreshed = await getTask(
               targetSerial,
@@ -551,7 +557,12 @@ const TasksPage: React.FC = () => {
               task.operation,
               { silent: true },
             );
+            if (!matchesTask(refreshed)) throw Error('查询回执与原任务不符');
             applyUpdatedTask(refreshed);
+            if (refreshed.status === 'cancelled') {
+              msgApi.success('任务已取消');
+              return;
+            }
             if (refreshed.status === 'running') {
               msgApi.warning('任务已进入执行中，无法取消，已刷新为最新状态');
             } else if (refreshed.status === 'succeeded') {
@@ -571,7 +582,7 @@ const TasksPage: React.FC = () => {
         setCancellingOp(null);
       }
     },
-    [selectedLibrarySerial, namespace, applyUpdatedTask, msgApi],
+    [selectedLibrarySerial, namespace, applyUpdatedTask, msgApi, isReadOnly],
   );
 
   const handleRefreshSingleTask = useCallback(
@@ -866,7 +877,7 @@ const TasksPage: React.FC = () => {
             >
               详情
             </Button>
-            {task.status === 'queued' && (
+            {!isReadOnly && task.status === 'queued' && (
               <Button
                 size="small"
                 danger

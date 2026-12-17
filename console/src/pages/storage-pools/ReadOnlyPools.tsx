@@ -1,30 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { Alert, Card, Table } from 'antd';
 import { useLibraryContext } from '@/context/LibraryContext';
-import { listPools, type PoolRecord } from '@/services/poolsApi';
+import { listLogicalLibraries } from '@/services/logicalLibrariesApi';
+import { listLibraryPools } from '@/services/poolsApi';
 import { formatCapacityBytes, resolveTapePoolId } from '@/services/tapesApi';
 import { loadInventory } from '../pools/PoolTapePicker';
 import { formatUserFacingError } from '@/services/http';
 
 type Row = { key: string; name: string; capacity: string };
-
-async function allPools(serial: string, namespace: string, signal: AbortSignal) {
-  const pools = new Map<string, PoolRecord>();
-  const cursors = new Set<string>();
-  let after: string | undefined;
-  do {
-    const page = await listPools(serial, namespace, { scope: 'physical', after, limit: 100, signal });
-    if (page.namespace !== namespace || page.library_serial !== serial)
-      throw Error('存储池清单与带库目录不匹配');
-    for (const pool of page.items) pools.set(pool.id, pool);
-    after = page.next || undefined;
-    if (after) {
-      if (cursors.has(after) || cursors.size >= 999) throw Error('存储池分页未完成');
-      cursors.add(after);
-    }
-  } while (after);
-  return [...pools.values()];
-}
 
 export default function ReadOnlyPools() {
   const { libraries, loading } = useLibraryContext();
@@ -41,12 +24,16 @@ export default function ReadOnlyPools() {
       libraries.map(async (lib) => {
         const serial = lib.library_serial;
         if (!lib.namespace) throw Error('未获取带库目录信息');
+        const namespace = lib.namespace;
         const [pools, tapes] = await Promise.all([
-          allPools(serial, lib.namespace, signal),
-          loadInventory(serial, lib.namespace, undefined, signal),
+          listLogicalLibraries(serial, namespace, signal).then((logical) =>
+            listLibraryPools(serial, namespace, logical, signal),
+          ),
+          loadInventory(serial, namespace, undefined, signal).catch(() => null),
         ]);
-        return pools.map((pool) => {
-          const members = tapes.filter((t) => resolveTapePoolId(t) === pool.id);
+        if (pools.truncated) throw Error('存储池分页未完成');
+        return pools.items.map((pool) => {
+          const members = (tapes ?? []).filter((t) => resolveTapePoolId(t) === pool.id);
           const known =
             members.length &&
             members.every((t) => t.capacity_unit === 'bytes' && typeof t.usable === 'number');
@@ -55,7 +42,7 @@ export default function ReadOnlyPools() {
             name: pool.name,
             capacity: known
               ? formatCapacityBytes(members.reduce((n, t) => n + (t.usable ?? 0), 0))
-              : '容量未知',
+              : tapes === null ? '容量未知（库存不可用）' : '容量未知',
           };
         });
       }),

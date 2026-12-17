@@ -61,7 +61,7 @@ export function validate(d: Drafts, previous?: Drafts) {
       throw Error('请核对介质组名称和成员');
     groups.add(g.name);
     for (const t of g.tapes) {
-      const k = JSON.stringify([g.serial, t.barcode]);
+      const k = JSON.stringify([g.serial, g.namespace, t.barcode]);
       if (!t.barcode || t.reason || t.zone !== '存储槽' || occupied.has(k))
         throw Error('磁带不可用或已加入其他介质组，请重新选择');
       occupied.add(k);
