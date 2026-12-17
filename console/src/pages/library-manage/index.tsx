@@ -212,6 +212,9 @@ function Topology({ lib }: { lib: LibrarySummary }) {
           snapshot={data}
           node={node}
           logical={logical}
+          storage={storage ?? []}
+          drives={drives}
+          ie={ie ?? []}
           edit={() => showForm('edit')}
           reload={refresh}
           deleted={refresh}

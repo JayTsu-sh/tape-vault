@@ -18,12 +18,16 @@ import { getLibraryDisplayName } from '@/services/librariesApi';
 import { resolveTapePoolName, formatCapacityBytes } from '@/services/tapesApi';
 import type { EnrichedTape } from '@/services/tapesApi';
 import { ownerOf } from './inventory';
+import { TapeMovementPreview } from './TapeMovementPreview';
 import type { Cell, Snapshot } from './inventory';
 
 interface Props {
   snapshot: Snapshot;
   node?: Cell;
   logical?: LogicalLibraryRecord;
+  storage: Cell[];
+  drives: Cell[];
+  ie: Cell[];
   edit: () => void;
   deleted: () => void;
   reload: () => void;
@@ -33,6 +37,9 @@ export function ResourcePanel({
   snapshot,
   node,
   logical,
+  storage,
+  drives,
+  ie,
   edit,
   deleted,
   reload,
@@ -155,6 +162,9 @@ export function ResourcePanel({
             </>
           )}
           {!node && !logical && <Button block onClick={reload}>刷新库存</Button>}
+          {node && !isCleaning && !unassigned && (
+            <TapeMovementPreview snapshot={snapshot} node={node} storage={storage} drives={drives} ie={ie} />
+          )}
           {isCleaning && <Typography.Text type="secondary">清洗带不支持数据带操作</Typography.Text>}
           {node && !unassigned && !drive && !node.barcode && (
             <Typography.Text type="secondary">
