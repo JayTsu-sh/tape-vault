@@ -127,6 +127,7 @@ mod staged_sources;
 pub use body_layouts::{PhysicalPlanProvenance, PlanExtents, VerifiedPhysicalPlan};
 pub use cleanup::PurgeProgress;
 pub use control::ReplicaRead;
+pub(crate) use control::S3BucketLookup;
 pub use control::{
     ActivePoolCreation, AssignExecution, AssignPhase, AssignPlan, AutomaticMediaAction,
     AutomaticMediaCommand, AutomaticMediaPlan, ControlOutcome, FilesystemNodeTask,

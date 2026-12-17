@@ -53,8 +53,9 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 #[cfg(feature = "fdb")]
 use tape_rs::client::Client;
+use tape_rs::client::fdb::FdbClient;
 #[cfg(feature = "fdb")]
-use tape_rs::client::fdb::{FdbClient, PreparedLibraryOnboard};
+use tape_rs::client::fdb::PreparedLibraryOnboard;
 use tape_rs::daemon::discovery::{DiscoveryFilter, NodeDeviceDiscovery, SgNodeDiscovery};
 
 fn library_inventory_contains(
@@ -91,7 +92,11 @@ fn require_zero_libraries(payload: &serde_json::Value) -> Result<(), String> {
     Ok(())
 }
 
-fn runtime_recovered(view: &serde_json::Value, previous_inventory: &str) -> bool {
+fn runtime_recovered(
+    view: &serde_json::Value,
+    previous_inventory: &str,
+    owner_ready: impl FnOnce() -> bool,
+) -> bool {
     let library = &view["library"];
     library["local_attached"] == true
         && library["active_node"].as_u64().is_some_and(|node| node > 0)
@@ -101,6 +106,7 @@ fn runtime_recovered(view: &serde_json::Value, previous_inventory: &str) -> bool
             .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
             .zip(chrono::DateTime::parse_from_rfc3339(previous_inventory).ok())
             .is_some_and(|(current, previous)| current > previous)
+        && owner_ready()
 }
 
 #[derive(PartialEq, Eq, serde::Deserialize)]
@@ -420,7 +426,11 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
         let namespace = prepared.namespace().to_string();
         let clients: Vec<_> = restart_endpoints
             .iter()
-            .map(|endpoint| FdbClient::new([endpoint.clone()]).expect("重启验收节点地址无效"))
+            .map(|endpoint| {
+                FdbClient::new([endpoint.clone()])
+                    .expect("重启验收节点地址无效")
+                    .with_timeouts(Duration::ZERO, Duration::from_secs(6))
+            })
             .collect();
         let previous_inventory = fdb_client
             .library(&changer_serial, &namespace)
@@ -458,7 +468,11 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
                     })
                     && client
                         .library(&changer_serial, &namespace)
-                        .is_ok_and(|view| runtime_recovered(&view, &previous_inventory))
+                        .is_ok_and(|view| {
+                            runtime_recovered(&view, &previous_inventory, || {
+                                client.require_library_owner_ready(&changer_serial).is_ok()
+                            })
+                        })
             });
             if matches!(instances_changed, Ok(true))
                 && runtime_ready
@@ -503,10 +517,10 @@ fn persisted_registration_and_inventory_cannot_pass_restart_without_runtime() {
         "active_node": 1, "local_attached": false,
         "inventory_observation": {"observed_at": "2026-12-17T10:00:01Z", "owner_matches_current": true}
     }});
-    assert!(!runtime_recovered(&view, "2026-12-17T10:00:00Z"));
+    assert!(!runtime_recovered(&view, "2026-12-17T10:00:00Z", || true));
     view["library"]["local_attached"] = json!(true);
-    assert!(!runtime_recovered(&view, "2026-12-17T10:00:01Z"));
-    assert!(runtime_recovered(&view, "2026-12-17T10:00:00Z"));
+    assert!(!runtime_recovered(&view, "2026-12-17T10:00:01Z", || true));
+    assert!(runtime_recovered(&view, "2026-12-17T10:00:00Z", || true));
 }
 
 #[test]
@@ -528,7 +542,7 @@ fn successful_command_and_fresh_inventory_do_not_prove_restart_of_every_node() {
     }});
     let command = std::process::Command::new("true").status().unwrap();
     assert!(command.success());
-    assert!(runtime_recovered(&view, "2026-12-17T10:00:00Z"));
+    assert!(runtime_recovered(&view, "2026-12-17T10:00:00Z", || true));
     assert!(!all_nodes_restarted(
         &original,
         &parse(snapshot("instance-a", "instance-b"))
@@ -544,6 +558,83 @@ fn successful_command_and_fresh_inventory_do_not_prove_restart_of_every_node() {
     let aliases =
         br#"{"a:7401":{"node_id":1,"instance":"new-a"},"b:7401":{"node_id":1,"instance":"new-b"}}"#;
     assert!(parse_node_instances(aliases, &endpoints).is_err());
+}
+
+#[test]
+fn changed_process_and_fresh_changer_inventory_require_a_serving_drive() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let endpoints = vec!["lab:7401".to_owned()];
+    let before = parse_node_instances(
+        br#"{"lab:7401":{"node_id":1,"instance":"old"}}"#,
+        &endpoints,
+    )
+    .unwrap();
+    let after = parse_node_instances(
+        br#"{"lab:7401":{"node_id":1,"instance":"new"}}"#,
+        &endpoints,
+    )
+    .unwrap();
+    let view = json!({"library": {
+        "active_node": 1, "local_attached": true,
+        "inventory_observation": {"observed_at": "2026-12-17T10:00:31Z", "owner_matches_current": true}
+    }});
+    assert!(all_nodes_restarted(&before, &after));
+    for (status, value, expected) in [
+        (
+            503,
+            json!({"ready": false, "detail": "带库当前没有可服务驱动器"}),
+            false,
+        ),
+        (
+            200,
+            json!({"ready": true, "mode": "fdb-metadata-readonly"}),
+            false,
+        ),
+        (
+            200,
+            json!({"ready": true, "mode": "fdb-owner-writable"}),
+            true,
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let sender = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "GET /readyz?library=CH-01 HTTP/1.1\r\n");
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let body = value.to_string();
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let client = FdbClient::new([address.to_string()])
+            .unwrap()
+            .with_timeouts(Duration::ZERO, Duration::from_secs(2));
+        assert_eq!(
+            runtime_recovered(&view, "2026-12-17T10:00:00Z", || client
+                .require_library_owner_ready("CH-01")
+                .is_ok()),
+            expected
+        );
+        sender.join().unwrap();
+    }
 }
 
 #[test]

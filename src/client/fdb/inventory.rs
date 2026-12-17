@@ -2,6 +2,29 @@
 use super::*;
 
 impl FdbClient {
+    /// 核验指定物理带库在 owner 入口至少有一台可服务的驱动器。
+    pub fn require_library_owner_ready(&self, library: &str) -> Result<()> {
+        super::library_onboard::validate_changer_serial(library)?;
+        let response =
+            self.retry_request("GET", &format!("/readyz?library={library}"), None, &[])?;
+        if response.status != 200 {
+            return Err(rejected(response));
+        }
+        let value = response.json();
+        if value["ready"] == true
+            && matches!(
+                value["mode"].as_str(),
+                Some("fdb-owner-readonly" | "fdb-owner-writable")
+            )
+        {
+            Ok(())
+        } else {
+            Err(ClientError::Verification(
+                "目标带库 owner 就绪状态未确认".into(),
+            ))
+        }
+    }
+
     fn inventory_get(&self, library: &str, resource: &str) -> Result<Value> {
         Client::new(Vec::<String>::new()).with_library(library)?;
         let context = self.management_context(library)?;

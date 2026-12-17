@@ -881,10 +881,11 @@ fn main() {
                 cmd: LibraryCmd::Onboard(cmd),
             } => {
                 use tape_rs::client::fdb::{FdbClient, PreparedLibraryOnboard};
-                let prepared = if let Some(serial) = cmd.changer_serial {
+                let client = || FdbClient::new(args.endpoints.clone());
+                let receipt = if let Some(serial) = cmd.changer_serial {
                     let req =
                         PreparedLibraryOnboard::new(serial, cmd.name, cmd.changer_target_port)?;
-                    let path = pool::request_path(cmd.request)?;
+                    let path = pool::durable_onboard_request_path(cmd.request)?;
                     req.save_new(&path)?;
                     eprintln!(
                         "纳管请求已保存至 {} (operation={})；若断网或结果未定，请使用 --request {} 重试或查询状态",
@@ -892,7 +893,7 @@ fn main() {
                         req.operation(),
                         path.display()
                     );
-                    req
+                    client()?.onboard_library(&req)?
                 } else {
                     if cmd.name.is_some() || cmd.changer_target_port.is_some() {
                         return Err(
@@ -903,10 +904,8 @@ fn main() {
                     let path = cmd.request.ok_or(
                         "须指定机械手序列号 changer_serial；恢复/重试时省略序列号并指定 --request <文件>",
                     )?;
-                    PreparedLibraryOnboard::load(&path)?
+                    client()?.onboard_library_saved(&path)?
                 };
-                let client = FdbClient::new(args.endpoints.clone())?;
-                let receipt = client.onboard_library(&prepared)?;
                 inventory::onboard_receipt(receipt, cmd.json, cmd.jsonpp)?;
             }
             Cmd::Library {

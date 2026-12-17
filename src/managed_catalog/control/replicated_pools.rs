@@ -686,6 +686,33 @@ mod query_tests {
         assert!(try_publish_at(&tr, id).await.unwrap());
         tr.commit().await.unwrap();
 
+        // Create publishes the ordinary index row with the pool. Its presence
+        // must never authorize ordinary access to the released replica members.
+        let tr = catalog.db.create_trx().unwrap();
+        for member in &input.members {
+            let bucket = crate::daemon::http::s3::logical_bucket_name(
+                &member.library_serial,
+                member.logical_library.unwrap(),
+                member.pool_id,
+            );
+            assert!(
+                s3_buckets::matching_key(
+                    &tr,
+                    &member.library_serial,
+                    member.namespace,
+                    member.pool_id,
+                    member.logical_library
+                )
+                .await
+                .unwrap()
+                .is_some()
+            );
+            assert!(matches!(
+                catalog.indexed_s3_bucket(&bucket, &routes).await.unwrap(),
+                S3BucketLookup::Ineligible
+            ));
+        }
+
         // Simulate a missing registry entry without changing the published fixture.
         {
             let tr = catalog.db.create_trx().unwrap();

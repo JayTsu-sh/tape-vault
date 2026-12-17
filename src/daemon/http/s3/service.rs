@@ -371,22 +371,39 @@ async fn buckets(s: &FdbS3) -> S3Result<BTreeMap<String, Bucket>> {
 }
 
 async fn ordinary_bucket(s: &FdbS3, name: &str) -> S3Result<Bucket> {
-    let bucket = physical_buckets(s)
-        .await?
-        .remove(name)
-        .ok_or_else(|| S3Error::new(404, "NoSuchBucket", "指定 bucket 不存在"))?;
-    let serial = bucket.serial.as_deref().expect("physical bucket");
-    s.catalog
-        .require_standalone_pool_scope(
-            serial,
-            s.routes[serial],
-            bucket.pool,
-            bucket.logical_library,
-        )
+    if !name.strip_prefix("pool-").is_some_and(|hash| {
+        hash.len() == 56
+            && hash
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }) {
+        return Err(S3Error::new(404, "NoSuchBucket", "指定 bucket 不存在"));
+    }
+    let found = s
+        .catalog
+        .indexed_s3_bucket(name, &s.routes)
         .await
         .map_err(catalog_error)?;
-    Ok(bucket)
+    use crate::managed_catalog::S3BucketLookup;
+    let missing = || S3Error::new(404, "NoSuchBucket", "指定 bucket 不存在");
+    let (pool, logical_library) = match found {
+        S3BucketLookup::Found(pool, logical) => (pool, logical),
+        S3BucketLookup::MissingIndex => s
+            .catalog
+            .legacy_s3_bucket(name, &s.routes)
+            .await
+            .map_err(catalog_error)?
+            .ok_or_else(missing)?,
+        S3BucketLookup::Ineligible => return Err(missing()),
+    };
+    Ok(Bucket {
+        serial: Some(pool.library_serial),
+        pool: pool.id,
+        logical_library,
+        created_at_millis: pool.created_at_millis,
+    })
 }
+
 async fn check_routes(s: &FdbS3) -> S3Result<()> {
     if s.dynamic_routes {
         if s.catalog_routes().await? != s.routes {
@@ -1780,6 +1797,71 @@ mod tests {
                 200
             );
         }
+        s.routes.retain(|library, _| library == &serial);
+        // Reopen a pool created before the bucket index existed.
+        catalog.forget_s3_bucket_index_for_test(&bucket).await;
+        assert_eq!(ordinary_bucket(&s, &bucket).await.unwrap().pool, pool.id);
+        assert!(matches!(
+            catalog.indexed_s3_bucket(&bucket, &s.routes).await.unwrap(),
+            crate::managed_catalog::S3BucketLookup::Found(_, _)
+        ));
+        let create = async |n| {
+            let new_pool = PoolRecord {
+                id: Uuid::new_v4(),
+                name: format!("other-{n}"),
+                ..pool.clone()
+            };
+            assert!(matches!(
+                catalog
+                    .create_drive_admin_pool(&serial, route, Some(logical), &new_pool)
+                    .await
+                    .unwrap(),
+                crate::managed_catalog::ActivePoolCreation::Created(_)
+            ));
+        };
+        for start in (0..4095).step_by(32) {
+            let mut batch = tokio::task::JoinSet::new();
+            for n in start..(start + 32).min(4095) {
+                let catalog = catalog.clone();
+                let serial = serial.clone();
+                let new_pool = PoolRecord {
+                    id: Uuid::new_v4(),
+                    name: format!("other-{n}"),
+                    ..pool.clone()
+                };
+                batch.spawn(async move {
+                    assert!(matches!(
+                        catalog
+                            .create_drive_admin_pool(&serial, route, Some(logical), &new_pool)
+                            .await
+                            .unwrap(),
+                        crate::managed_catalog::ActivePoolCreation::Created(_)
+                    ));
+                });
+            }
+            while let Some(result) = batch.join_next().await {
+                result.unwrap();
+            }
+        }
+        assert_eq!(physical_buckets(&s).await.unwrap().len(), 4096);
+        create(4095).await;
+        assert_eq!(physical_buckets(&s).await.err().unwrap().status, 503);
+        for (method, query) in [("HEAD", ""), ("GET", "location")] {
+            assert_eq!(
+                send(s.clone(), method, super::query(query).unwrap())
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+        }
+        assert_eq!(
+            send(s.clone(), "PUT", BTreeMap::new())
+                .await
+                .unwrap_err()
+                .status,
+            405
+        );
         s.routes.get_mut(&serial).unwrap().route.revision += 1;
         assert_eq!(
             send(s, "HEAD", BTreeMap::new()).await.unwrap_err().status,

@@ -1,8 +1,13 @@
 //! 物理带库在线纳管客户端与本地持久化请求文件。
+use std::ffi::OsStr;
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use nix::fcntl::OFlag;
+use nix::sys::stat::Mode;
+use nix::unistd::{UnlinkatFlags, unlinkat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -13,6 +18,27 @@ const REQUEST_FILE_VERSION: u8 = 1;
 const MAX_REQUEST_FILE_BYTES: usize = 16 * 1024;
 const MAX_SERIAL_LEN: usize = 64;
 const MAX_NAME_LEN: usize = 128;
+
+fn request_parent(path: &Path) -> Result<(File, &OsStr)> {
+    let raw = path.as_os_str().as_bytes();
+    if raw.ends_with(b"/") || raw.ends_with(b"/.") {
+        return Err(invalid("纳管请求文件路径须直接指向文件"));
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| invalid("纳管请求文件名无效"))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok((
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_DIRECTORY)
+            .open(parent)?,
+        name,
+    ))
+}
 
 /// 物理带库在线纳管的规范请求文件。
 ///
@@ -32,7 +58,7 @@ pub struct PreparedLibraryOnboard {
     fingerprint: String,
 }
 
-fn validate_changer_serial(serial: &str) -> Result<()> {
+pub(super) fn validate_changer_serial(serial: &str) -> Result<()> {
     if serial.is_empty()
         || serial.len() > MAX_SERIAL_LEN
         || !serial
@@ -195,31 +221,66 @@ impl PreparedLibraryOnboard {
 
     /// 持久化新请求文件（目标已存在或为符号链接时拒绝覆盖）。
     pub fn save_new(&self, path: &Path) -> Result<()> {
+        self.save_new_with(path, File::sync_all, File::sync_all)
+    }
+
+    fn save_new_with(
+        &self,
+        path: &Path,
+        sync_file: impl FnOnce(&File) -> std::io::Result<()>,
+        sync_parent: impl FnOnce(&File) -> std::io::Result<()>,
+    ) -> Result<()> {
         self.validate()?;
         let bytes = serde_json::to_vec(self).expect("JSON serializes");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW)
-            .open(path)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        File::open(
-            path.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        )?
-        .sync_all()?;
+        let (parent, name) = request_parent(path)?;
+        let draft = format!(".ltfs-onboard-{}.tmp", Uuid::new_v4());
+        let draft = OsStr::new(&draft);
+        let mut file = upload_state::open_file(
+            &parent,
+            draft,
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
+            Mode::from_bits_truncate(0o600),
+        )?;
+        let published = (|| {
+            file.write_all(&bytes)?;
+            sync_file(&file)?;
+            upload_state::publish(&parent, draft, name)
+        })();
+        if published.is_err() {
+            use std::os::fd::AsRawFd;
+            let _ = unlinkat(Some(parent.as_raw_fd()), draft, UnlinkatFlags::NoRemoveDir);
+        }
+        published?;
+        sync_parent(&parent)?;
         Ok(())
     }
 
-    /// 读取并校验已持久化的纳管请求文件。
+    /// 读取并校验纳管请求文件，用于只读查询。
     pub fn load(path: &Path) -> Result<Self> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(path)?;
+        let (parent, name) = request_parent(path)?;
+        let file = upload_state::open_file(&parent, name, OFlag::O_RDONLY, Mode::empty())?;
+        Self::load_file(&file)
+    }
+
+    /// 在重试提交前核验并同步原请求文件及父目录。
+    fn load_for_submit(path: &Path) -> Result<Self> {
+        Self::load_for_submit_with(path, File::sync_all, File::sync_all)
+    }
+
+    fn load_for_submit_with(
+        path: &Path,
+        sync_file: impl FnOnce(&File) -> std::io::Result<()>,
+        sync_parent: impl FnOnce(&File) -> std::io::Result<()>,
+    ) -> Result<Self> {
+        let (parent, name) = request_parent(path)?;
+        let file = upload_state::open_file(&parent, name, OFlag::O_RDONLY, Mode::empty())?;
+        let request = Self::load_file(&file)?;
+        sync_file(&file)?;
+        sync_parent(&parent)?;
+        Ok(request)
+    }
+
+    fn load_file(mut file: &File) -> Result<Self> {
         if !file.metadata()?.is_file() {
             return Err(invalid("纳管请求文件必须是普通文件"));
         }
@@ -355,7 +416,7 @@ impl FdbClient {
 
     /// 从已持久化的本地请求文件加载并提交/重试物理带库在线纳管。
     pub fn onboard_library_saved(&self, path: &Path) -> Result<Value> {
-        let request = PreparedLibraryOnboard::load(path)?;
+        let request = PreparedLibraryOnboard::load_for_submit(path)?;
         self.onboard_library(&request)
     }
 
@@ -444,6 +505,11 @@ mod tests {
         );
         let loaded = PreparedLibraryOnboard::load(&path).unwrap();
         assert_eq!(loaded, req);
+        for suffix in ["/", "/."] {
+            let aliased = root.join(format!("onboard.json{suffix}"));
+            assert!(PreparedLibraryOnboard::load_for_submit(&aliased).is_err());
+            assert!(req.save_new(&aliased).is_err());
+        }
 
         // Refuses overwrite on existing file
         assert!(req.save_new(&path).is_err());
@@ -478,6 +544,64 @@ mod tests {
             PreparedLibraryOnboard::with_ids(Uuid::new_v4(), Uuid::nil(), "CH-01", None, None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn concurrent_onboard_retry_waits_for_a_published_and_synced_request() {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let root = std::env::temp_dir().join(format!("fdb-onboard-sync-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("onboard.json");
+        let req = PreparedLibraryOnboard::new("CH-01", None, None).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let client = FdbClient::new([listener.local_addr().unwrap().to_string()]).unwrap();
+        let sync_error = || std::io::Error::other("模拟纳管请求同步失败");
+        let assert_no_http = || {
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+            )
+        };
+
+        std::thread::scope(|scope| {
+            let (paused, ready) = mpsc::channel();
+            let (resume, wait) = mpsc::channel();
+            let writer = scope.spawn(|| {
+                req.save_new_with(
+                    &path,
+                    move |_| {
+                        paused.send(()).unwrap();
+                        wait.recv().unwrap();
+                        Err(sync_error())
+                    },
+                    File::sync_all,
+                )
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            let attempt = client.onboard_library_saved(&path);
+            resume.send(()).unwrap();
+            assert!(attempt.is_err());
+            assert!(writer.join().unwrap().is_err());
+        });
+        assert_no_http();
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+        assert!(
+            req.save_new_with(&path, File::sync_all, |_| Err(sync_error()))
+                .is_err()
+        );
+        assert_eq!(PreparedLibraryOnboard::load(&path).unwrap(), req);
+        let attempt = PreparedLibraryOnboard::load_for_submit_with(&path, File::sync_all, |_| {
+            Err(sync_error())
+        })
+        .and_then(|request| client.onboard_library(&request));
+        assert!(attempt.is_err());
+        assert_no_http();
+        assert_eq!(PreparedLibraryOnboard::load_for_submit(&path).unwrap(), req);
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn sample_receipt(req: &PreparedLibraryOnboard, phase: &str, reason: Option<&str>) -> Value {

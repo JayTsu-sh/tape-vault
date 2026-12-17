@@ -68,8 +68,8 @@ impl Permission {
     }
 
     pub fn renew(&self, round: u64, phase: Phase, deadline: Instant) -> bool {
-        let now = Instant::now();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
         if round == 0 || deadline <= now {
             return false;
         }

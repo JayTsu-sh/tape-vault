@@ -368,6 +368,9 @@ pub(super) async fn create_pool_at(
         tr.set(&binding, logical.as_bytes());
         tr.set(&member, b"");
     }
+    s3_buckets::record(tr, serial, namespace, pool.id, logical)
+        .await
+        .map_err(notifications::atomic_error)?;
     if let Some(receipt) = receipt {
         tr.set(&receipt, &encoded);
     }
@@ -400,6 +403,9 @@ pub(super) async fn discard_empty_selection_at(
         ));
     }
     require_indexes(tr, ns, pool).await?;
+    if let Some(index) = s3_buckets::matching_key(tr, serial, ns, pool.id, logical).await? {
+        tr.clear(&index);
+    }
     tr.clear(&key);
     tr.clear(&pool_name_key(ns, &pool.name));
     tr.clear(&child_key(ns, Uuid::nil(), pool.id.to_string().as_bytes()));

@@ -252,11 +252,57 @@ async fn onboard_by_serial_at(
     let operation = uuid_from(&op_bytes)?;
     let key = onboard_operation_key(operation);
     let record = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
-    let record = decode_onboard_record(&record)?;
+    Ok(Some(onboard_indexed_record(serial, operation, &record)?))
+}
+
+fn onboard_indexed_record(
+    serial: &str,
+    operation: Uuid,
+    raw: &[u8],
+) -> Result<LibraryOnboardRecord> {
+    let record = decode_onboard_record(raw)?;
     if record.operation != operation || record.changer_serial != serial {
         return Err(CatalogError::Corrupt("带库纳管索引与回执身份不符"));
     }
-    Ok(Some(record))
+    Ok(record)
+}
+
+const ONBOARD_READY_PAGE_SIZE: usize = 64;
+
+async fn first_pending_onboard_in_snapshot<Read, Bytes>(
+    serials: &[&str],
+    start_read: impl Fn(Vec<u8>) -> Read,
+) -> Result<Option<LibraryOnboardRecord>>
+where
+    Read: std::future::Future<Output = Result<Option<Bytes>>>,
+    Bytes: AsRef<[u8]>,
+{
+    for page in serials.chunks(ONBOARD_READY_PAGE_SIZE) {
+        // Transaction::get starts network I/O immediately. Issue each group
+        // before awaiting in input order, using one conflict-tracked snapshot.
+        let indexes: Vec<_> = page
+            .iter()
+            .map(|serial| start_read(onboard_serial_key(serial)))
+            .collect();
+        let mut receipts = Vec::with_capacity(page.len());
+        for (&serial, index) in page.iter().zip(indexes) {
+            let Some(raw) = index.await? else { continue };
+            let operation = uuid_from(raw.as_ref())?;
+            receipts.push((
+                serial,
+                operation,
+                start_read(onboard_operation_key(operation)),
+            ));
+        }
+        for (serial, operation, receipt) in receipts {
+            let raw = receipt.await?.ok_or(CatalogError::Incomplete)?;
+            let record = onboard_indexed_record(serial, operation, raw.as_ref())?;
+            if record.phase != LibraryOnboardPhase::Online {
+                return Ok(Some(record));
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub(super) async fn pending_onboard_at(
@@ -917,12 +963,11 @@ impl ManagedCatalog {
             return Ok(None);
         }
         let tr = self.db.create_trx()?;
-        for serial in serials {
-            if let Some(record) = pending_onboard_at(&tr, serial).await? {
-                return Ok(Some(record));
-            }
-        }
-        Ok(None)
+        first_pending_onboard_in_snapshot(serials, |key| {
+            let value = tr.get(&key, false);
+            async move { Ok(value.await?) }
+        })
+        .await
     }
 
     /// Read `operation` and `changer_serial` onboarding/managed state in one
@@ -1742,6 +1787,67 @@ impl ManagedCatalog {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn readiness_onboard_receipts_are_pipelined_in_scope_order() {
+        use super::*;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let serials: Vec<_> = (0..ONBOARD_READY_PAGE_SIZE * 2 + 2)
+            .map(|i| format!("LIB-{i:04}"))
+            .collect();
+        let scope: Vec<_> = serials.iter().map(String::as_str).collect();
+        for blocked_at_tail in [false, true] {
+            let mut rows = BTreeMap::new();
+            for (i, serial) in scope.iter().enumerate() {
+                let operation = Uuid::new_v4();
+                let phase = if blocked_at_tail && i >= ONBOARD_READY_PAGE_SIZE * 2 {
+                    LibraryOnboardPhase::Blocked
+                } else {
+                    LibraryOnboardPhase::Online
+                };
+                let record = LibraryOnboardRecord {
+                    operation,
+                    changer_serial: (*serial).to_owned(),
+                    namespace: Uuid::new_v4(),
+                    name: None,
+                    changer_target_port: None,
+                    requested_changer_target_port: None,
+                    drive_serials: vec!["DRIVE".into()],
+                    phase,
+                    reason: None,
+                    updated_at_millis: 1,
+                };
+                rows.insert(onboard_serial_key(serial), operation.as_bytes().to_vec());
+                rows.insert(
+                    onboard_operation_key(operation),
+                    encode_onboard_record(&record),
+                );
+            }
+            let rows = Arc::new(rows);
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                first_pending_onboard_in_snapshot(&scope, |key| {
+                    let rows = rows.clone();
+                    // Match FoundationDB's eager reads and inject independent network delays.
+                    let task = tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        rows.get(&key).cloned()
+                    });
+                    async move { Ok(task.await.unwrap()) }
+                }),
+            )
+            .await
+            .expect("批量检查应在探针事务预算内完成")
+            .unwrap();
+            assert_eq!(
+                result.as_ref().map(|record| record.changer_serial.as_str()),
+                blocked_at_tail.then(|| scope[ONBOARD_READY_PAGE_SIZE * 2])
+            );
+        }
+    }
+
     use super::*;
 
     #[tokio::test]

@@ -252,6 +252,35 @@ fn cli_library_onboard_persists_request_before_put_and_supports_idempotent_retry
 }
 
 #[test]
+fn onboard_creates_and_uses_the_default_request_directory() {
+    let root = std::env::temp_dir().join(format!("ltfsctl-onboard-state-{}", Uuid::new_v4()));
+    let (addr, captured, server) = serve_echo_onboard(vec![(202, "onboarding", None)]);
+    let output = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+        .env("XDG_STATE_HOME", &root)
+        .args(["-e", &addr, "library", "onboard", "CH-STATE"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.join().unwrap();
+    let files: Vec<_> = fs::read_dir(root.join("tape-rs/management"))
+        .unwrap()
+        .collect();
+    assert_eq!(files.len(), 1);
+    let path = files.into_iter().next().unwrap().unwrap().path();
+    let saved = PreparedLibraryOnboard::load(&path).unwrap();
+    assert!(
+        captured.lock().unwrap()[0]
+            .path
+            .ends_with(&saved.operation().to_string())
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn cli_library_onboard_rejects_conflicting_and_invalid_arguments_without_network() {
     let dir = std::env::temp_dir().join(format!("ltfsctl-onboard-args-{}", Uuid::new_v4()));
     fs::create_dir(&dir).unwrap();

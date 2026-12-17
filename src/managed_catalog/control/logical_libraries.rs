@@ -46,7 +46,7 @@ fn by_name(mut key: Vec<u8>, name: &str) -> Vec<u8> {
     key
 }
 
-async fn logical_business_enabled_at(tr: &Transaction, serial: &str) -> Result<bool> {
+pub(super) async fn logical_business_enabled_at(tr: &Transaction, serial: &str) -> Result<bool> {
     let route = tr
         .get(&routing::active_key(serial), false)
         .await?
@@ -880,37 +880,11 @@ impl ManagedCatalog {
         pool: Uuid,
         logical: Option<Uuid>,
     ) -> Result<()> {
-        self.require_pool_scope(serial, route, pool, logical, false)
-            .await
-    }
-
-    pub(crate) async fn require_standalone_pool_scope(
-        &self,
-        serial: &str,
-        route: ActiveLibraryRoute,
-        pool: Uuid,
-        logical: Option<Uuid>,
-    ) -> Result<()> {
-        self.require_pool_scope(serial, route, pool, logical, true)
-            .await
-    }
-
-    async fn require_pool_scope(
-        &self,
-        serial: &str,
-        route: ActiveLibraryRoute,
-        pool: Uuid,
-        logical: Option<Uuid>,
-        standalone: bool,
-    ) -> Result<()> {
         let tr = self.db.create_trx()?;
         let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
         require_business_scope_at(&tr, ns, serial, logical).await?;
         if pool_library_at(&tr, ns, serial, pool).await? != logical {
             return Err(CatalogError::Invalid("池不属于请求的逻辑带库范围"));
-        }
-        if standalone {
-            super::replicated_pools::require_independent_at(&tr, ns, pool).await?;
         }
         require_pool_library(&tr, ns, pool, serial).await
     }

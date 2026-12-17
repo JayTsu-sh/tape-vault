@@ -283,16 +283,20 @@ pub(crate) fn fence_initial_registrations(
             status: Some(registered),
         });
     }
-    for key in registered.keys.iter().copied().filter(|key| *key != next.0) {
-        pr_out(
-            dev,
-            SA_OUT_PREEMPT_ABORT,
-            PR_TYPE_EXCLUSIVE_ACCESS,
-            next.0,
-            key,
-        )?;
-    }
-    let settled = read_handoff_status(dev)?;
+    let settled = if registered.keys.as_slice() == [next.0] {
+        registered
+    } else {
+        for key in registered.keys.iter().copied().filter(|key| *key != next.0) {
+            pr_out(
+                dev,
+                SA_OUT_PREEMPT_ABORT,
+                PR_TYPE_EXCLUSIVE_ACCESS,
+                next.0,
+                key,
+            )?;
+        }
+        read_handoff_status(dev)?
+    };
     if settled.keys.as_slice() != [next.0]
         || settled
             .holder

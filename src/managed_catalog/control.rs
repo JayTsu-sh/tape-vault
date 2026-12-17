@@ -34,6 +34,8 @@ pub(super) mod replicated_pools;
 pub(crate) use replicated_pools::archive::{ReplicaObjectMetadata, ReplicaUpload};
 pub(crate) use replicated_pools::files::ReplicaFile;
 pub use replicated_pools::files::ReplicaRead;
+mod s3_buckets;
+pub(crate) use s3_buckets::S3BucketLookup;
 mod scoped_pools;
 mod selected_pool;
 pub use active_pools::ActivePoolCreation;
@@ -879,7 +881,16 @@ pub(super) async fn require_pool_library(
         .await?
         .ok_or(CatalogError::Invalid("pool 不存在"))?;
     let pool = decode_pool(pool_id, &pool)?;
-    if retired_pool_revision_at(tr, namespace, pool_id)
+    require_pool_library_for_record(tr, namespace, &pool, serial).await
+}
+
+async fn require_pool_library_for_record(
+    tr: &Transaction,
+    namespace: Uuid,
+    pool: &PoolRecord,
+    serial: &str,
+) -> Result<()> {
+    if retired_pool_revision_at(tr, namespace, pool.id)
         .await?
         .is_some()
     {

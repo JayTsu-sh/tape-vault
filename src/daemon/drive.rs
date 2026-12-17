@@ -210,6 +210,26 @@ fn is_superseded_round_error(error: &TapeError) -> bool {
     }
 }
 
+fn verify_onboard_holder(
+    device: &dyn ScsiTransport,
+    claim: DeviceClaim,
+    permit: &Permission,
+) -> Result<bool> {
+    let has_window = || {
+        permit
+            .deadline(claim.round, Phase::Serving)
+            .is_some_and(|deadline| {
+                deadline.saturating_duration_since(Instant::now()) >= ONBOARD_CHECK_WINDOW
+            })
+    };
+    if !has_window() {
+        return Ok(false);
+    }
+    reservation::verify_holder(device, claim.reservation())?;
+    // PR verification may span a renewal of this same continuously valid round.
+    Ok(has_window())
+}
+
 impl Worker {
     fn event(&self, event: ExecEvent) {
         let _ = self.events.send(NodeInput::Exec(event));
@@ -237,19 +257,16 @@ impl Worker {
         let Some(check) = check else {
             return Ok(());
         };
-        let Some(deadline) = permit.deadline(active.claim.round, Phase::Serving) else {
-            return Ok(());
-        };
-        if deadline.saturating_duration_since(Instant::now()) < ONBOARD_CHECK_WINDOW {
-            return Ok(());
-        }
-        if let Err(error) = reservation::verify_holder(&active.device, active.claim.reservation()) {
-            self.clear_onboard_proof(active).await;
-            active.onboard_proof = None;
-            return Err(error);
+        match verify_onboard_holder(&active.device, active.claim, permit) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(error) => {
+                self.clear_onboard_proof(active).await;
+                active.onboard_proof = None;
+                return Err(error);
+            }
         }
         if active.onboard_proof != Some(check.id)
-            && deadline.saturating_duration_since(Instant::now()) >= ONBOARD_CHECK_WINDOW
             && let Ok(Ok(true)) = tokio::time::timeout(
                 Duration::from_millis(250),
                 catalog.publish_onboard_drive_proof(serial, &self.drive, active.claim, check),
@@ -1549,5 +1566,92 @@ fn observed_media_unthreaded(tape: &TapeDrive<'_>) -> Result<bool> {
         }) => Ok(true),
         Err(TapeError::ScsiCommand { sense_key: 2, .. }) | Ok(()) => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod onboard_proof_tests {
+    use super::*;
+    use crate::scsi::{
+        cdb::opcode,
+        device::ScsiResult,
+        sim::{SimLibrary, SimTransport},
+    };
+
+    #[derive(Clone, Copy)]
+    enum DuringRead {
+        Renew,
+        Close,
+        Replace,
+    }
+
+    struct DelayedStatus {
+        simulated: SimTransport,
+        permit: Arc<Permission>,
+        round: u64,
+        action: DuringRead,
+    }
+
+    impl ScsiTransport for DelayedStatus {
+        fn identity(&self) -> &str {
+            self.simulated.identity()
+        }
+
+        fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+            unreachable!("纳管就绪核验只读")
+        }
+
+        fn execute_read(&self, cdb: &[u8], output: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+            assert_eq!(cdb[0], opcode::PERSISTENT_RESERVE_IN);
+            if cdb[1] & 0x1f == 0 {
+                std::thread::sleep(Duration::from_millis(300));
+                let renewal = Instant::now() + Duration::from_secs(1);
+                match self.action {
+                    DuringRead::Renew => {
+                        assert!(self.permit.renew(self.round, Phase::Serving, renewal))
+                    }
+                    DuringRead::Close => self.permit.close(self.round),
+                    DuringRead::Replace => {
+                        assert!(self.permit.renew(self.round + 1, Phase::Serving, renewal))
+                    }
+                }
+            }
+            self.simulated.execute_read(cdb, output, timeout)
+        }
+
+        fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+            unreachable!("纳管就绪核验只读")
+        }
+    }
+
+    #[test]
+    fn onboard_drive_proof_uses_renewed_deadline_only_for_the_same_serving_round() {
+        let claim = DeviceClaim { node: 1, round: 10 };
+        for action in [DuringRead::Renew, DuringRead::Close, DuringRead::Replace] {
+            let drive = SimLibrary::new(1, 1, 1).drive_as(0, 1);
+            reservation::reserve_for_reload(&drive, claim.reservation()).unwrap();
+            let permit = Arc::new(Permission::default());
+            let original_deadline = Instant::now() + Duration::from_secs(1);
+            assert!(permit.renew(claim.round, Phase::Serving, original_deadline));
+            let guard = GuardedTransport::new(
+                Box::new(DelayedStatus {
+                    simulated: drive,
+                    permit: permit.clone(),
+                    round: claim.round,
+                    action,
+                }),
+                permit.clone(),
+                claim.round,
+            );
+            let proof = verify_onboard_holder(&guard, claim, &permit);
+            assert!(
+                original_deadline.saturating_duration_since(Instant::now()) < ONBOARD_CHECK_WINDOW
+            );
+            if matches!(action, DuringRead::Renew) {
+                assert!(proof.unwrap());
+            } else {
+                assert!(matches!(proof, Err(TapeError::OwnershipLost { .. })));
+            }
+        }
     }
 }

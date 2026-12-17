@@ -17,6 +17,7 @@ struct FenceTransport<'a> {
     claim: DeviceClaim,
     issue: uuid::Uuid,
     issued: Cell<bool>,
+    retrying_register: Cell<bool>,
     initial: bool,
 }
 
@@ -44,10 +45,12 @@ impl ScsiTransport for FenceTransport<'_> {
         data: &[u8],
         timeout: u32,
     ) -> Result<crate::scsi::device::ScsiResult> {
+        let pr_out = cdb.first() == Some(&crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT);
+        let registering = pr_out
+            && cdb.get(1).is_some_and(|action| action & 0x1f == 0)
+            && data.get(8..16) == Some(self.claim.reservation().0.to_be_bytes().as_slice());
         if !self.initial {
-            if !self.issued.get()
-                && cdb.first() == Some(&crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT)
-            {
+            if pr_out && (!self.issued.get() || registering && self.retrying_register.get()) {
                 let update = |dispatch| {
                     futures_executor::block_on(self.control.catalog.update_ordinary_device_fence(
                         &self.control.serial,
@@ -59,22 +62,34 @@ impl ScsiTransport for FenceTransport<'_> {
                     ))
                     .map_err(catalog)
                 };
-                update(true)?;
-                self.issued.set(true);
+                if !self.issued.get() {
+                    update(true)?;
+                    self.issued.set(true);
+                }
+                self.retrying_register.set(false);
                 return match self.io.execute_write_with_dispatch(cdb, data, timeout) {
                     ScsiWriteDispatch::NotDispatched(error) => {
                         update(false)?;
                         Err(error)
                     }
-                    ScsiWriteDispatch::Dispatched(result) => result,
+                    ScsiWriteDispatch::Dispatched(result) => {
+                        self.retrying_register.set(
+                            registering
+                                && matches!(
+                                    &result,
+                                    Err(TapeError::ScsiCommand {
+                                        sense_key: 0x06,
+                                        ..
+                                    })
+                                ),
+                        );
+                        result
+                    }
                 };
             }
             return self.io.execute_write(cdb, data, timeout);
         }
-        if cdb.first() != Some(&crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT)
-            || !cdb.get(1).is_some_and(|action| action & 0x1f == 0)
-            || data.get(8..16) != Some(self.claim.reservation().0.to_be_bytes().as_slice())
-        {
+        if !registering {
             return self.io.execute_write(cdb, data, timeout);
         }
         let persist = |update| {
@@ -129,16 +144,12 @@ pub(super) fn fence_after_intent(
         claim,
         issue: uuid::Uuid::new_v4(),
         issued: Cell::new(false),
+        retrying_register: Cell::new(false),
         initial,
     };
     match plan {
-        DeviceFencePlan::Initial { local, prior } => {
-            let device = transport(true);
-            if prior.is_none() {
-                reservation::fence_expected(&device, next, None)
-            } else {
-                reservation::fence_initial_registrations(&device, &observed.keys, local, next)
-            }
+        DeviceFencePlan::Initial { local, .. } => {
+            reservation::fence_initial_registrations(&transport(true), &observed.keys, local, next)
         }
         DeviceFencePlan::Existing(Some(prior)) if prior.node == claim.node => {
             reservation::rekey_quiesced(device, prior.reservation(), next)
@@ -581,6 +592,7 @@ async fn initial_register_distinguishes_pre_dispatch_and_post_dispatch_permissio
         round: u64,
         before_dispatch: bool,
         close_after_dispatch: bool,
+        after_unit_attention: bool,
         writes: Arc<AtomicUsize>,
     }
 
@@ -615,7 +627,9 @@ async fn initial_register_distinguishes_pre_dispatch_and_post_dispatch_permissio
             timeout: u32,
         ) -> ScsiWriteDispatch {
             assert!(self.before_dispatch);
-            self.permit.close(self.round);
+            if !self.after_unit_attention || self.writes.load(Ordering::Relaxed) != 0 {
+                self.permit.close(self.round);
+            }
             self.io.execute_write_with_dispatch(cdb, data, timeout)
         }
     }
@@ -623,8 +637,12 @@ async fn initial_register_distinguishes_pre_dispatch_and_post_dispatch_permissio
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
-    for (denied_before_dispatch, ordinary_takeover) in [(true, false), (false, false), (true, true)]
-    {
+    for (denied_before_dispatch, ordinary_takeover, after_unit_attention) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
         let ns = Uuid::new_v4();
         let serial = format!("PR-PERMIT-{ns}");
         let drive = format!("DRV-{ns}");
@@ -677,13 +695,28 @@ async fn initial_register_distinguishes_pre_dispatch_and_post_dispatch_permissio
             .await
             .unwrap();
         let writes = Arc::new(AtomicUsize::new(0));
+        let simulated_drive = lib.drive_as(0, 1);
+        if after_unit_attention {
+            use crate::scsi::sim::{Fault, FaultAction};
+            simulated_drive.inject(Fault {
+                opcode: opcode::PERSISTENT_RESERVE_OUT,
+                action: FaultAction::CheckCondition {
+                    sense_key: 0x06,
+                    asc: 0x29,
+                    ascq: 0x00,
+                },
+                after: 0,
+                remaining: 1,
+            });
+        }
         let guarded = GuardedTransport::new(
             Box::new(CutPermit {
-                io: lib.drive_as(0, 1),
+                io: simulated_drive,
                 permit: permit.clone(),
                 round: claim.round,
                 before_dispatch: false,
                 close_after_dispatch: !denied_before_dispatch,
+                after_unit_attention,
                 writes: writes.clone(),
             }),
             permit.clone(),
@@ -696,6 +729,7 @@ async fn initial_register_distinguishes_pre_dispatch_and_post_dispatch_permissio
                 round: claim.round,
                 before_dispatch: true,
                 close_after_dispatch: false,
+                after_unit_attention,
                 writes: writes.clone(),
             })
         } else {
@@ -707,7 +741,7 @@ async fn initial_register_distinguishes_pre_dispatch_and_post_dispatch_permissio
         ));
         assert_eq!(
             writes.load(Ordering::Relaxed),
-            usize::from(!denied_before_dispatch)
+            usize::from(!denied_before_dispatch || after_unit_attention)
         );
         let observed = reservation::read_handoff_status(&examiner).unwrap();
         let resumed = catalog
@@ -866,5 +900,103 @@ async fn ordinary_fence_failure_before_register_allows_either_visible_node_to_re
                 reservation::FenceOutcome::Fenced { .. }
             ));
         }
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
+async fn initial_fence_does_not_reserve_after_inconsistent_pr_readback() {
+    use crate::managed_catalog::ManagedCatalog;
+    use crate::scsi::{cdb::opcode, device::ScsiResult, sim::SimLibrary};
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    struct BadRegistrationRead<T> {
+        io: T,
+        truncate: bool,
+        register_seen: Cell<bool>,
+    }
+
+    impl<T: ScsiTransport> ScsiTransport for BadRegistrationRead<T> {
+        fn identity(&self) -> &str {
+            self.io.identity()
+        }
+
+        fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
+            self.io.execute_no_data(cdb, timeout)
+        }
+
+        fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+            let mut result = self.io.execute_read(cdb, data, timeout)?;
+            if self.register_seen.get() && cdb[0] == opcode::PERSISTENT_RESERVE_IN {
+                if self.truncate && cdb[1] & 0x1f == 0 {
+                    // Report a second key but transfer only the real first key.
+                    data[4..8].copy_from_slice(&16u32.to_be_bytes());
+                    result.transferred = 16;
+                } else if !self.truncate && cdb[1] & 0x1f == 1 {
+                    let generation = u32::from_be_bytes(data[..4].try_into().unwrap());
+                    data[..4].copy_from_slice(&generation.wrapping_add(1).to_be_bytes());
+                }
+            }
+            Ok(result)
+        }
+
+        fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
+            assert_eq!(cdb[0], opcode::PERSISTENT_RESERVE_OUT);
+            assert_eq!(cdb[1] & 0x1f, 0, "只允许发送条件 REGISTER");
+            assert!(!self.register_seen.replace(true));
+            self.io.execute_write(cdb, data, timeout)
+        }
+    }
+
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+    for truncate in [false, true] {
+        let namespace = Uuid::new_v4();
+        let serial = format!("PR-READBACK-{namespace}");
+        let drive = format!("DRV-{namespace}");
+        let route = catalog
+            .onboard_test_library_with_drives(&serial, namespace, &[&drive])
+            .await
+            .unwrap();
+        let control = DeviceCatalog {
+            catalog: catalog.clone(),
+            serial,
+            route,
+            storage: Default::default(),
+        };
+        let lib = SimLibrary::new(1, 1, 1);
+        let examine = lib.drive_as(0, 2);
+        let device = BadRegistrationRead {
+            io: lib.drive_as(0, 1),
+            truncate,
+            register_seen: Cell::new(false),
+        };
+        let claim = DeviceClaim { node: 1, round: 10 };
+        let empty = reservation::read_handoff_status(&examine).unwrap();
+        let plan = catalog
+            .begin_drive_read_fence(&control.serial, route, &drive, claim, &empty)
+            .await
+            .unwrap();
+        let failure = fence_after_intent(&control, &drive, &device, claim, plan, &empty);
+        if truncate {
+            assert!(matches!(failure, Err(TapeError::InvalidResponse { .. })));
+        } else {
+            assert!(matches!(failure, Err(TapeError::NotReady(_))));
+        }
+        let saved = reservation::read_handoff_status(&examine).unwrap();
+        assert_eq!(saved.keys, [claim.reservation().0]);
+        assert_eq!(saved.holder, None);
+
+        let next = DeviceClaim { node: 2, round: 20 };
+        let retry = catalog
+            .begin_drive_read_fence(&control.serial, route, &drive, next, &saved)
+            .await
+            .unwrap();
+        assert!(matches!(
+            fence_after_intent(&control, &drive, &examine, next, retry, &saved).unwrap(),
+            reservation::FenceOutcome::Fenced { .. }
+        ));
     }
 }
