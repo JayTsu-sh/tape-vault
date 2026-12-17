@@ -812,7 +812,7 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         claim: DeviceClaim,
         observed: &PrStatus,
-    ) -> Result<Option<DeviceClaim>> {
+    ) -> Result<super::DeviceFencePlan> {
         claim.validate()?;
         self.db
             .run(|tr, _| async move {
@@ -825,21 +825,29 @@ impl ManagedCatalog {
                         }
                         control::management::handoff::drive::require_unsealed(&tr, ns, serial)
                             .await?;
-                        let previous = match changer_at(&tr, ns, serial).await? {
+                        let plan = match changer_at(&tr, ns, serial).await? {
                             Some(old) if old.claim == claim && !old.ready => {
-                                return Ok(old.previous);
+                                return super::existing_fence_plan(
+                                    &tr,
+                                    ns,
+                                    serial,
+                                    serial,
+                                    claim,
+                                    old.previous,
+                                    observed,
+                                )
+                                .await;
                             }
                             Some(old) if old.ready && old.claim.round < claim.round => {
-                                if old.claim.node == claim.node {
-                                    Some(
-                                        super::admit_quiesced_rekey(
-                                            &tr, ns, serial, serial, old.claim, claim, observed,
-                                        )
-                                        .await?,
+                                let prior = if old.claim.node == claim.node {
+                                    super::admit_quiesced_rekey(
+                                        &tr, ns, serial, serial, old.claim, claim, observed,
                                     )
+                                    .await?
                                 } else {
-                                    Some(old.claim)
-                                }
+                                    old.claim
+                                };
+                                super::DeviceFencePlan::Existing(Some(prior))
                             }
                             Some(old) if !old.ready && old.claim.round < claim.round => {
                                 super::resume_interrupted_fence(
@@ -855,20 +863,21 @@ impl ManagedCatalog {
                                 .await?
                             }
                             Some(_) => return Err(CatalogError::OwnerFenced),
-                            None => super::admit_initial_fence(
-                                &tr, ns, serial, serial, claim, observed,
-                            )?,
+                            None => {
+                                super::admit_initial_fence(&tr, ns, serial, serial, claim, observed)
+                                    .await?
+                            }
                         };
                         write(
                             &tr,
                             &changer_key(ns, serial),
                             &Changer {
                                 claim,
-                                previous,
+                                previous: plan.prior(),
                                 ready: false,
                             },
                         )?;
-                        Ok(previous)
+                        Ok(plan)
                     }
                     .await,
                 )
@@ -895,10 +904,10 @@ impl ManagedCatalog {
                             .await?
                             .filter(|c| c.claim == claim)
                             .ok_or(CatalogError::OwnerFenced)?;
+                        super::finish_initial_fence(&tr, ns, serial, serial, claim).await?;
                         if saved.previous.is_some_and(|prior| prior.node == claim.node) {
                             tr.clear(&super::quiesced_device_key(ns, serial, serial));
                         }
-                        tr.clear(&super::initial_fence_key(ns, serial, serial));
                         write(
                             &tr,
                             &changer_key(ns, serial),

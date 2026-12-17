@@ -1,9 +1,5 @@
 //! The physical library's changer actor. It owns no data LUN.
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-    mpsc,
-};
+use std::sync::{Arc, Mutex, atomic::Ordering, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::changer::commands::MediumChanger;
@@ -73,11 +69,23 @@ pub fn spawn_changer_actor_with_handle(
     writable: bool,
     open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
 ) -> Result<(LibraryRuntime, std::thread::JoinHandle<()>)> {
+    spawn_changer_actor_with_placement(control, drives, node, events, writable, true, open)
+}
+
+pub(super) fn spawn_changer_actor_with_placement(
+    control: DeviceCatalog,
+    drives: Vec<String>,
+    node: u8,
+    events: mpsc::Sender<NodeInput>,
+    writable: bool,
+    local_placement: bool,
+    open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
+) -> Result<(LibraryRuntime, std::thread::JoinHandle<()>)> {
     for drive in &drives {
         super::drive::scope(&control.serial, drive)?;
     }
     let id = control.serial.clone();
-    let scoped = scoped_sender(id.clone(), events);
+    let scoped = scoped_sender(id.clone(), events)?;
     let (exec, inbox) = mpsc::channel();
     let runtime = LibraryRuntime {
         id: id.clone(),
@@ -87,6 +95,7 @@ pub fn spawn_changer_actor_with_handle(
         exec,
         status: Arc::new(Mutex::new(RaftNodeStatus::default())),
     };
+    let (ready, initialized) = mpsc::channel();
     let handle = std::thread::Builder::new()
         .name(format!("ltfsd-changer-{}", runtime.id))
         .spawn(move || {
@@ -96,10 +105,11 @@ pub fn spawn_changer_actor_with_handle(
                 node,
                 events: scoped,
                 writable,
+                local_placement,
             }
-            .run(Arc::new(open), inbox)
+            .run(Arc::new(open), inbox, ready)
         })?;
-    Ok((runtime, handle))
+    super::multilib::wait_actor_ready(initialized, handle).map(|handle| (runtime, handle))
 }
 
 struct Worker {
@@ -108,6 +118,7 @@ struct Worker {
     node: u8,
     events: mpsc::Sender<NodeInput>,
     writable: bool,
+    local_placement: bool,
 }
 
 struct Active {
@@ -154,6 +165,13 @@ impl Worker {
             {
                 self.clear_onboard_proof(active).await;
                 active.onboard_check = None;
+                if !reservation::ownership_lost(&error) && !is_superseded_round_error(&error) {
+                    self.record_missed_onboard_check(
+                        active,
+                        &format!("onboard_changer_pr_failed: {error}"),
+                    )
+                    .await;
+                }
                 return Err(error);
             }
             let result = self
@@ -163,11 +181,23 @@ impl Worker {
                 .await;
             match result {
                 Ok(online) => active.onboarding_confirmed = online,
-                Err(error) => log::debug!("带库 {} 纳管就绪核对失败：{error}", self.control.serial),
+                Err(error) => {
+                    log::debug!("带库 {} 纳管就绪核对失败：{error}", self.control.serial);
+                    active.onboard_check = None;
+                    self.clear_onboard_proof(active).await;
+                    if !matches!(error.domain(), CatalogError::OwnerFenced) {
+                        self.record_missed_onboard_check(
+                            active,
+                            &format!("onboard_catalog_check_failed: {error}"),
+                        )
+                        .await;
+                    }
+                }
             }
         } else if permit_deadline.saturating_duration_since(now) >= ONBOARD_CHECK_WINDOW {
             if active.onboard_check.take().is_some() {
-                self.record_missed_onboard_check(active).await;
+                self.record_missed_onboard_check(active, ONBOARD_PROOF_TIMEOUT)
+                    .await;
             }
             let check = OnboardCheck {
                 id: uuid::Uuid::new_v4(),
@@ -184,22 +214,34 @@ impl Worker {
                 Ok(Ok(true)) => active.onboard_check = Some((check, now + ONBOARD_CHECK_WINDOW)),
                 Ok(Ok(false)) => active.onboarding_confirmed = true,
                 Ok(Err(error)) => {
-                    log::debug!("带库 {} 开始纳管就绪核对失败：{error}", self.control.serial)
+                    log::debug!("带库 {} 开始纳管就绪核对失败：{error}", self.control.serial);
+                    if !matches!(error.domain(), CatalogError::OwnerFenced) {
+                        self.record_missed_onboard_check(
+                            active,
+                            &format!("onboard_catalog_check_failed: {error}"),
+                        )
+                        .await;
+                    }
                 }
-                Err(_) => self.record_missed_onboard_check(active).await,
+                Err(_) => {
+                    self.record_missed_onboard_check(active, ONBOARD_PROOF_TIMEOUT)
+                        .await;
+                }
             }
         }
         Ok(())
     }
 
-    async fn record_missed_onboard_check(&self, active: &mut Active) {
+    async fn record_missed_onboard_check(&self, active: &mut Active, reason: &str) {
         active.onboard_missed_checks = active.onboard_missed_checks.saturating_add(1);
         if active.onboard_missed_checks >= 3 {
             let result = tokio::time::timeout(
                 Duration::from_millis(250),
-                self.control.catalog.mark_library_onboard_blocked_by_serial(
+                self.control.catalog.mark_changer_onboard_blocked(
                     &self.control.serial,
-                    ONBOARD_PROOF_TIMEOUT,
+                    self.control.route,
+                    active.claim,
+                    &reason[..reason.floor_char_boundary(2048)],
                 ),
             )
             .await;
@@ -242,7 +284,7 @@ impl Worker {
             super::device_handoff::fence_acquire(control, &control.serial, &device, claim).await?;
         if reload.is_none() {
             let observed = reservation::read_handoff_status(&device)?;
-            let previous = control
+            let plan = control
                 .catalog
                 .begin_recall_changer(&control.serial, control.route, claim, &observed)
                 .await
@@ -252,10 +294,9 @@ impl Worker {
                 &control.serial,
                 &device,
                 claim,
-                previous,
+                plan,
                 &observed,
-            )
-            .await?;
+            )?;
             match outcome {
                 FenceOutcome::Fenced { .. } => {}
                 FenceOutcome::Unconfirmed { reason, .. } => return Err(unavailable(reason)),
@@ -382,6 +423,33 @@ impl Worker {
             active.inventory_due = Instant::now() + INVENTORY_INTERVAL;
             return Ok(());
         }
+        if let Some(value) = &active.pending_inventory
+            && !value["observed_at"]
+                .as_str()
+                .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+                .is_some_and(crate::managed_catalog::inventory_observation_is_fresh)
+        {
+            let was_recorded = tokio::time::timeout_at(
+                self.inventory_deadline(permit, claim.round)?,
+                control.catalog.changer_inventory_was_recorded(
+                    &control.serial,
+                    control.route,
+                    claim,
+                    value,
+                ),
+            )
+            .await
+            .map_err(|_| unavailable("过期机械手库存原回执查询超时"))?
+            .map_err(catalog)?;
+            log::debug!(
+                "带库 {} 过期库存已核对，原样本已发布：{was_recorded}",
+                control.serial
+            );
+            active.pending_inventory = None;
+            if active.onboard_check.take().is_some() {
+                self.clear_onboard_proof(active).await;
+            }
+        }
         if active.pending_inventory.is_none() {
             match self.capture_inventory(active, permit) {
                 Ok(sample) => active.pending_inventory = Some(sample.observation),
@@ -416,9 +484,18 @@ impl Worker {
                 .catalog
                 .record_changer_inventory(&control.serial, control.route, claim, value),
         )
-        .await
-        .map_err(|_| unavailable("机械手库存发布回执超时"))
-        .and_then(|res| res.map_err(catalog));
+        .await;
+        if let Ok(Err(error)) = &recorded
+            && matches!(
+                error.domain(),
+                crate::managed_catalog::CatalogError::Invalid(_)
+            )
+        {
+            active.pending_inventory = None;
+        }
+        let recorded = recorded
+            .map_err(|_| unavailable("机械手库存发布回执超时"))
+            .and_then(|res| res.map_err(catalog));
         if let Err(error) = recorded {
             if !is_superseded_round_error(&error)
                 && let Err(fdb_err) = control
@@ -879,68 +956,97 @@ impl Worker {
         Ok(None)
     }
 
-    fn run(self, open: Arc<OpenChanger>, inbox: mpsc::Receiver<ExecRequest>) {
-        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+    fn run(
+        self,
+        open: Arc<OpenChanger>,
+        inbox: mpsc::Receiver<ExecRequest>,
+        ready: mpsc::Sender<std::io::Result<()>>,
+    ) {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-        else {
-            return;
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
         };
-        let stop = Arc::new(AtomicBool::new(false));
-        let probe = std::thread::spawn({
-            let stop = stop.clone();
-            let open = open.clone();
-            let events = self.events.clone();
-            let control = self.control.clone();
-            move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
+        let placement_runtime = match self
+            .local_placement
+            .then(|| {
+                tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .ok();
-                let mut next_placement_check = Instant::now();
-                let mut last_placement = None;
-                while !stop.load(Ordering::Acquire) {
-                    let eligible = open().is_ok();
-                    if events
-                        .send(NodeInput::Exec(ExecEvent::Capability {
-                            // Like the gateway, advertise one eligibility slot.
-                            // The runtime itself owns zero data drives.
-                            drives: usize::from(eligible),
-                            eligible,
-                        }))
-                        .is_err()
-                    {
-                        break;
-                    }
-                    if let Some(runtime) = &runtime
-                        && Instant::now() >= next_placement_check
-                    {
-                        next_placement_check = Instant::now() + Duration::from_secs(1);
-                        let pair = runtime.block_on(async {
-                            tokio::time::timeout(
-                                Duration::from_millis(250),
-                                control
-                                    .catalog
-                                    .reclaim_drive_placement(&control.serial, control.route),
-                            )
-                            .await
-                        });
-                        if let Ok(Ok(pair)) = pair
-                            && pair != last_placement
+            })
+            .transpose()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        };
+        let probe = super::multilib::DeviceProbe::spawn(
+            format!("ltfsd-changer-probe-{}", self.control.serial),
+            {
+                let open = open.clone();
+                let events = self.events.clone();
+                let control = self.control.clone();
+                move |stop| {
+                    let mut next_placement_check = Instant::now();
+                    let mut last_placement = None;
+                    while !stop.load(Ordering::Acquire) {
+                        let eligible = open().is_ok();
+                        if events
+                            .send(NodeInput::Exec(ExecEvent::Capability {
+                                // Like the gateway, advertise one eligibility slot.
+                                // The runtime itself owns zero data drives.
+                                drives: usize::from(eligible),
+                                eligible,
+                            }))
+                            .is_err()
                         {
-                            last_placement = pair.clone();
-                            if events
-                                .send(NodeInput::Exec(ExecEvent::ReclaimPlacement(pair)))
-                                .is_err()
+                            break;
+                        }
+                        if let Some(runtime) = &placement_runtime
+                            && Instant::now() >= next_placement_check
+                        {
+                            next_placement_check = Instant::now() + Duration::from_secs(1);
+                            let pair = runtime.block_on(async {
+                                tokio::time::timeout(
+                                    Duration::from_millis(250),
+                                    control
+                                        .catalog
+                                        .reclaim_drive_placement(&control.serial, control.route),
+                                )
+                                .await
+                            });
+                            if let Ok(Ok(pair)) = pair
+                                && pair != last_placement
                             {
-                                break;
+                                last_placement = pair.clone();
+                                if events
+                                    .send(NodeInput::Exec(ExecEvent::ReclaimPlacement(pair)))
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
                         }
+                        std::thread::park_timeout(Duration::from_millis(250));
                     }
-                    std::thread::park_timeout(Duration::from_millis(250));
                 }
+            },
+        );
+        let probe = match probe {
+            Ok(probe) => probe,
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
             }
-        });
+        };
+        let _ = ready.send(Ok(()));
         let mut permission: Option<Arc<Permission>> = None;
         let mut active: Option<Active> = None;
         let mut last_release_check = Instant::now();
@@ -1074,8 +1180,15 @@ impl Worker {
                         .is_some_and(|a| round.is_none_or(|r| r == a.claim.round))
                         && let (Some(a), Some(permit)) = (active.take(), permission.as_ref())
                     {
+                        runtime.block_on(super::drive::stop_with_quiescence(
+                            &self.control,
+                            &self.control.serial,
+                            a.claim,
+                            &a.device,
+                            permit,
+                            round.is_none(),
+                        ));
                         runtime.block_on(self.clear_onboard_proof(&a));
-                        permit.close(a.claim.round);
                     }
                 }
                 Ok(ExecRequest::Shutdown { done }) => break done,
@@ -1103,34 +1216,17 @@ impl Worker {
             }
         };
         if let (Some(a), Some(permit)) = (active.take(), permission.as_deref()) {
+            runtime.block_on(super::drive::stop_with_quiescence(
+                &self.control,
+                &self.control.serial,
+                a.claim,
+                &a.device,
+                permit,
+                shutdown.is_some(),
+            ));
             runtime.block_on(self.clear_onboard_proof(&a));
-            if shutdown.is_some()
-                && !permit.device_busy(a.claim.round)
-                && a.device.commands_confirmed()
-                && permit.allows(a.claim.round, Phase::Serving)
-                && reservation::verify_holder(&a.device, a.claim.reservation()).is_ok()
-            {
-                permit.close(a.claim.round);
-                if let Ok(Err(error)) = runtime.block_on(async {
-                    tokio::time::timeout(
-                        Duration::from_millis(500),
-                        self.control.catalog.record_quiesced_device(
-                            &self.control.serial,
-                            self.control.route,
-                            &self.control.serial,
-                            a.claim,
-                        ),
-                    )
-                    .await
-                }) {
-                    log::debug!("设备纳管停机证明未写入：{error}");
-                }
-            }
-            permit.close(a.claim.round);
         }
-        stop.store(true, Ordering::Release);
-        probe.thread().unpark();
-        let _ = probe.join();
+        drop(probe);
         if let Some(done) = shutdown {
             let _ = done.send(());
         }
@@ -1195,4 +1291,192 @@ fn matches_eviction(inventory: &[ElementStatus], plan: &RecallPlan, returned: bo
     home.is_some_and(|r| accessible(r) && r.full == returned)
         && drive.is_some_and(|r| accessible(r) && r.full != returned)
         && unique_cartridge(inventory, &old.barcode).is_some_and(|r| r.address == loaded_address)
+}
+
+#[cfg(test)]
+mod onboard_tests {
+    use super::*;
+    use crate::daemon::multilib::LibraryConfig;
+    use crate::managed_catalog::{LibraryOnboardInput, LibraryOnboardOutcome, ManagedCatalog};
+    use crate::scsi::{
+        cdb::opcode,
+        device::ScsiResult,
+        sim::{SimLibrary, SimTransport},
+    };
+    use std::sync::atomic::AtomicBool;
+    use uuid::Uuid;
+
+    struct ShortPrRead(SimTransport, Arc<AtomicBool>);
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟机械手与驱动器"]
+    async fn short_pr_reads_only_during_onboard_check_block_then_recover_original_operation() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+        let namespace = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let serial = format!("PR-CHECK-{namespace}");
+        let drive = format!("DRV-{namespace}");
+        let drives = vec![drive.clone()];
+        let LibraryOnboardOutcome::Admitted { route, .. } = catalog
+            .admit_library_onboard(LibraryOnboardInput {
+                operation,
+                namespace,
+                changer_serial: serial.clone(),
+                drive_serials: drives.clone(),
+                name: None,
+                changer_target_port: None,
+                requested_changer_target_port: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("模拟带库应成功登记");
+        };
+        catalog
+            .confirm_onboard_raft_registration(&LibraryConfig {
+                changer_serial: serial.clone(),
+                changer_target_port: None,
+                drive_serials: drives.clone(),
+            })
+            .await
+            .unwrap();
+        let permit = Arc::new(Permission::default());
+        let deadline = Instant::now() + Duration::from_secs(25);
+        assert!(permit.renew(1, Phase::Fencing, deadline));
+        let worker = Worker {
+            control: DeviceCatalog {
+                catalog: catalog.clone(),
+                serial: serial.clone(),
+                route,
+                storage: Default::default(),
+            },
+            drives: drives.clone(),
+            node: 1,
+            events: mpsc::channel().0,
+            writable: false,
+            local_placement: false,
+        };
+        let devices = SimLibrary::with_serials(serial.clone(), drives, 8, 1);
+        devices.enable_changer_pr();
+        let short = Arc::new(AtomicBool::new(false));
+        let open = {
+            let devices = devices.clone();
+            let short = short.clone();
+            move || {
+                Ok(Box::new(ShortPrRead(devices.changer_as(1), short.clone()))
+                    as Box<dyn ScsiTransport + Send>)
+            }
+        };
+        let mut active = worker.fence(1, &permit, &open).await.unwrap();
+        assert!(permit.renew(1, Phase::Execution, deadline));
+        worker.recover(&mut active, &permit).await.unwrap();
+        assert!(permit.renew(1, Phase::Serving, deadline));
+        worker
+            .refresh_inventory(&mut active, &permit)
+            .await
+            .unwrap();
+        assert!(active.onboard_inventory_ready);
+        for _ in 0..3 {
+            worker
+                .check_onboard_devices(&mut active, &permit)
+                .await
+                .unwrap();
+            assert!(active.onboard_check.is_some());
+            short.store(true, Ordering::Release);
+            let result = worker.check_onboard_devices(&mut active, &permit).await;
+            assert!(matches!(
+                result,
+                Err(crate::error::TapeError::InvalidResponse { .. })
+            ));
+        }
+        let blocked = catalog
+            .get_library_onboard(operation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(blocked.phase, LibraryOnboardPhase::Blocked);
+        assert!(
+            blocked
+                .reason
+                .unwrap()
+                .starts_with("onboard_changer_pr_failed:")
+        );
+
+        let data_lun = devices.drive_as(0, 1);
+        let claim = active.claim;
+        let before = reservation::read_handoff_status(&data_lun).unwrap();
+        let plan = catalog
+            .begin_drive_read_fence(&serial, route, &drive, claim, &before)
+            .await
+            .unwrap();
+        assert!(matches!(
+            super::super::device_handoff::fence_after_intent(
+                &worker.control,
+                &drive,
+                &data_lun,
+                claim,
+                plan,
+                &before,
+            )
+            .unwrap(),
+            FenceOutcome::Fenced { .. }
+        ));
+        catalog
+            .begin_drive_read_recovery(&serial, route, &drive, claim)
+            .await
+            .unwrap();
+        catalog
+            .confirm_idle_read_drive(&serial, route, &drive, claim, (0, 0))
+            .await
+            .unwrap();
+        worker
+            .check_onboard_devices(&mut active, &permit)
+            .await
+            .unwrap();
+        let (check, _) = active.onboard_check.unwrap();
+        assert!(
+            catalog
+                .publish_onboard_drive_proof(&serial, &drive, claim, check)
+                .await
+                .unwrap()
+        );
+        worker
+            .check_onboard_devices(&mut active, &permit)
+            .await
+            .unwrap();
+        assert_eq!(
+            catalog
+                .get_library_onboard(operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            LibraryOnboardPhase::Online
+        );
+    }
+
+    impl ScsiTransport for ShortPrRead {
+        fn identity(&self) -> &str {
+            self.0.identity()
+        }
+
+        fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+            let mut reply = self.0.execute_read(cdb, data, timeout)?;
+            if self.1.swap(false, Ordering::AcqRel) {
+                assert_eq!(cdb[0], opcode::PERSISTENT_RESERVE_IN);
+                reply.transferred = 4;
+            }
+            Ok(reply)
+        }
+
+        fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
+            self.0.execute_write(cdb, data, timeout)
+        }
+
+        fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
+            self.0.execute_no_data(cdb, timeout)
+        }
+    }
 }

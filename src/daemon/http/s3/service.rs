@@ -50,6 +50,7 @@ struct FdbS3 {
     catalog: Arc<ManagedCatalog>,
     registry: http::DynamicLibraryRegistry,
     routes: BTreeMap<String, ActiveLibraryRoute>,
+    dynamic_routes: bool,
     gateway: Arc<RuntimeContext>,
     peers: HashMap<u64, String>,
     requests: Arc<Semaphore>,
@@ -67,6 +68,24 @@ impl FdbS3 {
         self.routes = routes;
         self.loaded_drives = Arc::new(drives);
         self.recalls = Arc::new(recalls);
+    }
+
+    async fn refresh_catalog_routes(&mut self) -> S3Result<()> {
+        if self.dynamic_routes {
+            self.routes = self.catalog_routes().await?;
+        }
+        Ok(())
+    }
+
+    async fn catalog_routes(&self) -> S3Result<BTreeMap<String, ActiveLibraryRoute>> {
+        Ok(self
+            .catalog
+            .list_active_managed_libraries()
+            .await
+            .map_err(catalog_error)?
+            .into_iter()
+            .map(|(library, route)| (library.changer_serial, route))
+            .collect())
     }
 }
 
@@ -162,6 +181,7 @@ fn build_router(
         writable,
         drive_writes,
         storage,
+        false,
     )
 }
 
@@ -174,6 +194,7 @@ fn build_router_with_registry(
     writable: bool,
     drive_writes: bool,
     storage: crate::daemon::media_read::ReadStorageBudget,
+    dynamic_routes: bool,
 ) -> Router {
     let (routes, loaded_drives, recalls) = registry.s3_snapshot();
     let mut router = Router::new();
@@ -188,6 +209,7 @@ fn build_router_with_registry(
         catalog,
         registry,
         routes,
+        dynamic_routes,
         gateway,
         peers,
         requests: Arc::new(Semaphore::new(8)),
@@ -211,7 +233,7 @@ pub fn drive_ha_router_with_registry(
     storage: crate::daemon::media_read::ReadStorageBudget,
 ) -> Router {
     build_router_with_registry(
-        catalog, registry, gateway, peers, writable, writable, storage,
+        catalog, registry, gateway, peers, writable, writable, storage, true,
     )
 }
 
@@ -343,6 +365,12 @@ async fn buckets(s: &FdbS3) -> S3Result<BTreeMap<String, Bucket>> {
     Ok(all)
 }
 async fn check_routes(s: &FdbS3) -> S3Result<()> {
+    if s.dynamic_routes {
+        if s.catalog_routes().await? != s.routes {
+            return Err(unavailable("FDB Active 路由已改变，请重试"));
+        }
+        return Ok(());
+    }
     for (serial, route) in &s.routes {
         if s.catalog
             .active_library_route(serial)
@@ -391,7 +419,7 @@ async fn dispatch(State(mut s): State<FdbS3>, req: Request) -> Response {
         }
     }
 }
-async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
+async fn dispatch_inner(mut s: FdbS3, req: Request) -> S3Result<Response> {
     let q = query(req.uri().query().unwrap_or(""))?;
     let is_rename = q.contains_key("renameObject");
     let drive_put = s.drive_writes && req.method() == "PUT" && !is_rename;
@@ -435,6 +463,7 @@ async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
         .clone()
         .try_acquire_owned()
         .map_err(|_| S3Error::new(503, "SlowDown", "S3 并发请求已达上限"))?;
+    s.refresh_catalog_routes().await?;
     if let Some(id) = bucket.strip_prefix("replica-")
         && let Ok(pool) = Uuid::parse_str(id)
         && pool.to_string() == id

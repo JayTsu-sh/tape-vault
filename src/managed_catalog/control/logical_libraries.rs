@@ -5,7 +5,7 @@ use crate::logical_library::{
     ChangeLogicalLibrary, CreateLogicalLibrary, LogicalLibraryResources, MAX_REQUEST_BYTES,
     MAX_RESOURCES, valid_name,
 };
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::DateTime;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -412,6 +412,22 @@ pub(in crate::managed_catalog) fn note_mechanical_observation_stale(
     );
 }
 
+pub(in crate::managed_catalog) async fn inventory_mechanically_stale_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    observed_at: DateTime<chrono::FixedOffset>,
+) -> Result<bool> {
+    let Some(raw) = tr.get(&at(ns, serial, b't'), false).await? else {
+        return Ok(false);
+    };
+    let changed_at = std::str::from_utf8(&raw)
+        .ok()
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .ok_or(CatalogError::Corrupt("逻辑带库库存变更时间无效"))?;
+    Ok(changed_at >= observed_at)
+}
+
 struct Inventory {
     observation: Option<Value>,
     resources: Option<LogicalLibraryResources>,
@@ -432,18 +448,9 @@ impl Inventory {
             .as_str()
             .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
             .ok_or(CatalogError::Corrupt("逻辑带库库存观测时间无效"))?;
-        let age = Utc::now().signed_duration_since(timestamp);
         let changed_after_observation =
-            if let Some(value) = tr.get(&at(ns, serial, b't'), false).await? {
-                let changed = std::str::from_utf8(&value)
-                    .ok()
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .ok_or(CatalogError::Corrupt("逻辑带库库存变更时间无效"))?;
-                changed >= timestamp
-            } else {
-                false
-            };
-        let fresh = age >= TimeDelta::seconds(-5) && age <= TimeDelta::seconds(90);
+            inventory_mechanically_stale_at(tr, ns, serial, timestamp).await?;
+        let fresh = inventory_observation_is_fresh(timestamp);
         let owner_current = if routing::drive_mode_at(tr, serial).await? {
             let claim =
                 crate::managed_catalog::drive_ownership::recall::ready_changer_at(tr, ns, serial)
@@ -457,13 +464,8 @@ impl Inventory {
             observation["round"].as_u64() == Some(epoch)
                 && management::handoff::allows_owner(tr, ns, serial, epoch).await?
         };
-        let recent_failure = monitor.is_some_and(|monitor| {
-            monitor["owner_epoch"].as_u64() == Some(epoch)
-                && !monitor["error"].is_null()
-                && monitor["last_attempt"]
-                    .as_str()
-                    .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
-                    .is_some_and(|attempt| attempt >= timestamp)
+        let recent_failure = monitor.as_ref().is_some_and(|monitor| {
+            library_observations::inventory_monitor_failed(monitor, epoch, timestamp)
         });
         let mut resources = None;
         let status = if !fresh || !owner_current || changed_after_observation {
@@ -847,11 +849,7 @@ impl ManagedCatalog {
         let tr = self.db.create_trx()?;
         let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
         let mut scopes = Vec::with_capacity(pools.len());
-        let raw = tr
-            .get(&routing::active_key(serial), false)
-            .await?
-            .ok_or(CatalogError::Incomplete)?;
-        routing::decode_active(&raw)?;
+        let logical_business = logical_business_enabled_at(&tr, serial).await?;
         let mut verified = BTreeSet::new();
         for pool in pools {
             if super::replicated_pools::parent_at(&tr, ns, pool.id)
@@ -860,7 +858,7 @@ impl ManagedCatalog {
             {
                 continue;
             }
-            if raw[0] != routing::LOGICAL_ROUTE_VERSION {
+            if !logical_business {
                 scopes.push((pool, None));
                 continue;
             }
@@ -925,6 +923,12 @@ impl ManagedCatalog {
                                 return Ok(Creation::Conflict(
                                     "物理带库尚未启用逻辑带库，请先离线启用并保留原池",
                                 ));
+                            }
+                            if library_registry::pending_onboard_at(&tr, serial)
+                                .await?
+                                .is_some()
+                            {
+                                return Ok(Creation::Conflict("物理带库尚未完成首次在线纳管"));
                             }
                             let primary = by_id(at(ns, serial, b'l'), request.id);
                             if tr.get(&primary, false).await?.is_some() {
@@ -1270,6 +1274,9 @@ impl ManagedCatalog {
                 let deleting = replacement.is_none();
                 let resource_change = deleting || result_record.resources != old.resources;
                 if resource_change {
+                    if library_registry::pending_onboard_at(&tr, serial).await?.is_some() {
+                        return Ok(Change::Conflict("物理带库尚未完成首次在线纳管"));
+                    }
                     let inventory = Inventory::read(&tr, ns, serial, epoch).await?;
                     let Some(physical) = inventory.resources.as_ref() else { return Ok(Change::InventoryUnavailable) };
                     ensure_subset(&old.resources, physical)?;

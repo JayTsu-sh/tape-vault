@@ -38,13 +38,18 @@
 //! - `TAPE_RS_LAB_CHANGER_PORT=<可选，FC 多路径消歧 WWPN>`
 //! - `TAPE_RS_LAB_LIBRARY_NAME=<可选，显示名称>`
 //! - `TAPE_RS_LAB_RESTART_CMD=<可选，用于自动重启集群并验证重启后 FDB 持久恢复的命令>`
+//! - `TAPE_RS_LAB_RESTART_ENDPOINTS=<可选，预期重启的节点地址，默认全部 HTTP 节点>`
 
 use std::collections::BTreeSet;
+#[cfg(feature = "fdb")]
 use std::path::PathBuf;
+#[cfg(feature = "fdb")]
 use std::time::{Duration, Instant};
 
 use serde_json::json;
+#[cfg(feature = "fdb")]
 use tape_rs::client::Client;
+#[cfg(feature = "fdb")]
 use tape_rs::client::fdb::{FdbClient, PreparedLibraryOnboard};
 use tape_rs::daemon::discovery::{DiscoveryFilter, NodeDeviceDiscovery, SgNodeDiscovery};
 
@@ -52,21 +57,77 @@ fn library_inventory_contains(
     payload: &serde_json::Value,
     changer_serial: &str,
 ) -> Result<bool, String> {
+    Ok(library_inventory_serials(payload)?.contains(&changer_serial))
+}
+
+fn library_inventory_serials(payload: &serde_json::Value) -> Result<Vec<&str>, String> {
     let items = payload
         .get("items")
         .and_then(|v| v.as_array())
         .ok_or_else(|| format!("/admin/libraries 应返回 items 数组，实际为：{payload}"))?;
-    for item in items {
-        let serial = item
-            .get("library_serial")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("/admin/libraries 条目缺少有效的 library_serial：{item}"))?;
-        if serial == changer_serial {
-            return Ok(true);
+    items
+        .iter()
+        .map(|item| {
+            item.get("library_serial")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("/admin/libraries 条目缺少有效的 library_serial：{item}"))
+        })
+        .collect()
+}
+
+fn require_zero_libraries(payload: &serde_json::Value) -> Result<(), String> {
+    let serials = library_inventory_serials(payload)?;
+    if !serials.is_empty() {
+        return Err(format!(
+            "零库验收要求初始带库清单为空，已有带库 {}",
+            serials.join("、")
+        ));
+    }
+    Ok(())
+}
+
+fn runtime_recovered(view: &serde_json::Value, previous_inventory: &str) -> bool {
+    let library = &view["library"];
+    library["local_attached"] == true
+        && library["active_node"].as_u64().is_some_and(|node| node > 0)
+        && library["inventory_observation"]["owner_matches_current"] == true
+        && library["inventory_observation"]["observed_at"]
+            .as_str()
+            .is_some_and(|observed_at| observed_at > previous_inventory)
+}
+
+fn validate_drive_pr(
+    observations: &[tape_rs::daemon::discovery::DiscoveredDrive],
+    dvcid: &BTreeSet<&str>,
+    expected: &BTreeSet<String>,
+    require_clear: bool,
+) -> Result<(), String> {
+    for drive in expected {
+        if !dvcid.contains(drive.as_str()) {
+            return Err(format!("预期驱动器 {drive} 未出现在机械手的 DVCID 列表中"));
         }
     }
-    Ok(false)
+    for drive in dvcid
+        .iter()
+        .copied()
+        .filter(|drive| require_clear || expected.contains(*drive))
+    {
+        let observed = observations
+            .iter()
+            .find(|entry| entry.serial == drive)
+            .ok_or_else(|| format!("驱动器 {drive} 未在本机可见"))?;
+        if let Some(error) = &observed.pr.error {
+            return Err(format!("驱动器 {drive} PR IN 检测失败：{error}"));
+        }
+        if require_clear && !observed.pr.is_clear() {
+            return Err(format!(
+                "驱动器 {drive} 的 PR 未确认清空：{:?}",
+                observed.pr
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn require_lab_gate() -> String {
@@ -149,30 +210,13 @@ fn hardware_readonly_sg_dvcid_and_pr_discovery() {
         .iter()
         .map(String::as_str)
         .collect();
-    for drive in &expected_drives {
-        assert!(
-            dvcid_set.contains(drive.as_str()),
-            "预期驱动器 {drive} 未出现在机械手 {expected_changer} 的 DVCID 列表中：{:?}",
-            changer.dvcid_drive_serials
-        );
-        let observed = report
-            .drives
-            .iter()
-            .find(|d| &d.serial == drive)
-            .unwrap_or_else(|| panic!("预期驱动器 {drive} 未在本机 /dev/sg* 中可见"));
-        assert!(
-            observed.pr.error.is_none(),
-            "驱动器 {drive} PR IN 只读检测失败：{:?}",
-            observed.pr.error
-        );
-        if expect_pr_clear {
-            assert!(
-                observed.pr.is_clear(),
-                "驱动器 {drive} 存在外部 PR 占用：{:?}",
-                observed.pr
-            );
-        }
-    }
+    validate_drive_pr(
+        &report.drives,
+        &dvcid_set,
+        &expected_drives,
+        expect_pr_clear,
+    )
+    .expect("驱动器 PR 只读检测失败");
 
     println!(
         "{}",
@@ -192,6 +236,7 @@ fn hardware_readonly_sg_dvcid_and_pr_discovery() {
 }
 
 #[test]
+#[cfg(feature = "fdb")]
 #[ignore = "有状态硬件/实验室验收：验证 0 库启动集群在线纳管与重启持久性，须显式设置 TAPE_RS_LAB_ONBOARD_ACCEPTANCE=1"]
 fn hardware_zero_library_online_onboard_and_restart_durability() {
     let lab_kind = require_lab_gate();
@@ -211,13 +256,9 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
     let mut client = Client::new(endpoints.clone());
     let fdb_client = FdbClient::new(endpoints.clone()).expect("构造 FdbClient 失败");
 
-    // 1. 验证 0 库或目标带库尚未纳管
+    // 验收前置检查必须在创建并提交纳管请求以及执行重启命令之前完成。
     let before = client.libraries().expect("查询初始 /admin/libraries 失败");
-    assert!(
-        !library_inventory_contains(&before, &changer_serial)
-            .expect("/admin/libraries 响应格式无效"),
-        "目标带库 {changer_serial} 已处于纳管状态，请先使用干净的 0 库实验室环境"
-    );
+    require_zero_libraries(&before).unwrap_or_else(|reason| panic!("{reason}"));
 
     // 2. 跨节点只读发现，确认目标候选带库可纳管
     let discovered = client
@@ -279,6 +320,32 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
     // 6. 可选：执行实验室重启命令并验证重启后无需静态配置即可从 FDB 持久恢复
     let mut restart_verified = false;
     if let Ok(restart_cmd) = std::env::var("TAPE_RS_LAB_RESTART_CMD") {
+        let restart_endpoints: Vec<_> = match std::env::var("TAPE_RS_LAB_RESTART_ENDPOINTS") {
+            Ok(endpoints) => endpoints
+                .split(',')
+                .map(str::trim)
+                .filter(|endpoint| !endpoint.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            Err(_) => endpoints.clone(),
+        };
+        assert!(
+            !restart_endpoints.is_empty()
+                && restart_endpoints
+                    .iter()
+                    .all(|endpoint| endpoints.contains(endpoint))
+        );
+        let namespace = prepared.namespace().to_string();
+        let clients: Vec<_> = restart_endpoints
+            .iter()
+            .map(|endpoint| FdbClient::new([endpoint.clone()]).expect("重启验收节点地址无效"))
+            .collect();
+        let previous_inventory = fdb_client
+            .library(&changer_serial, &namespace)
+            .expect("重启前无法读取目标带库库存")["library"]["inventory_observation"]["observed_at"]
+            .as_str()
+            .expect("重启前缺少库存时间")
+            .to_owned();
         let status = std::process::Command::new("sh")
             .arg("-c")
             .arg(&restart_cmd)
@@ -290,9 +357,21 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
         );
         let restart_deadline = Instant::now() + Duration::from_secs(120);
         loop {
-            if let Ok(restarted) = client.libraries()
-                && library_inventory_contains(&restarted, &changer_serial).unwrap_or(false)
-            {
+            if clients.iter().all(|client| {
+                client
+                    .onboard_library_status(prepared.operation())
+                    .is_ok_and(|receipt| {
+                        receipt.is_some_and(|receipt| {
+                            receipt["operation"] == prepared.operation().to_string()
+                                && receipt["namespace"] == namespace
+                                && receipt["changer_serial"] == changer_serial
+                                && receipt["phase"] == "online"
+                        })
+                    })
+                    && client
+                        .library(&changer_serial, &namespace)
+                        .is_ok_and(|view| runtime_recovered(&view, &previous_inventory))
+            }) {
                 restart_verified = true;
                 break;
             }
@@ -320,6 +399,27 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
         }))
         .unwrap()
     );
+}
+
+#[test]
+fn persisted_registration_and_inventory_cannot_pass_restart_without_runtime() {
+    let mut view = json!({"library": {
+        "active_node": 1, "local_attached": false,
+        "inventory_observation": {"observed_at": "2026-12-17T10:00:01Z", "owner_matches_current": true}
+    }});
+    assert!(!runtime_recovered(&view, "2026-12-17T10:00:00Z"));
+    view["library"]["local_attached"] = json!(true);
+    assert!(!runtime_recovered(&view, "2026-12-17T10:00:01Z"));
+    assert!(runtime_recovered(&view, "2026-12-17T10:00:00Z"));
+}
+
+#[test]
+fn zero_library_acceptance_rejects_existing_library_even_with_different_target() {
+    let occupied = json!({"items": [{"library_serial": "LIB-A"}]});
+    assert_eq!(library_inventory_contains(&occupied, "LIB-B"), Ok(false));
+    let error = require_zero_libraries(&occupied).unwrap_err();
+    assert!(error.contains("LIB-A"), "{error}");
+    assert!(require_zero_libraries(&json!({"items": []})).is_ok());
 }
 
 #[test]
@@ -359,4 +459,35 @@ fn library_inventory_contains_rejects_wrong_json_shapes() {
 
     let missing_serial = json!({ "items": [{ "name": "no-serial" }] });
     assert!(library_inventory_contains(&missing_serial, "55L3A78011W9LL01").is_err());
+}
+
+#[test]
+fn clear_pr_requires_every_dvcid_drive_without_an_explicit_inventory() {
+    use tape_rs::daemon::discovery::SimTopology;
+    use tape_rs::scsi::reservation::{self, ReservationKey};
+    let library = tape_rs::scsi::sim::SimLibrary::new(2, 1, 1);
+    let topology = SimTopology::new();
+    topology.attach_changer(1, "/dev/sg1", &library, 1, None);
+    topology.attach_drive(1, "/dev/sg2", &library, 0, 1, None);
+    topology.attach_drive(1, "/dev/sg3", &library, 1, 1, None);
+    let occupied = library.drive_as(1, 9);
+    let key = ReservationKey::new(9, 1);
+    reservation::fence(&occupied, key).unwrap();
+    let report = topology
+        .discovery_for(1)
+        .discover(&DiscoveryFilter::default())
+        .unwrap();
+    let dvcid = report.changers[0]
+        .dvcid_drive_serials
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let result = validate_drive_pr(&report.drives, &dvcid, &BTreeSet::new(), true);
+    assert!(result.unwrap_err().contains("SIMDRV0001"));
+    reservation::release_and_unregister(&occupied, key).unwrap();
+    let report = topology
+        .discovery_for(1)
+        .discover(&DiscoveryFilter::default())
+        .unwrap();
+    assert!(validate_drive_pr(&report.drives, &dvcid, &BTreeSet::new(), true).is_ok());
 }

@@ -35,7 +35,9 @@ use crate::daemon::http::discover::{
 };
 use crate::daemon::http::{DynamicLibraryRegistry, json_reply as reply};
 use crate::daemon::media_read::ReadStorageBudget;
-use crate::daemon::multilib::{LibraryConfig, LibraryHookEvent, LibraryRuntime};
+use crate::daemon::multilib::{
+    LibraryConfig, LibraryHookEvent, LibraryRuntime, ReclaimPlacementReply,
+};
 use crate::daemon::net::{AdminReply, NodeInput};
 use crate::daemon::node::SharedStatus;
 use crate::daemon::state::Command;
@@ -52,7 +54,6 @@ pub const INTERNAL_REPLICATE_PATH: &str = "/internal/libraries/replicate";
 
 const MAX_ONBOARD_BODY_BYTES: usize = 16 * 1024;
 const DEFAULT_REPLICATE_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_REPLICATE_ATTEMPTS: usize = 5;
 
 /// `PUT /admin/libraries/onboard/{operation}` 请求体。
 ///
@@ -142,6 +143,20 @@ pub fn onboard_router(config: OnboardConfig) -> Router {
         .with_state(state)
 }
 
+fn drive_occupancy_unknown(changer_serial: &str) -> PreflightFailure {
+    let message = format!("机械手 {changer_serial} 的目标控制路径缺少驱动器装载状态，请重新发现");
+    PreflightFailure {
+        status: StatusCode::PRECONDITION_FAILED,
+        error: "preflight_failed",
+        detail: message.clone(),
+        blocking_reasons: vec![BlockingReason {
+            code: "drive_load_unknown".into(),
+            message,
+            device_serial: Some(changer_serial.to_owned()),
+        }],
+    }
+}
+
 fn derive_dvcid_for_paths(
     changer_serial: &str,
     paths: &[(u64, &CandidateChangerPath)],
@@ -159,6 +174,30 @@ fn derive_dvcid_for_paths(
         });
     }
 
+    let loaded: BTreeSet<_> = paths
+        .iter()
+        .flat_map(|(_, path)| path.loaded_drive_serials.iter().flatten())
+        .collect();
+    if !loaded.is_empty() {
+        return Err(PreflightFailure {
+            status: StatusCode::PRECONDITION_FAILED,
+            error: "preflight_failed",
+            detail: format!("机械手 {changer_serial} 的目标控制路径报告驱动器仍装有磁带"),
+            blocking_reasons: loaded
+                .into_iter()
+                .map(|serial| discover::loaded_drive_blocker(serial))
+                .collect(),
+        });
+    }
+    if paths
+        .iter()
+        .all(|(_, path)| path.loaded_drive_serials.is_none())
+        && paths
+            .iter()
+            .any(|(_, path)| path.dvcid_drive_serials.is_some())
+    {
+        return Err(drive_occupancy_unknown(changer_serial));
+    }
     let mut sets: Vec<(u64, &str, BTreeSet<String>)> = Vec::new();
     for (node_id, path) in paths {
         if let Some(err) = &path.dvcid_error {
@@ -318,6 +357,7 @@ pub fn validate_preflight(
                     | "changer_fc_port_error"
                     | "drive_not_visible"
                     | "drive_path_ambiguous"
+                    | "drive_loaded"
                     | "pr_occupied"
                     | "pr_unsupported"
                     | "pr_probe_error"
@@ -464,7 +504,7 @@ pub fn validate_preflight(
                     .collect();
                 derive_dvcid_for_paths(changer_serial, &selected_paths)?
             } else {
-                candidate.drive_serials.clone()
+                return Err(drive_occupancy_unknown(changer_serial));
             };
 
             (Some(port.to_owned()), drives)
@@ -550,7 +590,7 @@ pub fn validate_preflight(
                     .collect();
                 derive_dvcid_for_paths(changer_serial, &all_paths)?
             } else {
-                candidate.drive_serials.clone()
+                return Err(drive_occupancy_unknown(changer_serial));
             };
 
             (effective, drives)
@@ -840,6 +880,45 @@ async fn handle_existing_operation(
     }
 }
 
+async fn existing_onboard_response(
+    config: &OnboardConfig,
+    op: Uuid,
+    req: &OnboardLibraryRequest,
+    normalized_port: Option<&str>,
+) -> Option<Response> {
+    let response = match config
+        .catalog
+        .lookup_onboard_state(op, &req.changer_serial)
+        .await
+    {
+        Ok(OnboardLookupState::ExistingOperation(existing)) => {
+            handle_existing_operation(config, op, req, normalized_port, existing).await
+        }
+        Ok(OnboardLookupState::SerialOnboardingByOther(other)) => reply(
+            StatusCode::CONFLICT,
+            json!({
+                "error": "library_already_onboarding",
+                "detail": format!(
+                    "物理带库 {} 正由操作 {} 纳管中（阶段：{}）",
+                    req.changer_serial,
+                    other.operation,
+                    other.phase.as_str()
+                )
+            }),
+        ),
+        Ok(OnboardLookupState::SerialAlreadyManaged(_)) => reply(
+            StatusCode::CONFLICT,
+            json!({
+                "error": "library_already_managed",
+                "detail": format!("物理带库 {} 已受管，禁止重复纳管", req.changer_serial)
+            }),
+        ),
+        Ok(OnboardLookupState::Available) => return None,
+        Err(err) => catalog_error_response(err),
+    };
+    Some(response)
+}
+
 async fn handle_onboard_submit(
     State(state): State<Arc<OnboardState>>,
     Path(operation): Path<String>,
@@ -890,47 +969,10 @@ async fn handle_onboard_submit(
 
     // 1. 在单次 FDB 事务快照中同时核对 operation 与 changer_serial，
     //    始终优先匹配同一 operation（避免并发相同 PUT 误判为 409）。
-    match state
-        .config
-        .catalog
-        .lookup_onboard_state(op, &req.changer_serial)
-        .await
+    if let Some(response) =
+        existing_onboard_response(&state.config, op, &req, normalized_port.as_deref()).await
     {
-        Ok(OnboardLookupState::ExistingOperation(existing)) => {
-            return handle_existing_operation(
-                &state.config,
-                op,
-                &req,
-                normalized_port.as_deref(),
-                existing,
-            )
-            .await;
-        }
-        Ok(OnboardLookupState::SerialOnboardingByOther(other)) => {
-            return reply(
-                StatusCode::CONFLICT,
-                json!({
-                    "error": "library_already_onboarding",
-                    "detail": format!(
-                        "物理带库 {} 正由操作 {} 纳管中（阶段：{}）",
-                        req.changer_serial,
-                        other.operation,
-                        other.phase.as_str()
-                    )
-                }),
-            );
-        }
-        Ok(OnboardLookupState::SerialAlreadyManaged(_)) => {
-            return reply(
-                StatusCode::CONFLICT,
-                json!({
-                    "error": "library_already_managed",
-                    "detail": format!("物理带库 {} 已受管，禁止重复纳管", req.changer_serial)
-                }),
-            );
-        }
-        Ok(OnboardLookupState::Available) => {}
-        Err(err) => return catalog_error_response(err),
+        return response;
     }
 
     // 2. 实时跨节点只读发现 + 严格前置校验（任何失败均返回 4xx 且零 FDB 写入）。
@@ -943,20 +985,12 @@ async fn handle_onboard_submit(
         match validate_preflight(&discovery, &req.changer_serial, normalized_port.as_deref()) {
             Ok(valid) => valid,
             Err(failure) => {
-                // 若并发的同一 operation 在发现窗口内已抢先落盘，直接按幂等重放/冲突语义返回。
-                match state.config.catalog.get_library_onboard(op).await {
-                    Ok(Some(existing)) => {
-                        return handle_existing_operation(
-                            &state.config,
-                            op,
-                            &req,
-                            normalized_port.as_deref(),
-                            existing,
-                        )
-                        .await;
-                    }
-                    Ok(None) => {}
-                    Err(err) => return catalog_error_response(err),
+                // 发现期间可能有并发操作登记了同一带库。
+                if let Some(response) =
+                    existing_onboard_response(&state.config, op, &req, normalized_port.as_deref())
+                        .await
+                {
+                    return response;
                 }
                 return reply(
                     failure.status,
@@ -1201,20 +1235,23 @@ async fn replicate_library_scope(
 ) -> std::result::Result<(), String> {
     let mut target_leader: Option<u64> = None;
     let mut last_error = String::from("未能找到可用的 Raft Leader 提交新带库配置");
+    let deadline = tokio::time::Instant::now() + 2 * config.replicate_timeout;
 
-    for attempt in 0..MAX_REPLICATE_ATTEMPTS {
+    loop {
+        let timeout = config
+            .replicate_timeout
+            .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        if timeout.is_zero() {
+            break;
+        }
         let res = match target_leader {
-            None => {
-                propose_local_register_library(&config.node_tx, library, config.replicate_timeout)
-                    .await
-            }
+            None => propose_local_register_library(&config.node_tx, library, timeout).await,
             Some(id) if id == config.discover.local_node_id => {
-                propose_local_register_library(&config.node_tx, library, config.replicate_timeout)
-                    .await
+                propose_local_register_library(&config.node_tx, library, timeout).await
             }
             Some(id) => {
                 if let Some(addr) = config.discover.peers.get(&id) {
-                    forward_replicate_to_peer(addr, library, config.replicate_timeout).await
+                    forward_replicate_to_peer(addr, library, timeout).await
                 } else {
                     Err(LocalProposeError::Failed(format!(
                         "未知的 Raft Leader 节点 ID {id}"
@@ -1223,29 +1260,25 @@ async fn replicate_library_scope(
             }
         };
 
-        match res {
+        let retry_delay = match res {
             Ok(()) => return Ok(()),
             Err(LocalProposeError::NotLeader(0)) => {
                 last_error = "集群当前无 Raft Leader，无法复制新带库配置".into();
                 target_leader = None;
-                if attempt + 1 < MAX_REPLICATE_ATTEMPTS {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
+                Duration::from_millis(200)
             }
             Err(LocalProposeError::NotLeader(leader)) => {
                 last_error = format!("重定向至 Raft Leader 节点 {leader}");
                 target_leader = Some(leader);
-                if attempt + 1 < MAX_REPLICATE_ATTEMPTS {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
+                Duration::from_millis(50)
             }
             Err(LocalProposeError::Failed(msg)) => {
                 last_error = msg;
-                if attempt + 1 < MAX_REPLICATE_ATTEMPTS {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                }
+                target_leader = None;
+                Duration::from_millis(150)
             }
-        }
+        };
+        tokio::time::sleep_until((tokio::time::Instant::now() + retry_delay).min(deadline)).await;
     }
 
     Err(last_error)
@@ -1318,7 +1351,7 @@ pub fn attach_startup_libraries(
 ) -> StartupAttachments {
     let mut attached_configs = Vec::new();
     let mut runtimes = Vec::new();
-    let mut locks = Vec::new();
+    let mut locks: Vec<Box<dyn Any + Send>> = Vec::new();
     let mut skipped_libraries = Vec::new();
 
     for (managed, route) in entries {
@@ -1341,7 +1374,7 @@ pub fn attach_startup_libraries(
         }
 
         let lib_locks = match (config.lock_devices)(&lib_cfg) {
-            Ok(guards) => guards,
+            Ok(guards) => Arc::new(std::sync::Mutex::new(guards)),
             Err(err) => {
                 let reason = format!("device_lock_failed: {err}");
                 warn!(
@@ -1363,7 +1396,7 @@ pub fn attach_startup_libraries(
             }
         };
 
-        match spawn_library_actors(config, &lib_cfg, *route) {
+        match spawn_library_actors(config, &lib_cfg, *route, &lib_locks) {
             Ok(mut spawned) => {
                 if let Some(owner) = spawned.reclaim_owner.take()
                     && let Err(err) = drive::spawn_local_reclaim(
@@ -1401,7 +1434,7 @@ pub fn attach_startup_libraries(
                     .set_library_name(serial, managed.name.clone());
                 attached_configs.push(lib_cfg);
                 runtimes.extend(spawned.runtimes);
-                locks.extend(lib_locks);
+                locks.push(Box::new(lib_locks));
             }
             Err(reason) => {
                 drop(lib_locks);
@@ -1447,6 +1480,10 @@ pub fn spawn_library_attacher_with_retries(
         .spawn(move || run_library_attacher(config, rx, initial_retry_serials))?;
     Ok((tx, handle))
 }
+
+// Keep the entire library's flock set alive until all its workers and probes exit.
+// The mutex makes the Send-only guards shareable. The workers never lock it.
+type DeviceLocks = Arc<std::sync::Mutex<Vec<Box<dyn Any + Send>>>>;
 
 struct SpawnedActor {
     exec: Sender<ExecRequest>,
@@ -1507,6 +1544,21 @@ enum AttachAttemptOutcome {
 
 trait AttachBackend {
     fn node_id(&self) -> u8;
+    fn read_reclaim_placement(&self, _serial: &str) -> ReclaimPlacementReply {
+        Err("回收布局查询不可用".into())
+    }
+    fn read_pending_registrations(
+        &self,
+        _after: Option<&str>,
+    ) -> crate::daemon::multilib::PendingRegistrationsReply {
+        Ok((None, Vec::new()))
+    }
+    fn record_raft_registration(
+        &self,
+        _library: &LibraryConfig,
+    ) -> std::result::Result<(), String> {
+        Ok(())
+    }
     fn load_managed(
         &self,
         serial: &str,
@@ -1550,6 +1602,49 @@ struct ProductionAttachBackend {
 impl AttachBackend for ProductionAttachBackend {
     fn node_id(&self) -> u8 {
         self.config.node_id
+    }
+
+    fn read_reclaim_placement(&self, serial: &str) -> ReclaimPlacementReply {
+        self.rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_millis(250),
+                self.config.catalog.active_reclaim_drive_placement(serial),
+            )
+            .await
+            .map_err(|_| "查询回收布局超时".to_owned())?
+            .map_err(|err| err.to_string())
+        })
+    }
+
+    fn read_pending_registrations(
+        &self,
+        after: Option<&str>,
+    ) -> crate::daemon::multilib::PendingRegistrationsReply {
+        self.rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                self.config
+                    .catalog
+                    .pending_raft_registrations_page(after, 16),
+            )
+            .await
+            .map_err(|_| "查询待登记带库超时".to_owned())?
+            .map_err(|error| error.to_string())
+        })
+    }
+
+    fn record_raft_registration(&self, library: &LibraryConfig) -> std::result::Result<(), String> {
+        self.rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                self.config
+                    .catalog
+                    .confirm_onboard_raft_registration(library),
+            )
+            .await
+            .map_err(|_| "记录 Raft 带库登记回执超时".to_owned())?
+            .map_err(|error| error.to_string())
+        })
     }
 
     fn load_managed(
@@ -1605,7 +1700,8 @@ impl AttachBackend for ProductionAttachBackend {
         let authoritative = managed.to_library_config();
         let locks = (self.config.lock_devices)(&authoritative)
             .map_err(|e| format!("device_lock_failed: {e}"))?;
-        let mut spawned = match spawn_library_actors(&self.config, &authoritative, route) {
+        let locks = Arc::new(std::sync::Mutex::new(locks));
+        let mut spawned = match spawn_library_actors(&self.config, &authoritative, route, &locks) {
             Ok(spawned) => spawned,
             Err(reason) => {
                 drop(locks);
@@ -1638,7 +1734,7 @@ impl AttachBackend for ProductionAttachBackend {
             drive_handles: spawned.drive_handles,
             actors: spawned.actors,
             reclaim_owner: spawned.reclaim_owner,
-            locks,
+            locks: vec![Box::new(locks)],
             reply_rx,
         })
     }
@@ -1648,6 +1744,7 @@ fn spawn_library_actors(
     config: &LibraryAttachConfig,
     authoritative: &LibraryConfig,
     route: ActiveLibraryRoute,
+    locks: &DeviceLocks,
 ) -> std::result::Result<SpawnedLibraryActors, String> {
     let serial = &authoritative.changer_serial;
     let dir = config.data_dir.join("libraries").join(serial);
@@ -1666,6 +1763,7 @@ fn spawn_library_actors(
 
     for drive_serial in &authoritative.drive_serials {
         let factory = Arc::clone(&config.provider_factory);
+        let actor_locks = Arc::clone(locks);
         let spec = DynamicDeviceSpec::drive(drive_serial.clone());
         let files = match FileService::with_options(
             dir.join(format!("fdb-drive-{drive_serial}")),
@@ -1685,7 +1783,10 @@ fn spawn_library_actors(
             files,
             config.node_tx.clone(),
             config.writable,
-            move || factory.open_scoped(&spec),
+            move || {
+                let _device_locks = &actor_locks;
+                factory.open_scoped(&spec)
+            },
         ) {
             Ok(spawned) => spawned,
             Err(e) => {
@@ -1704,15 +1805,20 @@ fn spawn_library_actors(
     let reclaim_owner = config.writable.then(|| owner.clone());
 
     let factory = Arc::clone(&config.provider_factory);
+    let actor_locks = Arc::clone(locks);
     let changer_spec =
         DynamicDeviceSpec::changer(serial.clone(), authoritative.changer_target_port.clone());
-    let (changer_rt, changer_join) = match changer::spawn_changer_actor_with_handle(
+    let (changer_rt, changer_join) = match changer::spawn_changer_actor_with_placement(
         owner,
         authoritative.drive_serials.clone(),
         config.node_id,
         config.node_tx.clone(),
         config.writable,
-        move || factory.open_scoped(&changer_spec),
+        false,
+        move || {
+            let _device_locks = &actor_locks;
+            factory.open_scoped(&changer_spec)
+        },
     ) {
         Ok(spawned) => spawned,
         Err(e) => {
@@ -2181,6 +2287,12 @@ fn run_library_attacher_loop(
         match event {
             LibraryHookEvent::Register(lib) => {
                 let serial = lib.changer_serial.clone();
+                if let Err(reason) = backend.record_raft_registration(&lib) {
+                    warn!(
+                        "节点 {} 保存带库 {serial} 的 Raft 登记回执失败：{reason}",
+                        backend.node_id()
+                    );
+                }
                 if registry.contains_route(&serial) || pending.contains_key(&serial) {
                     retry_queue.entries.remove(&serial);
                     continue;
@@ -2245,6 +2357,12 @@ fn run_library_attacher_loop(
                     &serial,
                     &format!("device_not_visible({device}): 暂无可唯一绑定设备的在线执行节点"),
                 );
+            }
+            LibraryHookEvent::ReadReclaimPlacement { serial, reply } => {
+                let _ = reply.send(backend.read_reclaim_placement(&serial));
+            }
+            LibraryHookEvent::ReadPendingRegistrations { after, reply } => {
+                let _ = reply.send(backend.read_pending_registrations(after.as_deref()));
             }
             LibraryHookEvent::ReconcileFromSnapshot { restored_serials } => {
                 info!(
@@ -2340,7 +2458,15 @@ mod tests {
                 changer_target_ports: Vec::new(),
                 fc_port_path_counts: std::collections::BTreeMap::new(),
                 fc_port_error_paths: 0,
-                changer_path_details: Vec::new(),
+                changer_path_details: vec![CandidateChangerPath {
+                    device_path: "/dev/sg1".into(),
+                    fc_target_port: None,
+                    fc_target_port_error: None,
+                    dvcid_drive_serials: Some(vec!["DRV-01".into(), "DRV-02".into()]),
+                    dvcid_error: None,
+                    loaded_drive_serials: Some(Vec::new()),
+                    pr: None,
+                }],
                 multipath_ambiguous: false,
                 visible_drives: vec!["DRV-01".into(), "DRV-02".into()],
                 missing_drives: Vec::new(),
@@ -2373,6 +2499,14 @@ mod tests {
         assert_eq!(valid.changer_serial, "CH-01");
         assert_eq!(valid.changer_target_port, None);
         assert_eq!(valid.drive_serials, vec!["DRV-01", "DRV-02"]);
+    }
+
+    #[test]
+    fn preflight_requires_occupancy_evidence_on_selected_path() {
+        let mut candidate = base_candidate();
+        candidate.nodes[0].changer_path_details[0].loaded_drive_serials = None;
+        let error = validate_preflight(&wrap(candidate), "CH-01", None).unwrap_err();
+        assert_eq!(error.blocking_reasons[0].code, "drive_load_unknown");
     }
 
     #[test]
@@ -2425,6 +2559,11 @@ mod tests {
         cand.eligible = false;
         cand.changer_target_ports = vec!["0x500507630f001111".into(), "0x500507630f002222".into()];
         cand.nodes[0].changer_paths = vec!["/dev/sg1".into(), "/dev/sg2".into()];
+        let mut second = cand.nodes[0].changer_path_details[0].clone();
+        cand.nodes[0].changer_path_details[0].fc_target_port = Some("0x500507630f001111".into());
+        second.device_path = "/dev/sg2".into();
+        second.fc_target_port = Some("0x500507630f002222".into());
+        cand.nodes[0].changer_path_details.push(second);
         cand.nodes[0].changer_target_ports = cand.changer_target_ports.clone();
         cand.nodes[0]
             .fc_port_path_counts
@@ -2517,6 +2656,11 @@ mod tests {
         cand.eligible = false;
         cand.changer_target_ports = vec!["0x500507630f001111".into()];
         cand.nodes[0].changer_paths = vec!["/dev/sg1".into(), "/dev/sg2".into()];
+        let mut second = cand.nodes[0].changer_path_details[0].clone();
+        cand.nodes[0].changer_path_details[0].fc_target_port = Some("0x500507630f001111".into());
+        second.device_path = "/dev/sg2".into();
+        second.fc_target_port = Some("0x500507630f002222".into());
+        cand.nodes[0].changer_path_details.push(second);
         cand.nodes[0].changer_target_ports = vec!["0x500507630f001111".into()];
         cand.nodes[0]
             .fc_port_path_counts
@@ -2567,6 +2711,7 @@ mod tests {
                     fc_target_port_error: None,
                     pr: Some(ok_pr.clone()),
                     dvcid_drive_serials: Some(vec!["DRV-AMB-01".into()]),
+                    loaded_drive_serials: Some(Vec::new()),
                     dvcid_error: None,
                 }],
                 fc_target_ports: Vec::new(),
@@ -2588,6 +2733,7 @@ mod tests {
                         fc_target_port_error: None,
                         pr: Some(ok_pr.clone()),
                         dvcid_drive_serials: None,
+                        loaded_drive_serials: Some(Vec::new()),
                         dvcid_error: None,
                     },
                     DiscoveredDevicePath {
@@ -2596,6 +2742,7 @@ mod tests {
                         fc_target_port_error: None,
                         pr: Some(ok_pr.clone()),
                         dvcid_drive_serials: None,
+                        loaded_drive_serials: Some(Vec::new()),
                         dvcid_error: None,
                     },
                 ],
@@ -2628,6 +2775,7 @@ mod tests {
                     fc_target_port_error: Some("port_name I/O error".into()),
                     pr: Some(ok_pr.clone()),
                     dvcid_drive_serials: Some(vec!["DRV-OK-01".into()]),
+                    loaded_drive_serials: Some(Vec::new()),
                     dvcid_error: None,
                 }],
                 fc_target_ports: Vec::new(),
@@ -2648,6 +2796,7 @@ mod tests {
                     fc_target_port_error: None,
                     pr: Some(ok_pr.clone()),
                     dvcid_drive_serials: None,
+                    loaded_drive_serials: Some(Vec::new()),
                     dvcid_error: None,
                 }],
                 fc_target_ports: Vec::new(),
@@ -2704,6 +2853,7 @@ mod tests {
                         fc_target_port_error: None,
                         pr: Some(ok_pr.clone()),
                         dvcid_drive_serials: Some(vec!["DRV-A01".into()]),
+                        loaded_drive_serials: Some(Vec::new()),
                         dvcid_error: None,
                     },
                     DiscoveredDevicePath {
@@ -2712,6 +2862,7 @@ mod tests {
                         fc_target_port_error: None,
                         pr: Some(ok_pr.clone()),
                         dvcid_drive_serials: None,
+                        loaded_drive_serials: Some(Vec::new()),
                         dvcid_error: Some("SCSI NOT READY on WWPN B".into()),
                     },
                 ],
@@ -2733,6 +2884,7 @@ mod tests {
                     fc_target_port_error: None,
                     pr: Some(ok_pr.clone()),
                     dvcid_drive_serials: None,
+                    loaded_drive_serials: Some(Vec::new()),
                     dvcid_error: None,
                 }],
                 fc_target_ports: Vec::new(),
@@ -3435,5 +3587,171 @@ mod tests {
         assert!(!registry.contains_route("LIB-BLOCKED-RETRY"));
         drop(tx);
         handle.join().unwrap();
+    }
+    #[test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；模拟转发线程创建失败和重试，不访问硬件"]
+    fn forward_thread_failure_isolated_to_library_and_retried() {
+        exercise_actor_attachment_failure(false);
+    }
+
+    #[test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟设备"]
+    fn failed_device_probe_initialization_leaves_no_route_and_retries() {
+        exercise_actor_attachment_failure(true);
+    }
+
+    fn exercise_actor_attachment_failure(fail_probe: bool) {
+        use crate::daemon::discovery::SimTopology;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct LockGuard(Arc<AtomicUsize>);
+        impl Drop for LockGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ns = Uuid::new_v4();
+        let a = format!("FORWARD-A-{ns}");
+        let b = format!("FORWARD-B-{ns}");
+        let a_drive = format!("FORWARD-DA-{ns}");
+        let b_drive = format!("FORWARD-DB-{ns}");
+        for (serial, drive) in [(&a, &a_drive), (&b, &b_drive)] {
+            rt.block_on(catalog.onboard_test_library_with_drives(serial, Uuid::new_v4(), &[drive]))
+                .unwrap();
+        }
+        let a_config = rt
+            .block_on(catalog.get_active_managed_library(&a))
+            .unwrap()
+            .unwrap()
+            .0
+            .to_library_config();
+        let b_config = rt
+            .block_on(catalog.get_active_managed_library(&b))
+            .unwrap()
+            .unwrap()
+            .0
+            .to_library_config();
+        let data_dir = std::env::temp_dir().join(format!("tapers-forward-{ns}"));
+        let registry = DynamicLibraryRegistry::new_empty();
+        let (node_tx, node_rx) = mpsc::channel();
+        let (hook, incoming) = mpsc::channel();
+        let a_locks = Arc::new(AtomicUsize::new(0));
+        let b_locks = Arc::new(AtomicUsize::new(0));
+        let b_attempts = Arc::new(AtomicUsize::new(0));
+        let lock_devices = {
+            let a = a.clone();
+            let a_locks = a_locks.clone();
+            let b_locks = b_locks.clone();
+            let b_attempts = b_attempts.clone();
+            Arc::new(move |library: &LibraryConfig| {
+                let counter = if library.changer_serial == a {
+                    &a_locks
+                } else {
+                    b_attempts.fetch_add(1, Ordering::AcqRel);
+                    &b_locks
+                };
+                assert_eq!(counter.fetch_add(1, Ordering::AcqRel), 0);
+                Ok(vec![
+                    Box::new(LockGuard(counter.clone())) as Box<dyn Any + Send>
+                ])
+            })
+        };
+        let backend = ProductionAttachBackend {
+            rt,
+            config: LibraryAttachConfig {
+                node_id: 1,
+                data_dir: data_dir.clone(),
+                policy: BatchPolicy::default(),
+                writable: false,
+                storage: ReadStorageBudget::default(),
+                catalog,
+                registry: registry.clone(),
+                node_tx,
+                provider_factory: Arc::new(SimTopology::new().provider_factory_for(1)),
+                lock_devices,
+            },
+        };
+        let attach = thread::spawn({
+            let b = b.clone();
+            let registry = registry.clone();
+            move || {
+                if !fail_probe {
+                    crate::daemon::multilib::FAIL_SCOPED_SENDER
+                        .with(|scope| scope.replace(Some(b)));
+                }
+                run_library_attacher_loop(
+                    registry,
+                    incoming,
+                    Duration::from_millis(50),
+                    RetryQueue::new(16, Duration::from_millis(30)),
+                    Vec::new(),
+                    &backend,
+                );
+            }
+        });
+        let receive = |serial: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let NodeInput::AttachRuntimes {
+                    library,
+                    runtimes,
+                    reply,
+                } = node_rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap()
+                {
+                    assert_eq!(library.changer_serial, serial);
+                    reply.send(Ok(())).unwrap();
+                    break runtimes;
+                }
+            }
+        };
+        hook.send(LibraryHookEvent::Register(a_config)).unwrap();
+        let a_runtimes = receive(&a);
+        let probe_failed = Arc::new(AtomicBool::new(false));
+        if fail_probe {
+            *crate::daemon::multilib::FAIL_DEVICE_PROBE.lock().unwrap() =
+                Some((format!("ltfsd-changer-probe-{b}"), probe_failed.clone()));
+        }
+        hook.send(LibraryHookEvent::Register(b_config)).unwrap();
+        if fail_probe {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !probe_failed.load(Ordering::Acquire) || b_locks.load(Ordering::Acquire) != 0 {
+                assert!(Instant::now() < deadline, "失败批次的设备锁应释放");
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!registry.contains_route(&b));
+            *crate::daemon::multilib::FAIL_DEVICE_PROBE.lock().unwrap() = None;
+        }
+        let b_runtimes = receive(&b);
+        assert!(b_attempts.load(Ordering::Acquire) >= 2);
+        assert!(registry.contains_route(&a));
+        assert_eq!(a_locks.load(Ordering::Acquire), 1);
+        drop(hook);
+        attach.join().unwrap();
+        assert_eq!(a_locks.load(Ordering::Acquire), 1);
+        assert_eq!(b_locks.load(Ordering::Acquire), 1);
+        for runtime in a_runtimes.into_iter().chain(b_runtimes) {
+            let (done, stopped) = mpsc::channel();
+            runtime
+                .exec
+                .send(ExecRequest::Shutdown { done: Some(done) })
+                .unwrap();
+            stopped.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while a_locks.load(Ordering::Acquire) != 0 || b_locks.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < deadline, "执行器退出后未释放设备锁");
+            thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::remove_dir_all(data_dir).unwrap();
     }
 }

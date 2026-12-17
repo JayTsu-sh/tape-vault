@@ -38,6 +38,19 @@ fn age(time: &Value) -> Value {
         .map(|t| json!((chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds()))
         .unwrap_or(Value::Null)
 }
+
+async fn read_library_route(
+    ctx: &Context,
+    serial: &str,
+) -> crate::managed_catalog::Result<Option<ActiveLibraryRoute>> {
+    if ctx.owner.is_some()
+        && let Some((_, route)) = ctx.catalog.get_active_managed_library(serial).await?
+    {
+        return Ok(Some(route));
+    }
+    Ok(ctx.route(serial))
+}
+
 pub(super) async fn library_view(
     ctx: &Context,
     serial: &str,
@@ -78,10 +91,7 @@ pub(super) async fn library_view(
         .unwrap_or(Value::Null);
     let mut nodes = Vec::new();
     let mut active = Value::Null;
-    if let Some(owner) = &ctx.owner
-        && let Some(changer) = ctx.changer(serial)
-    {
-        let status = changer.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(owner) = &ctx.owner {
         let peers = owner.peers.iter().collect::<BTreeMap<_, _>>();
         for (id, address) in peers {
             let reported = status.candidates.get(id);
@@ -90,7 +100,8 @@ pub(super) async fn library_view(
         if !status.shutting_down
             && !status.catalog_pending
             && status.executor_ready
-            && status.catalog_frozen_index == Some(route.frozen_index)
+            && (view["drive_level_ha"] == true
+                || status.catalog_frozen_index == Some(route.frozen_index))
             && let Some(e) = status.executor.as_ref().filter(|e| {
                 e.fenced
                     && e.node > 0
@@ -129,12 +140,9 @@ pub(super) async fn libraries(State(ctx): State<Arc<Context>>, request: Request)
     };
     let routes = if ctx.owner.is_some() {
         match filter {
-            Some(serial) => match ctx.catalog.get_active_managed_library(serial).await {
-                Ok(Some((_, route))) => BTreeMap::from([(serial.to_owned(), route)]),
-                Ok(None) => ctx
-                    .route(serial)
-                    .map(|route| BTreeMap::from([(serial.to_owned(), route)]))
-                    .unwrap_or_default(),
+            Some(serial) => match read_library_route(&ctx, serial).await {
+                Ok(Some(route)) => BTreeMap::from([(serial.to_owned(), route)]),
+                Ok(None) => BTreeMap::new(),
                 Err(error) => return pools::failure(error),
             },
             None => match ctx.catalog.list_active_managed_libraries().await {
@@ -173,10 +181,20 @@ pub(super) async fn library(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let (_permit, route) = match scoped(&ctx, &serial, &request, &[]) {
-        Ok(v) => v,
+    let _permit = match pools::budget(&ctx) {
+        Ok(permit) => permit,
         Err(e) => return *e,
     };
+    let route = match read_library_route(&ctx, &serial).await {
+        Ok(Some(route)) => route,
+        Ok(None) => return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"})),
+        Err(error) => return pools::failure(error),
+    };
+    if let Err(e) =
+        pools::namespace(request.headers(), route).and_then(|()| known_query(&request, &[]))
+    {
+        return *e;
+    }
     match library_view(&ctx, &serial, route, true).await {
         Ok(v) => reply(
             StatusCode::OK,

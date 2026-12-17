@@ -64,6 +64,8 @@ ltfsd --id "$NODE" --listen "$RAFT_LISTEN" \
   --verify-acquire-operation "$RELOAD" --confirm-acquire-commands-drained
 ```
 
+如果原设备的 sysfs VPD 序列号缺失，可在上述核验命令中为每条已确认属于目标范围的候选路径添加 `--offline-sg-path /dev/sgN`。离线核验会在发出 PR IN 前确认实时序列号、设备类型、路径唯一性及机械手目标端口。
+
 ## 逐驱动器设备管理
 
 逐驱动器模式由持有多数派许可和持久预留的机械手周期采集完整库存。库存查询保留最近一次成功采样及其时间。新机械手接管后，旧样本继续显示为历史观测，直到当前轮次发布新的完整样本。发布检查使用同一物理带库的当前机械手声明，交还开始后暂停发布。

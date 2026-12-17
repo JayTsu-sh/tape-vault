@@ -33,6 +33,14 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+pub(super) fn loaded_drive_blocker(serial: &str) -> BlockingReason {
+    BlockingReason {
+        code: "drive_loaded".into(),
+        message: format!("驱动器 {serial} 已装有磁带，请在纳管前按现场流程将磁带卸回槽位"),
+        device_serial: Some(serial.to_owned()),
+    }
+}
+
 /// 单节点单条换带器路径的详细观测（含 FC 目标端口、端口读取错误及逐路径 DVCID 结果）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateChangerPath {
@@ -43,6 +51,8 @@ pub struct CandidateChangerPath {
     pub fc_target_port_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dvcid_drive_serials: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded_drive_serials: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dvcid_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -793,6 +803,7 @@ pub fn aggregate_cluster_discovery(
                             fc_target_port: p.fc_target_port.clone(),
                             fc_target_port_error: p.fc_target_port_error.clone(),
                             dvcid_drive_serials: p.dvcid_drive_serials.clone(),
+                            loaded_drive_serials: p.loaded_drive_serials.clone(),
                             dvcid_error: p.dvcid_error.clone(),
                             pr: p.pr.clone(),
                         })
@@ -849,6 +860,28 @@ pub fn aggregate_cluster_discovery(
         }
 
         let mut blocking_reasons = Vec::new();
+        let loaded_drives: BTreeSet<_> = nodes
+            .iter()
+            .flat_map(|node| &node.changer_path_details)
+            .flat_map(|path| path.loaded_drive_serials.iter().flatten())
+            .collect();
+        blocking_reasons.extend(
+            loaded_drives
+                .into_iter()
+                .map(|serial| loaded_drive_blocker(serial)),
+        );
+        if !drive_serials.is_empty()
+            && nodes
+                .iter()
+                .flat_map(|node| &node.changer_path_details)
+                .all(|path| path.loaded_drive_serials.is_none())
+        {
+            blocking_reasons.push(BlockingReason {
+                code: "drive_load_unknown".into(),
+                message: format!("机械手 {changer_serial} 缺少驱动器装载状态，请重新发现"),
+                device_serial: Some(changer_serial.clone()),
+            });
+        }
         let mut has_dvcid_blocker = false;
         if let Some(err) = first_dvcid_error {
             has_dvcid_blocker = true;
@@ -1001,7 +1034,7 @@ pub fn aggregate_cluster_discovery(
 
         if !drive_serials.is_empty()
             && let Err(error) =
-                crate::managed_catalog::validate_onboard_scope(&changer_serial, &drive_serials)
+                crate::library::validate_onboard_scope(&changer_serial, &drive_serials)
         {
             blocking_reasons.push(BlockingReason {
                 code: "invalid_device_scope".into(),
@@ -1076,6 +1109,7 @@ mod tests {
                 fc_target_port_error: None,
                 pr: Some(pr.clone()),
                 dvcid_drive_serials: Some(drive_vec.clone()),
+                loaded_drive_serials: Some(Vec::new()),
                 dvcid_error: None,
             })
             .collect();
@@ -1119,6 +1153,7 @@ mod tests {
                 fc_target_port_error: None,
                 pr: Some(pr.clone()),
                 dvcid_drive_serials: None,
+                loaded_drive_serials: Some(Vec::new()),
                 dvcid_error: None,
             }],
             fc_target_ports: Vec::new(),
@@ -1160,15 +1195,18 @@ mod tests {
                     .iter()
                     .any(|reason| reason.code == "invalid_device_scope")
             );
-            let error =
-                crate::daemon::http::onboard::validate_preflight(&result, serial, Some(port))
-                    .unwrap_err();
-            assert!(
-                error
-                    .blocking_reasons
-                    .iter()
-                    .any(|reason| reason.code == "invalid_device_scope")
-            );
+            #[cfg(feature = "fdb")]
+            {
+                let error =
+                    crate::daemon::http::onboard::validate_preflight(&result, serial, Some(port))
+                        .unwrap_err();
+                assert!(
+                    error
+                        .blocking_reasons
+                        .iter()
+                        .any(|reason| reason.code == "invalid_device_scope")
+                );
+            }
         }
     }
 

@@ -41,7 +41,6 @@ use copy_records::{
     StoredCopy, decode_copy, decode_stored_copy, encode_physical_copy, encode_reclaimed_copy,
 };
 mod control;
-pub(crate) use control::ChangerRescanSample;
 pub use control::management::handoff::{LibraryHandoff, LibraryHandoffPhase};
 pub use control::notifications::tape_inventory_state;
 pub(crate) use control::reclaim::{
@@ -54,6 +53,8 @@ pub(crate) use control::reclaim::{
     RetainedLedgerAuthority,
 };
 use control::tape_monitor;
+pub(crate) use control::{ChangerRescanSample, inventory_observation_is_fresh};
+pub(crate) use control::{MAX_INVENTORY_OWNER_EPOCH, validate_changer_inventory};
 pub use tape_monitor::{
     TapeCapacity, TapeMediaFault, TapeMonitorError, TapeMonitorRecord, TapeMonitorSample,
 };
@@ -69,7 +70,9 @@ pub(crate) use drive_ownership::recall::{
     DriveRecall, RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan, RecallRequest,
     WriteRecall,
 };
-pub(crate) use drive_ownership::{DriveReadOwner, ReadCatalogFence};
+pub(crate) use drive_ownership::{
+    DeviceFencePlan, DriveReadOwner, InitialRegistrationUpdate, ReadCatalogFence,
+};
 mod ee_internal;
 mod history;
 mod import_materialize;

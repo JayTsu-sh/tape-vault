@@ -11,7 +11,8 @@ mod management_request;
 pub use management_request::ManagementRequest;
 
 pub(super) mod library_observations;
-pub(crate) use library_observations::ChangerRescanSample;
+pub(crate) use library_observations::{ChangerRescanSample, inventory_observation_is_fresh};
+pub(crate) use library_observations::{MAX_INVENTORY_OWNER_EPOCH, validate_changer_inventory};
 pub(super) mod logical_libraries;
 pub(crate) use logical_libraries::{
     Change as LogicalLibraryChange, Creation as LogicalLibraryCreation,
@@ -424,15 +425,7 @@ pub(super) fn validate_barcode(barcode: &str) -> Result<()> {
 }
 
 pub(super) fn validate_physical_serial(serial: &str) -> Result<()> {
-    validate_serial(serial)?;
-    if serial.len() > 64
-        || !serial
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err(CatalogError::Invalid("带库序列号不符合集群配置格式"));
-    }
-    Ok(())
+    crate::library::validate_physical_serial(serial).map_err(CatalogError::Invalid)
 }
 
 fn validate_placement(p: &VolumePlacement) -> Result<()> {

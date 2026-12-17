@@ -449,15 +449,17 @@ fn run_native_sim(single: bool, native: bool, ordinary_fuse: Option<fuse_crash::
         };
         let device = sim.changer_as(u32::from(interrupted.node));
         let before = reservation::read_handoff_status(&device).unwrap();
-        let previous = rt
+        let plan = rt
             .block_on(catalog.begin_recall_changer(&serial, route, interrupted, &before))
-            .unwrap()
             .unwrap();
         assert!(matches!(
-            reservation::fence_expected(
+            crate::daemon::device_handoff::fence_after_intent(
+                &control,
+                &serial,
                 &device,
-                interrupted.reservation(),
-                Some(previous.reservation()),
+                interrupted,
+                plan,
+                &before,
             )
             .unwrap(),
             FenceOutcome::Fenced { .. }
@@ -488,7 +490,7 @@ fn run_native_sim(single: bool, native: bool, ordinary_fuse: Option<fuse_crash::
         };
         let device = sim.drive_as(0, u32::from(interrupted.node));
         let before = reservation::read_handoff_status(&device).unwrap();
-        let previous = rt
+        let plan = rt
             .block_on(catalog.begin_drive_read_fence(
                 &serial,
                 route,
@@ -497,9 +499,20 @@ fn run_native_sim(single: bool, native: bool, ordinary_fuse: Option<fuse_crash::
                 &before,
             ))
             .unwrap();
-        assert!(previous.is_none());
         assert!(matches!(
-            reservation::fence_expected(&device, interrupted.reservation(), None).unwrap(),
+            plan,
+            crate::managed_catalog::DeviceFencePlan::Initial { .. }
+        ));
+        assert!(matches!(
+            crate::daemon::device_handoff::fence_after_intent(
+                &control,
+                drive_serials[0],
+                &device,
+                interrupted,
+                plan,
+                &before,
+            )
+            .unwrap(),
             FenceOutcome::Fenced { .. }
         ));
         // The device completed fencing before the controller published the

@@ -137,54 +137,40 @@ impl SgProvider {
     }
 }
 
-/// Offline handoff runs outside the owner's service device allowlist.
-/// Consult sysfs before opening any SG path, then still confirm VPD on the handle.
+/// 离线核验只探测 sysfs 身份匹配的路径与显式授权的候选路径。
 #[cfg(feature = "fdb")]
-pub struct OfflineSgProvider(pub SgProvider);
-
-#[cfg(feature = "fdb")]
-impl DeviceProvider for OfflineSgProvider {
-    fn open_all(&self) -> Result<Vec<ManagedDevice>> {
-        self.0.open_paths(self.selected_paths()?)
-    }
+pub struct OfflineSgProvider {
+    spec: super::discovery::DynamicDeviceSpec,
+    candidates: Vec<std::path::PathBuf>,
 }
 
 #[cfg(feature = "fdb")]
 impl OfflineSgProvider {
-    fn selected_paths(&self) -> Result<Vec<std::path::PathBuf>> {
-        let provider = &self.0;
-        let expected_port = provider
-            .changer_target_port
-            .as_deref()
-            .map(crate::scsi::inquiry::normalize_fc_target_port)
-            .transpose()?;
-        let mut selected = Vec::new();
-        for path in enumerate_sg_nodes()? {
-            let Some(serial) = crate::scsi::inquiry::sysfs_unit_serial(&path) else {
-                continue;
-            };
-            if provider.changer_serial.as_deref() == Some(serial.as_str()) {
-                if crate::scsi::inquiry::fc_target_port(&path)? == expected_port {
-                    selected.push(path);
-                }
-            } else if provider.drive_serials.contains(&serial) {
-                selected.push(path);
-            }
+    pub fn new(provider: SgProvider, candidates: Vec<std::path::PathBuf>) -> Self {
+        Self {
+            spec: super::discovery::DynamicDeviceSpec {
+                changer_serial: provider.changer_serial,
+                changer_target_port: provider.changer_target_port,
+                drive_serials: provider.drive_serials,
+            },
+            candidates,
         }
-        Ok(selected)
     }
 
     /// Select only a single verified local path for a scoped runtime.
     pub fn open_scoped(&self) -> Result<Box<dyn ScsiTransport + Send>> {
-        let paths = self.selected_paths()?;
-        if paths.len() != 1 {
-            return Err(TapeError::NotReady("设备缺少唯一 FC/SCSI 路径".into()));
-        }
-        let mut found = self.0.open_paths(paths)?;
+        let mut found = self.open_all()?;
         if found.len() != 1 {
             return Err(TapeError::NotReady("驱动器级运行时须绑定单一设备".into()));
         }
         Ok(found.pop().expect("已验证唯一设备").dev)
+    }
+}
+
+#[cfg(feature = "fdb")]
+impl DeviceProvider for OfflineSgProvider {
+    fn open_all(&self) -> Result<Vec<ManagedDevice>> {
+        super::discovery::open_offline_sg_scope(&self.spec, &self.candidates)
     }
 }
 

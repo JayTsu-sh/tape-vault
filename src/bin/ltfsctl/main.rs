@@ -425,6 +425,16 @@ fn main() {
         if args.pool.is_some() && matches!(&args.cmd, Cmd::Library { .. } | Cmd::Task { .. }) {
             return Err("library 与 task 管理命令不接受 --pool".into());
         }
+        if args.library.is_some()
+            && matches!(
+                &args.cmd,
+                Cmd::Library {
+                    cmd: LibraryCmd::Onboard(_) | LibraryCmd::OnboardStatus(_)
+                }
+            )
+        {
+            return Err("library onboard 与 onboard-status 不接受 --library，目标由命令参数或原请求文件确定".into());
+        }
         if let Some(serial) = &args.library {
             c = c.with_library(serial.clone())?;
         }
@@ -922,15 +932,11 @@ fn main() {
                     }
                 };
                 let client = FdbClient::new(args.endpoints.clone())?;
-                let receipt = client
-                    .onboard_library_status(operation)?
-                    .ok_or_else(|| format!("找不到纳管操作 {operation} 的记录"))?;
-                if let Some(req) = saved
-                    && (receipt["changer_serial"] != req.changer_serial()
-                        || receipt["namespace"] != req.namespace().to_string())
-                {
-                    return Err("纳管状态回执与本地请求文件的带库或命名空间不符".into());
-                }
+                let receipt = match saved {
+                    Some(request) => client.onboard_library_status_for_request(&request),
+                    None => client.onboard_library_status(operation),
+                }?
+                .ok_or_else(|| format!("找不到纳管操作 {operation} 的记录"))?;
                 inventory::onboard_receipt(receipt, cmd.json, cmd.jsonpp)?;
             }
             Cmd::Library {

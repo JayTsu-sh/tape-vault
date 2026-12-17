@@ -131,16 +131,25 @@ async fn refresh_metadata_only_routes_middleware(
     next: axum::middleware::Next,
 ) -> Response {
     let path = request.uri().path();
-    let selected = path_library_serial(path).or_else(|| {
-        if path == "/readyz" || path == "/admin/libraries" {
-            query_value(&request, "library").ok().flatten()
-        } else {
-            None
+    let notify = path.starts_with("/admin/notify/");
+    let scoped_query = notify || matches!(path, "/readyz" | "/admin/libraries");
+    let selected = if scoped_query {
+        match query_value(&request, "library") {
+            Ok(value) => value.map(|name| {
+                if notify {
+                    http::percent_decode(name)
+                } else {
+                    name.to_owned()
+                }
+            }),
+            Err(error) => return invalid(error),
         }
-    });
-    let refresh = if let Some(serial) = scope.as_deref().or(selected) {
+    } else {
+        path_library_serial(path).map(http::percent_decode)
+    };
+    let refresh = if let Some(serial) = scope.as_deref().or(selected.as_deref()) {
         ctx.refresh_metadata_route(serial).await
-    } else if matches!(path, "/readyz" | "/admin/libraries") {
+    } else if scoped_query || path == "/admin/tapes" {
         ctx.refresh_metadata_routes().await
     } else {
         Ok(())

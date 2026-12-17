@@ -445,12 +445,12 @@ mod tests {
         let s3_addr = s3_listener.local_addr().unwrap();
         let s3_srv = tokio::spawn(async move { axum::serve(s3_listener, s3_app).await.unwrap() });
 
-        async fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, Vec<u8>) {
+        async fn request(addr: std::net::SocketAddr, method: &str, path: &str) -> (u16, Vec<u8>) {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
             stream
                 .write_all(
-                    format!("GET {path} HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+                    format!("{method} {path} HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
                         .as_bytes(),
                 )
                 .await
@@ -461,6 +461,9 @@ mod tests {
             let header = String::from_utf8_lossy(&buf[..at]);
             let status: u16 = header.split_whitespace().nth(1).unwrap().parse().unwrap();
             (status, buf[at + 4..].to_vec())
+        }
+        async fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, Vec<u8>) {
+            request(addr, "GET", path).await
         }
 
         // 0-library empty startup: /readyz, /cluster, /admin/libraries, S3 GET / all succeed
@@ -499,6 +502,91 @@ mod tests {
             LibraryOnboardOutcome::Admitted { library, route, .. } => (library, route),
             other => panic!("expected Admitted, got {other:?}"),
         };
+        use crate::logical_library::{CreateLogicalLibrary, LogicalLibraryResources};
+        use crate::managed_catalog::{
+            DeviceClaim, InitialRegistrationUpdate, PoolPolicy, PoolRecord,
+        };
+        let claim = DeviceClaim {
+            node: 2,
+            round: 700,
+        };
+        catalog_db
+            .begin_recall_changer(
+                &serial,
+                route,
+                claim,
+                &crate::scsi::reservation::PrStatus {
+                    generation: 0,
+                    keys: vec![],
+                    holder: None,
+                },
+            )
+            .await
+            .unwrap();
+        let issue = Uuid::new_v4();
+        for update in [
+            InitialRegistrationUpdate::Issue,
+            InitialRegistrationUpdate::Confirm,
+        ] {
+            catalog_db
+                .update_initial_registration(&serial, route, &serial, claim, issue, update)
+                .await
+                .unwrap();
+        }
+        catalog_db
+            .confirm_recall_changer(&serial, route, claim)
+            .await
+            .unwrap();
+        let inventory = serde_json::json!({"library_serial":serial,"owner":claim.node,"round":claim.round,
+            "observed_at":crate::ltfs::label::ltfs_time_now(),"volumes":[],
+            "drives":[{"serial":drive,"address":1,"barcode":null}],"num_of_slots":3,"num_of_ieslots":1,
+            "slot_layout":{"storage_start":1001,"ie_start":101},"scsi_vendor_id":"SIM",
+            "scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001"});
+        catalog_db
+            .record_changer_inventory(&serial, route, claim, &inventory)
+            .await
+            .unwrap();
+        let logical = Uuid::new_v4();
+        catalog_db
+            .create_logical_library(
+                &serial,
+                route,
+                None,
+                CreateLogicalLibrary {
+                    version: 1,
+                    id: logical,
+                    name: "s3-remote".into(),
+                    resources: LogicalLibraryResources {
+                        drives: vec![drive],
+                        storage_slots: vec![1001],
+                        ie_slots: vec![],
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let pool = PoolRecord {
+            id: Uuid::new_v4(),
+            library_serial: serial.clone(),
+            name: "s3-remote".into(),
+            file_limit: 100,
+            created_at_millis: chrono::Utc::now().timestamp_millis() as u64,
+            policy: PoolPolicy::default(),
+            revision: 1,
+        };
+        catalog_db
+            .create_drive_admin_pool(&serial, route, Some(logical), &pool)
+            .await
+            .unwrap();
+        let bucket = s3::logical_bucket_name(&serial, logical, pool.id);
+        let (status, body) = http_get(s3_addr, "/").await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        assert!(
+            String::from_utf8_lossy(&body).contains(&format!("<Name>{bucket}</Name>")),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(request(s3_addr, "HEAD", &format!("/{bucket}")).await.0, 200);
         let changer_status = Arc::new(Mutex::new(RaftNodeStatus {
             applied_index: 77,
             ..Default::default()

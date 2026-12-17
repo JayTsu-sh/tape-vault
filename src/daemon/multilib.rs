@@ -61,12 +61,194 @@ pub enum LibraryHookEvent {
         device: String,
         completion: Sender<()>,
     },
+    /// 查询已固定的回收驱动器布局，即使 Leader 本机没有带库执行器。
+    #[cfg(feature = "fdb")]
+    ReadReclaimPlacement {
+        serial: String,
+        reply: Sender<ReclaimPlacementReply>,
+    },
+    #[cfg(feature = "fdb")]
+    ReadPendingRegistrations {
+        after: Option<String>,
+        reply: Sender<PendingRegistrationsReply>,
+    },
     /// 落后节点通过 `ClusterState::restore` 安装了 Raft 快照，
     /// 需对照 FDB 权威带库清单与快照中恢复的带库作用域补齐本地挂载。
     ReconcileFromSnapshot {
         /// 快照 `controls` 中存在但本节点 `running` 尚未挂载的非 `@` 带库序列号。
         restored_serials: Vec<String>,
     },
+}
+
+#[cfg(feature = "fdb")]
+pub type ReclaimPlacementReply = std::result::Result<Option<(String, String)>, String>;
+
+#[cfg(feature = "fdb")]
+pub type PendingRegistrationsReply =
+    std::result::Result<(Option<String>, Vec<LibraryConfig>), String>;
+
+#[cfg(feature = "fdb")]
+struct OnboardRegistrationPoll {
+    term: Option<u64>,
+    after: Option<String>,
+    next: Instant,
+    pending: Option<(u64, Receiver<PendingRegistrationsReply>)>,
+    proposed_through: u64,
+}
+
+#[cfg(feature = "fdb")]
+impl OnboardRegistrationPoll {
+    fn new() -> Self {
+        Self {
+            term: None,
+            after: None,
+            next: Instant::now(),
+            pending: None,
+            proposed_through: 0,
+        }
+    }
+
+    fn poll(
+        &mut self,
+        term: Option<u64>,
+        applied: u64,
+        hook: &Sender<LibraryHookEvent>,
+    ) -> Vec<LibraryConfig> {
+        let now = Instant::now();
+        if self.term != term {
+            self.term = term;
+            self.after = None;
+            self.next = now;
+            self.proposed_through = 0;
+        }
+        if let Some((requested_term, reply)) = &self.pending {
+            let received = match reply.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return Vec::new(),
+                result => result,
+            };
+            let current_term = term == Some(*requested_term);
+            self.pending = None;
+            if current_term {
+                match received {
+                    Ok(Ok((after, libraries))) => {
+                        self.after = after;
+                        if self.after.is_none() {
+                            self.next = now + Duration::from_secs(5);
+                        }
+                        return libraries;
+                    }
+                    Ok(Err(reason)) => log::debug!("读取待登记带库失败：{reason}"),
+                    Err(_) => {}
+                }
+            }
+        }
+        if let Some(term) = term
+            && now >= self.next
+            && applied >= self.proposed_through
+        {
+            self.next = now + Duration::from_secs(1);
+            let (reply, response) = mpsc::channel();
+            if hook
+                .send(LibraryHookEvent::ReadPendingRegistrations {
+                    after: self.after.clone(),
+                    reply,
+                })
+                .is_ok()
+            {
+                self.pending = Some((term, response));
+            }
+        }
+        Vec::new()
+    }
+}
+
+#[cfg(feature = "fdb")]
+struct ReclaimPlacementPoll {
+    next: Instant,
+    after: Option<String>,
+    pending: Option<(u64, String, Receiver<ReclaimPlacementReply>)>,
+}
+
+#[cfg(feature = "fdb")]
+impl ReclaimPlacementPoll {
+    fn new(now: Instant) -> Self {
+        Self {
+            next: now,
+            after: None,
+            pending: None,
+        }
+    }
+
+    fn poll(
+        &mut self,
+        now: Instant,
+        leader_term: Option<u64>,
+        controls: &BTreeMap<String, ControlState>,
+        hook: &Sender<LibraryHookEvent>,
+        pairs: &mut BTreeMap<String, (String, String)>,
+    ) {
+        if let Some((term, serial, reply)) = &self.pending {
+            match reply.try_recv() {
+                Ok(result) if leader_term == Some(*term) && controls.contains_key(serial) => {
+                    match result {
+                        Ok(Some((source, destination))) => {
+                            if let (Ok(source), Ok(destination)) = (
+                                super::drive::scope(serial, &source),
+                                super::drive::scope(serial, &destination),
+                            ) && source != destination
+                                && controls.contains_key(&source)
+                                && controls.contains_key(&destination)
+                            {
+                                pairs.insert(serial.clone(), (source, destination));
+                            }
+                        }
+                        Ok(None) => {
+                            pairs.remove(serial);
+                        }
+                        Err(reason) => log::debug!("查询带库 {serial} 的回收布局失败：{reason}"),
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                _ => {}
+            }
+            self.pending = None;
+        }
+        let Some(term) = leader_term else { return };
+        if now < self.next {
+            return;
+        }
+        self.next = now + Duration::from_secs(1);
+        let eligible = |serial: &&String| {
+            if serial.starts_with('@') {
+                return false;
+            }
+            let prefix = format!("@drive/{serial}/");
+            controls
+                .range(prefix.clone()..)
+                .take(2)
+                .filter(|(scope, _)| scope.starts_with(&prefix))
+                .count()
+                == 2
+        };
+        let serial = controls
+            .keys()
+            .filter(|serial| self.after.as_ref().is_none_or(|after| *serial > after))
+            .find(eligible)
+            .or_else(|| controls.keys().find(eligible));
+        if let Some(serial) = serial {
+            self.after = Some(serial.clone());
+            let (reply, result) = mpsc::channel();
+            if hook
+                .send(LibraryHookEvent::ReadReclaimPlacement {
+                    serial: serial.clone(),
+                    reply,
+                })
+                .is_ok()
+            {
+                self.pending = Some((term, serial.clone(), result));
+            }
+        }
+    }
 }
 
 impl LibraryConfig {
@@ -622,9 +804,25 @@ impl std::fmt::Debug for LibraryRuntime {
 }
 
 /// 把现有 HTTP/执行输入绑定到库，不允许调用方影响另一库。
-pub fn scoped_sender(library: String, target: Sender<NodeInput>) -> Sender<NodeInput> {
+pub fn scoped_sender(
+    library: String,
+    target: Sender<NodeInput>,
+) -> std::io::Result<Sender<NodeInput>> {
+    #[cfg(test)]
+    if FAIL_SCOPED_SENDER.with(|scope| {
+        let mut scope = scope.borrow_mut();
+        if scope.as_deref() == Some(library.as_str()) {
+            scope.take();
+            true
+        } else {
+            false
+        }
+    }) {
+        return Err(std::io::Error::other("注入设备事件转发线程创建失败"));
+    }
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
+    let name = format!("ltfsd-forward-{library}");
+    std::thread::Builder::new().name(name).spawn(move || {
         for event in rx {
             if target
                 .send(NodeInput::Library {
@@ -636,8 +834,81 @@ pub fn scoped_sender(library: String, target: Sender<NodeInput>) -> Sender<NodeI
                 break;
             }
         }
-    });
-    tx
+    })?;
+    Ok(tx)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_SCOPED_SENDER: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "fdb")]
+pub(super) fn wait_actor_ready(
+    initialized: Receiver<std::io::Result<()>>,
+    actor: std::thread::JoinHandle<()>,
+) -> Result<std::thread::JoinHandle<()>> {
+    let ready = initialized
+        .recv()
+        .unwrap_or_else(|_| Err(std::io::Error::other("设备执行器在完成初始化前已退出")));
+    match ready {
+        Ok(()) => Ok(actor),
+        Err(error) => {
+            let _ = actor.join();
+            Err(error.into())
+        }
+    }
+}
+
+#[cfg(feature = "fdb")]
+pub(super) struct DeviceProbe {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(feature = "fdb")]
+impl DeviceProbe {
+    pub(super) fn spawn(
+        name: String,
+        run: impl FnOnce(Arc<std::sync::atomic::AtomicBool>) + Send + 'static,
+    ) -> std::io::Result<Self> {
+        #[cfg(test)]
+        if let Some((_, failed)) = FAIL_DEVICE_PROBE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(target, _)| target == &name)
+        {
+            failed.store(true, std::sync::atomic::Ordering::Release);
+            return Err(std::io::Error::other("模拟设备探测线程创建失败"));
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal = stop.clone();
+        let worker = std::thread::Builder::new()
+            .name(name)
+            .spawn(move || run(signal))?;
+        Ok(Self {
+            stop,
+            worker: Some(worker),
+        })
+    }
+}
+
+#[cfg(all(test, feature = "fdb"))]
+pub(super) static FAIL_DEVICE_PROBE: std::sync::Mutex<
+    Option<(String, Arc<std::sync::atomic::AtomicBool>)>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "fdb")]
+impl Drop for DeviceProbe {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
 }
 
 /// 入口候选仅要求网络资格；其隔离/恢复步骤没有设备副作用。
@@ -1058,6 +1329,10 @@ pub fn run_with_library_hook(
     let mut waiters: HashMap<u64, Sender<AdminReply>> = HashMap::new();
     #[cfg(feature = "fdb")]
     let mut reclaim_placements = BTreeMap::new();
+    #[cfg(feature = "fdb")]
+    let mut reclaim_placement_poll = ReclaimPlacementPoll::new(Instant::now());
+    #[cfg(feature = "fdb")]
+    let mut onboard_registration_poll = OnboardRegistrationPoll::new();
     let mut request_id = 0u64;
     let mut shutdown: Option<(Instant, Vec<Receiver<()>>)> = None;
     let mut shutdown_vips = super::vip::ShutdownVips::default();
@@ -1150,10 +1425,11 @@ pub fn run_with_library_hook(
             }
             #[cfg(feature = "fdb")]
             Some(NodeInput::Exec(ExecEvent::ReclaimPlacement(pair))) => {
-                if config
-                    .libraries
-                    .iter()
-                    .any(|library| library.changer_serial == scope)
+                if (!config.dynamic || on_register_library.is_none())
+                    && config
+                        .libraries
+                        .iter()
+                        .any(|library| library.changer_serial == scope)
                 {
                     if let Some((source, destination)) = pair {
                         reclaim_placements.insert(
@@ -1378,6 +1654,30 @@ pub fn run_with_library_hook(
             } else {
                 no_candidate_since.clear();
             }
+        }
+        #[cfg(feature = "fdb")]
+        if config.dynamic
+            && let Some(hook) = &on_register_library
+        {
+            let term = (node.raft.state == StateRole::Leader && shutdown.is_none())
+                .then_some(node.raft.term);
+            for library in onboard_registration_poll.poll(term, applied, hook) {
+                let cmd = Command::RegisterLibrary {
+                    changer_serial: library.changer_serial,
+                    changer_target_port: library.changer_target_port,
+                    drive_serials: library.drive_serials,
+                };
+                if node.propose(vec![], encode_command(GATEWAY, &cmd)).is_ok() {
+                    onboard_registration_poll.proposed_through = node.raft.raft_log.last_index();
+                }
+            }
+            reclaim_placement_poll.poll(
+                Instant::now(),
+                term,
+                &state.controls,
+                hook,
+                &mut reclaim_placements,
+            );
         }
         #[cfg(feature = "fdb")]
         let plan =
@@ -3186,7 +3486,7 @@ mod tests {
                 std::thread::spawn(move || {
                     run_gateway(Box::new(GatewayProvider), exec_rx, ev_tx, files)
                 });
-                let fwd = scoped_sender(scope.clone(), txs[&id].clone());
+                let fwd = scoped_sender(scope.clone(), txs[&id].clone()).unwrap();
                 std::thread::spawn(move || {
                     for ev in ev_rx {
                         if fwd.send(NodeInput::Exec(ev)).is_err() {
@@ -3240,6 +3540,104 @@ mod tests {
             h.join().unwrap().unwrap();
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn reclaim_placement_uses_committed_scopes_without_a_local_library() {
+        let mut state = ClusterState::new(&LibrariesConfig::empty());
+        let mut running = BTreeMap::new();
+        let serial = "LIB-REMOTE";
+        let source = super::super::drive::scope(serial, "SOURCE").unwrap();
+        let destination = super::super::drive::scope(serial, "DESTINATION").unwrap();
+        apply_entry(
+            &mut state,
+            &mut running,
+            1,
+            &encode_command(
+                GATEWAY,
+                &Command::RegisterLibrary {
+                    changer_serial: serial.into(),
+                    changer_target_port: None,
+                    drive_serials: vec!["SOURCE".into(), "DESTINATION".into()],
+                },
+            ),
+            false,
+        )
+        .unwrap();
+        assert!(running.is_empty());
+        let (hook, requests) = mpsc::channel();
+        let now = Instant::now();
+        let mut poll = ReclaimPlacementPoll::new(now);
+        let mut pairs = BTreeMap::new();
+        let read_reply = || {
+            let LibraryHookEvent::ReadReclaimPlacement {
+                serial: requested,
+                reply,
+            } = requests.try_recv().unwrap()
+            else {
+                panic!("缺少回收布局查询");
+            };
+            assert_eq!(requested, serial);
+            reply
+        };
+        let plan = |pairs: &BTreeMap<String, (String, String)>| {
+            placement::with_reclaim_pairs(
+                BTreeMap::from([
+                    (
+                        source.clone(),
+                        placement::Library {
+                            candidates: BTreeSet::from([1, 2]),
+                            owner: Some(1),
+                        },
+                    ),
+                    (
+                        destination.clone(),
+                        placement::Library {
+                            candidates: BTreeSet::from([2, 3]),
+                            owner: Some(3),
+                        },
+                    ),
+                ]),
+                pairs.values().cloned(),
+            )
+        };
+        poll.poll(now, Some(1), &state.controls, &hook, &mut pairs);
+        read_reply()
+            .send(Ok(Some(("SOURCE".into(), "DESTINATION".into()))))
+            .unwrap();
+        poll.poll(now, Some(1), &state.controls, &hook, &mut pairs);
+        assert_eq!(
+            plan(&pairs),
+            BTreeMap::from([(source.clone(), 2), (destination.clone(), 2)])
+        );
+
+        let next = now + Duration::from_secs(1);
+        poll.poll(next, Some(1), &state.controls, &hook, &mut pairs);
+        let old_reply = read_reply();
+        poll.poll(next, Some(2), &state.controls, &hook, &mut pairs);
+        assert!(matches!(
+            requests.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        old_reply.send(Ok(None)).unwrap();
+        poll.poll(next, Some(2), &state.controls, &hook, &mut pairs);
+        assert_eq!(plan(&pairs)[&source], 2);
+
+        let next = next + Duration::from_secs(1);
+        poll.poll(next, Some(2), &state.controls, &hook, &mut pairs);
+        read_reply().send(Err("FDB timeout".into())).unwrap();
+        poll.poll(next, Some(2), &state.controls, &hook, &mut pairs);
+        assert_eq!(plan(&pairs)[&source], 2);
+
+        let next = next + Duration::from_secs(1);
+        poll.poll(next, Some(2), &state.controls, &hook, &mut pairs);
+        read_reply().send(Ok(None)).unwrap();
+        poll.poll(next, Some(2), &state.controls, &hook, &mut pairs);
+        assert_eq!(
+            plan(&pairs),
+            BTreeMap::from([(source, 1), (destination, 3)])
+        );
     }
 
     #[test]

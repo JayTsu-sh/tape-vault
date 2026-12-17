@@ -66,6 +66,17 @@ pub struct InquiryStandard {
     pub revision: String,
 }
 
+impl InquiryStandard {
+    pub(crate) fn require_changer_inventory(&self) -> Result<()> {
+        if self.peripheral_type != 0x08 || self.vendor.is_empty() || self.product.is_empty() {
+            return Err(crate::error::TapeError::Refused {
+                reason: "机械手库存需要有效的标准 INQUIRY 外设类型、厂商及型号".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// 跑标准 INQUIRY (96 字节)，解析 peripheral type + vendor/product/revision。
 pub fn standard_inquiry(dev: &dyn ScsiTransport) -> Result<InquiryStandard> {
     let cdb_bytes = cdb::inquiry(96);
@@ -99,12 +110,13 @@ pub fn standard_inquiry(dev: &dyn ScsiTransport) -> Result<InquiryStandard> {
 
 /// 枚举 `/dev/sg*` 节点，按 sgN 的数字 N 升序排（避免 sg10 排在 sg2 前面的字典序问题）。
 pub fn enumerate_sg_nodes() -> Result<Vec<PathBuf>> {
-    let dir = std::fs::read_dir("/dev")?;
-    let mut nodes: Vec<PathBuf> = dir
-        .filter_map(|r| r.ok())
-        .map(|e| e.path())
-        .filter(|p| is_sg_node(p))
-        .collect();
+    let mut nodes = Vec::new();
+    for entry in std::fs::read_dir("/dev")? {
+        let path = entry?.path();
+        if is_sg_node(&path) {
+            nodes.push(path);
+        }
+    }
     nodes.sort_by_key(|p| sg_index(p).unwrap_or(u32::MAX));
     Ok(nodes)
 }
@@ -123,13 +135,8 @@ fn sg_index(p: &std::path::Path) -> Option<u32> {
 }
 
 /// Linux's cached VPD page 0x80, read without opening the device node.
-pub(crate) fn sysfs_unit_serial(path: &std::path::Path) -> Option<String> {
-    let bytes = std::fs::read(
-        std::path::Path::new("/sys/class/scsi_generic")
-            .join(path.file_name()?)
-            .join("device/vpd_pg80"),
-    )
-    .ok()?;
+pub(crate) fn sysfs_device_unit_serial(device: &std::path::Path) -> Option<String> {
+    let bytes = std::fs::read(device.join("vpd_pg80")).ok()?;
     parse_unit_serial(&bytes)
 }
 
@@ -147,10 +154,18 @@ fn parse_unit_serial(bytes: &[u8]) -> Option<String> {
 
 /// 读 VPD page 0x80 (Unit Serial Number)，返回 trim 后的非空字符串；失败或为空返回 None。
 pub fn read_unit_serial(dev: &dyn ScsiTransport) -> Option<String> {
+    read_unit_serial_checked(dev).ok()
+}
+
+pub(crate) fn read_unit_serial_checked(dev: &dyn ScsiTransport) -> Result<String> {
     let cdb_bytes = cdb::inquiry_vpd(0x80, 252);
     let mut buf = [0u8; 252];
-    let result = dev.execute_read(&cdb_bytes, &mut buf, 10_000).ok()?;
-    parse_unit_serial(buf.get(..result.transferred)?)
+    let result = dev.execute_read(&cdb_bytes, &mut buf, 10_000)?;
+    buf.get(..result.transferred)
+        .and_then(parse_unit_serial)
+        .ok_or_else(|| crate::error::TapeError::Refused {
+            reason: "缺少有效 VPD 0x80 序列号".into(),
+        })
 }
 
 #[cfg(test)]

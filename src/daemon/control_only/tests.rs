@@ -484,7 +484,7 @@ fn control_only_three_nodes_commit_abandoned_on_original_chain_without_business_
             let (exec, requests) = std::sync::mpsc::channel();
             let (events, event_rx) = std::sync::mpsc::channel();
             executors.push(std::thread::spawn(move || run_deny(requests, events)));
-            let scoped = multilib::scoped_sender(name.into(), inboxes[&id].clone());
+            let scoped = multilib::scoped_sender(name.into(), inboxes[&id].clone()).unwrap();
             let forward = scoped.clone();
             std::thread::spawn(move || {
                 for event in event_rx {
@@ -640,7 +640,7 @@ fn control_only_three_nodes_commit_abandoned_on_original_chain_without_business_
             let (exec, requests) = std::sync::mpsc::channel();
             let (events, event_rx) = std::sync::mpsc::channel();
             executors.push(std::thread::spawn(move || run_deny(requests, events)));
-            let scoped = multilib::scoped_sender(name.into(), inboxes[&id].clone());
+            let scoped = multilib::scoped_sender(name.into(), inboxes[&id].clone()).unwrap();
             let forward = scoped.clone();
             std::thread::spawn(move || {
                 for event in event_rx {

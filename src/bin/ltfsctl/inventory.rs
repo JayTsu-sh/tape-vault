@@ -250,6 +250,14 @@ pub fn discover(value: Value, output: ListOutput) -> Result<(), Box<dyn std::err
         )
     );
     warn_node_errors(node_errors);
+    for warning in value["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        eprintln!("警告：{warning}");
+    }
     Ok(())
 }
 

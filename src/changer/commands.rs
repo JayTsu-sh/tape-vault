@@ -7,7 +7,7 @@ use crate::error::{Result, TapeError};
 use crate::scsi::cdb;
 use crate::scsi::transport::{ScsiTransport, retry_unit_attention};
 
-use super::element::{ElementAddressMap, ElementStatus, ElementType};
+use super::element::{DriveIdentifier, ElementAddressMap, ElementStatus, ElementType};
 
 /// Medium Changer 高层封装
 pub struct MediumChanger<'a> {
@@ -443,7 +443,7 @@ fn parse_descriptor(
 
     // DVCID 扩展位于 PVolTag/AVolTag 之后。仅 DTE 元素带有意义的 device identifier。
     // PVolTag/AVolTag 各 36 字节（SMC-3 §6.10.1：32 字节 Volume Identification + 4 字节 Sequence Number）。
-    let drive_id = if element_type == ElementType::DataTransfer {
+    let drive_identifier = if element_type == ElementType::DataTransfer {
         let mut id_off = 12;
         if has_pvoltag {
             id_off += 36;
@@ -455,6 +455,10 @@ fn parse_descriptor(
     } else {
         None
     };
+    let drive_id = drive_identifier.as_ref().and_then(|id| {
+        let text = std::str::from_utf8(&id.raw).ok()?.trim_matches(['\0', ' ']);
+        (!text.is_empty()).then(|| text.to_owned())
+    });
 
     ElementStatus {
         address,
@@ -470,6 +474,7 @@ fn parse_descriptor(
         volume_tag,
         source_address,
         drive_id,
+        drive_identifier,
     }
 }
 
@@ -479,7 +484,7 @@ fn parse_descriptor(
 ///   off+2: Reserved
 ///   off+3: Identifier Length (N)
 ///   off+4..off+4+N: Identifier
-fn extract_drive_id(desc: &[u8], off: usize) -> Option<String> {
+fn extract_drive_id(desc: &[u8], off: usize) -> Option<DriveIdentifier> {
     if off + 4 > desc.len() {
         return None;
     }
@@ -489,10 +494,11 @@ fn extract_drive_id(desc: &[u8], off: usize) -> Option<String> {
     if end > desc.len() || id_len == 0 {
         return None;
     }
-    let id = String::from_utf8_lossy(&desc[start..end])
-        .trim_matches(|c: char| c == '\0' || c.is_whitespace())
-        .to_string();
-    if id.is_empty() { None } else { Some(id) }
+    Some(DriveIdentifier {
+        code_set: desc[off] & 0x0f,
+        identifier_type: desc[off + 1] & 0x0f,
+        raw: desc[start..end].into(),
+    })
 }
 
 /// PVolTag 位于 descriptor byte 12..44，32 字节 ASCII。

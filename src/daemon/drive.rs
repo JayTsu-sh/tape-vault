@@ -86,7 +86,7 @@ pub fn spawn_drive_actor_with_handle(
     open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
 ) -> Result<(LibraryRuntime, DriveHandle, std::thread::JoinHandle<()>)> {
     let scope = scope(&control.serial, &drive)?;
-    let scoped = scoped_sender(scope.clone(), events);
+    let scoped = scoped_sender(scope.clone(), events)?;
     let (exec, requests) = mpsc::channel();
     let context = Arc::new(RuntimeContext {
         status: Arc::new(Mutex::new(RaftNodeStatus::default())),
@@ -109,6 +109,7 @@ pub fn spawn_drive_actor_with_handle(
         exec,
         status: context.status.clone(),
     };
+    let (ready, initialized) = mpsc::channel();
     let handle = std::thread::Builder::new()
         .name(format!("ltfsd-drive-{drive}"))
         .spawn(move || {
@@ -120,9 +121,9 @@ pub fn spawn_drive_actor_with_handle(
                 events: scoped,
                 writable,
             }
-            .run(Arc::new(open), requests)
+            .run(Arc::new(open), requests, ready)
         })?;
-    Ok((runtime, reader, handle))
+    super::multilib::wait_actor_ready(initialized, handle).map(|handle| (runtime, reader, handle))
 }
 
 struct Worker {
@@ -164,6 +165,39 @@ pub(super) fn catalog(error: crate::managed_catalog::CatalogError) -> TapeError 
 
 pub(super) fn unavailable(reason: impl Into<String>) -> TapeError {
     TapeError::NotReady(reason.into())
+}
+
+pub(super) async fn stop_with_quiescence(
+    control: &DeviceCatalog,
+    serial: &str,
+    claim: DeviceClaim,
+    device: &GuardedTransport,
+    permit: &Permission,
+    clean_stop: bool,
+) {
+    let key = claim.reservation();
+    let stopped = clean_stop
+        && !permit.device_busy(claim.round)
+        && device.commands_confirmed()
+        && permit.allows(claim.round, Phase::Serving)
+        && reservation::read_handoff_status(device).is_ok_and(|status| {
+            status.keys == [key.0]
+                && status.holder == Some((key.0, reservation::PR_TYPE_EXCLUSIVE_ACCESS))
+        })
+        && device.commands_confirmed()
+        && permit.allows(claim.round, Phase::Serving);
+    permit.close(claim.round);
+    if stopped
+        && let Ok(Err(error)) = tokio::time::timeout(
+            Duration::from_millis(500),
+            control
+                .catalog
+                .record_quiesced_device(&control.serial, control.route, serial, claim),
+        )
+        .await
+    {
+        log::debug!("设备 {serial} 停机证明未写入：{error}");
+    }
 }
 
 fn is_superseded_round_error(error: &TapeError) -> bool {
@@ -289,7 +323,7 @@ impl Worker {
             // A predecessor may have fenced the LUN and lost its FDB receipt.
             // Verify the exact holder before accepting a successor intent.
             let observed = reservation::read_handoff_status(&device)?;
-            let prior = control
+            let plan = control
                 .catalog
                 .begin_drive_read_fence(
                     &control.serial,
@@ -305,10 +339,9 @@ impl Worker {
                 &self.drive,
                 &device,
                 claim,
-                prior,
+                plan,
                 &observed,
-            )
-            .await?;
+            )?;
             match outcome {
                 FenceOutcome::Fenced { .. } => {}
                 FenceOutcome::Unconfirmed { reason, .. } => return Err(unavailable(reason)),
@@ -426,12 +459,14 @@ impl Worker {
                 volume,
             }));
         }
+        // PR IN is read-only. Keep the initial isolation evidence until it
+        // succeeds so a failed read can be retried in a new fencing round.
+        reservation::verify_holder(&active.device, active.claim.reservation())?;
         control
             .catalog
             .begin_drive_read_recovery(&control.serial, control.route, &self.drive, active.claim)
             .await
             .map_err(catalog)?;
-        reservation::verify_holder(&active.device, active.claim.reservation())?;
         TapeDrive::new(&active.device).restore_variable_blocks()?;
         reservation::verify_holder(&active.device, active.claim.reservation())?;
         let mask = self.densities(&active.device);
@@ -836,34 +871,50 @@ impl Worker {
         Ok(())
     }
 
-    fn run(self, open: Arc<OpenDrive>, requests: mpsc::Receiver<ExecRequest>) {
-        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+    fn run(
+        self,
+        open: Arc<OpenDrive>,
+        requests: mpsc::Receiver<ExecRequest>,
+        ready: mpsc::Sender<std::io::Result<()>>,
+    ) {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-        else {
-            return;
-        };
-        let stop_probe = Arc::new(AtomicBool::new(false));
-        let probe = std::thread::spawn({
-            let stop = stop_probe.clone();
-            let open = open.clone();
-            let events = self.events.clone();
-            move || {
-                while !stop.load(Ordering::Acquire) {
-                    let eligible = open().is_ok();
-                    if events
-                        .send(NodeInput::Exec(ExecEvent::Capability {
-                            drives: usize::from(eligible),
-                            eligible,
-                        }))
-                        .is_err()
-                    {
-                        break;
-                    }
-                    std::thread::park_timeout(Duration::from_millis(100));
-                }
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
             }
-        });
+        };
+        let probe =
+            super::multilib::DeviceProbe::spawn(format!("ltfsd-drive-probe-{}", self.drive), {
+                let open = open.clone();
+                let events = self.events.clone();
+                move |stop| {
+                    while !stop.load(Ordering::Acquire) {
+                        let eligible = open().is_ok();
+                        if events
+                            .send(NodeInput::Exec(ExecEvent::Capability {
+                                drives: usize::from(eligible),
+                                eligible,
+                            }))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        std::thread::park_timeout(Duration::from_millis(100));
+                    }
+                }
+            });
+        let probe = match probe {
+            Ok(probe) => probe,
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        };
+        let _ = ready.send(Ok(()));
         let mut permission: Option<Arc<Permission>> = None;
         let mut active: Option<ActiveDrive> = None;
         let mut shutdown = None;
@@ -1415,8 +1466,18 @@ impl Worker {
                         {
                             stopped_writer = Some((drive.claim.round, epoch, volume));
                         }
+                        runtime.block_on(stop_with_quiescence(
+                            &self.control,
+                            &self.drive,
+                            drive.claim,
+                            &drive.device,
+                            permit,
+                            round.is_none()
+                                && (!drive.reclaim_borrowed()
+                                    && drive.writer.is_none()
+                                    && drive.yielded.is_none()),
+                        ));
                         runtime.block_on(self.clear_onboard_proof(&drive));
-                        permit.close(drive.claim.round);
                     }
                 }
                 ExecRequest::Shutdown { done } => {
@@ -1427,37 +1488,20 @@ impl Worker {
             }
         }
         if let (Some(permit), Some(drive)) = (&permission, active.take()) {
+            runtime.block_on(stop_with_quiescence(
+                &self.control,
+                &self.drive,
+                drive.claim,
+                &drive.device,
+                permit,
+                shutdown.is_some()
+                    && (!drive.reclaim_borrowed()
+                        && drive.writer.is_none()
+                        && drive.yielded.is_none()),
+            ));
             runtime.block_on(self.clear_onboard_proof(&drive));
-            if shutdown.is_some()
-                && !permit.device_busy(drive.claim.round)
-                && drive.device.commands_confirmed()
-                && !drive.reclaim_borrowed()
-                && drive.writer.is_none()
-                && drive.yielded.is_none()
-                && permit.allows(drive.claim.round, Phase::Serving)
-                && reservation::verify_holder(&drive.device, drive.claim.reservation()).is_ok()
-            {
-                permit.close(drive.claim.round);
-                if let Ok(Err(error)) = runtime.block_on(async {
-                    tokio::time::timeout(
-                        Duration::from_millis(500),
-                        self.control.catalog.record_quiesced_device(
-                            &self.control.serial,
-                            self.control.route,
-                            &self.drive,
-                            drive.claim,
-                        ),
-                    )
-                    .await
-                }) {
-                    log::debug!("设备纳管停机证明未写入：{error}");
-                }
-            }
-            permit.close(drive.claim.round);
         }
-        stop_probe.store(true, Ordering::Release);
-        probe.thread().unpark();
-        let _ = probe.join();
+        drop(probe);
         if let Some(done) = shutdown {
             let _ = done.send(());
         }

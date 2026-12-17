@@ -45,9 +45,13 @@ ltfsctl -e NODE:7401 library onboard SERIAL --request onboard.json
 ltfsctl -e NODE:7401 library onboard-status --request onboard.json
 ```
 
-发现只查询设备及其 PR 状态。使用发现返回的机械手序列号，存在多条 FC 控制路径时通过 `--changer-target-port WWPN` 指定目标端口。提交前 CLI 保存操作 UUID、namespace 和请求参数。结果未知或故障排除后，用 `ltfsctl -e NODE:7401 library onboard --request onboard.json` 接续原操作。
+发现只读取设备、驱动器装载状态和 PR。开始纳管前，须从选定机械手控制路径确认全部驱动器为空，可以保留槽位中的磁带。使用发现返回的机械手序列号，存在多条 FC 控制路径时通过 `--changer-target-port WWPN` 指定目标端口。提交前 CLI 保存操作 UUID、namespace 和请求参数。结果未知或故障排除后，用 `ltfsctl -e NODE:7401 library onboard --request onboard.json` 接续原操作。
 
-纳管以一个 FDB 事务登记整库设备、空根目录和逐驱动器路由。纳管回执进入 `online` 前，须取得机械手完整库存和同一核验轮次内的全部设备就绪证明。多轮未在许可内收齐证明时，回执进入 `blocked` 并记录原因。新库已启用逻辑带库能力，驱动器、存储槽和 I/E 槽均待分配。创建逻辑带库及池后，可显式接入既有 LTFS 介质或初始化空白介质。资源划分见[逻辑带库说明](reference/logical-libraries.md)。
+`library onboard` 和 `library onboard-status` 拒绝全局 `--library` 参数。发起纳管时指定机械手序列号，接续时使用原请求文件。查询状态可以指定操作 UUID 或原请求文件。使用 `onboard-status --request` 时，CLI 会将回执中的名称及原请求 WWPN 与请求文件核对。自动选定的有效 WWPN 可在回执中查看。
+
+选定的控制路径须返回可核验的完整 DVCID 驱动器序列号和可持久化的库存。存储槽、I/E 槽和驱动器合计最多 4,096 项，完整库存记录编码后最多 90,000 字节。预检和正式采集均校验这些条件。
+
+纳管以一个 FDB 事务登记整库设备、空根目录和逐驱动器路由。Raft Leader 分页对账尚未确认登记的带库，并按原设备范围幂等补提。纳管回执进入 `online` 前，须取得原设备范围的 Raft 提交回执、观察时间在有效期内的机械手完整库存及同一核验轮次内的全部设备就绪证明。初次上线和逻辑带库资源分配采用同一库存有效期，上限为 90 秒。多轮未在许可内收齐证明时，回执进入 `blocked` 并记录原因。新库已启用逻辑带库能力，首次确认 `online` 后方可分配驱动器、存储槽和 I/E 槽。owner 模式的 `/readyz` 对请求范围内尚未首次上线的已挂载带库返回 503，附带带库序列号和纳管阶段。创建逻辑带库及池后，可显式接入既有 LTFS 介质或初始化空白介质。资源划分见[逻辑带库说明](reference/logical-libraries.md)。
 
 HTTP 管理入口为 `GET /admin/libraries/discover`、`PUT /admin/libraries/onboard/{operation}` 和 `GET /admin/libraries/onboard/{operation}`。
 

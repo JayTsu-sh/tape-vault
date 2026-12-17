@@ -312,3 +312,33 @@ fn cli_library_discover_distinguishes_unknown_and_unsupported_pr_states() {
     assert!(nopr_line.contains("unsupported"), "{nopr_line}");
     assert!(!nopr_line.contains("clear"), "{nopr_line}");
 }
+
+#[test]
+fn cli_library_discover_shows_scan_warnings_with_no_candidates() {
+    let warning = "节点 2 (10.0.0.2:7401) 打开 /dev/sg7 失败";
+    let payload = json!({
+        "candidates": [], "node_errors": [], "scanned_nodes": [2], "warnings": [warning]
+    });
+    for format in [None, Some("--json"), Some("--jsonpp")] {
+        let (addr, server) = serve_once("/admin/libraries/discover", 200, &payload.to_string());
+        let out = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+            .args(["-e", &addr, "library", "discover"])
+            .args(format)
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if format.is_some() {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                payload
+            );
+        } else {
+            assert!(String::from_utf8_lossy(&out.stderr).contains(warning));
+        }
+    }
+}

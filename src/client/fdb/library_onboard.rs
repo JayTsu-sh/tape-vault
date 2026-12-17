@@ -294,11 +294,14 @@ fn verify_onboard_receipt(
                 "纳管回执与原请求的带库或命名空间不符".into(),
             ));
         }
-        if let Some(name) = req.name()
-            && value["name"].as_str() != Some(name)
-        {
+        if value["name"] != json!(req.name()) {
             return Err(ClientError::Verification(
                 "纳管回执带库名称与原请求不符".into(),
+            ));
+        }
+        if value["requested_changer_target_port"] != json!(req.changer_target_port()) {
+            return Err(ClientError::Verification(
+                "纳管回执原请求的 FC 目标端口不符".into(),
             ));
         }
         if let Some(port) = req.changer_target_port()
@@ -360,6 +363,23 @@ impl FdbClient {
     ///
     /// HTTP 404 返回 `Ok(None)`。
     pub fn onboard_library_status(&self, operation: Uuid) -> Result<Option<Value>> {
+        self.onboard_library_status_checked(operation, None)
+    }
+
+    /// 查询原纳管请求的状态，并核对回执与原请求的完整身份。
+    pub fn onboard_library_status_for_request(
+        &self,
+        request: &PreparedLibraryOnboard,
+    ) -> Result<Option<Value>> {
+        request.validate()?;
+        self.onboard_library_status_checked(request.operation(), Some(request))
+    }
+
+    fn onboard_library_status_checked(
+        &self,
+        operation: Uuid,
+        request: Option<&PreparedLibraryOnboard>,
+    ) -> Result<Option<Value>> {
         if operation.is_nil() {
             return Err(invalid("纳管 operation UUID 不能为 nil"));
         }
@@ -379,7 +399,7 @@ impl FdbClient {
             });
         }
         let value = response.json();
-        verify_onboard_receipt(&value, operation, None)?;
+        verify_onboard_receipt(&value, operation, request)?;
         Ok(Some(value))
     }
 }
@@ -474,6 +494,7 @@ mod tests {
         }
         if let Some(port) = req.changer_target_port() {
             obj["changer_target_port"] = json!(port);
+            obj["requested_changer_target_port"] = json!(port);
         }
         if let Some(reason) = reason {
             obj["reason"] = json!(reason);

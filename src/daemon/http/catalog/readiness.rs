@@ -58,6 +58,27 @@ pub(super) async fn ready(State(ctx): State<Arc<Context>>, request: Request) -> 
         }
     }
     if let Some(owner) = &ctx.owner {
+        let serials: Vec<_> = routes
+            .keys()
+            .map(String::as_str)
+            .filter(|serial| scope.is_none_or(|id| id == *serial))
+            .collect();
+        match ctx.catalog.first_pending_library_onboard(&serials).await {
+            Ok(Some(record)) => {
+                return reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({
+                        "ready": false,
+                        "error": "library_onboard_pending",
+                        "detail": "带库尚未完成首次在线纳管",
+                        "library": record.changer_serial,
+                        "phase": record.phase,
+                    }),
+                );
+            }
+            Ok(None) => {}
+            Err(error) => return catalog_error(error),
+        }
         let all_drives = ctx.drives_snapshot();
         for (serial, route) in routes
             .iter()

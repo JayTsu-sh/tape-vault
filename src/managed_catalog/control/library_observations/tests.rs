@@ -67,6 +67,16 @@ async fn changer_rescan_rolls_back_inventory_when_receipt_transaction_fails() {
         )
         .await
         .unwrap();
+    let issue = Uuid::new_v4();
+    for update in [
+        crate::managed_catalog::InitialRegistrationUpdate::Issue,
+        crate::managed_catalog::InitialRegistrationUpdate::Confirm,
+    ] {
+        catalog
+            .update_initial_registration(&serial, route, &serial, claim, issue, update)
+            .await
+            .unwrap();
+    }
     catalog
         .confirm_recall_changer(&serial, route, claim)
         .await

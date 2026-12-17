@@ -129,6 +129,7 @@ fn serve_echo_onboard(
             }
             if let Some(port) = req_json.get("changer_target_port").filter(|v| !v.is_null()) {
                 reply["changer_target_port"] = port.clone();
+                reply["requested_changer_target_port"] = port.clone();
             }
             if let Some(reason) = reason {
                 reply["reason"] = json!(reason);
@@ -553,4 +554,159 @@ fn cli_rejects_removed_fdb_init_and_native_barrier_subcommands() {
             "legacy subcommand {argv:?} must be rejected"
         );
     }
+}
+
+#[test]
+fn cli_rejects_global_library_before_saving_or_connecting() {
+    let root = std::env::temp_dir().join(format!("ltfsctl-onboard-scope-{}", Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let new_path = root.join("new.json");
+    let saved_path = root.join("saved.json");
+    let saved = PreparedLibraryOnboard::new("CH-B", None, None).unwrap();
+    saved.save_new(&saved_path).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    for args in [
+        vec!["onboard", "CH-B", "--request", new_path.to_str().unwrap()],
+        vec!["onboard", "--request", saved_path.to_str().unwrap()],
+        vec!["onboard-status", "--request", saved_path.to_str().unwrap()],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+            .args(["-e", &endpoint, "--library", "CH-A", "library"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("不接受 --library"));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+    assert!(!new_path.exists());
+    assert_eq!(PreparedLibraryOnboard::load(&saved_path).unwrap(), saved);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cli_matches_raw_name_and_requested_wwpn_when_loading_a_saved_request() {
+    let root = std::env::temp_dir().join(format!("ltfsctl-onboard-receipt-{}", Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let operation = Uuid::new_v4();
+    let namespace = Uuid::new_v4();
+    let port = "0x500507630f001234";
+    let receipt = json!({
+        "operation": operation, "namespace": namespace, "changer_serial": "CH-B",
+        "phase": "online", "drive_serials": ["DR-01"], "updated_at_millis": 1,
+        "name": "Original Vault", "changer_target_port": port, "requested_changer_target_port": port,
+    });
+    let auto_receipt = {
+        let mut response = receipt.clone();
+        response
+            .as_object_mut()
+            .unwrap()
+            .remove("requested_changer_target_port");
+        response
+    };
+    for (index, name, requested, response, command, expected_error) in [
+        (
+            0,
+            Some("Original Vault"),
+            Some(port),
+            &receipt,
+            "onboard-status",
+            None,
+        ),
+        (
+            1,
+            Some("Other Vault"),
+            Some(port),
+            &receipt,
+            "onboard-status",
+            Some("名称与原请求不符"),
+        ),
+        (
+            2,
+            None,
+            Some(port),
+            &receipt,
+            "onboard-status",
+            Some("名称与原请求不符"),
+        ),
+        (
+            3,
+            Some("Original Vault"),
+            None,
+            &receipt,
+            "onboard-status",
+            Some("FC 目标端口不符"),
+        ),
+        (
+            4,
+            Some("Original Vault"),
+            Some(port),
+            &auto_receipt,
+            "onboard-status",
+            Some("FC 目标端口不符"),
+        ),
+        (
+            5,
+            Some("Original Vault"),
+            None,
+            &auto_receipt,
+            "onboard-status",
+            None,
+        ),
+        (
+            6,
+            Some("Original Vault"),
+            None,
+            &receipt,
+            "onboard",
+            Some("FC 目标端口不符"),
+        ),
+    ] {
+        let saved = PreparedLibraryOnboard::with_ids(
+            operation,
+            namespace,
+            "CH-B",
+            name.map(str::to_owned),
+            requested.map(str::to_owned),
+        )
+        .unwrap();
+        let path = root.join(format!("{index}.json"));
+        saved.save_new(&path).unwrap();
+        let (addr, captured, server) = serve_sequence(vec![(200, response.to_string())]);
+        let out = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+            .args([
+                "-e",
+                &addr,
+                "library",
+                command,
+                "--request",
+                path.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(captured.lock().unwrap().len(), 1);
+        if let Some(error) = expected_error {
+            assert!(!out.status.success(), "冲突的原请求不能接受回执");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(error), "{stderr}");
+        } else {
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                *response
+            );
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
 }

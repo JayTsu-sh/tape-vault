@@ -57,6 +57,13 @@ struct Args {
     /// 确认全部执行器和外部应用已停机，设备上的原命令已经排空
     #[arg(long, requires = "verify_library_acquire_offline")]
     confirm_acquire_commands_drained: bool,
+    /// 离线核验时允许实时查询这些 /dev/sgN 路径的身份，路径可重复指定
+    #[arg(
+        long = "offline-sg-path",
+        requires = "verify_library_handoff_offline",
+        value_name = "PATH"
+    )]
+    offline_sg_paths: Vec<PathBuf>,
     /// 原交还或加载所属的 FDB namespace
     #[arg(long, requires = "verify_library_handoff_offline")]
     handoff_namespace: Option<uuid::Uuid>,
@@ -400,12 +407,13 @@ fn main() {
                         ))
                         .map_err(|e| TapeError::Catalog(e.to_string()))?
                 } else {
-                    let provider = tape_rs::daemon::executor::OfflineSgProvider(
+                    let provider = executor::OfflineSgProvider::new(
                         tape_rs::daemon::executor::SgProvider {
                             changer_serial: Some(library.changer_serial.clone()),
                             changer_target_port: library.changer_target_port.clone(),
                             drive_serials: library.drive_serials.clone(),
                         },
+                        Vec::new(),
                     );
                     runtime.block_on(
                         tape_rs::daemon::executor::activate_logical_library_offline(
@@ -426,11 +434,14 @@ fn main() {
                 return Ok(());
             }
             let namespace = args.handoff_namespace.unwrap();
-            let provider = executor::OfflineSgProvider(SgProvider {
-                changer_serial: Some(library.changer_serial.clone()),
-                changer_target_port: library.changer_target_port.clone(),
-                drive_serials: library.drive_serials.clone(),
-            });
+            let provider = executor::OfflineSgProvider::new(
+                SgProvider {
+                    changer_serial: Some(library.changer_serial.clone()),
+                    changer_target_port: library.changer_target_port.clone(),
+                    drive_serials: library.drive_serials.clone(),
+                },
+                args.offline_sg_paths.clone(),
+            );
             if let Some(operation) = args.verify_acquire_operation {
                 let mut configured = library.drive_serials.clone();
                 configured.push(serial.clone());

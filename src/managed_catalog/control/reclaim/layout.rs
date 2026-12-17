@@ -287,16 +287,42 @@ impl ManagedCatalog {
     ) -> Result<Option<(String, String)>> {
         let tr = self.db.create_trx()?;
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
-        let Some(raw) = tr.get(&gate(ns, serial), false).await? else {
+        drive_placement_at(&tr, ns, serial).await
+    }
+
+    /// Read shared placement without a local route, in one FDB read version.
+    pub(crate) async fn active_reclaim_drive_placement(
+        &self,
+        serial: &str,
+    ) -> Result<Option<(String, String)>> {
+        crate::managed_catalog::control::validate_physical_serial(serial)?;
+        let tr = self.db.create_trx()?;
+        let Some(raw) = tr.get(&routing::active_key(serial), false).await? else {
             return Ok(None);
         };
-        let layout = ReclaimLayout::decode(&raw)?;
-        let source = layout.source.drive_serial;
-        let destination = layout.destination.drive_serial;
-        management::handoff::drive::require_device_at(&tr, ns, serial, &source).await?;
-        management::handoff::drive::require_device_at(&tr, ns, serial, &destination).await?;
-        Ok(Some((source, destination)))
+        let route = routing::decode_active(&raw)?;
+        routing::active_context(&tr, serial, route).await?;
+        if raw[0] != routing::DRIVE_ROUTE_VERSION {
+            return Err(CatalogError::OwnerFenced);
+        }
+        drive_placement_at(&tr, route.route.namespace, serial).await
     }
+}
+
+async fn drive_placement_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<(String, String)>> {
+    let Some(raw) = tr.get(&gate(ns, serial), false).await? else {
+        return Ok(None);
+    };
+    let layout = ReclaimLayout::decode(&raw)?;
+    let source = layout.source.drive_serial;
+    let destination = layout.destination.drive_serial;
+    management::handoff::drive::require_device_at(tr, ns, serial, &source).await?;
+    management::handoff::drive::require_device_at(tr, ns, serial, &destination).await?;
+    Ok(Some((source, destination)))
 }
 pub(super) async fn at(
     tr: &Transaction,

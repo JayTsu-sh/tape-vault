@@ -40,16 +40,13 @@ pub(super) fn snapshot_from_view(ctx: &Context, serial: &str, view: &Value) -> I
     let mut observation = crate::daemon::management::inventory_observation(&status);
     if drive_ha && !view["inventory"].is_null() {
         let current = view["inventory_owner_current"] == true
-            && changer.as_ref().is_some_and(|status| {
-                let status = status.lock().unwrap_or_else(|e| e.into_inner());
-                !status.shutting_down
-                    && !status.catalog_pending
-                    && status.executor_ready
-                    && status.executor.as_ref().is_some_and(|owner| {
-                        owner.fenced
-                            && observation["owner"] == owner.node
-                            && observation["round"] == owner.round
-                    })
+            && !status.shutting_down
+            && !status.catalog_pending
+            && status.executor_ready
+            && status.executor.as_ref().is_some_and(|owner| {
+                owner.fenced
+                    && observation["owner"] == owner.node
+                    && observation["round"] == owner.round
             });
         observation["owner_matches_current"] = json!(current);
     }

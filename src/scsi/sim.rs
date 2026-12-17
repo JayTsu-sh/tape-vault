@@ -1009,7 +1009,7 @@ fn read_element_status(st: &LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
     for (t, elems) in &groups {
         let base = if voltag { 48 } else { 12 };
         let id_prefix = if st.quirks.dvcid_vendor_model {
-            "IBM ULT3580-TD8 "
+            "IBM     ULT3580-TD8     "
         } else {
             ""
         };
@@ -1065,6 +1065,7 @@ fn read_element_status(st: &LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
             if id_extra > 0 {
                 let off = base;
                 d[off] = 0x02;
+                d[off + 1] = u8::from(!id_prefix.is_empty());
                 d[off + 3] = (id_prefix.len() + serial_field_len) as u8;
                 d[off + 4..off + 4 + id_prefix.len()].copy_from_slice(id_prefix.as_bytes());
                 let s = id.clone().unwrap_or_default();

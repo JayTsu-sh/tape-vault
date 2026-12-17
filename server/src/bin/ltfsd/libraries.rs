@@ -130,7 +130,7 @@ pub(super) fn run_libraries(
             thread::Builder::new()
                 .name(format!("ltfsd-{}", library.changer_serial))
                 .spawn(move || tape_rs::daemon::control_only::run_deny(requests, events))?;
-            let scoped = multilib::scoped_sender(library.changer_serial.clone(), tx.clone());
+            let scoped = multilib::scoped_sender(library.changer_serial.clone(), tx.clone())?;
             let forward = scoped.clone();
             thread::spawn(move || {
                 for event in event_rx {

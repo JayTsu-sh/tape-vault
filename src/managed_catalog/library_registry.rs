@@ -16,7 +16,6 @@ const ONBOARD_FROZEN_INDEX: u64 = 1;
 const ONBOARD_INITIAL_OWNER_EPOCH: u64 = 2;
 const MAX_NAME_LEN: usize = 128;
 const MAX_REASON_LEN: usize = 1024;
-const MAX_DRIVES_PER_LIBRARY: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedPhysicalLibrary {
@@ -216,6 +215,13 @@ fn onboard_check_key(serial: &str) -> Vec<u8> {
     out
 }
 
+fn onboard_raft_registration_key(operation: Uuid) -> Vec<u8> {
+    let mut out = key(LIBRARY_ONBOARD_KIND);
+    out.extend_from_slice(b"R/");
+    out.extend_from_slice(operation.as_bytes());
+    out
+}
+
 fn onboard_drive_proof_key(serial: &str, drive: &str) -> Vec<u8> {
     let mut out = key(LIBRARY_ONBOARD_KIND);
     out.extend_from_slice(b"P/");
@@ -236,17 +242,30 @@ async fn read_onboard_proof<T: serde::de::DeserializeOwned>(
         .transpose()
 }
 
-async fn pending_onboard_at(
+async fn onboard_by_serial_at(
     tr: &Transaction,
     serial: &str,
 ) -> Result<Option<LibraryOnboardRecord>> {
     let Some(op_bytes) = tr.get(&onboard_serial_key(serial), false).await? else {
         return Ok(None);
     };
-    let key = onboard_operation_key(uuid_from(&op_bytes)?);
+    let operation = uuid_from(&op_bytes)?;
+    let key = onboard_operation_key(operation);
     let record = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
     let record = decode_onboard_record(&record)?;
-    Ok((record.phase != LibraryOnboardPhase::Online).then_some(record))
+    if record.operation != operation || record.changer_serial != serial {
+        return Err(CatalogError::Corrupt("带库纳管索引与回执身份不符"));
+    }
+    Ok(Some(record))
+}
+
+pub(super) async fn pending_onboard_at(
+    tr: &Transaction,
+    serial: &str,
+) -> Result<Option<LibraryOnboardRecord>> {
+    Ok(onboard_by_serial_at(tr, serial)
+        .await?
+        .filter(|record| record.phase != LibraryOnboardPhase::Online))
 }
 
 fn validate_library_name(name: Option<&str>) -> Result<Option<String>> {
@@ -271,23 +290,7 @@ pub(crate) fn validate_onboard_serial(serial: &str) -> Result<()> {
 }
 
 pub(crate) fn validate_onboard_scope(changer: &str, drives: &[String]) -> Result<()> {
-    validate_onboard_serial(changer)?;
-    if drives.is_empty() || drives.len() > MAX_DRIVES_PER_LIBRARY {
-        return Err(CatalogError::Invalid(
-            "纳管物理带库必须包含 1..=64 台驱动器",
-        ));
-    }
-    let mut seen = BTreeSet::new();
-    for drive in drives {
-        validate_onboard_serial(drive)?;
-        if drive == changer {
-            return Err(CatalogError::Invalid("驱动器序列号不能与机械手序列号相同"));
-        }
-        if !seen.insert(drive) {
-            return Err(CatalogError::Invalid("纳管请求的驱动器序列号重复"));
-        }
-    }
-    Ok(())
+    crate::library::validate_onboard_scope(changer, drives).map_err(CatalogError::Invalid)
 }
 
 fn validate_onboard_input(input: LibraryOnboardInput) -> Result<NormalizedOnboardInput> {
@@ -473,6 +476,14 @@ async fn try_complete_onboarding_at(
     let Some(current) = pending_onboard_at(tr, serial).await? else {
         return Ok(true);
     };
+    if tr
+        .get(&onboard_raft_registration_key(current.operation), false)
+        .await?
+        .as_deref()
+        != Some(current.namespace.as_bytes().as_slice())
+    {
+        return Ok(false);
+    }
     if read_onboard_proof::<OnboardCheck>(tr, &onboard_check_key(serial)).await? != Some(check) {
         return Ok(false);
     }
@@ -480,13 +491,26 @@ async fn try_complete_onboarding_at(
     if drive_ownership::recall::inventory_changer_at(tr, ns, serial).await? != Some(check.changer) {
         return Ok(false);
     }
-    let Some(observed_drives) =
-        control::library_observations::changer_inventory_drives_at(tr, ns, serial, check.changer)
+    let Some((observed_drives, observed_at)) =
+        control::library_observations::changer_inventory_scope_at(tr, ns, serial, check.changer)
             .await?
     else {
         return Ok(false);
     };
-    if observed_drives != current.drive_serials {
+    if observed_drives != current.drive_serials
+        || control::logical_libraries::inventory_mechanically_stale_at(tr, ns, serial, observed_at)
+            .await?
+        || control::library_observations::inventory_monitor_at(tr, ns, serial)
+            .await?
+            .as_ref()
+            .is_some_and(|monitor| {
+                control::library_observations::inventory_monitor_failed(
+                    monitor,
+                    check.changer.round,
+                    observed_at,
+                )
+            })
+    {
         return Ok(false);
     }
 
@@ -524,7 +548,7 @@ async fn try_complete_onboarding_at(
             return Ok(false);
         }
     }
-    if deadline <= std::time::Instant::now() {
+    if deadline <= std::time::Instant::now() || !inventory_observation_is_fresh(observed_at) {
         return Ok(false);
     }
     let updated =
@@ -643,6 +667,74 @@ fn transition_onboard_record(
 }
 
 impl ManagedCatalog {
+    /// The immutable managed-library rows are the durable Raft registration
+    /// intents. A separate receipt permits recovery of older intents too.
+    pub(crate) async fn pending_raft_registrations_page(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<(Option<String>, Vec<crate::daemon::multilib::LibraryConfig>)> {
+        let tr = self.db.create_trx()?;
+        let after = after.map(library_key);
+        let page = read_page(&tr, &library_prefix(), after.as_deref(), limit, false).await?;
+        let libraries = page
+            .items
+            .into_iter()
+            .map(|(_, value)| decode_library(&value))
+            .collect::<Result<Vec<_>>>()?;
+        let next = page.next.and_then(|_| {
+            libraries
+                .last()
+                .map(|library| library.changer_serial.clone())
+        });
+        let reads = libraries
+            .iter()
+            .map(|library| tr.get(&onboard_raft_registration_key(library.operation), false))
+            .collect::<Vec<_>>();
+        let mut pending = Vec::new();
+        for (library, receipt) in libraries.into_iter().zip(reads) {
+            if receipt.await?.as_deref() != Some(library.namespace.as_bytes().as_slice()) {
+                pending.push(library.to_library_config());
+            }
+        }
+        Ok((next, pending))
+    }
+
+    /// Called only for a committed RegisterLibrary entry. Match the immutable
+    /// managed scope before publishing its operation's registration receipt.
+    pub(crate) async fn confirm_onboard_raft_registration(
+        &self,
+        config: &crate::daemon::multilib::LibraryConfig,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let raw = tr
+                            .get(&library_key(&config.changer_serial), false)
+                            .await?
+                            .ok_or(CatalogError::Incomplete)?;
+                        let library = decode_library(&raw)?;
+                        if library.to_library_config() != *config {
+                            return Err(CatalogError::Invalid(
+                                "Raft 已登记设备范围与 FDB 纳管意图不同",
+                            ));
+                        }
+                        let receipt = onboard_raft_registration_key(library.operation);
+                        if tr.get(&receipt, false).await?.as_deref()
+                            != Some(library.namespace.as_bytes().as_slice())
+                        {
+                            tr.set(&receipt, library.namespace.as_bytes());
+                        }
+                        Ok(())
+                    }
+                    .await,
+                )
+            })
+            .await
+            .map_err(CatalogError::from)?
+    }
+
     /// List all managed physical libraries registered in FDB (empty when 0 libraries).
     pub async fn list_managed_libraries(&self) -> Result<Vec<ManagedPhysicalLibrary>> {
         self.db
@@ -747,29 +839,32 @@ impl ManagedCatalog {
                 requests::retry_result(
                     async {
                         let prefix = library_prefix();
-                        let mut libraries = Vec::new();
+                        let mut out = Vec::new();
                         let mut after = None;
                         loop {
-                            let page =
-                                read_page(&tr, &prefix, after.as_deref(), 256, false).await?;
-                            for (_, value) in page.items {
-                                libraries.push(decode_library(&value)?);
+                            let page = read_page(&tr, &prefix, after.as_deref(), 64, false).await?;
+                            // Queue the page's point reads before awaiting, keeping reads in
+                            // this transaction and at most one page of requests in flight.
+                            let reads = page
+                                .items
+                                .into_iter()
+                                .map(|(_, value)| {
+                                    let library = decode_library(&value)?;
+                                    let route = tr
+                                        .get(&routing::active_key(&library.changer_serial), false);
+                                    Ok((library, route))
+                                })
+                                .collect::<Result<Vec<_>>>()?;
+                            for (library, route) in reads {
+                                let raw_route = route.await?.ok_or(CatalogError::Incomplete)?;
+                                out.push((library, routing::decode_active(&raw_route)?));
                             }
                             after = page.next;
                             if after.is_none() {
                                 break;
                             }
                         }
-                        libraries.sort_by(|a, b| a.changer_serial.cmp(&b.changer_serial));
-                        let mut out = Vec::with_capacity(libraries.len());
-                        for library in libraries {
-                            let raw_route = tr
-                                .get(&routing::active_key(&library.changer_serial), false)
-                                .await?
-                                .ok_or(CatalogError::Incomplete)?;
-                            let route = routing::decode_active(&raw_route)?;
-                            out.push((library, route));
-                        }
+                        out.sort_by(|(a, _), (b, _)| a.changer_serial.cmp(&b.changer_serial));
                         Ok(out)
                     }
                     .await,
@@ -807,25 +902,27 @@ impl ManagedCatalog {
         control::validate_physical_serial(changer_serial)?;
         self.db
             .run(|tr, _| async move {
-                requests::retry_result(
-                    async {
-                        let Some(op_bytes) =
-                            tr.get(&onboard_serial_key(changer_serial), false).await?
-                        else {
-                            return Ok(None);
-                        };
-                        let operation = uuid_from(&op_bytes)?;
-                        let raw = tr
-                            .get(&onboard_operation_key(operation), false)
-                            .await?
-                            .ok_or(CatalogError::Incomplete)?;
-                        Ok(Some(decode_onboard_record(&raw)?))
-                    }
-                    .await,
-                )
+                requests::retry_result(onboard_by_serial_at(&tr, changer_serial).await)
             })
             .await
             .map_err(CatalogError::from)?
+    }
+
+    /// Report the first pending onboarding receipt within the mounted probe scope.
+    pub(crate) async fn first_pending_library_onboard(
+        &self,
+        serials: &[&str],
+    ) -> Result<Option<LibraryOnboardRecord>> {
+        if serials.is_empty() {
+            return Ok(None);
+        }
+        let tr = self.db.create_trx()?;
+        for serial in serials {
+            if let Some(record) = pending_onboard_at(&tr, serial).await? {
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
     }
 
     /// Read `operation` and `changer_serial` onboarding/managed state in one
@@ -1190,6 +1287,14 @@ impl ManagedCatalog {
                         let Some(record) = pending_onboard_at(&tr, serial).await? else {
                             return Ok(false);
                         };
+                        if tr
+                            .get(&onboard_raft_registration_key(record.operation), false)
+                            .await?
+                            .as_deref()
+                            != Some(record.namespace.as_bytes().as_slice())
+                        {
+                            return Err(CatalogError::Incomplete);
+                        }
                         if drive_ownership::recall::inventory_changer_at(
                             &tr,
                             record.namespace,
@@ -1347,6 +1452,27 @@ impl ManagedCatalog {
         changer_serial: &str,
         reason: &str,
     ) -> Result<Option<LibraryOnboardRecord>> {
+        self.update_library_onboard_blocked_by_serial(changer_serial, reason, None)
+            .await
+    }
+
+    pub(crate) async fn mark_changer_onboard_blocked(
+        &self,
+        changer_serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        reason: &str,
+    ) -> Result<Option<LibraryOnboardRecord>> {
+        self.update_library_onboard_blocked_by_serial(changer_serial, reason, Some((route, claim)))
+            .await
+    }
+
+    async fn update_library_onboard_blocked_by_serial(
+        &self,
+        changer_serial: &str,
+        reason: &str,
+        changer: Option<(ActiveLibraryRoute, DeviceClaim)>,
+    ) -> Result<Option<LibraryOnboardRecord>> {
         control::validate_physical_serial(changer_serial)?;
         let reason = reason.to_owned();
         let ts = now_millis();
@@ -1368,6 +1494,25 @@ impl ManagedCatalog {
                                 return Ok(None);
                             };
                             let current = decode_onboard_record(&raw)?;
+                            if let Some((route, claim)) = changer {
+                                let ns = routing::require_expected_active_namespace(
+                                    &tr,
+                                    changer_serial,
+                                    Some(route),
+                                )
+                                .await?;
+                                if ns != current.namespace
+                                    || drive_ownership::recall::inventory_changer_at(
+                                        &tr,
+                                        ns,
+                                        changer_serial,
+                                    )
+                                    .await?
+                                        != Some(claim)
+                                {
+                                    return Ok(None);
+                                }
+                            }
                             match current.phase {
                                 LibraryOnboardPhase::Online => Ok(None),
                                 LibraryOnboardPhase::Blocked
@@ -1582,6 +1727,46 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER"]
+    async fn active_library_listing_preserves_every_route_across_pages() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let prefix = format!("PAGED-{}", Uuid::new_v4().simple());
+        let mut expected = Vec::new();
+        for i in (0..145).rev() {
+            let serial = format!("{prefix}-{i:03}");
+            let namespace = Uuid::new_v4();
+            let LibraryOnboardOutcome::Admitted { route, .. } = catalog
+                .admit_library_onboard(LibraryOnboardInput {
+                    operation: Uuid::new_v4(),
+                    namespace,
+                    changer_serial: serial.clone(),
+                    name: None,
+                    changer_target_port: None,
+                    requested_changer_target_port: None,
+                    drive_serials: vec![format!("DRV-{serial}")],
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("新带库必须成功登记");
+            };
+            expected.push((serial, route));
+        }
+        expected.reverse();
+        let listed: Vec<_> = catalog
+            .list_active_managed_libraries()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(library, _)| library.changer_serial.starts_with(&prefix))
+            .map(|(library, route)| (library.changer_serial, route))
+            .collect();
+        assert_eq!(listed, expected);
+    }
+
+    #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用合成设备证明"]
     async fn onboard_check_requires_all_64_current_proofs_before_deadline() {
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
@@ -1616,15 +1801,25 @@ mod tests {
             .begin_recall_changer(&serial, route, claim, &empty)
             .await
             .unwrap();
+        let issue = Uuid::new_v4();
+        for update in [
+            crate::managed_catalog::InitialRegistrationUpdate::Issue,
+            crate::managed_catalog::InitialRegistrationUpdate::Confirm,
+        ] {
+            catalog
+                .update_initial_registration(&serial, route, &serial, claim, issue, update)
+                .await
+                .unwrap();
+        }
         catalog
             .confirm_recall_changer(&serial, route, claim)
             .await
             .unwrap();
-        let inventory = serde_json::json!({
+        let mut inventory = serde_json::json!({
             "num_of_slots": 8, "num_of_ieslots": 1,
             "scsi_vendor_id": "SIM", "scsi_product_id": "SIM-CHANGER",
             "scsi_firmware_revision": "0001", "library_serial": serial,
-            "owner": 1, "round": 1, "observed_at": "2026-11-05T00:00:00Z",
+            "owner": 1, "round": 1, "observed_at": (chrono::Utc::now() - chrono::TimeDelta::seconds(91)).to_rfc3339(),
             "slot_layout": {"storage_start": 1001, "ie_start": 501},
             "volumes": [],
             "drives": drives.iter().enumerate().map(|(i, drive)| serde_json::json!({
@@ -1639,6 +1834,22 @@ mod tests {
             id: Uuid::new_v4(),
             changer: claim,
         };
+        assert!(matches!(
+            catalog
+                .start_onboard_check(&serial, check)
+                .await
+                .unwrap_err()
+                .domain(),
+            CatalogError::Incomplete
+        ));
+        catalog
+            .confirm_onboard_raft_registration(&crate::daemon::multilib::LibraryConfig {
+                changer_serial: serial.clone(),
+                changer_target_port: None,
+                drive_serials: drives.clone(),
+            })
+            .await
+            .unwrap();
         assert!(catalog.start_onboard_check(&serial, check).await.unwrap());
         let tr = catalog.db.create_trx().unwrap();
         for (i, drive) in drives.iter().enumerate() {
@@ -1677,6 +1888,68 @@ mod tests {
                 .await
                 .unwrap()
         );
+        assert!(
+            !catalog
+                .finish_onboard_check(&serial, check, deadline())
+                .await
+                .unwrap(),
+            "完备设备证明不能用超过 90 秒的库存发布首次上线"
+        );
+        assert_eq!(
+            catalog
+                .get_library_onboard(operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            LibraryOnboardPhase::Onboarding
+        );
+        assert!(
+            catalog
+                .changer_inventory_was_recorded(&serial, route, claim, &inventory)
+                .await
+                .unwrap()
+        );
+        let expired = inventory.clone();
+        inventory["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+        catalog
+            .record_changer_inventory(&serial, route, claim, &inventory)
+            .await
+            .unwrap();
+        assert!(
+            !catalog
+                .changer_inventory_was_recorded(&serial, route, claim, &expired)
+                .await
+                .unwrap()
+        );
+        let tr = catalog.db.create_trx().unwrap();
+        control::logical_libraries::note_mechanical_observation_stale(&tr, namespace, &serial);
+        tr.commit().await.unwrap();
+        assert!(
+            !catalog
+                .finish_onboard_check(&serial, check, deadline())
+                .await
+                .unwrap(),
+            "采集后的机械动作会使库存失效，即便仍在 90 秒内"
+        );
+        inventory["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+        catalog
+            .record_changer_inventory(&serial, route, claim, &inventory)
+            .await
+            .unwrap();
+        let check = OnboardCheck {
+            id: Uuid::new_v4(),
+            changer: claim,
+        };
+        assert!(catalog.start_onboard_check(&serial, check).await.unwrap());
+        for drive in &drives {
+            assert!(
+                catalog
+                    .publish_onboard_drive_proof(&serial, drive, claim, check)
+                    .await
+                    .unwrap()
+            );
+        }
         // Exercise the final deadline check even when every point read succeeds.
         let tr = catalog.db.create_trx().unwrap();
         assert!(
