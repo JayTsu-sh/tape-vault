@@ -146,3 +146,11 @@ it.each(['stale', 'incomplete', 'unavailable', 'unknown'])('确认归位时拒�
   await expect(prepareReturn(row, 'L1', signal)).rejects.toThrow('库存已过期');
   expect(moveBlock((await loadIeInventory(scope, signal)).rows[0])).toContain('库存已过期');
 });
+
+it('归位确认时检测最新槽位已经换带', async () => {
+  const { library } = setup();
+  const [row] = (await loadIeInventory(scope, signal)).rows;
+  const slot = library.inventory.volumes[0];
+  slot.barcode = 'CHANGEDL8';
+  await expect(prepareReturn(row, 'L1', signal)).rejects.toThrow('磁带已变化');
+});

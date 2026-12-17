@@ -382,3 +382,38 @@ it('后续操作成功时仍拦截仅在内存保存的未知移动', async () =
     global.fetch = originalFetch;
   }
 });
+
+it('另一个跟踪器会恢复已受理的移动并拦截同一磁带的新操作', async () => {
+  const originalFetch = global.fetch;
+  const storage = createMemoryStorage();
+  const request = {
+    operation: OP, librarySerial: 'LIB01', namespace: NS, epoch: 2,
+    kind: 'media-move', summary: '移动', method: 'POST' as const, path: '/move',
+    body: buildManagementRequest({
+      library: 'LIB01', namespace: NS, epoch: 2, operation: OP,
+      change: { kind: 'media-move', barcode: 'T1', destination: 'ieslot' },
+    }),
+  };
+  const task = { ...makeTask('running'), request: request.body };
+  const fetchMock = jest.fn(async () => jsonResponse(202, task));
+  global.fetch = fetchMock as unknown as typeof fetch;
+  let first: ReturnType<typeof useTaskTracker> | undefined;
+  let second: ReturnType<typeof useTaskTracker> | undefined;
+  function First() { first = useTaskTracker(); return null; }
+  function Second() { second = useTaskTracker(); return null; }
+  const view = render(<TaskTrackerProvider storage={storage}><First /></TaskTrackerProvider>);
+  try {
+    await act(async () => { await first!.submitManagedMutation(request); });
+    const other = render(<TaskTrackerProvider storage={storage}><Second /></TaskTrackerProvider>);
+    try {
+      expect(second!.activeTasks.map((entry) => entry.operation)).toEqual([OP]);
+      await expect(second!.submitManagedMutation({
+        ...request, operation: 'second', body: { ...request.body, operation: 'second' },
+      })).rejects.toThrow('未结束');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally { other.unmount(); }
+  } finally {
+    view.unmount();
+    global.fetch = originalFetch;
+  }
+});

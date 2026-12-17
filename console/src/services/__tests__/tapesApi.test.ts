@@ -507,6 +507,29 @@ describe('tapesApi', () => {
       expect(fetchMock.mock.calls).toHaveLength(3);
     });
 
+    it('逐行核对磁带身份，拒绝与跨库响应外层范围矛盾的页面', async () => {
+      global.fetch = jest.fn(async () => jsonResponse(200, {
+        library_serial: 'LIB-A', namespace: NS, next: 'next',
+        items: [{ barcode: 'T1', library_serial: 'LIB-B', namespace: 'other' }],
+      })) as unknown as typeof fetch;
+      const result = await listTapesAcrossLibraries([{ library_serial: 'LIB-A', namespace: NS }]);
+      expect(result.items).toEqual([]);
+      expect(result.nextByLibrary).toEqual({});
+      expect(result.failedLibraries.map((entry) => entry.library_serial)).toEqual(['LIB-A']);
+    });
+
+    it.each([undefined, LL_ID])('池列表在范围 %s 继续读取第二页', async (scope) => {
+      const request = jest.fn()
+        .mockResolvedValueOnce(jsonResponse(200, { library_serial: SERIAL, namespace: NS,
+          items: [{ id: 'first', name: 'first' }], next: 'next' }))
+        .mockResolvedValueOnce(jsonResponse(200, { library_serial: SERIAL, namespace: NS,
+          items: [{ id: 'last', name: 'last' }], next: null }));
+      global.fetch = request as unknown as typeof fetch;
+      const result = await listFilterPools(SERIAL, NS, scope);
+      expect(result.items.map((pool) => pool.id)).toEqual(['first', 'last']);
+      expect(request.mock.calls[1][0]).toContain('after=next');
+    });
+
     it('aggregates tapes across libraries and reports partial failure without dropping loaded libraries (AC12)', async () => {
       const fetchMock = jest
         .fn()

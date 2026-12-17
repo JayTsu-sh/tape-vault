@@ -748,7 +748,9 @@ const TasksPage: React.FC = () => {
       dataIndex: 'status',
       key: 'status',
       width: 120,
-      render: () => <StatusPill tone="warning">结果待确认</StatusPill>,
+      render: (_, intent) => <StatusPill tone="warning">
+        {intent.status === 'accepted' ? '已受理' : intent.status === 'in_flight' ? '提交待核对' : '结果待确认'}
+      </StatusPill>,
     },
     {
       title: '提交时间',
@@ -772,12 +774,12 @@ const TasksPage: React.FC = () => {
               size="small"
               type="primary"
               loading={busy}
-              disabled={isReadOnly}
+              disabled={isReadOnly || intent.status === 'accepted'}
               onClick={() => void handleRetryIntent(intent)}
             >
               按原操作重试
             </Button>
-            {intent.serverNotFound ? (
+            {intent.status === 'result_unknown' && intent.serverNotFound ? (
               <Popconfirm
                 title="确认移除该待确认记录？"
                 description="服务端已确认未受理该操作，移除后本地不再保留。"

@@ -176,10 +176,11 @@ export const LogicalLibraryFormDrawer: React.FC<LogicalLibraryFormDrawerProps> =
   const latest = effectiveSerial === targetSerial && editNamespace === effectiveNamespace
     ? listData?.items.find((item) => item.id === editingRecord?.id)
     : undefined;
-  const unavailableDrives = mode === 'create' && refreshed
-    ? selectedDrives.filter((drive) => !refreshed.unallocated_resources?.drives.includes(drive)) : [];
-  const unavailableSlots = mode === 'create' && refreshed
-    ? selectedStorageSlots.filter((slot) => !refreshed.unallocated_resources?.storage_slots.includes(slot)) : [];
+  const owned = mode === 'edit' ? (latest ?? editingRecord)?.resources : undefined;
+  const unavailableDrives = refreshed ? selectedDrives.filter((drive) =>
+    !owned?.drives.includes(drive) && !refreshed.unallocated_resources?.drives.includes(drive)) : [];
+  const unavailableSlots = refreshed ? selectedStorageSlots.filter((slot) =>
+    !owned?.storage_slots.includes(slot) && !refreshed.unallocated_resources?.storage_slots.includes(slot)) : [];
   const needsReview = mode === 'edit' && (!latest || latest.revision !== editingRecord?.revision);
   const nameConflict = editingRecord && latest && name !== editingRecord.name &&
     latest.name !== editingRecord.name && name !== latest.name;

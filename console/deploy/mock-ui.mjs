@@ -248,7 +248,7 @@ export function createPreview({
       }
     }
   }
-  return async (req, res, url) => {
+  const handler = async (req, res, url) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Tape-Vault-Mode', 'mock');
     const path = url.pathname;
@@ -303,4 +303,27 @@ export function createPreview({
     }
     return respond(404, { error: 'mock_route_missing', detail: '模拟环境未提供此接口' });
   };
+  handler.checkAssignment = (lib, tape, pool) => {
+    const group = resources.groups.find((item) => item.serial === lib.library_serial &&
+      item.namespace === lib.namespace && item.tapes.some((member) => member.barcode === tape.barcode));
+    if (group && !resources.pools.some((item) => item.bound && item.groups.includes(group.name))) {
+      throw Error('磁带已加入介质组，请先移除该成员');
+    }
+    if (resources.pools.some((item) => item.name === pool.name && !item.bound) ||
+        resources.groups.some((item) => item.name === pool.name + ' 介质组' &&
+          !resources.pools.some((plan) => plan.bound && plan.groups.includes(item.name)))) {
+      throw Error('同名存储池或介质组已存在');
+    }
+  };
+  handler.refreshAssignments = () => {
+    const generated = new Set(resources.pools.filter((pool) => pool.bound).flatMap((pool) => pool.groups));
+    resources = {
+      pools: resources.pools.filter((pool) => !pool.bound),
+      groups: resources.groups.filter((group) => !generated.has(group.name)),
+    };
+    includeAssignedPools();
+    apply();
+    revision = randomUUID();
+  };
+  return handler;
 }

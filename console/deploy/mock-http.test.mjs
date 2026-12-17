@@ -6,7 +6,7 @@ import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 test(
   "逻辑库操作原样重放，归位后继续原共享 I/E 等待任务",
-  { timeout: 10000 },
+  { timeout: 18000 },
   async () => {
     const script = fileURLToPath(new URL("./mock-ltfsd.mjs", import.meta.url));
     const child = spawn(process.execPath, [script], {
@@ -102,16 +102,82 @@ test(
       };
       const queued = await move("A00015L8", "ieslot");
       assert.equal(queued[1].waiting_shared_ie, true, JSON.stringify(queued));
+      assert.deepEqual(
+        (await call(path + "/changes/" + remove.operation))[1],
+        deleted[1],
+      );
+      assert.equal(deleted[1].logical_library.name, "改名");
+      const waitTask = async (id) => {
+        const deadline = Date.now() + 5500;
+        let result;
+        do {
+          result = (await call("/tasks/3/" + id))[1];
+          if (["succeeded", "failed", "cancelled"].includes(result.status))
+            return result;
+          await new Promise((resolve) => setTimeout(resolve, 80));
+        } while (Date.now() < deadline);
+        assert.fail(JSON.stringify(result));
+      };
       const returned = await move("AA001L8", "homeslot");
       assert.equal(returned[0], 202, JSON.stringify(returned));
-      const deadline = Date.now() + 6000;
-      let status;
-      do {
-        await new Promise((resolve) => setTimeout(resolve, 100));
-        status = (await call("/tasks/3/" + queued[1].operation))[1];
-      } while (status.status === "running" && Date.now() < deadline);
+      assert.equal((await waitTask(returned[1].operation)).status, "succeeded");
+      const firstWaiting = (
+        await call("/tasks/3/cccccccc-cccc-4ccc-8ccc-000000000001")
+      )[1];
+      assert.equal(
+        firstWaiting.status,
+        "succeeded",
+        JSON.stringify(firstWaiting),
+      );
+      assert.equal(
+        (await call("/tasks/3/" + queued[1].operation))[1].waiting_shared_ie,
+        true,
+      );
+      const secondReturn = await move("AA002L8", "homeslot");
+      assert.equal(secondReturn[0], 202, JSON.stringify(secondReturn));
+      const status = await waitTask(queued[1].operation);
       assert.equal(status.status, "succeeded", JSON.stringify(status));
       assert.equal(status.waiting_shared_ie, false);
+      const base = new URL(url).origin;
+      const getResources = async () =>
+        (await fetch(base + "/api/mock/resources")).json();
+      const original = await getResources();
+      const aa005 = (await call("/tapes/AA005L8"))[1].tape;
+      const unassign = await call(
+        "/pools/" + aa005.pool_id + "/tapes/AA005L8/unassign",
+        "POST",
+        {
+          version: 1,
+          library: "LIB-A",
+          namespace: ns,
+          epoch: 3,
+          operation: randomUUID(),
+          change: {
+            kind: "media-unassign",
+            barcode: aa005.barcode,
+            pool: aa005.pool_id,
+          },
+        },
+      );
+      assert.equal((await waitTask(unassign[1].operation)).status, "succeeded");
+      const current = await getResources();
+      assert.notEqual(current.revision, original.revision);
+      assert.ok(
+        current.resources.groups.every(
+          (group) =>
+            !group.tapes.some((tape) => tape.barcode === aa005.barcode),
+        ),
+      );
+      current.resources.pools.push({
+        name: "独立新池",
+        groups: ["增量备份 B"],
+      });
+      const saved = await fetch(base + "/api/mock/resources", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(current),
+      });
+      assert.equal(saved.status, 200, await saved.text());
     } finally {
       child.kill();
     }

@@ -212,6 +212,13 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
       return;
     }
     const effectiveTargetPool = isPooled && poolId ? poolId : targetPool.trim();
+    const scope = tapeLogicalLibId ?? logicalLibrary;
+    if (!isPooled && !pools.some((pool) => pool.id === effectiveTargetPool &&
+        (pool.logical_library_id ?? undefined) === scope)) {
+      setAssignConfirmOpen(false);
+      setValidationError('目标磁带池与当前逻辑带库范围不符，请刷新后重选');
+      return;
+    }
     const spec = buildAssignTapeMutation({
       serial: librarySerial,
       namespace,
@@ -266,6 +273,12 @@ export const TapeActionDrawers: React.FC<TapeActionDrawersProps> = ({
       return;
     }
     setValidationError(null);
+    const scope = tapeLogicalLibId ?? logicalLibrary;
+    if (!poolId && !pools.some((pool) => pool.id === effectivePool &&
+        (pool.logical_library_id ?? undefined) === scope)) {
+      setValidationError('目标磁带池与当前逻辑带库范围不符，请刷新后重选');
+      return;
+    }
     const spec = buildImportTapeMutation({
       serial: librarySerial,
       namespace,

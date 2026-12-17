@@ -26,36 +26,52 @@ import {
   listTasks,
   TASK_STATUS_LABELS,
 } from '@/services/tasksApi';
+import { isUnknownOutcomeError } from '@/services/pendingIntents';
+import { previewPrefix } from '@/services/mockMode';
 import { ApiError, formatUserFacingError } from '@/services/http';
 import type { LibrarySummary } from '@/services/types';
 
 import { availableLibraries, changeMembership } from '@/services/libraryMembershipApi';
 
-function useMembershipChange() {
-  const [operation] = useState(generateOperationUuid);
+type MembershipRequest = { operation: string; library: LibrarySummary; managed: boolean };
+
+function useMembershipChange(scope: string) {
+  const key = previewPrefix + 'tape-vault.membership.' + scope;
+  const [original, setOriginal] = useState<MembershipRequest | null>(() => {
+    try { return JSON.parse(localStorage.getItem(key) ?? 'null'); } catch { return null; }
+  });
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState('');
-  const [uncertain, setUncertain] = useState(false);
   async function submit(library: LibrarySummary, managed: boolean, done: () => void) {
     if (busy) return;
+    const request = original ?? { operation: generateOperationUuid(), library: JSON.parse(JSON.stringify(library)) as LibrarySummary, managed };
+    const save = (value: MembershipRequest | null) => {
+      setOriginal(value);
+      try {
+        if (value) localStorage.setItem(key, JSON.stringify(value));
+        else localStorage.removeItem(key);
+      } catch {
+        // The open drawer retains the exact request if browser storage is unavailable.
+      }
+    };
+    save(request);
     setBusy(true);
     setFailure('');
     try {
-      await changeMembership(library, managed, operation);
+      await changeMembership(request.library, request.managed, request.operation);
+      save(null);
       done();
     } catch (error) {
-      const unknown = !(error instanceof ApiError) || error.isNetworkError || error.status >= 500;
-      setUncertain(unknown);
-      setFailure(
-        unknown
-          ? '操作结果尚未确认，可用原请求重试或刷新列表核对。操作 ID ' + operation
-          : formatUserFacingError(error),
-      );
+      const unknown = !!original || !(error instanceof ApiError) || isUnknownOutcomeError(error);
+      if (!unknown) save(null);
+      setFailure(unknown
+        ? '操作结果尚未确认，请查询带库列表或按原请求重试。操作 ID ' + request.operation
+        : formatUserFacingError(error));
     } finally {
       setBusy(false);
     }
   }
-  return { busy, failure, uncertain, submit };
+  return { busy, failure, original, uncertain: !!original, submit };
 }
 
 export function formatVendorModel(
@@ -96,11 +112,11 @@ interface AddProps {
 }
 
 export function AddLibraryDrawer({ managed, readOnly, ready, onClose, onAdd }: AddProps) {
-  const [step, setStep] = useState(0);
+  const mutation = useMembershipChange('add');
+  const [step, setStep] = useState(mutation.original ? 2 : 0);
   const [search, setSearch] = useState('');
-  const [selected, setSelected] = useState<LibrarySummary>();
-  const [alias, setAlias] = useState('');
-  const mutation = useMembershipChange();
+  const [selected, setSelected] = useState<LibrarySummary | undefined>(mutation.original?.library);
+  const [alias, setAlias] = useState(mutation.original?.library.name ?? '');
   const [available, setAvailable] = useState<LibrarySummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -131,7 +147,7 @@ export function AddLibraryDrawer({ managed, readOnly, ready, onClose, onAdd }: A
   );
   const duplicate = !!selected && managedSerials.has(selected.library_serial);
   const name = alias.trim() || selected?.library_serial;
-  const canAdvance = ready && !!selected && !duplicate;
+  const canAdvance = !!mutation.original || (ready && !!selected && !duplicate);
   const choose = (lib: LibrarySummary) => {
     if (managedSerials.has(lib.library_serial) || selected === lib) return;
     setSelected(lib);
@@ -365,10 +381,10 @@ export function LibraryReviewDrawer({
   onClose,
   onRemove,
 }: ReviewProps) {
-  const mutation = useMembershipChange();
+  const mutation = useMembershipChange('remove.' + library.library_serial);
   const pending = library.registration_pending;
   const serial = library.library_serial;
-  const [typed, setTyped] = useState('');
+  const [typed, setTyped] = useState(mutation.original ? serial : '');
   const [retry, setRetry] = useState(0);
   const [error, setError] = useState('');
   const [review, setReview] = useState<Review>();
@@ -425,7 +441,7 @@ export function LibraryReviewDrawer({
       review.moreTasks
     );
   const canRemove =
-    (pending || (!!review && !error && !blocked)) &&
+    (mutation.uncertain || pending || (!!review && !error && !blocked)) &&
     !!library.membership_revision &&
     !readOnly &&
     typed.trim() === serial;

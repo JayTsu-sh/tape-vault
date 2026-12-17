@@ -107,6 +107,7 @@ const TapesPage: React.FC = () => {
   const [unit, setUnit] = useState<CapacityUnit>('decimal');
 
   // Filter dropdown options (scoped to selected physical library)
+  const [poolScopeReady, setPoolScopeReady] = useState<string | null>(null);
   const [pools, setPools] = useState<TapePoolSummary[]>([]);
   const [logicalLibraries, setLogicalLibraries] = useState<TapeLogicalLibrarySummary[]>([]);
 
@@ -221,6 +222,7 @@ const TapesPage: React.FC = () => {
             setPools([]);
             return;
           }
+          setPoolScopeReady(JSON.stringify([selectedLibrarySerial, namespace, selectedLogicalLibrary]));
           setPools((res.items ?? []).filter((pool) =>
             !pool.logical_library_id || !selectedLogicalLibrary || pool.logical_library_id === selectedLogicalLibrary,
           ).map((pool) => ({
@@ -458,6 +460,12 @@ const TapesPage: React.FC = () => {
         return;
       }
 
+      const needsPool = action === 'assign' || action === 'import';
+      if (needsPool && !isAllLibraries && targetSerial === selectedLibrarySerial &&
+          poolScopeReady !== JSON.stringify([targetSerial, targetNamespace, selectedLogicalLibrary])) {
+        setActionError('当前范围的磁带池尚未核对，请稍后重试');
+        return;
+      }
       let targetPools = pools;
       if (
         (action === 'assign' || action === 'import') &&
@@ -488,6 +496,8 @@ const TapesPage: React.FC = () => {
       epoch,
       contextsByLibrary,
       getContextForLibrary,
+      poolScopeReady,
+      selectedLogicalLibrary,
       pools,
       isAllLibraries,
     ],
@@ -810,15 +820,19 @@ const TapesPage: React.FC = () => {
             );
           }
 
+          const poolOptionsUnavailable = !isAllLibraries &&
+            poolScopeReady !== JSON.stringify([selectedLibrarySerial, namespace, selectedLogicalLibrary]);
           const moreItems: MenuProps['items'] = isPooled
             ? [
                 {
                   key: 'import',
+                  disabled: poolOptionsUnavailable,
                   label: '导入已有数据',
                   onClick: () => void handleTriggerAction('import', record),
                 },
                 {
                   key: 'assign',
+                  disabled: poolOptionsUnavailable,
                   label: '初始化并分配',
                   onClick: () => void handleTriggerAction('assign', record),
                 },
@@ -874,14 +888,14 @@ const TapesPage: React.FC = () => {
                   <Button
                     size="small"
                     type="primary"
-                    disabled={isReadOnly}
+                    disabled={isReadOnly || poolOptionsUnavailable}
                     onClick={() => void handleTriggerAction('assign', record)}
                   >
                     初始化并分配
                   </Button>
                   <Button
                     size="small"
-                    disabled={isReadOnly}
+                    disabled={isReadOnly || poolOptionsUnavailable}
                     onClick={() => void handleTriggerAction('import', record)}
                   >
                     导入已有数据
@@ -918,6 +932,9 @@ const TapesPage: React.FC = () => {
     [
       unit,
       isReadOnly,
+      isAllLibraries,
+      poolScopeReady,
+      namespace,
       selectedLibrarySerial,
       selectedLogicalLibrary,
       allowedPoolIdsForActiveLL,
@@ -950,6 +967,9 @@ const TapesPage: React.FC = () => {
   const handleLogicalLibraryChange = (val: string) => {
     if (val === selectedLogicalLibrary) return;
     clearTapeScope();
+    poolSeqRef.current++;
+    setPools([]);
+    setPoolScopeReady(null);
     setSelectedLogicalLibrary(val);
     setSelectedPool('');
     setCursorStack([undefined]);

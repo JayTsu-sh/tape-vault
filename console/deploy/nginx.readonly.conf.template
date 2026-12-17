@@ -15,6 +15,7 @@ map $uri $catalog_query {
     ~^/api/libraries/[^/]+/admin/(context|library|policy|nodes|drives|tapes|pools|logical-libraries|tasks)$ 1;
     ~^/api/libraries/[^/]+/admin/(nodes|drives|tapes|pools|pool-create|logical-libraries|library/handoffs|logical-libraries/activation)/[^/]+$ 1;
     ~^/api/libraries/[^/]+/admin/pools/[^/]+/tapes(/[^/]+)?$ 1;
+    ~^/api/libraries/[^/]+/admin/logical-libraries/[a-fA-F0-9-]+/changes/[a-fA-F0-9-]+$ 1;
     ~^/api/libraries/[^/]+/admin/tasks/[0-9]+/[a-fA-F0-9-]+$ 1;
 }
 

@@ -147,6 +147,13 @@ export function logicalLibraryActivationPath(serial: string, operation: string):
   return `${logicalLibrariesBasePath(serial)}/activation/${encodeURIComponent(operation)}`;
 }
 
+type LogicalInventoryStatus = Pick<LogicalLibraryListResponse, 'inventory_state' | 'inventory'>;
+
+export function hasCurrentLogicalInventory(data?: LogicalInventoryStatus | null): boolean {
+  const states = [data?.inventory_state, data?.inventory?.status].filter((state) => state != null);
+  return states.length > 0 && states.every((state) => state === 'current');
+}
+
 export function resolveInventoryState(
   listData?: Pick<
     LogicalLibraryListResponse,
@@ -157,8 +164,10 @@ export function resolveInventoryState(
     'inventory_state' | 'inventory_collected_at' | 'inventory_observation' | 'inventory'
   > | null,
 ): InventoryState {
-  if (listData?.inventory_state) {
-    return listData.inventory_state;
+  if (listData?.inventory_state != null || listData?.inventory?.status != null) {
+    if (hasCurrentLogicalInventory(listData))
+      return librarySummary?.inventory_state === 'stale' ? 'stale' : 'current';
+    return [listData.inventory_state, listData.inventory?.status].includes('stale') ? 'stale' : 'uncollected';
   }
   if (librarySummary?.inventory_state) {
     return librarySummary.inventory_state;

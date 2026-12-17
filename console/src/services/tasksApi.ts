@@ -292,6 +292,9 @@ export async function getTask(
       silent: options?.silent,
     },
   );
+  if (!sameTaskIdentity(res.data, { library_serial: serial, namespace, epoch, operation })) {
+    throw Error('任务回执与原查询身份不符');
+  }
   return res.data;
 }
 

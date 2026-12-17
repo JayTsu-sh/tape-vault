@@ -660,6 +660,20 @@ const state = {
   },
 };
 
+// Capture the same tape identity used to admit a normal waiting task.
+for (const lib of Object.values(state.libraries)) {
+  for (const task of lib.tasks.filter((item) => item.waiting_shared_ie)) {
+    const change = task.request.change;
+    const tape = lib.tapes.find((item) => item.barcode === change.barcode);
+    if (tape) Object.assign(change, {
+      source: tape.address,
+      pool: tape.pool_id ?? tape.assignment?.pool ?? null,
+      volume: tape.assignment?.volume ?? null,
+      revision: tape.assignment?.revision ?? null,
+    });
+  }
+}
+
 const initialRevision = '00000000-0000-0000-0000-000000000000';
 const available = new Map();
 const membershipReceipts = new Map();
@@ -1047,7 +1061,10 @@ function handleAdmitTask(lib, envelope, res) {
     if (kind === 'media-assign' && change.barcode && change.pool) {
       const tape = lib.tapes.find((t) => t.barcode === change.barcode);
       const pool = lib.pools.find((p) => p.id === change.pool);
-      if (tape) {
+      if (!tape || !pool) throw Error('磁带或目标池不存在');
+      if (tape.pool_id && tape.pool_id !== pool.id) throw Error('磁带已分配给其他存储池');
+      preview?.checkAssignment(lib, tape, pool);
+      {
         tape.pool_id = change.pool;
         tape.pool_name = pool ? pool.name : change.pool;
         tape.logical_library_id = pool?.logical_library_id ?? tape.logical_library_id ?? null;
@@ -1065,6 +1082,7 @@ function handleAdmitTask(lib, envelope, res) {
         tape.status = 'online';
         tape.online = true;
       }
+      preview?.refreshAssignments();
       return { barcode: change.barcode, pool: change.pool };
     }
     if (kind === 'media-unassign' && change.barcode) {
@@ -1075,6 +1093,7 @@ function handleAdmitTask(lib, envelope, res) {
         tape.assignment = null;
         tape.status = 'unassigned';
       }
+      preview?.refreshAssignments();
       return { barcode: change.barcode, unassigned: true };
     }
     if (kind === 'media-online' && change.barcode) {
@@ -1446,7 +1465,7 @@ const server = http.createServer(async (req, res) => {
         lib.logicalLibraries.splice(idx, 1);
         // Removing the last logical library does not disable partitioning.
         const op = body.operation || crypto.randomUUID();
-        const receipt = { operation: op, library_serial: serial, namespace: lib.namespace, id: ll.id, status: 'succeeded', deleted: true };
+        const receipt = { operation: op, library_serial: serial, namespace: lib.namespace, id: ll.id, status: 'succeeded', deleted: true, logical_library: { ...structuredClone(ll), revision: ll.revision + 1 } };
         lib.logicalChanges[op] = receipt;
         lib.logicalRequests[op] = { method, fingerprint, receipt };
         return sendJson(res, 200, receipt);

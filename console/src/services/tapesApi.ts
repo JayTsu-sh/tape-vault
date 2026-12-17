@@ -353,7 +353,13 @@ export async function listTapesAcrossLibraries(
       loadedLibraries.push(serial);
       const page = result.value.res;
       if (page.library_serial !== serial || page.namespace !== target.namespace ||
-          (page.next && page.next === options?.after?.[scope])) {
+          !Array.isArray(page.items) || page.items.some((item) =>
+            !item?.barcode || [item.library_serial, item.library, item.assignment?.library]
+              .some((value) => value != null && value !== serial) ||
+            [item.namespace, item.assignment?.namespace].some((value) => value != null && value !== target.namespace) ||
+            (item.assignment?.barcode != null && item.assignment.barcode !== item.barcode) ||
+            new Set([item.pool_id, item.pool?.id, item.assignment?.pool].filter((id) => id != null)).size > 1,
+          ) || (page.next && page.next === options?.after?.[scope])) {
         loadedLibraries.pop();
         failedLibraries.push({ library_serial: serial, error: Error('磁带分页范围或游标无效') });
         return;
@@ -493,20 +499,9 @@ export async function listFilterPools(
   logicalLibrary?: string,
   signal?: AbortSignal,
 ): Promise<FilterPoolsResponse> {
-  if (logicalLibrary) {
-    const result = await listPoolScopes(serial, namespace, [logicalLibrary], signal);
-    if (result.truncated) throw Error('逻辑带库的存储池未读取完整');
-    return { library_serial: serial, namespace, logical_library: logicalLibrary, items: result.items, next: null };
-  }
-  const res = await apiRequest<FilterPoolsResponse>(
-    `/libraries/${encodeURIComponent(serial)}/admin/pools?limit=100`,
-    {
-      namespace,
-      logicalLibrary,
-      signal,
-    },
-  );
-  return res.data;
+  const result = await listPoolScopes(serial, namespace, [logicalLibrary], signal);
+  if (result.truncated) throw Error('存储池未读取完整');
+  return { library_serial: serial, namespace, logical_library: logicalLibrary, items: result.items, next: null };
 }
 
 export async function listFilterLogicalLibraries(

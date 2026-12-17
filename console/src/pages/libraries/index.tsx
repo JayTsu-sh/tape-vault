@@ -681,7 +681,7 @@ const LibrariesPage: React.FC = () => {
       if (seq !== lookupSeq.current) return;
       const current = handoffByLibrary[statusTarget.library_serial];
       const isCurrent = current?.operation === op && current.namespace === namespace;
-      const pending = isCurrent && pendingIntents.find((intent) =>
+      const pending = pendingIntents.find((intent) =>
         intent.librarySerial === statusTarget.library_serial && intent.namespace === namespace &&
         intent.operation === op && intent.kind.startsWith('library-handoff-'),
       );
@@ -726,10 +726,15 @@ const LibrariesPage: React.FC = () => {
     [detailSerial, navigateWithScope],
   );
 
-  const openTopology = (record: LibrarySummary) =>
+  const openTopology = (record: LibrarySummary) => {
+    if (record.registration_pending) {
+      setReview({ library: record, details: true });
+      return;
+    }
     navigateWithScope('/libraries/' + encodeURIComponent(record.library_serial) + '/manage', {
       librarySerial: record.library_serial, logicalLibraryId: undefined, poolId: undefined,
     });
+  };
 
   const renderCountCell = (record: LibrarySummary, count: number | undefined | null) => {
     const invState = resolveInventoryState(record);

@@ -7,7 +7,7 @@ import {
   resolveInventoryCollectedAt,
   resolveInventoryState,
 } from '@/services/librariesApi';
-import { listLogicalLibraries } from '@/services/logicalLibrariesApi';
+import { hasCurrentLogicalInventory, listLogicalLibraries } from '@/services/logicalLibrariesApi';
 import type { LogicalLibraryRecord } from '@/services/logicalLibrariesApi';
 import { getPool, listLibraryPools } from '@/services/poolsApi';
 import {
@@ -130,11 +130,6 @@ async function enrich(
   }
 }
 
-function hasCurrentLogicalInventory(result: Awaited<ReturnType<typeof listLogicalLibraries>>) {
-  const states = [result.inventory_state, result.inventory?.status].filter((state) => state != null);
-  return states.length > 0 && states.every((state) => state === 'current');
-}
-
 export async function loadIeInventory(lib: LibrarySummary, signal: AbortSignal): Promise<IeInventory> {
   const serial = lib.library_serial;
   let ns = lib.namespace;
@@ -238,6 +233,10 @@ export async function prepareReturn(row: IeRow, target: string | undefined, sign
       resolveInventoryState(physical.library) !== 'current' ||
       !extractSharedIeSlots(physical.library)) {
     throw Error('带库库存不可用，请重新盘点');
+  }
+  const slot = extractSharedIeSlots(physical.library)?.find((entry) => entry.address === row.address);
+  if (slot?.status !== 'data' || slot.barcode !== barcode) {
+    throw Error('运维槽位中的磁带已变化，请刷新后重新确认');
   }
   if (!hasCurrentLogicalInventory(logical)) {
     throw Error('库存已过期，请先重新盘点');

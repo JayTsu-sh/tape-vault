@@ -103,7 +103,9 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
   onNavigateToTasks,
 }) => {
   const [api, contextHolder] = notification.useNotification();
-  const [trackedTasks, setTrackedTasks] = useState<ManagementTask[]>([]);
+  const [trackedTasks, setTrackedTasks] = useState<ManagementTask[]>(() =>
+    loadPendingIntents(storage).flatMap((intent) => intent.status === 'accepted' && isManagementTask(intent.task) ? [intent.task] : []),
+  );
   const [pendingIntents, setPendingIntents] = useState<PendingIntent[]>(() =>
     loadPendingIntents(storage),
   );
@@ -128,6 +130,14 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
     const saved = new Map(loadPendingIntents(storage).map((item) => [item.operation, item]));
     memoryPending.current.forEach((item, operation) => saved.set(operation, item));
     setPendingIntents([...saved.values()]);
+    const restored = [...saved.values()].flatMap((intent) =>
+      intent.status === 'accepted' && isManagementTask(intent.task) &&
+      !trackedTasksRef.current.some((task) => sameTaskIdentity(intent.task, task)) ? [intent.task] : [],
+    );
+    if (restored.length) {
+      trackedTasksRef.current = [...trackedTasksRef.current, ...restored];
+      setTrackedTasks(trackedTasksRef.current);
+    }
   }, [storage]);
 
   useEffect(() => {
@@ -282,6 +292,10 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
         if (result.outcome === 'confirmed' || !result.persistenceError) memoryPending.current.delete(params.operation);
         syncPendingFromStorage();
         if (result.outcome === 'confirmed') {
+          if (result.retainedIntent && !loadPendingIntents(storage).some((item) =>
+            item.operation === params.operation && item.status === 'accepted')) {
+            mergeInMemoryPendingIntent(result.retainedIntent);
+          }
           if (isManagementTask(result.data)) {
             trackTask(result.data, { summary: params.summary });
           }
@@ -319,6 +333,10 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
         if (result.outcome === 'confirmed' || !result.persistenceError) memoryPending.current.delete(intent.operation);
         syncPendingFromStorage();
         if (result.outcome === 'confirmed' && isManagementTask(result.data)) {
+          if (result.retainedIntent && !loadPendingIntents(storage).some((item) =>
+            item.operation === intent.operation && item.status === 'accepted')) {
+            mergeInMemoryPendingIntent(result.retainedIntent);
+          }
           trackTask(result.data, { summary: intent.summary });
         } else if (result.outcome === 'unknown' && result.persistenceError) {
           mergeInMemoryPendingIntent(result.intent);

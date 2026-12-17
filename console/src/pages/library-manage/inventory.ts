@@ -10,7 +10,7 @@ import { listLogicalLibraries } from '@/services/logicalLibrariesApi';
 import type { LogicalLibraryRecord } from '@/services/logicalLibrariesApi';
 import type { LibrarySummary } from '@/services/types';
 import { formatUserFacingError, isReadOnlyConsole } from '@/services/http';
-import { resolveTapeLocationKind, resolveTapeLocationAddress } from '@/services/tapesApi';
+import { resolveTapeLocationKind, resolveTapeLocationAddress, resolveTapeVolumeUuid } from '@/services/tapesApi';
 import { loadInventory, mediaType, unavailableReason } from '../pools/PoolTapePicker';
 
 export type Cell = {
@@ -238,7 +238,7 @@ export async function candidates(snapshot: Snapshot, id: string, ns: string, sig
       reason,
       media: mediaType(t),
       bytes: t.capacity_unit === 'bytes' && typeof t.usable === 'number' ? t.usable : undefined,
-      volume: t.volume_uuid,
+      volume: resolveTapeVolumeUuid(t),
     };
   });
 }

@@ -6,7 +6,7 @@ import type { ManagementTask } from './tasksApi';
 
 export const PENDING_INTENTS_STORAGE_KEY = previewPrefix + 'tape-vault.pending-intents.v1';
 
-export type PendingIntentStatus = 'in_flight' | 'result_unknown';
+export type PendingIntentStatus = 'in_flight' | 'result_unknown' | 'accepted';
 
 export type StatefulHttpMethod = 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
@@ -25,6 +25,7 @@ export interface PendingIntent {
   statusPath?: string;
   createdAt: string;
   status: PendingIntentStatus;
+  task?: ManagementTask;
   lastError?: string;
   /** True only for a task-specific not-found response in the original scope. */
   serverNotFound?: boolean;
@@ -50,6 +51,7 @@ export type StatefulActionOutcome<T = unknown> =
       outcome: 'confirmed';
       status: number;
       data: T;
+      retainedIntent?: PendingIntent;
     }
   | {
       outcome: 'unknown';
@@ -191,6 +193,10 @@ export function removePendingIntent(operation: string, storage?: Storage): Pendi
 }
 
 export function dismissPendingIntent(operation: string, storage?: Storage): PendingIntent[] {
+  const current = loadPendingIntents(storage);
+  if (!current.some((item) => item.operation === operation && item.status === 'result_unknown' && item.serverNotFound)) {
+    return current;
+  }
   return removePendingIntent(operation, storage);
 }
 
@@ -200,10 +206,12 @@ function receipt(intent: PendingIntent, value: unknown): Record<string, unknown>
   const scoped = row && row.library_serial === intent.librarySerial && row.namespace === intent.namespace;
   let valid = false;
   if (scoped && row) {
-    if (intent.kind.startsWith('library-handoff-')) {
-      valid = row.operation === intent.operation &&
-        ['releasing', 'released', 'loading', 'online', 'blocked', 'failed'].includes(String(row.phase)) &&
-        (intent.kind !== 'library-handoff-acquire' || row.release === body.release);
+    if (intent.kind === 'library-handoff-release') {
+      valid = row.operation === intent.operation && row.release == null &&
+        ['releasing', 'released', 'failed'].includes(String(row.phase));
+    } else if (intent.kind === 'library-handoff-acquire') {
+      valid = row.operation === intent.operation && typeof body.release === 'string' &&
+        row.release === body.release && ['loading', 'blocked', 'online', 'failed'].includes(String(row.phase));
     } else if (intent.kind === 'logical-library-create') {
       valid = (row.logical_library as { id?: string } | undefined)?.id === intent.operation;
     } else if (intent.kind === 'logical-library-replace' || intent.kind === 'logical-library-delete') {
@@ -248,7 +256,11 @@ async function executeIntentRequest<T>(
       rawBody: inFlight.body,
     });
     const verified = receipt(inFlight, res.data);
-    if (inFlight.kind === 'library-handoff-acquire' && ['loading', 'blocked'].includes(String(verified.phase))) {
+    let retainedIntent: PendingIntent | undefined;
+    if (inFlight.kind === 'media-move' && isManagementTask(verified) && !isTerminalTaskStatus(verified.status)) {
+      retainedIntent = { ...inFlight, status: 'accepted', task: verified };
+      upsertPendingIntent(retainedIntent, storage);
+    } else if (inFlight.kind === 'library-handoff-acquire'  && ['loading', 'blocked'].includes(String(verified.phase))) {
       upsertPendingIntent({ ...inFlight, status: 'result_unknown' }, storage);
     } else {
       removePendingIntent(inFlight.operation, storage);
@@ -257,6 +269,7 @@ async function executeIntentRequest<T>(
       outcome: 'confirmed',
       status: res.status,
       data: res.data,
+      retainedIntent,
     };
   } catch (err) {
     if (err instanceof ApiError && (isUnknownOutcomeError(err) || intent.status === 'result_unknown')) {
@@ -309,6 +322,7 @@ export async function submitStatefulAction<T = unknown>(
   };
 
   const prior = loadPendingIntents(storage).find((row) => row.operation === intent.operation);
+  if (prior?.status === 'accepted') throw Error('任务已受理，请查询原任务状态');
   if (prior && (prior.body !== intent.body || prior.path !== intent.path ||
       prior.namespace !== intent.namespace || prior.librarySerial !== intent.librarySerial ||
       prior.method !== intent.method || prior.logicalLibrary !== intent.logicalLibrary)) {
@@ -324,7 +338,9 @@ export async function retryPendingIntent<T = unknown>(
   intent: PendingIntent,
   storage?: Storage,
 ): Promise<StatefulActionOutcome<T>> {
-  return executeIntentRequest<T>({ ...intent, status: 'result_unknown' }, storage);
+  const latest = loadPendingIntents(storage).find((item) => item.operation === intent.operation) ?? intent;
+  if (latest.status === 'accepted') throw Error('任务已受理，请查询原任务状态');
+  return executeIntentRequest<T>({ ...latest, status: 'result_unknown' }, storage);
 }
 
 export function resolveIntentStatusPath(intent: PendingIntent): string | null {
@@ -361,6 +377,8 @@ export async function queryPendingIntentStatus(
   storage?: Storage,
   signal?: AbortSignal,
 ): Promise<PendingIntentStatusCheckResult> {
+  const latest = () => loadPendingIntents(storage).find((item) => item.operation === intent.operation);
+  const before = latest();
   const statusPath = resolveIntentStatusPath(intent);
   if (!statusPath) {
     return { state: 'no_status_endpoint', intent };
@@ -384,9 +402,9 @@ export async function queryPendingIntentStatus(
         removePendingIntent(intent.operation, storage);
         return { state: 'terminal', task: data, data: data as unknown as Record<string, unknown> };
       }
-      // Keep active non-terminal intent in Storage until terminal confirmation
-      upsertPendingIntent(
-        { ...intent, serverNotFound: false, lastError: undefined },
+      // A terminal result in another tab may already have cleared this record.
+      if (!before || latest()) upsertPendingIntent(
+        { ...(latest() ?? intent), status: 'accepted', task: data, serverNotFound: false, lastError: undefined },
         storage,
       );
       return { state: 'active', task: data, data: data as unknown as Record<string, unknown> };
@@ -404,7 +422,12 @@ export async function queryPendingIntentStatus(
     return { state: kindState, data };
   } catch (err) {
     signal?.throwIfAborted();
-    if (err instanceof ApiError && err.status === 404 && err.error === 'task_not_found' && !intent.kind.startsWith('library-handoff-')) {
+    const current = latest();
+    // A concurrent sender or status query owns any newer shared record.
+    const canWrite = JSON.stringify(before) === JSON.stringify(current);
+    const observed = current ?? before ?? intent;
+    if (canWrite && observed.status === 'result_unknown' &&
+        err instanceof ApiError && err.status === 404 && err.error === 'task_not_found'  && !intent.kind.startsWith('library-handoff-')) {
       const updated: PendingIntent = {
         ...intent,
         status: 'result_unknown',
@@ -426,11 +449,11 @@ export async function queryPendingIntentStatus(
             isNetworkError: true,
           });
     const updated: PendingIntent = {
-      ...intent,
-      status: 'result_unknown',
+      ...observed,
+      serverNotFound: false,
       lastError: formatApiError(apiErr),
     };
-    upsertPendingIntent(updated, storage);
+    if (canWrite && observed.status === 'result_unknown') upsertPendingIntent(updated, storage);
     return { state: 'unknown', intent: updated, error: apiErr };
   }
 }

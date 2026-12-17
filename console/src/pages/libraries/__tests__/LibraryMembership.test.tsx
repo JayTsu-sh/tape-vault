@@ -155,13 +155,18 @@ it('keeps the operation ID and target when the response is lost', async () => {
   fireEvent.click(modal().getByText('确认添加'));
   await modal().findByText(/操作结果尚未确认/);
   expect(modal().getByText('上一步').closest('button')).toBeDisabled();
+  requests.mockResolvedValueOnce(reply([], 429));
+  fireEvent.click(modal().getByText('重试原请求'));
+  await waitFor(() => expect(modal().getByText('重试原请求').closest('button')).not.toHaveClass('ant-btn-loading'));
+  expect(modal().getByText('上一步').closest('button')).toBeDisabled();
   fireEvent.click(modal().getByText('重试原请求'));
   await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
   const bodies = requests.mock.calls
     .filter(([, init]) => init?.method === 'POST')
     .map(([, init]) => init?.body);
-  expect(bodies).toHaveLength(2);
+  expect(bodies).toHaveLength(3);
   expect(bodies[1]).toEqual(bodies[0]);
+  expect(bodies[2]).toEqual(bodies[0]);
 });
 
 it('registers a cached FC identity without inventing a namespace or enabling device actions', async () => {

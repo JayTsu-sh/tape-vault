@@ -68,6 +68,7 @@ function isAbortError(err: unknown): boolean {
 }
 
 const MAX_OVERVIEW_PAGES = 10;
+const OVERVIEW_PAGE_SIZE = 100;
 
 async function fetchAllTapesForLibrary(
   serial: string,
@@ -102,7 +103,7 @@ async function fetchOverviewTasks(serial: string, namespace: string, signal: Abo
   const cursors = new Set<string>();
   let after: string | undefined;
   for (let page = 0; page < MAX_OVERVIEW_PAGES; page++) {
-    const result = await listTasks(serial, namespace, after, 100, signal);
+    const result = await listTasks(serial, namespace, after, OVERVIEW_PAGE_SIZE, signal);
     if (result.library_serial !== serial || result.namespace !== namespace)
       throw Error('任务列表与带库范围不匹配');
     for (const task of result.items) tasks.set(`${task.epoch}/${task.operation}`, task);
@@ -524,7 +525,7 @@ const OverviewPage: React.FC = () => {
           type="info"
           showIcon
           message="部分统计仅包含已加载的记录"
-          description="每座带库最多统计 1000 盘磁带、1000 个普通池和 100 条任务，请前往对应列表查看完整记录。"
+          description={`每座带库最多统计 1000 盘磁带、1000 个普通池和 ${MAX_OVERVIEW_PAGES * OVERVIEW_PAGE_SIZE} 条任务，请前往对应列表查看完整记录。`}
         />
       )}
 

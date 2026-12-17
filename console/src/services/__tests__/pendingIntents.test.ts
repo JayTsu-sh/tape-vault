@@ -421,6 +421,42 @@ describe('pendingIntents ledger', () => {
     expect(loadPendingIntents(storage)).toHaveLength(1);
   });
 
+  it('首次 POST 在途时，404 不允许移除，受理后继续保留移动占用', async () => {
+    const storage = createMemoryStorage();
+    let finish!: (response: ReturnType<typeof jsonResponse>) => void;
+    const response = new Promise<ReturnType<typeof jsonResponse>>((resolve) => { finish = resolve; });
+    global.fetch = jest.fn().mockReturnValueOnce(response)
+      .mockResolvedValueOnce(jsonResponse(404, { error: 'task_not_found' })) as unknown as typeof fetch;
+    const submit = submitStatefulAction({
+      operation: OP, librarySerial: 'LIB01', namespace: NS, epoch: 5,
+      kind: 'media-move', summary: '移动', method: 'POST', path: '/move',
+      body: { change: { kind: 'media-move', barcode: 'A00001L8' } },
+    }, storage);
+    const [inFlight] = loadPendingIntents(storage);
+    expect((await queryPendingIntentStatus(inFlight, storage)).state).toBe('unknown');
+    dismissPendingIntent(OP, storage);
+    expect(loadPendingIntents(storage)[0].status).toBe('in_flight');
+    finish(jsonResponse(202, {
+      library_serial: 'LIB01', namespace: NS, epoch: 5, operation: OP, status: 'running',
+    }));
+    expect((await submit).outcome).toBe('confirmed');
+    expect(loadPendingIntents(storage)[0].status).toBe('accepted');
+    await expect(retryPendingIntent(inFlight, storage)).rejects.toThrow('任务已受理');
+  });
+
+  it('交还收到相同编号的接管阶段回执时保留原请求', async () => {
+    const storage = createMemoryStorage();
+    global.fetch = jest.fn(async () => jsonResponse(200, {
+      library_serial: 'LIB01', namespace: NS, operation: OP, phase: 'online', release: 'old',
+    })) as unknown as typeof fetch;
+    const result = await submitStatefulAction({
+      operation: OP, librarySerial: 'LIB01', namespace: NS, kind: 'library-handoff-release',
+      method: 'PUT', path: '/handoff', summary: '交还', body: { action: 'release' },
+    }, storage);
+    expect(result.outcome).toBe('unknown');
+    expect(loadPendingIntents(storage)).toHaveLength(1);
+  });
+
   it('catches Storage errors and reports persistenceError on unknown outcome', async () => {
     const brokenStorage: Storage = {
       length: 0,

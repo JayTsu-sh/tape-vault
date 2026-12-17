@@ -1,6 +1,6 @@
 import { isReadOnlyConsole } from '@/services/http';
 import { mockMode } from '@/services/mockMode';
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Alert,
   Button,
@@ -23,12 +23,17 @@ import { useLibraryContext } from '@/context/LibraryContext';
 import { getLibraryDisplayName } from '@/services/librariesApi';
 import { formatUserFacingError } from '@/services/http';
 import Grid from '../library-manage/Grid';
-import { useSnapshot, candidates } from '../library-manage/inventory';
+import { useSnapshot, candidates, readScope } from '../library-manage/inventory';
 import type { Cell, Snapshot } from '../library-manage/inventory';
 import styles from '../library-manage/style.less';
 
 import { useDrafts, capacity, types } from './drafts';
 import type { Group } from './drafts';
+
+function matchesSelection(old: Cell, current: Cell | undefined) {
+  return current && !current.reason && current.barcode === old.barcode &&
+    current.address === old.address && (current.volume ?? null) === (old.volume ?? null);
+}
 
 function Pick({
   snapshot,
@@ -65,6 +70,7 @@ function Pick({
   const cells = slots.map((c) =>
     c.barcode && taken.has(c.barcode) ? { ...c, reason: '已加入介质组' } : c,
   );
+  const invalid = selected.filter((old) => !matchesSelection(old, cells.find((cell) => cell.barcode === old.barcode)));
   const shown = cells.filter((c) =>
     [c.media, c.label, c.barcode].some((v) => v?.toLowerCase().includes(q.toLowerCase().trim())),
   );
@@ -80,6 +86,10 @@ function Pick({
   };
   return (
     <div className={styles.pick}>
+      {!!invalid.length && <Alert type="warning"
+        message={`以下磁带位置、卷身份或归属已变化：${invalid.map((cell) => cell.barcode).join('、')}`}
+        action={<Button onClick={() => change(selected.filter((cell) => !invalid.includes(cell)))}>移除失效选择</Button>}
+      />}
       <Card
         size="small"
         title="存储槽位"
@@ -201,10 +211,41 @@ function Wizard({
   const taken = new Set(
     groups.filter((g) => g.serial === serial && g.namespace === lib?.namespace).flatMap((g) => g.tapes.map((t) => t.barcode!)),
   );
+  const [checking, setChecking] = useState(false);
+  const [selectionError, setSelectionError] = useState('');
+  const verification = useRef<AbortController | null>(null);
+  useEffect(() => () => verification.current?.abort(), [serial, logical, lib?.namespace]);
+  async function saveSelection() {
+    if (!lib?.namespace || checking) return;
+    const controller = new AbortController();
+    verification.current?.abort();
+    verification.current = controller;
+    setChecking(true);
+    setSelectionError('');
+    try {
+      const snapshot = await readScope(lib, controller.signal);
+      const current = await candidates(snapshot, logical, lib.namespace, controller.signal);
+      const verified = selected.map((old) => current.find((cell) => cell.barcode === old.barcode));
+      const invalid = selected.filter((old, index) => !matchesSelection(old, verified[index]) || taken.has(old.barcode!));
+      if (invalid.length) throw Error('磁带已变化，请返回选带步骤核对：' + invalid.map((cell) => cell.barcode).join('、'));
+      if (!controller.signal.aborted) done({
+        name: name.trim(), serial, namespace: lib.namespace, previewAt: snapshot.previewAt,
+        logicalId: ll?.id, logicalName: ll?.name, tapes: verified as Cell[],
+      });
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setSelectionError(formatUserFacingError(error));
+        go(1);
+      }
+    } finally {
+      if (!controller.signal.aborted) setChecking(false);
+    }
+  }
   const valid =
     ready && !!name.trim() && !duplicate && selected.every((t) => !taken.has(t.barcode!));
   return (
     <Card title="新建介质组" extra={<Tag color="gold">{mockMode ? '模拟环境' : '本地草稿'}</Tag>}>
+      {selectionError && <Alert type="warning" message={selectionError} />}
       <Steps
         size="small"
         style={{ maxWidth: 750, margin: '0 auto 28px' }}
@@ -346,23 +387,12 @@ function Wizard({
       )}
       <div style={{ display: 'flex', gap: 12, justifyContent: 'end', marginTop: 24 }}>
         <Button onClick={cancel}>取消</Button>
-        {step > 0 && <Button onClick={() => go(step - 1)}>上一步</Button>}
+        {step > 0 && <Button disabled={checking} onClick={() => go(step - 1)}>上一步</Button>}
         <Button
           type="primary"
           disabled={!valid || (step !== 0 && !selected.length)}
-          onClick={() =>
-            step === 2
-              ? done({
-                  name: name.trim(),
-                  serial,
-                  namespace: lib!.namespace!,
-                  previewAt: data?.previewAt,
-                  logicalId: ll?.id,
-                  logicalName: ll?.name,
-                  tapes: selected,
-                })
-              : go(step + 1)
-          }
+          loading={checking}
+          onClick={() => step === 2 ? void saveSelection() : go(step + 1)}
         >
           {step === 2 ? (mockMode ? '创建介质组' : '保存本地草稿') : '下一步'}
         </Button>

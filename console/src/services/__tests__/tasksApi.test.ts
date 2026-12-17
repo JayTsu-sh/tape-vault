@@ -280,3 +280,15 @@ describe('tasksApi', () => {
     expect(extractReliableProgressPercent(invalidRatio)).toBeNull();
   });
 });
+
+it('单任务查询拒绝另一任务的成功回执', async () => {
+  const original = global.fetch;
+  global.fetch = jest.fn(async () => jsonResponse(200, {
+    library_serial: 'LIB01', namespace: NS, epoch: 2, operation: 'different', status: 'succeeded',
+  })) as unknown as typeof fetch;
+  try {
+    await expect(getTask('LIB01', NS, 2, OP)).rejects.toThrow('任务回执与原查询身份不符');
+  } finally {
+    global.fetch = original;
+  }
+});

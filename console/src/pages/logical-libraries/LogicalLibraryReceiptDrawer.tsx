@@ -227,7 +227,9 @@ export const LogicalLibraryReceiptDrawer: React.FC<LogicalLibraryReceiptDrawerPr
         {changeReceipt && (
           <>
             <Divider style={{ margin: '4px 0' }} />
-            <Descriptions bordered size="small" column={1} title="变更回执结果">
+            {!changeReceipt.logical_library ? (
+              <Alert type="error" message="变更回执缺少逻辑带库信息，请核对原操作" />
+            ) : <Descriptions bordered size="small" column={1} title="变更回执结果">
               <Descriptions.Item label="回执状态">
                 <StatusPill tone={changeReceipt.deleted ? 'warning' : 'ok'}>
                   {changeReceipt.deleted ? '已删除' : '已生效'}
@@ -248,7 +250,7 @@ export const LogicalLibraryReceiptDrawer: React.FC<LogicalLibraryReceiptDrawerPr
               <Descriptions.Item label="回执指纹">
                 <MonoText copyable>{changeReceipt.fingerprint}</MonoText>
               </Descriptions.Item>
-            </Descriptions>
+            </Descriptions>}
           </>
         )}
 
