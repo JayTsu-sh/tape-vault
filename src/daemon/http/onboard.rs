@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::{Path, Request, State};
@@ -27,7 +27,7 @@ use crate::daemon::discovery::{
     evaluate_changer_port_counts_with_errors,
 };
 use crate::daemon::drive;
-use crate::daemon::executor::DeviceCatalog;
+use crate::daemon::executor::{DeviceCatalog, ExecRequest};
 use crate::daemon::file_service::{BatchPolicy, FileService};
 use crate::daemon::http::discover::{
     self, BlockingReason, CandidateChangerPath, CandidateNodeVisibility, ClusterDiscoveryResponse,
@@ -1001,10 +1001,10 @@ async fn finish_admission(
                 );
                 return match config
                     .catalog
-                    .mark_library_onboard_blocked(op, &structured)
+                    .mark_library_onboard_blocked_if_onboarding(op, &structured)
                     .await
                 {
-                    Ok(blocked) => onboard_receipt(&blocked),
+                    Ok(record) => onboard_receipt(&record),
                     Err(err) => catalog_error_response(err),
                 };
             }
@@ -1241,18 +1241,24 @@ pub struct LibraryAttachConfig {
 
 const DEFAULT_ATTACH_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const PENDING_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const RETRY_BASE_BACKOFF: Duration = Duration::from_millis(200);
+const RETRY_MAX_BACKOFF: Duration = Duration::from_secs(5);
+const MAX_RETRY_QUEUE_LEN: usize = 256;
 
-/// 启动阶段按库隔离挂载的返回结果：仅包含成功获得设备锁并拉起执行器的带库。
+/// 启动阶段按库隔离挂载的返回结果：仅包含成功获得设备锁并拉起执行器的带库，
+/// 以及因设备锁冲突等原因暂时跳过、需由后台挂载器持续重试的带库序列号清单。
 pub struct StartupAttachments {
     pub attached_configs: Vec<LibraryConfig>,
     pub runtimes: Vec<LibraryRuntime>,
     pub locks: Vec<Box<dyn Any + Send>>,
+    pub skipped_libraries: Vec<String>,
 }
 
 /// 启动阶段按库隔离挂载所有 FDB 受管带库：
-/// 若某台带库（例如处于 `blocked` 状态）的设备锁或执行器拉起失败，
+/// 若某台带库（例如处于 `blocked` 状态或已 `online` 但本机设备锁暂被占用）的设备锁或执行器拉起失败，
 /// 保留其 FDB 权威记录、在仍未上线时记录 `blocked` 原因，绝不启动无锁执行器
-/// 或注册到 `DynamicLibraryRegistry`，同时让其他健康带库与控制面正常启动服务。
+/// 或注册到 `DynamicLibraryRegistry`，同时将其记录在 `skipped_libraries` 交由后台挂载器重试，
+/// 让其他健康带库与控制面正常启动服务。
 pub fn attach_startup_libraries(
     rt: &tokio::runtime::Runtime,
     config: &LibraryAttachConfig,
@@ -1261,6 +1267,7 @@ pub fn attach_startup_libraries(
     let mut attached_configs = Vec::new();
     let mut runtimes = Vec::new();
     let mut locks = Vec::new();
+    let mut skipped_libraries = Vec::new();
 
     for (managed, route) in entries {
         let serial = &managed.changer_serial;
@@ -1280,6 +1287,7 @@ pub fn attach_startup_libraries(
                         .catalog
                         .mark_library_onboard_blocked_by_serial(serial, &reason),
                 );
+                skipped_libraries.push(serial.clone());
                 continue;
             }
             Ok(None) => {
@@ -1293,6 +1301,7 @@ pub fn attach_startup_libraries(
                         .catalog
                         .mark_library_onboard_blocked_by_serial(serial, &reason),
                 );
+                skipped_libraries.push(serial.clone());
                 continue;
             }
             Err(err) => {
@@ -1306,6 +1315,7 @@ pub fn attach_startup_libraries(
                         .catalog
                         .mark_library_onboard_blocked_by_serial(serial, &reason),
                 );
+                skipped_libraries.push(serial.clone());
                 continue;
             }
         }
@@ -1328,24 +1338,49 @@ pub fn attach_startup_libraries(
                         config.node_id
                     );
                 }
+                skipped_libraries.push(serial.clone());
                 continue;
             }
         };
 
         match spawn_library_actors(config, &lib_cfg, *route) {
-            Ok((lib_runtimes, changer_status, drive_handles)) => {
+            Ok(mut spawned) => {
+                if let Some(owner) = spawned.reclaim_owner.take()
+                    && let Err(err) = drive::spawn_local_reclaim(
+                        owner,
+                        config.node_id,
+                        spawned.drive_handles.clone(),
+                    )
+                {
+                    let reason = format!("actor_attach_failed: {err}");
+                    stop_and_join_actors(&mut spawned.actors);
+                    drop(spawned.drive_handles);
+                    drop(lib_locks);
+                    warn!(
+                        "节点 {} 启动挂载带库 {serial} 本地回收线程失败，隔离该带库：{reason}",
+                        config.node_id
+                    );
+                    let _ = rt.block_on(
+                        config
+                            .catalog
+                            .mark_library_onboard_blocked_by_serial(serial, &reason),
+                    );
+                    skipped_libraries.push(serial.clone());
+                    continue;
+                }
+                spawned.actors.clear();
                 config.registry.register_library(
                     lib_cfg.clone(),
                     *route,
-                    Some(changer_status),
-                    drive_handles,
+                    Some(spawned.changer_status),
+                    spawned.drive_handles,
                     true,
                 );
                 config
                     .registry
                     .set_library_name(serial, managed.name.clone());
                 attached_configs.push(lib_cfg);
-                runtimes.extend(lib_runtimes);
+                runtimes.extend(spawned.runtimes);
                 locks.extend(lib_locks);
             }
             Err(reason) => {
@@ -1359,6 +1394,7 @@ pub fn attach_startup_libraries(
                         .catalog
                         .mark_library_onboard_blocked_by_serial(serial, &reason),
                 );
+                skipped_libraries.push(serial.clone());
             }
         }
     }
@@ -1367,6 +1403,7 @@ pub fn attach_startup_libraries(
         attached_configs,
         runtimes,
         locks,
+        skipped_libraries,
     }
 }
 
@@ -1375,11 +1412,42 @@ pub fn attach_startup_libraries(
 pub fn spawn_library_attacher(
     config: LibraryAttachConfig,
 ) -> std::io::Result<(Sender<LibraryHookEvent>, thread::JoinHandle<()>)> {
+    spawn_library_attacher_with_retries(config, Vec::new())
+}
+
+/// 同 [`spawn_library_attacher`]，同时将启动阶段跳过的带库序列号装入有界后台重试队列，
+/// 以便设备锁释放或临时故障恢复后自动拉起执行器并恢复路由（包含已处于 `online` 的带库）。
+pub fn spawn_library_attacher_with_retries(
+    config: LibraryAttachConfig,
+    initial_retry_serials: Vec<String>,
+) -> std::io::Result<(Sender<LibraryHookEvent>, thread::JoinHandle<()>)> {
     let (tx, rx) = mpsc::channel::<LibraryHookEvent>();
     let handle = thread::Builder::new()
         .name(format!("ltfsd-attach-n{}", config.node_id))
-        .spawn(move || run_library_attacher(config, rx))?;
+        .spawn(move || run_library_attacher(config, rx, initial_retry_serials))?;
     Ok((tx, handle))
+}
+
+struct SpawnedActor {
+    exec: Sender<ExecRequest>,
+    handle: thread::JoinHandle<()>,
+}
+
+fn stop_and_join_actors(actors: &mut Vec<SpawnedActor>) {
+    for actor in actors.iter() {
+        let _ = actor.exec.send(ExecRequest::Shutdown { done: None });
+    }
+    for actor in actors.drain(..) {
+        let _ = actor.handle.join();
+    }
+}
+
+struct SpawnedLibraryActors {
+    runtimes: Vec<LibraryRuntime>,
+    changer_status: SharedStatus,
+    drive_handles: Vec<drive::DriveHandle>,
+    actors: Vec<SpawnedActor>,
+    reclaim_owner: Option<DeviceCatalog>,
 }
 
 struct PendingAttachment {
@@ -1388,8 +1456,33 @@ struct PendingAttachment {
     name: Option<String>,
     changer_status: SharedStatus,
     drive_handles: Vec<drive::DriveHandle>,
+    actors: Vec<SpawnedActor>,
+    reclaim_owner: Option<DeviceCatalog>,
     locks: Vec<Box<dyn Any + Send>>,
     reply_rx: Receiver<crate::error::Result<()>>,
+}
+
+impl Drop for PendingAttachment {
+    fn drop(&mut self) {
+        if !self.actors.is_empty() {
+            stop_and_join_actors(&mut self.actors);
+        }
+        self.drive_handles.clear();
+        self.locks.clear();
+    }
+}
+
+struct RetryEntry {
+    next_attempt: Instant,
+    backoff: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachAttemptOutcome {
+    AlreadyPresent,
+    Attached,
+    Pending,
+    Failed,
 }
 
 trait AttachBackend {
@@ -1457,25 +1550,39 @@ impl AttachBackend for ProductionAttachBackend {
         let authoritative = managed.to_library_config();
         let locks = (self.config.lock_devices)(&authoritative)
             .map_err(|e| format!("device_lock_failed: {e}"))?;
-        let (runtimes, changer_status, drive_handles) =
-            spawn_library_actors(&self.config, &authoritative, route)?;
+        let mut spawned = match spawn_library_actors(&self.config, &authoritative, route) {
+            Ok(spawned) => spawned,
+            Err(reason) => {
+                drop(locks);
+                return Err(reason);
+            }
+        };
 
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.config
+        if self
+            .config
             .node_tx
             .send(NodeInput::AttachRuntimes {
                 library: authoritative.clone(),
-                runtimes,
+                runtimes: spawned.runtimes,
                 reply: reply_tx,
             })
-            .map_err(|_| "actor_attach_failed: 本机 Raft 循环已停止".to_owned())?;
+            .is_err()
+        {
+            stop_and_join_actors(&mut spawned.actors);
+            drop(spawned.drive_handles);
+            drop(locks);
+            return Err("actor_attach_failed: 本机 Raft 循环已停止".to_owned());
+        }
 
         Ok(PendingAttachment {
             authoritative,
             route,
             name: managed.name.clone(),
-            changer_status,
-            drive_handles,
+            changer_status: spawned.changer_status,
+            drive_handles: spawned.drive_handles,
+            actors: spawned.actors,
+            reclaim_owner: spawned.reclaim_owner,
             locks,
             reply_rx,
         })
@@ -1486,7 +1593,7 @@ fn spawn_library_actors(
     config: &LibraryAttachConfig,
     authoritative: &LibraryConfig,
     route: ActiveLibraryRoute,
-) -> std::result::Result<(Vec<LibraryRuntime>, SharedStatus, Vec<drive::DriveHandle>), String> {
+) -> std::result::Result<SpawnedLibraryActors, String> {
     let serial = &authoritative.changer_serial;
     let dir = config.data_dir.join("libraries").join(serial);
     std::fs::create_dir_all(&dir).map_err(|e| format!("actor_attach_failed: {e}"))?;
@@ -1500,17 +1607,23 @@ fn spawn_library_actors(
 
     let mut runtimes = Vec::with_capacity(authoritative.drive_serials.len() + 1);
     let mut drive_handles = Vec::with_capacity(authoritative.drive_serials.len());
+    let mut actors = Vec::with_capacity(authoritative.drive_serials.len() + 1);
 
     for drive_serial in &authoritative.drive_serials {
         let factory = Arc::clone(&config.provider_factory);
         let spec = DynamicDeviceSpec::drive(drive_serial.clone());
-        let files = FileService::with_options(
+        let files = match FileService::with_options(
             dir.join(format!("fdb-drive-{drive_serial}")),
             config.policy,
             None,
-        )
-        .map_err(|e| format!("actor_attach_failed: {e}"))?;
-        let (runtime, handle) = drive::spawn_drive_actor(
+        ) {
+            Ok(files) => files,
+            Err(e) => {
+                stop_and_join_actors(&mut actors);
+                return Err(format!("actor_attach_failed: {e}"));
+            }
+        };
+        let (runtime, handle, join_handle) = match drive::spawn_drive_actor_with_handle(
             owner.clone(),
             drive_serial.clone(),
             config.node_id,
@@ -1518,53 +1631,108 @@ fn spawn_library_actors(
             config.node_tx.clone(),
             config.writable,
             move || factory.open_scoped(&spec),
-        )
-        .map_err(|e| format!("actor_attach_failed: {e}"))?;
+        ) {
+            Ok(spawned) => spawned,
+            Err(e) => {
+                stop_and_join_actors(&mut actors);
+                return Err(format!("actor_attach_failed: {e}"));
+            }
+        };
+        actors.push(SpawnedActor {
+            exec: runtime.exec.clone(),
+            handle: join_handle,
+        });
         runtimes.push(runtime);
         drive_handles.push(handle);
     }
 
-    if config.writable {
-        drive::spawn_local_reclaim(owner.clone(), config.node_id, drive_handles.clone())
-            .map_err(|e| format!("actor_attach_failed: {e}"))?;
-    }
+    let reclaim_owner = config.writable.then(|| owner.clone());
 
     let factory = Arc::clone(&config.provider_factory);
     let changer_spec =
         DynamicDeviceSpec::changer(serial.clone(), authoritative.changer_target_port.clone());
-    let changer_rt = changer::spawn_changer_actor(
+    let (changer_rt, changer_join) = match changer::spawn_changer_actor_with_handle(
         owner,
         authoritative.drive_serials.clone(),
         config.node_id,
         config.node_tx.clone(),
         config.writable,
         move || factory.open_scoped(&changer_spec),
-    )
-    .map_err(|e| format!("actor_attach_failed: {e}"))?;
+    ) {
+        Ok(spawned) => spawned,
+        Err(e) => {
+            stop_and_join_actors(&mut actors);
+            return Err(format!("actor_attach_failed: {e}"));
+        }
+    };
     let changer_status = changer_rt.status.clone();
+    actors.push(SpawnedActor {
+        exec: changer_rt.exec.clone(),
+        handle: changer_join,
+    });
     runtimes.push(changer_rt);
 
-    Ok((runtimes, changer_status, drive_handles))
+    Ok(SpawnedLibraryActors {
+        runtimes,
+        changer_status,
+        drive_handles,
+        actors,
+        reclaim_owner,
+    })
 }
 
 fn finalize_attachment(
     registry: &DynamicLibraryRegistry,
     held_locks: &mut BTreeMap<String, Vec<Box<dyn Any + Send>>>,
     node_id: u8,
-    att: PendingAttachment,
+    mut att: PendingAttachment,
 ) {
     let serial = att.authoritative.changer_serial.clone();
     let drive_count = att.authoritative.drive_serials.len();
+    // Raft 已确认接管执行器：不再在 Drop 时停机，并仅在此时按需启动本地回收线程。
+    att.actors.clear();
+    if let Some(owner) = att.reclaim_owner.take()
+        && let Err(err) = drive::spawn_local_reclaim(owner, node_id, att.drive_handles.clone())
+    {
+        warn!("节点 {node_id} 为已挂载带库 {serial} 启动本地回收线程失败：{err}");
+    }
+    let authoritative = att.authoritative.clone();
+    let route = att.route;
+    let changer_status = att.changer_status.clone();
+    let drive_handles = std::mem::take(&mut att.drive_handles);
+    let name = att.name.take();
+    let locks = std::mem::take(&mut att.locks);
     registry.register_library(
-        att.authoritative,
-        att.route,
-        Some(att.changer_status),
-        att.drive_handles,
+        authoritative,
+        route,
+        Some(changer_status),
+        drive_handles,
         true,
     );
-    registry.set_library_name(&serial, att.name);
-    held_locks.insert(serial.clone(), att.locks);
+    registry.set_library_name(&serial, name);
+    held_locks.insert(serial.clone(), locks);
     info!("节点 {node_id} 已动态挂载并注册物理带库 {serial}（驱动器 {drive_count} 台）");
+}
+
+fn schedule_retry(
+    retry_queue: &mut BTreeMap<String, RetryEntry>,
+    serial: String,
+    base_backoff: Duration,
+) {
+    let now = Instant::now();
+    if let Some(entry) = retry_queue.get_mut(&serial) {
+        let next = (entry.backoff.saturating_mul(2)).min(RETRY_MAX_BACKOFF);
+        entry.backoff = next;
+        entry.next_attempt = now + next;
+    } else if retry_queue.len() < MAX_RETRY_QUEUE_LEN {
+        retry_queue.insert(
+            serial,
+            RetryEntry {
+                next_attempt: now + base_backoff,
+                backoff: base_backoff,
+            },
+        );
+    }
 }
 
 fn poll_pending_attachments(
@@ -1572,6 +1740,8 @@ fn poll_pending_attachments(
     backend: &dyn AttachBackend,
     pending: &mut BTreeMap<String, PendingAttachment>,
     held_locks: &mut BTreeMap<String, Vec<Box<dyn Any + Send>>>,
+    retry_queue: &mut BTreeMap<String, RetryEntry>,
+    retry_base_backoff: Duration,
 ) {
     let mut settled = Vec::new();
     for (serial, att) in pending.iter() {
@@ -1590,7 +1760,10 @@ fn poll_pending_attachments(
     for (serial, outcome) in settled {
         if let Some(att) = pending.remove(&serial) {
             match outcome {
-                Ok(()) => finalize_attachment(registry, held_locks, backend.node_id(), att),
+                Ok(()) => {
+                    retry_queue.remove(&serial);
+                    finalize_attachment(registry, held_locks, backend.node_id(), att);
+                }
                 Err(reason) => {
                     drop(att);
                     warn!(
@@ -1598,6 +1771,7 @@ fn poll_pending_attachments(
                         backend.node_id()
                     );
                     backend.mark_blocked(&serial, &reason);
+                    schedule_retry(retry_queue, serial, retry_base_backoff);
                 }
             }
         }
@@ -1612,14 +1786,17 @@ fn start_or_queue_attachment(
     held_locks: &mut BTreeMap<String, Vec<Box<dyn Any + Send>>>,
     managed: &ManagedPhysicalLibrary,
     route: ActiveLibraryRoute,
-) {
+) -> AttachAttemptOutcome {
     let serial = managed.changer_serial.clone();
     if registry.contains_route(&serial) || pending.contains_key(&serial) {
-        return;
+        return AttachAttemptOutcome::AlreadyPresent;
     }
     match backend.prepare_attachment(managed, route) {
         Ok(att) => match att.reply_rx.recv_timeout(ack_timeout) {
-            Ok(Ok(())) => finalize_attachment(registry, held_locks, backend.node_id(), att),
+            Ok(Ok(())) => {
+                finalize_attachment(registry, held_locks, backend.node_id(), att);
+                AttachAttemptOutcome::Attached
+            }
             Ok(Err(err)) => {
                 let reason = format!("actor_attach_failed: {err}");
                 drop(att);
@@ -1628,6 +1805,7 @@ fn start_or_queue_attachment(
                     backend.node_id()
                 );
                 backend.mark_blocked(&serial, &reason);
+                AttachAttemptOutcome::Failed
             }
             Err(RecvTimeoutError::Disconnected) => {
                 let reason = "actor_attach_failed: 本机 Raft 循环已停止".to_owned();
@@ -1637,6 +1815,7 @@ fn start_or_queue_attachment(
                     backend.node_id()
                 );
                 backend.mark_blocked(&serial, &reason);
+                AttachAttemptOutcome::Failed
             }
             Err(RecvTimeoutError::Timeout) => {
                 warn!(
@@ -1645,6 +1824,7 @@ fn start_or_queue_attachment(
                     ack_timeout
                 );
                 pending.insert(serial, att);
+                AttachAttemptOutcome::Pending
             }
         },
         Err(reason) => {
@@ -1653,11 +1833,71 @@ fn start_or_queue_attachment(
                 backend.node_id()
             );
             backend.mark_blocked(&serial, &reason);
+            AttachAttemptOutcome::Failed
         }
     }
 }
 
-fn run_library_attacher(config: LibraryAttachConfig, rx: Receiver<LibraryHookEvent>) {
+fn poll_retry_queue(
+    registry: &DynamicLibraryRegistry,
+    backend: &dyn AttachBackend,
+    ack_timeout: Duration,
+    pending: &mut BTreeMap<String, PendingAttachment>,
+    held_locks: &mut BTreeMap<String, Vec<Box<dyn Any + Send>>>,
+    retry_queue: &mut BTreeMap<String, RetryEntry>,
+    retry_base_backoff: Duration,
+) {
+    let now = Instant::now();
+    let due: Vec<String> = retry_queue
+        .iter()
+        .filter(|(_, entry)| entry.next_attempt <= now)
+        .map(|(serial, _)| serial.clone())
+        .collect();
+    for serial in due {
+        if registry.contains_route(&serial) || pending.contains_key(&serial) {
+            retry_queue.remove(&serial);
+            continue;
+        }
+        match backend.load_managed(&serial) {
+            Ok(Some((managed, route))) => {
+                match start_or_queue_attachment(
+                    registry,
+                    backend,
+                    ack_timeout,
+                    pending,
+                    held_locks,
+                    &managed,
+                    route,
+                ) {
+                    AttachAttemptOutcome::AlreadyPresent
+                    | AttachAttemptOutcome::Attached
+                    | AttachAttemptOutcome::Pending => {
+                        retry_queue.remove(&serial);
+                    }
+                    AttachAttemptOutcome::Failed => {
+                        schedule_retry(retry_queue, serial, retry_base_backoff);
+                    }
+                }
+            }
+            Ok(None) => {
+                retry_queue.remove(&serial);
+            }
+            Err(reason) => {
+                warn!(
+                    "节点 {} 后台重试读取 FDB 带库 {serial} 失败：{reason}",
+                    backend.node_id()
+                );
+                schedule_retry(retry_queue, serial, retry_base_backoff);
+            }
+        }
+    }
+}
+
+fn run_library_attacher(
+    config: LibraryAttachConfig,
+    rx: Receiver<LibraryHookEvent>,
+    initial_retry_serials: Vec<String>,
+) {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1670,39 +1910,92 @@ fn run_library_attacher(config: LibraryAttachConfig, rx: Receiver<LibraryHookEve
     };
     let registry = config.registry.clone();
     let backend = ProductionAttachBackend { rt, config };
-    run_library_attacher_loop(registry, rx, DEFAULT_ATTACH_ACK_TIMEOUT, &backend);
+    run_library_attacher_loop(
+        registry,
+        rx,
+        DEFAULT_ATTACH_ACK_TIMEOUT,
+        RETRY_BASE_BACKOFF,
+        initial_retry_serials,
+        &backend,
+    );
 }
 
 fn run_library_attacher_loop(
     registry: DynamicLibraryRegistry,
     rx: Receiver<LibraryHookEvent>,
     ack_timeout: Duration,
+    retry_base_backoff: Duration,
+    initial_retry_serials: Vec<String>,
     backend: &dyn AttachBackend,
 ) {
     let mut held_locks: BTreeMap<String, Vec<Box<dyn Any + Send>>> = BTreeMap::new();
     let mut pending: BTreeMap<String, PendingAttachment> = BTreeMap::new();
+    let mut retry_queue: BTreeMap<String, RetryEntry> = BTreeMap::new();
+    for serial in initial_retry_serials {
+        if !registry.contains_route(&serial) {
+            schedule_retry(&mut retry_queue, serial, retry_base_backoff);
+        }
+    }
     loop {
-        poll_pending_attachments(&registry, backend, &mut pending, &mut held_locks);
-        let event = if pending.is_empty() {
-            match rx.recv() {
+        poll_pending_attachments(
+            &registry,
+            backend,
+            &mut pending,
+            &mut held_locks,
+            &mut retry_queue,
+            retry_base_backoff,
+        );
+        poll_retry_queue(
+            &registry,
+            backend,
+            ack_timeout,
+            &mut pending,
+            &mut held_locks,
+            &mut retry_queue,
+            retry_base_backoff,
+        );
+        let wait = {
+            let mut next: Option<Duration> = if pending.is_empty() {
+                None
+            } else {
+                Some(PENDING_POLL_INTERVAL)
+            };
+            if let Some(earliest) = retry_queue.values().map(|e| e.next_attempt).min() {
+                let until = earliest.saturating_duration_since(Instant::now());
+                next = Some(match next {
+                    Some(cur) => cur.min(until),
+                    None => until,
+                });
+            }
+            next
+        };
+        let event = match wait {
+            None => match rx.recv() {
                 Ok(ev) => Some(ev),
                 Err(_) => break,
-            }
-        } else {
-            match rx.recv_timeout(PENDING_POLL_INTERVAL) {
+            },
+            Some(timeout) => match rx.recv_timeout(timeout) {
                 Ok(ev) => Some(ev),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
-            }
+            },
         };
         let Some(event) = event else {
             continue;
         };
-        poll_pending_attachments(&registry, backend, &mut pending, &mut held_locks);
+        poll_pending_attachments(
+            &registry,
+            backend,
+            &mut pending,
+            &mut held_locks,
+            &mut retry_queue,
+            retry_base_backoff,
+        );
         match event {
             LibraryHookEvent::Register(lib) => {
                 let serial = lib.changer_serial.clone();
                 if registry.contains_route(&serial) || pending.contains_key(&serial) {
+                    retry_queue.remove(&serial);
                     continue;
                 }
                 match backend.load_managed(&serial) {
@@ -1718,7 +2011,7 @@ fn run_library_attacher_loop(
                             backend.mark_blocked(&serial, &reason);
                             continue;
                         }
-                        start_or_queue_attachment(
+                        match start_or_queue_attachment(
                             &registry,
                             backend,
                             ack_timeout,
@@ -1726,7 +2019,16 @@ fn run_library_attacher_loop(
                             &mut held_locks,
                             &managed,
                             route,
-                        );
+                        ) {
+                            AttachAttemptOutcome::AlreadyPresent
+                            | AttachAttemptOutcome::Attached
+                            | AttachAttemptOutcome::Pending => {
+                                retry_queue.remove(&serial);
+                            }
+                            AttachAttemptOutcome::Failed => {
+                                schedule_retry(&mut retry_queue, serial, retry_base_backoff);
+                            }
+                        }
                     }
                     Ok(None) => {
                         let reason =
@@ -1743,6 +2045,7 @@ fn run_library_attacher_loop(
                             backend.node_id()
                         );
                         backend.mark_blocked(&serial, &reason);
+                        schedule_retry(&mut retry_queue, serial, retry_base_backoff);
                     }
                 }
             }
@@ -1755,7 +2058,8 @@ fn run_library_attacher_loop(
                 match backend.list_managed() {
                     Ok(entries) => {
                         for (managed, route) in entries {
-                            start_or_queue_attachment(
+                            let serial = managed.changer_serial.clone();
+                            match start_or_queue_attachment(
                                 &registry,
                                 backend,
                                 ack_timeout,
@@ -1763,7 +2067,16 @@ fn run_library_attacher_loop(
                                 &mut held_locks,
                                 &managed,
                                 route,
-                            );
+                            ) {
+                                AttachAttemptOutcome::AlreadyPresent
+                                | AttachAttemptOutcome::Attached
+                                | AttachAttemptOutcome::Pending => {
+                                    retry_queue.remove(&serial);
+                                }
+                                AttachAttemptOutcome::Failed => {
+                                    schedule_retry(&mut retry_queue, serial, retry_base_backoff);
+                                }
+                            }
                         }
                     }
                     Err(reason) => {
@@ -1771,12 +2084,24 @@ fn run_library_attacher_loop(
                             "节点 {} 快照恢复后读取 FDB 受管带库清单失败：{reason}",
                             backend.node_id()
                         );
+                        for serial in restored_serials {
+                            if !registry.contains_route(&serial) {
+                                schedule_retry(&mut retry_queue, serial, retry_base_backoff);
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    poll_pending_attachments(&registry, backend, &mut pending, &mut held_locks);
+    poll_pending_attachments(
+        &registry,
+        backend,
+        &mut pending,
+        &mut held_locks,
+        &mut retry_queue,
+        retry_base_backoff,
+    );
     drop(pending);
     drop(held_locks);
 }
@@ -2416,6 +2741,8 @@ mod tests {
                     name: managed.name.clone(),
                     changer_status: Arc::new(Mutex::new(RaftNodeStatus::default())),
                     drive_handles: Vec::new(),
+                    actors: Vec::new(),
+                    reclaim_owner: None,
                     locks: vec![Box::new(DropFlagGuard(self.lock_dropped.clone()))],
                     reply_rx,
                 })
@@ -2459,7 +2786,14 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let reg_clone = registry.clone();
         let handle = thread::spawn(move || {
-            run_library_attacher_loop(reg_clone, rx, Duration::from_millis(50), &backend);
+            run_library_attacher_loop(
+                reg_clone,
+                rx,
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+                Vec::new(),
+                &backend,
+            );
         });
 
         // 1. Trigger initial attachment; Raft ack will NOT arrive before the 50ms timeout.
@@ -2515,5 +2849,337 @@ mod tests {
             lock_dropped.load(Ordering::Acquire),
             "locks are cleanly released on attacher shutdown"
         );
+    }
+
+    #[test]
+    fn failed_attachment_stops_and_joins_actor_threads_before_releasing_locks() {
+        use crate::daemon::node::RaftNodeStatus;
+        use crate::managed_catalog::PreparedLibraryRoute;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct OrderingLockGuard {
+            actor_exited: Arc<AtomicBool>,
+            lock_released: Arc<AtomicBool>,
+            actor_was_dead_at_unlock: Arc<AtomicBool>,
+            probe_count: Arc<AtomicUsize>,
+            probes_at_unlock: Arc<AtomicUsize>,
+        }
+        impl Drop for OrderingLockGuard {
+            fn drop(&mut self) {
+                self.actor_was_dead_at_unlock
+                    .store(self.actor_exited.load(Ordering::Acquire), Ordering::Release);
+                self.probes_at_unlock
+                    .store(self.probe_count.load(Ordering::Acquire), Ordering::Release);
+                self.lock_released.store(true, Ordering::Release);
+            }
+        }
+
+        struct RejectingBackend {
+            managed: ManagedPhysicalLibrary,
+            route: ActiveLibraryRoute,
+            actor_exited: Arc<AtomicBool>,
+            lock_released: Arc<AtomicBool>,
+            actor_was_dead_at_unlock: Arc<AtomicBool>,
+            probe_count: Arc<AtomicUsize>,
+            probes_at_unlock: Arc<AtomicUsize>,
+        }
+
+        impl AttachBackend for RejectingBackend {
+            fn node_id(&self) -> u8 {
+                1
+            }
+
+            fn load_managed(
+                &self,
+                serial: &str,
+            ) -> std::result::Result<Option<(ManagedPhysicalLibrary, ActiveLibraryRoute)>, String>
+            {
+                if serial == self.managed.changer_serial {
+                    Ok(Some((self.managed.clone(), self.route)))
+                } else {
+                    Ok(None)
+                }
+            }
+
+            fn list_managed(
+                &self,
+            ) -> std::result::Result<Vec<(ManagedPhysicalLibrary, ActiveLibraryRoute)>, String>
+            {
+                Ok(vec![(self.managed.clone(), self.route)])
+            }
+
+            fn mark_blocked(&self, _serial: &str, _reason: &str) {}
+
+            fn prepare_attachment(
+                &self,
+                managed: &ManagedPhysicalLibrary,
+                route: ActiveLibraryRoute,
+            ) -> std::result::Result<PendingAttachment, String> {
+                let (exec_tx, exec_rx) = mpsc::channel::<ExecRequest>();
+                let exited = self.actor_exited.clone();
+                let probes = self.probe_count.clone();
+                let handle = thread::spawn(move || {
+                    loop {
+                        probes.fetch_add(1, Ordering::AcqRel);
+                        match exec_rx.recv_timeout(Duration::from_millis(5)) {
+                            Ok(ExecRequest::Shutdown { done }) => {
+                                if let Some(tx) = done {
+                                    let _ = tx.send(());
+                                }
+                                break;
+                            }
+                            Err(RecvTimeoutError::Disconnected) => break,
+                            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                        }
+                    }
+                    exited.store(true, Ordering::Release);
+                });
+
+                let (reply_tx, reply_rx) = mpsc::channel();
+                // Simulate Raft rejecting AttachRuntimes (e.g. 2nd runtime staging failure).
+                reply_tx
+                    .send(Err(crate::error::TapeError::Ltfs(
+                        "injected AttachRuntimes failure".into(),
+                    )))
+                    .unwrap();
+
+                Ok(PendingAttachment {
+                    authoritative: managed.to_library_config(),
+                    route,
+                    name: managed.name.clone(),
+                    changer_status: Arc::new(Mutex::new(RaftNodeStatus::default())),
+                    drive_handles: Vec::new(),
+                    actors: vec![SpawnedActor {
+                        exec: exec_tx,
+                        handle,
+                    }],
+                    reclaim_owner: None,
+                    locks: vec![Box::new(OrderingLockGuard {
+                        actor_exited: self.actor_exited.clone(),
+                        lock_released: self.lock_released.clone(),
+                        actor_was_dead_at_unlock: self.actor_was_dead_at_unlock.clone(),
+                        probe_count: self.probe_count.clone(),
+                        probes_at_unlock: self.probes_at_unlock.clone(),
+                    })],
+                    reply_rx,
+                })
+            }
+        }
+
+        let managed = ManagedPhysicalLibrary {
+            changer_serial: "LIB-FAIL".into(),
+            name: None,
+            changer_target_port: None,
+            drive_serials: vec!["DRV-FAIL-1".into()],
+            namespace: Uuid::new_v4(),
+            operation: Uuid::new_v4(),
+            created_at_millis: 1,
+        };
+        let route = ActiveLibraryRoute {
+            route: PreparedLibraryRoute {
+                namespace: managed.namespace,
+                revision: 1,
+            },
+            frozen_index: 1,
+            certificate_sha256: [0u8; 32],
+            initial_owner_epoch: 2,
+        };
+        let lib_cfg = managed.to_library_config();
+        let actor_exited = Arc::new(AtomicBool::new(false));
+        let lock_released = Arc::new(AtomicBool::new(false));
+        let actor_was_dead_at_unlock = Arc::new(AtomicBool::new(false));
+        let probe_count = Arc::new(AtomicUsize::new(0));
+        let probes_at_unlock = Arc::new(AtomicUsize::new(0));
+
+        let backend = RejectingBackend {
+            managed,
+            route,
+            actor_exited: actor_exited.clone(),
+            lock_released: lock_released.clone(),
+            actor_was_dead_at_unlock: actor_was_dead_at_unlock.clone(),
+            probe_count: probe_count.clone(),
+            probes_at_unlock: probes_at_unlock.clone(),
+        };
+
+        let registry = DynamicLibraryRegistry::new_empty();
+        let (tx, rx) = mpsc::channel();
+        let reg_clone = registry.clone();
+        let handle = thread::spawn(move || {
+            run_library_attacher_loop(
+                reg_clone,
+                rx,
+                Duration::from_millis(500),
+                Duration::from_secs(60),
+                Vec::new(),
+                &backend,
+            );
+        });
+
+        tx.send(LibraryHookEvent::Register(lib_cfg)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !lock_released.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "lock was never released on failure"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            actor_was_dead_at_unlock.load(Ordering::Acquire),
+            "actor thread MUST be stopped and joined BEFORE device locks are released"
+        );
+        let probes_then = probes_at_unlock.load(Ordering::Acquire);
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            probe_count.load(Ordering::Acquire),
+            probes_then,
+            "zero further device probes may occur after device locks are released"
+        );
+        assert!(!registry.contains_route("LIB-FAIL"));
+
+        drop(tx);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn skipped_startup_online_library_retries_automatically_when_lock_released() {
+        use crate::daemon::node::RaftNodeStatus;
+        use crate::managed_catalog::PreparedLibraryRoute;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct LockRetryBackend {
+            managed: ManagedPhysicalLibrary,
+            route: ActiveLibraryRoute,
+            lock_held: Arc<AtomicBool>,
+            attempts: Arc<AtomicUsize>,
+        }
+
+        impl AttachBackend for LockRetryBackend {
+            fn node_id(&self) -> u8 {
+                1
+            }
+
+            fn load_managed(
+                &self,
+                serial: &str,
+            ) -> std::result::Result<Option<(ManagedPhysicalLibrary, ActiveLibraryRoute)>, String>
+            {
+                if serial == self.managed.changer_serial {
+                    Ok(Some((self.managed.clone(), self.route)))
+                } else {
+                    Ok(None)
+                }
+            }
+
+            fn list_managed(
+                &self,
+            ) -> std::result::Result<Vec<(ManagedPhysicalLibrary, ActiveLibraryRoute)>, String>
+            {
+                Ok(vec![(self.managed.clone(), self.route)])
+            }
+
+            fn mark_blocked(&self, _serial: &str, _reason: &str) {}
+
+            fn prepare_attachment(
+                &self,
+                managed: &ManagedPhysicalLibrary,
+                route: ActiveLibraryRoute,
+            ) -> std::result::Result<PendingAttachment, String> {
+                self.attempts.fetch_add(1, Ordering::AcqRel);
+                if self.lock_held.load(Ordering::Acquire) {
+                    return Err("device_lock_failed: held by another process".into());
+                }
+                let (reply_tx, reply_rx) = mpsc::channel();
+                reply_tx.send(Ok(())).unwrap();
+                Ok(PendingAttachment {
+                    authoritative: managed.to_library_config(),
+                    route,
+                    name: managed.name.clone(),
+                    changer_status: Arc::new(Mutex::new(RaftNodeStatus::default())),
+                    drive_handles: Vec::new(),
+                    actors: Vec::new(),
+                    reclaim_owner: None,
+                    locks: Vec::new(),
+                    reply_rx,
+                })
+            }
+        }
+
+        let managed = ManagedPhysicalLibrary {
+            changer_serial: "LIB-ONLINE-RETRY".into(),
+            name: Some("already-online".into()),
+            changer_target_port: None,
+            drive_serials: vec!["DRV-RETRY-1".into()],
+            namespace: Uuid::new_v4(),
+            operation: Uuid::new_v4(),
+            created_at_millis: 1,
+        };
+        let route = ActiveLibraryRoute {
+            route: PreparedLibraryRoute {
+                namespace: managed.namespace,
+                revision: 1,
+            },
+            frozen_index: 1,
+            certificate_sha256: [0u8; 32],
+            initial_owner_epoch: 2,
+        };
+        let lock_held = Arc::new(AtomicBool::new(true));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let backend = LockRetryBackend {
+            managed,
+            route,
+            lock_held: lock_held.clone(),
+            attempts: attempts.clone(),
+        };
+
+        let registry = DynamicLibraryRegistry::new_empty();
+        let (tx, rx) = mpsc::channel();
+        let reg_clone = registry.clone();
+        // Seed skipped startup library without sending any Raft RegisterLibrary event.
+        let handle = thread::spawn(move || {
+            run_library_attacher_loop(
+                reg_clone,
+                rx,
+                Duration::from_millis(500),
+                Duration::from_millis(30),
+                vec!["LIB-ONLINE-RETRY".into()],
+                &backend,
+            );
+        });
+
+        // Wait for at least one failed retry while lock is still held.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while attempts.load(Ordering::Acquire) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "retry queue did not attempt attach"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !registry.contains_route("LIB-ONLINE-RETRY"),
+            "library must not be registered while device lock is still held"
+        );
+
+        // Release the external lock; attacher must automatically attach and restore routes without restart.
+        lock_held.store(false, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !registry.contains_route("LIB-ONLINE-RETRY") {
+            assert!(
+                Instant::now() < deadline,
+                "skipped startup library was not automatically attached after lock release"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            registry.library_name("LIB-ONLINE-RETRY").as_deref(),
+            Some("already-online")
+        );
+
+        drop(tx);
+        handle.join().unwrap();
     }
 }

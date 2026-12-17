@@ -152,6 +152,14 @@ struct StoredOnboardRecord {
     record: LibraryOnboardRecord,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredOnboardDeviceLease {
+    version: u8,
+    node: u8,
+    round: u64,
+    expires_at_millis: u64,
+}
+
 fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -191,6 +199,49 @@ fn onboard_serial_key(changer_serial: &str) -> Vec<u8> {
     out.extend_from_slice(b"S/");
     append_component(&mut out, changer_serial.as_bytes());
     out
+}
+
+fn onboard_device_lease_key(changer_serial: &str, device_serial: &str) -> Vec<u8> {
+    let mut out = key(LIBRARY_ONBOARD_KIND);
+    out.extend_from_slice(b"L/");
+    append_component(&mut out, changer_serial.as_bytes());
+    append_component(&mut out, device_serial.as_bytes());
+    out
+}
+
+fn encode_onboard_device_lease(lease: &StoredOnboardDeviceLease) -> Vec<u8> {
+    serde_json::to_vec(lease).expect("onboard device lease encodes")
+}
+
+fn decode_onboard_device_lease(bytes: &[u8]) -> Result<StoredOnboardDeviceLease> {
+    let lease: StoredOnboardDeviceLease = serde_json::from_slice(bytes)
+        .map_err(|_| CatalogError::Corrupt("带库纳管设备活体租约损坏"))?;
+    if lease.version != SCHEMA_VERSION {
+        return Err(CatalogError::Corrupt("带库纳管设备活体租约版本无效"));
+    }
+    Ok(lease)
+}
+
+async fn has_live_onboard_lease_at(
+    tr: &Transaction,
+    changer_serial: &str,
+    device_serial: &str,
+    expected: DeviceClaim,
+    now: u64,
+) -> Result<bool> {
+    let Some(raw) = tr
+        .get(
+            &onboard_device_lease_key(changer_serial, device_serial),
+            false,
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    let lease = decode_onboard_device_lease(&raw)?;
+    Ok(lease.node == expected.node
+        && lease.round == expected.round
+        && lease.expires_at_millis > now)
 }
 
 fn validate_library_name(name: Option<&str>) -> Result<Option<String>> {
@@ -271,9 +322,7 @@ fn matches_record(input: &NormalizedOnboardInput, record: &LibraryOnboardRecord)
         && record.changer_serial == input.changer_serial
         && record.namespace == input.namespace
         && record.name == input.name
-        && record.changer_target_port == input.changer_target_port
         && record.requested_changer_target_port == input.requested_changer_target_port
-        && record.drive_serials == input.drive_serials
 }
 
 fn encode_library(library: &ManagedPhysicalLibrary) -> Vec<u8> {
@@ -434,10 +483,15 @@ pub(in crate::managed_catalog) async fn try_complete_onboarding_at(
     let managed = decode_library(&lib_raw)?;
     let ns = managed.namespace;
 
+    let now = now_millis();
+
     let Some(changer_claim) = drive_ownership::recall::inventory_changer_at(tr, ns, serial).await?
     else {
         return Ok(false);
     };
+    if !has_live_onboard_lease_at(tr, serial, serial, changer_claim, now).await? {
+        return Ok(false);
+    }
     let Some(observed_drives) =
         control::library_observations::changer_inventory_drives_at(tr, ns, serial, changer_claim)
             .await?
@@ -460,10 +514,12 @@ pub(in crate::managed_catalog) async fn try_complete_onboarding_at(
         ) {
             return Ok(false);
         }
+        if !has_live_onboard_lease_at(tr, serial, drive, record.claim, now).await? {
+            return Ok(false);
+        }
     }
 
-    let updated =
-        transition_onboard_record(current, LibraryOnboardPhase::Online, None, now_millis())?;
+    let updated = transition_onboard_record(current, LibraryOnboardPhase::Online, None, now)?;
     tr.set(
         &onboard_operation_key(operation),
         &encode_onboard_record(&updated),
@@ -1043,6 +1099,139 @@ impl ManagedCatalog {
             .map_err(CatalogError::from)?
     }
 
+    /// Atomically transition an `onboarding` record to `blocked` with `reason`.
+    /// If the record is already `online`, leaves it `online` and returns it (caller maps to `200 OK`).
+    /// If already `blocked`, preserves the original `blocked` reason and returns it (`202 Accepted`).
+    pub async fn mark_library_onboard_blocked_if_onboarding(
+        &self,
+        operation: Uuid,
+        reason: &str,
+    ) -> Result<LibraryOnboardRecord> {
+        if operation.is_nil() {
+            return Err(CatalogError::Invalid("纳管 operation UUID 不能为 nil"));
+        }
+        let reason = reason.to_owned();
+        let ts = now_millis();
+        self.db
+            .run(|tr, _| {
+                let reason = &reason;
+                async move {
+                    requests::retry_result(
+                        async {
+                            let raw = tr
+                                .get(&onboard_operation_key(operation), false)
+                                .await?
+                                .ok_or(CatalogError::Invalid("纳管操作记录不存在"))?;
+                            let current = decode_onboard_record(&raw)?;
+                            match current.phase {
+                                LibraryOnboardPhase::Online | LibraryOnboardPhase::Blocked => {
+                                    Ok(current)
+                                }
+                                LibraryOnboardPhase::Onboarding => {
+                                    let updated = transition_onboard_record(
+                                        current,
+                                        LibraryOnboardPhase::Blocked,
+                                        Some(reason.clone()),
+                                        ts,
+                                    )?;
+                                    tr.set(
+                                        &onboard_operation_key(operation),
+                                        &encode_onboard_record(&updated),
+                                    );
+                                    Ok(updated)
+                                }
+                            }
+                        }
+                        .await,
+                    )
+                }
+            })
+            .await
+            .map_err(CatalogError::from)?
+    }
+
+    /// Refresh a device's live execution-permit lease during pending onboarding.
+    /// Returns `Ok(true)` once the library is `online` (or has no pending onboarding record,
+    /// meaning the caller can stop refreshing); returns `Ok(false)` while onboarding is still
+    /// pending. Atomically attempts `try_complete_onboarding_at` in the same transaction.
+    pub(crate) async fn refresh_onboard_device_lease(
+        &self,
+        changer_serial: &str,
+        device_serial: &str,
+        claim: DeviceClaim,
+        ttl_millis: u64,
+    ) -> Result<bool> {
+        control::validate_physical_serial(changer_serial)?;
+        control::validate_physical_serial(device_serial)?;
+        let ts = now_millis();
+        let expires_at_millis = ts.saturating_add(ttl_millis.max(1));
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let Some(op_bytes) =
+                            tr.get(&onboard_serial_key(changer_serial), false).await?
+                        else {
+                            return Ok(true);
+                        };
+                        let operation = uuid_from(&op_bytes)?;
+                        let Some(raw) = tr.get(&onboard_operation_key(operation), false).await?
+                        else {
+                            return Ok(true);
+                        };
+                        let current = decode_onboard_record(&raw)?;
+                        if current.phase == LibraryOnboardPhase::Online {
+                            return Ok(true);
+                        }
+                        let lease = StoredOnboardDeviceLease {
+                            version: SCHEMA_VERSION,
+                            node: claim.node,
+                            round: claim.round,
+                            expires_at_millis,
+                        };
+                        tr.set(
+                            &onboard_device_lease_key(changer_serial, device_serial),
+                            &encode_onboard_device_lease(&lease),
+                        );
+                        try_complete_onboarding_at(&tr, changer_serial).await
+                    }
+                    .await,
+                )
+            })
+            .await
+            .map_err(CatalogError::from)?
+    }
+
+    /// Best-effort clear of a device's onboarding liveness lease when the actor
+    /// gracefully stops or loses its execution permit while onboarding is pending.
+    pub(crate) async fn clear_onboard_device_lease(
+        &self,
+        changer_serial: &str,
+        device_serial: &str,
+        claim: DeviceClaim,
+    ) -> Result<()> {
+        control::validate_physical_serial(changer_serial)?;
+        control::validate_physical_serial(device_serial)?;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let key = onboard_device_lease_key(changer_serial, device_serial);
+                        if let Some(raw) = tr.get(&key, false).await? {
+                            let lease = decode_onboard_device_lease(&raw)?;
+                            if lease.node == claim.node && lease.round == claim.round {
+                                tr.clear(&key);
+                            }
+                        }
+                        Ok(())
+                    }
+                    .await,
+                )
+            })
+            .await
+            .map_err(CatalogError::from)?
+    }
+
     /// Transition an in-progress `onboarding` record for `changer_serial` to `blocked`
     /// with a structured reason, preserving all FDB library and route records.
     /// No-op (`Ok(None)`) if the library has no onboarding record or is already `online`;
@@ -1412,6 +1601,76 @@ mod tests {
         assert!(
             transition_onboard_record(online, LibraryOnboardPhase::Onboarding, None, 500).is_err()
         );
+    }
+
+    #[test]
+    fn matches_record_checks_canonical_user_request_only() {
+        let op = Uuid::new_v4();
+        let ns = Uuid::new_v4();
+        let first_record = LibraryOnboardRecord {
+            operation: op,
+            changer_serial: "LIB-IDEMP".into(),
+            namespace: ns,
+            name: Some("lab".into()),
+            changer_target_port: Some("0x500507630f001111".into()),
+            requested_changer_target_port: None,
+            drive_serials: vec!["DRV-A".into(), "DRV-B".into()],
+            phase: LibraryOnboardPhase::Onboarding,
+            reason: None,
+            updated_at_millis: 100,
+        };
+
+        // Concurrent identical PUT omitting changer_target_port that auto-discovered a different port
+        // (and even a different transient drive list) must match on canonical user request!
+        let second_input = validate_onboard_input(LibraryOnboardInput {
+            operation: op,
+            changer_serial: "LIB-IDEMP".into(),
+            namespace: ns,
+            name: Some("lab".into()),
+            changer_target_port: Some("0x500507630f002222".into()),
+            requested_changer_target_port: None,
+            drive_serials: vec!["DRV-A".into()],
+        })
+        .unwrap();
+        assert!(matches_record(&second_input, &first_record));
+
+        // Changing any canonical user request field must NOT match (returns Conflict).
+        let diff_port = validate_onboard_input(LibraryOnboardInput {
+            operation: op,
+            changer_serial: "LIB-IDEMP".into(),
+            namespace: ns,
+            name: Some("lab".into()),
+            changer_target_port: Some("0x500507630f001111".into()),
+            requested_changer_target_port: Some("0x500507630f001111".into()),
+            drive_serials: vec!["DRV-A".into(), "DRV-B".into()],
+        })
+        .unwrap();
+        assert!(!matches_record(&diff_port, &first_record));
+
+        let diff_name = validate_onboard_input(LibraryOnboardInput {
+            operation: op,
+            changer_serial: "LIB-IDEMP".into(),
+            namespace: ns,
+            name: Some("other".into()),
+            changer_target_port: Some("0x500507630f001111".into()),
+            requested_changer_target_port: None,
+            drive_serials: vec!["DRV-A".into(), "DRV-B".into()],
+        })
+        .unwrap();
+        assert!(!matches_record(&diff_name, &first_record));
+    }
+
+    #[test]
+    fn onboard_device_lease_roundtrip() {
+        let lease = StoredOnboardDeviceLease {
+            version: SCHEMA_VERSION,
+            node: 2,
+            round: 42,
+            expires_at_millis: 9_999_999,
+        };
+        let encoded = encode_onboard_device_lease(&lease);
+        let decoded = decode_onboard_device_lease(&encoded).unwrap();
+        assert_eq!(decoded, lease);
     }
 
     fn boot_fdb() {

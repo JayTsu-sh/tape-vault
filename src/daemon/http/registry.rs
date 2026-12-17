@@ -124,6 +124,29 @@ impl DynamicLibraryRegistry {
         state.drives.extend(drives);
     }
 
+    /// Update only metadata route, library config, and display name without
+    /// touching locally attached changers, drives, or recall sets.
+    #[cfg(feature = "fdb")]
+    pub fn upsert_metadata_route(
+        &self,
+        library: LibraryConfig,
+        route: ActiveLibraryRoute,
+        name: Option<String>,
+    ) {
+        let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let serial = library.changer_serial.clone();
+        state.libraries.insert(serial.clone(), library);
+        state.routes.insert(serial.clone(), route);
+        match name {
+            Some(name) => {
+                state.library_names.insert(serial, name);
+            }
+            None => {
+                state.library_names.remove(&serial);
+            }
+        }
+    }
+
     pub fn register_control_library(&self, library: LibraryConfig, changer: Option<SharedStatus>) {
         let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let serial = library.changer_serial.clone();

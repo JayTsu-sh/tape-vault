@@ -58,6 +58,20 @@ pub fn spawn_changer_actor(
     writable: bool,
     open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
 ) -> Result<LibraryRuntime> {
+    let (runtime, _) =
+        spawn_changer_actor_with_handle(control, drives, node, events, writable, open)?;
+    Ok(runtime)
+}
+
+/// 同 [`spawn_changer_actor`]，额外返回执行器线程句柄，供失败回滚时先停机并 `join` 再释放设备锁。
+pub fn spawn_changer_actor_with_handle(
+    control: DeviceCatalog,
+    drives: Vec<String>,
+    node: u8,
+    events: mpsc::Sender<NodeInput>,
+    writable: bool,
+    open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
+) -> Result<(LibraryRuntime, std::thread::JoinHandle<()>)> {
     for drive in &drives {
         super::drive::scope(&control.serial, drive)?;
     }
@@ -72,7 +86,7 @@ pub fn spawn_changer_actor(
         exec,
         status: Arc::new(Mutex::new(RaftNodeStatus::default())),
     };
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name(format!("ltfsd-changer-{}", runtime.id))
         .spawn(move || {
             Worker {
@@ -84,7 +98,7 @@ pub fn spawn_changer_actor(
             }
             .run(Arc::new(open), inbox)
         })?;
-    Ok(runtime)
+    Ok((runtime, handle))
 }
 
 struct Worker {
@@ -103,6 +117,7 @@ struct Active {
     inventory_due: Instant,
     pending_inventory: Option<serde_json::Value>,
     onboarding_confirmed: bool,
+    onboard_lease_due: Instant,
     rescan_due: Instant,
     pending_rescan: Option<(ManagementRequest, ChangerRescanSample)>,
     moves: media_move::MoveProgress,
@@ -118,6 +133,62 @@ struct Active {
 impl Worker {
     fn event(&self, event: ExecEvent) {
         let _ = self.events.send(NodeInput::Exec(event));
+    }
+
+    async fn refresh_onboard_lease(&self, active: &mut Active, permit: &Permission) {
+        if active.onboarding_confirmed || Instant::now() < active.onboard_lease_due {
+            return;
+        }
+        let Some(deadline) = permit.deadline(active.claim.round, Phase::Serving) else {
+            return;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let ttl_millis = remaining.as_millis().min(u64::MAX as u128) as u64;
+        match tokio::time::timeout(
+            Duration::from_millis(500),
+            self.control.catalog.refresh_onboard_device_lease(
+                &self.control.serial,
+                &self.control.serial,
+                active.claim,
+                ttl_millis,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(true)) => active.onboarding_confirmed = true,
+            Ok(Ok(false)) => {
+                active.onboard_lease_due = Instant::now()
+                    + (remaining / 3).clamp(Duration::from_millis(200), Duration::from_secs(1));
+            }
+            Ok(Err(error)) => {
+                log::debug!(
+                    "带库 {} 机械手刷新纳管活体租约失败：{error}",
+                    self.control.serial
+                );
+                active.onboard_lease_due = Instant::now() + Duration::from_millis(250);
+            }
+            Err(_) => {
+                active.onboard_lease_due = Instant::now() + Duration::from_millis(250);
+            }
+        }
+    }
+
+    async fn clear_onboard_lease(&self, active: &Active) {
+        if active.onboarding_confirmed {
+            return;
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            self.control.catalog.clear_onboard_device_lease(
+                &self.control.serial,
+                &self.control.serial,
+                active.claim,
+            ),
+        )
+        .await;
     }
 
     async fn fence(
@@ -162,6 +233,7 @@ impl Worker {
             inventory_due: Instant::now(),
             pending_inventory: None,
             onboarding_confirmed: false,
+            onboard_lease_due: Instant::now(),
             rescan_due: Instant::now(),
             pending_rescan: None,
             moves: media_move::MoveProgress::default(),
@@ -423,6 +495,7 @@ impl Worker {
     }
 
     async fn tick(&self, active: &mut Active, permit: &Permission) -> Result<()> {
+        self.refresh_onboard_lease(active, permit).await;
         if active.pending_rescan.is_some() {
             self.poll_rescan(active, permit).await?;
             return Ok(());
@@ -953,6 +1026,7 @@ impl Worker {
                         .is_some_and(|a| round.is_none_or(|r| r == a.claim.round))
                         && let (Some(a), Some(permit)) = (active.take(), permission.as_ref())
                     {
+                        runtime.block_on(self.clear_onboard_lease(&a));
                         permit.close(a.claim.round);
                     }
                 }
@@ -980,6 +1054,7 @@ impl Worker {
             }
         };
         if let (Some(a), Some(permit)) = (active.take(), permission.as_deref()) {
+            runtime.block_on(self.clear_onboard_lease(&a));
             permit.close(a.claim.round);
         }
         stop.store(true, Ordering::Release);

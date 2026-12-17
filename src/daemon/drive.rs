@@ -70,6 +70,21 @@ pub fn spawn_drive_actor(
     writable: bool,
     open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
 ) -> Result<(LibraryRuntime, DriveHandle)> {
+    let (runtime, reader, _) =
+        spawn_drive_actor_with_handle(control, drive, node, files, events, writable, open)?;
+    Ok((runtime, reader))
+}
+
+/// 同 [`spawn_drive_actor`]，额外返回执行器线程句柄，供失败回滚时先停机并 `join` 再释放设备锁。
+pub fn spawn_drive_actor_with_handle(
+    control: DeviceCatalog,
+    drive: String,
+    node: u8,
+    files: Arc<FileService>,
+    events: mpsc::Sender<NodeInput>,
+    writable: bool,
+    open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
+) -> Result<(LibraryRuntime, DriveHandle, std::thread::JoinHandle<()>)> {
     let scope = scope(&control.serial, &drive)?;
     let scoped = scoped_sender(scope.clone(), events);
     let (exec, requests) = mpsc::channel();
@@ -94,7 +109,7 @@ pub fn spawn_drive_actor(
         exec,
         status: context.status.clone(),
     };
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name(format!("ltfsd-drive-{drive}"))
         .spawn(move || {
             Worker {
@@ -107,7 +122,7 @@ pub fn spawn_drive_actor(
             }
             .run(Arc::new(open), requests)
         })?;
-    Ok((runtime, reader))
+    Ok((runtime, reader, handle))
 }
 
 struct Worker {
@@ -139,6 +154,8 @@ struct ActiveDrive {
     reclaim_due: Instant,
     reclaim_loan: Option<Arc<AtomicBool>>,
     tape_poll: monitor::TapePoll,
+    onboarding_confirmed: bool,
+    onboard_lease_due: Instant,
 }
 
 pub(super) fn catalog(error: crate::managed_catalog::CatalogError) -> TapeError {
@@ -162,6 +179,63 @@ fn is_superseded_round_error(error: &TapeError) -> bool {
 impl Worker {
     fn event(&self, event: ExecEvent) {
         let _ = self.events.send(NodeInput::Exec(event));
+    }
+
+    async fn refresh_onboard_lease(&self, active: &mut ActiveDrive, permit: &Permission) {
+        if active.onboarding_confirmed || Instant::now() < active.onboard_lease_due {
+            return;
+        }
+        let Some(deadline) = permit.deadline(active.claim.round, Phase::Serving) else {
+            return;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let ttl_millis = remaining.as_millis().min(u64::MAX as u128) as u64;
+        match tokio::time::timeout(
+            Duration::from_millis(500),
+            self.control.catalog.refresh_onboard_device_lease(
+                &self.control.serial,
+                &self.drive,
+                active.claim,
+                ttl_millis,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(true)) => active.onboarding_confirmed = true,
+            Ok(Ok(false)) => {
+                active.onboard_lease_due = Instant::now()
+                    + (remaining / 3).clamp(Duration::from_millis(200), Duration::from_secs(1));
+            }
+            Ok(Err(error)) => {
+                log::debug!(
+                    "带库 {} 驱动器 {} 刷新纳管活体租约失败：{error}",
+                    self.control.serial,
+                    self.drive
+                );
+                active.onboard_lease_due = Instant::now() + Duration::from_millis(250);
+            }
+            Err(_) => {
+                active.onboard_lease_due = Instant::now() + Duration::from_millis(250);
+            }
+        }
+    }
+
+    async fn clear_onboard_lease(&self, drive: &ActiveDrive) {
+        if drive.onboarding_confirmed {
+            return;
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            self.control.catalog.clear_onboard_device_lease(
+                &self.control.serial,
+                &self.drive,
+                drive.claim,
+            ),
+        )
+        .await;
     }
 
     async fn read_drive<'a>(
@@ -253,6 +327,8 @@ impl Worker {
             validation_proof: None,
             unassign_command: None,
             tape_poll: monitor::TapePoll::new(),
+            onboarding_confirmed: false,
+            onboard_lease_due: Instant::now(),
         })
     }
 
@@ -839,6 +915,11 @@ impl Worker {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if let (Some(drive), Some(permit)) = (active.as_mut(), permission.as_deref())
+                        && permit.allows(drive.claim.round, Phase::Serving)
+                    {
+                        runtime.block_on(self.refresh_onboard_lease(drive, permit));
+                    }
+                    if let (Some(drive), Some(permit)) = (active.as_mut(), permission.as_deref())
                         && !drive.reclaim_borrowed()
                         && permit.allows(drive.claim.round, Phase::Serving)
                         && let Err(error) = runtime.block_on(self.recall(drive, permit))
@@ -933,6 +1014,12 @@ impl Worker {
                             self.event(ExecEvent::Fenced { round });
                         }
                         Err(error) => {
+                            log::warn!(
+                                "带库 {} 驱动器 {} 第 {} 轮隔离失败：{error}",
+                                self.control.serial,
+                                self.drive,
+                                round
+                            );
                             if !is_superseded_round_error(&error)
                                 && let Err(fdb_err) = runtime.block_on(
                                     self.control.catalog.mark_library_onboard_blocked_by_serial(
@@ -981,6 +1068,12 @@ impl Worker {
                             });
                         }
                         Err(error) => {
+                            log::warn!(
+                                "带库 {} 驱动器 {} 第 {} 轮恢复失败：{error}",
+                                self.control.serial,
+                                self.drive,
+                                round
+                            );
                             if !is_superseded_round_error(&error)
                                 && let Err(fdb_err) = runtime.block_on(
                                     self.control.catalog.mark_library_onboard_blocked_by_serial(
@@ -1286,11 +1379,12 @@ impl Worker {
                     {
                         if let Some((epoch, volume)) = drive
                             .writer
-                            .zip(drive.owner.map(|o| o.volume))
+                            .zip(drive.owner.as_ref().map(|o| o.volume))
                             .or(drive.yielded)
                         {
                             stopped_writer = Some((drive.claim.round, epoch, volume));
                         }
+                        runtime.block_on(self.clear_onboard_lease(&drive));
                         permit.close(drive.claim.round);
                     }
                 }
@@ -1302,6 +1396,7 @@ impl Worker {
             }
         }
         if let (Some(permit), Some(drive)) = (&permission, active.take()) {
+            runtime.block_on(self.clear_onboard_lease(&drive));
             permit.close(drive.claim.round);
         }
         stop_probe.store(true, Ordering::Release);

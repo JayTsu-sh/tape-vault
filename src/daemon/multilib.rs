@@ -795,6 +795,82 @@ fn poll_directories(running: &mut BTreeMap<String, Running>) -> Result<()> {
     Ok(())
 }
 
+/// 原子批量附加一组带库执行器：先在临时列表完成配置校验、实例号分配和协调器构建，
+/// 仅当全部成功时才一次性写入 `config`、`state.controls` 与 `running`，避免部分插入
+/// 导致失败时遗留无设备锁运行的执行器。
+fn attach_runtimes_batch(
+    config: &mut LibrariesConfig,
+    cfg: &NodeConfig,
+    state: &mut ClusterState,
+    running: &mut BTreeMap<String, Running>,
+    library: LibraryConfig,
+    added: Vec<LibraryRuntime>,
+    mut next_instance: impl FnMut() -> Result<u64>,
+) -> Result<()> {
+    let mut next_config = config.clone();
+    next_config.register_library(library)?;
+    let validity = cfg
+        .coordination
+        .as_ref()
+        .ok_or_else(|| invalid("多库需要执行许可配置"))?
+        .validity;
+
+    let mut seen_ids = std::collections::HashSet::with_capacity(added.len());
+    for runtime in &added {
+        if !seen_ids.insert(runtime.id.as_str()) {
+            return Err(invalid(format!(
+                "批量附加包含重复执行器作用域 {}",
+                runtime.id
+            )));
+        }
+    }
+
+    let mut staged: Vec<(String, Running)> = Vec::with_capacity(added.len());
+    for runtime in added {
+        if running.contains_key(&runtime.id) {
+            continue;
+        }
+        let coordination = CoordinationConfig {
+            group: runtime.group.clone(),
+            validity,
+        };
+        let mut coordinator = Coordinator::new(
+            cfg.id,
+            next_instance()?,
+            coordination.clone(),
+            cfg.cooldown,
+            &runtime.exec,
+        )?;
+        coordinator.set_scope(runtime.id.clone());
+        let mut local_cfg = cfg.clone();
+        local_cfg.coordination = Some(coordination);
+        local_cfg.drives = runtime.drives;
+        local_cfg.directory_file = runtime.directory_file.clone();
+        local_cfg.status_file = None;
+        let id = runtime.id.clone();
+        staged.push((
+            id,
+            Running {
+                runtime,
+                coordinator,
+                directory: None,
+                catalog_job: None,
+                directory_queue: VecDeque::new(),
+                cfg: local_cfg,
+                local: "启动中".into(),
+                last_status: String::new(),
+            },
+        ));
+    }
+
+    *config = next_config;
+    for (id, entry) in staged {
+        state.controls.entry(id.clone()).or_default();
+        running.insert(id, entry);
+    }
+    Ok(())
+}
+
 /// 单一 Raft 循环；每库独立 Coordinator 和 ReadIndex 上下文。所有快照一起覆盖同一全局索引。
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -1190,51 +1266,15 @@ pub fn run_with_library_hook(
                 let result = if shutdown.is_some() {
                     Err(invalid("节点正在停机，拒绝动态注册带库"))
                 } else {
-                    (|| -> Result<()> {
-                        config.register_library(library)?;
-                        let validity = cfg
-                            .coordination
-                            .as_ref()
-                            .ok_or_else(|| invalid("多库需要执行许可配置"))?
-                            .validity;
-                        for runtime in added {
-                            if running.contains_key(&runtime.id) {
-                                continue;
-                            }
-                            state.controls.entry(runtime.id.clone()).or_default();
-                            let coordination = CoordinationConfig {
-                                group: runtime.group.clone(),
-                                validity,
-                            };
-                            let mut coordinator = Coordinator::new(
-                                cfg.id,
-                                store.next_instance()?,
-                                coordination.clone(),
-                                cfg.cooldown,
-                                &runtime.exec,
-                            )?;
-                            coordinator.set_scope(runtime.id.clone());
-                            let mut local_cfg = cfg.clone();
-                            local_cfg.coordination = Some(coordination);
-                            local_cfg.drives = runtime.drives;
-                            local_cfg.directory_file = runtime.directory_file.clone();
-                            local_cfg.status_file = None;
-                            running.insert(
-                                runtime.id.clone(),
-                                Running {
-                                    runtime,
-                                    coordinator,
-                                    directory: None,
-                                    catalog_job: None,
-                                    directory_queue: VecDeque::new(),
-                                    cfg: local_cfg,
-                                    local: "启动中".into(),
-                                    last_status: String::new(),
-                                },
-                            );
-                        }
-                        Ok(())
-                    })()
+                    attach_runtimes_batch(
+                        &mut config,
+                        &cfg,
+                        &mut state,
+                        &mut running,
+                        library,
+                        added,
+                        || store.next_instance(),
+                    )
                 };
                 let _ = reply.send(result);
             }
@@ -3283,5 +3323,169 @@ mod tests {
             h.join().unwrap().unwrap();
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn attach_runtimes_batch_is_atomic_on_second_runtime_failure() {
+        let mut config = LibrariesConfig::empty();
+        let cfg = NodeConfig {
+            id: 1,
+            peers: vec![1],
+            tick: Duration::from_millis(50),
+            heartbeat_ticks: 2,
+            election_ticks: 10,
+            cooldown: Duration::from_millis(50),
+            snapshot: SnapshotPolicy::default(),
+            shutdown_grace: Duration::from_secs(5),
+            coordination: Some(CoordinationConfig {
+                group: "test-group".into(),
+                validity: Duration::from_secs(5),
+            }),
+            drives: 0,
+            directory_file: None,
+            status_file: None,
+        };
+        let mut state = ClusterState::new(&config);
+        let mut running = BTreeMap::new();
+        let lib = LibraryConfig {
+            changer_serial: "LIB-ATOMIC".into(),
+            changer_target_port: None,
+            drive_serials: vec!["DRV-A".into(), "DRV-B".into()],
+        };
+
+        // Case 1: next_instance() fails on the 2nd runtime.
+        let (tx1, _rx1) = mpsc::channel();
+        let (tx2, _rx2) = mpsc::channel();
+        let batch1 = vec![
+            LibraryRuntime {
+                id: "@drive/LIB-ATOMIC/DRV-A".into(),
+                group: "@drive/LIB-ATOMIC/DRV-A".into(),
+                drives: 1,
+                directory_file: None,
+                exec: tx1,
+                status: Arc::new(std::sync::Mutex::new(RaftNodeStatus::default())),
+            },
+            LibraryRuntime {
+                id: "LIB-ATOMIC".into(),
+                group: "LIB-ATOMIC".into(),
+                drives: 0,
+                directory_file: None,
+                exec: tx2,
+                status: Arc::new(std::sync::Mutex::new(RaftNodeStatus::default())),
+            },
+        ];
+        let mut calls = 0u64;
+        let err = attach_runtimes_batch(
+            &mut config,
+            &cfg,
+            &mut state,
+            &mut running,
+            lib.clone(),
+            batch1,
+            || {
+                calls += 1;
+                if calls == 2 {
+                    Err(invalid("injected next_instance failure on 2nd runtime"))
+                } else {
+                    Ok(calls)
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("injected next_instance failure"));
+        assert!(
+            running.is_empty(),
+            "running must remain untouched when 2nd runtime fails"
+        );
+        assert!(
+            !state.controls.contains_key("@drive/LIB-ATOMIC/DRV-A")
+                && !state.controls.contains_key("LIB-ATOMIC"),
+            "state.controls must remain untouched on staging failure"
+        );
+        assert!(
+            config.resolve_library("LIB-ATOMIC").is_none(),
+            "config must remain untouched on staging failure"
+        );
+
+        // Case 2: Coordinator::new() fails on the 2nd runtime (dropped exec receiver).
+        let (tx1, _rx1) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        drop(rx2);
+        let batch2 = vec![
+            LibraryRuntime {
+                id: "@drive/LIB-ATOMIC/DRV-A".into(),
+                group: "@drive/LIB-ATOMIC/DRV-A".into(),
+                drives: 1,
+                directory_file: None,
+                exec: tx1,
+                status: Arc::new(std::sync::Mutex::new(RaftNodeStatus::default())),
+            },
+            LibraryRuntime {
+                id: "LIB-ATOMIC".into(),
+                group: "LIB-ATOMIC".into(),
+                drives: 0,
+                directory_file: None,
+                exec: tx2,
+                status: Arc::new(std::sync::Mutex::new(RaftNodeStatus::default())),
+            },
+        ];
+        let mut next_id = 10u64;
+        let err = attach_runtimes_batch(
+            &mut config,
+            &cfg,
+            &mut state,
+            &mut running,
+            lib.clone(),
+            batch2,
+            || {
+                next_id += 1;
+                Ok(next_id)
+            },
+        )
+        .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert!(
+            running.is_empty(),
+            "running must remain untouched when Coordinator::new fails on 2nd runtime"
+        );
+        assert!(
+            config.resolve_library("LIB-ATOMIC").is_none(),
+            "config must remain untouched when Coordinator::new fails"
+        );
+
+        // Case 3: Duplicate runtime IDs in the same batch are rejected without partial mutation.
+        let (tx1, _rx1) = mpsc::channel();
+        let (tx2, _rx2) = mpsc::channel();
+        let batch_dup = vec![
+            LibraryRuntime {
+                id: "LIB-ATOMIC".into(),
+                group: "LIB-ATOMIC".into(),
+                drives: 0,
+                directory_file: None,
+                exec: tx1,
+                status: Arc::new(std::sync::Mutex::new(RaftNodeStatus::default())),
+            },
+            LibraryRuntime {
+                id: "LIB-ATOMIC".into(),
+                group: "LIB-ATOMIC".into(),
+                drives: 0,
+                directory_file: None,
+                exec: tx2,
+                status: Arc::new(std::sync::Mutex::new(RaftNodeStatus::default())),
+            },
+        ];
+        assert!(
+            attach_runtimes_batch(
+                &mut config,
+                &cfg,
+                &mut state,
+                &mut running,
+                lib,
+                batch_dup,
+                || Ok(99),
+            )
+            .is_err()
+        );
+        assert!(running.is_empty());
     }
 }

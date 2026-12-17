@@ -213,7 +213,10 @@ pub(super) fn run_libraries(
         let config = LibrariesConfig::from_managed(startup.attached_configs)?;
         let group = multilib::fdb_cluster_group(&ids);
         let (tx_attach, handle) =
-            tape_rs::daemon::http::onboard::spawn_library_attacher(attach_cfg)?;
+            tape_rs::daemon::http::onboard::spawn_library_attacher_with_retries(
+                attach_cfg,
+                startup.skipped_libraries,
+            )?;
         (config, group, Some(tx_attach), Some(handle))
     };
     let gateway_files = if drive_service.is_some() {

@@ -23,7 +23,7 @@ use tape_rs::daemon::http::control::dynamic_control_router;
 use tape_rs::daemon::http::discover::{DiscoverConfig, discover_router};
 use tape_rs::daemon::http::onboard::{
     LibraryAttachConfig, OnboardConfig, attach_startup_libraries, onboard_router,
-    spawn_library_attacher,
+    spawn_library_attacher_with_retries,
 };
 use tape_rs::daemon::media_read::ReadStorageBudget;
 use tape_rs::daemon::multilib::{
@@ -197,7 +197,8 @@ impl ClusterHarness {
                 LibrariesConfig::from_managed(startup.attached_configs).unwrap()
             };
 
-            let (attach_tx, attach_thread) = spawn_library_attacher(attach_cfg).unwrap();
+            let (attach_tx, attach_thread) =
+                spawn_library_attacher_with_retries(attach_cfg, startup.skipped_libraries).unwrap();
 
             let discover_registry = registry.clone();
             let discover_cfg = DiscoverConfig::new(
@@ -312,6 +313,20 @@ impl ClusterHarness {
             .find(|n| n.id != leader)
             .unwrap_or(&self.nodes[0])
             .addr
+    }
+
+    fn stop_node(&mut self, node_id: u64) {
+        if let Some(n) = self.nodes.iter_mut().find(|n| n.id == node_id) {
+            let _ = n.tx.send(NodeInput::Shutdown);
+            n.http_task.abort();
+            if let Some(h) = n.raft_thread.take() {
+                let _ = h.join();
+            }
+            if let Some(h) = n.attach_thread.take() {
+                let _ = h.join();
+            }
+            n._startup_locks.clear();
+        }
     }
 
     fn shutdown_keep_data(mut self) -> PathBuf {
@@ -2267,7 +2282,15 @@ async fn drive_pr_fence_failure_blocks_onboarding_until_all_drives_ready() {
     sim_lib.enable_changer_pr();
 
     let topology = SimTopology::new();
-    attach_sim_library(&topology, &sim_lib, 10, &[None]);
+    // Changer and Drive B are visible on all 3 nodes; Drive A is ONLY visible on Node 1!
+    for node_id in [1u64, 2, 3] {
+        let init = node_id as u32;
+        topology.attach_changer(node_id, "/dev/sg10", &sim_lib, init, None);
+        if node_id == 1 {
+            topology.attach_drive(node_id, "/dev/sg11", &sim_lib, 0, init, None);
+        }
+        topology.attach_drive(node_id, "/dev/sg12", &sim_lib, 1, init, None);
+    }
 
     // Inject an external PR reservation on Drive B right after FDB admission/Raft replication
     // when the first node attaches the library (after preflight passed).
@@ -2283,10 +2306,10 @@ async fn drive_pr_fence_failure_blocks_onboarding_until_all_drives_ready() {
         Ok(Vec::new())
     });
 
-    let cluster =
+    let mut cluster =
         ClusterHarness::start_zero_library_with_lock(catalog.clone(), topology.clone(), lock_hook)
             .await;
-    let addr = cluster.follower_addr();
+    let addr = cluster.nodes.iter().find(|n| n.id == 2).unwrap().addr;
 
     let op = Uuid::new_v4();
     let ns = Uuid::new_v4();
@@ -2334,9 +2357,20 @@ async fn drive_pr_fence_failure_blocks_onboarding_until_all_drives_ready() {
         "expected drive_fence_failed({drv_b}) reason, got: {blocked}"
     );
 
-    // Double-check library stays non-online even after inventory is present.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let (st, still_blocked) = http_request(
+    // Wait briefly so Drive A on Node 1 has confirmed Idle in FDB, then stop Node 1 while Drive B
+    // is still blocked by external PR!
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    cluster.stop_node(1);
+
+    // Release Drive B's external PR while Node 1 (sole node seeing Drive A) is down!
+    let ext_drive_b = sim_lib.drive_as(1, 99);
+    reservation::release_and_unregister(&ext_drive_b, ext_key).unwrap();
+
+    // Wait past the execution permit window: Drive B becomes ready on Node 2/3,
+    // but Drive A's owner (Node 1) is down and its live lease has cleared/expired.
+    // The library MUST NOT transition to online while Drive A has no live owner!
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    let (st, still_not_online) = http_request(
         addr,
         "GET",
         &format!("/admin/libraries/onboard/{op}"),
@@ -2345,28 +2379,37 @@ async fn drive_pr_fence_failure_blocks_onboarding_until_all_drives_ready() {
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(
-        still_blocked["phase"], "blocked",
-        "library must remain blocked while Drive B is unfenced: {still_blocked}"
+    assert_ne!(
+        still_not_online["phase"], "online",
+        "library MUST NOT transition to online while sole owner of Drive A (Node 1) is down: {still_not_online}"
     );
 
-    // Release Drive B's external PR -> original operation must converge cleanly to online!
-    let ext_drive_b = sim_lib.drive_as(1, 99);
-    reservation::release_and_unregister(&ext_drive_b, ext_key).unwrap();
+    // Restore Drive A visibility on live Node 2 so Drive A can be fenced by a live owner
+    // and regain an active execution permit & live onboarding lease!
+    topology.attach_drive(2, "/dev/sg21", &sim_lib, 0, 2, None);
 
-    let (st, resume_body) = http_request(
-        addr,
-        "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
-        &[],
-        Some(&req_body),
-    )
-    .await;
-    assert!(
-        st == 202 || st == 200,
-        "expected 202/200 on resume, got {st}: {resume_body}"
-    );
-    let online = wait_onboard_online(addr, op).await;
+    // Poll until the cluster transitions blocked -> online once all drives + changer
+    // hold live execution permits again (no manual PUT needed).
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let online = loop {
+        let (st, body) = http_request(
+            addr,
+            "GET",
+            &format!("/admin/libraries/onboard/{op}"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "GET onboard status failed: {body}");
+        if body["phase"] == "online" {
+            break body;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "library did not converge to online after Drive A regained a live owner: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert_eq!(online["phase"], "online");
     assert_eq!(online["operation"], op.to_string());
 
@@ -2914,4 +2957,247 @@ async fn explicit_wwpn_dvcid_failure_returns_412_with_zero_fdb_writes() {
     );
 
     cluster.shutdown();
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn metadata_only_router_refreshes_routes_after_online_onboarding() {
+    use tape_rs::managed_catalog::LibraryOnboardInput;
+
+    let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    boot_fdb();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
+
+    // Start a metadata-only router at 0 libraries (simulating --fdb-metadata-readonly).
+    let router = tape_rs::daemon::http::catalog::metadata_only_router(
+        catalog.clone(),
+        std::collections::BTreeMap::new(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+    let lib_serial = format!("META-{suffix}");
+    let drv_serial = format!("DRVMETA-{suffix}");
+
+    // Initially unknown -> 404 on per-library route.
+    let (st, _) = http_request(
+        addr,
+        "GET",
+        &format!("/libraries/{lib_serial}/admin/library"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, 404);
+
+    // Onboard a new library in FDB without restarting the metadata-only router.
+    let op = Uuid::new_v4();
+    let ns = Uuid::new_v4();
+    catalog
+        .admit_library_onboard(LibraryOnboardInput {
+            operation: op,
+            changer_serial: lib_serial.clone(),
+            namespace: ns,
+            name: Some("meta-refreshed".into()),
+            changer_target_port: None,
+            requested_changer_target_port: None,
+            drive_serials: vec![drv_serial],
+        })
+        .await
+        .unwrap();
+    catalog.mark_library_onboard_online(op).await.unwrap();
+
+    // Direct per-library query must succeed immediately via route-miss refresh!
+    let ns_header = ns.to_string();
+    let (st, lib_body) = http_request(
+        addr,
+        "GET",
+        &format!("/libraries/{lib_serial}/admin/library"),
+        &[("x-tapers-catalog-namespace", ns_header.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(
+        st, 200,
+        "metadata-only router should refresh route on miss: {lib_body}"
+    );
+    assert_eq!(lib_body["library_serial"], lib_serial);
+
+    // GET /admin/libraries must also include the newly onboarded library without restart!
+    let (st, list_body) = http_request(addr, "GET", "/admin/libraries", &[], None).await;
+    assert_eq!(st, 200, "GET /admin/libraries failed: {list_body}");
+    let items = list_body["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|item| item["library_serial"] == lib_serial),
+        "newly onboarded library missing from /admin/libraries: {list_body}"
+    );
+
+    task.abort();
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn lost_raft_replication_ack_when_already_online_returns_200_ok() {
+    let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    boot_fdb();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
+
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+    let lib_serial = format!("LOSTACK-{suffix}");
+    let drv_serial = format!("DRVLOST-{suffix}");
+    let sim_lib = SimLibrary::with_serials(lib_serial.clone(), vec![drv_serial], 2, 1);
+    sim_lib.enable_changer_pr();
+
+    let topology = SimTopology::new();
+    topology.attach_changer(1, "/dev/sg10", &sim_lib, 1, None);
+    topology.attach_drive(1, "/dev/sg11", &sim_lib, 0, 1, None);
+
+    let (node_tx, node_rx) = mpsc::channel::<NodeInput>();
+    let op = Uuid::new_v4();
+    let ns = Uuid::new_v4();
+
+    // Simulate Leader applying RegisterLibrary and the library reaching `online`,
+    // while the Raft replication response is lost (reply channel dropped)!
+    let catalog_for_node = catalog.clone();
+    let node_thread = thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        if let Ok(NodeInput::Admin { reply, .. }) = node_rx.recv() {
+            rt.block_on(catalog_for_node.mark_library_onboard_online(op))
+                .unwrap();
+            drop(reply);
+        }
+    });
+
+    let discover_cfg = DiscoverConfig::new(
+        1,
+        HashMap::new(),
+        Arc::new(topology.discovery_for(1)),
+        Arc::new(std::collections::BTreeSet::new),
+    );
+    let mut onboard_cfg = OnboardConfig::new(catalog.clone(), discover_cfg, node_tx);
+    onboard_cfg.replicate_timeout = Duration::from_millis(150);
+    let router = onboard_router(onboard_cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let (st, body) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/onboard/{op}"),
+        &[],
+        Some(&json!({
+            "version": 1,
+            "changer_serial": lib_serial,
+            "namespace": ns,
+            "name": "lost-ack"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st, 200,
+        "lost Raft ack after library already reached online must return 200 OK, got {st}: {body}"
+    );
+    assert_eq!(body["phase"], "online");
+    assert_eq!(body["operation"], op.to_string());
+
+    task.abort();
+    let _ = node_thread.join();
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn concurrent_admit_without_wwpn_reuses_first_commit_scope_idempotently() {
+    use tape_rs::managed_catalog::{LibraryOnboardInput, LibraryOnboardOutcome};
+
+    let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    boot_fdb();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
+
+    let op = Uuid::new_v4();
+    let ns = Uuid::new_v4();
+    let suffix = &op.simple().to_string()[..8];
+    let lib_serial = format!("IDEMP-{suffix}");
+    let drv_a = format!("DRVA-{suffix}");
+    let drv_b = format!("DRVB-{suffix}");
+    let wwpn_a = "0x5000e1117018600a";
+    let wwpn_b = "0x5000e1117018600b";
+
+    // Two concurrent identical PUTs omitting changer_target_port that auto-discovered
+    // different FC ports (A vs B) due to partial node timeouts during discovery.
+    let first = LibraryOnboardInput {
+        operation: op,
+        changer_serial: lib_serial.clone(),
+        namespace: ns,
+        name: Some("concurrent-no-wwpn".into()),
+        changer_target_port: Some(wwpn_a.into()),
+        requested_changer_target_port: None,
+        drive_serials: vec![drv_a.clone(), drv_b.clone()],
+    };
+    let second = LibraryOnboardInput {
+        operation: op,
+        changer_serial: lib_serial.clone(),
+        namespace: ns,
+        name: Some("concurrent-no-wwpn".into()),
+        changer_target_port: Some(wwpn_b.into()),
+        requested_changer_target_port: None,
+        drive_serials: vec![drv_a.clone()],
+    };
+
+    let first_out = catalog.admit_library_onboard(first).await.unwrap();
+    let first_port = match &first_out {
+        LibraryOnboardOutcome::Admitted { library, .. } => {
+            assert_eq!(library.changer_target_port.as_deref(), Some(wwpn_a));
+            library.changer_target_port.clone()
+        }
+        other => panic!("expected Admitted, got {other:?}"),
+    };
+
+    let second_out = catalog.admit_library_onboard(second).await.unwrap();
+    match second_out {
+        LibraryOnboardOutcome::Existing {
+            library, record, ..
+        } => {
+            assert_eq!(
+                library.changer_target_port, first_port,
+                "idempotent replay must preserve first commit's auto-selected port"
+            );
+            assert_eq!(
+                record.changer_target_port, first_port,
+                "record must preserve first commit's port"
+            );
+            assert_eq!(
+                library.drive_serials,
+                vec![drv_a.clone(), drv_b.clone()],
+                "idempotent replay must preserve first commit's drive list"
+            );
+        }
+        other => panic!("expected idempotent Existing (not Conflict), got {other:?}"),
+    }
+
+    // Specifying an explicit requested_changer_target_port differs from canonical request -> Conflict!
+    let conflicting = LibraryOnboardInput {
+        operation: op,
+        changer_serial: lib_serial,
+        namespace: ns,
+        name: Some("concurrent-no-wwpn".into()),
+        changer_target_port: Some(wwpn_b.into()),
+        requested_changer_target_port: Some(wwpn_b.into()),
+        drive_serials: vec![drv_a, drv_b],
+    };
+    assert!(matches!(
+        catalog.admit_library_onboard(conflicting).await.unwrap(),
+        LibraryOnboardOutcome::Conflict(_)
+    ));
 }

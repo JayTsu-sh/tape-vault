@@ -84,6 +84,63 @@ impl Context {
     ) -> Vec<crate::daemon::drive::DriveHandle> {
         self.registry.drives_for_library(serial)
     }
+
+    async fn refresh_metadata_routes(&self) {
+        if self.owner.is_some() {
+            return;
+        }
+        if let Ok(entries) = self.catalog.list_active_managed_libraries().await {
+            for (managed, route) in entries {
+                let name = managed.name.clone();
+                self.registry
+                    .upsert_metadata_route(managed.to_library_config(), route, name);
+            }
+        }
+    }
+
+    async fn refresh_metadata_route(&self, serial: &str) {
+        if self.owner.is_some() || self.registry.contains_route(serial) {
+            return;
+        }
+        if let Ok(Some((managed, route))) = self.catalog.get_active_managed_library(serial).await {
+            let name = managed.name.clone();
+            self.registry
+                .upsert_metadata_route(managed.to_library_config(), route, name);
+        }
+    }
+}
+
+fn path_library_serial(path: &str) -> Option<&str> {
+    let mut segs = path.trim_start_matches('/').split('/');
+    match (segs.next(), segs.next(), segs.next(), segs.next()) {
+        (Some("libraries"), Some(serial), ..) if !serial.is_empty() => Some(serial),
+        (
+            Some("v1"),
+            Some("fdb"),
+            Some(
+                "stat" | "uploads" | "upload-receipts" | "attributes" | "children" | "objects"
+                | "nodes" | "renames",
+            ),
+            Some(serial),
+        ) if !serial.is_empty() => Some(serial),
+        _ => None,
+    }
+}
+
+async fn refresh_metadata_only_routes_middleware(
+    State(ctx): State<Arc<Context>>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = request.uri().path();
+    if let Some(serial) = path_library_serial(path) {
+        if !ctx.contains_route(serial) {
+            ctx.refresh_metadata_route(serial).await;
+        }
+    } else {
+        ctx.refresh_metadata_routes().await;
+    }
+    next.run(request).await
 }
 
 #[derive(Clone)]
@@ -497,23 +554,31 @@ fn metadata_router(ctx: Arc<Context>) -> Router {
         .with_state(ctx)
 }
 
+pub fn metadata_only_router(
+    catalog: Arc<ManagedCatalog>,
+    routes: BTreeMap<String, ActiveLibraryRoute>,
+) -> Router {
+    let ctx = Arc::new(Context {
+        catalog,
+        registry: http::DynamicLibraryRegistry::from_routes(routes),
+        owner: None,
+        notify_streams: Arc::new(Semaphore::new(64)),
+        notify_requests: Arc::new(Semaphore::new(64)),
+        admin_requests: Arc::new(Semaphore::new(32)),
+        upload_budget: None,
+    });
+    metadata_router(ctx.clone()).layer(axum::middleware::from_fn_with_state(
+        ctx,
+        refresh_metadata_only_routes_middleware,
+    ))
+}
+
 pub fn serve(
     listen: &str,
     catalog: ManagedCatalog,
     routes: BTreeMap<String, ActiveLibraryRoute>,
 ) -> std::io::Result<()> {
-    http::serve_router(
-        listen,
-        metadata_router(Arc::new(Context {
-            catalog: Arc::new(catalog),
-            registry: http::DynamicLibraryRegistry::from_routes(routes),
-            owner: None,
-            notify_streams: Arc::new(Semaphore::new(64)),
-            notify_requests: Arc::new(Semaphore::new(64)),
-            admin_requests: Arc::new(Semaphore::new(32)),
-            upload_budget: None,
-        })),
-    )
+    http::serve_router(listen, metadata_only_router(Arc::new(catalog), routes))
 }
 
 pub fn loaded_drive_status_router(
