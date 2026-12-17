@@ -2757,6 +2757,9 @@ fn write_bytes_in_blocks(drive: &TapeDrive<'_>, data: &[u8], block_size: usize) 
     Ok(blocks)
 }
 
+#[cfg(all(test, feature = "fdb"))]
+mod commit_tests;
+
 #[cfg(test)]
 mod relocation_tests {
     use super::*;
