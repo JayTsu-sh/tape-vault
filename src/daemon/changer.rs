@@ -274,14 +274,19 @@ impl Worker {
             match self.capture_inventory(active, permit) {
                 Ok(sample) => active.pending_inventory = Some(sample.observation),
                 Err(error) => {
-                    if !is_superseded_round_error(&error) {
-                        let _ = control
+                    if !is_superseded_round_error(&error)
+                        && let Err(fdb_err) = control
                             .catalog
                             .mark_library_onboard_blocked_by_serial(
                                 &control.serial,
                                 &format!("initial_inventory_failed: {error}"),
                             )
-                            .await;
+                            .await
+                    {
+                        log::warn!(
+                            "带库 {} 在阶段 initial_inventory_capture 写入 blocked 状态失败（原错误：{error}；FDB 错误：{fdb_err}）",
+                            control.serial
+                        );
                     }
                     return Err(error);
                 }
@@ -303,14 +308,19 @@ impl Worker {
         .map_err(|_| unavailable("机械手库存发布回执超时"))
         .and_then(|res| res.map_err(catalog));
         if let Err(error) = recorded {
-            if !is_superseded_round_error(&error) {
-                let _ = control
+            if !is_superseded_round_error(&error)
+                && let Err(fdb_err) = control
                     .catalog
                     .mark_library_onboard_blocked_by_serial(
                         &control.serial,
                         &format!("initial_inventory_failed: {error}"),
                     )
-                    .await;
+                    .await
+            {
+                log::warn!(
+                    "带库 {} 在阶段 initial_inventory_record 写入 blocked 状态失败（原错误：{error}；FDB 错误：{fdb_err}）",
+                    control.serial
+                );
             }
             return Err(error);
         }
@@ -880,12 +890,17 @@ impl Worker {
                                 self.control.serial,
                                 round
                             );
-                            if !is_superseded_round_error(&error) {
-                                let _ = runtime.block_on(
+                            if !is_superseded_round_error(&error)
+                                && let Err(fdb_err) = runtime.block_on(
                                     self.control.catalog.mark_library_onboard_blocked_by_serial(
                                         &self.control.serial,
                                         &format!("changer_fence_failed: {error}"),
                                     ),
+                                )
+                            {
+                                log::warn!(
+                                    "带库 {} 在阶段 changer_fence 写入 blocked 状态失败（原错误：{error}；FDB 错误：{fdb_err}）",
+                                    self.control.serial
                                 );
                             }
                             permit.close(round);
@@ -907,14 +922,19 @@ impl Worker {
                                 summary: "机械手 PR 已核验".into(),
                             }),
                             Err(error) => {
-                                if !is_superseded_round_error(&error) {
-                                    let _ = runtime.block_on(
+                                if !is_superseded_round_error(&error)
+                                    && let Err(fdb_err) = runtime.block_on(
                                         self.control
                                             .catalog
                                             .mark_library_onboard_blocked_by_serial(
                                                 &self.control.serial,
                                                 &format!("changer_recover_failed: {error}"),
                                             ),
+                                    )
+                                {
+                                    log::warn!(
+                                        "带库 {} 在阶段 changer_recover 写入 blocked 状态失败（原错误：{error}；FDB 错误：{fdb_err}）",
+                                        self.control.serial
                                     );
                                 }
                                 active = None;

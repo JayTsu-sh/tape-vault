@@ -56,9 +56,13 @@ pub fn dynamic_control_router(
             let gateway = gateway.clone();
             async move {
                 let (default_library, libraries, statuses) = registry.control_snapshot();
-                cluster_response_parts(&default_library, &libraries, &gateway, |serial| {
-                    statuses.get(serial)
-                })
+                cluster_response_parts(
+                    &default_library,
+                    &libraries,
+                    &gateway,
+                    |serial| statuses.get(serial),
+                    |serial| registry.library_name(serial),
+                )
             }
         }),
     )
@@ -69,6 +73,7 @@ fn cluster_response_parts<'a>(
     libraries: &[crate::daemon::multilib::LibraryConfig],
     gateway: &SharedStatus,
     library_status: impl Fn(&str) -> Option<&'a SharedStatus>,
+    library_name: impl Fn(&str) -> Option<String>,
 ) -> Response {
     let status = gateway.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let libraries: Vec<_> = libraries
@@ -77,11 +82,15 @@ fn cluster_response_parts<'a>(
             let status = library_status(&library.changer_serial)
                 .map(|status| status.lock().unwrap_or_else(|e| e.into_inner()).clone())
                 .unwrap_or_default();
-            crate::daemon::management::library_inventory_view(
+            let mut view = crate::daemon::management::library_inventory_view(
                 &library.changer_serial,
                 &library.drive_serials,
                 &status,
-            )
+            );
+            if let Some(name) = library_name(&library.changer_serial) {
+                view["name"] = json!(name);
+            }
+            view
         })
         .collect();
     response(

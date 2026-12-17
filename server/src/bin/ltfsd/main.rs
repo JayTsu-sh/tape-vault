@@ -627,7 +627,7 @@ fn preflight_catalog(
     cluster_file: &std::path::Path,
 ) -> tape_rs::error::Result<(
     std::collections::BTreeMap<String, tape_rs::managed_catalog::ActiveLibraryRoute>,
-    Option<Vec<tape_rs::daemon::multilib::LibraryConfig>>,
+    Option<Vec<tape_rs::managed_catalog::ManagedPhysicalLibrary>>,
 )> {
     if args.fdb_control_only {
         return Err(tape_rs::error::TapeError::Ltfs(
@@ -654,7 +654,7 @@ fn preflight_catalog(
         let mut libraries = Vec::with_capacity(entries.len());
         for (library, route) in entries {
             active_routes.insert(library.changer_serial.clone(), route);
-            libraries.push(library.to_library_config());
+            libraries.push(library);
         }
         return Ok((active_routes, Some(libraries)));
     }

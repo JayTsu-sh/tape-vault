@@ -75,6 +75,8 @@ pub struct LibraryOnboardRecord {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changer_target_port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_changer_target_port: Option<String>,
     pub drive_serials: Vec<String>,
     pub phase: LibraryOnboardPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,6 +91,7 @@ pub struct LibraryOnboardInput {
     pub namespace: Uuid,
     pub name: Option<String>,
     pub changer_target_port: Option<String>,
+    pub requested_changer_target_port: Option<String>,
     pub drive_serials: Vec<String>,
 }
 
@@ -119,6 +122,7 @@ struct NormalizedOnboardInput {
     namespace: Uuid,
     name: Option<String>,
     changer_target_port: Option<String>,
+    requested_changer_target_port: Option<String>,
     drive_serials: Vec<String>,
     devices: Vec<String>,
 }
@@ -212,6 +216,14 @@ fn validate_onboard_input(input: LibraryOnboardInput) -> Result<NormalizedOnboar
                 .map_err(|_| CatalogError::Invalid("changer_target_port 必须是有效的 FC WWPN"))
         })
         .transpose()?;
+    let requested_changer_target_port = input
+        .requested_changer_target_port
+        .as_deref()
+        .map(|port| {
+            crate::scsi::inquiry::normalize_fc_target_port(port)
+                .map_err(|_| CatalogError::Invalid("changer_target_port 必须是有效的 FC WWPN"))
+        })
+        .transpose()?;
     if input.drive_serials.is_empty() || input.drive_serials.len() > MAX_DRIVES_PER_LIBRARY {
         return Err(CatalogError::Invalid(
             "纳管物理带库必须包含 1..=64 台驱动器",
@@ -237,6 +249,7 @@ fn validate_onboard_input(input: LibraryOnboardInput) -> Result<NormalizedOnboar
         namespace: input.namespace,
         name,
         changer_target_port,
+        requested_changer_target_port,
         drive_serials,
         devices,
     })
@@ -248,6 +261,7 @@ fn matches_record(input: &NormalizedOnboardInput, record: &LibraryOnboardRecord)
         && record.namespace == input.namespace
         && record.name == input.name
         && record.changer_target_port == input.changer_target_port
+        && record.requested_changer_target_port == input.requested_changer_target_port
         && record.drive_serials == input.drive_serials
 }
 
@@ -259,7 +273,7 @@ fn encode_library(library: &ManagedPhysicalLibrary) -> Vec<u8> {
     .expect("managed physical library encodes")
 }
 
-fn decode_library(bytes: &[u8]) -> Result<ManagedPhysicalLibrary> {
+pub(super) fn decode_library(bytes: &[u8]) -> Result<ManagedPhysicalLibrary> {
     let stored: StoredLibrary =
         serde_json::from_slice(bytes).map_err(|_| CatalogError::Corrupt("受管物理带库记录损坏"))?;
     if stored.version != SCHEMA_VERSION || stored.library.namespace.is_nil() {
@@ -374,9 +388,10 @@ pub(super) async fn has_managed_library_at(tr: &Transaction, serial: &str) -> Re
     Ok(tr.get(&library_key(serial), false).await?.is_some())
 }
 
-/// Atomically transition a pending `onboarding` record for `serial` to `online`
-/// within the same FDB transaction that persists the changer's initial complete
-/// inventory observation. No-op if the library is not onboarding.
+/// Atomically transition a pending `onboarding` or `blocked` record for `serial`
+/// to `online` within the same FDB transaction that persists the changer's
+/// initial complete inventory observation. No-op if the library is already online
+/// or has no onboarding record.
 pub(in crate::managed_catalog) async fn complete_onboarding_if_pending_at(
     tr: &Transaction,
     serial: &str,
@@ -389,7 +404,10 @@ pub(in crate::managed_catalog) async fn complete_onboarding_if_pending_at(
         return Ok(());
     };
     let current = decode_onboard_record(&raw)?;
-    if current.phase != LibraryOnboardPhase::Onboarding {
+    if !matches!(
+        current.phase,
+        LibraryOnboardPhase::Onboarding | LibraryOnboardPhase::Blocked
+    ) {
         return Ok(());
     }
     let updated =
@@ -471,7 +489,10 @@ fn transition_onboard_record(
         (LibraryOnboardPhase::Online, _) => {
             Err(CatalogError::Invalid("已上线带库的纳管记录不得回退状态"))
         }
-        (LibraryOnboardPhase::Onboarding, LibraryOnboardPhase::Online) => {
+        (
+            LibraryOnboardPhase::Onboarding | LibraryOnboardPhase::Blocked,
+            LibraryOnboardPhase::Online,
+        ) => {
             current.phase = LibraryOnboardPhase::Online;
             current.reason = None;
             current.updated_at_millis = updated_at_millis;
@@ -496,9 +517,6 @@ fn transition_onboard_record(
             current.updated_at_millis = updated_at_millis;
             Ok(current)
         }
-        (LibraryOnboardPhase::Blocked, LibraryOnboardPhase::Online) => Err(CatalogError::Invalid(
-            "blocked 状态必须先恢复为 onboarding 才能进入 online",
-        )),
         (LibraryOnboardPhase::Onboarding, LibraryOnboardPhase::Onboarding) => Ok(current),
     }
 }
@@ -851,6 +869,9 @@ impl ManagedCatalog {
                                 namespace: input.namespace,
                                 name: input.name.clone(),
                                 changer_target_port: input.changer_target_port.clone(),
+                                requested_changer_target_port: input
+                                    .requested_changer_target_port
+                                    .clone(),
                                 drive_serials: input.drive_serials.clone(),
                                 phase: LibraryOnboardPhase::Onboarding,
                                 reason: None,
@@ -1039,6 +1060,7 @@ impl ManagedCatalog {
                 namespace,
                 name: None,
                 changer_target_port: None,
+                requested_changer_target_port: None,
                 drive_serials: drive_serials.iter().map(|s| (*s).to_owned()).collect(),
             })
             .await?;
@@ -1168,6 +1190,7 @@ mod tests {
             namespace: Uuid::new_v4(),
             name: Some("primary-lib".into()),
             changer_target_port: Some("500507630F000102".into()),
+            requested_changer_target_port: Some("500507630F000102".into()),
             drive_serials: vec!["DRV-02".into(), "DRV-01".into()],
         }
     }
@@ -1231,6 +1254,7 @@ mod tests {
             namespace: Uuid::new_v4(),
             name: None,
             changer_target_port: None,
+            requested_changer_target_port: None,
             drive_serials: vec!["DRV-01".into()],
             phase: LibraryOnboardPhase::Onboarding,
             reason: None,
@@ -1251,11 +1275,12 @@ mod tests {
         assert_eq!(blocked.phase, LibraryOnboardPhase::Blocked);
         assert_eq!(blocked.reason.as_deref(), Some("inventory timeout"));
 
-        // blocked cannot jump directly to online without resuming to onboarding
-        assert!(
+        // blocked -> online auto-resumes and clears reason (e.g. after node restart / takeover)
+        let auto_online =
             transition_onboard_record(blocked.clone(), LibraryOnboardPhase::Online, None, 250)
-                .is_err()
-        );
+                .unwrap();
+        assert_eq!(auto_online.phase, LibraryOnboardPhase::Online);
+        assert_eq!(auto_online.reason, None);
 
         // blocked -> onboarding clears reason
         let resumed =
@@ -1316,6 +1341,7 @@ mod tests {
             namespace: ns,
             name: Some("lab-lib".into()),
             changer_target_port: Some("0x500507630f000102".into()),
+            requested_changer_target_port: Some("0x500507630f000102".into()),
             drive_serials: vec![drive_b.clone(), drive_a.clone()],
         };
 
@@ -1379,6 +1405,7 @@ mod tests {
             namespace: Uuid::new_v4(),
             name: None,
             changer_target_port: None,
+            requested_changer_target_port: None,
             drive_serials: vec![drive_a.clone()],
         };
         assert!(matches!(
@@ -1441,6 +1468,7 @@ mod tests {
             namespace: ns,
             name: Some("blocked-lib".into()),
             changer_target_port: None,
+            requested_changer_target_port: None,
             drive_serials: vec![drive],
         };
         catalog.admit_library_onboard(input.clone()).await.unwrap();

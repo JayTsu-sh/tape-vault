@@ -13,12 +13,11 @@ use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{get, post};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper_util::rt::TokioIo;
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::daemon::changer;
@@ -45,7 +44,6 @@ pub const ONBOARD_PATH: &str = "/admin/libraries/onboard/{operation}";
 pub const INTERNAL_REPLICATE_PATH: &str = "/internal/libraries/replicate";
 
 const MAX_ONBOARD_BODY_BYTES: usize = 16 * 1024;
-const LOCAL_SCAN_CONCURRENCY: usize = 8;
 const DEFAULT_REPLICATE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REPLICATE_ATTEMPTS: usize = 5;
 
@@ -56,6 +54,7 @@ const MAX_REPLICATE_ATTEMPTS: usize = 5;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OnboardLibraryRequest {
+    pub version: u8,
     pub changer_serial: String,
     pub namespace: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,16 +117,12 @@ impl OnboardConfig {
 #[derive(Clone)]
 struct OnboardState {
     config: OnboardConfig,
-    local_scans: Arc<Semaphore>,
 }
 
 /// 挂载物理带库在线纳管 HTTP 路由（`PUT/GET /admin/libraries/onboard/{operation}`
 /// 与内部 Raft 复制转发端点 `POST /internal/libraries/replicate`）。
 pub fn onboard_router(config: OnboardConfig) -> Router {
-    let state = Arc::new(OnboardState {
-        config,
-        local_scans: Arc::new(Semaphore::new(LOCAL_SCAN_CONCURRENCY)),
-    });
+    let state = Arc::new(OnboardState { config });
     Router::new()
         .route(
             ONBOARD_PATH,
@@ -180,10 +175,27 @@ pub fn validate_preflight(
         .cloned()
         .collect();
     if !non_multipath_blockers.is_empty() {
+        let is_pr_conflict = non_multipath_blockers
+            .iter()
+            .any(|r| r.code == "pr_occupied");
+        let (status, error, detail) = if is_pr_conflict {
+            let pr_msg = non_multipath_blockers
+                .iter()
+                .find(|r| r.code == "pr_occupied")
+                .map(|r| r.message.clone())
+                .unwrap_or_else(|| non_multipath_blockers[0].message.clone());
+            (StatusCode::CONFLICT, "pr_occupied", pr_msg)
+        } else {
+            (
+                StatusCode::PRECONDITION_FAILED,
+                "preflight_failed",
+                non_multipath_blockers[0].message.clone(),
+            )
+        };
         return Err(PreflightFailure {
-            status: StatusCode::PRECONDITION_FAILED,
-            error: "preflight_failed",
-            detail: non_multipath_blockers[0].message.clone(),
+            status,
+            error,
+            detail,
             blocking_reasons: non_multipath_blockers,
         });
     }
@@ -225,10 +237,25 @@ pub fn validate_preflight(
         }
     }
     if !pr_blockers.is_empty() {
+        let is_pr_conflict = pr_blockers.iter().any(|r| r.code == "pr_occupied");
+        let (status, error, detail) = if is_pr_conflict {
+            let pr_msg = pr_blockers
+                .iter()
+                .find(|r| r.code == "pr_occupied")
+                .map(|r| r.message.clone())
+                .unwrap_or_else(|| pr_blockers[0].message.clone());
+            (StatusCode::CONFLICT, "pr_occupied", pr_msg)
+        } else {
+            (
+                StatusCode::PRECONDITION_FAILED,
+                "preflight_failed",
+                pr_blockers[0].message.clone(),
+            )
+        };
         return Err(PreflightFailure {
-            status: StatusCode::PRECONDITION_FAILED,
-            error: "preflight_failed",
-            detail: pr_blockers[0].message.clone(),
+            status,
+            error,
+            detail,
             blocking_reasons: pr_blockers,
         });
     }
@@ -311,6 +338,12 @@ fn validate_basic_request(
     operation: Uuid,
     req: &OnboardLibraryRequest,
 ) -> std::result::Result<Option<String>, String> {
+    if req.version != 1 {
+        return Err(format!(
+            "不支持的纳管请求版本 {}（仅支持 version=1）",
+            req.version
+        ));
+    }
     if operation.is_nil() {
         return Err("纳管 operation UUID 不能为 nil".into());
     }
@@ -349,8 +382,8 @@ fn validate_basic_request(
 
 fn onboard_receipt(record: &LibraryOnboardRecord) -> Response {
     let status = match record.phase {
-        LibraryOnboardPhase::Onboarding => StatusCode::ACCEPTED,
-        LibraryOnboardPhase::Online | LibraryOnboardPhase::Blocked => StatusCode::OK,
+        LibraryOnboardPhase::Online => StatusCode::OK,
+        LibraryOnboardPhase::Onboarding | LibraryOnboardPhase::Blocked => StatusCode::ACCEPTED,
     };
     reply(status, json!(record))
 }
@@ -410,7 +443,7 @@ fn request_matches_existing(
     existing.changer_serial == req.changer_serial
         && existing.namespace == req.namespace
         && existing.name == req.name
-        && (normalized_port.is_none() || existing.changer_target_port.as_deref() == normalized_port)
+        && existing.requested_changer_target_port.as_deref() == normalized_port
 }
 
 async fn handle_onboard_submit(
@@ -467,7 +500,12 @@ async fn handle_onboard_submit(
                         changer_target_port: existing.changer_target_port.clone(),
                         drive_serials: existing.drive_serials.clone(),
                     };
-                    let _ = replicate_library_scope(&state.config, &lib_cfg).await;
+                    if let Err(err) = replicate_library_scope(&state.config, &lib_cfg).await {
+                        warn!(
+                            "物理带库 {} 纳管操作 {} 重放期间 Raft 范围复制失败：{err}",
+                            existing.changer_serial, op
+                        );
+                    }
                     return onboard_receipt(&existing);
                 }
                 LibraryOnboardPhase::Blocked => {
@@ -480,6 +518,9 @@ async fn handle_onboard_submit(
                             namespace: existing.namespace,
                             name: existing.name.clone(),
                             changer_target_port: existing.changer_target_port.clone(),
+                            requested_changer_target_port: existing
+                                .requested_changer_target_port
+                                .clone(),
                             drive_serials: existing.drive_serials.clone(),
                         })
                         .await;
@@ -535,8 +576,11 @@ async fn handle_onboard_submit(
     }
 
     // 3. 实时跨节点只读发现 + 严格前置校验（任何失败均返回 4xx 且零 FDB 写入）。
-    let discovery =
-        discover::collect_cluster_discovery(&state.config.discover, &state.local_scans).await;
+    let discovery = discover::collect_cluster_discovery(
+        &state.config.discover,
+        &state.config.discover.local_scans,
+    )
+    .await;
     let preflight =
         match validate_preflight(&discovery, &req.changer_serial, normalized_port.as_deref()) {
             Ok(valid) => valid,
@@ -563,6 +607,7 @@ async fn handle_onboard_submit(
             namespace: req.namespace,
             name: req.name,
             changer_target_port: preflight.changer_target_port,
+            requested_changer_target_port: normalized_port,
             drive_serials: preflight.drive_serials,
         })
         .await;
@@ -727,11 +772,16 @@ async fn forward_replicate_to_peer(
             LocalProposeError::Failed(format!("向 {endpoint_owned} 转发复制请求失败：{e}"))
         })?;
         let status = resp.status();
-        let bytes = resp
-            .into_body()
+        let bytes = Limited::new(resp.into_body(), MAX_ONBOARD_BODY_BYTES)
             .collect()
             .await
-            .map_err(|e| LocalProposeError::Failed(format!("读取复制响应失败：{e}")))?
+            .map_err(|e| {
+                if e.downcast_ref::<LengthLimitError>().is_some() {
+                    LocalProposeError::Failed(format!("节点 {endpoint_owned} 复制响应体积超过上限"))
+                } else {
+                    LocalProposeError::Failed(format!("读取复制响应失败：{e}"))
+                }
+            })?
             .to_bytes();
         if status.is_success() {
             return Ok(());
@@ -990,6 +1040,7 @@ fn attach_single_library(
         drive_handles,
         true,
     );
+    config.registry.set_library_name(serial, managed.name);
     Ok(locks)
 }
 
@@ -1075,7 +1126,7 @@ mod tests {
     }
 
     #[test]
-    fn preflight_rejects_pr_occupied_with_412() {
+    fn preflight_rejects_pr_occupied_with_409() {
         let mut cand = base_candidate();
         cand.eligible = false;
         cand.pr_status[1].pr_occupied = true;
@@ -1086,7 +1137,8 @@ mod tests {
             device_serial: Some("DRV-01".into()),
         });
         let err = validate_preflight(&wrap(cand), "CH-01", None).unwrap_err();
-        assert_eq!(err.status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.error, "pr_occupied");
         assert_eq!(err.blocking_reasons[0].code, "pr_occupied");
     }
 
@@ -1156,6 +1208,7 @@ mod tests {
         let good_op = Uuid::new_v4();
         let good_ns = Uuid::new_v4();
         let req = OnboardLibraryRequest {
+            version: 1,
             changer_serial: "CH-01".into(),
             namespace: good_ns,
             name: Some("lab".into()),
@@ -1166,6 +1219,10 @@ mod tests {
             Some("0x500507630f001111")
         );
         assert!(validate_basic_request(Uuid::nil(), &req).is_err());
+
+        let mut bad_version = req.clone();
+        bad_version.version = 2;
+        assert!(validate_basic_request(good_op, &bad_version).is_err());
 
         let mut nil_ns = req.clone();
         nil_ns.namespace = Uuid::nil();
@@ -1178,5 +1235,82 @@ mod tests {
         let mut bad_port = req;
         bad_port.changer_target_port = Some("not-a-wwpn".into());
         assert!(validate_basic_request(good_op, &bad_port).is_err());
+    }
+
+    #[test]
+    fn request_matches_existing_enforces_strict_changer_target_port_replay() {
+        let op = Uuid::new_v4();
+        let ns = Uuid::new_v4();
+        let base_req = OnboardLibraryRequest {
+            version: 1,
+            changer_serial: "CH-01".into(),
+            namespace: ns,
+            name: Some("lab".into()),
+            changer_target_port: Some("0x500507630f001111".into()),
+        };
+        let with_requested_port = LibraryOnboardRecord {
+            operation: op,
+            changer_serial: "CH-01".into(),
+            namespace: ns,
+            name: Some("lab".into()),
+            changer_target_port: Some("0x500507630f001111".into()),
+            requested_changer_target_port: Some("0x500507630f001111".into()),
+            drive_serials: vec!["DRV-01".into()],
+            phase: LibraryOnboardPhase::Online,
+            reason: None,
+            updated_at_millis: 1,
+        };
+        // Exact replay matches
+        assert!(request_matches_existing(
+            &base_req,
+            Some("0x500507630f001111"),
+            &with_requested_port
+        ));
+        // Omitting originally specified changer_target_port is rejected
+        let mut omitted_port_req = base_req.clone();
+        omitted_port_req.changer_target_port = None;
+        assert!(!request_matches_existing(
+            &omitted_port_req,
+            None,
+            &with_requested_port
+        ));
+
+        // When original request omitted changer_target_port (auto-selected single FC port),
+        // replay omitting it matches, while replay adding a port is rejected.
+        let mut auto_selected = with_requested_port;
+        auto_selected.requested_changer_target_port = None;
+        assert!(request_matches_existing(
+            &omitted_port_req,
+            None,
+            &auto_selected
+        ));
+        assert!(!request_matches_existing(
+            &base_req,
+            Some("0x500507630f001111"),
+            &auto_selected
+        ));
+    }
+
+    #[test]
+    fn onboard_receipt_returns_200_only_for_online_and_202_for_onboarding_and_blocked() {
+        let mut rec = LibraryOnboardRecord {
+            operation: Uuid::new_v4(),
+            changer_serial: "CH-01".into(),
+            namespace: Uuid::new_v4(),
+            name: None,
+            changer_target_port: None,
+            requested_changer_target_port: None,
+            drive_serials: vec!["DRV-01".into()],
+            phase: LibraryOnboardPhase::Onboarding,
+            reason: None,
+            updated_at_millis: 1,
+        };
+        assert_eq!(onboard_receipt(&rec).status(), StatusCode::ACCEPTED);
+        rec.phase = LibraryOnboardPhase::Blocked;
+        rec.reason = Some("fault".into());
+        assert_eq!(onboard_receipt(&rec).status(), StatusCode::ACCEPTED);
+        rec.phase = LibraryOnboardPhase::Online;
+        rec.reason = None;
+        assert_eq!(onboard_receipt(&rec).status(), StatusCode::OK);
     }
 }

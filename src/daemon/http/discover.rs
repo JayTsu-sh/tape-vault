@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{Router, extract::State, response::Response, routing::get};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -124,6 +124,7 @@ pub struct DiscoverConfig {
     pub discovery: Arc<dyn NodeDeviceDiscovery>,
     pub managed_serials: Arc<dyn Fn() -> BTreeSet<String> + Send + Sync>,
     pub node_timeout: Duration,
+    pub local_scans: Arc<Semaphore>,
 }
 
 impl DiscoverConfig {
@@ -139,6 +140,7 @@ impl DiscoverConfig {
             discovery,
             managed_serials,
             node_timeout: DEFAULT_NODE_DISCOVERY_TIMEOUT,
+            local_scans: Arc::new(Semaphore::new(LOCAL_DISCOVERY_CONCURRENCY)),
         }
     }
 }
@@ -146,15 +148,11 @@ impl DiscoverConfig {
 #[derive(Clone)]
 struct DiscoverState {
     config: DiscoverConfig,
-    local_scans: Arc<Semaphore>,
 }
 
 /// 挂载节点内部只读发现与集群聚合发现路由。
 pub fn discover_router(config: DiscoverConfig) -> Router {
-    let state = Arc::new(DiscoverState {
-        config,
-        local_scans: Arc::new(Semaphore::new(LOCAL_DISCOVERY_CONCURRENCY)),
-    });
+    let state = Arc::new(DiscoverState { config });
     Router::new()
         .route(LOCAL_DISCOVERY_PATH, get(handle_local_discover))
         .route(CLUSTER_DISCOVERY_PATH, get(handle_cluster_discover))
@@ -179,7 +177,7 @@ async fn run_local_discovery(
 }
 
 async fn handle_local_discover(State(state): State<Arc<DiscoverState>>) -> Response {
-    let Ok(_permit) = state.local_scans.clone().try_acquire_owned() else {
+    let Ok(_permit) = state.config.local_scans.clone().try_acquire_owned() else {
         return plain_json(
             503,
             json!({
@@ -263,18 +261,20 @@ async fn fetch_peer_discovery(
             .await
             .map_err(|e| err("http_error", format!("请求节点 {endpoint} 失败：{e}")))?;
         let status = resp.status();
-        let collected = resp
-            .into_body()
+        let collected = Limited::new(resp.into_body(), MAX_PEER_DISCOVERY_BODY_BYTES)
             .collect()
             .await
-            .map_err(|e| err("http_error", format!("读取节点 {endpoint} 响应失败：{e}")))?;
+            .map_err(|e| {
+                if e.downcast_ref::<LengthLimitError>().is_some() {
+                    err(
+                        "invalid_response",
+                        format!("节点 {endpoint} 发现响应体积超过上限"),
+                    )
+                } else {
+                    err("http_error", format!("读取节点 {endpoint} 响应失败：{e}"))
+                }
+            })?;
         let bytes = collected.to_bytes();
-        if bytes.len() > MAX_PEER_DISCOVERY_BODY_BYTES {
-            return Err(err(
-                "invalid_response",
-                format!("节点 {endpoint} 发现响应体积超过上限"),
-            ));
-        }
         if status.as_u16() == 504 {
             return Err(err(
                 "timeout",
@@ -396,7 +396,7 @@ pub async fn collect_cluster_discovery(
 }
 
 async fn handle_cluster_discover(State(state): State<Arc<DiscoverState>>) -> Response {
-    let response = collect_cluster_discovery(&state.config, &state.local_scans).await;
+    let response = collect_cluster_discovery(&state.config, &state.config.local_scans).await;
     plain_json(
         200,
         serde_json::to_value(response).expect("ClusterDiscoveryResponse serializes"),
@@ -562,9 +562,6 @@ pub fn aggregate_cluster_discovery(
                 } else {
                     missing_drives.push(ds.clone());
                 }
-            }
-            if ch_opt.is_none() && visible_drives.is_empty() {
-                continue;
             }
             let (changer_paths, node_fc_ports, multipath_ambiguous, dvcid_error) = match ch_opt {
                 Some(ch) => (
@@ -854,21 +851,32 @@ mod tests {
             warnings: Vec::new(),
         };
 
+        let n3 = NodeDiscoveryReport {
+            changers: Vec::new(),
+            drives: Vec::new(),
+            skipped_managed_serials: Vec::new(),
+            warnings: Vec::new(),
+        };
+
         let res = aggregate_cluster_discovery(
-            vec![(1, None, n1), (2, None, n2)],
+            vec![(1, None, n1), (2, None, n2), (3, None, n3)],
             Vec::new(),
             &BTreeSet::new(),
         );
         assert_eq!(res.candidates.len(), 1);
         let cand = &res.candidates[0];
         assert!(cand.eligible, "blocking: {:?}", cand.blocking_reasons);
-        assert_eq!(cand.nodes.len(), 2);
+        assert_eq!(cand.nodes.len(), 3);
         assert!(cand.nodes[0].changer_visible);
         assert_eq!(cand.nodes[0].visible_drives, vec!["DR-A"]);
         assert_eq!(cand.nodes[0].missing_drives, vec!["DR-B"]);
         assert!(!cand.nodes[1].changer_visible);
         assert_eq!(cand.nodes[1].visible_drives, vec!["DR-B"]);
         assert_eq!(cand.nodes[1].missing_drives, vec!["DR-A"]);
+        assert_eq!(cand.nodes[2].node_id, 3);
+        assert!(!cand.nodes[2].changer_visible);
+        assert!(cand.nodes[2].visible_drives.is_empty());
+        assert_eq!(cand.nodes[2].missing_drives, vec!["DR-A", "DR-B"]);
     }
 
     #[test]
