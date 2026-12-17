@@ -1,0 +1,308 @@
+//! 显式门控的物理带库 / Holo 实验室在线发现与动态纳管验收测试入口。
+//!
+//! 本文件中的所有测试均标记 `#[ignore]` 且额外要求环境变量
+//! `TAPE_RS_LAB_ONBOARD_ACCEPTANCE=1`，绝不进入默认 `cargo test`。
+//!
+//! ## 环境区分（Holo 与物理带库分开报告）
+//! - `TAPE_RS_LAB_KIND=physical` 或 `TAPE_RS_LAB_KIND=holo`（必填，写入验收报告）
+//!
+//! ## 用例 1：本机只读 `/dev/sg*` + DVCID + PR 发现（不修改任何设备、预留或目录状态）
+//! 所需设备状态：本机可见至少一台未纳管且未被其他 `ltfsd` 加锁的物理/Holo 机械手及其驱动器。
+//! 环境变量：
+//! - `TAPE_RS_LAB_ONBOARD_ACCEPTANCE=1`
+//! - `TAPE_RS_LAB_KIND=physical|holo`
+//! - `TAPE_RS_LAB_CHANGER_SERIAL=<机械手 VPD 0x80 序列号>`
+//! - `TAPE_RS_LAB_DRIVE_SERIALS=<可选，逗号分隔的预期驱动器序列号>`
+//! - `TAPE_RS_LAB_EXPECT_PR_CLEAR=<可选，1 表示断言所有目标设备 PR 为空>`
+//!
+//! 运行示例：
+//! ```bash
+//! TAPE_RS_LAB_ONBOARD_ACCEPTANCE=1 \
+//! TAPE_RS_LAB_KIND=physical \
+//! TAPE_RS_LAB_CHANGER_SERIAL=55L3A78011W9LL01 \
+//! cargo test --test online_onboarding_hardware_acceptance \
+//!   hardware_readonly_sg_dvcid_and_pr_discovery -- --ignored --nocapture
+//! ```
+//!
+//! ## 用例 2：0 库启动、在线纳管与重启持久性（有状态操作，需授权实验室环境）
+//! 所需集群状态：
+//! - 已按新契约启动 0 库状态的 `ltfsd` 集群（无 `--libraries-config`）；
+//! - 目标机械手及全部关联驱动器无外部 PR 占用（可纳管）。
+//!
+//! 环境变量：
+//! - `TAPE_RS_LAB_ONBOARD_ACCEPTANCE=1`
+//! - `TAPE_RS_LAB_KIND=physical|holo`
+//! - `TAPE_RS_LAB_ENDPOINTS=<逗号分隔的 HTTP 节点地址，如 10.10.2.71:7401,10.10.2.72:7401,10.10.2.73:7401>`
+//! - `TAPE_RS_LAB_CHANGER_SERIAL=<目标机械手序列号>`
+//! - `TAPE_RS_LAB_CHANGER_PORT=<可选，FC 多路径消歧 WWPN>`
+//! - `TAPE_RS_LAB_LIBRARY_NAME=<可选，显示名称>`
+//! - `TAPE_RS_LAB_RESTART_CMD=<可选，用于自动重启集群并验证重启后 FDB 持久恢复的命令>`
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use tape_rs::client::Client;
+use tape_rs::client::fdb::{FdbClient, PreparedLibraryOnboard};
+use tape_rs::daemon::discovery::{DiscoveryFilter, NodeDeviceDiscovery, SgNodeDiscovery};
+
+fn require_lab_gate() -> String {
+    assert_eq!(
+        std::env::var("TAPE_RS_LAB_ONBOARD_ACCEPTANCE").as_deref(),
+        Ok("1"),
+        "必须显式设置 TAPE_RS_LAB_ONBOARD_ACCEPTANCE=1 才能运行硬件/实验室验收测试"
+    );
+    let kind = std::env::var("TAPE_RS_LAB_KIND")
+        .expect("必须设置 TAPE_RS_LAB_KIND=physical 或 TAPE_RS_LAB_KIND=holo 以分开报告结果");
+    assert!(
+        matches!(kind.as_str(), "physical" | "holo"),
+        "TAPE_RS_LAB_KIND 仅允许 physical 或 holo，当前为 {kind}"
+    );
+    kind
+}
+
+#[test]
+#[ignore = "需真实 /dev/sg*（物理带库或 Holo 实验室）及 TAPE_RS_LAB_ONBOARD_ACCEPTANCE=1；纯只读发现，不改设备或 PR"]
+fn hardware_readonly_sg_dvcid_and_pr_discovery() {
+    let lab_kind = require_lab_gate();
+    let expected_changer =
+        std::env::var("TAPE_RS_LAB_CHANGER_SERIAL").expect("须设置 TAPE_RS_LAB_CHANGER_SERIAL");
+    let expected_drives: BTreeSet<String> = std::env::var("TAPE_RS_LAB_DRIVE_SERIALS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let expect_pr_clear = std::env::var("TAPE_RS_LAB_EXPECT_PR_CLEAR").as_deref() == Ok("1");
+
+    let discovery = SgNodeDiscovery::new();
+    let report = discovery
+        .discover(&DiscoveryFilter::default())
+        .expect("本机 /dev/sg* 只读发现应成功执行");
+
+    let changer = report
+        .changers
+        .iter()
+        .find(|c| c.serial == expected_changer)
+        .unwrap_or_else(|| {
+            panic!(
+                "未在 /dev/sg* 只读发现中找到目标机械手 {expected_changer}，实际发现：{:?}",
+                report
+                    .changers
+                    .iter()
+                    .map(|c| &c.serial)
+                    .collect::<Vec<_>>()
+            )
+        });
+
+    assert!(
+        changer.dvcid_error.is_none(),
+        "机械手 {expected_changer} DVCID 只读查询失败：{:?}",
+        changer.dvcid_error
+    );
+    assert!(
+        !changer.dvcid_drive_serials.is_empty(),
+        "机械手 {expected_changer} DVCID 关联驱动器列表为空"
+    );
+    assert!(
+        changer.pr.error.is_none(),
+        "机械手 {expected_changer} PR IN 只读检测失败：{:?}",
+        changer.pr.error
+    );
+    if expect_pr_clear {
+        assert!(
+            changer.pr.is_clear(),
+            "机械手 {expected_changer} 存在外部 PR 占用：{:?}",
+            changer.pr
+        );
+    }
+
+    let dvcid_set: BTreeSet<&str> = changer
+        .dvcid_drive_serials
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for drive in &expected_drives {
+        assert!(
+            dvcid_set.contains(drive.as_str()),
+            "预期驱动器 {drive} 未出现在机械手 {expected_changer} 的 DVCID 列表中：{:?}",
+            changer.dvcid_drive_serials
+        );
+        let observed = report
+            .drives
+            .iter()
+            .find(|d| &d.serial == drive)
+            .unwrap_or_else(|| panic!("预期驱动器 {drive} 未在本机 /dev/sg* 中可见"));
+        assert!(
+            observed.pr.error.is_none(),
+            "驱动器 {drive} PR IN 只读检测失败：{:?}",
+            observed.pr.error
+        );
+        if expect_pr_clear {
+            assert!(
+                observed.pr.is_clear(),
+                "驱动器 {drive} 存在外部 PR 占用：{:?}",
+                observed.pr
+            );
+        }
+    }
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "lab_kind": lab_kind,
+            "test": "hardware_readonly_sg_dvcid_and_pr_discovery",
+            "changer_serial": changer.serial,
+            "fc_target_ports": changer.fc_target_ports,
+            "multipath_ambiguous": changer.multipath_ambiguous,
+            "dvcid_drive_serials": changer.dvcid_drive_serials,
+            "changer_pr": changer.pr,
+            "visible_drives": report.drives.len(),
+            "warnings": report.warnings,
+        }))
+        .unwrap()
+    );
+}
+
+#[test]
+#[ignore = "有状态硬件/实验室验收：验证 0 库启动集群在线纳管与重启持久性，须显式设置 TAPE_RS_LAB_ONBOARD_ACCEPTANCE=1"]
+fn hardware_zero_library_online_onboard_and_restart_durability() {
+    let lab_kind = require_lab_gate();
+    let endpoints: Vec<String> = std::env::var("TAPE_RS_LAB_ENDPOINTS")
+        .expect("须设置 TAPE_RS_LAB_ENDPOINTS")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    assert!(!endpoints.is_empty(), "TAPE_RS_LAB_ENDPOINTS 不能为空");
+    let changer_serial =
+        std::env::var("TAPE_RS_LAB_CHANGER_SERIAL").expect("须设置 TAPE_RS_LAB_CHANGER_SERIAL");
+    let changer_port = std::env::var("TAPE_RS_LAB_CHANGER_PORT").ok();
+    let library_name = std::env::var("TAPE_RS_LAB_LIBRARY_NAME").ok();
+
+    let mut client = Client::new(endpoints.clone());
+    let fdb_client = FdbClient::new(endpoints.clone()).expect("构造 FdbClient 失败");
+
+    // 1. 验证 0 库或目标带库尚未纳管
+    let before = client.libraries().expect("查询初始 /cluster 失败");
+    let before_libs = before["libraries"]
+        .as_array()
+        .expect("/cluster 应返回 libraries 数组");
+    assert!(
+        !before_libs
+            .iter()
+            .any(|l| l["changer_serial"].as_str() == Some(changer_serial.as_str())),
+        "目标带库 {changer_serial} 已处于纳管状态，请先使用干净的 0 库实验室环境"
+    );
+
+    // 2. 跨节点只读发现，确认目标候选带库可纳管
+    let discovered = client
+        .discover_libraries()
+        .expect("调用 GET /admin/libraries/discover 失败");
+    let candidate = discovered["candidates"]
+        .as_array()
+        .expect("discover 应返回 candidates 数组")
+        .iter()
+        .find(|c| c["changer_serial"].as_str() == Some(changer_serial.as_str()))
+        .unwrap_or_else(|| panic!("集群只读发现未找到目标机械手 {changer_serial}：{discovered}"));
+    assert_eq!(
+        candidate["onboardable"].as_bool(),
+        Some(true),
+        "目标带库 {changer_serial} 不可纳管：{candidate}"
+    );
+
+    // 3. 落盘请求文件并提交幂等在线纳管
+    let req_dir =
+        std::env::temp_dir().join(format!("tape-rs-lab-onboard-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&req_dir).unwrap();
+    let req_path: PathBuf = req_dir.join("onboard-request.json");
+    let prepared = PreparedLibraryOnboard::new(changer_serial.clone(), library_name, changer_port)
+        .expect("构造纳管请求失败");
+    prepared.save_new(&req_path).expect("保存纳管请求文件失败");
+
+    let initial_receipt = fdb_client
+        .onboard_library(&prepared)
+        .expect("提交在线纳管失败");
+
+    // 4. 轮询直到终态 online
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let final_receipt = loop {
+        let receipt = fdb_client
+            .onboard_library_status(prepared.operation())
+            .expect("查询纳管状态失败")
+            .expect("纳管记录应已持久化");
+        match receipt["phase"].as_str() {
+            Some("online") => break receipt,
+            Some("blocked") => panic!("在线纳管进入 blocked 状态：{receipt}"),
+            _ if Instant::now() >= deadline => {
+                panic!("等待在线纳管达到 online 超时，最后状态：{receipt}")
+            }
+            _ => std::thread::sleep(Duration::from_secs(2)),
+        }
+    };
+
+    // 5. 确认热纳管后 /cluster 立即包含该带库
+    let after = client.libraries().expect("纳管后查询 /cluster 失败");
+    assert!(
+        after["libraries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["changer_serial"].as_str() == Some(changer_serial.as_str())),
+        "纳管完成后 /cluster 未出现 {changer_serial}：{after}"
+    );
+
+    // 6. 可选：执行实验室重启命令并验证重启后无需静态配置即可从 FDB 持久恢复
+    let mut restart_verified = false;
+    if let Ok(restart_cmd) = std::env::var("TAPE_RS_LAB_RESTART_CMD") {
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&restart_cmd)
+            .status()
+            .expect("执行 TAPE_RS_LAB_RESTART_CMD 失败");
+        assert!(
+            status.success(),
+            "TAPE_RS_LAB_RESTART_CMD 退出失败：{status}"
+        );
+        let restart_deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            if let Ok(restarted) = client.libraries()
+                && restarted["libraries"].as_array().is_some_and(|libs| {
+                    libs.iter()
+                        .any(|l| l["changer_serial"].as_str() == Some(changer_serial.as_str()))
+                })
+            {
+                restart_verified = true;
+                break;
+            }
+            assert!(
+                Instant::now() < restart_deadline,
+                "重启后等待带库 {changer_serial} 从 FDB 恢复超时"
+            );
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&req_dir);
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "lab_kind": lab_kind,
+            "test": "hardware_zero_library_online_onboard_and_restart_durability",
+            "changer_serial": changer_serial,
+            "operation": prepared.operation().to_string(),
+            "namespace": prepared.namespace().to_string(),
+            "initial_phase": initial_receipt["phase"],
+            "final_phase": final_receipt["phase"],
+            "restart_verified": restart_verified,
+        }))
+        .unwrap()
+    );
+}

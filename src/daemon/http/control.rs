@@ -12,14 +12,9 @@ use axum::{
 use serde_json::json;
 use tokio::sync::Semaphore;
 
-use super::{
-    percent_decode, plain_json as response,
-    proxy::{FORWARDED_HEADER, forward_request},
-    serve_router,
-};
+use super::{plain_json as response, proxy::FORWARDED_HEADER, serve_router};
 use crate::daemon::{multilib::LibrariesConfig, node::SharedStatus, runtime::RuntimeContext};
 
-pub(super) mod bootstrap;
 mod control_only;
 mod native_barrier;
 
@@ -33,110 +28,6 @@ struct Gateway {
     gateway: Arc<RuntimeContext>,
     peers: HashMap<u64, String>,
     requests: Arc<Semaphore>,
-}
-
-/// 原生初始化只开放 Raft 屏障与本节点证据查询。
-pub fn serve_catalog_bootstrap(
-    listen: &str,
-    config: LibrariesConfig,
-    libraries: BTreeMap<String, Arc<RuntimeContext>>,
-    gateway: Arc<RuntimeContext>,
-    peers: HashMap<u64, String>,
-) -> std::io::Result<()> {
-    serve_router(
-        listen,
-        catalog_bootstrap_router(config, libraries, gateway, peers),
-    )
-}
-
-pub fn catalog_bootstrap_router(
-    config: LibrariesConfig,
-    libraries: BTreeMap<String, Arc<RuntimeContext>>,
-    gateway: Arc<RuntimeContext>,
-    peers: HashMap<u64, String>,
-) -> Router {
-    Router::new()
-        .fallback(dispatch_catalog_bootstrap)
-        .with_state(Gateway {
-            config,
-            libraries,
-            gateway,
-            peers,
-            requests: Arc::new(Semaphore::new(32)),
-        })
-}
-
-async fn dispatch_catalog_bootstrap(State(g): State<Gateway>, mut req: Request) -> Response {
-    const PREFIX: &str = "/admin/catalog/current";
-    let path = req.uri().path();
-    if req.method() == "GET" && path == "/cluster" {
-        return cluster_response(&g.config, &g.gateway.status, |serial| {
-            g.libraries.get(serial).map(|library| &library.status)
-        });
-    }
-    if req.method() == "GET" && path == "/readyz" {
-        return response(
-            503,
-            json!({"mode":"catalog_bootstrap","business_ready":false}),
-        );
-    }
-    let Some((selector, action)) = path
-        .strip_prefix("/libraries/")
-        .and_then(|path| path.split_once('/'))
-        .and_then(|(serial, path)| {
-            path.strip_prefix("admin/catalog/current")
-                .map(|action| (serial, action))
-        })
-    else {
-        return response(404, json!({"error":"not_found"}));
-    };
-    let selector = percent_decode(selector);
-    let Some(library) = g.config.resolve_library(&selector) else {
-        return response(
-            404,
-            json!({"error":"library_not_found","library_id":selector}),
-        );
-    };
-    let serial = &library.changer_serial;
-    let ctx = g.libraries[serial].clone();
-    if action == "/native-barrier" {
-        let mut devices = library.drive_serials.clone();
-        devices.push(serial.clone());
-        devices.sort_unstable();
-        return native_barrier::respond(serial, &g.peers, ctx, g.requests, req, Some(devices))
-            .await;
-    }
-    let status = ctx.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let target = match (req.method().as_str(), action) {
-        ("GET", "" | "/audit") => status.id,
-        ("POST", "/quiesce" | "/freeze") => status.leader,
-        _ => return response(404, json!({"error":"not_found"})),
-    };
-    if target != 0 && target == status.id {
-        *req.uri_mut() = format!("{PREFIX}{action}").parse().unwrap();
-        return bootstrap::dispatch(ctx, g.requests, req).await;
-    }
-    let Some(address) = g.peers.get(&target) else {
-        return response(
-            503,
-            json!({"error":"not_serving","detail":"目录控制 Leader 未就绪"}),
-        );
-    };
-    if req.headers().contains_key(FORWARDED_HEADER) {
-        return response(
-            503,
-            json!({"error":"not_serving","detail":"目录控制 Leader 已变化"}),
-        );
-    }
-    let Ok(permit) = g.requests.try_acquire_owned() else {
-        return response(503, json!({"error":"http_busy"}));
-    };
-    let uri = format!(
-        "/libraries/{}{PREFIX}{action}",
-        crate::client::encode_query(serial)
-    );
-    *req.uri_mut() = uri.parse().unwrap();
-    forward_request(req, address, permit, serial).await
 }
 
 /// FDB 模式只共享只读控制发现，不开放旧目录和文件写入路由。
@@ -173,19 +64,6 @@ pub fn dynamic_control_router(
     )
 }
 
-fn cluster_response<'a>(
-    config: &LibrariesConfig,
-    gateway: &SharedStatus,
-    library_status: impl Fn(&str) -> Option<&'a SharedStatus>,
-) -> Response {
-    cluster_response_parts(
-        &config.default_library,
-        &config.libraries,
-        gateway,
-        library_status,
-    )
-}
-
 fn cluster_response_parts<'a>(
     default_library: &str,
     libraries: &[crate::daemon::multilib::LibraryConfig],
@@ -214,6 +92,7 @@ fn cluster_response_parts<'a>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::proxy::forward_request;
     use super::*;
     use axum::body::Body;
     use std::time::Duration;

@@ -114,7 +114,6 @@ mod s3_upload;
 #[cfg(test)]
 pub(crate) use native_init::archived_reclaim_fixture_rows;
 pub(crate) use native_init::{ArchivedNativeExpectation, verify_archived_native_source};
-pub use native_init::{VerifiedNativeBarrier, verify_native_barriers};
 pub use s3_rename::S3RenameInput;
 mod staged_import;
 mod staged_sources;

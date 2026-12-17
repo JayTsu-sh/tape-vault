@@ -2341,7 +2341,7 @@ pub(super) mod tests {
         tr.clear(&layout_key);
         tr.commit().await.unwrap();
         assert!(matches!(
-            catalog.native_initialization_status(&serial, ns).await,
+            catalog.active_library_route(&serial).await,
             Err(CatalogError::Corrupt(_))
         ));
         assert!(matches!(
@@ -2370,7 +2370,7 @@ pub(super) mod tests {
             tr.set(&layout_key, &[unsupported]);
             tr.commit().await.unwrap();
             assert!(matches!(
-                catalog.native_initialization_status(&serial, ns).await,
+                catalog.active_library_route(&serial).await,
                 Err(CatalogError::Corrupt(_))
             ));
             assert!(matches!(
@@ -2387,10 +2387,7 @@ pub(super) mod tests {
         tr.set(&layout_key, &[MANAGED_LAYOUT_VERSION]);
         tr.commit().await.unwrap();
         assert_eq!(
-            catalog
-                .native_initialization_status(&serial, ns)
-                .await
-                .unwrap(),
+            catalog.active_library_route(&serial).await.unwrap(),
             Some(route)
         );
         let candidate = Uuid::new_v4();

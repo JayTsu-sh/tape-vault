@@ -524,54 +524,6 @@ impl Client {
         }
     }
 
-    /// 向一个明确物理节点直接读取空目录屏障；不跟随 Leader，也不自动重试。
-    pub fn native_library_barrier(&self, challenge: uuid::Uuid) -> Result<Value> {
-        let invalid = || {
-            ClientError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "屏障查询须指定一个物理IP:port端点、--library、非nil challenge",
-            ))
-        };
-        let serial = self.library.as_deref().ok_or_else(invalid)?;
-        if self.endpoints.len() != 1
-            || challenge.is_nil()
-            || self.endpoints[0].parse::<std::net::SocketAddr>().is_err()
-        {
-            return Err(invalid());
-        }
-        let endpoint = &self.endpoints[0];
-        let reply = self
-            .request(
-                endpoint,
-                "GET",
-                &format!("/admin/catalog/current/native-barrier?challenge={challenge}"),
-                None,
-            )
-            .map_err(|(_, error)| ClientError::Io(error))?;
-        if reply.status != 200 {
-            return Err(ClientError::Rejected {
-                status: reply.status,
-                body: String::from_utf8_lossy(&reply.body).into_owned(),
-            });
-        }
-        let value = reply.json();
-        let id = value["node_id"]
-            .as_u64()
-            .filter(|id| (1..=255).contains(id));
-        if value["version"] != 1
-            || value["library_serial"] != serial
-            || value["challenge"] != challenge.to_string()
-            || id.is_none_or(|id| {
-                value["members"][id.to_string()].as_str() != Some(endpoint.as_str())
-            })
-        {
-            return Err(ClientError::Verification(
-                "屏障响应来源与指定节点、带库或challenge不符".into(),
-            ));
-        }
-        Ok(value)
-    }
-
     /// 提交显式管理命令。响应丢失后由调用方核对持久结果。
     pub fn admin_request(&mut self, method: &str, route: &str, body: Value) -> Result<Value> {
         if !route.starts_with("/admin/") || !matches!(method, "POST" | "PATCH" | "DELETE") {

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use axum::{Router, response::Response};
 use serde_json::json;
 
-use super::control::bootstrap::json_response;
+use super::plain_json as json_response;
 use super::serve_router;
 use crate::daemon::runtime::{RuntimeContext, ready_owner};
 
