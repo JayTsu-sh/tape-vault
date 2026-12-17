@@ -1,0 +1,275 @@
+//! Fixed empty-volume records and commit fault boundaries. No device or mount.
+use super::*;
+use crate::ltfs::mkltfs::{MkltfsOptions, reset_partition_records};
+use crate::scsi::reservation::{PR_TYPE_EXCLUSIVE_ACCESS, ReservationKey};
+use crate::scsi::{cdb, device::ScsiResult, sense::SenseInfo, transport::ScsiTransport};
+use std::cell::{Cell, RefCell};
+
+fn recipe(partition: u8) -> (LtfsLabel, LtfsIndex) {
+    let opts = MkltfsOptions {
+        volume_uuid: Some(uuid::Uuid::from_u128(7)),
+        quick: true,
+        ..Default::default()
+    };
+    let records =
+        reset_partition_records(&opts, "2026-01-01T00:00:00.000000000Z", partition).unwrap();
+    assert_eq!(
+        records.iter().map(Option::is_some).collect::<Vec<_>>(),
+        [true, false, true, false, false, true, false]
+    );
+    (
+        LtfsLabel::parse(records[2].as_ref().unwrap()).unwrap(),
+        LtfsIndex::parse(records[5].as_ref().unwrap()).unwrap(),
+    )
+}
+
+#[test]
+fn on_tape_layout_matches_what_ibm_ltfs_requires() {
+    let (mut label, ip) = recipe(0);
+    let (other, dp) = recipe(1);
+    assert_eq!((label.location, other.location), ('a', 'b'));
+    label.location = 'b';
+    assert_eq!(label.to_xml().unwrap(), other.to_xml().unwrap());
+    assert_eq!(label.format_time, "2026-01-01T00:00:00.000000000Z");
+    assert_eq!(
+        ip.self_location,
+        IndexLocation {
+            partition: 'a',
+            start_block: 5
+        }
+    );
+    assert_eq!(
+        dp.self_location,
+        IndexLocation {
+            partition: 'b',
+            start_block: 5
+        }
+    );
+    assert_eq!(ip.previous_location, Some(dp.self_location));
+    assert_eq!((ip.generation, dp.generation), (1, 1));
+    assert!(dp.previous_location.is_none());
+}
+
+// Only the commands used by DP sync are accepted. No simulated medium.
+struct Fault {
+    fail: &'static str,
+    written: RefCell<Vec<u8>>,
+    calls: RefCell<Vec<u8>>,
+}
+fn good(transferred: usize) -> Result<ScsiResult> {
+    Ok(ScsiResult {
+        status: 0,
+        sense: SenseInfo::from_bytes(&[]),
+        transferred,
+        duration_ms: 1,
+    })
+}
+impl ScsiTransport for Fault {
+    fn identity(&self) -> &str {
+        "commit-test"
+    }
+    fn execute_read(&self, cdb: &[u8], buf: &mut [u8], _: u32) -> Result<ScsiResult> {
+        if cdb[0] == 0x5e {
+            let lost = self.fail == "guard_pre" || !self.calls.borrow().is_empty();
+            let holder = ReservationKey::new(if lost { 2 } else { 1 }, 4);
+            buf.fill(0);
+            buf[8..16].copy_from_slice(&holder.0.to_be_bytes());
+            match cdb[1] {
+                0 => {
+                    buf[7] = 8;
+                    return good(16);
+                }
+                1 => {
+                    buf[7] = 16;
+                    buf[21] = PR_TYPE_EXCLUSIVE_ACCESS;
+                    return good(24);
+                }
+                _ => panic!("unexpected PR service action"),
+            }
+        }
+        if cdb[0] == 0x8c && self.fail == "vci" {
+            return Err(TapeError::NotReady("测试读取 VCR 失败".into()));
+        }
+        assert_eq!(cdb, cdb::read_position());
+        if self.fail == "locate" {
+            return Err(TapeError::NotReady("测试定位失败".into()));
+        }
+        buf.fill(0);
+        buf[1] = 1;
+        buf[7] = 7;
+        good(20)
+    }
+    fn execute_write(&self, cdb: &[u8], buf: &[u8], _: u32) -> Result<ScsiResult> {
+        assert_eq!(cdb[0], 0x0a);
+        self.calls.borrow_mut().push(cdb[0]);
+        assert_eq!(LtfsIndex::parse(buf).unwrap().generation, 2);
+        self.written.borrow_mut().extend_from_slice(buf);
+        if self.fail == "index_records" {
+            return Err(TapeError::NotReady("测试索引写入回执丢失".into()));
+        }
+        good(buf.len())
+    }
+    fn execute_no_data(&self, cdb: &[u8], _: u32) -> Result<ScsiResult> {
+        self.calls.borrow_mut().push(cdb[0]);
+        let stage = if cdb == cdb::write_filemarks_immediate(1) {
+            "opening_fm"
+        } else if cdb == cdb::write_filemarks(1) {
+            "closing_fm"
+        } else if cdb == cdb::write_filemarks(0) {
+            "barrier"
+        } else if cdb[0] == 0x92 {
+            "index_partition"
+        } else {
+            panic!("unexpected command {cdb:?}")
+        };
+        if stage == self.fail {
+            return Err(TapeError::NotReady("测试提交回执丢失".into()));
+        }
+        good(0)
+    }
+}
+
+#[test]
+fn commit_faults_and_reservation_loss_freeze_without_publish_or_retry() {
+    for (stage, expected) in [
+        ("guard_pre", 0),
+        ("locate", 0),
+        ("opening_fm", 1),
+        ("index_records", 2),
+        ("closing_fm", 3),
+        ("index_partition", 4),
+        ("guard", 3),
+        ("barrier", 4),
+        ("vci", 4),
+    ] {
+        let device = Fault {
+            fail: stage,
+            written: Default::default(),
+            calls: Default::default(),
+        };
+        let (label, index) = recipe(1);
+        let scan = |partition| recovery::PartitionScan {
+            partition,
+            eod: 7,
+            last_index: None,
+            tail: recovery::TailKind::Complete,
+            hint_used: false,
+            back_steps: 0,
+            budget_exhausted: false,
+            notes: vec![],
+        };
+        let mut volume = LtfsVolume {
+            device: &device,
+            drive: TapeDrive::new(&device),
+            mam: Mam::new(&device),
+            label,
+            working: index.clone(),
+            index: index.clone(),
+            committed_construct: CommittedIndexConstruct {
+                volume_uuid: index.volume_uuid,
+                generation: 1,
+                location: index.self_location,
+                sha256: [0; 32],
+                incremental: false,
+            },
+            block_size: DEFAULT_BLOCK_SIZE,
+            write_buffer: None,
+            read_buffer: Default::default(),
+            p1_write_head: 7,
+            dirty: true,
+            last_dp_index: Some(index.self_location),
+            last_dp_incremental: None,
+            last_ip: Some((1, 5)),
+            incremental_depth: 0,
+            incremental_limit: 5,
+            recovery: RecoveryReport {
+                dp: scan(1),
+                ip: scan(0),
+                chain_ok: true,
+                history_checked: false,
+                chain_depth: 0,
+                incremental_depth: 0,
+                chain_truncated_by_budget: false,
+                ip_debt: false,
+                append_ok: true,
+                append_position: Some(7),
+                notes: vec![],
+            },
+            writable: true,
+            restricted_reason: None,
+            hash_policy: HashPolicy::default(),
+            reservation_guard: stage
+                .starts_with("guard")
+                .then(|| ReservationKey::new(1, 4)),
+        };
+        let result = if stage == "index_partition" {
+            volume.commit()
+        } else {
+            volume.sync()
+        };
+        assert!(
+            matches!(result,Err(TapeError::CommitFailed{stage:ref actual,..}) if actual==stage),
+            "{stage}: {result:?}"
+        );
+        assert!(!volume.writable());
+        assert_eq!(volume.index().generation, 1);
+        assert!(matches!(
+            volume.sync(),
+            Err(TapeError::RecoveryRestricted { .. })
+        ));
+        assert_eq!(device.calls.borrow().len(), expected);
+        if matches!(stage, "barrier" | "vci") {
+            // A new owner can find the complete DP construct even though
+            // the old writer must keep the previously published generation.
+            let replay = CompletedDp {
+                record: device.written.borrow().clone(),
+                read: Cell::new(false),
+            };
+            let scan = recovery::scan_partition(
+                &TapeDrive::new(&replay),
+                1,
+                'b',
+                volume.label(),
+                &recovery::RecoveryBudget::default(),
+                Some(8),
+            )
+            .unwrap();
+            assert_eq!(scan.tail, recovery::TailKind::Complete);
+            assert_eq!(scan.last_index.unwrap().index.generation, 2);
+        }
+    }
+}
+
+// Fixed post-crash evidence: DP opening mark at 7, index at 8, closing mark at 9.
+struct CompletedDp {
+    record: Vec<u8>,
+    read: Cell<bool>,
+}
+impl ScsiTransport for CompletedDp {
+    fn identity(&self) -> &str {
+        "recovered-dp"
+    }
+    fn execute_no_data(&self, cdb: &[u8], _: u32) -> Result<ScsiResult> {
+        assert!(cdb == cdb::locate_eod_16(1) || cdb == cdb::locate_16(1, 8, true, false));
+        good(0)
+    }
+    fn execute_read(&self, cdb: &[u8], buf: &mut [u8], _: u32) -> Result<ScsiResult> {
+        if cdb == cdb::read_position() {
+            buf.fill(0);
+            buf[1] = 1;
+            buf[7] = 10;
+            return good(20);
+        }
+        assert_eq!(cdb[0], 0x08);
+        if self.read.replace(true) {
+            let mut mark = good(0)?;
+            mark.sense.filemark = true;
+            return Ok(mark);
+        }
+        buf[..self.record.len()].copy_from_slice(&self.record);
+        good(self.record.len())
+    }
+    fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+        panic!("recovery must not write")
+    }
+}
