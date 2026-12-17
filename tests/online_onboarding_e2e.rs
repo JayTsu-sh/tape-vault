@@ -221,6 +221,7 @@ impl ClusterHarness {
                     drive_handles,
                     true,
                 );
+                registry.set_library_name(&lib_cfg.changer_serial, managed.name.clone());
                 initial_runtimes.push(changer_rt);
                 managed_cfgs.push(lib_cfg);
             }
@@ -545,17 +546,30 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
     expected_drives.sort();
     assert_eq!(cand["drive_serials"], json!(expected_drives));
 
-    // 3. Preflight rejection when external PR is occupied -> 412 & ZERO FDB writes.
-    let ext_drive = sim_lib.drive_as(0, 99);
-    let ext_key = reservation::ReservationKey(0xDEAD_BEEF_0000_0099u64);
-    reservation::fence(&ext_drive, ext_key).unwrap();
-
-    let blocked_op = Uuid::new_v4();
+    // 3. Reject missing/invalid version -> 400 Bad Request, zero FDB writes.
+    let bad_ver_op = Uuid::new_v4();
     let ns = Uuid::new_v4();
-    let (st, reject_body) = http_request(
+    let (st, bad_ver_body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{blocked_op}"),
+        &format!("/admin/libraries/onboard/{bad_ver_op}"),
+        &[],
+        Some(&json!({
+            "version": 2,
+            "changer_serial": lib_serial,
+            "namespace": ns,
+            "name": "primary"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st, 400,
+        "expected 400 on unsupported version: {bad_ver_body}"
+    );
+    let (st, missing_ver_body) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/onboard/{bad_ver_op}"),
         &[],
         Some(&json!({
             "changer_serial": lib_serial,
@@ -564,7 +578,32 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
         })),
     )
     .await;
-    assert_eq!(st, 412, "expected 412 on PR occupied: {reject_body}");
+    assert_eq!(
+        st, 400,
+        "expected 400 on missing version: {missing_ver_body}"
+    );
+
+    // 3b. Preflight rejection when external PR is occupied -> 409 Conflict & ZERO FDB writes.
+    let ext_drive = sim_lib.drive_as(0, 99);
+    let ext_key = reservation::ReservationKey(0xDEAD_BEEF_0000_0099u64);
+    reservation::fence(&ext_drive, ext_key).unwrap();
+
+    let blocked_op = Uuid::new_v4();
+    let (st, reject_body) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/onboard/{blocked_op}"),
+        &[],
+        Some(&json!({
+            "version": 1,
+            "changer_serial": lib_serial,
+            "namespace": ns,
+            "name": "primary"
+        })),
+    )
+    .await;
+    assert_eq!(st, 409, "expected 409 on PR occupied: {reject_body}");
+    assert_eq!(reject_body["error"], "pr_occupied");
     assert!(
         catalog
             .get_library_onboard(blocked_op)
@@ -588,6 +627,7 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
     // 4. Submit PUT /admin/libraries/onboard/{op} to a follower node -> 202 Accepted.
     let op = Uuid::new_v4();
     let req_body = json!({
+        "version": 1,
         "changer_serial": lib_serial,
         "namespace": ns,
         "name": "primary"
@@ -630,6 +670,7 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
         &format!("/admin/libraries/onboard/{op}"),
         &[],
         Some(&json!({
+            "version": 1,
             "changer_serial": lib_serial,
             "namespace": ns,
             "name": "mutated-name"
@@ -648,6 +689,7 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
         &format!("/admin/libraries/onboard/{dup_op}"),
         &[],
         Some(&json!({
+            "version": 1,
             "changer_serial": lib_serial,
             "namespace": Uuid::new_v4()
         })),
@@ -670,7 +712,18 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
         "onboarded library must be excluded from discovery: {disc_after}"
     );
 
-    // 8. `library show` (`GET /libraries/{serial}/admin/library`) succeeds with initial inventory.
+    // 8. Operational views (`/cluster`, `/admin/libraries`, `/libraries/{serial}/admin/library`)
+    //    surface the human-readable `--name` ("primary") alongside `changer_serial`.
+    let (st, cluster_after) = http_request(addr, "GET", "/cluster", &[], None).await;
+    assert_eq!(st, 200);
+    assert_eq!(cluster_after["libraries"][0]["changer_serial"], lib_serial);
+    assert_eq!(cluster_after["libraries"][0]["name"], "primary");
+
+    let (st, libs_after) = http_request(addr, "GET", "/admin/libraries", &[], None).await;
+    assert_eq!(st, 200);
+    assert_eq!(libs_after["items"][0]["library_serial"], lib_serial);
+    assert_eq!(libs_after["items"][0]["name"], "primary");
+
     let ns_str = ns.to_string();
     let (st, show_body) = http_request(
         addr,
@@ -682,6 +735,7 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
     .await;
     assert_eq!(st, 200, "library show failed: {show_body}");
     assert_eq!(show_body["library_serial"], lib_serial);
+    assert_eq!(show_body["library"]["name"], "primary");
 
     // 9. `logical-library list`: natively enabled, 0 logical libraries, all resources unallocated.
     let (st, ll_list) = http_request(
@@ -794,6 +848,7 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
         &format!("/admin/libraries/onboard/{op_a}"),
         &[],
         Some(&json!({
+            "version": 1,
             "changer_serial": lib_a_serial,
             "namespace": ns_a,
             "name": "lib-a"
@@ -843,6 +898,7 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
         &format!("/admin/libraries/onboard/{op_b_fail}"),
         &[],
         Some(&json!({
+            "version": 1,
             "changer_serial": lib_b_serial,
             "namespace": ns_b
         })),
@@ -868,6 +924,7 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
         &format!("/admin/libraries/onboard/{op_b}"),
         &[],
         Some(&json!({
+            "version": 1,
             "changer_serial": lib_b_serial,
             "namespace": ns_b,
             "changer_target_port": port1
@@ -877,6 +934,24 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
     assert_eq!(st, 202, "{admit_b}");
     let online_b = wait_onboard_online(addr, op_b).await;
     assert_eq!(online_b["changer_target_port"], port1);
+
+    // Strict replay check: omitting originally specified changer_target_port returns 409 Conflict.
+    let (st, omitted_port_replay) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/onboard/{op_b}"),
+        &[],
+        Some(&json!({
+            "version": 1,
+            "changer_serial": lib_b_serial,
+            "namespace": ns_b
+        })),
+    )
+    .await;
+    assert_eq!(
+        st, 409,
+        "omitting originally specified changer_target_port must return 409: {omitted_port_replay}"
+    );
 
     // Verify BOTH Library A and Library B are online & routable on every node,
     // and Library A was never disrupted!
@@ -951,6 +1026,7 @@ async fn post_admission_device_lock_fault_blocks_preserves_fdb_and_recovers_in_p
     let op = Uuid::new_v4();
     let ns = Uuid::new_v4();
     let req_body = json!({
+        "version": 1,
         "changer_serial": lib_serial,
         "namespace": ns,
         "name": "lock-recovery-lib"
@@ -993,6 +1069,7 @@ async fn post_admission_device_lock_fault_blocks_preserves_fdb_and_recovers_in_p
         &format!("/admin/libraries/onboard/{new_op}"),
         &[],
         Some(&json!({
+            "version": 1,
             "changer_serial": lib_serial,
             "namespace": Uuid::new_v4()
         })),
@@ -1011,6 +1088,7 @@ async fn post_admission_device_lock_fault_blocks_preserves_fdb_and_recovers_in_p
         &format!("/admin/libraries/onboard/{op}"),
         &[],
         Some(&json!({
+            "version": 1,
             "changer_serial": lib_serial,
             "namespace": ns,
             "name": "different-name"
@@ -1105,6 +1183,7 @@ async fn post_admission_changer_fence_fault_blocks_and_recovers_in_place() {
     let op = Uuid::new_v4();
     let ns = Uuid::new_v4();
     let req_body = json!({
+        "version": 1,
         "changer_serial": lib_serial,
         "namespace": ns,
         "name": "fence-recovery-lib"
@@ -1204,6 +1283,7 @@ async fn node_restart_reloads_online_and_resumes_interrupted_onboarding_from_fdb
         &format!("/admin/libraries/onboard/{op_a}"),
         &[],
         Some(&json!({
+            "version": 1,
             "changer_serial": lib_a_serial,
             "namespace": ns_a,
             "name": "restart-online"
@@ -1224,6 +1304,7 @@ async fn node_restart_reloads_online_and_resumes_interrupted_onboarding_from_fdb
             namespace: ns_b,
             name: Some("restart-pending".into()),
             changer_target_port: None,
+            requested_changer_target_port: None,
             drive_serials: vec![drv_b],
         })
         .await
@@ -1235,6 +1316,7 @@ async fn node_restart_reloads_online_and_resumes_interrupted_onboarding_from_fdb
         &format!("/admin/libraries/onboard/{op_b}"),
         &[],
         Some(&json!({
+            "version": 1,
             "changer_serial": lib_b_serial,
             "namespace": ns_b,
             "name": "restart-pending"
@@ -1253,6 +1335,7 @@ async fn node_restart_reloads_online_and_resumes_interrupted_onboarding_from_fdb
         &format!("/admin/libraries/onboard/{op_b}"),
         &[],
         Some(&json!({
+            "version": 1,
             "changer_serial": lib_b_serial,
             "namespace": ns_b,
             "name": "wrong-name"
@@ -1270,6 +1353,7 @@ async fn node_restart_reloads_online_and_resumes_interrupted_onboarding_from_fdb
         &format!("/admin/libraries/onboard/{}", Uuid::new_v4()),
         &[],
         Some(&json!({
+            "version": 1,
             "changer_serial": lib_b_serial,
             "namespace": Uuid::new_v4()
         })),
@@ -1412,6 +1496,7 @@ async fn asymmetric_partial_node_visibility_onboarding_and_drive_ha() {
         &format!("/admin/libraries/onboard/{op}"),
         &[],
         Some(&json!({
+            "version": 1,
             "changer_serial": lib_serial,
             "namespace": ns,
             "name": "asymmetric-lib"
@@ -1662,4 +1747,132 @@ async fn ltfsctl_onboard_and_onboard_status_cli_e2e() {
 
     std::fs::remove_dir_all(&req_dir).unwrap();
     cluster.shutdown();
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn node_restart_auto_resumes_blocked_onboarding_to_online_without_manual_put() {
+    let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    boot_fdb();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
+
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+    let lib_serial = format!("BLKRST-{suffix}");
+    let drv1 = format!("DRVBR1-{suffix}");
+    let sim_lib = SimLibrary::with_serials(lib_serial.clone(), vec![drv1], 2, 1);
+    sim_lib.enable_changer_pr();
+
+    let topology = SimTopology::new();
+    attach_sim_library(&topology, &sim_lib, 10, &[None]);
+
+    let fail_lock: LockDevicesHook = Arc::new(|lib| {
+        Err(tape_rs::error::TapeError::Ltfs(format!(
+            "simulated flock conflict before restart on {}",
+            lib.changer_serial
+        )))
+    });
+
+    let cluster =
+        ClusterHarness::start_zero_library_with_lock(catalog.clone(), topology.clone(), fail_lock)
+            .await;
+    let addr = cluster.follower_addr();
+
+    let op = Uuid::new_v4();
+    let ns = Uuid::new_v4();
+    let (st, admit_body) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/onboard/{op}"),
+        &[],
+        Some(&json!({
+            "version": 1,
+            "changer_serial": lib_serial,
+            "namespace": ns,
+            "name": "Auto-Resumed Vault"
+        })),
+    )
+    .await;
+    assert_eq!(st, 202, "expected 202 Accepted: {admit_body}");
+
+    // Wait until post-admission device lock fault puts the onboarding record into `blocked`.
+    let blocked = wait_onboard_blocked(addr, op).await;
+    assert_eq!(blocked["phase"], "blocked");
+    assert!(
+        blocked["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("device_lock_failed")
+    );
+
+    // Shut down all nodes (preserving raft.db) and restart WITHOUT the lock fault,
+    // and WITHOUT issuing any manual PUT /admin/libraries/onboard/{op}.
+    let data_root = cluster.shutdown_keep_data();
+    let restarted = ClusterHarness::start_from_fdb_in_dir(
+        data_root,
+        catalog.clone(),
+        topology,
+        Arc::new(|_| Ok(Vec::new())),
+        Some(suffix),
+    )
+    .await;
+    let restarted_addr = restarted.follower_addr();
+
+    // Poll GET /admin/libraries/onboard/{op} directly until it auto-converges to `online`!
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let online_body = loop {
+        let (st, body) = http_request(
+            restarted_addr,
+            "GET",
+            &format!("/admin/libraries/onboard/{op}"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "GET onboard status failed: {body}");
+        if body["phase"] == "online" {
+            break body;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for blocked onboarding to auto-resume to online: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(online_body["phase"], "online");
+    assert!(online_body.get("reason").is_none() || online_body["reason"].is_null());
+
+    // Verify custom `--name` also survived restart across all operational views.
+    let (st, cluster_json) = http_request(restarted_addr, "GET", "/cluster", &[], None).await;
+    assert_eq!(st, 200);
+    let lib_entry = cluster_json["libraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["changer_serial"] == lib_serial)
+        .expect("library in /cluster");
+    assert_eq!(lib_entry["name"], "Auto-Resumed Vault");
+
+    let (st, libs_json) = http_request(restarted_addr, "GET", "/admin/libraries", &[], None).await;
+    assert_eq!(st, 200);
+    let item = libs_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["library_serial"] == lib_serial)
+        .expect("library in /admin/libraries");
+    assert_eq!(item["name"], "Auto-Resumed Vault");
+
+    let ns_str = ns.to_string();
+    let (st, show_json) = http_request(
+        restarted_addr,
+        "GET",
+        &format!("/libraries/{lib_serial}/admin/library"),
+        &[("x-tapers-catalog-namespace", &ns_str)],
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(show_json["library"]["name"], "Auto-Resumed Vault");
+
+    restarted.shutdown();
 }

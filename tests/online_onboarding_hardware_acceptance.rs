@@ -212,7 +212,7 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
         .find(|c| c["changer_serial"].as_str() == Some(changer_serial.as_str()))
         .unwrap_or_else(|| panic!("集群只读发现未找到目标机械手 {changer_serial}：{discovered}"));
     assert_eq!(
-        candidate["onboardable"].as_bool(),
+        candidate["eligible"].as_bool(),
         Some(true),
         "目标带库 {changer_serial} 不可纳管：{candidate}"
     );

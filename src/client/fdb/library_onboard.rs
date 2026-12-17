@@ -139,6 +139,7 @@ impl PreparedLibraryOnboard {
     /// 构造 `PUT /admin/libraries/onboard/{operation}` 的规范 JSON 请求体。
     pub fn request_body(&self) -> Value {
         let mut obj = serde_json::Map::new();
+        obj.insert("version".into(), json!(self.version));
         obj.insert("changer_serial".into(), json!(self.changer_serial));
         obj.insert("namespace".into(), json!(self.namespace.to_string()));
         if let Some(ref name) = self.name {
@@ -404,6 +405,7 @@ mod tests {
         assert_eq!(
             req.request_body(),
             json!({
+                "version": 1,
                 "changer_serial": "CH-01",
                 "namespace": req.namespace().to_string(),
                 "name": "Main Library",
@@ -500,6 +502,18 @@ mod tests {
         let sent_body: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(sent_body, req.request_body());
         assert_eq!(receipt["phase"], "onboarding");
+
+        // 202 Accepted (blocked)
+        let body = sample_receipt(&req, "blocked", Some("raft_replicate_failed")).to_string();
+        let (addr, server) =
+            super::super::tests::server(super::super::tests::response(202, &body), Duration::ZERO);
+        let receipt = FdbClient::new([addr])
+            .unwrap()
+            .onboard_library(&req)
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(receipt["phase"], "blocked");
+        assert_eq!(receipt["reason"], "raft_replicate_failed");
 
         // 200 OK (online)
         let body = sample_receipt(&req, "online", None).to_string();

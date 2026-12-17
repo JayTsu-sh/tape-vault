@@ -154,6 +154,7 @@ fn native_cli_and_drives(reclaim_group: Option<bool>, fuse: bool, park_after_unl
                 namespace,
                 name: None,
                 changer_target_port: None,
+                requested_changer_target_port: None,
                 drive_serials,
             }),
         )
@@ -796,6 +797,7 @@ fn native_cli_and_drives(reclaim_group: Option<bool>, fuse: bool, park_after_unl
                 namespace,
                 name: None,
                 changer_target_port: None,
+                requested_changer_target_port: None,
                 drive_serials: vec!["SIMDRV0000".to_owned(), "SIMDRV0001".to_owned()],
             }),
         )
@@ -812,6 +814,7 @@ fn native_cli_and_drives(reclaim_group: Option<bool>, fuse: bool, park_after_unl
                 namespace: Uuid::new_v4(),
                 name: None,
                 changer_target_port: None,
+                requested_changer_target_port: None,
                 drive_serials: vec!["SIMDRV0000".to_owned(), "SIMDRV0001".to_owned()],
             }),
         )

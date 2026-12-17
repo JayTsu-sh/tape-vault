@@ -788,9 +788,7 @@ fn collect_fc_ports(paths: &[DiscoveredDevicePath]) -> Vec<String> {
 }
 
 fn is_changer_multipath_ambiguous(paths: &[DiscoveredDevicePath], fc_ports: &[String]) -> bool {
-    fc_ports.len() > 1
-        || (paths.len() > 1 && fc_ports.is_empty())
-        || (paths.len() > 1 && paths.iter().any(|p| p.fc_target_port.is_none()))
+    fc_ports.len() > 1 || paths.len() > 1
 }
 
 fn is_device_locked_in(lock_dir: &Path, serial: &str) -> bool {
@@ -1108,6 +1106,8 @@ mod tests {
             SimLibrary::with_serials("SAS-MULTI-001", vec!["DRV-SAS01".into()], 2, 1);
         let lib_bad_wwpn =
             SimLibrary::with_serials("FC-BAD-WWPN-01", vec!["DRV-BAD01".into()], 2, 1);
+        let lib_dual_hba =
+            SimLibrary::with_serials("FC-DUAL-HBA-01", vec!["DRV-HBA01".into()], 2, 1);
 
         let topo = SimTopology::new();
         // 单路径 FC（大写无 0x 前缀）-> 规范化且无歧义
@@ -1120,6 +1120,9 @@ mod tests {
         topo.attach_changer(1, "/dev/sg5", &lib_multi_sas, 1, None);
         // 非法 WWPN -> 产出 warning 且不记录无效端口
         topo.attach_changer(1, "/dev/sg6", &lib_bad_wwpn, 1, Some("not-a-wwpn"));
+        // 双主机 HBA 路径指向同一 FC 目标端口 -> 同样标记 multipath_ambiguous = true
+        topo.attach_changer(1, "/dev/sg7", &lib_dual_hba, 1, Some("5000E11170186099"));
+        topo.attach_changer(1, "/dev/sg8", &lib_dual_hba, 1, Some("0x5000e11170186099"));
 
         let report = topo
             .discovery_for(1)
@@ -1166,6 +1169,15 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("FC-BAD-WWPN-01") && w.contains("FC 目标端口无效"))
         );
+
+        let dual_hba = report
+            .changers
+            .iter()
+            .find(|c| c.serial == "FC-DUAL-HBA-01")
+            .unwrap();
+        assert_eq!(dual_hba.fc_target_ports, vec!["0x5000e11170186099"]);
+        assert_eq!(dual_hba.paths.len(), 2);
+        assert!(dual_hba.multipath_ambiguous);
     }
 
     #[test]

@@ -17,7 +17,7 @@ pub(super) struct DriveService {
     pub(super) catalog: Arc<tape_rs::managed_catalog::ManagedCatalog>,
     pub(super) routes:
         std::collections::BTreeMap<String, tape_rs::managed_catalog::ActiveLibraryRoute>,
-    pub(super) managed_libraries: Option<Vec<tape_rs::daemon::multilib::LibraryConfig>>,
+    pub(super) managed_libraries: Option<Vec<tape_rs::managed_catalog::ManagedPhysicalLibrary>>,
 }
 
 fn lock_library_devices(
@@ -71,6 +71,7 @@ pub(super) fn run_libraries(
     };
     let mut ids: Vec<_> = peers.keys().copied().collect();
     ids.sort();
+    let mut managed_names: BTreeMap<String, String> = BTreeMap::new();
     let config = if let Some(mode) = control {
         let value =
             serde_json::from_slice(&std::fs::read(args.data_dir.join("libraries.json"))?)
@@ -92,9 +93,14 @@ pub(super) fn run_libraries(
         config
     } else {
         let managed = drive_service
-            .and_then(|service| service.managed_libraries.clone())
+            .and_then(|service| service.managed_libraries.as_ref())
             .ok_or_else(|| tape_rs::error::TapeError::Ltfs("缺少 FDB 受管带库权威清单".into()))?;
-        LibrariesConfig::from_managed(managed)?
+        for lib in managed {
+            if let Some(name) = &lib.name {
+                managed_names.insert(lib.changer_serial.clone(), name.clone());
+            }
+        }
+        LibrariesConfig::from_managed(managed.iter().map(|lib| lib.to_library_config()).collect())?
     };
     let (config, split) = {
         let mut config = config;
@@ -250,6 +256,7 @@ pub(super) fn run_libraries(
                 loaded_drives[first_drive..].to_vec(),
                 true,
             );
+            registry.set_library_name(serial, managed_names.get(serial).cloned());
             changer_statuses.insert(serial.clone(), changer.status.clone());
             runtimes.push(changer);
             continue;
@@ -394,15 +401,7 @@ pub(super) fn run_libraries(
                 client_addrs.clone(),
             )?;
         } else if let Some(mode) = drive_service {
-            let cluster = args
-                .fdb_cluster_file
-                .as_ref()
-                .and_then(|path| path.to_str())
-                .expect("clap 已检查 FDB 集群文件路径");
-            let catalog = Arc::new(
-                tape_rs::managed_catalog::ManagedCatalog::open(Some(cluster))
-                    .map_err(|error| tape_rs::error::TapeError::Catalog(error.to_string()))?,
-            );
+            let catalog = mode.catalog.clone();
             let discover_registry = registry.clone();
             let discover_cfg = tape_rs::daemon::http::discover::DiscoverConfig::new(
                 args.id as u64,

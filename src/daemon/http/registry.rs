@@ -21,6 +21,7 @@ pub struct DynamicLibraryRegistry {
 struct RegistryState {
     default_library: String,
     libraries: BTreeMap<String, LibraryConfig>,
+    library_names: BTreeMap<String, String>,
     changers: BTreeMap<String, SharedStatus>,
     #[cfg(feature = "fdb")]
     routes: BTreeMap<String, ActiveLibraryRoute>,
@@ -48,6 +49,7 @@ impl DynamicLibraryRegistry {
             inner: Arc::new(RwLock::new(RegistryState {
                 default_library,
                 libraries,
+                library_names: BTreeMap::new(),
                 changers,
                 #[cfg(feature = "fdb")]
                 routes: BTreeMap::new(),
@@ -76,6 +78,7 @@ impl DynamicLibraryRegistry {
             inner: Arc::new(RwLock::new(RegistryState {
                 default_library,
                 libraries,
+                library_names: BTreeMap::new(),
                 changers,
                 routes,
                 drives,
@@ -128,6 +131,27 @@ impl DynamicLibraryRegistry {
         if let Some(status) = changer {
             state.changers.insert(serial, status);
         }
+    }
+
+    pub fn set_library_name(&self, serial: &str, name: Option<String>) {
+        let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        match name {
+            Some(name) => {
+                state.library_names.insert(serial.to_owned(), name);
+            }
+            None => {
+                state.library_names.remove(serial);
+            }
+        }
+    }
+
+    pub fn library_name(&self, serial: &str) -> Option<String> {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .library_names
+            .get(serial)
+            .cloned()
     }
 
     pub fn control_snapshot(&self) -> (String, Vec<LibraryConfig>, BTreeMap<String, SharedStatus>) {
@@ -304,7 +328,14 @@ mod tests {
         let libs = updated["libraries"].as_array().unwrap();
         assert_eq!(libs.len(), 1);
         assert_eq!(libs[0]["changer_serial"], "LIB-HOT");
+        assert_eq!(libs[0]["name"], "LIB-HOT");
         assert_eq!(libs[0]["applied_index"], 99);
+
+        // Custom human-readable name overrides the default serial fallback
+        registry.set_library_name("LIB-HOT", Some("Primary Archive".into()));
+        let renamed = get_cluster(address);
+        assert_eq!(renamed["libraries"][0]["name"], "Primary Archive");
+        assert_eq!(renamed["libraries"][0]["changer_serial"], "LIB-HOT");
 
         server.abort();
     }
@@ -436,6 +467,7 @@ mod tests {
                 namespace: ns,
                 name: Some("hot-onboarded".into()),
                 changer_target_port: None,
+                requested_changer_target_port: None,
                 drive_serials: vec![drive.clone()],
             })
             .await
@@ -455,18 +487,21 @@ mod tests {
             Vec::new(),
             true,
         );
+        registry.set_library_name(&serial, library.name.clone());
 
         // Immediately routable on /cluster and /admin/libraries without restart!
         let (st, cluster_body) = http_get(http_addr, "/cluster").await;
         assert_eq!(st, 200);
         let cluster_json: serde_json::Value = serde_json::from_slice(&cluster_body).unwrap();
         assert_eq!(cluster_json["libraries"][0]["changer_serial"], serial);
+        assert_eq!(cluster_json["libraries"][0]["name"], "hot-onboarded");
 
         let (st, libs_body) = http_get(http_addr, "/admin/libraries").await;
         assert_eq!(st, 200, "{}", String::from_utf8_lossy(&libs_body));
         let libs_json: serde_json::Value = serde_json::from_slice(&libs_body).unwrap();
         assert_eq!(libs_json["items"].as_array().unwrap().len(), 1);
         assert_eq!(libs_json["items"][0]["library_serial"], serial);
+        assert_eq!(libs_json["items"][0]["name"], "hot-onboarded");
 
         // S3 list buckets still works with the new route registered
         let (st, s3_body) = http_get(s3_addr, "/").await;

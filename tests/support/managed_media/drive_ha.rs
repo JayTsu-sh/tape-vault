@@ -642,6 +642,7 @@ fn drive_fixture(
                 namespace,
                 name: None,
                 changer_target_port: None,
+                requested_changer_target_port: None,
                 drive_serials: drive_serials.iter().map(|s| (*s).to_owned()).collect(),
             }),
         )
