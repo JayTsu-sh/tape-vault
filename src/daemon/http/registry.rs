@@ -24,11 +24,13 @@ struct RegistryState {
     library_names: BTreeMap<String, String>,
     changers: BTreeMap<String, SharedStatus>,
     #[cfg(feature = "fdb")]
-    routes: BTreeMap<String, ActiveLibraryRoute>,
+    routes: Arc<BTreeMap<String, ActiveLibraryRoute>>,
     #[cfg(feature = "fdb")]
-    drives: Vec<DriveHandle>,
+    drives: Arc<Vec<DriveHandle>>,
     #[cfg(feature = "fdb")]
-    recalls: BTreeSet<String>,
+    library_drives: BTreeMap<String, Arc<Vec<DriveHandle>>>,
+    #[cfg(feature = "fdb")]
+    recalls: Arc<BTreeSet<String>>,
 }
 
 impl DynamicLibraryRegistry {
@@ -52,11 +54,13 @@ impl DynamicLibraryRegistry {
                 library_names: BTreeMap::new(),
                 changers,
                 #[cfg(feature = "fdb")]
-                routes: BTreeMap::new(),
+                routes: Arc::default(),
                 #[cfg(feature = "fdb")]
-                drives: Vec::new(),
+                drives: Arc::default(),
                 #[cfg(feature = "fdb")]
-                recalls: BTreeSet::new(),
+                library_drives: BTreeMap::new(),
+                #[cfg(feature = "fdb")]
+                recalls: Arc::default(),
             })),
         }
     }
@@ -74,15 +78,27 @@ impl DynamicLibraryRegistry {
             .into_iter()
             .map(|lib| (lib.changer_serial.clone(), lib))
             .collect();
+        let mut library_drives: BTreeMap<String, Vec<DriveHandle>> = BTreeMap::new();
+        for drive in &drives {
+            library_drives
+                .entry(drive.library.clone())
+                .or_default()
+                .push(drive.clone());
+        }
+        let library_drives = library_drives
+            .into_iter()
+            .map(|(serial, drives)| (serial, Arc::new(drives)))
+            .collect();
         Self {
             inner: Arc::new(RwLock::new(RegistryState {
                 default_library,
                 libraries,
                 library_names: BTreeMap::new(),
                 changers,
-                routes,
-                drives,
-                recalls,
+                routes: Arc::new(routes),
+                drives: Arc::new(drives),
+                library_drives,
+                recalls: Arc::new(recalls),
             })),
         }
     }
@@ -113,15 +129,17 @@ impl DynamicLibraryRegistry {
         let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let serial = library.changer_serial.clone();
         state.libraries.insert(serial.clone(), library);
-        state.routes.insert(serial.clone(), route);
+        Arc::make_mut(&mut state.routes).insert(serial.clone(), route);
         if let Some(status) = changer {
             state.changers.insert(serial.clone(), status);
         }
         if enable_recall {
-            state.recalls.insert(serial.clone());
+            Arc::make_mut(&mut state.recalls).insert(serial.clone());
         }
-        state.drives.retain(|existing| existing.library != serial);
-        state.drives.extend(drives);
+        let all = Arc::make_mut(&mut state.drives);
+        all.retain(|existing| existing.library != serial);
+        all.extend(drives.iter().cloned());
+        state.library_drives.insert(serial, Arc::new(drives));
     }
 
     /// Update only metadata route, library config, and display name without
@@ -136,7 +154,7 @@ impl DynamicLibraryRegistry {
         let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let serial = library.changer_serial.clone();
         state.libraries.insert(serial.clone(), library);
-        state.routes.insert(serial.clone(), route);
+        Arc::make_mut(&mut state.routes).insert(serial.clone(), route);
         match name {
             Some(name) => {
                 state.library_names.insert(serial, name);
@@ -220,6 +238,7 @@ impl DynamicLibraryRegistry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .routes
+            .as_ref()
             .clone()
     }
 
@@ -238,6 +257,7 @@ impl DynamicLibraryRegistry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .drives
+            .as_ref()
             .clone()
     }
 
@@ -246,11 +266,9 @@ impl DynamicLibraryRegistry {
         self.inner
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .drives
-            .iter()
-            .filter(|drive| drive.library == serial)
-            .cloned()
-            .collect()
+            .library_drives
+            .get(serial)
+            .map_or_else(Vec::new, |drives| drives.as_ref().clone())
     }
 
     #[cfg(feature = "fdb")]
@@ -263,6 +281,15 @@ impl DynamicLibraryRegistry {
     }
 
     #[cfg(feature = "fdb")]
+    pub(super) fn s3_routes(&self) -> Arc<BTreeMap<String, ActiveLibraryRoute>> {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .routes
+            .clone()
+    }
+
+    #[cfg(feature = "fdb")]
     pub fn s3_snapshot(
         &self,
     ) -> (
@@ -270,13 +297,46 @@ impl DynamicLibraryRegistry {
         Vec<DriveHandle>,
         BTreeSet<String>,
     ) {
-        let state = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        S3_DEVICE_SNAPSHOTS.with(|count| count.set(count.get() + 1));
+        let (routes, drives, recalls) = {
+            let state = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            (
+                state.routes.clone(),
+                state.drives.clone(),
+                state.recalls.clone(),
+            )
+        };
         (
-            state.routes.clone(),
-            state.drives.clone(),
-            state.recalls.clone(),
+            routes.as_ref().clone(),
+            drives.as_ref().clone(),
+            recalls.as_ref().clone(),
         )
     }
+
+    #[cfg(feature = "fdb")]
+    pub(super) fn s3_devices(
+        &self,
+        serial: Option<&str>,
+    ) -> (Arc<Vec<DriveHandle>>, Arc<BTreeSet<String>>) {
+        #[cfg(test)]
+        S3_DEVICE_SNAPSHOTS.with(|count| count.set(count.get() + 1));
+        let state = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let drives = match serial {
+            Some(serial) => state
+                .library_drives
+                .get(serial)
+                .cloned()
+                .unwrap_or_default(),
+            None => state.drives.clone(),
+        };
+        (drives, state.recalls.clone())
+    }
+}
+
+#[cfg(all(test, feature = "fdb"))]
+std::thread_local! {
+    pub(super) static S3_DEVICE_SNAPSHOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

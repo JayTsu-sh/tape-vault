@@ -4493,7 +4493,7 @@ async fn preflight_rejects_wrong_dvcid_suffix_and_unpersistable_inventory() {
 
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
-async fn unidentified_tape_path_blocks_unique_binding_until_another_node_can_bind() {
+async fn stale_serial_hint_blocks_unique_binding_until_another_node_can_bind() {
     use tape_rs::daemon::discovery::DynamicDeviceSpec;
     use tape_rs::scsi::{
         cdb::opcode, device::ScsiResult, sim::SimTransport, transport::ScsiTransport,
@@ -4544,7 +4544,9 @@ async fn unidentified_tape_path_blocks_unique_binding_until_another_node_can_bin
     let port = "0x500507630f001111";
     topology.attach_changer(1, "/dev/sg10", &devices, 1, Some(port));
     topology.attach_drive(1, "/dev/sg11", &devices, 0, 1, None);
-    topology.attach_custom(1, "/dev/sg12", None, None, {
+    // Fresh process: Linux identifies the second path as X, but its live VPD
+    // cannot exclude D and must not let discovery promise unique binding.
+    topology.attach_custom_with_sysfs_serial(1, "/dev/sg12", format!("STALE-{suffix}"), None, {
         let devices = devices.clone();
         move || Ok(Box::new(ShortVpd(devices.drive_as(0, 1))))
     });

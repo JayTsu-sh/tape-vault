@@ -920,6 +920,7 @@ impl SgPathSnapshot {
                 entry.path.clone(),
                 entry.identity.clone().map_err(TapeError::NotReady),
                 entry.serial.clone(),
+                entry.serial.is_some(),
             )
         });
         select_observed_sg_targets(observations, Some(spec), resolve)
@@ -999,14 +1000,20 @@ fn sg_probe_targets() -> Result<Vec<ProbeTarget>> {
         None,
         |path| {
             let identity = SgPathIdentity::capture(path);
-            let cached_serial = identity.as_ref().ok().and_then(|expected| {
-                let hint = sg_serial_hints()
+            let live_hint = identity.as_ref().ok().and_then(|expected| {
+                sg_serial_hints()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .get(path, expected);
-                hint.unwrap_or_else(|| sysfs_device_unit_serial(&expected.device))
+                    .get(path, expected)
             });
-            (identity, cached_serial)
+            let serial_confirmed = live_hint.as_ref().is_some_and(Option::is_some);
+            let cached_serial = live_hint.unwrap_or_else(|| {
+                identity
+                    .as_ref()
+                    .ok()
+                    .and_then(|id| sysfs_device_unit_serial(&id.device))
+            });
+            (identity, cached_serial, serial_confirmed)
         },
         resolve_uncached_sg_paths,
     )
@@ -1115,25 +1122,25 @@ fn open_offline_targets(
 fn select_sg_probe_targets(
     paths: Vec<PathBuf>,
     spec: Option<&DynamicDeviceSpec>,
-    observe: impl Fn(&Path) -> (Result<SgPathIdentity>, Option<String>),
+    observe: impl Fn(&Path) -> (Result<SgPathIdentity>, Option<String>, bool),
     resolve: impl FnOnce(Vec<(PathBuf, SgPathIdentity)>),
 ) -> Result<Vec<ProbeTarget>> {
     let observations = paths.into_iter().map(|path| {
-        let (identity, serial) = observe(&path);
-        (path, identity, serial)
+        let (identity, serial, serial_confirmed) = observe(&path);
+        (path, identity, serial, serial_confirmed)
     });
     select_observed_sg_targets(observations, spec, resolve)
 }
 
 fn select_observed_sg_targets(
-    observations: impl Iterator<Item = (PathBuf, Result<SgPathIdentity>, Option<String>)>,
+    observations: impl Iterator<Item = (PathBuf, Result<SgPathIdentity>, Option<String>, bool)>,
     spec: Option<&DynamicDeviceSpec>,
     resolve: impl FnOnce(Vec<(PathBuf, SgPathIdentity)>),
 ) -> Result<Vec<ProbeTarget>> {
     let mut unresolved = Vec::new();
     let mut targets = Vec::new();
     let mut pending_path = None;
-    for (path, identity, cached_serial) in observations {
+    for (path, identity, cached_serial, serial_confirmed) in observations {
         let Some(device_path) = path.to_str().map(str::to_owned) else {
             continue;
         };
@@ -1141,7 +1148,7 @@ fn select_observed_sg_targets(
             continue;
         }
         if let Some(spec) = spec
-            && cached_serial.is_none()
+            && (!serial_confirmed || cached_serial.is_none())
         {
             // 尚无排除证据的路径保留在唯一性判定内，实时查询由后台执行。
             if identity.as_ref().map_or(true, |id| id.may_match(spec)) {
@@ -1152,7 +1159,13 @@ fn select_observed_sg_targets(
             }
             continue;
         }
-        targets.push(sg_probe_target(path, device_path, cached_serial, identity));
+        targets.push(sg_probe_target(
+            path,
+            device_path,
+            cached_serial,
+            serial_confirmed,
+            identity,
+        ));
     }
     resolve(unresolved);
     if let Some(path) = pending_path {
@@ -1167,6 +1180,7 @@ fn sg_probe_target(
     path: PathBuf,
     device_path: String,
     cached_serial: Option<String>,
+    serial_confirmed: bool,
     identity: Result<SgPathIdentity>,
 ) -> ProbeTarget {
     let fc_target_port = identity
@@ -1177,6 +1191,7 @@ fn sg_probe_target(
     ProbeTarget {
         device_path,
         cached_serial,
+        serial_confirmed,
         fc_target_port,
         sg_identity: identity.as_ref().ok().cloned(),
         open: Box::new(move || Ok(Box::new(identity?.open_verified(&path, &open_path)?))),
@@ -1257,6 +1272,7 @@ struct SimTopologyState {
 struct SimNodeEndpoint {
     device_path: String,
     cached_serial: Option<String>,
+    serial_confirmed: bool,
     fc_target_port: Option<String>,
     opener: Arc<dyn Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync>,
 }
@@ -1287,6 +1303,7 @@ impl SimTopology {
             .push(SimNodeEndpoint {
                 device_path,
                 cached_serial: Some(serial),
+                serial_confirmed: true,
                 fc_target_port,
                 opener: Arc::new(move || Ok(Box::new(lib.changer_as(initiator)))),
             });
@@ -1314,6 +1331,7 @@ impl SimTopology {
             .push(SimNodeEndpoint {
                 device_path,
                 cached_serial: serial,
+                serial_confirmed: true,
                 fc_target_port,
                 opener: Arc::new(move || Ok(Box::new(lib.drive_as(drive_index, initiator)))),
             });
@@ -1330,6 +1348,45 @@ impl SimTopology {
     ) where
         F: Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
     {
+        self.attach_identity(
+            node_id,
+            device_path,
+            (cached_serial, true),
+            fc_target_port,
+            opener,
+        );
+    }
+
+    /// 模拟进程启动后尚未通过实时 VPD 核验的 sysfs 序列号。
+    pub fn attach_custom_with_sysfs_serial<F>(
+        &self,
+        node_id: u64,
+        device_path: impl Into<String>,
+        serial_hint: String,
+        fc_target_port: Option<&str>,
+        opener: F,
+    ) where
+        F: Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
+    {
+        self.attach_identity(
+            node_id,
+            device_path,
+            (Some(serial_hint), false),
+            fc_target_port,
+            opener,
+        );
+    }
+
+    fn attach_identity<F>(
+        &self,
+        node_id: u64,
+        device_path: impl Into<String>,
+        (cached_serial, serial_confirmed): (Option<String>, bool),
+        fc_target_port: Option<&str>,
+        opener: F,
+    ) where
+        F: Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
+    {
         self.state
             .lock()
             .unwrap()
@@ -1339,6 +1396,7 @@ impl SimTopology {
             .push(SimNodeEndpoint {
                 device_path: device_path.into(),
                 cached_serial,
+                serial_confirmed,
                 fc_target_port: fc_target_port.map(str::to_owned),
                 opener: Arc::new(opener),
             });
@@ -1377,7 +1435,7 @@ struct SimDynamicProvider {
     spec: DynamicDeviceSpec,
 }
 
-fn sim_probe_targets(topology: &SimTopology, node_id: u64) -> Vec<ProbeTarget> {
+fn sim_probe_targets(topology: &SimTopology, node_id: u64, scoped: bool) -> Vec<ProbeTarget> {
     let endpoints = topology
         .state
         .lock()
@@ -1399,7 +1457,12 @@ fn sim_probe_targets(topology: &SimTopology, node_id: u64) -> Vec<ProbeTarget> {
             let opener = Arc::clone(&ep.opener);
             ProbeTarget {
                 device_path: ep.device_path,
-                cached_serial: ep.cached_serial,
+                cached_serial: if scoped && !ep.serial_confirmed {
+                    None
+                } else {
+                    ep.cached_serial
+                },
+                serial_confirmed: ep.serial_confirmed,
                 fc_target_port,
                 sg_identity: None,
                 open: Box::new(move || {
@@ -1419,7 +1482,7 @@ fn sim_probe_targets(topology: &SimTopology, node_id: u64) -> Vec<ProbeTarget> {
 impl DeviceProvider for SimDynamicProvider {
     fn open_all(&self) -> Result<Vec<ManagedDevice>> {
         open_targets(
-            sim_probe_targets(&self.topology, self.node_id),
+            sim_probe_targets(&self.topology, self.node_id, true),
             &self.spec,
             Some(self.node_id),
         )
@@ -1543,6 +1606,7 @@ impl ScsiTransport for RecordingTransport {
 struct ProbeTarget {
     device_path: String,
     cached_serial: Option<String>,
+    serial_confirmed: bool,
     fc_target_port: Result<Option<String>>,
     sg_identity: Option<SgPathIdentity>,
     open: ProbeOpen,
@@ -1871,12 +1935,18 @@ fn discover_targets(
         };
         let cached_guard = if let Some(serial) = target.cached_serial.as_deref() {
             if filter.managed_serials.contains(serial) {
+                if !target.serial_confirmed {
+                    unresolved_devices.push(unresolved_device());
+                }
                 skipped.insert(serial.to_owned());
                 continue;
             }
             match lock_for_discovery(lock_dir, serial) {
                 Ok(guard) => guard,
                 Err(error) => {
+                    if !target.serial_confirmed {
+                        unresolved_devices.push(unresolved_device());
+                    }
                     warnings.push(format!("跳过设备 {serial}，无法取得共享探测锁：{error}"));
                     skipped.insert(serial.to_owned());
                     continue;
@@ -1908,7 +1978,7 @@ fn discover_targets(
             }
             Err(error) => {
                 let message = error.to_string();
-                if cache_conflict || target.cached_serial.is_none() {
+                if cache_conflict || !target.serial_confirmed || target.cached_serial.is_none() {
                     unresolved_devices.push(unresolved_device());
                 }
                 if let Some(serial) = target.cached_serial {
@@ -2088,7 +2158,7 @@ fn discover_targets(
 impl NodeDeviceDiscovery for SimNodeDiscovery {
     fn discover(&self, filter: &DiscoveryFilter) -> Result<NodeDiscoveryReport> {
         Ok(discover_targets(
-            sim_probe_targets(&self.topology, self.node_id),
+            sim_probe_targets(&self.topology, self.node_id, false),
             filter,
             self.lock_dir.as_deref(),
         ))
@@ -2612,6 +2682,7 @@ mod tests {
                             peripheral_type: Some(peripheral_type),
                         }),
                         serial.map(str::to_owned),
+                        serial.is_some(),
                     )
                 },
                 |scheduled| {
@@ -2713,6 +2784,31 @@ mod tests {
     }
 
     #[test]
+    fn failed_probe_keeps_a_sysfs_only_hint_in_the_possible_alias_set() {
+        let path = Path::new("/dev/sg42");
+        let probe = |serial_confirmed| ProbeTarget {
+            device_path: path.display().to_string(),
+            cached_serial: Some("OTHER".into()),
+            serial_confirmed,
+            fc_target_port: Ok(None),
+            sg_identity: Some(test_tape_identity(path)),
+            open: Box::new(|| Err(TapeError::NotReady("模拟 VPD 探测失败".into()))),
+        };
+        let report = discover_targets(vec![probe(false)], &DiscoveryFilter::default(), None);
+        let alias = &report.unresolved_devices[0];
+        assert!(alias.may_match(&DynamicDeviceSpec::drive("TARGET")));
+        assert!(!alias.may_match(&DynamicDeviceSpec::changer("CHANGER", None)));
+        let report = discover_targets(vec![probe(true)], &DiscoveryFilter::default(), None);
+        assert!(report.unresolved_devices.is_empty());
+        let protected = DiscoveryFilter {
+            managed_serials: BTreeSet::from(["OTHER".into()]),
+        };
+        let report = discover_targets(vec![probe(false)], &protected, None);
+        assert!(report.unresolved_devices[0].may_match(&DynamicDeviceSpec::drive("TARGET")));
+        assert_eq!(report.skipped_managed_serials, ["OTHER"]);
+    }
+
+    #[test]
     fn scoped_sg_restart_rechecks_stale_sysfs_and_rejects_a_hidden_alias() {
         let library = SimLibrary::with_serials("CH-RESTART", vec!["DRV-NEW".into()], 1, 1);
         let spec = DynamicDeviceSpec::drive("DRV-NEW");
@@ -2736,7 +2832,7 @@ mod tests {
                 None,
                 |path| {
                     let cached = if path == stale { "DRV-OLD" } else { "DRV-NEW" };
-                    (Ok(test_tape_identity(path)), Some(cached.into()))
+                    (Ok(test_tape_identity(path)), Some(cached.into()), false)
                 },
                 |_| {},
             )
@@ -3056,6 +3152,7 @@ mod tests {
             vec![ProbeTarget {
                 device_path: "/dev/sg9".into(),
                 cached_serial: None,
+                serial_confirmed: true,
                 fc_target_port: Ok(None),
                 sg_identity: None,
                 open: Box::new(move || {
@@ -3436,6 +3533,7 @@ mod tests {
             vec![ProbeTarget {
                 device_path: "/dev/sg9".into(),
                 cached_serial: None,
+                serial_confirmed: true,
                 fc_target_port: Ok(None),
                 sg_identity: None,
                 open: Box::new(move || {
@@ -3460,6 +3558,7 @@ mod tests {
                 ProbeTarget {
                     device_path: "/dev/sg19".into(),
                     cached_serial: None,
+                    serial_confirmed: true,
                     fc_target_port: Ok(None),
                     sg_identity: Some(SgPathIdentity {
                         device: "/sys/mock/1:0:0:1".into(),
@@ -3475,6 +3574,7 @@ mod tests {
                 ProbeTarget {
                     device_path: "/dev/sg20".into(),
                     cached_serial: None,
+                    serial_confirmed: true,
                     fc_target_port: Ok(None),
                     sg_identity: Some(SgPathIdentity {
                         device: "/sys/mock/1:0:0:2".into(),
@@ -3510,6 +3610,7 @@ mod tests {
                     ProbeTarget {
                         device_path: path.into(),
                         cached_serial: Some(cached.into()),
+                        serial_confirmed: true,
                         fc_target_port: Ok(None),
                         sg_identity: Some(test_tape_identity(Path::new(path))),
                         open: Box::new(move || Ok(Box::new(drive))),
@@ -3544,6 +3645,7 @@ mod tests {
             ProbeTarget {
                 device_path: "/dev/sg1".into(),
                 cached_serial: None,
+                serial_confirmed: true,
                 fc_target_port: Ok(None),
                 sg_identity: None,
                 open: Box::new(move || Ok(Box::new(lib_ch.changer_as(1)))),
@@ -3551,6 +3653,7 @@ mod tests {
             ProbeTarget {
                 device_path: "/dev/sg2".into(),
                 cached_serial: None,
+                serial_confirmed: true,
                 fc_target_port: Ok(None),
                 sg_identity: None,
                 open: Box::new(move || Ok(Box::new(lib_dr.drive_as(0, 1)))),
@@ -3568,6 +3671,7 @@ mod tests {
             ProbeTarget {
                 device_path: "/dev/sg1".into(),
                 cached_serial: None,
+                serial_confirmed: true,
                 fc_target_port: Ok(None),
                 sg_identity: None,
                 open: Box::new(move || Ok(Box::new(lib_ch.changer_as(1)))),
@@ -3575,6 +3679,7 @@ mod tests {
             ProbeTarget {
                 device_path: "/dev/sg2".into(),
                 cached_serial: None,
+                serial_confirmed: true,
                 fc_target_port: Ok(None),
                 sg_identity: None,
                 open: Box::new(move || Ok(Box::new(lib_dr.drive_as(0, 1)))),
@@ -3594,6 +3699,7 @@ mod tests {
             vec![ProbeTarget {
                 device_path: "/dev/sg3".into(),
                 cached_serial: Some("CH-NOCACHE-01".into()),
+                serial_confirmed: true,
                 fc_target_port: Err(TapeError::NotReady("port_name 读取失败".into())),
                 sg_identity: None,
                 open: Box::new(move || Ok(Box::new(lib_err1.changer_as(1)))),
@@ -3615,6 +3721,7 @@ mod tests {
             vec![ProbeTarget {
                 device_path: "/dev/sg3".into(),
                 cached_serial: Some("CH-NOCACHE-01".into()),
+                serial_confirmed: true,
                 fc_target_port: Err(TapeError::NotReady("port_name 读取失败".into())),
                 sg_identity: None,
                 open: Box::new(move || Ok(Box::new(lib_err2.changer_as(1)))),

@@ -151,10 +151,7 @@ impl ScsiTransport for FenceTransport<'_> {
         );
         match (&result, self.mode) {
             (Ok(_), FenceMode::Initial) => self.update(InitialRegistrationUpdate::Confirm)?,
-            (
-                Err(TapeError::ReservationConflict { .. }),
-                FenceMode::Initial | FenceMode::Quiesced(_),
-            ) => {
+            (Err(TapeError::ReservationConflict { .. }), _) if registering => {
                 self.update(InitialRegistrationUpdate::Reject)?;
             }
             _ => {}
@@ -941,6 +938,143 @@ async fn ordinary_fence_failure_before_register_allows_either_visible_node_to_re
                 reservation::FenceOutcome::Fenced { .. }
             ));
         }
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
+async fn rejected_register_and_lost_rekey_receipt_allow_takeover_recovery() {
+    use crate::managed_catalog::ManagedCatalog;
+    use crate::scsi::sim::SimLibrary;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+    for (lost_rekey_receipt, rekey_delayed, next_node) in [
+        (false, false, 2),
+        (true, false, 1),
+        (true, true, 1),
+        (true, true, 2),
+    ] {
+        let ns = Uuid::new_v4();
+        let serial = format!("TAKEOVER-{ns}");
+        let drive = format!("DRV-{ns}");
+        let route = catalog
+            .onboard_test_library_with_drives(&serial, ns, &[&drive])
+            .await
+            .unwrap();
+        let control = DeviceCatalog {
+            serial,
+            route,
+            catalog: catalog.clone(),
+            storage: Default::default(),
+        };
+        let lib = SimLibrary::new(1, 1, 1);
+        let first = DeviceClaim { node: 1, round: 1 };
+        let rekey = DeviceClaim { node: 1, round: 2 };
+        let cross = DeviceClaim { node: 2, round: 3 };
+        let a_nexus = lib.drive_as(0, 7);
+        let b_nexus = lib.drive_as(0, 8);
+        let begin = async |claim, observed: &reservation::PrStatus| {
+            catalog
+                .begin_drive_read_fence(&control.serial, route, &drive, claim, observed)
+                .await
+                .unwrap()
+        };
+        let before = reservation::read_handoff_status(&a_nexus).unwrap();
+        let plan = begin(first, &before).await;
+        assert!(matches!(
+            fence_after_intent(&control, &drive, &a_nexus, first, plan, &before).unwrap(),
+            reservation::FenceOutcome::Fenced { .. }
+        ));
+        catalog
+            .begin_drive_read_recovery(&control.serial, route, &drive, first)
+            .await
+            .unwrap();
+        catalog
+            .confirm_idle_read_drive(&control.serial, route, &drive, first, (0, 0))
+            .await
+            .unwrap();
+        catalog
+            .record_quiesced_device(&control.serial, route, &drive, first)
+            .await
+            .unwrap();
+
+        if lost_rekey_receipt {
+            let before = reservation::read_handoff_status(&a_nexus).unwrap();
+            let plan = begin(rekey, &before).await;
+            if rekey_delayed {
+                assert!(matches!(plan, DeviceFencePlan::Existing(Some(saved)) if saved == first));
+                catalog
+                    .update_quiesced_rekey_target(
+                        &control.serial,
+                        route,
+                        &drive,
+                        first,
+                        rekey,
+                        Uuid::new_v4(),
+                        true,
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                assert!(matches!(
+                    fence_after_intent(&control, &drive, &a_nexus, rekey, plan, &before).unwrap(),
+                    reservation::FenceOutcome::Fenced { .. }
+                ));
+            }
+        }
+        let cross_prior = if lost_rekey_receipt && !rekey_delayed {
+            rekey
+        } else {
+            first
+        };
+        let before = reservation::read_handoff_status(&b_nexus).unwrap();
+        let plan = begin(cross, &before).await;
+        assert!(matches!(plan, DeviceFencePlan::Existing(Some(saved)) if saved == cross_prior));
+        if !lost_rekey_receipt {
+            // B uses A's I_T nexus. The conditional REGISTER must be rejected.
+            assert!(matches!(
+                fence_after_intent(&control, &drive, &a_nexus, cross, plan, &before),
+                Err(TapeError::ReservationConflict { .. })
+            ));
+        }
+        assert_eq!(reservation::read_handoff_status(&b_nexus).unwrap(), before);
+
+        if rekey_delayed {
+            // Complete the already journaled REGISTER after B admits its
+            // intent and stops before issuing any device command.
+            let cdb = crate::scsi::cdb::persistent_reserve_out(0, 0, 24);
+            let mut params = [0; 24];
+            params[..8].copy_from_slice(&first.reservation().0.to_be_bytes());
+            params[8..16].copy_from_slice(&rekey.reservation().0.to_be_bytes());
+            a_nexus.execute_write(&cdb, &params, 1_000).unwrap();
+        }
+        let prior = if lost_rekey_receipt { rekey } else { first };
+        let before = reservation::read_handoff_status(&b_nexus).unwrap();
+        let next = DeviceClaim {
+            round: 4,
+            node: next_node,
+        };
+        let nexus = if next_node == 1 { &a_nexus } else { &b_nexus };
+        let plan = begin(next, &before).await;
+        assert!(matches!(plan, DeviceFencePlan::Existing(Some(saved)) if saved == prior));
+        let reservation::FenceOutcome::Fenced { after, .. } =
+            fence_after_intent(&control, &drive, nexus, next, plan, &before).unwrap()
+        else {
+            panic!("验证原尝试后应能继续隔离");
+        };
+        assert_eq!(after.keys, [next.reservation().0]);
+        assert_eq!(
+            after.holder,
+            Some((next.reservation().0, reservation::PR_TYPE_EXCLUSIVE_ACCESS))
+        );
+        catalog
+            .begin_drive_read_recovery(&control.serial, route, &drive, next)
+            .await
+            .unwrap();
     }
 }
 

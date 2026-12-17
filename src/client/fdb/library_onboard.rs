@@ -385,20 +385,26 @@ impl FdbClient {
         request.validate()?;
         let path = format!("/admin/libraries/onboard/{}", request.operation());
         let body = serde_json::to_vec(&request.request_body()).expect("JSON serializes");
+        let indeterminate = || {
+            ClientError::Indeterminate(
+                "物理带库纳管提交结果未定；请保留原请求文件并使用 --request 重试或查询状态".into(),
+            )
+        };
         let response = self
-            .retry_request(
+            .retry_request_accepting(
                 "PUT",
                 &path,
                 Some(&body),
                 &[("Content-Type", "application/json")],
+                |response| response.status != 404,
             )
             .map_err(|err| match err {
-                ClientError::NoLeader(_) | ClientError::Io(_) => ClientError::Indeterminate(
-                    "物理带库纳管提交结果未定；请保留原请求文件并使用 --request 重试或查询状态"
-                        .into(),
-                ),
+                ClientError::NoLeader(_) | ClientError::Io(_) => indeterminate(),
                 other => other,
             })?;
+        if response.status == 404 {
+            return Err(indeterminate());
+        }
         if !matches!(response.status, 200 | 202) {
             return Err(if (200..300).contains(&response.status) {
                 ClientError::Verification(format!(
@@ -760,5 +766,50 @@ mod tests {
             .onboard_library_status(Uuid::nil())
             .unwrap_err();
         assert!(matches!(err, ClientError::Io(_)));
+    }
+
+    #[test]
+    fn lost_onboard_put_reply_and_generic_404_preserve_original_operation() {
+        use super::super::tests::{response, server};
+
+        let request = PreparedLibraryOnboard::new("CH-LOST-PUT", None, None).unwrap();
+        let path = format!(
+            "PUT /admin/libraries/onboard/{} HTTP/1.1",
+            request.operation()
+        );
+        let body = serde_json::to_vec(&request.request_body()).unwrap();
+        for has_owner in [false, true] {
+            let (first_address, first) = server(Vec::new(), Duration::ZERO);
+            let (other_address, other) = server(response(404, "route not found"), Duration::ZERO);
+            let mut addresses = vec![first_address, other_address];
+            let owner = has_owner.then(|| {
+                let receipt = sample_receipt(&request, "online", None).to_string();
+                let (address, server) = server(response(200, &receipt), Duration::ZERO);
+                addresses.push(address);
+                server
+            });
+            let client = FdbClient::new(addresses)
+                .unwrap()
+                .with_timeouts(Duration::ZERO, Duration::from_secs(4));
+            let result = client.onboard_library(&request);
+            if has_owner {
+                let receipt = result.unwrap();
+                assert_eq!(receipt["operation"], request.operation().to_string());
+                assert_eq!(receipt["phase"], "online");
+            } else {
+                assert!(
+                    matches!(result, Err(ClientError::Indeterminate(message)) if message.contains("--request"))
+                );
+            }
+            for peer in [Some(first), Some(other), owner].into_iter().flatten() {
+                let captured = peer.join().unwrap();
+                assert!(captured.starts_with(path.as_bytes()));
+                let header_end = captured
+                    .windows(4)
+                    .position(|part| part == b"\r\n\r\n")
+                    .unwrap();
+                assert_eq!(&captured[header_end + 4..], body);
+            }
+        }
     }
 }

@@ -225,7 +225,7 @@ fn verify_onboard_holder(
     if !has_window() {
         return Ok(false);
     }
-    reservation::verify_holder(device, claim.reservation())?;
+    reservation::verify_initial_online_holder(device, claim.reservation())?;
     // PR verification may span a renewal of this same continuously valid round.
     Ok(has_window())
 }
@@ -1577,6 +1577,40 @@ mod onboard_proof_tests {
         device::ScsiResult,
         sim::{SimLibrary, SimTransport},
     };
+
+    #[test]
+    fn drive_onboard_proof_requires_a_complete_exclusive_pr_snapshot() {
+        use crate::scsi::reservation::onboard_pr_fixture::{PrRead, ReadFault};
+
+        let claim = DeviceClaim { node: 1, round: 10 };
+        let simulated = SimLibrary::new(1, 1, 1).drive_as(0, 1);
+        reservation::reserve_for_reload(&simulated, claim.reservation()).unwrap();
+        let permit = Arc::new(Permission::default());
+        assert!(permit.renew(
+            claim.round,
+            Phase::Serving,
+            Instant::now() + Duration::from_secs(5)
+        ));
+        let pending = Arc::new(Mutex::new(None));
+        let device = GuardedTransport::new(
+            Box::new(PrRead(simulated, pending.clone())),
+            permit.clone(),
+            claim.round,
+        );
+        for fault in [
+            ReadFault::TruncatedKeys,
+            ReadFault::ChangedGeneration,
+            ReadFault::ExtraRegistration,
+            ReadFault::NonLuScope,
+        ] {
+            *pending.lock().unwrap() = Some(fault);
+            assert!(
+                verify_onboard_holder(&device, claim, &permit).is_err(),
+                "{fault:?}"
+            );
+        }
+        assert!(verify_onboard_holder(&device, claim, &permit).unwrap());
+    }
 
     #[derive(Clone, Copy)]
     enum DuringRead {

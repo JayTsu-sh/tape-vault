@@ -173,12 +173,12 @@ pub(super) async fn forwarded_member(
     axum::extract::Path((parent, archive, pool)): axum::extract::Path<(Uuid, Uuid, Uuid)>,
     req: Request,
 ) -> Response {
-    s.refresh();
     let result = async {
         if !req.headers().contains_key("x-tapers-forwarded") {
             return Err(unavailable("副本写驱入口需要原转发目标"));
         }
         let permit = member_permit(&s)?;
+        s.refresh_devices(None);
         s.refresh_catalog_routes().await?;
         let member = Member {
             parent,

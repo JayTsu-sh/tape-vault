@@ -65,6 +65,16 @@ impl QuiescedDevice {
             .find(|claim| claim.node == self.prior.node && claim.reservation().0 == holder)
             .ok_or(CatalogError::OwnerFenced)
     }
+
+    fn advance_holder(&mut self, tr: &Transaction, key: &[u8], holder: DeviceClaim) {
+        if holder != self.prior {
+            // All remaining conditional REGISTER attempts used the old key.
+            self.prior = holder;
+            self.targets.clear();
+            self.target_issues.clear();
+            tr.set(key, &serde_json::to_vec(self).unwrap());
+        }
+    }
 }
 
 async fn admit_quiesced_rekey(
@@ -84,15 +94,25 @@ async fn admit_quiesced_rekey(
         return Err(CatalogError::OwnerFenced);
     }
     let holder = saved.confirmed_holder(observed)?;
-    if holder != prior {
-        // A delayed REGISTER can succeed after its caller lost the receipt.
-        // All other targets used the old key and can no longer take effect.
-        saved.prior = holder;
-        saved.targets.clear();
-        saved.target_issues.clear();
+    saved.advance_holder(tr, &key, holder);
+    Ok(holder)
+}
+
+async fn advance_quiesced_holder(
+    tr: &Transaction,
+    key: &[u8],
+    prior: DeviceClaim,
+    observed: &PrStatus,
+) -> Result<Option<DeviceClaim>> {
+    if let Some(mut saved) = load_quiesced_device(tr, key)
+        .await?
+        .filter(|saved| saved.prior == prior)
+        && let Ok(holder) = saved.confirmed_holder(observed)
+    {
+        saved.advance_holder(tr, key, holder);
+        return Ok(Some(holder));
     }
-    tr.set(&key, &serde_json::to_vec(&saved).unwrap());
-    Ok(saved.prior)
+    Ok(None)
 }
 
 fn initial_fence_key(ns: Uuid, serial: &str, device: &str) -> Vec<u8> {
@@ -365,20 +385,30 @@ async fn resume_interrupted_fence(
                 .map(|holder| DeviceFencePlan::Existing(Some(holder)));
         }
         if let Some(prior) = prior {
-            let key = prior.reservation().0;
-            if observed.holder != Some((key, PR_TYPE_EXCLUSIVE_ACCESS))
-                || observed.keys.as_slice() != [key]
-            {
-                return Err(CatalogError::OwnerFenced);
-            }
-            // The new transaction invalidates the old claim before its first
-            // PR OUT could obtain durable dispatch authorization.
+            // The new transaction invalidates the interrupted claim before
+            // its first PR OUT could obtain durable dispatch authorization.
             if prior.node == successor.node {
                 return admit_quiesced_rekey(tr, ns, serial, device, prior, successor, observed)
                     .await
                     .map(|holder| DeviceFencePlan::Existing(Some(holder)));
             }
-            return Ok(DeviceFencePlan::Existing(Some(prior)));
+            let key = prior.reservation().0;
+            if observed.holder == Some((key, PR_TYPE_EXCLUSIVE_ACCESS))
+                && observed.keys.as_slice() == [key]
+            {
+                return Ok(DeviceFencePlan::Existing(Some(prior)));
+            }
+            // Before the interrupted claim dispatched, an already issued
+            // same-nexus REGISTER may have replaced the quiesced prior.
+            return advance_quiesced_holder(
+                tr,
+                &quiesced_device_key(ns, serial, device),
+                prior,
+                observed,
+            )
+            .await?
+            .map(|holder| DeviceFencePlan::Existing(Some(holder)))
+            .ok_or(CatalogError::OwnerFenced);
         }
     }
     if interrupted.node == successor.node {
@@ -389,20 +419,20 @@ async fn resume_interrupted_fence(
     }
     // Old Fencing records have no ordinary marker. The original holder alone
     // cannot prove that the interrupted claim did not dispatch its REGISTER.
-    if let Ok(holder) = confirmed_interrupted_holder(successor, interrupted, observed) {
+    // When taking over a stopped nexus's rekey, advance its proof in the same
+    // transaction as the successor's prior, even if the interrupted key won.
+    if let Some(prior) = prior.filter(|prior| prior.node == interrupted.node)
+        && let Some(holder) = advance_quiesced_holder(
+            tr,
+            &quiesced_device_key(ns, serial, device),
+            prior,
+            observed,
+        )
+        .await?
+    {
         return Ok(DeviceFencePlan::Existing(Some(holder)));
     }
-    // A different node can abort a delayed REGISTER's exact owner. This is
-    // allowed only for a key in the original stopped nexus's durable proof.
-    let prior = prior
-        .filter(|p| p.node == interrupted.node)
-        .ok_or(CatalogError::OwnerFenced)?;
-    let saved = load_quiesced_device(tr, &quiesced_device_key(ns, serial, device))
-        .await?
-        .filter(|saved| saved.prior == prior)
-        .ok_or(CatalogError::OwnerFenced)?;
-    saved
-        .confirmed_holder(observed)
+    confirmed_interrupted_holder(successor, interrupted, observed)
         .map(|holder| DeviceFencePlan::Existing(Some(holder)))
 }
 

@@ -160,9 +160,10 @@ impl Worker {
         if let Some((check, deadline)) = active.onboard_check
             && now < deadline
         {
-            if let Err(error) =
-                reservation::verify_holder(&active.device, active.claim.reservation())
-            {
+            if let Err(error) = reservation::verify_initial_online_holder(
+                &active.device,
+                active.claim.reservation(),
+            ) {
                 self.clear_onboard_proof(active).await;
                 active.onboard_check = None;
                 if !reservation::ownership_lost(&error) && !is_superseded_round_error(&error) {
@@ -174,6 +175,11 @@ impl Worker {
                 }
                 return Err(error);
             }
+            let Some(permit_deadline) = permit.deadline(active.claim.round, Phase::Serving) else {
+                self.clear_onboard_proof(active).await;
+                active.onboard_check = None;
+                return Ok(());
+            };
             let result = self
                 .control
                 .catalog
@@ -1299,18 +1305,14 @@ mod onboard_tests {
     use crate::daemon::multilib::LibraryConfig;
     use crate::managed_catalog::{LibraryOnboardInput, LibraryOnboardOutcome, ManagedCatalog};
     use crate::scsi::{
-        cdb::opcode,
-        device::ScsiResult,
-        sim::{SimLibrary, SimTransport},
+        reservation::onboard_pr_fixture::{PrRead, ReadFault},
+        sim::SimLibrary,
     };
-    use std::sync::atomic::AtomicBool;
     use uuid::Uuid;
-
-    struct ShortPrRead(SimTransport, Arc<AtomicBool>);
 
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟机械手与驱动器"]
-    async fn short_pr_reads_only_during_onboard_check_block_then_recover_original_operation() {
+    async fn invalid_pr_reads_during_final_onboard_check_block_then_recover_original_operation() {
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
         let _network = unsafe { foundationdb::boot() };
         let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
@@ -1360,12 +1362,12 @@ mod onboard_tests {
         };
         let devices = SimLibrary::with_serials(serial.clone(), drives, 8, 1);
         devices.enable_changer_pr();
-        let short = Arc::new(AtomicBool::new(false));
+        let fault = Arc::new(Mutex::new(None));
         let open = {
             let devices = devices.clone();
-            let short = short.clone();
+            let fault = fault.clone();
             move || {
-                Ok(Box::new(ShortPrRead(devices.changer_as(1), short.clone()))
+                Ok(Box::new(PrRead(devices.changer_as(1), fault.clone()))
                     as Box<dyn ScsiTransport + Send>)
             }
         };
@@ -1378,32 +1380,6 @@ mod onboard_tests {
             .await
             .unwrap();
         assert!(active.onboard_inventory_ready);
-        for _ in 0..3 {
-            worker
-                .check_onboard_devices(&mut active, &permit)
-                .await
-                .unwrap();
-            assert!(active.onboard_check.is_some());
-            short.store(true, Ordering::Release);
-            let result = worker.check_onboard_devices(&mut active, &permit).await;
-            assert!(matches!(
-                result,
-                Err(crate::error::TapeError::InvalidResponse { .. })
-            ));
-        }
-        let blocked = catalog
-            .get_library_onboard(operation)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(blocked.phase, LibraryOnboardPhase::Blocked);
-        assert!(
-            blocked
-                .reason
-                .unwrap()
-                .starts_with("onboard_changer_pr_failed:")
-        );
-
         let data_lun = devices.drive_as(0, 1);
         let claim = active.claim;
         let before = reservation::read_handoff_status(&data_lun).unwrap();
@@ -1431,6 +1407,57 @@ mod onboard_tests {
             .confirm_idle_read_drive(&serial, route, &drive, claim, (0, 0))
             .await
             .unwrap();
+        for fault_mode in [
+            ReadFault::TruncatedKeys,
+            ReadFault::ChangedGeneration,
+            ReadFault::ExtraRegistration,
+            ReadFault::NonLuScope,
+        ] {
+            worker
+                .check_onboard_devices(&mut active, &permit)
+                .await
+                .unwrap();
+            let (check, _) = active.onboard_check.unwrap();
+            // Make the changer check the last barrier. If it accepts the
+            // malformed snapshot then every other proof is already present.
+            assert!(
+                catalog
+                    .publish_onboard_drive_proof(&serial, &drive, claim, check)
+                    .await
+                    .unwrap()
+            );
+            *fault.lock().unwrap() = Some(fault_mode);
+            let result = worker.check_onboard_devices(&mut active, &permit).await;
+            match fault_mode {
+                ReadFault::TruncatedKeys => assert!(matches!(
+                    result,
+                    Err(crate::error::TapeError::InvalidResponse { .. })
+                )),
+                _ => assert!(matches!(result, Err(crate::error::TapeError::NotReady(_)))),
+            }
+            assert_ne!(
+                catalog
+                    .get_library_onboard(operation)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .phase,
+                LibraryOnboardPhase::Online
+            );
+        }
+        let blocked = catalog
+            .get_library_onboard(operation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(blocked.phase, LibraryOnboardPhase::Blocked);
+        assert!(
+            blocked
+                .reason
+                .unwrap()
+                .starts_with("onboard_changer_pr_failed:")
+        );
+
         worker
             .check_onboard_devices(&mut active, &permit)
             .await
@@ -1455,28 +1482,5 @@ mod onboard_tests {
                 .phase,
             LibraryOnboardPhase::Online
         );
-    }
-
-    impl ScsiTransport for ShortPrRead {
-        fn identity(&self) -> &str {
-            self.0.identity()
-        }
-
-        fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> Result<ScsiResult> {
-            let mut reply = self.0.execute_read(cdb, data, timeout)?;
-            if self.1.swap(false, Ordering::AcqRel) {
-                assert_eq!(cdb[0], opcode::PERSISTENT_RESERVE_IN);
-                reply.transferred = 4;
-            }
-            Ok(reply)
-        }
-
-        fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
-            self.0.execute_write(cdb, data, timeout)
-        }
-
-        fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
-            self.0.execute_no_data(cdb, timeout)
-        }
     }
 }

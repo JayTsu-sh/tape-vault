@@ -463,6 +463,87 @@ pub fn verify_holder(dev: &dyn ScsiTransport, key: ReservationKey) -> Result<()>
     verify_reported_holder(dev, key, read_status(dev)?)
 }
 
+/// 首次上线须核验一致 PR 快照中的唯一注册与对应独占预留。
+#[cfg(feature = "fdb")]
+pub(crate) fn verify_initial_online_holder(
+    dev: &dyn ScsiTransport,
+    key: ReservationKey,
+) -> Result<()> {
+    let observed = read_strict_status(dev)?;
+    let sole_registration = observed.keys.as_slice() == [key.0];
+    verify_reported_holder(dev, key, observed)?;
+    if !sole_registration {
+        return Err(TapeError::NotReady(format!(
+            "设备 {} 的本轮预留存在额外 PR 注册",
+            dev.identity()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) mod onboard_pr_fixture {
+    use super::*;
+    use crate::scsi::{device::ScsiResult, sim::SimTransport};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum ReadFault {
+        TruncatedKeys,
+        ChangedGeneration,
+        ExtraRegistration,
+        NonLuScope,
+    }
+
+    pub(crate) struct PrRead(
+        pub(crate) SimTransport,
+        pub(crate) Arc<Mutex<Option<ReadFault>>>,
+    );
+
+    impl ScsiTransport for PrRead {
+        fn identity(&self) -> &str {
+            self.0.identity()
+        }
+
+        fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+            let mut reply = self.0.execute_read(cdb, data, timeout)?;
+            if cdb[0] != crate::scsi::cdb::opcode::PERSISTENT_RESERVE_IN {
+                return Ok(reply);
+            }
+            let mut pending = self.1.lock().unwrap();
+            match (*pending, cdb[1] & 0x1f) {
+                (Some(ReadFault::TruncatedKeys), SA_IN_READ_KEYS) => {
+                    data[4..8].copy_from_slice(&16u32.to_be_bytes());
+                    reply.transferred = 16;
+                }
+                (Some(ReadFault::ChangedGeneration), SA_IN_READ_RESERVATION) => {
+                    let generation = u32::from_be_bytes(data[..4].try_into().unwrap());
+                    data[..4].copy_from_slice(&generation.wrapping_add(1).to_be_bytes());
+                }
+                (Some(ReadFault::ExtraRegistration), SA_IN_READ_KEYS) => {
+                    data[4..8].copy_from_slice(&16u32.to_be_bytes());
+                    data[16..24].copy_from_slice(&0xf00du64.to_be_bytes());
+                    reply.transferred = 24;
+                }
+                (Some(ReadFault::NonLuScope), SA_IN_READ_RESERVATION) => {
+                    data[21] |= 0x10;
+                }
+                _ => return Ok(reply),
+            }
+            *pending = None;
+            Ok(reply)
+        }
+
+        fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
+            self.0.execute_write(cdb, data, timeout)
+        }
+
+        fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
+            self.0.execute_no_data(cdb, timeout)
+        }
+    }
+}
+
 /// Body reads can check registration and reservation in one device snapshot.
 /// Capability fallback is local to this read and only for a confirmed rejection.
 #[cfg(feature = "fdb")]
@@ -618,6 +699,9 @@ pub fn read_strict_status(dev: &dyn ScsiTransport) -> Result<PrStatus> {
                 expected: 8 + length as usize,
                 actual: raw.len(),
             });
+        }
+        if descriptor == SA_IN_READ_RESERVATION && length == 16 && raw[21] & 0xF0 != 0 {
+            return Err(TapeError::NotReady("PR 预留范围不是逻辑单元".into()));
         }
     }
     if keys[..4] != reservation[..4] {
