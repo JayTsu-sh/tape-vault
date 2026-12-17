@@ -2,20 +2,7 @@
 
 普通池管理与 `ltfsctl task` 使用 `/libraries/{真实changer序列号}/admin/...`，必须显式指定 `--library`。物理库启用逻辑带库后，`ltfsctl pool` 还须指定 `--logical-library UUID`，HTTP 池请求使用 `x-tapers-logical-library` 头。尚未启用逻辑带库时，下面的命令直接操作物理库下的池。池、任务和通知以 FDB 为事实源。
 
-```bash
-ltfsctl -e NODE:7411 --library SERIAL pool create archive --request create.json
-ltfsctl -e NODE:7411 --library SERIAL pool list
-ltfsctl -e NODE:7411 --library SERIAL pool list --json
-ltfsctl -e NODE:7411 --library SERIAL pool show archive
-ltfsctl -e NODE:7411 --library SERIAL pool set archive media_restriction L8 --request set.json
-ltfsctl -e NODE:7411 --library SERIAL task show --request set.json
-ltfsctl -e NODE:7411 --library SERIAL task list
-ltfsctl -e NODE:7411 --library SERIAL task cancel --request set.json
-ltfsctl -e NODE:7411 --library SERIAL pool delete archive --request delete.json
-ltfsctl -e NODE:7411 --library SERIAL task show --request delete.json
-```
-
-未提供磁带清单时，`create` 原子创建空池并返回池记录。`set` 和 `delete` 返回持久任务，需查询至 succeeded、failed 或 cancelled。删除要求目录为空、没有磁带归属或活动文件写入。取消仅适用于 queued。任务窗口轮换、历史清理和运行中设备任务取消尚未开放。
+普通池的创建、查询、策略和删除命令统一见 [CLI 池管理](cli-reference.md#池管理)，空池的原子创建/删除及策略约束见 [FDB Active 池](foundationdb.md#active-池)，任务身份、取消与通知见 [管理策略与持久化任务](foundationdb.md#管理策略与持久化任务)。本文重点保留带介质建池和多副本池的专用协议。
 
 用 `ltfsctl -e NODE:7411 --library SERIAL pool create archive --preview --tape ABC001L8 --tape ABC002L8` 可以在创建前检查池名称和 1 到 100 个磁带条码。预检依赖当前 owner 的完整库存。结果中的 `eligible` 表示库存位置和归属符合条件，`blocked` 会列出相关条码及原因。预检只读 FDB，磁带格式仍须在后续设备检查中确认。
 
@@ -61,7 +48,7 @@ HTTP 路由以 `/libraries/SERIAL/admin` 为前缀：
 {"version":1,"library":"SERIAL","namespace":"NAMESPACE_UUID","epoch":1,"operation":"OPERATION_UUID","change":{"kind":"pool","id":"POOL_UUID","revision":1,"patch":{"media_restriction":"L8"}}}
 ```
 
-删除 change 为 `{"kind":"pool-delete","id":"POOL_UUID","revision":2}`。原请求字段、UUID 和 epoch 不得在重试时改变。未知或重复字段、其他尚未接入执行器的任务类型会在入队前拒绝。完整格式参见 [持久任务账本](fdb-management-intents.md)。
+删除 change 为 `{"kind":"pool-delete","id":"POOL_UUID","revision":2}`。原请求字段、UUID 和 epoch 不得在重试时改变。未知或重复字段、其他尚未接入执行器的任务类型会在入队前拒绝。通用持久任务的身份、队列、通知及取消约束见 [FDB 管理策略与持久化任务](foundationdb.md#管理策略与持久化任务)。
 
 元数据只读模式允许查询；修改要求目标库 owner Ready、已 fenced、冻结点匹配且 Serving 多数派许可有效，FDB 事务还校验当前 owner epoch。非 owner 入口最多转发一次。后台元数据执行不占 SCSI/Raft 线程，逐库隔离，限制队列和并发；依赖失败按库指数退避并加入抖动，最长约30秒，恢复后回到正常轮询。永久损坏返回500及原诊断，不伪装成临时503。FDB 故障、失权或回执未知时停止本次等待，保留原 UUID/任务，不回退 SQLite；按原请求查询或重试。已经提交的事务不能因 HTTP 超时而推断未执行。
 

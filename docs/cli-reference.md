@@ -2,7 +2,7 @@
 
 适用版本：首版开发版本，2026-11-09。以当前源码及相应特性构建产物为依据。主要面向使用 FDB 集群管理多个真实带库的运维人员。
 
-模型为 **Library → Pool → Tape**：一个池只属于一个带库，数据带最多属于一个池；未分池带和清洗带属于带库库存。每个带库显示参与节点 `nodes` 和唯一就绪执行节点 `active_node`，多个库的执行节点尽量分散。完整语义见[管理模型](management-model.md)。
+普通池绑定一个物理 Library，启用逻辑库后按其资源范围管理；多副本池由固定普通池成员承载。数据带最多归属一个普通池，未分池带和清洗带属于物理库库存。机械手与驱动器分别取得执行权，`active_node` 仅为库级观测。完整语义见[管理模型](management-model.md)、[逻辑库](reference/logical-libraries.md) 和[多副本池](fdb-pool-management.md#多副本池)。
 
 ## 目录
 
@@ -138,7 +138,7 @@ ctl library show LIBRARY_SERIAL -a active_node --json
 
 两种选库形式择一使用。关键字段：`serial`、`model`、`num_of_drives`、`num_of_slots`、`num_of_ieslots`、`nodes`、`active_node`、`inventory_observation`。
 
-`active_node` 表示已经完成接管并就绪的设备执行节点；没有就绪节点时为 `null`。`host_device_name` 属于 `host_device_node` 指定的主机，不能把它当作其他主机的 `/dev/sgN`。库存时间和 owner 轮次用于判断观测是否属于当前执行者。
+在逐驱动器 HA 中，`active_node` 为库级机械手执行状态的就绪节点观测，无对应证据时为 `null`；不能据此推断所有驱动器由该节点持有或可以读写。`host_device_name` 属于 `host_device_node` 指定的主机，不能把它当作其他主机的 `/dev/sgN`。库存时间和 owner 轮次用于判断观测是否属于当前执行者。
 
 ### library rescan
 
@@ -491,7 +491,7 @@ FDB namespace 模式默认只读；显式提供 `--fdb-journal-dir` 才启用持
 
 生产配置按节点固定，带库按真实设备序列号绑定。`--fdb-metadata-readonly`、`--fdb-owner-readonly` 与 `--fdb-owner-writable` 分别对应不同服务能力。正常停止使用部署单位的 `systemctl stop tape-rs-physical.service`，由服务完成提交、退带和释放预留；停机宽限不是机械 CDB 超时。
 
-新增物理带库无需静态配置文件或停机初始化，直接通过 `ltfsctl library discover` 只读发现候选物理带库，再用 `ltfsctl library onboard <CHANGER_SERIAL>` 提交幂等在线纳管并通过 `ltfsctl library onboard-status` 查询进度与终态回执。部署步骤见 [FoundationDB](foundationdb.md)。
+新增物理带库时，通过 `ltfsctl library discover` 只读发现候选物理带库，再用 `ltfsctl library onboard <CHANGER_SERIAL>` 提交幂等在线纳管并通过 `ltfsctl library onboard-status` 查询进度与终态回执。部署步骤见[在线纳管物理带库](foundationdb.md#在线纳管物理带库)。
 
 ## 常用操作流程
 
@@ -542,7 +542,7 @@ FDB namespace 模式默认只读；显式提供 `--fdb-journal-dir` 才启用持
 - [tape-library：独占单机库命令](reference/tape-library.md)
 - [tape-rs：底层 SCSI/LTFS/PR 命令](reference/tape-rs.md)
 
-附录由本轮发布产物采集，记录各自 SHA256：`ltfsctl` 为 `fuse` 客户端构建，其余四个工具为 `fdb,fuse` 服务端构建。需要直接初始化空 FDB 目录时，部署包另提供 `ltfsctl-init`（`fdb,fuse` 构建）；普通客户端附录不包含 `fdb init`。帮助是参数事实，服务模式和操作语义以本手册及链接的功能文档为准；本轮物理验收范围见[管理模型现场报告](../.scratch/ltfs-ha/reports/management-model-physical-20261104.md)。未把附录中全部底层命令作为本轮实带测试项目。
+附录由本轮发布产物采集，记录各自 SHA256：`ltfsctl` 为 `fuse` 客户端构建，其余四个工具为 `fdb,fuse` 服务端构建。物理带库通过[在线纳管](foundationdb.md#在线纳管物理带库)接入。帮助是参数事实，服务模式和操作语义以本手册及链接的功能文档为准；历史物理验收范围见[管理模型](management-model.md)。未把附录中全部底层命令作为本轮实带测试项目。
 
 修改 CLI 后，用相应版本的构建产物更新附录：
 

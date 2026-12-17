@@ -1,6 +1,6 @@
 # 单集群多带库与 VIP 现场验收（2026-10-21）
 
-已实现一个 ltfsd Raft 集群统一管理多个带库，并通过固定 HTTP VIP 转发请求。两个库可由同一节点持有，也可分散持有；用户无需知道设备 owner 地址。配置和路径见 [多带库说明](multi-library.md)。
+已实现一个 ltfsd Raft 集群统一管理多个带库，并通过固定 HTTP VIP 转发请求。两个库可由同一节点持有，也可分散持有；用户无需知道设备 owner 地址。配置和路径见 [多带库说明](https://github.com/JayTsu-sh/tape-vault/blob/8e7c0a62a809afea44c10d3e3ca28ed5cef6016e/docs/multi-library.md)。
 
 ## 真实资源与边界
 
