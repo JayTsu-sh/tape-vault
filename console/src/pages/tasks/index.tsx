@@ -37,6 +37,8 @@ import {
   getTaskKindLabel,
   isWaitingForSharedIe,
   listTasks,
+  sameTaskIdentity,
+  taskIdentity,
 } from '@/services/tasksApi';
 import type { ManagementTask, ManagementTaskStatus } from '@/services/tasksApi';
 
@@ -62,7 +64,7 @@ const STATUS_FILTER_OPTIONS: Array<{ value: TaskStatusFilter; label: string }> =
 type CursorPageMap = Record<string, string | undefined>;
 
 function getTaskRowKey(task: ManagementTask): string {
-  return `${task.library_serial}:${task.epoch}:${task.operation}`;
+  return taskIdentity(task);
 }
 
 function isAbortError(err: unknown): boolean {
@@ -199,6 +201,7 @@ const TasksPage: React.FC = () => {
     retryIntent,
     checkIntentStatus,
     dismissIntent,
+    observeTask,
     subscribeTaskTerminal,
   } = useTaskTracker();
 
@@ -262,7 +265,7 @@ const TasksPage: React.FC = () => {
         if (requestSeqRef.current !== seq || controller.signal.aborted) {
           return;
         }
-        const items = res.items ?? [];
+        const items = (res.items ?? []).filter((task) => task.library_serial === serial && task.namespace === ns);
         setTasks(items);
         setNextCursors(res.next ? { [serial]: res.next } : {});
         setLocalRefreshedAt(new Date().toISOString());
@@ -345,7 +348,8 @@ const TasksPage: React.FC = () => {
                 ...item,
                 library_serial: item.library_serial || serial,
               };
-              collected.set(getTaskRowKey(normalized), normalized);
+              if (normalized.library_serial === serial && normalized.namespace === ns)
+                collected.set(getTaskRowKey(normalized), normalized);
             }
             if (res.next) {
               nextMap[serial] = res.next;
@@ -513,13 +517,18 @@ const TasksPage: React.FC = () => {
     fetchSingleLibraryPage,
   ]);
 
+  useEffect(() => {
+    tasks.forEach(observeTask);
+  }, [tasks, observeTask]);
+
   const applyUpdatedTask = useCallback((updated: ManagementTask) => {
+    observeTask(updated);
     const updatedKey = getTaskRowKey(updated);
     setTasks((prev) =>
       prev.map((item) => (getTaskRowKey(item) === updatedKey ? updated : item)),
     );
     setSelectedTask((prev) => (prev && getTaskRowKey(prev) === updatedKey ? updated : prev));
-  }, []);
+  }, [observeTask]);
 
   // AC11: Cancel queued task; on race/conflict (e.g. 409 already running), re-query original task
   const handleCancelTask = useCallback(
@@ -536,10 +545,9 @@ const TasksPage: React.FC = () => {
         return;
       }
 
-      const matchesTask = (row: ManagementTask) =>
-        row?.library_serial === targetSerial && row.namespace === targetNs &&
-        row.epoch === task.epoch && row.operation === task.operation &&
-        Object.prototype.hasOwnProperty.call(TASK_STATUS_LABELS, row.status);
+      const matchesTask = (row: ManagementTask) => sameTaskIdentity(row, {
+        library_serial: targetSerial, namespace: targetNs, epoch: task.epoch, operation: task.operation,
+      });
       setCancellingOp(task.operation);
       try {
         const updated = await cancelTask(targetSerial, targetNs, task.epoch, task.operation);

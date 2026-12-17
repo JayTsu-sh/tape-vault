@@ -131,6 +131,8 @@ const TapesPage: React.FC = () => {
 
   const currentCursor = cursorStack[cursorStack.length - 1];
   const actionScopeRef = useRef(0);
+  const actionAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => actionAbortRef.current?.abort(), []);
   const fetchSeqRef = useRef<number>(0);
   const llSeqRef = useRef<number>(0);
   const poolSeqRef = useRef<number>(0);
@@ -158,6 +160,7 @@ const TapesPage: React.FC = () => {
   // Reset filters, cursors, and drawers when active physical library changes (AC02)
   useLayoutEffect(() => {
     actionScopeRef.current++;
+    actionAbortRef.current?.abort();
     fetchSeqRef.current += 1;
     llSeqRef.current += 1;
     poolSeqRef.current += 1;
@@ -213,7 +216,16 @@ const TapesPage: React.FC = () => {
     )
       .then((res) => {
         if (!controller.signal.aborted && poolSeqRef.current === seq) {
-          setPools(res.items ?? []);
+          if (res.library_serial !== selectedLibrarySerial || res.namespace !== namespace ||
+              (res.logical_library != null && res.logical_library !== selectedLogicalLibrary)) {
+            setPools([]);
+            return;
+          }
+          setPools((res.items ?? []).filter((pool) =>
+            !pool.logical_library_id || !selectedLogicalLibrary || pool.logical_library_id === selectedLogicalLibrary,
+          ).map((pool) => ({
+            ...pool, logical_library_id: selectedLogicalLibrary || pool.logical_library_id,
+          })));
         }
       })
       .catch(() => {
@@ -405,7 +417,10 @@ const TapesPage: React.FC = () => {
 
   const handleTriggerAction = useCallback(
     async (action: TapeActionType, tape: EnrichedTape) => {
-      const requestSeq = actionScopeRef.current;
+      const requestSeq = ++actionScopeRef.current;
+      actionAbortRef.current?.abort();
+      const controller = new AbortController();
+      actionAbortRef.current = controller;
       if (resolveTapePurpose(tape) === 'cleaning') {
         setActionError('清洗带不支持数据带操作');
         return;
@@ -432,12 +447,13 @@ const TapesPage: React.FC = () => {
           targetNamespace = ctx?.namespace ?? targetNamespace;
           targetEpoch = ctx?.window?.accepting ?? targetEpoch;
         } catch (err) {
-          setActionError(formatUserFacingError(err));
+          if (requestSeq === actionScopeRef.current) setActionError(formatUserFacingError(err));
           return;
         }
       }
 
-      if (!targetNamespace) {
+      if (requestSeq !== actionScopeRef.current) return;
+      if (!targetNamespace || (tape.namespace && tape.namespace !== targetNamespace)) {
         setActionError('当前物理带库操作环境尚未就绪，请稍后重试');
         return;
       }
@@ -448,7 +464,7 @@ const TapesPage: React.FC = () => {
         (isAllLibraries || targetSerial !== selectedLibrarySerial)
       ) {
         try {
-          const poolRes = await listFilterPools(targetSerial, targetNamespace);
+          const poolRes = await listFilterPools(targetSerial, targetNamespace, undefined, controller.signal);
           targetPools = poolRes.items ?? [];
         } catch {
           targetPools = [];
@@ -911,12 +927,17 @@ const TapesPage: React.FC = () => {
     ],
   );
 
+  const closeTapeAction = () => {
+    actionScopeRef.current++;
+    actionAbortRef.current?.abort();
+    setActiveAction(null);
+  };
   const clearTapeScope = () => {
     fetchSeqRef.current++;
     setTapes([]);
     setNextCursor(null);
     setDetailTape(null);
-    setActiveAction(null);
+    closeTapeAction();
     setActionError(null);
   };
   const handlePoolFilterChange = (val: string) => {
@@ -951,8 +972,21 @@ const TapesPage: React.FC = () => {
     detailSerial && detailSerial === selectedLibrarySerial
       ? namespace
       : detailSerial
-        ? (contextsByLibrary[detailSerial]?.namespace ?? null)
+        ? (contextsByLibrary[detailSerial]?.namespace ?? detailTape?.namespace ?? null)
         : null;
+  useEffect(() => {
+    if (detailSerial && !detailNamespace) {
+      void getContextForLibrary(detailSerial);
+    }
+  }, [detailSerial, detailNamespace, getContextForLibrary]);
+  const detailScopeChanged = Boolean(detailTape?.namespace && detailNamespace &&
+    detailTape.namespace !== detailNamespace);
+  useEffect(() => {
+    if (detailScopeChanged) {
+      setDetailTape(null);
+      setActionError('带库目录已切换，请刷新后重新选择磁带');
+    }
+  }, [detailScopeChanged]);
   const detailOwnedByOtherLL = detailTape
     ? isTapeOwnedByOtherLogicalLibrary(
         detailTape,
@@ -1179,7 +1213,7 @@ const TapesPage: React.FC = () => {
       </Card>
 
       <TapeDetailDrawer
-        open={Boolean(detailTape)}
+        open={Boolean(detailTape) && !detailScopeChanged}
         tape={detailTape}
         librarySerial={detailSerial}
         libraryDisplayName={getLibraryDisplay(detailSerial)}
@@ -1206,7 +1240,7 @@ const TapesPage: React.FC = () => {
         logicalLibrary={selectedLogicalLibrary || undefined}
         pools={activeAction?.pools ?? pools}
         submitting={submitting}
-        onClose={() => setActiveAction(null)}
+        onClose={closeTapeAction}
         onSubmitMutation={handleSubmitMutation}
       />
     </Space>

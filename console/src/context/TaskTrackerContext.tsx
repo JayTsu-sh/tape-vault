@@ -14,6 +14,7 @@ import {
   loadPendingIntents,
   queryPendingIntentStatus,
   removePendingIntent,
+  PENDING_INTENTS_STORAGE_KEY,
   retryPendingIntent,
   submitStatefulAction,
 } from '@/services/pendingIntents';
@@ -23,7 +24,7 @@ import type {
   StatefulActionOutcome,
   SubmitStatefulActionParams,
 } from '@/services/pendingIntents';
-import { getTask, isManagementTask, isTerminalTaskStatus } from '@/services/tasksApi';
+import { getTask, isManagementTask, isTerminalTaskStatus, sameTaskIdentity, taskIdentity } from '@/services/tasksApi';
 import type { ManagementTask } from '@/services/tasksApi';
 
 export const TASK_POLL_INTERVAL_MS = 3000;
@@ -54,11 +55,12 @@ export interface TaskTrackerContextValue {
   openDrawer: () => void;
   closeDrawer: () => void;
   trackTask: (task: ManagementTask, options?: TrackTaskOptions) => void;
+  observeTask: (task: ManagementTask) => void;
   submitManagedMutation: <T = ManagementTask>(
     params: SubmitStatefulActionParams,
   ) => Promise<StatefulActionOutcome<T>>;
   retryIntent: <T = unknown>(intent: PendingIntent) => Promise<StatefulActionOutcome<T>>;
-  checkIntentStatus: (intent: PendingIntent) => Promise<PendingIntentStatusCheckResult>;
+  checkIntentStatus: (intent: PendingIntent, signal?: AbortSignal) => Promise<PendingIntentStatusCheckResult>;
   dismissIntent: (operation: string) => void;
   clearCompletedTasks: () => void;
   subscribeTaskTerminal: (listener: TaskTerminalListener) => () => void;
@@ -120,9 +122,21 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
   const openDrawer = useCallback(() => setDrawerOpen(true), []);
   const closeDrawer = useCallback(() => setDrawerOpen(false), []);
 
+  const memoryPending = useRef(new Map<string, PendingIntent>());
+
   const syncPendingFromStorage = useCallback(() => {
-    setPendingIntents(loadPendingIntents(storage));
+    const saved = new Map(loadPendingIntents(storage).map((item) => [item.operation, item]));
+    memoryPending.current.forEach((item, operation) => saved.set(operation, item));
+    setPendingIntents([...saved.values()]);
   }, [storage]);
+
+  useEffect(() => {
+    const refresh = (event: StorageEvent) => {
+      if (!event.key || event.key === PENDING_INTENTS_STORAGE_KEY) syncPendingFromStorage();
+    };
+    window.addEventListener('storage', refresh);
+    return () => window.removeEventListener('storage', refresh);
+  }, [syncPendingFromStorage]);
 
   const subscribeTaskTerminal = useCallback((listener: TaskTerminalListener) => {
     terminalListenersRef.current.add(listener);
@@ -193,17 +207,30 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
 
   const trackTask = useCallback(
     (task: ManagementTask, options?: TrackTaskOptions) => {
-      stoppedPollingOpsRef.current.delete(task.operation);
-      pollFailureStateRef.current.delete(task.operation);
-      setTrackedTasks((prev) => {
-        const idx = prev.findIndex((item) => item.operation === task.operation);
-        if (idx >= 0) {
-          const next = [...prev];
-          next[idx] = task;
-          return next;
+      if (!isManagementTask(task)) return;
+      const key = taskIdentity(task);
+      const prev = trackedTasksRef.current;
+      const previous = prev.find((item) => sameTaskIdentity(task, item));
+      if (previous && isTerminalTaskStatus(previous.status)) return;
+      stoppedPollingOpsRef.current.delete(key);
+      pollFailureStateRef.current.delete(key);
+      const next = previous ? prev.map((item) => item === previous ? task : item) : [task, ...prev];
+      trackedTasksRef.current = next;
+      setTrackedTasks(next);
+      if (isTerminalTaskStatus(task.status)) {
+        const pending = memoryPending.current.get(task.operation) ??
+          loadPendingIntents(storage).find((intent) => intent.operation === task.operation);
+        if (pending && pending.librarySerial === task.library_serial &&
+            pending.namespace === task.namespace && pending.epoch === task.epoch) {
+          memoryPending.current.delete(task.operation);
+          removePendingIntent(task.operation, storage);
+          syncPendingFromStorage();
         }
-        return [task, ...prev];
-      });
+        if (previous) {
+          emitTerminalNotification(task);
+          notifyTerminalListeners(task);
+        }
+      }
 
       if (!options?.silent && !isTerminalTaskStatus(task.status)) {
         const kind = options?.summary ?? getTaskKind(task);
@@ -215,18 +242,19 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
         });
       }
     },
-    [api, renderJumpButton],
+    [api, emitTerminalNotification, notifyTerminalListeners, renderJumpButton, storage, syncPendingFromStorage],
   );
 
+  const observeTask = useCallback((task: ManagementTask) => {
+    if (trackedTasksRef.current.some((previous) => sameTaskIdentity(task, previous))) {
+      trackTask(task, { silent: true });
+    }
+  }, [trackTask]);
+
   const mergeInMemoryPendingIntent = useCallback((intent: PendingIntent) => {
-    setPendingIntents((prev) => {
-      const idx = prev.findIndex((item) => item.operation === intent.operation);
-      if (idx >= 0) {
-        return [...prev.slice(0, idx), intent, ...prev.slice(idx + 1)];
-      }
-      return [intent, ...prev];
-    });
-  }, []);
+    memoryPending.current.set(intent.operation, intent);
+    syncPendingFromStorage();
+  }, [syncPendingFromStorage]);
 
   const submittingResources = useRef(new Set<string>());
 
@@ -241,7 +269,7 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
       const parse = (body: unknown) => typeof body === 'string' ? JSON.parse(body) : body;
       const key = resource(params.kind, params.librarySerial, params.namespace, parse(params.body)?.change?.barcode);
       if (key && (submittingResources.current.has(key) ||
-        [...loadPendingIntents(storage), ...pendingIntents].some((intent) =>
+        [...loadPendingIntents(storage), ...memoryPending.current.values()].some((intent) =>
           intent.operation !== params.operation &&
           resource(intent.kind, intent.librarySerial, intent.namespace, parse(intent.body)?.change?.barcode) === key) ||
         trackedTasksRef.current.some((task) => !isTerminalTaskStatus(task.status) &&
@@ -251,6 +279,7 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
       if (key) submittingResources.current.add(key);
       try {
         const result = await submitStatefulAction<T>(params, storage);
+        if (result.outcome === 'confirmed' || !result.persistenceError) memoryPending.current.delete(params.operation);
         syncPendingFromStorage();
         if (result.outcome === 'confirmed') {
           if (isManagementTask(result.data)) {
@@ -280,13 +309,14 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
         if (key) submittingResources.current.delete(key);
       }
     },
-    [api, mergeInMemoryPendingIntent, pendingIntents, renderJumpButton, storage, syncPendingFromStorage, trackTask],
+    [api, mergeInMemoryPendingIntent, renderJumpButton, storage, syncPendingFromStorage, trackTask],
   );
 
   const retryIntent = useCallback(
     async <T = unknown>(intent: PendingIntent): Promise<StatefulActionOutcome<T>> => {
       try {
         const result = await retryPendingIntent<T>(intent, storage);
+        if (result.outcome === 'confirmed' || !result.persistenceError) memoryPending.current.delete(intent.operation);
         syncPendingFromStorage();
         if (result.outcome === 'confirmed' && isManagementTask(result.data)) {
           trackTask(result.data, { summary: intent.summary });
@@ -309,22 +339,23 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
   );
 
   const checkIntentStatus = useCallback(
-    async (intent: PendingIntent): Promise<PendingIntentStatusCheckResult> => {
-      const result = await queryPendingIntentStatus(intent, storage);
+    async (intent: PendingIntent, signal?: AbortSignal): Promise<PendingIntentStatusCheckResult> => {
+      const result = await queryPendingIntentStatus(intent, storage, signal);
+      if (result.state === 'terminal') memoryPending.current.delete(intent.operation);
       syncPendingFromStorage();
       if (result.state === 'active' && result.task) {
         trackTask(result.task, { silent: true });
       } else if (result.state === 'terminal' && result.task) {
         trackTask(result.task, { silent: true });
-        notifyTerminalListeners(result.task);
       }
       return result;
     },
-    [notifyTerminalListeners, storage, syncPendingFromStorage, trackTask],
+    [storage, syncPendingFromStorage, trackTask],
   );
 
   const dismissIntent = useCallback(
     (operation: string) => {
+      memoryPending.current.delete(operation);
       dismissPendingIntent(operation, storage);
       syncPendingFromStorage();
     },
@@ -354,17 +385,18 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
         (task) => !isTerminalTaskStatus(task.status),
       );
       currentActive.forEach((task) => {
+        const key = taskIdentity(task);
         if (
-          pollingOpsRef.current.has(task.operation) ||
-          stoppedPollingOpsRef.current.has(task.operation)
+          pollingOpsRef.current.has(key) ||
+          stoppedPollingOpsRef.current.has(key)
         ) {
           return;
         }
-        const failState = pollFailureStateRef.current.get(task.operation);
+        const failState = pollFailureStateRef.current.get(key);
         if (failState && now < failState.nextPollAt) {
           return;
         }
-        pollingOpsRef.current.add(task.operation);
+        pollingOpsRef.current.add(key);
         void getTask(task.library_serial, task.namespace, task.epoch, task.operation, {
           silent: true,
         })
@@ -372,26 +404,16 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
             if (disposed) {
               return;
             }
-            pollFailureStateRef.current.delete(task.operation);
-            const becameTerminal =
-              !isTerminalTaskStatus(task.status) && isTerminalTaskStatus(updated.status);
-            setTrackedTasks((prev) =>
-              prev.map((item) => (item.operation === updated.operation ? updated : item)),
-            );
-            if (becameTerminal) {
-              removePendingIntent(updated.operation, storage);
-              syncPendingFromStorage();
-              emitTerminalNotification(updated);
-              notifyTerminalListeners(updated);
-            }
+            if (!sameTaskIdentity(updated, task)) throw Error('任务轮询回执身份不符');
+            observeTask(updated);
           })
           .catch((err) => {
             if (disposed) {
               return;
             }
             if (isPermanentPollError(err)) {
-              stoppedPollingOpsRef.current.add(task.operation);
-              pollFailureStateRef.current.delete(task.operation);
+              stoppedPollingOpsRef.current.add(key);
+              pollFailureStateRef.current.delete(key);
               api.error({
                 message: '管理任务状态轮询已停止',
                 description: `操作 ID：${task.operation}；服务端返回不可恢复错误：${formatApiError(err)}`,
@@ -400,11 +422,11 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
               });
               return;
             }
-            const prevFailures = pollFailureStateRef.current.get(task.operation)?.consecutiveFailures ?? 0;
+            const prevFailures = pollFailureStateRef.current.get(key)?.consecutiveFailures ?? 0;
             const consecutiveFailures = prevFailures + 1;
             if (consecutiveFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {
-              stoppedPollingOpsRef.current.add(task.operation);
-              pollFailureStateRef.current.delete(task.operation);
+              stoppedPollingOpsRef.current.add(key);
+              pollFailureStateRef.current.delete(key);
               api.warning({
                 message: '管理任务轮询连续失败，已暂停自动刷新',
                 description: `操作 ID：${task.operation}（连续失败 ${consecutiveFailures} 次）：${formatApiError(err)}`,
@@ -416,14 +438,14 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
                 TASK_POLL_INTERVAL_MS * 2 ** consecutiveFailures,
                 MAX_POLL_BACKOFF_MS,
               );
-              pollFailureStateRef.current.set(task.operation, {
+              pollFailureStateRef.current.set(key, {
                 consecutiveFailures,
                 nextPollAt: Date.now() + backoffMs,
               });
             }
           })
           .finally(() => {
-            pollingOpsRef.current.delete(task.operation);
+            pollingOpsRef.current.delete(key);
           });
       });
     };
@@ -437,11 +459,8 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
   }, [
     activeCount,
     api,
-    emitTerminalNotification,
-    notifyTerminalListeners,
+    observeTask,
     renderJumpButton,
-    storage,
-    syncPendingFromStorage,
   ]);
 
   const value = useMemo<TaskTrackerContextValue>(
@@ -455,6 +474,7 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
       openDrawer,
       closeDrawer,
       trackTask,
+      observeTask,
       submitManagedMutation,
       retryIntent,
       checkIntentStatus,
@@ -471,6 +491,7 @@ export const TaskTrackerProvider: React.FC<TaskTrackerProviderProps> = ({
       openDrawer,
       closeDrawer,
       trackTask,
+      observeTask,
       submitManagedMutation,
       retryIntent,
       checkIntentStatus,

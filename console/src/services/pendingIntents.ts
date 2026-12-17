@@ -1,7 +1,7 @@
 import { previewPrefix } from './mockMode';
 import { serializeCanonicalJson } from './canonicalJson';
 import { ApiError, apiRequest, formatApiError } from './http';
-import { isManagementTask, isTerminalTaskStatus } from './tasksApi';
+import { isManagementTask, isTerminalTaskStatus, sameTaskIdentity } from './tasksApi';
 import type { ManagementTask } from './tasksApi';
 
 export const PENDING_INTENTS_STORAGE_KEY = previewPrefix + 'tape-vault.pending-intents.v1';
@@ -208,16 +208,19 @@ function receipt(intent: PendingIntent, value: unknown): Record<string, unknown>
       valid = (row.logical_library as { id?: string } | undefined)?.id === intent.operation;
     } else if (intent.kind === 'logical-library-replace' || intent.kind === 'logical-library-delete') {
       const target = intent.path.slice(intent.path.lastIndexOf('/') + 1);
-      valid = row.operation === intent.operation &&
-        (row.deleted === true ? intent.kind === 'logical-library-delete' && (row.id ?? (row.logical_library as { id?: string } | undefined)?.id) === target
-          : (row.logical_library as { id?: string } | undefined)?.id === target);
+      const deleting = intent.kind === 'logical-library-delete';
+      const id = (row.logical_library as { id?: string } | undefined)?.id ?? row.id;
+      valid = row.operation === intent.operation && row.deleted === deleting && id === target;
     } else if (intent.kind === 'pool-create-empty') {
       valid = (row.pool as { id?: string } | undefined)?.id === intent.operation;
     } else if (intent.kind === 'pool-create') {
       valid = row.id === intent.operation &&
         ['queued', 'running', 'succeeded', 'blocked', 'failed', 'cancelled'].includes(String(row.status));
     } else {
-      valid = isManagementTask(row) && row.operation === intent.operation && row.epoch === intent.epoch;
+      valid = intent.epoch !== undefined && sameTaskIdentity(row, {
+        library_serial: intent.librarySerial, namespace: intent.namespace,
+        operation: intent.operation, epoch: intent.epoch,
+      });
     }
   }
   if (!row || !valid) {
@@ -356,6 +359,7 @@ function classifyNonTaskStatus(data: Record<string, unknown>): 'active' | 'termi
 export async function queryPendingIntentStatus(
   intent: PendingIntent,
   storage?: Storage,
+  signal?: AbortSignal,
 ): Promise<PendingIntentStatusCheckResult> {
   const statusPath = resolveIntentStatusPath(intent);
   if (!statusPath) {
@@ -368,8 +372,10 @@ export async function queryPendingIntentStatus(
       namespace: intent.namespace,
       logicalLibrary: intent.logicalLibrary,
       silent: true,
+      signal,
     });
 
+    signal?.throwIfAborted();
     const data = receipt(intent, res.data);
 
     if (isManagementTask(data)) {
@@ -397,6 +403,7 @@ export async function queryPendingIntentStatus(
     }
     return { state: kindState, data };
   } catch (err) {
+    signal?.throwIfAborted();
     if (err instanceof ApiError && err.status === 404 && err.error === 'task_not_found' && !intent.kind.startsWith('library-handoff-')) {
       const updated: PendingIntent = {
         ...intent,

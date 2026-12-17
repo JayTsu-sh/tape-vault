@@ -196,7 +196,7 @@ const LibrariesPage: React.FC = () => {
     refreshAll,
     navigateWithScope,
   } = useLibraryContext();
-  const { pendingIntents, submitManagedMutation, subscribeTaskTerminal } = useTaskTracker();
+  const { checkIntentStatus, pendingIntents, submitManagedMutation, subscribeTaskTerminal } = useTaskTracker();
 
   const [pageError, setPageError] = useState<string | null>(null);
   const [pageNotice, setPageNotice] = useState<{
@@ -678,10 +678,32 @@ const LibrariesPage: React.FC = () => {
     setLookupError(null);
     try {
       const namespace = await resolveNamespace(statusTarget);
-      const receipt = await getLibraryHandoff(statusTarget.library_serial, namespace, op, { signal: controller.signal });
+      if (seq !== lookupSeq.current) return;
+      const current = handoffByLibrary[statusTarget.library_serial];
+      const isCurrent = current?.operation === op && current.namespace === namespace;
+      const pending = isCurrent && pendingIntents.find((intent) =>
+        intent.librarySerial === statusTarget.library_serial && intent.namespace === namespace &&
+        intent.operation === op && intent.kind.startsWith('library-handoff-'),
+      );
+      let receipt: LibraryHandoff;
+      if (pending) {
+        const result = await checkIntentStatus(pending, controller.signal);
+        if (result.state !== 'terminal' && result.state !== 'active')
+          throw Error('无法确认当前接管回执，请刷新后重试');
+        receipt = result.data as unknown as LibraryHandoff;
+      } else {
+        receipt = await getLibraryHandoff(statusTarget.library_serial, namespace, op, { signal: controller.signal });
+      }
       if (seq !== lookupSeq.current) return;
       if (receipt.library_serial !== statusTarget.library_serial ||
           receipt.namespace !== namespace || receipt.operation !== op) throw Error('回执与查询目标不符');
+      if (isCurrent) {
+        setHandoffByLibrary((prev) => {
+          const latest = prev[receipt.library_serial];
+          return latest?.operation === op && latest.namespace === namespace
+            ? { ...prev, [receipt.library_serial]: receipt } : prev;
+        });
+      }
       setLookupResult(receipt);
     } catch (err) {
       if (seq !== lookupSeq.current) return;
@@ -690,7 +712,7 @@ const LibrariesPage: React.FC = () => {
     } finally {
       if (seq === lookupSeq.current) setLookupLoading(false);
     }
-  }, [lookupOperation, resolveNamespace, statusTarget]);
+  }, [checkIntentStatus, handoffByLibrary, lookupOperation, pendingIntents, resolveNamespace, statusTarget]);
 
   const handleOpenTapeFromDetail = useCallback(
     (barcode: string) => {

@@ -306,7 +306,7 @@ export async function listLibraryPools(
   serial: string,
   namespace: string,
   logical: import('./logicalLibrariesApi').LogicalLibraryListResponse,
-  signal: AbortSignal,
+  signal?: AbortSignal,
   maxPages = 1000,
 ) {
   if (logical.library_serial !== serial || logical.namespace !== namespace ||
@@ -317,9 +317,19 @@ export async function listLibraryPools(
   if (!scopes.length && logical.logical_partitioning_enabled) {
     throw Error('已启用逻辑划分，尚无可查询的逻辑带库');
   }
+  return listPoolScopes(serial, namespace, scopes.length ? scopes : [undefined], signal, maxPages);
+}
+
+export async function listPoolScopes(
+  serial: string,
+  namespace: string,
+  scopes: ReadonlyArray<string | undefined>,
+  signal?: AbortSignal,
+  maxPages = 1000,
+) {
   const pools = new Map<string, PoolRecord>();
   let pages = 0;
-  for (const logicalLibrary of scopes.length ? scopes : [undefined]) {
+  for (const logicalLibrary of scopes) {
     const cursors = new Set<string>();
     let after: string | undefined;
     do {

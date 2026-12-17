@@ -119,6 +119,7 @@ export function resolveInventoryState(lib: InventoryLikeLibrary): InventoryState
 }
 
 function normalizeSlotStatus(rawStatus: unknown, barcode: string | null, reserved?: boolean): SlotItemStatus {
+  if (rawStatus === 'empty' && (barcode || reserved)) return 'unknown';
   if (
     rawStatus === 'empty' ||
     rawStatus === 'data' ||
@@ -149,7 +150,9 @@ export function extractStorageSlots(
     (Array.isArray(slotLayout?.storage_slots) ? slotLayout.storage_slots : null) ??
     (Array.isArray(slotLayout?.slots) ? slotLayout.slots : null);
 
-  if (!raw) {
+  if (!raw ||
+      new Set(raw.map((slot) => slot?.address)).size !== raw.length ||
+      raw.some((slot) => !Number.isInteger(slot?.address) || slot.address < 0 || slot.address > 65535)) {
     return null;
   }
 
@@ -160,7 +163,8 @@ export function extractStorageSlots(
       typeof obj.display_index === 'number' ? obj.display_index : idx + 1;
     const barcode = typeof obj.barcode === 'string' && obj.barcode.trim() ? obj.barcode.trim() : null;
     const reserved = obj.reserved === true;
-    const status = normalizeSlotStatus(obj.status, barcode, reserved);
+    const status = (lib.layout_complete === false || slotLayout?.layout_complete === false) && !barcode && !reserved && obj.status !== 'reserved'
+      ? 'unknown' : normalizeSlotStatus(obj.status, barcode, reserved);
     return {
       address,
       display_index: displayIndex,
@@ -222,6 +226,7 @@ export function extractSharedIeSlots(
     (Array.isArray(slotLayout?.shared_ie_slots) ? slotLayout.shared_ie_slots : null) ??
     (Array.isArray(slotLayout?.ie_slots) ? slotLayout.ie_slots : null);
 
+  if (lib.layout_complete === false || slotLayout?.layout_complete === false) return null;
   if (!raw) {
     return mappedIeSlots(lib as Partial<LibraryDetailView>);
   }

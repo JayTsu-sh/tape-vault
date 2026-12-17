@@ -7,6 +7,7 @@ import {
   TaskTrackerProvider,
   useTaskTracker,
 } from '../TaskTrackerContext';
+import { PENDING_INTENTS_STORAGE_KEY } from '@/services/pendingIntents';
 import { buildManagementRequest } from '@/services/tasksApi';
 import type { ManagementTask } from '@/services/tasksApi';
 
@@ -320,4 +321,64 @@ describe('TaskTrackerContext', () => {
     }
     expect(pollCount).toBe(MAX_CONSECUTIVE_POLL_FAILURES);
   });
+});
+
+it('自动轮询回执不匹配时保留另一操作的待确认记录', async () => {
+  const originalFetch = global.fetch;
+  jest.useFakeTimers();
+  const storage = createMemoryStorage();
+  const other = { operation: 'other', librarySerial: 'LIB01', namespace: NS, path: '/original', body: '{}' };
+  storage.setItem(PENDING_INTENTS_STORAGE_KEY, JSON.stringify([other]));
+  global.fetch = jest.fn(async () => jsonResponse(200, { ...makeTask('succeeded'), operation: other.operation })) as unknown as typeof fetch;
+  let tracker: ReturnType<typeof useTaskTracker> | undefined;
+  function Capture() {
+    tracker = useTaskTracker();
+    return null;
+  }
+  const view = render(<TaskTrackerProvider storage={storage}><Capture /></TaskTrackerProvider>);
+  try {
+    act(() => tracker!.trackTask(makeTask('running'), { silent: true }));
+    await act(async () => { await jest.advanceTimersByTimeAsync(TASK_POLL_INTERVAL_MS); });
+    expect(tracker!.activeTasks.map((task) => task.operation)).toEqual([OP]);
+    expect(tracker!.pendingIntents.map((intent) => intent.operation)).toEqual(['other']);
+    act(() => tracker!.observeTask(makeTask('succeeded')));
+    expect(tracker!.activeTasks).toHaveLength(0);
+  } finally {
+    view.unmount();
+    jest.useRealTimers();
+    global.fetch = originalFetch;
+  }
+});
+
+it('后续操作成功时仍拦截仅在内存保存的未知移动', async () => {
+  const originalFetch = global.fetch;
+  const storage = createMemoryStorage();
+  storage.setItem = () => { throw Error('QuotaExceeded'); };
+  const destination = 'ieslot';
+  const move = (operation: string, barcode: string) => ({
+    operation, librarySerial: 'LIB01', namespace: NS, epoch: 2, kind: 'media-move',
+    summary: '移动', method: 'POST' as const, path: '/move',
+    body: buildManagementRequest({ library: 'LIB01', namespace: NS, epoch: 2, operation,
+      change: { kind: 'media-move', barcode, destination } }),
+  });
+  const fetchMock = jest.fn()
+    .mockResolvedValueOnce(jsonResponse(502, { error: 'unavailable' }))
+    .mockResolvedValueOnce(jsonResponse(200, { ...makeTask('succeeded'), operation: 'second' }));
+  global.fetch = fetchMock as unknown as typeof fetch;
+  let tracker: ReturnType<typeof useTaskTracker> | undefined;
+  function Capture() {
+    tracker = useTaskTracker();
+    return null;
+  }
+  const view = render(<TaskTrackerProvider storage={storage}><Capture /></TaskTrackerProvider>);
+  try {
+    await act(async () => { await tracker!.submitManagedMutation(move(OP, 'T1')); });
+    await act(async () => { await tracker!.submitManagedMutation(move('second', 'T2')); });
+    expect(tracker!.pendingIntents.map((intent) => intent.operation)).toEqual([OP]);
+    await expect(tracker!.submitManagedMutation(move('third', 'T1'))).rejects.toThrow('未结束');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  } finally {
+    view.unmount();
+    global.fetch = originalFetch;
+  }
 });

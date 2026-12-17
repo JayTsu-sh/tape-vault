@@ -28,6 +28,7 @@ function setup(cleaning = false) {
       volumes: [{ address: 101, barcode, element_type: 3, medium_type: cleaning ? 2 : 1 }],
     },
   };
+  let inventoryStatus = "current";
   const requests = jest.fn(async (url: string, init?: RequestInit) => {
     function reply(data: object) {
       return {
@@ -42,12 +43,12 @@ function setup(cleaning = false) {
     if (url.endsWith('/admin/library')) return reply({ library });
     if (url.endsWith('/admin/context')) return reply({ window: { accepting: 7, first_retained: 1 } });
     if (url.endsWith('/admin/tapes/' + barcode)) return reply({ tape });
-    if (url.endsWith('/logical-libraries')) return reply({ items: [{ id: 'L1', name: '逻辑库一' }] });
+    if (url.endsWith('/logical-libraries')) return reply({ inventory: { status: inventoryStatus }, items: [{ id: 'L1', name: '逻辑库一' }] });
     if (url.includes('/tasks?')) return reply({ items: [], next: null });
     throw new Error(url);
   });
   global.fetch = requests as unknown as typeof fetch;
-  return { library, tape, requests };
+  return { library, tape, requests, setInventoryStatus: (status: string) => { inventoryStatus = status; } };
 }
 afterEach(() => {
   global.fetch = original;
@@ -136,4 +137,12 @@ it('waits for confirmation and blocks repeat movement after a lost response', as
     change: { barcode: 'A00001L8', destination: 'homeslot', logical_library: 'L1' },
   });
   expect(screen.getByRole('button', { name: '移入库内' })).toBeDisabled();
+});
+
+it.each(['stale', 'incomplete', 'unavailable', 'unknown'])('确认归位时拒绝已变为 %s 的库存', async (status) => {
+  const { setInventoryStatus } = setup();
+  const [row] = (await loadIeInventory(scope, signal)).rows;
+  setInventoryStatus(status);
+  await expect(prepareReturn(row, 'L1', signal)).rejects.toThrow('库存已过期');
+  expect(moveBlock((await loadIeInventory(scope, signal)).rows[0])).toContain('库存已过期');
 });

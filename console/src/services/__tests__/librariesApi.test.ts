@@ -364,3 +364,9 @@ it('区分未采集、完整空库存与已失效观测', () => {
   expect(resolveInventoryState({ inventory: { observed_at }, inventory_owner_current: false })).toBe('stale');
   expect(resolveInventoryState({ inventory_state: 'current', inventory_observation: { observed_at, owner_matches_current: false } })).toBe('stale');
 });
+
+it('显式运维槽位库存不完整或空槽带条码时不计为空闲', () => {
+  const shared_ie_slots = [{ address: 2, display_index: 1, status: 'empty' as const, barcode: 'T00001L8' }];
+  expect(extractSharedIeSlots({ layout_complete: false, num_of_ieslots: 1, shared_ie_slots })).toBeNull();
+  expect(extractSharedIeSlots({ num_of_ieslots: 1, shared_ie_slots })?.[0].status).toBe('unknown');
+});

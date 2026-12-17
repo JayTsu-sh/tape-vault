@@ -233,6 +233,19 @@ export function isManagementTask(value: unknown): value is ManagementTask {
   );
 }
 
+export function sameTaskIdentity(
+  value: unknown,
+  target: Pick<ManagementTask, 'library_serial' | 'namespace' | 'epoch' | 'operation'>,
+): value is ManagementTask {
+  return isManagementTask(value) && value.library_serial === target.library_serial &&
+    value.namespace === target.namespace && value.epoch === target.epoch &&
+    value.operation === target.operation;
+}
+
+export function taskIdentity(task: ManagementTask): string {
+  return JSON.stringify([task.library_serial, task.namespace, task.epoch, task.operation]);
+}
+
 export function buildManagementRequest<
   TChange extends Record<string, unknown> = Record<string, unknown>,
 >(params: BuildManagementRequestParams<TChange>): ManagementRequestEnvelope<TChange> {

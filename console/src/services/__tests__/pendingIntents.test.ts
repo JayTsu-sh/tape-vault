@@ -406,6 +406,21 @@ describe('pendingIntents ledger', () => {
     expect(loadPendingIntents(storage)[0].serverNotFound).toBeFalsy();
   });
 
+  it.each([false, undefined])('删除回执的 deleted 为 %s 时保留原请求', async (deleted) => {
+    const storage = createMemoryStorage();
+    global.fetch = jest.fn(async () => jsonResponse(200, {
+      library_serial: 'LIB01', namespace: NS, operation: OP, deleted,
+      logical_library: { id: 'target' },
+    })) as unknown as typeof fetch;
+    const result = await submitStatefulAction({
+      method: 'DELETE', operation: OP, librarySerial: 'LIB01', namespace: NS,
+      kind: 'logical-library-delete', summary: '删除', path: '/libraries/LIB01/admin/logical-libraries/target',
+      body: { operation: OP, replacement: null, revision: 2 },
+    }, storage);
+    expect(result.outcome).toBe('unknown');
+    expect(loadPendingIntents(storage)).toHaveLength(1);
+  });
+
   it('catches Storage errors and reports persistenceError on unknown outcome', async () => {
     const brokenStorage: Storage = {
       length: 0,

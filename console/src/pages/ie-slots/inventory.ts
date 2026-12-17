@@ -130,6 +130,11 @@ async function enrich(
   }
 }
 
+function hasCurrentLogicalInventory(result: Awaited<ReturnType<typeof listLogicalLibraries>>) {
+  const states = [result.inventory_state, result.inventory?.status].filter((state) => state != null);
+  return states.length > 0 && states.every((state) => state === 'current');
+}
+
 export async function loadIeInventory(lib: LibrarySummary, signal: AbortSignal): Promise<IeInventory> {
   const serial = lib.library_serial;
   let ns = lib.namespace;
@@ -171,8 +176,7 @@ export async function loadIeInventory(lib: LibrarySummary, signal: AbortSignal):
     try {
       const result = await listLogicalLibraries(serial, ns, signal);
       checkScope(result, serial, ns);
-      stale ||= [result.inventory_state, result.inventory?.status]
-        .some((state) => state === 'stale' || state === 'uncollected');
+      stale ||= !hasCurrentLogicalInventory(result);
       logical = result.items;
       if (
         !logical.length &&
@@ -223,10 +227,19 @@ export async function prepareReturn(row: IeRow, target: string | undefined, sign
   const { serial, namespace, barcode } = row;
   const context = await fetchLibraryContext(serial, signal);
   checkScope(context, serial, namespace);
-  const logical = await listLogicalLibraries(serial, namespace, signal);
+  const [physical, logical] = await Promise.all([
+    getLibraryDetail(serial, namespace, signal),
+    listLogicalLibraries(serial, namespace, signal),
+  ]);
+  checkScope(physical, serial, namespace);
   checkScope(logical, serial, namespace);
-  if ([logical.inventory_state, logical.inventory?.status]
-      .some((state) => state === 'stale' || state === 'uncollected')) {
+  if (physical.library.library_serial !== serial ||
+      (physical.library.namespace && physical.library.namespace !== namespace) ||
+      resolveInventoryState(physical.library) !== 'current' ||
+      !extractSharedIeSlots(physical.library)) {
+    throw Error('带库库存不可用，请重新盘点');
+  }
+  if (!hasCurrentLogicalInventory(logical)) {
     throw Error('库存已过期，请先重新盘点');
   }
   const targetScope = row.logical_library_id ?? target;

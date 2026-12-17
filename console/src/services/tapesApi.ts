@@ -1,3 +1,4 @@
+import { listPoolScopes } from './poolsApi';
 import { mockMode } from './mockMode';
 import type { TapePresence, TapePurpose } from './types';
 import { apiRequest } from './http';
@@ -492,6 +493,11 @@ export async function listFilterPools(
   logicalLibrary?: string,
   signal?: AbortSignal,
 ): Promise<FilterPoolsResponse> {
+  if (logicalLibrary) {
+    const result = await listPoolScopes(serial, namespace, [logicalLibrary], signal);
+    if (result.truncated) throw Error('逻辑带库的存储池未读取完整');
+    return { library_serial: serial, namespace, logical_library: logicalLibrary, items: result.items, next: null };
+  }
   const res = await apiRequest<FilterPoolsResponse>(
     `/libraries/${encodeURIComponent(serial)}/admin/pools?limit=100`,
     {
