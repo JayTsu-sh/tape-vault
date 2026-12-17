@@ -24,25 +24,17 @@ fn lock_library_devices(
     library: &tape_rs::daemon::multilib::LibraryConfig,
 ) -> tape_rs::error::Result<Vec<nix::fcntl::Flock<std::fs::File>>> {
     let lock_dir = std::path::Path::new("/run/lock/tape-rs");
-    std::fs::create_dir_all(lock_dir)?;
     std::iter::once(&library.changer_serial)
         .chain(&library.drive_serials)
         .map(|serial| {
-            let path = lock_dir.join(format!(
-                "ltfsd-{:x}.lock",
-                Sha256::digest(serial.as_bytes())
-            ));
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(path)?;
-            nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock).map_err(
-                |(_, e)| {
-                    tape_rs::error::TapeError::Ltfs(format!("本机已有实例管理设备 {serial}：{e}"))
-                },
+            tape_rs::daemon::discovery::lock_local_device(
+                lock_dir,
+                serial,
+                nix::fcntl::FlockArg::LockExclusiveNonblock,
             )
+            .map_err(|err| {
+                tape_rs::error::TapeError::Ltfs(format!("无法独占本机设备 {serial}：{err}"))
+            })
         })
         .collect()
 }

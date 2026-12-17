@@ -85,28 +85,26 @@ impl Context {
         self.registry.drives_for_library(serial)
     }
 
-    async fn refresh_metadata_routes(&self) {
+    async fn refresh_metadata_routes(&self) -> Result<(), CatalogError> {
         if self.owner.is_some() {
-            return;
+            return Ok(());
         }
-        if let Ok(entries) = self.catalog.list_active_managed_libraries().await {
-            for (managed, route) in entries {
-                let name = managed.name.clone();
-                self.registry
-                    .upsert_metadata_route(managed.to_library_config(), route, name);
-            }
+        for (managed, route) in self.catalog.list_active_managed_libraries().await? {
+            self.registry
+                .upsert_metadata_route(managed.to_library_config(), route, managed.name);
         }
+        Ok(())
     }
 
-    async fn refresh_metadata_route(&self, serial: &str) {
-        if self.owner.is_some() || self.registry.contains_route(serial) {
-            return;
-        }
-        if let Ok(Some((managed, route))) = self.catalog.get_active_managed_library(serial).await {
-            let name = managed.name.clone();
+    async fn refresh_metadata_route(&self, serial: &str) -> Result<(), CatalogError> {
+        if self.owner.is_none()
+            && !self.registry.contains_route(serial)
+            && let Some((managed, route)) = self.catalog.get_active_managed_library(serial).await?
+        {
             self.registry
-                .upsert_metadata_route(managed.to_library_config(), route, name);
+                .upsert_metadata_route(managed.to_library_config(), route, managed.name);
         }
+        Ok(())
     }
 }
 
@@ -133,14 +131,22 @@ async fn refresh_metadata_only_routes_middleware(
     next: axum::middleware::Next,
 ) -> Response {
     let path = request.uri().path();
-    if let Some(serial) = scope.as_deref() {
-        ctx.refresh_metadata_route(serial).await;
-    } else if let Some(serial) = path_library_serial(path) {
-        if !ctx.contains_route(serial) {
-            ctx.refresh_metadata_route(serial).await;
+    let selected = path_library_serial(path).or_else(|| {
+        if path == "/readyz" || path == "/admin/libraries" {
+            query_value(&request, "library").ok().flatten()
+        } else {
+            None
         }
+    });
+    let refresh = if let Some(serial) = scope.as_deref().or(selected) {
+        ctx.refresh_metadata_route(serial).await
+    } else if matches!(path, "/readyz" | "/admin/libraries") {
+        ctx.refresh_metadata_routes().await
     } else {
-        ctx.refresh_metadata_routes().await;
+        Ok(())
+    };
+    if let Err(error) = refresh {
+        return catalog_error(error);
     }
     next.run(request).await
 }

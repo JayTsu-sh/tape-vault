@@ -103,7 +103,13 @@ pub(super) async fn library_view(
     }
     view["nodes"] = json!(nodes);
     view["active_node"] = active;
-    view["execution_readiness"] = json!("unknown");
+    let local_attached = ctx.owner.as_ref().map(|_| ctx.contains_route(serial));
+    view["local_attached"] = json!(local_attached);
+    view["execution_readiness"] = if local_attached == Some(false) {
+        json!("unattached")
+    } else {
+        json!("unknown")
+    };
     if !details && !view["inventory"].is_null() {
         view["inventory"] = json!({"owner":view["inventory"]["owner"],"round":view["inventory"]["round"],"observed_at":view["inventory"]["observed_at"]});
     }
@@ -121,7 +127,32 @@ pub(super) async fn libraries(State(ctx): State<Arc<Context>>, request: Request)
         Ok(v) => v,
         Err(e) => return invalid(e),
     };
-    let routes = ctx.routes_snapshot();
+    let routes = if ctx.owner.is_some() {
+        match filter {
+            Some(serial) => match ctx.catalog.get_active_managed_library(serial).await {
+                Ok(Some((_, route))) => BTreeMap::from([(serial.to_owned(), route)]),
+                Ok(None) => ctx
+                    .route(serial)
+                    .map(|route| BTreeMap::from([(serial.to_owned(), route)]))
+                    .unwrap_or_default(),
+                Err(error) => return pools::failure(error),
+            },
+            None => match ctx.catalog.list_active_managed_libraries().await {
+                Ok(entries) => {
+                    let mut routes = ctx.routes_snapshot();
+                    routes.extend(
+                        entries
+                            .into_iter()
+                            .map(|(library, route)| (library.changer_serial, route)),
+                    );
+                    routes
+                }
+                Err(error) => return pools::failure(error),
+            },
+        }
+    } else {
+        ctx.routes_snapshot()
+    };
     if filter.is_some_and(|v| !routes.contains_key(v)) {
         return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
     }

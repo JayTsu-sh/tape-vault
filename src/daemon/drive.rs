@@ -300,16 +300,15 @@ impl Worker {
                 )
                 .await
                 .map_err(catalog)?;
-            let outcome = match prior {
-                Some(prior) if prior.node == claim.node => {
-                    reservation::rekey_quiesced(&device, prior.reservation(), claim.reservation())
-                }
-                prior => reservation::fence_expected(
-                    &device,
-                    claim.reservation(),
-                    prior.map(DeviceClaim::reservation),
-                ),
-            }?;
+            let outcome = super::device_handoff::fence_after_intent(
+                control,
+                &self.drive,
+                &device,
+                claim,
+                prior,
+                &observed,
+            )
+            .await?;
             match outcome {
                 FenceOutcome::Fenced { .. } => {}
                 FenceOutcome::Unconfirmed { reason, .. } => return Err(unavailable(reason)),

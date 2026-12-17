@@ -105,6 +105,79 @@ async fn admit_quiesced_rekey(
     Ok(saved.prior)
 }
 
+fn initial_fence_key(ns: Uuid, serial: &str, device: &str) -> Vec<u8> {
+    let mut out = key(LIBRARY_ONBOARD_KIND);
+    out.extend_from_slice(b"I/");
+    out.extend_from_slice(ns.as_bytes());
+    append_component(&mut out, serial.as_bytes());
+    append_component(&mut out, device.as_bytes());
+    out
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct InitialFenceAttempt {
+    claim: DeviceClaim,
+    registered: bool,
+}
+
+impl InitialFenceAttempt {
+    fn new(claim: DeviceClaim) -> Self {
+        Self {
+            claim,
+            registered: false,
+        }
+    }
+}
+
+fn decode_initial_attempts(raw: &[u8]) -> Result<Vec<InitialFenceAttempt>> {
+    serde_json::from_slice(raw).map_err(|_| CatalogError::Corrupt("首次设备隔离意图损坏"))
+}
+
+fn admit_initial_fence(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    device: &str,
+    claim: DeviceClaim,
+    observed: &PrStatus,
+) -> Result<Option<DeviceClaim>> {
+    if observed.holder.is_some() || !observed.keys.is_empty() {
+        return Err(CatalogError::Invalid("首次设备隔离要求 PR 注册和预留为空"));
+    }
+    tr.set(
+        &initial_fence_key(ns, serial, device),
+        &serde_json::to_vec(&[InitialFenceAttempt::new(claim)]).unwrap(),
+    );
+    Ok(None)
+}
+
+fn initial_fence_predecessor(
+    attempts: &[InitialFenceAttempt],
+    observed: &PrStatus,
+) -> Result<Option<DeviceClaim>> {
+    let mut known = Vec::with_capacity(observed.keys.len());
+    for key in &observed.keys {
+        let claim = attempts
+            .iter()
+            .filter(|attempt| attempt.registered)
+            .map(|attempt| attempt.claim)
+            .find(|claim| claim.reservation().0 == *key)
+            .ok_or(CatalogError::OwnerFenced)?;
+        if known.contains(&claim) {
+            return Err(CatalogError::OwnerFenced);
+        }
+        known.push(claim);
+    }
+    if let Some((holder, kind)) = observed.holder {
+        return known
+            .into_iter()
+            .find(|claim| claim.reservation().0 == holder && kind == PR_TYPE_EXCLUSIVE_ACCESS)
+            .map(Some)
+            .ok_or(CatalogError::OwnerFenced);
+    }
+    Ok(known.first().copied())
+}
+
 async fn resume_interrupted_fence(
     tr: &Transaction,
     ns: Uuid,
@@ -115,6 +188,25 @@ async fn resume_interrupted_fence(
     prior: Option<DeviceClaim>,
     observed: &PrStatus,
 ) -> Result<Option<DeviceClaim>> {
+    let initial_key = initial_fence_key(ns, serial, device);
+    if let Some(raw) = tr.get(&initial_key, false).await? {
+        let mut attempts = decode_initial_attempts(&raw)?;
+        if attempts.last().map(|attempt| attempt.claim) != Some(interrupted) {
+            return Err(CatalogError::OwnerFenced);
+        }
+        let predecessor = initial_fence_predecessor(&attempts, observed)?;
+        // A confirmed registration cannot execute again. Keep only live keys
+        // plus unresolved attempts whose REGISTER may still be in flight.
+        attempts.retain(|attempt| {
+            !attempt.registered || observed.keys.contains(&attempt.claim.reservation().0)
+        });
+        if attempts.len() >= 64 {
+            return Err(CatalogError::OwnerFenced);
+        }
+        attempts.push(InitialFenceAttempt::new(successor));
+        tr.set(&initial_key, &serde_json::to_vec(&attempts).unwrap());
+        return Ok(predecessor);
+    }
     if interrupted.node == successor.node {
         let prior = prior.ok_or(CatalogError::OwnerFenced)?;
         return admit_quiesced_rekey(tr, ns, serial, device, prior, successor, observed)
@@ -233,10 +325,12 @@ pub(super) fn owner_key(namespace: Uuid, serial: &str, drive: &str) -> Vec<u8> {
 }
 
 pub(super) async fn current(tr: &Transaction, key: &[u8]) -> Result<Option<Record>> {
-    tr.get(key, false)
-        .await?
-        .map(|bytes| {
-            let record: Record = serde_json::from_slice(&bytes)
+    decode_owner(tr.get(key, false).await?.as_deref())
+}
+
+pub(super) fn decode_owner(raw: Option<&[u8]>) -> Result<Option<Record>> {
+    raw.map(|bytes| {
+            let record: Record = serde_json::from_slice(bytes)
                 .map_err(|_| CatalogError::Corrupt("驱动器 owner 记录格式无效"))?;
             record.claim.validate()?;
             if let Phase::Fencing { prior: Some(prior) } = record.phase {
@@ -411,6 +505,72 @@ pub(in crate::managed_catalog) async fn require_at(
 }
 
 impl ManagedCatalog {
+    /// Confirm that all registrations belong to the exact initial attempt set.
+    pub(crate) async fn initial_fence_local_registration(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        device: &str,
+        claim: DeviceClaim,
+        observed: &PrStatus,
+    ) -> Result<Option<crate::scsi::reservation::ReservationKey>> {
+        let tr = self.db.create_trx()?;
+        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+        let raw = tr
+            .get(&initial_fence_key(ns, serial, device), false)
+            .await?
+            .ok_or(CatalogError::OwnerFenced)?;
+        let attempts = decode_initial_attempts(&raw)?;
+        if attempts.last().map(|attempt| attempt.claim) != Some(claim) {
+            return Err(CatalogError::OwnerFenced);
+        }
+        initial_fence_predecessor(&attempts, observed)?;
+        let mut local = attempts
+            .into_iter()
+            .filter(|attempt| attempt.registered)
+            .map(|attempt| attempt.claim)
+            .filter(|old| old.node == claim.node && observed.keys.contains(&old.reservation().0));
+        let prior = local.next().map(DeviceClaim::reservation);
+        if local.next().is_some() {
+            return Err(CatalogError::OwnerFenced);
+        }
+        Ok(prior)
+    }
+
+    /// Publish the original nexus's successful conditional REGISTER before
+    /// any subsequent PR read or RESERVE. Intent alone grants no authority to
+    /// remove a same-valued key found on another initiator.
+    pub(crate) async fn confirm_initial_registration(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        device: &str,
+        claim: DeviceClaim,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        let key = initial_fence_key(ns, serial, device);
+                        let Some(raw) = tr.get(&key, false).await? else {
+                            return Ok(());
+                        };
+                        let mut attempts = decode_initial_attempts(&raw)?;
+                        let attempt = attempts
+                            .iter_mut()
+                            .find(|attempt| attempt.claim == claim)
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        attempt.registered = true;
+                        tr.set(&key, &serde_json::to_vec(&attempts).unwrap());
+                        Ok(())
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
     pub(crate) async fn begin_drive_read_recovery(
         &self,
         serial: &str,
@@ -436,6 +596,7 @@ impl ManagedCatalog {
                             // A later same-node round must not inherit the stop proof.
                             tr.clear(&quiesced_device_key(ns, serial, drive));
                         }
+                        tr.clear(&initial_fence_key(ns, serial, drive));
                         Ok(())
                     }
                     .await,
@@ -538,7 +699,7 @@ impl ManagedCatalog {
                                     Some(saved)
                                 }
                             }
-                            None => None,
+                            None => admit_initial_fence(&tr, ns, serial, drive, claim, observed)?,
                             Some(record) => {
                                 if record.claim.node == claim.node
                                     || !control::management::moves::require_move_drive_record(

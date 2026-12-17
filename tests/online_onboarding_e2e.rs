@@ -523,14 +523,20 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
     let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
     let addr = cluster.follower_addr();
 
-    // 1. 0-library startup: /cluster & /admin/libraries show 0 libraries.
+    // 1. No local runtime or FDB registration for this library at startup.
     let (st, cluster_json) = http_request(addr, "GET", "/cluster", &[], None).await;
     assert_eq!(st, 200);
     assert_eq!(cluster_json["libraries"].as_array().unwrap().len(), 0);
 
     let (st, libs_json) = http_request(addr, "GET", "/admin/libraries", &[], None).await;
     assert_eq!(st, 200);
-    assert_eq!(libs_json["items"].as_array().unwrap().len(), 0);
+    assert!(
+        libs_json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["library_serial"] != lib_serial)
+    );
 
     // 2. Discover candidate library with full DVCID drive list.
     let (st, disc) = http_request(addr, "GET", "/admin/libraries/discover", &[], None).await;
@@ -721,8 +727,13 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
 
     let (st, libs_after) = http_request(addr, "GET", "/admin/libraries", &[], None).await;
     assert_eq!(st, 200);
-    assert_eq!(libs_after["items"][0]["library_serial"], lib_serial);
-    assert_eq!(libs_after["items"][0]["name"], "primary");
+    let item = libs_after["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["library_serial"] == lib_serial)
+        .expect("已纳管的带库应出现在列表中");
+    assert_eq!(item["name"], "primary");
 
     let ns_str = ns.to_string();
     let (st, show_body) = http_request(
@@ -2498,6 +2509,22 @@ async fn readyz_returns_503_when_fdb_has_managed_library_but_local_registry_is_e
         "missing_libraries should list {lib_serial}: {body}"
     );
 
+    for path in [
+        "/admin/libraries".into(),
+        format!("/admin/libraries?library={lib_serial}"),
+    ] {
+        let (status, body) = http_request(addr, "GET", &path, &[], None).await;
+        assert_eq!(status, 200, "{body}");
+        let listed = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["library_serial"] == lib_serial)
+            .expect("FDB 中已登记但尚未挂载的带库应可查询");
+        assert_eq!(listed["local_attached"], false);
+        assert_eq!(listed["execution_readiness"], "unattached");
+    }
+
     server.abort();
 }
 
@@ -3058,10 +3085,6 @@ async fn metadata_only_router_refreshes_routes_after_online_onboarding() {
         })
         .await
         .unwrap();
-    catalog
-        .mark_library_onboard_online(scoped_op)
-        .await
-        .unwrap();
     let (_, scoped_route) = catalog
         .get_active_managed_library(&scoped_serial)
         .await
@@ -3093,7 +3116,6 @@ async fn metadata_only_router_refreshes_routes_after_online_onboarding() {
         })
         .await
         .unwrap();
-    catalog.mark_library_onboard_online(op).await.unwrap();
 
     // Direct per-library query must succeed immediately via route-miss refresh!
     let ns_header = ns.to_string();
@@ -3163,15 +3185,25 @@ async fn lost_raft_replication_ack_when_already_online_returns_200_ok() {
 
     // Simulate Leader applying RegisterLibrary and the library reaching `online`,
     // while the Raft replication response is lost (reply channel dropped)!
-    let catalog_for_node = catalog.clone();
+    let fixture_cluster = cluster_file.clone();
     let node_thread = thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         if let Ok(NodeInput::Admin { reply, .. }) = node_rx.recv() {
-            rt.block_on(catalog_for_node.mark_library_onboard_online(op))
-                .unwrap();
+            // Seed the committed receipt only for the lost-ack simulation.
+            rt.block_on(async {
+                let db = foundationdb::Database::new(Some(&fixture_cluster)).unwrap();
+                let tx = db.create_trx().unwrap();
+                let mut key = b"tape-rs/catalog/22/\x85/O/".to_vec();
+                key.extend_from_slice(op.as_bytes());
+                let row = tx.get(&key, false).await.unwrap().unwrap();
+                let mut receipt: Value = serde_json::from_slice(&row).unwrap();
+                receipt["phase"] = json!("online");
+                tx.set(&key, &serde_json::to_vec(&receipt).unwrap());
+                tx.commit().await.unwrap();
+            });
             drop(reply);
         }
     });
@@ -3268,6 +3300,173 @@ async fn leader_without_local_device_lock_still_assigns_follower() {
 
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn sole_visible_drive_recovers_after_external_pr_blocks_initial_register() {
+    let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    boot_fdb();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
+    let suffix = Uuid::new_v4().simple().to_string();
+    let serial = format!("FIRST-{suffix}");
+    let drive = format!("DRVF-{suffix}");
+    let lib = SimLibrary::with_serials(serial.clone(), vec![drive.clone()], 2, 1);
+    lib.enable_changer_pr();
+    let topology = SimTopology::new();
+    topology.attach_changer(1, "/dev/sg10", &lib, 1, None);
+    topology.attach_drive(1, "/dev/sg11", &lib, 0, 1, None);
+    let foreign_key = reservation::ReservationKey(999);
+    let inject = Arc::new(AtomicBool::new(true));
+    let lock_hook: LockDevicesHook = {
+        let lib = lib.clone();
+        Arc::new(move |_| {
+            if inject.swap(false, Ordering::AcqRel) {
+                reservation::fence(&lib.drive_as(0, 99), foreign_key).unwrap();
+            }
+            Ok(Vec::new())
+        })
+    };
+    let cluster = ClusterHarness::start_zero_library_with_lock(catalog, topology, lock_hook).await;
+    let addr = cluster.follower_addr();
+    let op = Uuid::new_v4();
+    let (status, body) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/onboard/{op}"),
+        &[],
+        Some(&json!({"version": 1, "changer_serial": serial, "namespace": Uuid::new_v4()})),
+    )
+    .await;
+    assert_eq!(status, 202, "{body}");
+    let blocked = wait_onboard_blocked(addr, op).await;
+    assert!(
+        blocked["reason"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("drive_fence_failed({drive})")),
+        "{blocked}"
+    );
+    let foreign = lib.drive_as(0, 99);
+    assert_eq!(
+        reservation::read_status(&foreign).unwrap().keys,
+        [foreign_key.0]
+    );
+    reservation::release_and_unregister(&foreign, foreign_key).unwrap();
+    wait_onboard_phase_online(addr, op, true).await;
+    cluster.shutdown();
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn third_node_resumes_after_two_registers_succeed_and_pr_reads_fail() {
+    use tape_rs::scsi::cdb::opcode;
+    use tape_rs::scsi::device::ScsiResult;
+    use tape_rs::scsi::transport::ScsiTransport;
+
+    struct RegisterThenFailRead {
+        drive: Box<dyn ScsiTransport + Send>,
+        registered: Arc<AtomicBool>,
+        failed: Arc<AtomicBool>,
+    }
+    impl ScsiTransport for RegisterThenFailRead {
+        fn identity(&self) -> &str {
+            self.drive.identity()
+        }
+        fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> tape_rs::error::Result<ScsiResult> {
+            self.drive.execute_no_data(cdb, timeout)
+        }
+        fn execute_read(
+            &self,
+            cdb: &[u8],
+            data: &mut [u8],
+            timeout: u32,
+        ) -> tape_rs::error::Result<ScsiResult> {
+            if cdb[0] == opcode::PERSISTENT_RESERVE_IN && self.registered.load(Ordering::Acquire) {
+                self.failed.store(true, Ordering::Release);
+                return Err(tape_rs::error::TapeError::ScsiHost(3));
+            }
+            self.drive.execute_read(cdb, data, timeout)
+        }
+        fn execute_write(
+            &self,
+            cdb: &[u8],
+            data: &[u8],
+            timeout: u32,
+        ) -> tape_rs::error::Result<ScsiResult> {
+            let result = self.drive.execute_write(cdb, data, timeout)?;
+            if cdb[0] == opcode::PERSISTENT_RESERVE_OUT && cdb[1] & 0x1f == 0 {
+                self.registered.store(true, Ordering::Release);
+            }
+            Ok(result)
+        }
+    }
+
+    let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    boot_fdb();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
+    let suffix = Uuid::new_v4().simple().to_string();
+    let serial = format!("REG-{suffix}");
+    let drive = format!("DRVR-{suffix}");
+    let lib = SimLibrary::with_serials(serial.clone(), vec![drive.clone()], 2, 1);
+    lib.enable_changer_pr();
+    let topology = SimTopology::new();
+    topology.attach_changer(2, "/dev/sg10", &lib, 2, None);
+    let interrupt_after_register = |node, path| {
+        let lib = lib.clone();
+        let failed = Arc::new(AtomicBool::new(false));
+        let registered = Arc::new(AtomicBool::new(false));
+        let failure_observed = failed.clone();
+        topology.attach_custom(node, path, Some(drive.clone()), None, move || {
+            if failed.load(Ordering::Acquire) {
+                return Err(tape_rs::error::TapeError::NotReady(
+                    "原节点路径已断开".into(),
+                ));
+            }
+            Ok(Box::new(RegisterThenFailRead {
+                drive: Box::new(lib.drive_as(0, node as u32)),
+                registered: registered.clone(),
+                failed: failed.clone(),
+            }))
+        });
+        failure_observed
+    };
+    let failed = interrupt_after_register(1, "/dev/sg11");
+    let cluster = ClusterHarness::start_zero_library(catalog, topology.clone()).await;
+    let addr = cluster.nodes[1].addr;
+    let op = Uuid::new_v4();
+    let (status, body) = http_request(
+        addr,
+        "PUT",
+        &format!("/admin/libraries/onboard/{op}"),
+        &[],
+        Some(&json!({"version": 1, "changer_serial": serial, "namespace": Uuid::new_v4()})),
+    )
+    .await;
+    assert_eq!(status, 202, "{body}");
+    wait_onboard_blocked(addr, op).await;
+    assert!(failed.load(Ordering::Acquire));
+    let old = reservation::read_status(&lib.drive_as(0, 1)).unwrap();
+    assert_eq!(old.keys.len(), 1);
+    assert_eq!(old.holder, None);
+    let failed_again = interrupt_after_register(2, "/dev/sg12");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !failed_again.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("第二个节点应成功注册并在随后的 PR IN 中失败");
+    let interrupted = reservation::read_status(&lib.drive_as(0, 3)).unwrap();
+    assert_eq!(interrupted.keys.len(), 2);
+    assert!(interrupted.keys.contains(&old.keys[0]));
+    assert_eq!(interrupted.holder, None);
+    topology.attach_drive(3, "/dev/sg13", &lib, 0, 3, None);
+    wait_onboard_phase_online(addr, op, true).await;
+    let new = reservation::read_status(&lib.drive_as(0, 3)).unwrap();
+    assert_eq!(new.keys, [new.holder.unwrap().0]);
+    assert!(!interrupted.keys.contains(&new.keys[0]));
+    cluster.shutdown();
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn path_disappearing_after_preflight_blocks_then_recovers() {
     let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
     boot_fdb();
@@ -3316,13 +3515,36 @@ async fn path_disappearing_after_preflight_blocks_then_recovers() {
     .await;
     assert_eq!(status, 202, "{body}");
     let blocked = wait_onboard_blocked(addr, op).await;
-    assert!(
-        blocked["reason"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("device_not_visible({drive})")),
-        "{blocked}"
-    );
+    let expected = format!("device_not_visible({drive})");
+    if !blocked["reason"].as_str().unwrap().contains(&expected) {
+        assert!(
+            blocked["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("onboard_proof_timeout:"),
+            "{blocked}"
+        );
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let (status, blocked) = http_request(
+                    addr,
+                    "GET",
+                    &format!("/admin/libraries/onboard/{op}"),
+                    &[],
+                    None,
+                )
+                .await;
+                assert_eq!(status, 200, "{blocked}");
+                assert_eq!(blocked["phase"], "blocked", "{blocked}");
+                if blocked["reason"].as_str().unwrap().contains(&expected) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("设备不可见的具体原因应有记录");
+    }
     disconnected.store(false, Ordering::Release);
     wait_onboard_phase_online(addr, op, true).await;
     cluster.shutdown();

@@ -6,8 +6,10 @@
 //! 本机已加锁的设备。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,7 +20,7 @@ use crate::daemon::executor::{DeviceKind, DeviceProvider, ManagedDevice};
 use crate::error::{Result, TapeError};
 use crate::scsi::device::{ScsiDevice, ScsiResult};
 use crate::scsi::inquiry::{
-    enumerate_sg_nodes, fc_target_port, normalize_fc_target_port, read_unit_serial,
+    enumerate_sg_nodes, fc_target_port_for_device, normalize_fc_target_port, read_unit_serial,
     standard_inquiry, sysfs_unit_serial,
 };
 use crate::scsi::reservation::{self, PrStatus};
@@ -423,8 +425,10 @@ fn open_targets(
         {
             continue;
         }
-        let Ok(dev) = (target.open)() else {
-            continue;
+        let dev = match (target.open)() {
+            Ok(dev) => dev,
+            Err(error) if target.cached_serial.is_some() => return Err(error),
+            Err(_) => continue,
         };
         let Ok(inq) = standard_inquiry(dev.as_ref()) else {
             continue;
@@ -544,28 +548,156 @@ fn open_targets(
     Ok(found)
 }
 
-fn sg_probe_targets() -> Result<Vec<ProbeTarget>> {
-    let paths = enumerate_sg_nodes()?;
-    Ok(paths
-        .into_iter()
-        .filter_map(|path| {
-            let device_path = path.to_str()?.to_owned();
-            let cached_serial = sysfs_unit_serial(&path);
-            let fc_port = fc_target_port(&path);
-            let open_path = device_path.clone();
-            Some(ProbeTarget {
-                device_path,
-                cached_serial,
-                fc_target_port: fc_port,
-                open: Box::new(move || Ok(Box::new(ScsiDevice::open(&open_path)?))),
-            })
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SgPathIdentity {
+    device: PathBuf,
+    sysfs_inode: u64,
+    wwpn: std::result::Result<Option<String>, String>,
+}
+
+impl SgPathIdentity {
+    fn capture(path: &Path) -> Result<Self> {
+        let sysfs = Path::new("/sys");
+        let device = std::fs::canonicalize(
+            sysfs
+                .join("class/scsi_generic")
+                .join(
+                    path.file_name()
+                        .ok_or_else(|| TapeError::NotReady("sg 路径无效".into()))?,
+                )
+                .join("device"),
+        )?;
+        Ok(Self {
+            sysfs_inode: std::fs::metadata(&device)?.ino(),
+            wwpn: fc_target_port_for_device(sysfs, &device).map_err(|error| error.to_string()),
+            device,
         })
-        .collect())
+    }
+
+    fn verify(&self, current: &Self, opened_address: &str) -> Result<()> {
+        if self != current
+            || self.device.file_name().and_then(|name| name.to_str()) != Some(opened_address)
+        {
+            return Err(TapeError::NotReady(
+                "sg 路径或 FC 目标端口在打开期间变化".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn open_verified(&self, path: &Path, display: &str) -> Result<ScsiDevice> {
+        let dev = ScsiDevice::open(display)?;
+        self.verify(&Self::capture(path)?, &dev.scsi_address()?)?;
+        Ok(dev)
+    }
+}
+
+#[derive(Default)]
+struct SgSerialHints {
+    entries: BTreeMap<PathBuf, (SgPathIdentity, String)>,
+    probing: bool,
+    retry_at: Option<Instant>,
+}
+
+fn sg_serial_hints() -> &'static Mutex<SgSerialHints> {
+    static HINTS: OnceLock<Mutex<SgSerialHints>> = OnceLock::new();
+    HINTS.get_or_init(Mutex::default)
+}
+
+fn resolve_uncached_sg_paths(paths: Vec<(PathBuf, SgPathIdentity)>) {
+    if paths.is_empty() {
+        return;
+    }
+    let hints = sg_serial_hints();
+    {
+        let mut state = hints.lock().unwrap_or_else(|e| e.into_inner());
+        if state.probing || state.retry_at.is_some_and(|at| at > Instant::now()) {
+            return;
+        }
+        state.probing = true;
+    }
+    let result = std::thread::Builder::new()
+        .name("ltfsd-device-identity".into())
+        .spawn(move || {
+            for (path, identity) in paths {
+                let Some(display) = path.to_str() else {
+                    continue;
+                };
+                let Ok(device) = identity.open_verified(&path, display) else {
+                    continue;
+                };
+                if let Some(serial) = read_unit_serial(&device) {
+                    hints
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entries
+                        .insert(path, (identity, serial));
+                }
+            }
+            let mut state = hints.lock().unwrap_or_else(|e| e.into_inner());
+            state.probing = false;
+            state.retry_at = Some(Instant::now() + Duration::from_secs(1));
+        });
+    if let Err(error) = result {
+        let mut state = hints.lock().unwrap_or_else(|e| e.into_inner());
+        state.probing = false;
+        state.retry_at = Some(Instant::now() + Duration::from_secs(1));
+        log::warn!("启动 sg 设备识别线程失败：{error}");
+    }
+}
+
+fn sg_probe_targets(scoped: bool) -> Result<Vec<ProbeTarget>> {
+    let paths = enumerate_sg_nodes()?;
+    let mut unresolved = Vec::new();
+    let mut targets = Vec::new();
+    if scoped {
+        let current: BTreeSet<_> = paths.iter().collect();
+        sg_serial_hints()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .retain(|path, _| current.contains(path));
+    }
+    for path in paths {
+        let Some(device_path) = path.to_str().map(str::to_owned) else {
+            continue;
+        };
+        let identity = SgPathIdentity::capture(&path);
+        let cached_serial = sysfs_unit_serial(&path).or_else(|| {
+            let expected = identity.as_ref().ok()?;
+            sg_serial_hints()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .get(&path)
+                .filter(|(saved, _)| saved == expected)
+                .map(|(_, serial)| serial.clone())
+        });
+        if scoped && cached_serial.is_none() {
+            if let Ok(identity) = identity {
+                unresolved.push((path, identity));
+            }
+            continue;
+        }
+        let fc_target_port = identity
+            .as_ref()
+            .map_err(|error| TapeError::NotReady(error.to_string()))
+            .and_then(|id| id.wwpn.clone().map_err(TapeError::NotReady));
+        let open_path = device_path.clone();
+        targets.push(ProbeTarget {
+            device_path,
+            cached_serial,
+            fc_target_port,
+            open: Box::new(move || Ok(Box::new(identity?.open_verified(&path, &open_path)?))),
+        });
+    }
+    resolve_uncached_sg_paths(unresolved);
+    Ok(targets)
 }
 
 impl DeviceProvider for DynamicSgProvider {
     fn open_all(&self) -> Result<Vec<ManagedDevice>> {
-        open_targets(sg_probe_targets()?, &self.spec, None)
+        open_targets(sg_probe_targets(true)?, &self.spec, None)
     }
 }
 
@@ -831,7 +963,7 @@ impl SgNodeDiscovery {
 impl NodeDeviceDiscovery for SgNodeDiscovery {
     fn discover(&self, filter: &DiscoveryFilter) -> Result<NodeDiscoveryReport> {
         Ok(discover_targets(
-            sg_probe_targets()?,
+            sg_probe_targets(false)?,
             filter,
             Some(&self.lock_dir),
         ))
@@ -1021,23 +1153,33 @@ fn is_changer_multipath_ambiguous(paths: &[DiscoveredDevicePath], fc_ports: &[St
     fc_ports.len() > 1 || paths.len() > 1
 }
 
-fn is_device_locked_in(lock_dir: &Path, serial: &str) -> bool {
+/// Discovery and actor attachment must use the same serial-specific flock.
+pub fn lock_local_device(
+    lock_dir: &Path,
+    serial: &str,
+    mode: nix::fcntl::FlockArg,
+) -> Result<nix::fcntl::Flock<std::fs::File>> {
+    std::fs::create_dir_all(lock_dir)?;
     let path = lock_dir.join(format!(
         "ltfsd-{:x}.lock",
         Sha256::digest(serial.as_bytes())
     ));
-    let Ok(file) = std::fs::OpenOptions::new().read(true).open(&path) else {
-        return false;
-    };
-    match nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockSharedNonblock) {
-        Ok(_guard) => false,
-        Err((_, err)) => err == nix::errno::Errno::EWOULDBLOCK,
-    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    nix::fcntl::Flock::lock(file, mode).map_err(|(_, error)| error.into())
 }
 
-fn is_skipped_serial(serial: &str, filter: &DiscoveryFilter, lock_dir: Option<&Path>) -> bool {
-    filter.managed_serials.contains(serial)
-        || lock_dir.is_some_and(|dir| is_device_locked_in(dir, serial))
+fn lock_for_discovery(
+    lock_dir: Option<&Path>,
+    serial: &str,
+) -> Result<Option<nix::fcntl::Flock<std::fs::File>>> {
+    lock_dir
+        .map(|dir| lock_local_device(dir, serial, nix::fcntl::FlockArg::LockSharedNonblock))
+        .transpose()
 }
 
 fn summarize_changer_dvcid(paths: &[DiscoveredDevicePath]) -> (Vec<String>, Option<String>) {
@@ -1099,21 +1241,46 @@ fn discover_targets(
 
     let mut changers: BTreeMap<String, ChangerAccum> = BTreeMap::new();
     let mut drives: BTreeMap<String, DriveAccum> = BTreeMap::new();
+    let mut unresolved_paths = BTreeMap::<String, Vec<DiscoveredDevicePath>>::new();
     let mut skipped = BTreeSet::new();
     let mut warnings = Vec::new();
 
     for target in targets {
-        if let Some(serial) = target.cached_serial.as_deref()
-            && is_skipped_serial(serial, filter, lock_dir)
-        {
-            skipped.insert(serial.to_owned());
-            continue;
-        }
+        let cached_guard = if let Some(serial) = target.cached_serial.as_deref() {
+            if filter.managed_serials.contains(serial) {
+                skipped.insert(serial.to_owned());
+                continue;
+            }
+            match lock_for_discovery(lock_dir, serial) {
+                Ok(guard) => guard,
+                Err(error) => {
+                    warnings.push(format!("跳过设备 {serial}，无法取得共享探测锁：{error}"));
+                    skipped.insert(serial.to_owned());
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
 
         let dev = match (target.open)() {
             Ok(dev) => dev,
             Err(e) => {
-                warnings.push(format!("打开设备 {} 失败：{}", target.device_path, e));
+                let message = format!("打开设备 {} 失败：{}", target.device_path, e);
+                if let Some(serial) = target.cached_serial {
+                    unresolved_paths
+                        .entry(serial)
+                        .or_default()
+                        .push(DiscoveredDevicePath {
+                            device_path: target.device_path,
+                            fc_target_port: None,
+                            fc_target_port_error: Some(message.clone()),
+                            pr: Some(PrObservation::probe_error(message.clone())),
+                            dvcid_drive_serials: None,
+                            dvcid_error: Some(message.clone()),
+                        });
+                }
+                warnings.push(message);
                 continue;
             }
         };
@@ -1143,10 +1310,23 @@ fn discover_targets(
             continue;
         };
 
-        if is_skipped_serial(&serial, filter, lock_dir) {
+        if filter.managed_serials.contains(&serial) {
             skipped.insert(serial);
             continue;
         }
+        let _probe_guard = if target.cached_serial.as_deref() == Some(&serial) {
+            cached_guard
+        } else {
+            drop(cached_guard);
+            match lock_for_discovery(lock_dir, &serial) {
+                Ok(guard) => guard,
+                Err(error) => {
+                    warnings.push(format!("跳过设备 {serial}，无法取得共享探测锁：{error}"));
+                    skipped.insert(serial);
+                    continue;
+                }
+            }
+        };
 
         let (fc_port, fc_port_error) = match target.fc_target_port {
             Ok(port) => (port, None),
@@ -1195,6 +1375,14 @@ fn discover_targets(
                 paths: Vec::new(),
             });
             entry.paths.push(path_entry);
+        }
+    }
+
+    for (serial, paths) in unresolved_paths {
+        if let Some(changer) = changers.get_mut(&serial) {
+            changer.paths.extend(paths);
+        } else if let Some(drive) = drives.get_mut(&serial) {
+            drive.paths.extend(paths);
         }
     }
 
@@ -1644,6 +1832,93 @@ mod tests {
         let err_msg = scsi_err.pr.error.as_deref().unwrap();
         assert!(err_msg.contains("0x02") && err_msg.contains("0x04") && err_msg.contains("0x01"));
         assert!(!scsi_err.pr.is_clear());
+    }
+
+    #[test]
+    fn opened_sg_path_rejects_reused_number_and_changed_fc_port() {
+        let first = SgPathIdentity {
+            device: "/sys/devices/rport-1:0-1/target1:0:1/1:0:1:0".into(),
+            sysfs_inode: 1,
+            wwpn: Ok(Some("0x5005076302330001".into())),
+        };
+        let second = SgPathIdentity {
+            device: "/sys/devices/rport-1:0-2/target1:0:2/1:0:2:0".into(),
+            sysfs_inode: 2,
+            wwpn: Ok(Some("0x5005076302330002".into())),
+        };
+        assert!(first.verify(&first, "1:0:1:0").is_ok());
+        assert!(first.verify(&second, "1:0:2:0").is_err());
+        assert!(first.verify(&first, "1:0:2:0").is_err());
+    }
+
+    #[test]
+    fn discovery_holds_shared_lock_through_pr_and_dvcid() {
+        struct LockCheckingTransport {
+            inner: Box<dyn ScsiTransport + Send>,
+            directory: PathBuf,
+        }
+        impl ScsiTransport for LockCheckingTransport {
+            fn identity(&self) -> &str {
+                self.inner.identity()
+            }
+            fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
+                self.inner.execute_no_data(cdb, timeout)
+            }
+            fn execute_read(
+                &self,
+                cdb: &[u8],
+                data: &mut [u8],
+                timeout: u32,
+            ) -> Result<ScsiResult> {
+                use crate::scsi::cdb::opcode;
+                if matches!(
+                    cdb[0],
+                    opcode::PERSISTENT_RESERVE_IN | opcode::READ_ELEMENT_STATUS
+                ) {
+                    assert!(matches!(
+                        lock_local_device(
+                            &self.directory,
+                            "LOCK-CHECK",
+                            nix::fcntl::FlockArg::LockExclusiveNonblock
+                        ),
+                        Err(TapeError::Nix(nix::errno::Errno::EWOULDBLOCK)),
+                    ));
+                }
+                self.inner.execute_read(cdb, data, timeout)
+            }
+            fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
+                self.inner.execute_write(cdb, data, timeout)
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("tape-probe-lock-{}", uuid::Uuid::new_v4()));
+        let lib = SimLibrary::with_serials("LOCK-CHECK", vec!["LOCK-DRIVE".into()], 2, 1);
+        lib.enable_changer_pr();
+        let path = dir.clone();
+        let report = discover_targets(
+            vec![ProbeTarget {
+                device_path: "/dev/sg9".into(),
+                cached_serial: None,
+                fc_target_port: Ok(None),
+                open: Box::new(move || {
+                    Ok(Box::new(LockCheckingTransport {
+                        inner: Box::new(lib.changer_as(1)),
+                        directory: path,
+                    }))
+                }),
+            }],
+            &DiscoveryFilter::default(),
+            Some(&dir),
+        );
+        assert_eq!(report.changers[0].dvcid_drive_serials, ["LOCK-DRIVE"]);
+        assert!(
+            lock_local_device(
+                &dir,
+                "LOCK-CHECK",
+                nix::fcntl::FlockArg::LockExclusiveNonblock
+            )
+            .is_ok()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

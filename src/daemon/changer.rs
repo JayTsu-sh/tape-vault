@@ -11,8 +11,8 @@ use crate::changer::element::{ElementStatus, ElementType};
 use crate::error::Result;
 use crate::managed_catalog::{
     CatalogError, ChangerRescanSample, DeviceClaim, DriveRecall, LibraryOnboardPhase,
-    ManagementRequest, ONBOARD_CHECK_WINDOW, OnboardCheck, RecallCandidate, RecallCandidateKind,
-    RecallPhase, RecallPlan,
+    ManagementRequest, ONBOARD_CHECK_WINDOW, ONBOARD_PROOF_TIMEOUT, OnboardCheck, RecallCandidate,
+    RecallCandidateKind, RecallPhase, RecallPlan,
 };
 use crate::scsi::reservation::{self, FenceOutcome};
 use crate::scsi::transport::ScsiTransport;
@@ -120,6 +120,7 @@ struct Active {
     onboarding_confirmed: bool,
     onboard_check: Option<(OnboardCheck, Instant)>,
     onboard_inventory_ready: bool,
+    onboard_missed_checks: u8,
     rescan_due: Instant,
     pending_rescan: Option<(ManagementRequest, ChangerRescanSample)>,
     moves: media_move::MoveProgress,
@@ -165,6 +166,9 @@ impl Worker {
                 Err(error) => log::debug!("带库 {} 纳管就绪核对失败：{error}", self.control.serial),
             }
         } else if permit_deadline.saturating_duration_since(now) >= ONBOARD_CHECK_WINDOW {
+            if active.onboard_check.take().is_some() {
+                self.record_missed_onboard_check(active).await;
+            }
             let check = OnboardCheck {
                 id: uuid::Uuid::new_v4(),
                 changer: active.claim,
@@ -182,10 +186,27 @@ impl Worker {
                 Ok(Err(error)) => {
                     log::debug!("带库 {} 开始纳管就绪核对失败：{error}", self.control.serial)
                 }
-                Err(_) => {}
+                Err(_) => self.record_missed_onboard_check(active).await,
             }
         }
         Ok(())
+    }
+
+    async fn record_missed_onboard_check(&self, active: &mut Active) {
+        active.onboard_missed_checks = active.onboard_missed_checks.saturating_add(1);
+        if active.onboard_missed_checks >= 3 {
+            let result = tokio::time::timeout(
+                Duration::from_millis(250),
+                self.control.catalog.mark_library_onboard_blocked_by_serial(
+                    &self.control.serial,
+                    ONBOARD_PROOF_TIMEOUT,
+                ),
+            )
+            .await;
+            if matches!(result, Ok(Ok(_))) {
+                active.onboard_missed_checks = 0;
+            }
+        }
     }
 
     async fn clear_onboard_proof(&self, active: &Active) {
@@ -226,16 +247,15 @@ impl Worker {
                 .begin_recall_changer(&control.serial, control.route, claim, &observed)
                 .await
                 .map_err(catalog)?;
-            let outcome = match previous {
-                Some(prior) if prior.node == claim.node => {
-                    reservation::rekey_quiesced(&device, prior.reservation(), claim.reservation())
-                }
-                prior => reservation::fence_expected(
-                    &device,
-                    claim.reservation(),
-                    prior.map(DeviceClaim::reservation),
-                ),
-            }?;
+            let outcome = super::device_handoff::fence_after_intent(
+                control,
+                &control.serial,
+                &device,
+                claim,
+                previous,
+                &observed,
+            )
+            .await?;
             match outcome {
                 FenceOutcome::Fenced { .. } => {}
                 FenceOutcome::Unconfirmed { reason, .. } => return Err(unavailable(reason)),
@@ -252,6 +272,7 @@ impl Worker {
             onboarding_confirmed: false,
             onboard_check: None,
             onboard_inventory_ready: false,
+            onboard_missed_checks: 0,
             rescan_due: Instant::now(),
             pending_rescan: None,
             moves: media_move::MoveProgress::default(),

@@ -855,7 +855,9 @@ impl ManagedCatalog {
                                 .await?
                             }
                             Some(_) => return Err(CatalogError::OwnerFenced),
-                            None => None,
+                            None => super::admit_initial_fence(
+                                &tr, ns, serial, serial, claim, observed,
+                            )?,
                         };
                         write(
                             &tr,
@@ -896,6 +898,7 @@ impl ManagedCatalog {
                         if saved.previous.is_some_and(|prior| prior.node == claim.node) {
                             tr.clear(&super::quiesced_device_key(ns, serial, serial));
                         }
+                        tr.clear(&super::initial_fence_key(ns, serial, serial));
                         write(
                             &tr,
                             &changer_key(ns, serial),

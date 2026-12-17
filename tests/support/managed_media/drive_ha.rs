@@ -655,8 +655,6 @@ fn drive_fixture(
             panic!("onboard conflict: {reason}")
         }
     };
-    rt.block_on(catalog.mark_library_onboard_online(operation))
-        .unwrap();
     let control = DeviceCatalog {
         catalog: catalog.clone(),
         serial: serial.clone(),

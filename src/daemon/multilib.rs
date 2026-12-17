@@ -51,12 +51,16 @@ pub struct LibraryConfig {
 }
 
 /// 动态带库挂载钩子事件：由共享 Raft 循环在提交 `RegisterLibrary` 或通过快照追齐时发出。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum LibraryHookEvent {
     /// 新物理带库的 `Command::RegisterLibrary` 日志条目已提交并应用。
     Register(LibraryConfig),
     /// 共享 Raft Leader 等待候选刷新后，设备仍无健康的执行节点。
-    NoDeviceCandidate { serial: String, device: String },
+    NoDeviceCandidate {
+        serial: String,
+        device: String,
+        completion: Sender<()>,
+    },
     /// 落后节点通过 `ClusterState::restore` 安装了 Raft 快照，
     /// 需对照 FDB 权威带库清单与快照中恢复的带库作用域补齐本地挂载。
     ReconcileFromSnapshot {
@@ -942,6 +946,8 @@ pub fn run_with_library_hook(
     // 未能本地挂载的设备仍参与集群调度。本机没有执行器或执行许可。
     #[cfg(feature = "fdb")]
     let mut no_candidate_since = BTreeMap::<String, Instant>::new();
+    #[cfg(feature = "fdb")]
+    let mut candidate_notice: Option<Receiver<()>> = None;
     let mut remote_schedulers = BTreeMap::<String, Coordinator>::new();
     let validity = cfg
         .coordination
@@ -1340,23 +1346,34 @@ pub fn run_with_library_hook(
                         .is_some_and(|scope| scope.candidates.is_empty())
                 });
                 for (id, placement) in &placement_input {
-                    let control = &state.controls[id];
-                    if !placement.candidates.is_empty() || control.executor.is_some() {
+                    if placement.candidates.is_empty() && state.controls[id].executor.is_none() {
+                        no_candidate_since.entry(id.clone()).or_insert(now);
+                    } else {
                         no_candidate_since.remove(id);
-                        continue;
                     }
-                    let since = no_candidate_since.entry(id.clone()).or_insert(now);
-                    if now.duration_since(*since) >= validity * 2 {
-                        let (serial, device) = id
-                            .strip_prefix("@drive/")
-                            .and_then(|scope| scope.split_once('/'))
-                            .unwrap_or((id, id));
-                        let _ = hook.send(LibraryHookEvent::NoDeviceCandidate {
-                            serial: serial.to_owned(),
-                            device: device.to_owned(),
-                        });
-                        *since = now;
-                    }
+                }
+                // Keep at most one periodic notice queued or in flight, even
+                // when the attacher is blocked on FDB. Revisit the oldest scope.
+                if candidate_notice
+                    .as_ref()
+                    .is_none_or(|done| !matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)))
+                    && let Some((id, since)) = no_candidate_since
+                        .iter_mut()
+                        .min_by_key(|(_, since)| **since)
+                    && now.duration_since(*since) >= validity * 2
+                {
+                    let (serial, device) = id
+                        .strip_prefix("@drive/")
+                        .and_then(|scope| scope.split_once('/'))
+                        .unwrap_or((id, id));
+                    let (completion, done) = mpsc::channel();
+                    let _ = hook.send(LibraryHookEvent::NoDeviceCandidate {
+                        serial: serial.to_owned(),
+                        device: device.to_owned(),
+                        completion,
+                    });
+                    candidate_notice = Some(done);
+                    *since = now;
                 }
             } else {
                 no_candidate_since.clear();

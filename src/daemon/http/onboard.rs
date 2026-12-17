@@ -310,7 +310,8 @@ pub fn validate_preflight(
             && has_per_path_dvcid
             && matches!(
                 code,
-                "dvcid_failed"
+                "invalid_device_scope"
+                    | "dvcid_failed"
                     | "dvcid_mismatch"
                     | "dvcid_duplicate_serial"
                     | "no_drives_found"
@@ -671,6 +672,18 @@ pub fn validate_preflight(
         });
     }
 
+    crate::managed_catalog::validate_onboard_scope(changer_serial, &effective_drive_serials)
+        .map_err(|error| PreflightFailure {
+            status: StatusCode::PRECONDITION_FAILED,
+            error: "invalid_device_scope",
+            detail: error.to_string(),
+            blocking_reasons: vec![BlockingReason {
+                code: "invalid_device_scope".into(),
+                message: error.to_string(),
+                device_serial: Some(changer_serial.to_owned()),
+            }],
+        })?;
+
     Ok(ValidatedPreflight {
         changer_serial: candidate.changer_serial.clone(),
         changer_target_port: effective_port,
@@ -694,15 +707,8 @@ fn validate_basic_request(
     if req.namespace.is_nil() {
         return Err("纳管 namespace UUID 不能为 nil".into());
     }
-    let serial = req.changer_serial.as_str();
-    if serial.is_empty()
-        || serial.len() > 64
-        || !serial
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err("changer_serial 必须仅含 1..64 个字母、数字、- 或 _".into());
-    }
+    crate::managed_catalog::validate_onboard_serial(&req.changer_serial)
+        .map_err(|error| error.to_string())?;
     if let Some(name) = req.name.as_deref() {
         let trimmed = name.trim();
         if trimmed.is_empty()
@@ -809,18 +815,12 @@ async fn handle_existing_operation(
     match existing.phase {
         LibraryOnboardPhase::Online => onboard_receipt(&existing),
         LibraryOnboardPhase::Onboarding => {
-            let lib_cfg = LibraryConfig {
+            let library = LibraryConfig {
                 changer_serial: existing.changer_serial.clone(),
                 changer_target_port: existing.changer_target_port.clone(),
                 drive_serials: existing.drive_serials.clone(),
             };
-            if let Err(err) = replicate_library_scope(config, &lib_cfg).await {
-                warn!(
-                    "物理带库 {} 纳管操作 {} 重放期间 Raft 范围复制失败：{err}",
-                    existing.changer_serial, op
-                );
-            }
-            onboard_receipt(&existing)
+            replicate_onboard_record(config, &library, existing).await
         }
         LibraryOnboardPhase::Blocked => {
             let resumed = config
@@ -835,7 +835,7 @@ async fn handle_existing_operation(
                     drive_serials: existing.drive_serials.clone(),
                 })
                 .await;
-            finish_admission(config, op, resumed).await
+            finish_admission(config, resumed).await
         }
     }
 }
@@ -864,6 +864,20 @@ async fn handle_onboard_submit(
             );
         }
     };
+    if let Err(error) = crate::managed_catalog::validate_onboard_serial(&req.changer_serial) {
+        let reason = BlockingReason {
+            code: "invalid_device_scope".into(),
+            message: error.to_string(),
+            device_serial: Some(req.changer_serial.clone()),
+        };
+        return reply(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "invalid_device_scope", "detail": reason.message,
+                "blocking_reasons": [reason],
+            }),
+        );
+    }
     let normalized_port = match validate_basic_request(op, &req) {
         Ok(port) => port,
         Err(detail) => {
@@ -970,12 +984,11 @@ async fn handle_onboard_submit(
             drive_serials: preflight.drive_serials,
         })
         .await;
-    finish_admission(&state.config, op, outcome).await
+    finish_admission(&state.config, outcome).await
 }
 
 async fn finish_admission(
     config: &OnboardConfig,
-    op: Uuid,
     outcome: std::result::Result<LibraryOnboardOutcome, CatalogError>,
 ) -> Response {
     match outcome {
@@ -983,35 +996,50 @@ async fn finish_admission(
             StatusCode::CONFLICT,
             json!({"error": "onboard_conflict", "detail": detail}),
         ),
-        Ok(LibraryOnboardOutcome::Existing { record, .. }) => onboard_receipt(&record),
         Ok(
             LibraryOnboardOutcome::Admitted {
                 library, record, ..
             }
             | LibraryOnboardOutcome::Resumed {
                 library, record, ..
-            },
-        ) => {
-            let lib_cfg = library.to_library_config();
-            if let Err(reason) = replicate_library_scope(config, &lib_cfg).await {
-                let structured = format!("raft_replicate_failed: {reason}");
-                warn!(
-                    "物理带库 {} 纳管操作 {} Raft 复制失败，转入 blocked：{structured}",
-                    library.changer_serial, op
-                );
-                return match config
-                    .catalog
-                    .mark_library_onboard_blocked_if_onboarding(op, &structured)
-                    .await
-                {
-                    Ok(record) => onboard_receipt(&record),
-                    Err(err) => catalog_error_response(err),
-                };
             }
-            onboard_receipt(&record)
+            | LibraryOnboardOutcome::Existing {
+                library, record, ..
+            },
+        ) if record.phase == LibraryOnboardPhase::Onboarding => {
+            replicate_onboard_record(config, &library.to_library_config(), record).await
         }
+        Ok(
+            LibraryOnboardOutcome::Existing { record, .. }
+            | LibraryOnboardOutcome::Admitted { record, .. }
+            | LibraryOnboardOutcome::Resumed { record, .. },
+        ) => onboard_receipt(&record),
         Err(err) => catalog_error_response(err),
     }
+}
+
+async fn replicate_onboard_record(
+    config: &OnboardConfig,
+    library: &LibraryConfig,
+    record: LibraryOnboardRecord,
+) -> Response {
+    let op = record.operation;
+    if let Err(reason) = replicate_library_scope(config, library).await {
+        let structured = format!("raft_replicate_failed: {reason}");
+        warn!(
+            "物理带库 {} 纳管操作 {} Raft 范围复制失败：{structured}",
+            library.changer_serial, op
+        );
+        return match config
+            .catalog
+            .mark_library_onboard_blocked_if_onboarding(op, &structured)
+            .await
+        {
+            Ok(record) => onboard_receipt(&record),
+            Err(err) => catalog_error_response(err),
+        };
+    }
+    onboard_receipt(&record)
 }
 
 /// 节点内部 Raft 复制端点：仅在本节点为当前 Raft Leader 时提交 `Command::RegisterLibrary`。
@@ -1499,6 +1527,13 @@ trait AttachBackend {
             .take(limit)
             .collect())
     }
+    fn start_reclaim(
+        &self,
+        owner: DeviceCatalog,
+        drives: Vec<drive::DriveHandle>,
+    ) -> crate::error::Result<()> {
+        drive::spawn_local_reclaim(owner, self.node_id(), drives)
+    }
     fn mark_blocked(&self, serial: &str, reason: &str);
     fn prepare_attachment(
         &self,
@@ -1701,37 +1736,73 @@ fn spawn_library_actors(
     })
 }
 
+struct AttachedLibrary {
+    _locks: Vec<Box<dyn Any + Send>>,
+    reclaim: Option<(DeviceCatalog, RetryEntry)>,
+}
+
+fn start_pending_reclaim(
+    backend: &dyn AttachBackend,
+    registry: &DynamicLibraryRegistry,
+    serial: &str,
+    attachment: &mut AttachedLibrary,
+) {
+    let Some((owner, retry)) = &mut attachment.reclaim else {
+        return;
+    };
+    if retry.next_attempt > Instant::now() {
+        return;
+    }
+    match backend.start_reclaim(owner.clone(), registry.drives_for_library(serial)) {
+        Ok(()) => attachment.reclaim = None,
+        Err(error) => {
+            warn!(
+                "节点 {} 启动带库 {serial} 的回收线程失败：{error}",
+                backend.node_id()
+            );
+            retry.next_attempt = Instant::now() + retry.backoff;
+            retry.backoff = retry.backoff.saturating_mul(2).min(RETRY_MAX_BACKOFF);
+        }
+    }
+}
+
 fn finalize_attachment(
     registry: &DynamicLibraryRegistry,
-    held_locks: &mut BTreeMap<String, Vec<Box<dyn Any + Send>>>,
-    node_id: u8,
+    attached: &mut BTreeMap<String, AttachedLibrary>,
+    backend: &dyn AttachBackend,
     mut att: PendingAttachment,
 ) {
     let serial = att.authoritative.changer_serial.clone();
     let drive_count = att.authoritative.drive_serials.len();
-    // Raft 已确认接管执行器：不再在 Drop 时停机，并仅在此时按需启动本地回收线程。
+    // Raft owns the actors after acknowledgement. Keep device locks while
+    // retrying the independent reclaim worker, without attaching actors again.
     att.actors.clear();
-    if let Some(owner) = att.reclaim_owner.take()
-        && let Err(err) = drive::spawn_local_reclaim(owner, node_id, att.drive_handles.clone())
-    {
-        warn!("节点 {node_id} 为已挂载带库 {serial} 启动本地回收线程失败：{err}");
-    }
-    let authoritative = att.authoritative.clone();
-    let route = att.route;
-    let changer_status = att.changer_status.clone();
-    let drive_handles = std::mem::take(&mut att.drive_handles);
-    let name = att.name.take();
-    let locks = std::mem::take(&mut att.locks);
     registry.register_library(
-        authoritative,
-        route,
-        Some(changer_status),
-        drive_handles,
+        att.authoritative.clone(),
+        att.route,
+        Some(att.changer_status.clone()),
+        std::mem::take(&mut att.drive_handles),
         true,
     );
-    registry.set_library_name(&serial, name);
-    held_locks.insert(serial.clone(), locks);
-    info!("节点 {node_id} 已动态挂载并注册物理带库 {serial}（驱动器 {drive_count} 台）");
+    registry.set_library_name(&serial, att.name.take());
+    let mut library = AttachedLibrary {
+        _locks: std::mem::take(&mut att.locks),
+        reclaim: att.reclaim_owner.take().map(|owner| {
+            (
+                owner,
+                RetryEntry {
+                    next_attempt: Instant::now(),
+                    backoff: RETRY_BASE_BACKOFF,
+                },
+            )
+        }),
+    };
+    start_pending_reclaim(backend, registry, &serial, &mut library);
+    attached.insert(serial.clone(), library);
+    info!(
+        "节点 {} 已动态挂载并注册物理带库 {serial}（驱动器 {drive_count} 台）",
+        backend.node_id()
+    );
 }
 
 struct RetryQueue {
@@ -1837,7 +1908,7 @@ fn poll_pending_attachments(
     registry: &DynamicLibraryRegistry,
     backend: &dyn AttachBackend,
     pending: &mut BTreeMap<String, PendingAttachment>,
-    held_locks: &mut BTreeMap<String, Vec<Box<dyn Any + Send>>>,
+    held_locks: &mut BTreeMap<String, AttachedLibrary>,
     retry_queue: &mut RetryQueue,
 ) {
     let mut settled = Vec::new();
@@ -1859,7 +1930,7 @@ fn poll_pending_attachments(
             match outcome {
                 Ok(()) => {
                     retry_queue.entries.remove(&serial);
-                    finalize_attachment(registry, held_locks, backend.node_id(), att);
+                    finalize_attachment(registry, held_locks, backend, att);
                 }
                 Err(reason) => {
                     drop(att);
@@ -1880,7 +1951,7 @@ fn start_or_queue_attachment(
     backend: &dyn AttachBackend,
     ack_timeout: Duration,
     pending: &mut BTreeMap<String, PendingAttachment>,
-    held_locks: &mut BTreeMap<String, Vec<Box<dyn Any + Send>>>,
+    held_locks: &mut BTreeMap<String, AttachedLibrary>,
     managed: &ManagedPhysicalLibrary,
     route: ActiveLibraryRoute,
 ) -> AttachAttemptOutcome {
@@ -1891,7 +1962,7 @@ fn start_or_queue_attachment(
     match backend.prepare_attachment(managed, route) {
         Ok(att) => match att.reply_rx.recv_timeout(ack_timeout) {
             Ok(Ok(())) => {
-                finalize_attachment(registry, held_locks, backend.node_id(), att);
+                finalize_attachment(registry, held_locks, backend, att);
                 AttachAttemptOutcome::Attached
             }
             Ok(Err(err)) => {
@@ -1940,7 +2011,7 @@ fn poll_retry_queue(
     backend: &dyn AttachBackend,
     ack_timeout: Duration,
     pending: &mut BTreeMap<String, PendingAttachment>,
-    held_locks: &mut BTreeMap<String, Vec<Box<dyn Any + Send>>>,
+    held_locks: &mut BTreeMap<String, AttachedLibrary>,
     retry_queue: &mut RetryQueue,
 ) {
     let now = Instant::now();
@@ -2025,7 +2096,7 @@ fn run_library_attacher_loop(
     initial_retry_serials: Vec<String>,
     backend: &dyn AttachBackend,
 ) {
-    let mut held_locks: BTreeMap<String, Vec<Box<dyn Any + Send>>> = BTreeMap::new();
+    let mut held_locks: BTreeMap<String, AttachedLibrary> = BTreeMap::new();
     let mut pending: BTreeMap<String, PendingAttachment> = BTreeMap::new();
     for serial in initial_retry_serials {
         if !registry.contains_route(&serial) {
@@ -2049,6 +2120,9 @@ fn run_library_attacher_loop(
             &mut retry_queue,
         );
         retry_queue.reconcile(backend, &registry, &pending);
+        for (serial, library) in &mut held_locks {
+            start_pending_reclaim(backend, &registry, serial, library);
+        }
         let wait = {
             let mut next: Option<Duration> = if pending.is_empty() {
                 None
@@ -2061,6 +2135,19 @@ fn run_library_attacher_loop(
                     Some(cur) => cur.min(until),
                     None => until,
                 });
+            }
+            if let Some(earliest) = held_locks
+                .values()
+                .filter_map(|library| {
+                    library
+                        .reclaim
+                        .as_ref()
+                        .map(|(_, retry)| retry.next_attempt)
+                })
+                .min()
+            {
+                let until = earliest.saturating_duration_since(Instant::now());
+                next = Some(next.map_or(until, |current| current.min(until)));
             }
             if retry_queue.has_capacity()
                 && let Some(at) = retry_queue.reconcile_at
@@ -2149,7 +2236,11 @@ fn run_library_attacher_loop(
                     }
                 }
             }
-            LibraryHookEvent::NoDeviceCandidate { serial, device } => {
+            LibraryHookEvent::NoDeviceCandidate {
+                serial,
+                device,
+                completion: _completion,
+            } => {
                 backend.mark_blocked(
                     &serial,
                     &format!("device_not_visible({device}): 暂无可唯一绑定设备的在线执行节点"),
@@ -3150,17 +3241,33 @@ mod tests {
 
     #[test]
     fn skipped_startup_online_library_retries_automatically_when_lock_released() {
+        exercise_attachment_retry(None);
+    }
+
+    #[test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+    fn reclaim_worker_retries_after_first_start_failure() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        exercise_attachment_retry(Some(Arc::new(
+            ManagedCatalog::open(Some(&cluster)).unwrap(),
+        )));
+    }
+
+    fn exercise_attachment_retry(catalog: Option<Arc<ManagedCatalog>>) {
         use crate::daemon::node::RaftNodeStatus;
         use crate::managed_catalog::PreparedLibraryRoute;
         use std::sync::Mutex;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         struct LockRetryBackend {
+            catalog: Option<Arc<ManagedCatalog>>,
             managed: ManagedPhysicalLibrary,
             permanently_blocked: ManagedPhysicalLibrary,
             route: ActiveLibraryRoute,
             lock_held: Arc<AtomicBool>,
             attempts: Arc<AtomicUsize>,
+            reclaim_attempts: Arc<AtomicUsize>,
         }
 
         impl AttachBackend for LockRetryBackend {
@@ -3194,6 +3301,19 @@ mod tests {
 
             fn mark_blocked(&self, _serial: &str, _reason: &str) {}
 
+            fn start_reclaim(
+                &self,
+                _: DeviceCatalog,
+                _: Vec<drive::DriveHandle>,
+            ) -> crate::error::Result<()> {
+                if self.reclaim_attempts.fetch_add(1, Ordering::AcqRel) == 0 {
+                    return Err(crate::error::TapeError::NotReady(
+                        "模拟首次回收线程创建失败".into(),
+                    ));
+                }
+                Ok(())
+            }
+
             fn prepare_attachment(
                 &self,
                 managed: &ManagedPhysicalLibrary,
@@ -3214,7 +3334,12 @@ mod tests {
                     changer_status: Arc::new(Mutex::new(RaftNodeStatus::default())),
                     drive_handles: Vec::new(),
                     actors: Vec::new(),
-                    reclaim_owner: None,
+                    reclaim_owner: self.catalog.as_ref().map(|catalog| DeviceCatalog {
+                        serial: managed.changer_serial.clone(),
+                        route,
+                        catalog: catalog.clone(),
+                        storage: ReadStorageBudget::default(),
+                    }),
                     locks: Vec::new(),
                     reply_rx,
                 })
@@ -3241,7 +3366,10 @@ mod tests {
         };
         let lock_held = Arc::new(AtomicBool::new(true));
         let attempts = Arc::new(AtomicUsize::new(0));
+        let reclaim_attempts = Arc::new(AtomicUsize::new(0));
         let backend = LockRetryBackend {
+            catalog: catalog.clone(),
+            reclaim_attempts: reclaim_attempts.clone(),
             permanently_blocked: ManagedPhysicalLibrary {
                 changer_serial: "LIB-BLOCKED-RETRY".into(),
                 ..managed.clone()
@@ -3296,6 +3424,14 @@ mod tests {
             Some("already-online")
         );
 
+        if catalog.is_some() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while reclaim_attempts.load(Ordering::Acquire) < 2 {
+                assert!(Instant::now() < deadline, "未重试回收线程");
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(reclaim_attempts.load(Ordering::Acquire), 2);
+        }
         assert!(!registry.contains_route("LIB-BLOCKED-RETRY"));
         drop(tx);
         handle.join().unwrap();

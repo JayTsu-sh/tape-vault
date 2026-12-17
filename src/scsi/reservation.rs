@@ -242,6 +242,85 @@ pub(crate) fn rekey_quiesced(
     }
 }
 
+/// Settle an initial fencing attempt's exact registrations. The caller has
+/// checked the keys against the FDB intent and has not admitted media I/O.
+#[cfg(feature = "fdb")]
+pub(crate) fn fence_initial_registrations(
+    dev: &dyn ScsiTransport,
+    observed_keys: &[u64],
+    local_key: Option<ReservationKey>,
+    next: ReservationKey,
+) -> Result<FenceOutcome> {
+    let before = read_handoff_status(dev)?;
+    if before.keys.len() != observed_keys.len()
+        || before
+            .keys
+            .iter()
+            .enumerate()
+            .any(|(index, key)| before.keys[..index].contains(key) || !observed_keys.contains(key))
+        || before.holder.is_some_and(|(key, kind)| {
+            !observed_keys.contains(&key) || kind != PR_TYPE_EXCLUSIVE_ACCESS
+        })
+    {
+        return Ok(FenceOutcome::Unconfirmed {
+            reason: "首次隔离的原 PR 注册已变化".into(),
+            status: Some(before),
+        });
+    }
+    // REGISTER with the original key can proceed only on that exact I_T nexus.
+    let previous_key = local_key.map_or(0, |key| key.0);
+    pr_out(dev, SA_OUT_REGISTER, 0, previous_key, next.0)?;
+    let registered = read_handoff_status(dev)?;
+    if !registered.keys.contains(&next.0)
+        || registered.keys.contains(&previous_key)
+        || registered.keys.iter().enumerate().any(|(index, key)| {
+            registered.keys[..index].contains(key)
+                || (*key != next.0 && !observed_keys.contains(key))
+        })
+    {
+        return Ok(FenceOutcome::Unconfirmed {
+            reason: "首次隔离接续期间出现其他 PR 注册".into(),
+            status: Some(registered),
+        });
+    }
+    for key in registered.keys.iter().copied().filter(|key| *key != next.0) {
+        pr_out(
+            dev,
+            SA_OUT_PREEMPT_ABORT,
+            PR_TYPE_EXCLUSIVE_ACCESS,
+            next.0,
+            key,
+        )?;
+    }
+    let settled = read_handoff_status(dev)?;
+    if settled.keys.as_slice() != [next.0]
+        || settled
+            .holder
+            .is_some_and(|holder| holder != (next.0, PR_TYPE_EXCLUSIVE_ACCESS))
+    {
+        return Ok(FenceOutcome::Unconfirmed {
+            reason: "首次隔离的原 PR 注册尚未结清".into(),
+            status: Some(settled),
+        });
+    }
+    if settled.holder.is_none() {
+        pr_out(dev, SA_OUT_RESERVE, PR_TYPE_EXCLUSIVE_ACCESS, next.0, 0)?;
+    }
+    let after = read_handoff_status(dev)?;
+    Ok(
+        if FenceTarget::Known(Some(next)).matches(&after, None)
+            && after.generation != before.generation
+        {
+            FenceOutcome::Fenced { before, after }
+        } else {
+            FenceOutcome::Unconfirmed {
+                reason: "首次隔离接管后的持久预留未确认".into(),
+                status: Some(after),
+            }
+        },
+    )
+}
+
 enum FenceTarget {
     Any,
     #[cfg(feature = "fdb")]

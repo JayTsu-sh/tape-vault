@@ -999,6 +999,16 @@ pub fn aggregate_cluster_discovery(
             }
         }
 
+        if !drive_serials.is_empty()
+            && let Err(error) =
+                crate::managed_catalog::validate_onboard_scope(&changer_serial, &drive_serials)
+        {
+            blocking_reasons.push(BlockingReason {
+                code: "invalid_device_scope".into(),
+                message: error.to_string(),
+                device_serial: Some(changer_serial.clone()),
+            });
+        }
         let eligible = blocking_reasons.is_empty();
         candidates.push(CandidateLibrary {
             changer_serial,
@@ -1114,6 +1124,51 @@ mod tests {
             fc_target_ports: Vec::new(),
             multipath_ambiguous: false,
             pr,
+        }
+    }
+
+    #[test]
+    fn discovery_and_onboard_reject_invalid_device_scopes() {
+        let many: Vec<_> = (0..65).map(|i| format!("DRIVE-{i}")).collect();
+        for (serial, drives) in [
+            ("LIB.01", vec!["DRV-1"]),
+            ("LIB-01", vec!["LIB-01"]),
+            ("LIB-02", many.iter().map(String::as_str).collect()),
+        ] {
+            let port = "0x500507630f001111";
+            let report = NodeDiscoveryReport {
+                changers: vec![changer(
+                    serial,
+                    vec![("/dev/sg1", Some(port))],
+                    drives.clone(),
+                    clear_pr(),
+                )],
+                drives: drives
+                    .iter()
+                    .enumerate()
+                    .map(|(i, serial)| drive(serial, &format!("/dev/sg{}", i + 2), clear_pr()))
+                    .collect(),
+                ..Default::default()
+            };
+            let result =
+                aggregate_cluster_discovery(vec![(1, None, report)], vec![], &BTreeSet::new());
+            let candidate = &result.candidates[0];
+            assert!(!candidate.eligible, "{candidate:?}");
+            assert!(
+                candidate
+                    .blocking_reasons
+                    .iter()
+                    .any(|reason| reason.code == "invalid_device_scope")
+            );
+            let error =
+                crate::daemon::http::onboard::validate_preflight(&result, serial, Some(port))
+                    .unwrap_err();
+            assert!(
+                error
+                    .blocking_reasons
+                    .iter()
+                    .any(|reason| reason.code == "invalid_device_scope")
+            );
         }
     }
 

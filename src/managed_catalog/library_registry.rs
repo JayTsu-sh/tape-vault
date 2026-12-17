@@ -165,6 +165,8 @@ struct OnboardDriveProof {
 }
 
 pub(crate) const ONBOARD_CHECK_WINDOW: std::time::Duration = std::time::Duration::from_millis(750);
+pub(crate) const ONBOARD_PROOF_TIMEOUT: &str =
+    "onboard_proof_timeout: 多轮核验未在许可内收齐设备证明";
 
 fn now_millis() -> u64 {
     SystemTime::now()
@@ -264,6 +266,30 @@ fn validate_library_name(name: Option<&str>) -> Result<Option<String>> {
     Ok(Some(trimmed.to_owned()))
 }
 
+pub(crate) fn validate_onboard_serial(serial: &str) -> Result<()> {
+    control::validate_physical_serial(serial)
+}
+
+pub(crate) fn validate_onboard_scope(changer: &str, drives: &[String]) -> Result<()> {
+    validate_onboard_serial(changer)?;
+    if drives.is_empty() || drives.len() > MAX_DRIVES_PER_LIBRARY {
+        return Err(CatalogError::Invalid(
+            "纳管物理带库必须包含 1..=64 台驱动器",
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for drive in drives {
+        validate_onboard_serial(drive)?;
+        if drive == changer {
+            return Err(CatalogError::Invalid("驱动器序列号不能与机械手序列号相同"));
+        }
+        if !seen.insert(drive) {
+            return Err(CatalogError::Invalid("纳管请求的驱动器序列号重复"));
+        }
+    }
+    Ok(())
+}
+
 fn validate_onboard_input(input: LibraryOnboardInput) -> Result<NormalizedOnboardInput> {
     if input.operation.is_nil() {
         return Err(CatalogError::Invalid("纳管 operation UUID 不能为 nil"));
@@ -271,7 +297,7 @@ fn validate_onboard_input(input: LibraryOnboardInput) -> Result<NormalizedOnboar
     if input.namespace.is_nil() {
         return Err(CatalogError::Invalid("纳管 namespace UUID 不能为 nil"));
     }
-    control::validate_physical_serial(&input.changer_serial)?;
+    validate_onboard_scope(&input.changer_serial, &input.drive_serials)?;
     let name = validate_library_name(input.name.as_deref())?;
     let changer_target_port = input
         .changer_target_port
@@ -289,22 +315,8 @@ fn validate_onboard_input(input: LibraryOnboardInput) -> Result<NormalizedOnboar
                 .map_err(|_| CatalogError::Invalid("changer_target_port 必须是有效的 FC WWPN"))
         })
         .transpose()?;
-    if input.drive_serials.is_empty() || input.drive_serials.len() > MAX_DRIVES_PER_LIBRARY {
-        return Err(CatalogError::Invalid(
-            "纳管物理带库必须包含 1..=64 台驱动器",
-        ));
-    }
-    let mut drives = BTreeSet::new();
-    for drive in input.drive_serials {
-        control::validate_physical_serial(&drive)?;
-        if drive == input.changer_serial {
-            return Err(CatalogError::Invalid("驱动器序列号不能与机械手序列号相同"));
-        }
-        if !drives.insert(drive) {
-            return Err(CatalogError::Invalid("纳管请求的驱动器序列号重复"));
-        }
-    }
-    let drive_serials: Vec<String> = drives.into_iter().collect();
+    let mut drive_serials = input.drive_serials;
+    drive_serials.sort();
     let mut devices = drive_serials.clone();
     devices.push(input.changer_serial.clone());
     devices.sort();
@@ -478,17 +490,32 @@ async fn try_complete_onboarding_at(
         return Ok(false);
     }
 
-    for drive in &current.drive_serials {
-        let Some(record) =
-            drive_ownership::current(tr, &drive_ownership::owner_key(ns, serial, drive)).await?
-        else {
+    // FoundationDB starts each point read when get() is called. Queue both
+    // key sets before awaiting any result, using the same conflict-tracked transaction.
+    let reads: Vec<_> = current
+        .drive_serials
+        .iter()
+        .map(|drive| {
+            (
+                tr.get(&drive_ownership::owner_key(ns, serial, drive), false),
+                tr.get(&onboard_drive_proof_key(serial, drive), false),
+            )
+        })
+        .collect();
+    for (owner, proof) in reads {
+        let Some(record) = drive_ownership::decode_owner(owner.await?.as_deref())? else {
             return Ok(false);
         };
+        let proof: Option<OnboardDriveProof> = proof
+            .await?
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()
+            .map_err(|_| CatalogError::Corrupt("带库纳管就绪证明损坏"))?;
         if !matches!(
             record.phase,
             drive_ownership::Phase::Idle | drive_ownership::Phase::Reading { .. }
-        ) || read_onboard_proof::<OnboardDriveProof>(tr, &onboard_drive_proof_key(serial, drive))
-            .await?
+        ) || proof
             != Some(OnboardDriveProof {
                 check: check.id,
                 claim: record.claim,
@@ -1313,7 +1340,8 @@ impl ManagedCatalog {
     /// Transition an in-progress `onboarding` record for `changer_serial` to `blocked`
     /// with a structured reason, preserving all FDB library and route records.
     /// No-op (`Ok(None)`) if the library has no onboarding record or is already `online`;
-    /// returns `Ok(Some(existing))` without overwriting if already `blocked`.
+    /// Preserve an existing block reason, except when a concrete failure
+    /// supersedes the generic proof timeout.
     pub async fn mark_library_onboard_blocked_by_serial(
         &self,
         changer_serial: &str,
@@ -1342,8 +1370,13 @@ impl ManagedCatalog {
                             let current = decode_onboard_record(&raw)?;
                             match current.phase {
                                 LibraryOnboardPhase::Online => Ok(None),
-                                LibraryOnboardPhase::Blocked => Ok(Some(current)),
-                                LibraryOnboardPhase::Onboarding => {
+                                LibraryOnboardPhase::Blocked
+                                    if current.reason.as_deref() != Some(ONBOARD_PROOF_TIMEOUT)
+                                        || reason == ONBOARD_PROOF_TIMEOUT =>
+                                {
+                                    Ok(Some(current))
+                                }
+                                LibraryOnboardPhase::Onboarding | LibraryOnboardPhase::Blocked => {
                                     let updated = transition_onboard_record(
                                         current,
                                         LibraryOnboardPhase::Blocked,
@@ -1366,10 +1399,8 @@ impl ManagedCatalog {
             .map_err(CatalogError::from)?
     }
 
-    pub async fn mark_library_onboard_online(
-        &self,
-        operation: Uuid,
-    ) -> Result<LibraryOnboardRecord> {
+    #[cfg(test)]
+    async fn mark_library_onboard_online(&self, operation: Uuid) -> Result<LibraryOnboardRecord> {
         if operation.is_nil() {
             return Err(CatalogError::Invalid("纳管 operation UUID 不能为 nil"));
         }
@@ -1549,6 +1580,126 @@ impl ManagedCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用合成设备证明"]
+    async fn onboard_check_requires_all_64_current_proofs_before_deadline() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let namespace = Uuid::new_v4();
+        let serial = format!("CHK-{namespace}");
+        let drives: Vec<_> = (0..64).map(|i| format!("{namespace}-{i:02}")).collect();
+        let operation = Uuid::new_v4();
+        let LibraryOnboardOutcome::Admitted { route, .. } = catalog
+            .admit_library_onboard(LibraryOnboardInput {
+                operation,
+                namespace,
+                changer_serial: serial.clone(),
+                drive_serials: drives.clone(),
+                name: None,
+                changer_target_port: None,
+                requested_changer_target_port: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("新带库应完成准入");
+        };
+        let claim = DeviceClaim { node: 1, round: 1 };
+        let empty = crate::scsi::reservation::PrStatus {
+            generation: 0,
+            keys: vec![],
+            holder: None,
+        };
+        catalog
+            .begin_recall_changer(&serial, route, claim, &empty)
+            .await
+            .unwrap();
+        catalog
+            .confirm_recall_changer(&serial, route, claim)
+            .await
+            .unwrap();
+        let inventory = serde_json::json!({
+            "num_of_slots": 8, "num_of_ieslots": 1,
+            "scsi_vendor_id": "SIM", "scsi_product_id": "SIM-CHANGER",
+            "scsi_firmware_revision": "0001", "library_serial": serial,
+            "owner": 1, "round": 1, "observed_at": "2026-11-05T00:00:00Z",
+            "slot_layout": {"storage_start": 1001, "ie_start": 501},
+            "volumes": [],
+            "drives": drives.iter().enumerate().map(|(i, drive)| serde_json::json!({
+                "serial": drive, "address": 256+i, "barcode": null,
+            })).collect::<Vec<_>>(),
+        });
+        catalog
+            .record_changer_inventory(&serial, route, claim, &inventory)
+            .await
+            .unwrap();
+        let check = OnboardCheck {
+            id: Uuid::new_v4(),
+            changer: claim,
+        };
+        assert!(catalog.start_onboard_check(&serial, check).await.unwrap());
+        let tr = catalog.db.create_trx().unwrap();
+        for (i, drive) in drives.iter().enumerate() {
+            drive_ownership::store(
+                &tr,
+                &drive_ownership::owner_key(namespace, &serial, drive),
+                drive_ownership::Record {
+                    claim,
+                    phase: drive_ownership::Phase::Idle,
+                    densities: 0,
+                    write_densities: 0,
+                    write_after_unix_ms: None,
+                },
+            )
+            .unwrap();
+            let proof = OnboardDriveProof {
+                check: if i == 63 { Uuid::new_v4() } else { check.id },
+                claim,
+            };
+            tr.set(
+                &onboard_drive_proof_key(&serial, drive),
+                &serde_json::to_vec(&proof).unwrap(),
+            );
+        }
+        tr.commit().await.unwrap();
+        let deadline = || std::time::Instant::now() + ONBOARD_CHECK_WINDOW;
+        assert!(
+            !catalog
+                .finish_onboard_check(&serial, check, deadline())
+                .await
+                .unwrap()
+        );
+        assert!(
+            catalog
+                .publish_onboard_drive_proof(&serial, &drives[63], claim, check)
+                .await
+                .unwrap()
+        );
+        // Exercise the final deadline check even when every point read succeeds.
+        let tr = catalog.db.create_trx().unwrap();
+        assert!(
+            !try_complete_onboarding_at(&tr, &serial, check, std::time::Instant::now())
+                .await
+                .unwrap()
+        );
+        assert!(
+            catalog
+                .finish_onboard_check(&serial, check, deadline())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            catalog
+                .get_library_onboard(operation)
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            LibraryOnboardPhase::Online
+        );
+    }
 
     fn sample_input() -> LibraryOnboardInput {
         LibraryOnboardInput {

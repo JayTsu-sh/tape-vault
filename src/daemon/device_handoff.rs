@@ -4,6 +4,101 @@ use crate::error::Result;
 use crate::managed_catalog::{DeviceClaim, DeviceReleaseWork};
 use crate::scsi::{reservation, transport::ScsiTransport};
 
+struct FenceTransport<'a> {
+    io: &'a dyn ScsiTransport,
+    control: &'a DeviceCatalog,
+    serial: &'a str,
+    claim: DeviceClaim,
+}
+
+impl ScsiTransport for FenceTransport<'_> {
+    fn identity(&self) -> &str {
+        self.io.identity()
+    }
+
+    fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<crate::scsi::device::ScsiResult> {
+        self.io.execute_no_data(cdb, timeout)
+    }
+
+    fn execute_read(
+        &self,
+        cdb: &[u8],
+        data: &mut [u8],
+        timeout: u32,
+    ) -> Result<crate::scsi::device::ScsiResult> {
+        self.io.execute_read(cdb, data, timeout)
+    }
+
+    fn execute_write(
+        &self,
+        cdb: &[u8],
+        data: &[u8],
+        timeout: u32,
+    ) -> Result<crate::scsi::device::ScsiResult> {
+        let result = self.io.execute_write(cdb, data, timeout)?;
+        if cdb.first() == Some(&crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT)
+            && cdb.get(1).is_some_and(|action| action & 0x1f == 0)
+            && data.get(8..16) == Some(self.claim.reservation().0.to_be_bytes().as_slice())
+        {
+            futures_executor::block_on(self.control.catalog.confirm_initial_registration(
+                &self.control.serial,
+                self.control.route,
+                self.serial,
+                self.claim,
+            ))
+            .map_err(catalog)?;
+        }
+        Ok(result)
+    }
+}
+
+pub(super) async fn fence_after_intent(
+    control: &DeviceCatalog,
+    serial: &str,
+    device: &dyn ScsiTransport,
+    claim: DeviceClaim,
+    prior: Option<DeviceClaim>,
+    observed: &reservation::PrStatus,
+) -> Result<reservation::FenceOutcome> {
+    let device = FenceTransport {
+        io: device,
+        control,
+        serial,
+        claim,
+    };
+    let next = claim.reservation();
+    match prior {
+        Some(_) if observed.keys.len() > 1 => {
+            let local = control
+                .catalog
+                .initial_fence_local_registration(
+                    &control.serial,
+                    control.route,
+                    serial,
+                    claim,
+                    observed,
+                )
+                .await
+                .map_err(catalog)?;
+            reservation::fence_initial_registrations(&device, &observed.keys, local, next)
+        }
+        Some(prior)
+            if observed.holder.is_none() && observed.keys.as_slice() == [prior.reservation().0] =>
+        {
+            reservation::fence_initial_registrations(
+                &device,
+                &observed.keys,
+                (prior.node == claim.node).then(|| prior.reservation()),
+                next,
+            )
+        }
+        Some(prior) if prior.node == claim.node => {
+            reservation::rekey_quiesced(&device, prior.reservation(), next)
+        }
+        prior => reservation::fence_expected(&device, next, prior.map(DeviceClaim::reservation)),
+    }
+}
+
 /// Run from the device actor, between commands. Recovery of an issued
 /// release only probes PR and publishes evidence; it never resends PR OUT.
 pub(super) async fn poll_release(

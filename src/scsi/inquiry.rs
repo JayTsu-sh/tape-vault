@@ -34,6 +34,14 @@ fn fc_target_port_in(root: &std::path::Path, path: &std::path::Path) -> Result<O
         .join(path.file_name().unwrap())
         .join("device");
     let device = std::fs::canonicalize(device)?;
+    fc_target_port_for_device(root, &device)
+}
+
+/// 按已解析的 sysfs 设备路径找到 FC 目标端口。
+pub(crate) fn fc_target_port_for_device(
+    root: &std::path::Path,
+    device: &std::path::Path,
+) -> Result<Option<String>> {
     let Some(remote) = device
         .ancestors()
         .filter_map(|p| p.file_name())

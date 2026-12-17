@@ -167,8 +167,6 @@ fn native_cli_and_drives(reclaim_group: Option<bool>, fuse: bool, park_after_unl
             panic!("onboard conflict: {reason}")
         }
     };
-    rt.block_on(catalog.mark_library_onboard_online(operation))
-        .unwrap();
     assert_eq!(route.route.namespace, namespace);
     assert_eq!(
         rt.block_on(catalog.active_library_route(&serial)).unwrap(),

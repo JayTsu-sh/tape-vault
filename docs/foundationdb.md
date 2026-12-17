@@ -47,7 +47,7 @@ ltfsctl -e NODE:7401 library onboard-status --request onboard.json
 
 发现只查询设备及其 PR 状态。使用发现返回的机械手序列号，存在多条 FC 控制路径时通过 `--changer-target-port WWPN` 指定目标端口。提交前 CLI 保存操作 UUID、namespace 和请求参数。结果未知或故障排除后，用 `ltfsctl -e NODE:7401 library onboard --request onboard.json` 接续原操作。
 
-纳管以一个 FDB 事务登记整库设备、空根目录和逐驱动器路由。节点取得设备执行权并完成首次完整库存后，纳管回执进入 `online`。新库已启用逻辑带库能力，驱动器、存储槽和 I/E 槽均待分配。创建逻辑带库及池后，可显式接入既有 LTFS 介质或初始化空白介质。资源划分见[逻辑带库说明](reference/logical-libraries.md)。
+纳管以一个 FDB 事务登记整库设备、空根目录和逐驱动器路由。纳管回执进入 `online` 前，须取得机械手完整库存和同一核验轮次内的全部设备就绪证明。多轮未在许可内收齐证明时，回执进入 `blocked` 并记录原因。新库已启用逻辑带库能力，驱动器、存储槽和 I/E 槽均待分配。创建逻辑带库及池后，可显式接入既有 LTFS 介质或初始化空白介质。资源划分见[逻辑带库说明](reference/logical-libraries.md)。
 
 HTTP 管理入口为 `GET /admin/libraries/discover`、`PUT /admin/libraries/onboard/{operation}` 和 `GET /admin/libraries/onboard/{operation}`。
 
