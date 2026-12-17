@@ -186,13 +186,15 @@ HTTP/SDK 使用严格的 `media-import` change：`kind`、`pool`、`barcode`、`
 
 接入先预检全部逻辑路径，再分条物化目录、文件、原生链接、EE 别名与删除记录。来源的 files 是包含 EE 数据对象与链接的物理文件数，paths 是公开逻辑候选数，二者独立；隐藏的数据对象可能使前者更大。文件上限使用物理计数，接入进度使用逻辑候选计数。已有同名目录保留 inode 和属性，普通文件冲突追加 `_i`，类型与删除冲突拒绝覆盖；未知属性保持在独立不可变属性对象中。池屏障期间，该池的公开路径查询、目录分页、S3 对象分页和新上传均返回暂不可用，其他池继续使用。物化记录附带本任务回滚清单；取消或确定失败后，逐页核对记录摘要再撤销本任务创建的数据。目标被改动时保留屏障并报错，不猜测删除。失败或取消不会反向 MOVE 补偿，介质可能留在驱动器；后续显式机械管理使用 tape move；offline 本身不移动介质。遗留的不可变属性对象待后续 GC，不影响原有文件。
 
-发布前再次核验标签、实带索引和整个固定前驱链；同一事务发布扫描来源、就绪指针、卷放置、条码归属与成功回执，并解除池屏障。中断后的新 owner 接续 running 任务与回滚进度，旧 owner 无权继续。接入没有 SQLite 目录导出或 namespace 根文件兼容路径。成功后正常读取和上传使用已发布的实带索引证据；上传的增量 S4 发布后不再隐式追加未登记的 Full checkpoint。
+发布前再次核验标签、实带索引和整个固定前驱链；同一事务发布扫描来源、就绪指针、卷放置、条码归属与成功回执，并解除池屏障。中断后的新 owner 接续 running 任务与回滚进度，旧 owner 无权继续。接入没有 SQLite 目录导出或 namespace 根文件兼容路径。成功后常规读取使用 FDB 已发布的布局和摘要，上传按已发布卷头及写入证明推进；上传的增量 S4 发布后不再隐式追加未登记的 Full checkpoint。
 
-完整重放基线缓存与原始 delta 子集缓存严格区分，缓存身份包含整个来源链。导入后写入新代或重启，冷读可按已登记来源重建旧增量基线，不要求旧基线仍在 DP 尾部，也不要求 IP 仍停留在旧代；暖缓存仍核对物理构造摘要和当前 head/owner/PR。来源或前驱不符则拒绝返回文件，并由现有执行器撤销不可信的服务许可。暂存清单和缓存采用本版必需字段，不读取旧原型 schema。
+完整重放基线缓存与原始 delta 子集缓存严格区分，缓存身份包含整个来源链。导入、恢复或专门核验需要重建旧增量基线时，按已登记来源重放，不要求旧基线仍在 DP 尾部，也不要求 IP 仍停留在旧代；暖缓存仍核对物理构造摘要和当前 head/owner/PR。来源或前驱不符则停止相关操作，并由现有执行器撤销不可信的服务许可。暂存清单和缓存采用本版必需字段，不读取旧原型 schema。
 
-可写 owner 启动发现已分配磁带的干净 Full 与 FDB 旧头不符且没有本项目在途写入占用时，保留旧基线和管理 Serving，将该带留作待显式导入；普通读写、自动选带及 LRU 不使用它。原 running 刷新先核验原请求、池屏障和快照，再由新 owner 接续，成功发布后才登记可调度挂载。UUID 错误、异常尾、未知增量及已拥有 S4 仍按严格恢复处理。磁带无需先归槽，真实启动、异步刷新和队列取消证据见[物理报告](../.scratch/ltfs-ha/reports/loaded-media-refresh-physical-20261104.md)。
+常规 GET（含冷读）按 [FDB 正文布局与摘要准入](adr/0006-managed-tape-read-layout-admission.md)固定版本并直接定位正文，核对介质、执行权、长度与摘要。不得为定位正文重放索引、逐请求对账或在 FDB 不可用时改用带上目录。
 
-完整 13 项运维命令与 HTTP 层级、安全限制见 [管理模型](management-model.md)。模拟器和本地 FDB 通过不等同于真实带库验收；现场状态及证据单独记录。
+可写 owner 启动发现已分配磁带的干净 Full 与 FDB 旧头不符且没有本项目在途写入占用时，保留旧基线和管理 Serving，将该带留作待显式导入；普通读写、自动选带及 LRU 不使用它。原 running 刷新先核验原请求、池屏障和快照，再由新 owner 接续，成功发布后才登记可调度挂载。UUID 错误、异常尾、未知增量及已拥有 S4 仍按严格恢复处理。磁带无需先归槽，真实启动、异步刷新和队列取消证据见[物理报告（存档索引）](research/physical-evidence-index.md#loaded-media-refresh-physical-20261104)。
+
+完整 13 项运维命令与 HTTP 层级、安全限制见 [管理模型](management-model.md)。单元测试和隔离 FDB 通过不等同于真实带库验收；现场状态及证据单独记录。
 
 ## 上传
 
@@ -279,19 +281,19 @@ tape-fuse -e NODE:7401 --library SERIAL --pool POOL_UUID \
 
 FDB 文件 `flush` 同步完成 S4 并取得完整原回执；`fsync` 成功同样表示本次内容已确认。回执持久化并校验后才释放日志中的独立正文，随后允许以已确认版本开始下一次覆盖。挂载根 `user.ltfs.sync` 确认已有写句柄及已关闭 pending 的原上传，不按当前路径哈希推断结果，也不额外追加 Full 检查点。启动恢复只使用保存的原请求；缓存丢失、进程崩溃、原路径同内容重建及回执丢失后均不重放已确认的追加。
 
-已用隔离 FDB、模拟磁带和默认构建的真实内核 FUSE 验证创建、覆盖、随机写、截断为空、重新挂载、原版本与父目录冲突、丢回执、SIGKILL 测试挂载进程后的原操作恢复。此入口还支持 mkdir/rmdir、unlink、链接、时间/只读属性、xattr 和持久 rename，并按保存的原操作恢复。上述故障注入来自隔离 FDB/模拟介质；正常物理带库读写及客户端重挂结果见[FUSE 实测报告](../.scratch/ltfs-ha/reports/fuse-fdb-physical-20261104.md)。
+历史版本已用隔离 FDB、模拟磁带和默认构建的真实内核 FUSE 验证创建、覆盖、随机写、截断为空、重新挂载、原版本与父目录冲突、丢回执、SIGKILL 测试挂载进程后的原操作恢复。此入口还支持 mkdir/rmdir、unlink、链接、时间/只读属性、xattr 和持久 rename，并按保存的原操作恢复。上述故障注入来自隔离 FDB/模拟介质；正常物理带库读写及客户端重挂结果见[FUSE 实测报告（存档索引）](research/physical-evidence-index.md#fuse-fdb-physical-20261104)。
 
 ## S3 对象接口
 
-Bucket ID为 `bucket_name(真实带库序列号, 池UUID)` 的稳定哈希。池清单从FDB Active记录读取，不依赖冻结的旧管理状态。
+池清单来自 FDB Active 记录。按[物理库直辖池与逻辑库池的命名规则](s3.md#bucket-与-pool)投影 bucket，逻辑库池的名称还绑定逻辑库 UUID。
 
-已实现基础读取：ListBuckets、HeadBucket、GetBucketLocation、ListObjects V1/V2、HEAD、GET、单字节Range、ETag和修改时间条件。S3键直接对应池内路径，不带内部池UUID前缀，不查询命名空间根目录原型数据。ETag标识namespace/inode/逻辑版本，不伪装MD5。完整 HEAD/GET 在 checksum-mode=ENABLED 时，优先返回上传时验证且与当前 SHA-256 内容摘要匹配的 CRC32；没有有效 CRC32 时返回已知 SHA-256。Range 不返回全对象 checksum。
+已实现基础读取：ListBuckets、HeadBucket、GetBucketLocation、ListObjects V1/V2、HEAD、GET、单个字节区间 Range、ETag和修改时间条件。S3键直接对应池内路径，不带内部池UUID前缀，不查询命名空间根目录原型数据。ETag标识namespace/inode/逻辑版本，不伪装MD5。完整 HEAD/GET 在 checksum-mode=ENABLED 时，优先返回上传时验证且与当前 SHA-256 内容摘要匹配的 CRC32；没有有效 CRC32 时返回已知 SHA-256。Range 不返回全对象 checksum。
 
 HEAD/GET 返回真实 LTFS 修改时间的 Last-Modified；对象列举返回 LastModified。支持 If-Modified-Since 和 If-Unmodified-Since，按 HTTP 秒精度比较：If-Match 优先于 If-Unmodified-Since，If-None-Match 优先于 If-Modified-Since。无效日期忽略、重复条件头拒绝；条件结果在 Range 和读带之前判断。304 不携带正文长度，保留 ETag、已知修改时间和保存的缓存策略。未知修改时间不伪造，需要该时间作条件判断时返回503。
 
 读取 `tapers.s3.headers` 中保存的 Content-Type、Content-Encoding、Content-Language、Content-Disposition、Cache-Control、Expires 和 x-amz-meta-*。投影最多128个响应头、编码后最多8 KiB，拒绝非法字段、头注入、大小写重复或超限；正文长度和 ETag 不能由该属性覆盖。CRC32 与其正文 SHA-256 绑定可保存在投影中，格式须为标准 Base64 的四字节和32字节；回读只在绑定匹配当前内容时使用 CRC32，不能用旧属性替代当前内容摘要。投影在属性发布前生成，以 namespace 和完整属性摘要索引，导入封口时与完整属性核验。它与属性对象一同保留至命名空间回收；HEAD/list只读取小投影，不加载大属性正文。S3成功响应的Cache-Control仅来自已保存对象投影，不透传内部下载暂存接口的默认no-store，HEAD/GET保持一致。投影缺失或损坏返回失败，不从旧格式或大属性正文恢复。开发数据库按当前模型重建。
 
-非owner仅向配置的S3节点端口转发一次。内容经真实owner完整读取和暂存核验，回执后复核目录及Serving再发布；回执前失去许可时不返回内容。HEAD、列举、条件失败、错池与非法范围不读带。只读 owner 拒绝修改；可写 owner 支持普通 PutObject、DeleteObject 及下述 RenameObject，全部使用 FDB 与受隔离的设备执行器，不进入旧 SQLite 写入队列。ListBuckets 的 CreationDate 使用池记录中的真实创建时间，以 UTC 毫秒精度返回，不使用占位日期。PutObject 支持创建/覆盖并替换对象元数据；DeleteObject 复用原版本条件的单节点 Unlink 持久任务，等待 LTFS 索引提交与 FDB 发布后返回204。PutObject 校验定长正文、MD5/SHA-256/CRC32 后调用既有 FDB 上传，磁带 S4 和目录发布完成才返回200。原 S3 替换属性在追加前以 QU 子域记录绑定 namespace、epoch、operation 和原逻辑请求指纹，带独立完整性校验，损坏不回退重建；原始 NodeMeta、MD5 和 S3 响应头随实际 LTFS 属性及提交回执发布。与现有属性共同保留至 namespace 清理。所有写入受实际上传暂存预算限制，HTTP断开后已开始的原任务继续持有资源至结束。multipart、CopyObject、批量删除等其他高级操作仍明确拒绝，支持范围见 [S3接口](s3.md)。
+需要转发时仅向配置的 S3 节点端口转发一次。整对象读取按[GET 的完成条件](s3.md#get-的完成条件)选择分块校验流式返回或整对象校验。最终核验失败时不得交付完整响应。HEAD、列举、条件失败、错池与非法范围不读带。只读 owner 拒绝修改；可写 owner 支持普通 PutObject、DeleteObject 及下述 RenameObject，全部使用 FDB 与受隔离的设备执行器，不进入旧 SQLite 写入队列。ListBuckets 的 CreationDate 使用池记录中的真实创建时间，以 UTC 毫秒精度返回，不使用占位日期。PutObject 支持创建/覆盖并替换对象元数据；DeleteObject 复用原版本条件的单节点 Unlink 持久任务，等待 LTFS 索引提交与 FDB 发布后返回204。PutObject 校验定长正文、MD5/SHA-256/CRC32 后调用既有 FDB 上传，磁带 S4 和目录发布完成才返回200。原 S3 替换属性在追加前以 QU 子域记录绑定 namespace、epoch、operation 和原逻辑请求指纹，带独立完整性校验，损坏不回退重建；原始 NodeMeta、MD5 和 S3 响应头随实际 LTFS 属性及提交回执发布。与现有属性共同保留至 namespace 清理。所有写入受实际上传暂存预算限制，HTTP断开后已开始的原任务继续持有资源至结束。multipart、CopyObject、批量删除等其他高级操作仍明确拒绝，支持范围见 [S3接口](s3.md)。
 
 协议依据：[ListObjectsV2](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html)、[GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)、[HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html)。
 
@@ -378,11 +380,11 @@ HEAD/GET 返回真实 LTFS 修改时间的 Last-Modified；对象列举返回 La
 
 ### IBM EE 初始化与其他恢复方式
 
-真实 IBM 带库上 EE 1.3.4 已完成四查询、普通 LTFS 导入、`-P`、`-R`、重名 `_1`、正文 SHA 读回、默认 reconcile 与 validate 的调用跟踪；用户提供的 `ee.md` 是 1.4 文档，两种版本的差异独立记录。四查询成功窗口内前台及 MMM/MD/LE 全线程未发物理 SG_IO；显式 rescan 发出库存查询，不能据此视作已读取每卷 index。
+真实 IBM 带库上 EE 1.3.4 已完成四查询、普通 LTFS 导入、`-P`、`-R`、重名 `_1`、正文 SHA 读回、默认 reconcile 与 validate 的调用跟踪；用户提供的 `ee.md` 主要摘自 [IBM EE 1.4.0 命令行参考](https://www.ibm.com/docs/en/storage-archive-ee/1.4.0?topic=command-line-reference)，两种版本的差异独立记录。四查询成功窗口内前台及 MMM/MD/LE 全线程未发物理 SG_IO；显式 rescan 发出库存查询，不能据此视作已读取每卷 index。
 
 初始化 `CLUSTER` / `ADD_CTRL_NODE` 建立配置和资源关系。库存发现、LE 读取 index/cache、EE 建立 GPFS stubs 是三个步骤；初始化与 rescan 不会自动重建用户文件目录。`tape import` 是本次已实测的外部 LTFS 目录导入入口，普通 LTFS 转为 EE 布局时会写 index/MAM。SOBAR 可从事先保存的 GPFS image 和 EE 配置恢复 stubs；`tape online`、迁池仅恢复已有映射的访问，reconcile/validate 不重建丢失的 stubs。SOBAR、online 与迁池未在本轮实测。
 
-详细文档来源、真实命令结果及限制见 [EE index 导入研究](../.scratch/ltfs-ha/reports/ee-index-import-model-20261103.md)。Holo 结果不作为真实带库验收。
+详细文档来源、真实命令结果及限制见 [EE index 导入研究（存档索引）](research/physical-evidence-index.md#ee-index-import-model-20261103)。Holo 结果不作为真实带库验收。
 
 
 ## 已分配磁带的索引刷新
@@ -391,10 +393,12 @@ HEAD/GET 返回真实 LTFS 修改时间的 Last-Modified；对象列举返回 La
 
 池屏障内逐页捕获旧引用和历史 UID，逐项保存精确旧值以便取消/错误回滚。该卷当前文件更新、新文件加入、缺失当前文件退休，已有共享目录保留；另一卷较新 head 及已删除文件的旧 UID 不复活。被取代 UID 的抑制标记属于新扫描，后续重复刷新仍有效。最终事务发布新来源/扫描基线，保留 assignment 与不可变历史，清理任务暂存；旧任务重放不触设备。新扫描成为后续正常写入的活动基线。
 
-软件验证包含真实隔离 FDB 的多页接任/回滚/换卷与回退拒绝，以及真实 HTTP/CLI + Sim 的外部写入、原卷刷新、继续追加、跨磁带覆盖后重复刷新与删除后刷新。真实 EE/FUSE/S3 磁带内容验收结果见[现场报告](../.scratch/ltfs-ha/reports/fuse-s3-ee-physical-20261104.md)，进行中的项目不视为已通过。
+软件验证包含真实隔离 FDB 的多页接任/回滚/换卷与回退拒绝，以及真实 HTTP/CLI + Sim 的外部写入、原卷刷新、继续追加、跨磁带覆盖后重复刷新与删除后刷新。真实 EE/FUSE/S3 磁带内容验收结果见[现场报告（存档索引）](research/physical-evidence-index.md#fuse-s3-ee-physical-20261104)，进行中的项目不视为已通过。
 
 
-FUSE 私有缓存读取允许已导入 EE 普通文件的 digest 为 null：仍要求固定命名空间、完整传输长度、读取前后同一 inode/version/placement，已登记摘要存在时严格核验，不把损坏或未知算法当成缺失摘要。无带内摘要时没有正文摘要证明，保留 null；显式校验导出 fdb get 仍拒绝无摘要，不伪造 SHA。真实 EE 新文件通过独立数据源 SHA 对照的验收见[本轮报告](../.scratch/ltfs-ha/reports/fuse-s3-ee-physical-20261104.md)。
+2026-11-04 验收时，FUSE 私有缓存允许已导入 EE 普通文件的 digest 为 null。当时要求固定命名空间、完整传输长度、读取前后同一 inode/version/placement，已登记摘要存在时严格核验，不把损坏或未知算法当成缺失摘要。无带内摘要时没有正文摘要证明，保留 null。显式校验导出 fdb get 仍拒绝无摘要，不伪造 SHA。真实 EE 新文件通过独立数据源 SHA 对照的验收见[历史报告（存档索引）](research/physical-evidence-index.md#fuse-s3-ee-physical-20261104)。
+
+当前受管读带须按 [ADR 0006](adr/0006-managed-tape-read-layout-admission.md) 核验 FDB 已发布的正文布局和摘要。客户端私有缓存的兼容行为不放宽读带准入条件。
 
 磁带后台监控由当前 Library owner 串行执行，约 30 秒更新库存，采样已核验的装载介质；监控快照、告警历史和永久 I/O 故障也保存到 FDB，不落本地 SQLite。记录按 namespace/library/barcode 隔离，写入要求当前 owner epoch，CLI/HTTP 共用投影。库存失败不覆盖旧快照，索引验证不会清除永久故障；详细采集边界、状态及容量单位见 [磁带监控](management-model.md#磁带监控)。
 

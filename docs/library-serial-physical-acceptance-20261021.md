@@ -1,12 +1,14 @@
 # 真实带库序列号入口与 FUSE 现场验收（2026-10-21）
 
+> 原始探针路径相对于实验归档 `.scratch/ltfs-ha/probes/results/`，本仓未附这些输出。报告查阅方式见[历史现场报告索引](research/physical-evidence-index.md)。
+
 本轮将真实 changer 序列号作为唯一带库身份，覆盖配置、Raft 作用域、目录路径、HTTP 发现与路由、ltfsctl 和 FUSE。配置不接受自定义 id，l8/l9 URL 返回 404；按用户要求不做旧别名配置或状态迁移。配置和调用方式见[多带库说明](https://github.com/JayTsu-sh/tape-vault/blob/8e7c0a62a809afea44c10d3e3ca28ed5cef6016e/docs/multi-library.md)。
 
 ## 软件验证
 
 `cargo test`：457 通过、4 忽略；`cargo test --all-features`：459 通过、11 忽略。fmt 全量、check all-targets、clippy all-targets all-features 及 diff-check 均通过。新增测试覆盖序列号唯一身份、拒绝别名配置、相同文件路径的分库隔离、数据和管理转发、选库后提示地址不改变作用域、FUSE 远程选库与本地设备模式互斥。默认测试不访问物理设备。
 
-日志及源码哈希：[软件证据](../.scratch/ltfs-ha/probes/results/library-serial-20261021/verification.json)。首次开发阶段测试因预期仍为旧别名而失败的日志保留在 cargo-test.log，最终日志为 cargo-test-final.log 和 cargo-test-default.log。
+日志及源码哈希：软件证据（`library-serial-20261021/verification.json`）。首次开发阶段测试因预期仍为旧别名而失败的日志保留在 cargo-test.log，最终日志为 cargo-test-final.log 和 cargo-test-default.log。
 
 ## 物理数据面
 
@@ -29,7 +31,7 @@
 
 新序列号模式后续接续使用三机 `/root/tape-library-serial-20261021/state`，不要将旧别名状态或离线 seed 覆盖它。该状态含本轮真实提交及磁带对账，控制元数据只包含本轮初始化范围，不声称迁移了旧状态的全部策略和任务历史。
 
-候选构建为 gnu.2.34 / features=fuse；ltfsd SHA256 `84e7cbf2f9868ea83394d2469d2d1db5e875fc2aaf2b2e02a644e0295bb3bfd4`，其余二进制和三机核对记录见[物理证据](../.scratch/ltfs-ha/probes/results/library-serial-physical-20261021/binary-sha256.json)。源码哈希、控制脚本、离线 seed、原始命令结果、FUSE fsync、换 owner 后重新挂载读取均保留。没有正式替换 EE 或原 Rust 控制服务；本轮不代表物理断电、FC 物理断链或全部写入故障窗口验收。
+候选构建为 gnu.2.34 / features=fuse；ltfsd SHA256 `84e7cbf2f9868ea83394d2469d2d1db5e875fc2aaf2b2e02a644e0295bb3bfd4`，其余二进制和三机核对记录见物理证据（`library-serial-physical-20261021/binary-sha256.json`）。源码哈希、控制脚本、离线 seed、原始命令结果、FUSE fsync、换 owner 后重新挂载读取均保留。没有正式替换 EE 或原 Rust 控制服务；本轮不代表物理断电、FC 物理断链或全部写入故障窗口验收。
 
 ## 清场
 

@@ -4,6 +4,8 @@
 
 ## 结论与证据等级
 
+本报告按 EE 命令组织研究材料。项目只按[自身业务要求](../management-model.md#与-ibm-ee-命令的关系)选择要支持的操作。下文的命令、参数和候选建议不自动成为项目验收项。
+
 - `library rescan` 刷新物理资源视图；`tape move` 改变机械位置；两者不等于把磁带文件导入命名空间。
 - EE 的 `tape assign` 具有检查/格式化并加入池的语义，不能复刻成单次数据库 pool 字段更新。已有文件默认拒绝，保留文件的入口是 `tape import`。
 - `tape unassign` 须确认没有仍依赖该卷的文件，不能用它代替会处理 GPFS 文件引用的 `export`。
@@ -19,29 +21,31 @@
 | tape unassign | AA17默认empty-check=tape的1039成功；保留UUID/Gen3/空index | 非空拒绝、disk/compare/safe及故障介质仍未实测 |
 | tape validate | AA0018L8 task1027 成功，index读取、namespace/文件SHA前后对照 | 错误介质、所有异常状态、全盘 payload 校验、自动修复 |
 
-真实环境是208 EL8 chroot 中 EE **1.3.4.0-53233**、LE2.4.6.0-10507，207/208 GPFS5.2.3-6，库 A serial **55L3A7802K19LL01**、drive serial **11EB4A80F1**；Holo 结果不计上述实测。[物理最终报告](../../../../tmp/tape-fdb-ee-management-20261103-4r8xnbqz/rea/physical/PHYSICAL-EE-REPORT.md)的实际位置为 `/work/tmp/tape-fdb-ee-management-20261103-4r8xnbqz/rea/physical/PHYSICAL-EE-REPORT.md`，以下以 `EVIDENCE` 指该目录。
+真实环境是208 EL8 chroot 中 EE **1.3.4.0-53233**、LE2.4.6.0-10507，207/208 GPFS5.2.3-6，库 A serial **55L3A7802K19LL01**、drive serial **11EB4A80F1**；Holo 结果不计上述实测。物理最终报告（实验环境路径 `../../../../tmp/tape-fdb-ee-management-20261103-4r8xnbqz/rea/physical/PHYSICAL-EE-REPORT.md`）的实际位置为 `/work/tmp/tape-fdb-ee-management-20261103-4r8xnbqz/rea/physical/PHYSICAL-EE-REPORT.md`，以下以 `EVIDENCE` 指该目录。
 
 ## 文档覆盖与版本差异
 
-完整核对了 [ee.md](../../ee.md)：它声明1.4.0，包含 [tape move](../../ee.md#eeadm-tape-move)、[validate](../../ee.md#eeadm-tape-validate)、[import](../../ee.md#eeadm-tape-import) 和 [export](../../ee.md#eeadm-tape-export) 完整章节。**没有独立的 library rescan、tape assign、tape unassign 章节**；rescan 只在 library show 的缓存提示中被引用。缺失部分以下用原生 help 和官方文档补足，不冒称 ee.md 已给出全部契约。
+`ee.md` 是 2026-10-22 整理的本地命令摘录，主要来源为 [IBM Storage Archive EE 1.4.0 命令行参考](https://www.ibm.com/docs/en/storage-archive-ee/1.4.0?topic=command-line-reference)。原摘录覆盖 [library show](https://www.ibm.com/docs/en/storage-archive-ee/1.4.0?topic=library-eeadm-show)、[tape move](https://www.ibm.com/docs/en/storage-archive-ee/1.4.0?topic=tape-eeadm-move)、[validate](https://www.ibm.com/docs/en/storage-archive-ee/1.4.0?topic=tape-eeadm-validate)、[import](https://www.ibm.com/docs/en/storage-archive-ee/1.4.0?topic=tape-eeadm-import) 和 [export](https://www.ibm.com/docs/en/storage-archive-ee/1.4.0?topic=tape-eeadm-export) 等命令。本地副本的 SHA-256 为 `8462523caab81d3f4f798322d1b1df40c75cfccf461a98a1aa195b0b3a16d041`。
 
-IBM1.4.0对应网页本轮读取失败；没有据此推断命令不存在。可读取的官方资料包括1.3.4/1.3.5/1.3.6，各段注明版本。当前 IBM1.3.4网页列出 rescan `--task`，但本次 **1.3.4.0原生 help 没有该选项**，应视为补丁/网页版本差异，不能替换已安装程序证据。官方1.3.6 rescan另列互斥任务：Cluster Restore/Save、Library Rescan、Tape Cleanup/Export/Reclaim/Reconcile/Replace/Set/Unassign；未据此声称当前1.3.4.0动态验证了同一清单。[IBM rescan1.3.4](https://www.ibm.com/docs/en/storage-archive-ee/1.3.4?topic=library-eeadm-rescan)、[IBM rescan1.3.6](https://www.ibm.com/docs/en/storage-archive-ee/1.3.6?topic=library-eeadm-rescan)；`EVIDENCE/native-library-help-208.json`。
+原摘录未单列 [library rescan](https://www.ibm.com/docs/en/storage-archive-ee/1.4.0?topic=library-eeadm-rescan)、[tape assign](https://www.ibm.com/docs/en/storage-archive-ee/1.4.0?topic=tape-eeadm-assign) 和 [tape unassign](https://www.ibm.com/docs/en/storage-archive-ee/1.4.0?topic=tape-eeadm-unassign)。本次整理补充了这三个官方入口。下文的 1.4.0 链接供对照，现场结论只适用于对应的安装版本和测试条件。
+
+2026-11-04 调查时未能读取 IBM 1.4.0 网页，当时可读取的官方资料包括 1.3.4、1.3.5 和 1.3.6，各段注明版本。当时 IBM 1.3.4 网页列出 rescan `--task`，但本次 **1.3.4.0原生 help 没有该选项**，应视为补丁/网页版本差异，不能替换已安装程序证据。官方1.3.6 rescan另列互斥任务：Cluster Restore/Save、Library Rescan、Tape Cleanup/Export/Reclaim/Reconcile/Replace/Set/Unassign；未据此声称当前1.3.4.0动态验证了同一清单。[IBM rescan1.3.4](https://www.ibm.com/docs/en/storage-archive-ee/1.3.4?topic=library-eeadm-rescan)、[IBM rescan1.3.6](https://www.ibm.com/docs/en/storage-archive-ee/1.3.6?topic=library-eeadm-rescan)；`EVIDENCE/native-library-help-208.json`。
 
 ## library rescan
 
 **参数与前提。** 本版语法为 `eeadm library rescan [<library>]`：给出名称只刷新该库；省略则全部已配置库；支持 `-h/--help`。官方网页的 `--task` 创建父 `library_rescan` 任务及每库子任务，详情通过 task show `-v` 查询；它不是已证实可用于当前1.3.4.0的 `--async` 别名。CLI同步 exit0 表示完成，非0表示失败。[IBM rescan1.3.4](https://www.ibm.com/docs/en/storage-archive-ee/1.3.4?topic=library-eeadm-rescan)；`EVIDENCE/native-library-help-208.json`。
 
-**状态与副作用。** 语义是向库查询物理资源并更新 EE inventory。物理实测 `rescan EE_REA_A` 成功：15 TUR、1 MODE SENSE、2 READ ELEMENT STATUS，均到 A changer；未装带读取 LTFS index，未建立 GPFS stubs。另16次 ioctl 只到被屏蔽的 `/dev/null` 返回 ENOTTY，不能计作 B 库 SCSI。历史文本汇总把16条日志也匹配进去产生50；准确机器账本是 `EVIDENCE/rescan-physical-normalized.json` 的 **18**。[实际命令与时间窗](../../../../tmp/tape-fdb-ee-management-20261103-4r8xnbqz/rea/physical/run-physical-rescan-208.json)。
+**状态与副作用。** 语义是向库查询物理资源并更新 EE inventory。物理实测 `rescan EE_REA_A` 成功：15 TUR、1 MODE SENSE、2 READ ELEMENT STATUS，均到 A changer；未装带读取 LTFS index，未建立 GPFS stubs。另16次 ioctl 只到被屏蔽的 `/dev/null` 返回 ENOTTY，不能计作 B 库 SCSI。历史文本汇总把16条日志也匹配进去产生50；准确机器账本是 `EVIDENCE/rescan-physical-normalized.json` 的 **18**。实际命令与时间窗（实验环境路径 `../../../../tmp/tape-fdb-ee-management-20261103-4r8xnbqz/rea/physical/run-physical-rescan-208.json`）。
 
-**缓存边界。** 本次成功 library list/show、tape list/show 前台及 MMM/MD/LE 全线程窗口物理 SG_IO=0，前后各15秒空闲对照；显式 rescan 才触发上述 changer CDB。不能仅凭前台无 SG 推断后台无 SG，也不能由此宣称所有版本/周期任务永不刷新硬件。`EVIDENCE/summarize-aa18-successful-queries-208.json`、`query-front-IPC-observations.json`、`rescan-physical-normalized.json`；[ee.md library show](../../ee.md#eeadm-library-show)。
+**缓存边界。** 本次成功 library list/show、tape list/show 前台及 MMM/MD/LE 全线程窗口物理 SG_IO=0，前后各15秒空闲对照；显式 rescan 才触发上述 changer CDB。不能仅凭前台无 SG 推断后台无 SG，也不能由此宣称所有版本/周期任务永不刷新硬件。`EVIDENCE/summarize-aa18-successful-queries-208.json`、`query-front-IPC-observations.json`、`rescan-physical-normalized.json`；[library show](https://www.ibm.com/docs/en/storage-archive-ee/1.4.0?topic=library-eeadm-show)。
 
 **最小实现建议。** 将 inventory 当作带时间戳的观测，list/show仅读 FDB。rescan通过该库当前执行节点排队、核对设备serial/当前owner，完整读取再发布新观测。查询失败保留上一份成功观测并标本次失败，不把“没读到”变成空库，不清除Pool/Tape归属或目录。多库父任务保留每库结果；部分成功不覆盖成全部成功。无需 nodegroup。
 
 ## tape move：位置改变，非文件导入
 
-**参数。** `eeadm tape move <tapes...> -L homeslot|ieslot [-p <pool>] [-l <library>] [--async]`。磁带已分配时给所属池；**未分配时必须省略 `-p`**。单库可省 `-l`；多库须明确库以避免同条码歧义。[ee.md move](../../ee.md#eeadm-tape-move)、[IBM move1.3.6](https://www.ibm.com/docs/en/storage-archive-ee/1.3.6?topic=tape-eeadm-move)。
+**参数。** `eeadm tape move <tapes...> -L homeslot|ieslot [-p <pool>] [-l <library>] [--async]`。磁带已分配时给所属池；**未分配时必须省略 `-p`**。单库可省 `-l`；多库须明确库以避免同条码歧义。[tape move](https://www.ibm.com/docs/en/storage-archive-ee/1.4.0?topic=tape-eeadm-move)、[IBM move1.3.6](https://www.ibm.com/docs/en/storage-archive-ee/1.3.6?topic=tape-eeadm-move)。
 
-**前提与变化。** homeslot 表示从驱动器或 I/E 回本卷归属存储槽，不是任意整数地址。去 ieslot 允许未分配卷、已分配且offline卷，或处于pool relocation流程中的卷。成功只改变真实位置与对应库存，不能凭目的为homeslot便自动加入池、导入索引或上线。`--async` 的0只表示任务受理；同步0须所有指定卷完成，部分失败也非0。[ee.md move](../../ee.md#eeadm-tape-move)。
+**前提与变化。** homeslot 表示从驱动器或 I/E 回本卷归属存储槽，不是任意整数地址。去 ieslot 允许未分配卷、已分配且offline卷，或处于pool relocation流程中的卷。成功只改变真实位置与对应库存，不能凭目的为homeslot便自动加入池、导入索引或上线。`--async` 的0只表示任务受理；同步0须所有指定卷完成，部分失败也非0。[tape move](https://www.ibm.com/docs/en/storage-archive-ee/1.4.0?topic=tape-eeadm-move)。
 
 **机械 I/E 与逻辑 import。** 物理介质进入 I/O站 → 库存发现/rescan → move homeslot，是入库链路；其后才选择 assign或import。物理出库是先完成offline或逻辑export等前提，再move ieslot，由人/库管理系统取走介质。export不会等价于“已经从机器人里拿走了磁带”。官方加减介质流程给出上述分步操作；该页面一处“有数据用assign”的泛述与命令参考及后续import段冲突，保留数据应以专用import契约及实际help为准。[IBM 加减介质1.3.4](https://www.ibm.com/docs/en/storage-archive-ee/1.3.4?topic=drives-adding-removing-cartridges)、[IBM assign1.3.5](https://www.ibm.com/docs/en/storage-archive-ee/1.3.5?topic=tape-eeadm-assign)。
 
@@ -65,7 +69,7 @@ IBM1.4.0对应网页本轮读取失败；没有据此推断命令不存在。可
 
 检查方式须区分：默认tape检查缓存的带内容；disk进行GPFS policy扫描确认没有对应stub；compare从带文件查找对应stub，本版help已称该逻辑逐步废弃。safe-unassign试图把剩余依赖该卷的stub恢复为resident，成功后才解除关系，并强制采用disk检查。官方网页提及旧empty-remove/safe-remove别名；本项目无需兼容旧别名。[IBM unassign1.3.4](https://www.ibm.com/docs/en/storage-archive-ee/1.3.4?topic=tape-eeadm-unassign)。
 
-**与export不同。** unassign要求不再有对应GPFS依赖，safe分支以先恢复resident为目标；export的目标则是离开系统并按规则清理指向该卷的GPFS文件/最后副本stub。不能把“FDB里删Tape.pool”当作这些条件已经满足；也不能因为unassign成功便假定磁带文件已擦除，旧文件可能仍留带上。重新使用可能仍需显式force-format。[IBM 入池/移出池指南1.3.5](https://www.ibm.com/docs/en/storage-archive-ee/1.3.5?topic=cdtsp-add-tapes-pools-format-tapes-remove-tapes-from-pools)、[ee.md export](../../ee.md#eeadm-tape-export)。
+**与export不同。** unassign要求不再有对应GPFS依赖，safe分支以先恢复resident为目标；export的目标则是离开系统并按规则清理指向该卷的GPFS文件/最后副本stub。不能把“FDB里删Tape.pool”当作这些条件已经满足；也不能因为unassign成功便假定磁带文件已擦除，旧文件可能仍留带上。重新使用可能仍需显式force-format。[IBM 入池/移出池指南1.3.5](https://www.ibm.com/docs/en/storage-archive-ee/1.3.5?topic=cdtsp-add-tapes-pools-format-tapes-remove-tapes-from-pools)、[tape export](https://www.ibm.com/docs/en/storage-archive-ee/1.4.0?topic=tape-eeadm-export)。
 
 **MAM/index与失败边界。** 命令契约不是格式化/擦除；AA17默认分支已真实成功，任务窗只有1TUR、无装卸/READ(6)/WRITE(6)/WRITE ATTRIBUTE，Gen3空index保留。仍不能据此保证compare/safe或故障路径完全不装带、不写MAM/index或部分recall失败无副作用。safe分支必须按每卷真实完成结果记录；未证明所有依赖已解除就保留池关系。不能从“没有GPFS”简化成“本项目必无引用”。
 
@@ -73,7 +77,7 @@ IBM1.4.0对应网页本轮读取失败；没有据此推断命令不存在。可
 
 ## tape validate：检查介质条件并更新状态
 
-**参数与前提。** `eeadm tape validate <tapes...> -p <pool> [-l <library>] [--async]`。典型require_validate，也允许appendable、append_fenced、full、data_full、recall_only、need_replace、require_replace、check_key_server、check_hba、check_tape_library。卷须属于池且online；这是装带状态检查，不是import或自动ltfsck。[ee.md validate](../../ee.md#eeadm-tape-validate)、[IBM validate1.3.6](https://www.ibm.com/docs/en/storage-archive-ee/1.3.6?topic=tape-eeadm-validate)、[IBM 检查介质1.3.5](https://www.ibm.com/docs/en/storage-archive-ee/1.3.5?topic=troubleshooting-checking-validating-reconciling-medium-in-library)；`EVIDENCE/native-index-entrypoint-help-208.json` 的对应原生help。
+**参数与前提。** `eeadm tape validate <tapes...> -p <pool> [-l <library>] [--async]`。典型require_validate，也允许appendable、append_fenced、full、data_full、recall_only、need_replace、require_replace、check_key_server、check_hba、check_tape_library。卷须属于池且online；这是装带状态检查，不是import或自动ltfsck。[tape validate](https://www.ibm.com/docs/en/storage-archive-ee/1.4.0?topic=tape-eeadm-validate)、[IBM validate1.3.6](https://www.ibm.com/docs/en/storage-archive-ee/1.3.6?topic=tape-eeadm-validate)、[IBM 检查介质1.3.5](https://www.ibm.com/docs/en/storage-archive-ee/1.3.5?topic=troubleshooting-checking-validating-reconciling-medium-in-library)；`EVIDENCE/native-index-entrypoint-help-208.json` 的对应原生help。
 
 **真实成功与实际读取。** AA18命令 `tape validate AA0018L8 -p REA_AA18 -l EE_REA_A` exit0，创建task1027；15:52:22UTC受理、15:53:57原生报告成功。完整窗口150条真实A SG、另8条屏蔽ENOTTY；10条READ(6)响应实际包含LTFS label和ltfsindex XML。观察到LOAD/UNLOAD、MOVE、MODE SELECT等状态操作，没有捕获WRITE(6)或WRITE ATTRIBUTE。用户namespace一直4文件，inode/SHA不变，9512B cache schema SHA保持 `8421f195c18f7ded1c454a4d9bcd3e053711f85a01637e7a4cabd1190c1da02e`。`EVIDENCE/run-aa18-reconcile-validate-208.json`、`summarize-entrypoint-SG-208.json`。
 
@@ -93,11 +97,11 @@ IBM1.4.0对应网页本轮读取失败；没有据此推断命令不存在。可
 | rescan | 更新“看到在哪里” | 不等于导入目录 | 本次仅changer观测 |
 | validate | 检查已有成员卷，更新有证据的状态 | 本次不创建新文件 | 装带、index读取；健康路径无捕获的数据/MAM写 |
 
-import/export的文档依据是[ee.md import](../../ee.md#eeadm-tape-import)与[export](../../ee.md#eeadm-tape-export)。物理依据：AA18 import1002、P1013、R1020及export1008/1015成功，最终三文件recall SHA一致；RC18 import1000失败前已写介质，正常退出写Gen134；不能把失败导入描述成“无副作用”。详 `EVIDENCE/PHYSICAL-EE-REPORT.md`、`native-import-task-details-208.json`、`verify-and-recall-aa18-final-R-208.json`。
+import/export的文档依据是[tape import](https://www.ibm.com/docs/en/storage-archive-ee/1.4.0?topic=tape-eeadm-import)与[tape export](https://www.ibm.com/docs/en/storage-archive-ee/1.4.0?topic=tape-eeadm-export)。物理依据：AA18 import1002、P1013、R1020及export1008/1015成功，最终三文件recall SHA一致；RC18 import1000失败前已写介质，正常退出写Gen134；不能把失败导入描述成“无副作用”。详 `EVIDENCE/PHYSICAL-EE-REPORT.md`、`native-import-task-details-208.json`、`verify-and-recall-aa18-final-R-208.json`。
 
 ## 统一任务与失败契约建议
 
-EE move/assign/unassign/validate的help约定：同步0＝所有指定介质成功；部分或全部失败＝非0。`--async`的0仅表示请求受理且任务建立。task list/show应观察运行中、逐卷结果与终态，不能仅依据前台退出码判断介质任务成功。rescan使用其独立契约，不把未验证的flag强套过去。[ee.md move](../../ee.md#eeadm-tape-move)、[validate](../../ee.md#eeadm-tape-validate)；`EVIDENCE/query-result-and-help-208.json`、`native-library-help-208.json`。
+EE move/assign/unassign/validate的help约定：同步0＝所有指定介质成功；部分或全部失败＝非0。`--async`的0仅表示请求受理且任务建立。task list/show应观察运行中、逐卷结果与终态，不能仅依据前台退出码判断介质任务成功。rescan使用其独立契约，不把未验证的flag强套过去。[tape move](https://www.ibm.com/docs/en/storage-archive-ee/1.4.0?topic=tape-eeadm-move)、[tape validate](https://www.ibm.com/docs/en/storage-archive-ee/1.4.0?topic=tape-eeadm-validate)；`EVIDENCE/query-result-and-help-208.json`、`native-library-help-208.json`。
 
 本项目CLI和HTTP建议共用同一请求/任务：显式Library、Pool（需要时）、Tape列表和动作参数；持久父任务→每卷结果，显示waiting/running/completed及succeeded/failed、当前phase、完成卷数、错误与最后确认的物理状态。受理、SCSI完成、校验完成、FDB发布是不同阶段。重连应查询原task，不以HTTP超时为由自动重发format/MOVE等有状态请求。跨磁带没有物理原子回滚，部分成功须逐卷保留；不因父任务失败抹去已发生的index/MAM/位置变化。
 
@@ -136,7 +140,7 @@ root书面交接后，仅A AA0017L8做原生EE1.3.4实验；空池create/list/sh
 
 AA17最终UUID **b5e8eccf-0ff5-4e6f-9c2a-0fcf7931afbf**、Gen3、0文件/2目录（root与空.LTFSEE_DATA），unassigned并回原slot1。目录/index占用不等于有用户payload，不能用used_space非零代替有效引用判断。AA18 Gen7样本、RC17/RC18及B保持保护。官方cluster stop0、全部EE/LE/FUSE/tracer退出，本轮SSH/mask恢复，A canonical PRkeys/holder空和FD空后已交root；root已进入新项目bootstrap，本报告不代表当前设备仍空闲。
 
-新增证据根 `EVIDENCE/aa17-lifecycle-20261104/`：[补测报告](../../../../tmp/tape-fdb-ee-management-20261103-4r8xnbqz/rea/physical/aa17-lifecycle-20261104/EE-AA17-REPORT.md)、`final-operation-CDB-ledger-208.json`、`offline-cdb-context.json`、`final-release-208.json`。完整raw包41,245,441B，SHA **dc01264e9bb9f446cc06f61edfc81738d9389aa4227aa46527bbee3210e97bff**，9,932成员远端逐SHA读回、本地整包SHA一致。EE成功仍不等于本项目13项CLI/HTTP完成，项目现场验收由root另记。
+新增证据根 `EVIDENCE/aa17-lifecycle-20261104/`：补测报告（实验环境路径 `../../../../tmp/tape-fdb-ee-management-20261103-4r8xnbqz/rea/physical/aa17-lifecycle-20261104/EE-AA17-REPORT.md`）、`final-operation-CDB-ledger-208.json`、`offline-cdb-context.json`、`final-release-208.json`。完整raw包41,245,441B，SHA **dc01264e9bb9f446cc06f61edfc81738d9389aa4227aa46527bbee3210e97bff**，9,932成员远端逐SHA读回、本地整包SHA一致。EE成功仍不等于本项目13项CLI/HTTP完成，项目现场验收由root另记。
 
 
 ## 2026-11-04 补充：EE 与 LTFS 增量索引边界
@@ -145,4 +149,4 @@ AA17最终UUID **b5e8eccf-0ff5-4e6f-9c2a-0fcf7931afbf**、Gen3、0文件/2目录
 
 SNIA LTFS2.5 §9.2.13 规定增量保存前一索引之后的变化，正常卸载应有 Full；旧实现沿 Full 回指跳过增量，不保证从异常增量末尾恢复。项目→EE 的流程必须在独占移交前正常完成 Full 检查点、卸载并核验设备释放；项目崩溃留下增量末尾时先由项目恢复。EE→项目则导入 EE 的 Full，必要时检验其同代重写副本的逻辑等价，不能仅按 schema、锁字段有无或 Base64/文本表示判断冲突。
 
-来源：[IBM2.4.6格式说明](https://www.ibm.com/docs/en/SSAMTG_2.4.6/pdf/storage-archive-sde-2.4.6-documentation.pdf)、[SNIA LTFS2.5 §9.2.13](https://www.snia.org/sites/default/files/2025-03/SNIA-LTFS-Format-v2.5-Technical-Position.pdf)。现场正文验证及限制见[本轮实带报告](../../.scratch/ltfs-ha/reports/fuse-s3-ee-physical-20261104.md)。
+来源：[IBM2.4.6格式说明](https://www.ibm.com/docs/en/SSAMTG_2.4.6/pdf/storage-archive-sde-2.4.6-documentation.pdf)、[SNIA LTFS2.5 §9.2.13](https://www.snia.org/sites/default/files/2025-03/SNIA-LTFS-Format-v2.5-Technical-Position.pdf)。现场正文验证及限制见[本轮实带报告（存档索引）](physical-evidence-index.md#fuse-s3-ee-physical-20261104)。

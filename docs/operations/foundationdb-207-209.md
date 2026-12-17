@@ -1,6 +1,8 @@
 # 207–209 FoundationDB 元数据集群（2026-10-23）
 
-此集群是 `tape-rs` 的独立 FDB 7.3.78 部署；它尚未成为生产 `ltfsd` 的元数据权威。生产 `ltfsd` 仍从 Raft/SQLite 读写池、磁带、文件与任务，禁止把 FDB 的健康状态当作切换完成。
+> 本页仅记录 2026-10-23 的部署。现行服务要求见 [FDB 运行模式](../foundationdb.md#运行模式)。地址、配置和实际切换状态须另行核实。
+
+该集群是 `tape-rs` 的独立 FDB 7.3.78 部署。当时生产 `ltfsd` 仍从 Raft/SQLite 读写池、磁带、文件与任务，禁止把 FDB 的健康状态当作切换完成。
 
 - 三台主机：`10.131.7.207`、`.208`、`.209`；各一台 `fdbserver`，端口 `45151`，三协调者，`double` 冗余与 `ssd-2` 存储/日志引擎。服务名 `tape-rs-fdb@<本机IP>.service`，已经设为开机启动。
 - 数据 `/var/lib/tape-rs-fdb/data`，日志 `/var/log/tape-rs-fdb`，集群连接文件 `/etc/tape-rs-fdb/fdb.cluster`；进程用户 `tape-fdb`。不要把连接文件写入仓库或日志。管理机的同一连接文件在 `/work/tmp/tape-rs-fdb-prod-20261023/fdb.cluster`，权限 `0600`。

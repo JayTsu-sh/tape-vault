@@ -4,7 +4,7 @@
 
 本页由 `tools/generate-cli-reference.py` 从实际构建产物递归采集 `--help` 生成，不表示所有服务模式均支持所有命令，也不表示列出的操作均已完成硬件验收。可选命令随构建特性变化，下面的帮助为本次构建内容。
 
-构建产物 SHA256：`9a0bc1304edb6dfa87ca88675aafba4455403259dc838cebfb1e87d7e75aaabd`。共 39 个帮助入口。
+构建产物 SHA256：`6a5dd8b111cd4b391addc06387e96bfef2d1c61a7bca45bbff3724e3b8774881`。共 39 个帮助入口。
 
 ## 目录
 

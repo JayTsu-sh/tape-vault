@@ -16,18 +16,12 @@ ltfsctl -e HOST:7431 --library SERIAL task show --request /secure/assign.json
 
 成功事务同时登记磁带归属、卷放置及反向索引，发布实际捕获并验证的空卷索引基线，保存不可变任务终态、产生通知并释放原队列/库互锁。新的卷 UUID 在格式化前跨库互斥保留，成功后保留该身份，避免复用历史卷身份。当前分配成功返回 `index_imported=true`，卷已具备 ready/scan/source 基线，可直接进入 FDB S3/FUSE 读写链路，无需再执行 import；基线来自真实空卷，不凭成功的 FORMAT 应答伪造。queued 可取消，running 拒绝取消；非强制检查拒绝后可能已装入驱动器，结果明确标记 loaded_not_formatted。
 
-当前原生分配后的直接 S3/FUSE 读写及空卷解除分配、同 UUID 重新导入，已在真实 B 库验证。下面的旧版本验证记录只说明当时的行为和证据，不是当前接口或成功契约。
-
-已在真实 B 库以显式 force 格式化并分配8A0042L8，验证原请求在 FDB 故障后恢复、完成后计划切换 owner 及已分配带归槽；未导入文件索引。01ee927 的非强制实物补测因大索引整树挂载触及 4GiB cgroup 内存上限而失败。128e2c3 已在原4GiB限制下恢复同一AA43请求，发现内容后结束为 loaded_not_formatted，并完成三节点原回执重放及归槽；三个新进程峰值RSS约33–36MiB。旧失败及暂停证据保留，当前服务已恢复。纯软件检查与真实硬件结果分别记录，不能将 Sim 故障注入当实物故障。真实 B 使用范围、A及备用路径禁用要求见最新本地交接记录。
-
-本片软件反例已复现并修复 MOVE 前 FDB 核验遗漏、数据分区标签未核对和永久诊断未上达控制器。私有 FDB + Sim 覆盖完整格式化回执丢失、部分初始化、P1 UUID 错误/截断、旧 FORMAT 仍在后台执行时同 initiator 新 epoch 接管，保持原 UUID/gate 且不重复 FORMAT；FDB TCP 黑洞在 Moving stage 已确认后及 FORMAT 前阻止新设备命令。这些不是物理设备故障注入结果。
-
 非强制检查中，已完成读取后确认的标签/XML/恢复限制会结束为 failed.loaded_not_formatted；保留原错误，释放本操作的库互锁和未使用新卷 UUID。FDB、许可、PR 或传输结果未知则保留 running/原检查点；传输错误即使被索引恢复的回退路径捕获，也不会被误当作“确认坏卷”，同次探测停止后续命令。
 
 非强制检查不再构造完整写入挂载及其目录树副本。当前 Full 构造发现首个文件或非根目录即可拒绝；这不宣称整份索引有效。空卷须完整核对当前 DP 构造边界和身份、同代 DP/IP、未锁定及两分区标签；空 delta 需先在私有临时 SQLite 中重放为最终对象集合，再判断为空。临时 SQLite 是可丢弃证明数据，不保存权威任务状态。
 
 此操作限制每构造16MiB、增量前驱最多8份，XML解析已有512层深度限制；单事件/属性也受构造字节上限约束。临时盘沿用本库 spool 和原有物理预留限额。内存/深度/链预算、本地容量、磁盘IO不足会保留 running、原请求与库互锁，不作为坏介质清理；原传输或失权证明仍优先。当前 Full 已发现内容时可提前拒绝，无需读完巨型历史索引。真实大索引修复已在原4GiB限制内验证，未提高上限。
 
-默认测试复现回收完成事件已发出、Raft 尚未应用时重复 FORMAT 的窗口；执行器保留 completed 工作状态，等共享状态离开 reformatting 才释放。2026-11-06 在真实 B 库 AA0000L8 上，直接运行生产 finish_reclaim/drive_reclaim：一次 FORMAT 取得 GOOD，留置原完成回执后连续推进50次，零新增CDB、FORMAT仍为一次；应用原 TapeReclaimed 后释放 completed，磁带归home1002、预留释放。此次使用独立 operator/SQLite 已reformatting阶段夹具，不验证此前文件迁移、真实Raft共识或多机HA；不能把它扩展成整条回收命令全部通过。硬件测试保持 ignore，须提供 TAPE_RS_RECLAIM_ACCEPT_ROOT 下显式 confirm_format/allow_data_loss 计划及原设备owner撤权证明。源码b9a66cb，测试ELF SHA256 0bc0a63c252670810539e3dc47f4f332d96f65becd3266f47e8a9bfedb082607，原始证据 /work/tmp/tape-legacy-reclaim-evidence-20261106。
+## 历史验收
 
-两既有通知消费者在完整原始事件及批次落盘后，从ACK194推进到210；旧40个终态及历史事件字节保留。最后B主路径三节点就绪、PR与FDB owner一致，AA42仍assigned且未导入、位于home1007，AA43未分配且位于home1003。2026-11-06 正式128/main2b70的实际CLI/HTTP另完成AA47非强制空LTFS分配正例：force=false/confirm=true，任务e7141fd1-0290-4cc2-92fa-7c0325d5bf3f，卷cadebf8a-71fb-4df1-ab96-391440073b44，归lto8后以原homeslot任务归1005，仍index_imported=false。当前共有69个终态管理任务，原67条字节及AA42归属不变；两原消费者ACK仍210，新增事件保留未盲ACK。随后独立回收实验仅清空未分配AA0000L8并归1002，AA47/42归属保持。证据 /work/tmp/tape-format-safety-evidence-20261106/main-empty-positive/COMPLETE.json。其余场景和边界见[实物验收矩阵](physical-acceptance-20261106.md)。
+分配后直接读写与早期未导入索引的测试属于不同版本。[B 库分配与回收记录](research/assign-reclaim-20261106.md)保留原测试条件、提交、故障与库存快照。现行回收流程见[原生回收](native-reclaim.md)。
