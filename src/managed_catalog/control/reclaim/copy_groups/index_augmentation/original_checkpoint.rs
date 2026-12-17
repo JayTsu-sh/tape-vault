@@ -181,7 +181,7 @@ impl OriginalCheckpointContext {
             .collect::<Vec<_>>();
         active_batch::require_original_checkpoint_header_at(
             tr,
-            self.library_serial(),
+            parent,
             self.owner(),
             self.issuer,
             self.batch_id(),

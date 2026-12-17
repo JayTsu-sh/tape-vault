@@ -904,6 +904,13 @@ fn original_attempt_probe_io<'a>(
         return Err(lost("原attempt设备没有可信session epoch，禁止探测"));
     }
     let (_, key, _) = device_authority(owner, drive);
+    let expected = (
+        key.round(),
+        Arc::as_ptr(&owner.leases[drive].permission) as usize,
+    );
+    if owner.devices[drive].dev.execution_guard() != Some(expected) {
+        return Err(lost("原探测的驱动器许可与当前租约不符"));
+    }
     let guard = device_guard(owner, control, scope.parent(), drive, move || {
         futures_executor::block_on(async {
             match observation {
