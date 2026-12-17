@@ -553,7 +553,7 @@ async fn known_candidate_at(
         let index = active_volume::decode_index(group.header.destination.volume, &observed.index)?;
         active_batch::require_original_checkpoint_header_at(
             tr,
-            parent.serial(),
+            parent,
             owner,
             issuer,
             group.batch_id(),
@@ -566,7 +566,7 @@ async fn known_candidate_at(
     }
     active_batch::original_checkpoint_candidate_header_at(
         tr,
-        parent.serial(),
+        parent,
         owner,
         issuer,
         group.batch_id(),
