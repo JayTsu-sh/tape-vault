@@ -1391,8 +1391,7 @@ impl ManagedCatalog {
                             if matches!(step, InitialPrMutation::Preempt { .. }) {
                                 for old in &attempts {
                                     let key = old.claim.reservation().0;
-                                    if old.initiator.is_some()
-                                        && observed.keys.contains(&key)
+                                    if observed.keys.contains(&key)
                                         && !evidence
                                             .is_some_and(|proof| proof.confirms(key, old.initiator))
                                     {

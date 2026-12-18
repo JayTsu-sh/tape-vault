@@ -250,15 +250,23 @@ pub(super) async fn require_device_onboard_advance_at(
     let Some(record) = pending_onboard_at(tr, serial).await? else {
         return Ok(());
     };
-    if !may_advance_onboard_at(tr, &record).await? {
-        return Err(CatalogError::OnboardPaused);
-    }
-    let retry: Option<OnboardRetry> =
-        read_onboard_proof(tr, &onboard_retry_key(serial, Some(device))).await?;
-    if retry.is_some_and(|retry| retry.not_before_millis > now_millis()) {
+    if !may_advance_onboard_device_at(tr, &record, device).await? {
         return Err(CatalogError::OnboardPaused);
     }
     Ok(())
+}
+
+async fn may_advance_onboard_device_at(
+    tr: &Transaction,
+    record: &LibraryOnboardRecord,
+    device: &str,
+) -> Result<bool> {
+    if !may_advance_onboard_at(tr, record).await? {
+        return Ok(false);
+    }
+    let retry: Option<OnboardRetry> =
+        read_onboard_proof(tr, &onboard_retry_key(&record.changer_serial, Some(device))).await?;
+    Ok(retry.is_none_or(|retry| retry.not_before_millis <= now_millis()))
 }
 
 async fn defer_onboard_retry_at(
@@ -1402,7 +1410,7 @@ impl ManagedCatalog {
                         let Some(record) = pending_onboard_at(&tr, serial).await? else {
                             return Ok(OnboardCheckStart::AlreadyOnline);
                         };
-                        if !may_advance_onboard_at(&tr, &record).await? {
+                        if !may_advance_onboard_device_at(&tr, &record, serial).await? {
                             return Ok(OnboardCheckStart::WaitingToResume);
                         }
                         if tr

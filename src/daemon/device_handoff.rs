@@ -178,15 +178,15 @@ impl FenceTransport<'_> {
             _ => return Err(TapeError::NotReady("首次隔离的原预留状态已变化".into())),
         };
         let evidence = if matches!(mutation, InitialPrMutation::Preempt { .. }) {
-            let proof = reservation::read_fc_registration_evidence(self.io).ok();
+            let proof = reservation::read_fc_registration_evidence(self.io)?;
             let mut compared = before.clone();
             compared.keys.sort_unstable();
-            if proof.as_ref().is_some_and(|proof| proof.status != compared) {
+            if proof.status != compared {
                 return Err(TapeError::NotReady(
                     "首次隔离的原注册表在发令前已变化".into(),
                 ));
             }
-            proof
+            Some(proof)
         } else {
             None
         };
@@ -1705,6 +1705,19 @@ async fn initial_pr_mutations_without_ack_require_affirmative_readback_before_su
                 reservation::read_handoff_status(&examiner).unwrap().keys,
                 [successor.reservation().0]
             );
+            assert!(
+                catalog
+                    .mark_device_onboard_blocked(
+                        &control.serial,
+                        route,
+                        &drive,
+                        successor,
+                        "failure from the current claim",
+                    )
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
         }
     }
 }
@@ -1768,4 +1781,72 @@ async fn colliding_registration_on_another_initiator_does_not_settle_original_di
         CatalogError::OnboardFenceUnconfirmed
     ));
     assert_eq!(reservation::read_handoff_status(&examiner).unwrap(), before);
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
+async fn initial_preempt_preserves_a_registration_without_a_verified_initiator() {
+    use crate::managed_catalog::ManagedCatalog;
+    use crate::scsi::onboarding_test_fixture::SimLibrary;
+    use std::sync::Arc;
+
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+    let namespace = uuid::Uuid::new_v4();
+    let serial = format!("UNKNOWN-INITIATOR-{namespace}");
+    let drive = format!("DRV-{namespace}");
+    let route = catalog
+        .onboard_test_library_with_drives(&serial, namespace, &[&drive])
+        .await
+        .unwrap();
+    let control = DeviceCatalog {
+        catalog: catalog.clone(),
+        serial,
+        route,
+        storage: Default::default(),
+    };
+    let library = SimLibrary::new(1, 1, 1);
+    let previous = DeviceClaim { node: 1, round: 10 };
+    let successor = DeviceClaim { node: 2, round: 20 };
+    let foreign = library.drive_as(0, 99);
+    let device = library.drive_as(0, 2);
+    let empty = reservation::read_handoff_status(&foreign).unwrap();
+    catalog
+        .begin_drive_read_fence(&control.serial, route, &drive, previous, &empty)
+        .await
+        .unwrap();
+    let issue = uuid::Uuid::new_v4();
+    catalog
+        .update_initial_registration(
+            &control.serial,
+            route,
+            &drive,
+            previous,
+            issue,
+            InitialRegistrationUpdate::Issue,
+        )
+        .await
+        .unwrap();
+    catalog
+        .update_initial_registration(
+            &control.serial,
+            route,
+            &drive,
+            previous,
+            issue,
+            InitialRegistrationUpdate::Confirm,
+        )
+        .await
+        .unwrap();
+    reservation::fence(&foreign, previous.reservation()).unwrap();
+    let observed = reservation::read_handoff_status(&device).unwrap();
+    let plan = catalog
+        .begin_drive_read_fence(&control.serial, route, &drive, successor, &observed)
+        .await
+        .unwrap();
+    assert!(fence_after_intent(&control, &drive, &device, successor, plan, &observed).is_err());
+    let after = reservation::read_handoff_status(&foreign).unwrap();
+    assert_eq!(after.holder, observed.holder);
+    assert!(after.keys.contains(&previous.reservation().0));
 }
