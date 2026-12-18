@@ -42,11 +42,11 @@
 - v7 冷轮 e7f0350c-c9d4-4755-a14d-0fb6ed7ec6c2 双冷 8×1 MiB 成功，服务端 281.268s，较 v6 312.300s 少 31.032s/9.94%。目标 48→56，原文件身份保留，8 新文件独立实带读回通过。源空卷 UUID 7f38c3cf-892f-4eed-b312-afe004e52446，目标 UUID 保持。本地旧 FDB SDK 路径失效时用原摘要副本恢复控制端观察。360.086s 是首次重新读取终态，服务端时间用于比较。
 - 已装载轮原任务 8641dda1-79f0-4eee-90da-483194a76422，停止前最后可读状态 running/reserved，children=0。目标 /dev/sg6 在历史实读的 slow LOCATE/READ 共 1079.206s，P1 block68 LOCATE 418.713s GOOD，同块冷轮约 15ms。所有已见 host 字段为 0。已装载轮未到目标预挂载、写入或源初始化，原任务及检查点保留。本轮管理取消回执未定，无已装载终态耗时。
 - 用户要求停止后，原本地控制观察停止，208→209→207 的三个隔离单元正常停机。三台终态 inactive/dead、MainPID/ControlPID=0、指定设备 busy=0 且提交完成数相等。专属 SSH masters 已关闭并移除目录。FDB、磁带内容和原业务 unit 保留。后续只有获准时恢复原任务，先核对原状态，避免重提交或盲改权限。
-- 证据 [实带报告](/root/jay/cicd_local/reclaim-v7-physical-7QBURWQq/RESULT.md) · [完整目标命令时间戳](/root/jay/cicd_local/reclaim-v7-physical-7QBURWQq/WARM-DEVICE-REPLAY.json)。本轮修改只含本地基准工具和交接记录，生产源码沿用冻结 v7。
+- 证据 实带报告（实验环境路径 `/root/jay/cicd_local/reclaim-v7-physical-7QBURWQq/RESULT.md`） · 完整目标命令时间戳（实验环境路径 `/root/jay/cicd_local/reclaim-v7-physical-7QBURWQq/WARM-DEVICE-REPLAY.json`）。本轮修改只含本地基准工具和交接记录，生产源码沿用冻结 v7。
 
 # 接续更新（2026-11-19，reclaim v7 软件验证通过，真实带库待复测）
 
-- main 4e8cc0c 与原 WIP 保留。实现与独立分析分别由不同子 agent 完成。冻结十九文件增量清单 SHA-256 `26359e77e300b2b166b5ce025405587c3760962071e8818a139838e43492b244`，软件源码 `/root/jay/cicd_local/reclaim-v7-software-mFk4yR/verified-source`，入口 [软件报告](/root/jay/cicd_local/reclaim-v7-software-mFk4yR/REPORT.md)。
+- main 4e8cc0c 与原 WIP 保留。实现与独立分析分别由不同子 agent 完成。冻结十九文件增量清单 SHA-256 `26359e77e300b2b166b5ce025405587c3760962071e8818a139838e43492b244`，软件源码 `/root/jay/cicd_local/reclaim-v7-software-mFk4yR/verified-source`，入口 软件报告（实验环境路径 `/root/jay/cicd_local/reclaim-v7-software-mFk4yR/REPORT.md`）。
 - FDB 原终态 Rf 与留存组证据重算同一 v4 CloseSeal 根覆盖，未终态继续要求 Rm/Re/Rq。旧版新回归命中清理期间已完成批次失败，候选覆盖分页/完整清理、回执损坏拒绝和下一 owner 仅观察及读回，保留原任务和批次。
 - 目标 fresh S4 后和源组尾 B 先核验 DP，再在一次 IP 停留中实读 P0 标签并核对，所有原物理核验和归档发布门槛保留。源空卷在一次实读中构造原终态证明，每分区仍核验实际 EOD 和位置。确定性 quick reset 以可信实时位置省两条同分区 LOCATE。
 - 同一 reclaim 调用中把目标只读预挂载移入与源正文读取并行的阶段，正式写前核对原 FDB scope、PR、会话代次/token 和实际 P1 追加点。额外挂载每份索引受现有并行预算和 16 MiB 上限约束，已确认容量不足时复用原串行挂载路径。正常 WRITE 改变 token 时仍确认原回执，错误追加点零写入。新增成员结清、关闭、覆盖/历史和权限开销计时。
