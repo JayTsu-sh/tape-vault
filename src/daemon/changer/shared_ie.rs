@@ -75,24 +75,8 @@ pub(super) async fn claim_station_command(
 
 #[test]
 fn cleanup_rechecks_after_door_closes_but_preserves_acquired_token() {
-    use crate::scsi::transport::ScsiTransport;
-    let sim = crate::scsi::sim::SimLibrary::new(1, 2, 1);
-    let dev = sim.changer_as(1);
-    let mut robot = MediumChanger::new(&dev);
-    robot.load_address_map().unwrap();
-    let address = robot
-        .read_all_status()
-        .unwrap()
-        .into_iter()
-        .find(|row| row.element_type == ElementType::ImportExport)
-        .unwrap()
-        .address;
-    let operation = Uuid::new_v4();
-    let read = || dev.ie_lock_state(address, operation);
-    sim.set_ie_station_open(true).unwrap();
-    let previous = read().unwrap();
-    assert_eq!(previous, IeLockState::Unavailable);
-    sim.set_ie_station_open(false).unwrap();
+    let previous = IeLockState::Unavailable;
+    let read = || Ok(IeLockState::Available);
     assert_eq!(
         cleanup_lock(previous, read).unwrap(),
         IeLockState::Available
@@ -731,13 +715,8 @@ impl Worker {
 
 #[test]
 fn wait_reason_tracks_export_slot_evidence() {
-    let sim = crate::scsi::sim::SimLibrary::new(1, 2, 1);
-    let dev = sim.changer_as(1);
-    let mut robot = MediumChanger::new(&dev);
-    robot.load_address_map().unwrap();
-    let mut row = robot
-        .read_all_status()
-        .unwrap()
+    let (_, rows) = crate::daemon::executor::management::changer_snapshot::test_inventory();
+    let mut row = rows
         .into_iter()
         .find(|row| row.element_type == ElementType::ImportExport)
         .unwrap();
@@ -954,41 +933,4 @@ pub(in crate::daemon) async fn issue_shared_export(
         return Err(error);
     }
     Ok(())
-}
-
-#[cfg(test)]
-pub(in crate::daemon) async fn recover_export_fixture(
-    control: &DeviceCatalog,
-    claim: DeviceClaim,
-    drives: &[String],
-    sim: &crate::scsi::sim::SimLibrary,
-    gate: &ExportDispatch,
-    proof: Option<StoppedMove<Uuid>>,
-) {
-    let permit = Arc::new(Permission::default());
-    assert!(permit.renew(
-        claim.round,
-        Phase::Serving,
-        Instant::now() + Duration::from_secs(30)
-    ));
-    let dev = GuardedTransport::new(
-        Box::new(sim.changer_as(u32::from(claim.node))),
-        permit.clone(),
-        claim.round,
-    );
-    let mut active = Active::new(claim, None, dev);
-    active.stopped_export_move = proof;
-    let worker = Worker {
-        control: control.clone(),
-        drives: drives.to_vec(),
-        node: claim.node,
-        events: mpsc::channel().0,
-        writable: true,
-        shared_ie: None,
-    };
-    worker
-        .step_shared_export(&mut active, &permit, gate)
-        .await
-        .unwrap();
-    assert!(active.stopped_export_move.is_none());
 }

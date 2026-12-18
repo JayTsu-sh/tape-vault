@@ -4,7 +4,7 @@
 
 本页由 `tools/generate-cli-reference.py` 从实际构建产物递归采集 `--help` 生成，不表示所有服务模式均支持所有命令，也不表示列出的操作均已完成硬件验收。可选命令随构建特性变化，下面的帮助为本次构建内容。
 
-构建产物 SHA256：`0f868194030e96c968bea3da17ebb10bc0d8817c75dc1af8776e4607e2602029`。共 101 个帮助入口。
+构建产物 SHA256：`2092ec618fe1652a17003d1d791751e369231870c15479c8f1882c45b0d3888e`。共 102 个帮助入口。
 
 ## 目录
 
@@ -51,6 +51,7 @@
 - [ltfsctl list](#ltfsctl-list)
 - [ltfsctl cluster](#ltfsctl-cluster)
 - [ltfsctl library](#ltfsctl-library)
+- [ltfsctl library shared-ie](#ltfsctl-library-shared-ie)
 - [ltfsctl library native-barrier](#ltfsctl-library-native-barrier)
 - [ltfsctl library list](#ltfsctl-library-list)
 - [ltfsctl library show](#ltfsctl-library-show)
@@ -138,7 +139,7 @@ Options:
   -e, --endpoint <ENDPOINTS>                   节点的客户端接口地址，重复给出
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -163,7 +164,7 @@ Commands:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -180,7 +181,7 @@ Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --data <DATA>                            事件data对象的JSON，最大8KiB
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -200,7 +201,7 @@ Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --event-type <EVENT_TYPES>
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -214,7 +215,7 @@ Usage: ltfsctl notify list [OPTIONS]
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -231,7 +232,7 @@ Arguments:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -249,7 +250,7 @@ Options:
       --generation <GENERATION>
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -269,7 +270,7 @@ Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --all-event-types                        扩大到全部事件类型
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -289,7 +290,7 @@ Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --through <THROUGH>
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -308,7 +309,7 @@ Options:
       --abandon-unacknowledged
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -338,7 +339,7 @@ Options:
       --logical-library <LOGICAL_LIBRARY>      原生文件读取和上传使用的逻辑带库 UUID
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -359,7 +360,7 @@ Commands:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -380,7 +381,7 @@ Options:
   -l, --library <LIBRARY>                                  带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --no-replace                                         明确要求目标不存在
   -p, --pool <POOL>                                        目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>              共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>              外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
       --namespace <NAMESPACE>                              预期的 Active namespace，防止切换后误改另一目录
       --request <REQUEST>                                  原请求的保存位置；目标必须不存在，文件系统变更使用目录
   -h, --help                                               Print help
@@ -399,7 +400,7 @@ Arguments:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -416,7 +417,7 @@ Arguments:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -433,7 +434,7 @@ Arguments:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -455,7 +456,7 @@ Commands:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -472,7 +473,7 @@ Arguments:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -492,7 +493,7 @@ Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --namespace <NAMESPACE>                  预期的 Active namespace，防止切换后误改另一目录
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
       --request <REQUEST>                      原请求的保存位置；目标必须不存在，文件系统变更使用目录
   -h, --help                                   Print help
 ```
@@ -510,7 +511,7 @@ Arguments:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -527,7 +528,7 @@ Arguments:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -544,7 +545,7 @@ Arguments:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -565,7 +566,7 @@ Commands:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -582,7 +583,7 @@ Arguments:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -599,7 +600,7 @@ Arguments:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -616,7 +617,7 @@ Arguments:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -630,7 +631,7 @@ Options:
       --after <AFTER>
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -649,7 +650,7 @@ Commands:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -664,7 +665,7 @@ Arguments:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -684,7 +685,7 @@ Options:
       --namespace <NAMESPACE>                  预期的 Active namespace，防止切换后误改另一目录
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --request <REQUEST>                      原请求的保存位置；目标必须不存在，文件系统变更使用目录
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -700,7 +701,7 @@ Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --namespace <NAMESPACE>                  稳定初始化身份；重复执行必须使用同一 UUID
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -717,7 +718,7 @@ Arguments:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -735,7 +736,7 @@ Options:
       --max-keys <MAX_KEYS>                      [default: 1000]
   -p, --pool <POOL>                              目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --continuation-token <CONTINUATION_TOKEN>
-      --management-domain <MANAGEMENT_DOMAIN>    共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>    外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
       --start-after <START_AFTER>
   -h, --help                                     Print help
 ```
@@ -755,7 +756,7 @@ Options:
       --after <AFTER>
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -773,7 +774,7 @@ Arguments:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -794,7 +795,7 @@ Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --barcode <BARCODE>                      可选诊断约束；省略时由服务端从所选池自动选带
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -811,7 +812,7 @@ Arguments:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -829,7 +830,7 @@ Options:
       --details                                查询原提交的完整属性与物理身份，无需当前路径或 owner
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -847,7 +848,7 @@ Arguments:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -864,7 +865,7 @@ Arguments:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -879,7 +880,7 @@ Options:
       --dir <DIR>
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -893,7 +894,7 @@ Usage: ltfsctl --endpoint <ENDPOINTS> cluster [OPTIONS]
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -905,10 +906,11 @@ Options:
 Usage: ltfsctl --endpoint <ENDPOINTS> library [OPTIONS] <COMMAND>
 
 Commands:
+  shared-ie       只读查询物理库共享布局、预约和当前库存凭证，需要 -l 序列号
   native-barrier  从单一物理节点读取已冻结空目录屏障，不写FDB或磁带
   list            列出集群内所有带库
   show            查询一台带库；单库可省略，多库须指定此参数或 --library
-  rescan          显式刷新当前库的设备库存
+  rescan          刷新指定库的设备库存。新扫描省略 --library 时逐库扫描全部配置库
   release         将整座带库交给外部应用，保留驱动器内的磁带
   acquire         外部应用停止使用后，引用交还回执重新取得整座带库
   handoff-status  按原操作 ID 查询带库交还或加载状态
@@ -917,7 +919,21 @@ Commands:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
+  -h, --help                                   Print help
+```
+
+## ltfsctl library shared-ie
+
+```text
+只读查询物理库共享布局、预约和当前库存凭证，需要 -l 序列号
+
+Usage: ltfsctl library shared-ie [OPTIONS]
+
+Options:
+  -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
+  -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -932,7 +948,7 @@ Options:
       --challenge <CHALLENGE>
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -949,7 +965,7 @@ Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --no-header
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -969,14 +985,14 @@ Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --jsonpp
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
 ## ltfsctl library rescan
 
 ```text
-显式刷新当前库的设备库存
+刷新指定库的设备库存。新扫描省略 --library 时逐库扫描全部配置库
 
 Usage: ltfsctl library rescan [OPTIONS]
 
@@ -984,7 +1000,7 @@ Options:
       --request <REQUEST>                      原请求文件；多库新扫描时为各库请求的目录
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1000,7 +1016,7 @@ Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --operation <OPERATION>
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1017,7 +1033,7 @@ Options:
       --operation <OPERATION>
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --release <RELEASE>
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1033,7 +1049,7 @@ Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --operation <OPERATION>
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1052,7 +1068,7 @@ Commands:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1064,7 +1080,7 @@ Usage: ltfsctl drive list [OPTIONS]
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1079,7 +1095,7 @@ Arguments:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1098,7 +1114,7 @@ Commands:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1110,7 +1126,7 @@ Usage: ltfsctl node list [OPTIONS]
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1125,7 +1141,7 @@ Arguments:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1145,7 +1161,7 @@ Commands:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1157,7 +1173,7 @@ Usage: ltfsctl task list [OPTIONS]
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1173,7 +1189,7 @@ Options:
       --item <ITEM>                            批次内的原项目 UUID
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1189,7 +1205,7 @@ Options:
       --item <ITEM>                            批次内的原项目 UUID
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1208,7 +1224,7 @@ Options:
       --body <BODY>                            JSON 请求体；省略时发送空对象
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1233,7 +1249,7 @@ Options:
       --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1260,7 +1276,7 @@ Options:
       --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1276,7 +1292,7 @@ Options:
       --request <REQUEST>
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1294,7 +1310,7 @@ Options:
       --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1314,7 +1330,7 @@ Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --limit <LIMIT>                          [default: 100]
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1335,7 +1351,7 @@ Options:
       --revision <REVISION>
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --volume <VOLUME>
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1355,7 +1371,7 @@ Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --source <SOURCE>
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1374,7 +1390,7 @@ Options:
       --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1393,7 +1409,7 @@ Options:
       --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1412,7 +1428,7 @@ Options:
       --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1433,7 +1449,7 @@ Options:
       --member <MEMBER>
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1455,7 +1471,7 @@ Options:
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --tape <TAPES>                           指定磁带条码，可重复指定
       --confirm-format                         允许初始化经验证的空白磁带
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
       --request <REQUEST>                      首次调用前保存请求身份；重试须用相同文件和参数
   -h, --help                                   Print help
 ```
@@ -1475,7 +1491,7 @@ Options:
       --namespace <NAMESPACE>
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1491,7 +1507,7 @@ Options:
       --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1507,7 +1523,7 @@ Options:
       --logical-library <LOGICAL_LIBRARY>      目标逻辑带库的 UUID
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1528,7 +1544,7 @@ Options:
       --request <REQUEST>
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1547,7 +1563,7 @@ Options:
       --request <REQUEST>
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1570,7 +1586,7 @@ Commands:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1590,7 +1606,7 @@ Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --drive <DRIVES>                         驱动器序列号，可重复指定
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
       --storage-slot <STORAGE_SLOTS>           物理库存中的存储元素地址，可重复指定
       --ie-slot <IE_SLOTS>                     物理库存中的 I/E 元素地址，可重复指定
   -h, --help                                   Print help
@@ -1607,7 +1623,7 @@ Options:
       --namespace <NAMESPACE>
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1625,7 +1641,7 @@ Options:
       --namespace <NAMESPACE>
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1645,7 +1661,7 @@ Options:
       --revision <REVISION>                    原配置的修订号
       --operation <OPERATION>                  保存此 UUID，按原操作查询或重试
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
       --name <NAME>
       --drive <DRIVES>                         驱动器序列号，可重复指定
       --storage-slot <STORAGE_SLOTS>           物理库存中的存储元素地址，可重复指定
@@ -1669,7 +1685,7 @@ Options:
       --revision <REVISION>                    原配置的修订号
       --operation <OPERATION>                  保存此 UUID，按原操作查询或重试
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1688,7 +1704,7 @@ Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --operation <OPERATION>
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1720,7 +1736,7 @@ Commands:
 Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1740,7 +1756,7 @@ Options:
       --request <REQUEST>                      单盘请求文件或多盘请求目录；省略时在本机状态目录自动保存
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
   -P, --path <PATH>                            首次导入的池内目录，默认 /IMPORT；已分配卷刷新沿用原路径映射
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -R, --merge-tapes                            首次导入直接合并到目录，不追加条码；刷新不另建导入目录
   -h, --help                                   Print help
 ```
@@ -1759,7 +1775,7 @@ Options:
       --request <REQUEST>                      保存或重用门周期原请求的文件
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1774,7 +1790,7 @@ Options:
       --request <REQUEST>                      保存或重用门周期原请求的文件
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1794,7 +1810,7 @@ Options:
   -l, --library <LIBRARY>                        带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --cancel                                   使用原请求文件取消尚在等槽的认领
   -p, --pool <POOL>                              目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>    共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>    外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
       --request <REQUEST>                        保存或读取原入库请求，默认使用 intake-<UUID>.json
   -h, --help                                     Print help
 
@@ -1815,7 +1831,7 @@ Options:
       --request <REQUEST>                      保存或读取原门周期请求
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1832,7 +1848,7 @@ Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --no-header
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
       --unit <UNIT>                            [possible values: decimal, binary]
   -h, --help                                   Print help
 ```
@@ -1853,7 +1869,7 @@ Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --jsonpp
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1874,7 +1890,7 @@ Options:
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --yes                                    确认允许初始化/格式化指定介质
   -f, --force-format                           允许格式化已有文件的介质；必须同时 --yes
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1893,7 +1909,7 @@ Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --request <REQUEST>                      单盘原请求文件，或多盘新请求目录
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1921,9 +1937,9 @@ Options:
       --async
           持久受理后立即返回任务号
       --management-domain <MANAGEMENT_DOMAIN>
-          共享 MOVE 管理域；-e 使用部署环境的认证网关
+          外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
       --handoff-generation <HANDOFF_GENERATION>
-          收回仍在共享 I/E 中的原交接代次
+          仅受控布局可按原交接代次单盘收回。纯机械布局用 -L homeslot 走批次，省略此项
   -h, --help
           Print help
 
@@ -1946,7 +1962,7 @@ Options:
       --request <REQUEST>                      单盘原请求文件，或多盘新请求目录
   -o, --offline-msg <MESSAGE>                  离线说明，1–63 个英文字母、数字、空格、下划线或连字符；默认当天日期
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1965,7 +1981,7 @@ Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --request <REQUEST>                      单盘原请求文件，或多盘新请求目录
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -1985,7 +2001,7 @@ Options:
       --request <REQUEST>                      单盘原请求文件，或多盘新请求目录
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --patch <PATCH>                          JSON 属性：blacklisted、online=false、offline_message
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -2004,7 +2020,7 @@ Options:
   -l, --library <LIBRARY>                      带库序列号，认证 MOVE 也支持逻辑库 UUID，认证入库须指定目标库
       --request <REQUEST>                      单盘原请求文件，或多盘新请求目录
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -h, --help                                   Print help
 ```
 
@@ -2024,7 +2040,7 @@ Options:
       --request <REQUEST>                      单盘原请求文件，或多盘新请求目录
   -p, --pool <POOL>                            目标池；文件操作必须提供池 UUID，支持池名的管理操作可按名称选择
       --yes                                    确认迁移校验完成后重新初始化源带
-      --management-domain <MANAGEMENT_DOMAIN>  共享 MOVE 管理域；-e 使用部署环境的认证网关
+      --management-domain <MANAGEMENT_DOMAIN>  外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
   -u, --unassign                               完成后将源带归槽并解除池归属
       --group-only                             仅执行完整输入能装入单组的普通managed文件回收；不支持时保留原请求
   -h, --help                                   Print help

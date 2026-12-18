@@ -351,6 +351,38 @@ mod tests {
             .await
             .unwrap();
         let path = pool_catalog_path(pool.id, b"/").unwrap();
+        // 空池只暴露带池身份的虚拟根，不依赖介质或设备盘点。
+        assert!(matches!(
+            catalog.resolve_active_metadata_for_route(&serial, &path, route).await.unwrap(),
+            Some(ResolvedPath::Directory { id, .. }) if !id.is_nil()
+        ));
+        assert!(
+            catalog
+                .resolve_active_metadata_for_route(&serial, b"/", route)
+                .await
+                .is_err()
+        );
+        assert!(
+            catalog
+                .list_active_children_for_route(&serial, b"/", None, 100, route)
+                .await
+                .is_err()
+        );
+        let page = catalog
+            .list_active_objects_for_route(
+                &serial,
+                route,
+                crate::managed_catalog::ObjectListRequest {
+                    pool: pool.id,
+                    prefix: "",
+                    delimiter: "",
+                    max_keys: 1000,
+                    start_after: "",
+                },
+            )
+            .await
+            .unwrap();
+        assert!(page.items.is_empty() && page.next.is_none());
         let Some(ResolvedPath::Directory {
             version,
             attributes,

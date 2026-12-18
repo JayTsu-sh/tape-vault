@@ -386,9 +386,6 @@ pub(in crate::daemon) mod assign;
 #[cfg(feature = "fdb")]
 pub(in crate::daemon) mod initialize;
 
-#[cfg(all(test, feature = "fdb"))]
-mod observations_fixture;
-
 #[cfg(feature = "fdb")]
 mod library_handoff;
 #[cfg(feature = "fdb")]
@@ -551,11 +548,9 @@ mod read_error_tests {
 
     #[test]
     fn strict_inventory_reports_every_missing_drive_barcode() {
-        let library = crate::scsi::sim::SimLibrary::new(2, 1, 1);
-        let device = library.changer();
-        let mut changer = crate::changer::commands::MediumChanger::new(&device);
-        let first = changer.load_address_map().unwrap().dt_start;
-        let mut rows = changer.read_all_status().unwrap();
+        let (map, mut rows) =
+            crate::daemon::executor::management::changer_snapshot::test_inventory();
+        let first = map.dt_start;
         for row in rows
             .iter_mut()
             .filter(|row| row.element_type == ElementType::DataTransfer)

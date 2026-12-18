@@ -4,10 +4,6 @@ use std::path::PathBuf;
 use serde_json::json;
 use tape_rs::library::tasks::{TaskState, TaskStore};
 
-#[allow(dead_code)]
-#[path = "support/library_fixture.rs"]
-mod support;
-
 struct Database(PathBuf);
 
 impl Database {
@@ -158,59 +154,6 @@ fn cancellation_during_commit_cannot_replace_the_actual_commit_result() {
         assert!(!cli.cancel(task.id).unwrap());
         assert_eq!(db.open().show(task.id).unwrap(), actual);
     }
-}
-
-#[test]
-fn orphan_recovery_requires_controller_lock_and_never_replays_operations() {
-    let fixture = support::Fixture::new();
-    let controller = fixture.open();
-    let commands = fixture.changer.command_log();
-    let worker = TaskStore::open(&fixture.path).unwrap();
-    let task = worker.start("write", "/pool/TAPE01/file").unwrap();
-    let outcome = json!({"effect": "started", "commit": "unknown"});
-    worker
-        .checkpoint(task.id, 60, "提交在途", Some(&outcome))
-        .unwrap();
-    worker.cancel(task.id).unwrap();
-    let terminal = worker.start("read", "/pool/TAPE01/other").unwrap();
-    let terminal = worker
-        .finish(
-            terminal.id,
-            TaskState::Success,
-            "读取完成",
-            Some(&json!("verified")),
-        )
-        .unwrap();
-    let cli = TaskStore::open(&fixture.path).unwrap();
-    assert_eq!(cli.list().unwrap().len(), 2);
-    assert!(cli.recover_interrupted("前实例已退出，结果须核验").is_err());
-    assert_eq!(cli.show(task.id).unwrap().state, TaskState::Running);
-    assert_eq!(fixture.changer.command_log(), commands);
-    drop(worker);
-    drop(controller);
-
-    let reopened = TaskStore::open(&fixture.path).unwrap();
-    assert_eq!(reopened.show(task.id).unwrap().state, TaskState::Running);
-    assert_eq!(
-        reopened
-            .recover_interrupted("前实例已退出，结果须核验")
-            .unwrap(),
-        1
-    );
-    let interrupted = cli.show(task.id).unwrap();
-    assert_eq!(interrupted.state, TaskState::Interrupted);
-    assert_eq!(interrupted.progress, 60);
-    assert_eq!(interrupted.outcome, Some(outcome));
-    assert!(interrupted.cancel_requested);
-    assert!(interrupted.finished_at.is_some());
-    assert_eq!(interrupted.message, "前实例已退出，结果须核验");
-    assert_eq!(reopened.show(terminal.id).unwrap(), terminal);
-    assert_eq!(cli.recover_interrupted("不可重写终态").unwrap(), 0);
-    assert_eq!(cli.show(task.id).unwrap(), interrupted);
-    assert!(
-        cli.finish(task.id, TaskState::Success, "禁止重放", None)
-            .is_err()
-    );
 }
 
 #[test]

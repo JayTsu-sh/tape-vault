@@ -248,24 +248,67 @@ impl Snapshot {
 }
 
 #[cfg(test)]
+pub(in crate::daemon) fn test_inventory() -> (ElementAddressMap, Vec<ElementStatus>) {
+    use ElementType::*;
+    let map = ElementAddressMap {
+        transport_start: 0,
+        transport_count: 1,
+        storage_start: 1001,
+        storage_count: 2,
+        ie_start: 101,
+        ie_count: 2,
+        dt_start: 1,
+        dt_count: 2,
+    };
+    let rows = [
+        (Transport, 0),
+        (Storage, 1001),
+        (Storage, 1002),
+        (ImportExport, 101),
+        (ImportExport, 102),
+        (DataTransfer, 1),
+        (DataTransfer, 2),
+    ]
+    .into_iter()
+    .map(|(element_type, address)| {
+        let full = address == map.storage_start;
+        ElementStatus {
+            address,
+            element_type,
+            full,
+            accessible: Some(true),
+            import_enabled: Some(true),
+            export_enabled: Some(true),
+            operator_inserted: Some(false),
+            exception: false,
+            asc: 0,
+            ascq: 0,
+            disabled: false,
+            medium_type: Some(1),
+            volume_tag: full.then(|| "TEST01L8".into()),
+            source_address: None,
+            drive_id: (element_type == DataTransfer)
+                .then(|| format!("SIMDRV{:04}", address - map.dt_start)),
+        }
+    })
+    .collect();
+    (map, rows)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::changer::commands::MediumChanger;
-    use crate::scsi::sim::{SimCartridge, SimLibrary};
     use serde_json::json;
     use uuid::Uuid;
 
     #[test]
     fn drive_mount_ends_on_positive_evidence_even_without_a_new_location() {
-        let library = SimLibrary::new(1, 2, 2);
-        let device = library.changer();
-        let mut changer = MediumChanger::new(&device);
-        let map = changer.load_address_map().unwrap().clone();
+        let (map, rows) = test_inventory();
         let address = map.dt_start;
         let mut snapshot = Snapshot {
             element_placements: None,
             map,
-            rows: changer.read_all_status().unwrap(),
+            rows,
             observation: Value::Null,
         };
         let slot = snapshot
@@ -273,14 +316,14 @@ mod tests {
             .iter()
             .position(|e| e.address == address)
             .unwrap();
-        let ended = |snapshot: &Snapshot| snapshot.drive_mount_ended(address, "TEST01L8");
+        let ended = |snapshot: &Snapshot| snapshot.drive_mount_ended(address, "MOUNT1L8");
         assert!(ended(&snapshot));
         snapshot.rows[slot].exception = true;
         assert!(!ended(&snapshot));
         snapshot.rows[slot].exception = false;
         snapshot.rows[slot].full = true;
         assert!(!ended(&snapshot));
-        snapshot.rows[slot].volume_tag = Some("TEST01L8".into());
+        snapshot.rows[slot].volume_tag = Some("MOUNT1L8".into());
         assert!(!ended(&snapshot));
         snapshot.rows[slot].volume_tag = Some("OTHER1L8".into());
         assert!(ended(&snapshot));
@@ -288,17 +331,11 @@ mod tests {
 
     #[test]
     fn drive_arrival_requires_a_trustworthy_empty_source() {
-        let library = SimLibrary::new(1, 2, 1);
-        library
-            .insert_cartridge(SimCartridge::blank("TEST01L8", 1 << 20), 0)
-            .unwrap();
-        let device = library.changer();
-        let mut changer = MediumChanger::new(&device);
-        let map = changer.load_address_map().unwrap().clone();
+        let (map, rows) = test_inventory();
         let mut snapshot = Snapshot {
             element_placements: None,
             map,
-            rows: changer.read_all_status().unwrap(),
+            rows,
             observation: Value::Null,
         };
         let slot = snapshot
@@ -328,17 +365,11 @@ mod tests {
 
     #[test]
     fn move_planning_rejects_duplicate_media_and_unproven_ie_directions() {
-        let library = SimLibrary::new(1, 2, 2);
-        library
-            .insert_cartridge(SimCartridge::blank("TEST01L8", 1 << 20), 0)
-            .unwrap();
-        let device = library.changer();
-        let mut changer = MediumChanger::new(&device);
-        let map = changer.load_address_map().unwrap().clone();
+        let (map, rows) = test_inventory();
         let mut snapshot = Snapshot {
             element_placements: None,
             map,
-            rows: changer.read_all_status().unwrap(),
+            rows,
             observation: json!({"observed_at":crate::ltfs::label::ltfs_time_now()}),
         };
         let request = ManagementRequest::parse(json!({"version":1,"library":"SIMLIB",
@@ -379,10 +410,18 @@ mod tests {
         );
         assert!(snapshot.require_move_capabilities(&plan).is_err());
 
-        changer
-            .move_medium(plan.source.address, plan.destination.address)
-            .unwrap();
-        snapshot.rows = changer.read_all_status().unwrap();
+        for row in &mut snapshot.rows {
+            if row.address == plan.source.address {
+                row.full = false;
+                row.volume_tag = None;
+            }
+            if row.address == plan.destination.address {
+                row.full = true;
+                row.volume_tag = Some("TEST01L8".into());
+                row.source_address = Some(plan.source.address);
+                row.export_enabled = Some(true);
+            }
+        }
         let mut return_request = request.value().clone();
         return_request["change"]["destination"] = json!("homeslot");
         let return_request = ManagementRequest::parse(return_request).unwrap();

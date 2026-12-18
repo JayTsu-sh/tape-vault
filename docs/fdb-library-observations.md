@@ -1,6 +1,6 @@
 # FDB 带库库存与巡检事实
 
-`ManagedCatalog::record_active_library_inventory` 和 `record_library_monitor` 分别在 FDB 事务中保存一项事实及其对应通知；库存和巡检记录按顺序提交，不构成一次联合快照。`active_library_inventory` 和 `active_library_monitor` 只读这些记录，查询不打开设备、不发 SCSI，也不调用 EE。原生 owner 的周期库存采集与巡检发布已接入，可通过 SDK 和现有 CLI/HTTP 通知接口观察；原生 [library/tape 管理查询](fdb-management-queries.md) 和 [异步 rescan](fdb-library-rescan.md) 已接线；单盘 TapeAlert/MAM 健康采集仍待接入。
+`ManagedCatalog::record_active_library_inventory` 和 `record_library_monitor` 分别在 FDB 事务中保存一项事实及其对应通知；库存和巡检记录按顺序提交，不构成一次联合快照。`active_library_inventory` 和 `active_library_monitor` 只读这些记录，查询不打开设备、不发 SCSI，也不调用 EE。原生 owner 的周期库存采集与巡检发布已接入，可通过 SDK 和现有 CLI/HTTP 通知接口观察；原生 [library/tape 管理查询](fdb-management-queries.md) 和 [异步 rescan](fdb-library-rescan.md) 已接线；单盘 TapeAlert/MAM 的现行监控合同见 [磁带监控](management-model.md#磁带监控)。
 
 写入要求精确活动路由和当前 FDB owner epoch，库存 round 必须等于该 epoch。设备调用方还须在采集前后核对自己的 Raft/PR 执行许可；FDB 校验不代替设备隔离。旧 owner 在接管后不能覆盖事实或生成事件。读取返回原采集节点、轮次和时间，之后发生接管也不会将历史观察改成新 owner 的实时库存；派发机械操作必须另行核验实际设备。
 
@@ -28,7 +28,7 @@
 
 地址为 u16，元素类型沿用项目的 transport/storage/I-E/drive 值 1–4；medium_type 是原始 u8 或 null，不在这里推断介质健康。source_address 为 u16 或 null，home_slot 为正 u32 或 null，只有 storage 元素可以有 home_slot。地址来自采集方的实际 element address map，存储层不计算或假定真实设备地址。
 
-现有设备执行器的 `observe` 用同一次 `READ ELEMENT STATUS` 返回的元素生成 volumes 和 drives，避免两次读取之间位置变化时拼出混合快照。它仍是带时间的观测，返回后设备可能已变化，不代替执行机械操作前的身份与位置核验；原生owner的周期采集已接入，行为见下节；library/tape list/show管理查询入口仍待下一片，当前通过SDK和既有CLI/HTTP通知接口验证。
+现有设备执行器的 `observe` 用同一次 `READ ELEMENT STATUS` 返回的元素生成 volumes 和 drives，避免两次读取之间位置变化时拼出混合快照。它仍是带时间的观测，返回后设备可能已变化，不代替执行机械操作前的身份与位置核验；周期采集行为见下节；管理查询接口及验证范围见 [FDB 管理查询](fdb-management-queries.md)。
 
 真实采集验证用例 `real_inventory_observation_uses_one_element_status_reply` 默认忽略，直接调用该生产采集方法并计数实际 CDB。现场协调器须先确认当前 owner、空闲设备队列、原 PR 与目标隔离，再通过 `TAPE_RS_LIBRARY_OBSERVATION_CONFIG` 提供 library、node、round、devices（每项含 path、serial、kind=changer|drive）的 JSON。用例在打开前逐项校验 sysfs 序列号，只允许 INQUIRY、PR IN、MODE SENSE、READ ELEMENT STATUS；验证一次库存响应、卷与驱动投影一致、前后 PR 不变。它不写 FDB，也不代替管理 API、后台巡检和通知链的实带验收。
 
@@ -54,7 +54,7 @@ FDB请求有独立5秒预算，每25毫秒检查Serving资格；这不缩短任�
 
 这些是带时间的历史事实，不能仅凭 error=null 显示“实时健康”；展示层须结合 last_attempt/last_success 的新鲜度与当前 owner。库存读取与巡检故障独立：失败不会删除上一次完整库存，也不会把未知状态补成空库或健康。
 
-两种通知都带库级作用域，不携带 pool/barcode。订阅设置了池或条码过滤时不会收到这类全库事件；需要全库事件时创建不带资源过滤的相应类型订阅。单盘位置、归属和健康事件的生产者仍待后续集成。
+两种通知都带库级作用域，不携带 pool/barcode。订阅设置了池或条码过滤时不会收到这类全库事件；需要全库事件时创建不带资源过滤的相应类型订阅。单盘事件与投递合同见 [FDB 持久通知](fdb-notifications.md)。
 
 查询和写入都核对原缓存所对应的通知投影及不可变事件证明，包括缓存缺失而投影仍在的情况。原事件、投影、缓存缺失或内容不一致时保留现场并报错。通知追加失败会使整次事实更新回滚；FDB 不可用时不回退 SQLite 或内存事实源。事件和旧 namespace 记录没有自动回收，一般目录清理不应绕开通知证明删除它们。
 

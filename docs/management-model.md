@@ -2,55 +2,49 @@
 
 运行时必须与 GPFS/EE 解耦：FDB 是目录、归属、异步任务及通知的权威；S3、FUSE、导入与已分配卷刷新直接使用本项目的 SCSI/LTFS 链路。`-P` 指池内逻辑路径，不能要求 GPFS 挂载、DMAPI 或 HSM stub。真实 EE 环境只用于对照研究，具体边界及独立运行验收见 [ADR：GPFS 独立运行时](adr/0002-gpfs-independent-runtime.md)。
 
-状态：用户确认，2026-11-04。指定的 13 项 CLI/HTTP 已实现并完成限定路径的真实带库验收，详见[现场报告](../.scratch/ltfs-ha/reports/management-model-physical-20261104.md)。本文件规定首版 CLI、HTTP 管理接口、持久化结构和验收行为；未覆盖的边界不得扩大为已验收。领域词汇见 [CONTEXT.md](../CONTEXT.md)，决策见 [ADR](adr/0001-library-pool-tape-management.md)。
+状态：管理模型于 2026-11-04 经用户确认；当时指定的 13 项 CLI/HTTP 的限定实带验收见[现场报告（存档索引）](research/physical-evidence-index.md#management-model-physical-20261104)，不能作为后续逐驱动器版本的全量验收。本文件保留管理业务约束；现役执行权与资源归属分别以 [ADR 0005](adr/0005-drive-level-ha.md)、[逻辑库 ADR 0003](adr/0003-logical-library-resource-boundary.md) 和 [池 ADR 0004](adr/0004-physical-and-replicated-pools.md) 为准，具体接口以 [FDB 规范](foundationdb.md) 与当前 CLI 为准。领域词汇见 [CONTEXT.md](../CONTEXT.md)。
 
 ## 关系和身份
 
 ```mermaid
 flowchart TD
   N[多个 Node] -->|共同参与管理| L[多个 Library]
-  L -->|每库一个就绪执行者| A[active_node]
-  L -->|一对多| P[Pool]
+  L -->|一个机械手| A[Changer]
+  L -->|多个独立执行资源| D[Drive]
+  L -->|可选资源划分| G[Logical Library]
+  L -->|未启用逻辑库时| P[普通 Pool]
+  G -->|一对多| P
   P -->|一对多| T[Tape]
   L -->|库存中尚未分池| U[unassigned Tape]
 ```
 
 - Library 用真实 changer serial 标识，绑定该库驱动器；每库独立管理、隔离、接管及处理任务。
-- Pool 用不可复用 UUID 标识，只属于一个 Library；库内名称唯一，可变更名称。每池拥有独立文件命名空间。
+- 普通 Pool 用不可复用 UUID 标识，绑定一个物理带库；启用逻辑带库后归属该物理库中的逻辑库。名称与作用域遵循现行池协议，每池拥有独立文件命名空间。多副本池按 ADR 0004 使用固定底层池集合，不等同于跨物理库的普通池。
 - Tape 的运维选择使用库内条码；介质文件系统身份使用实际 LTFS volume UUID，不能互相替代。每盘数据带同时最多属于一个 Pool。
 - 物理库存包含未分池数据带和清洗带。库级 `tape list` 显示它们；池级列表只显示该池成员。清洗带不允许索引导入。
 - 不提供 nodegroup 实体、默认 G0、分组接口、池/驱动器分组属性或分组调度条件。
 
 ## 节点与执行权
 
-`library show` 包含 `nodes` 和 `active_node`。`nodes` 是该库参与节点的清单，区分配置身份与实际观测，不凭配置推断节点健康。`active_node` 是已完成该库接管并达到就绪状态的设备 owner；没有就绪 owner 时返回 null，不能把候选、优选目标或 Raft Leader 当作 active_node。
+`library show` 包含 `nodes` 和 `active_node`。`nodes` 是该库参与节点的报告，区分配置身份与实际观测。现役 FDB 查询的 `active_node` 来自机械手控制状态中已 fenced、executor_ready 且未停机的执行者；无此证据则为 null。它是库级观测字段，不代表所有驱动器由该节点持有，也不是数据操作执行许可。驱动器的实际执行轮次、权限和介质状态须独立核验。
 
-一个 Node 可以管理多个 Library；一个 Library 可以由多个 Node 参与管理。每库同时最多一个就绪设备 owner，不同库可有不同 owner。节点足够且路径健康时尽量分散各库的 active_node；候选不足时允许集中，不能为分散而让可服务的库不可用。健康 owner 的调整需稳定等待、空闲安全点和尽量少迁移，避免持续抖动；故障接管不等待均衡。HTTP 网关 VIP 的持有者不计作带库负载。
+一个 Node 可参与多个物理库。每座物理库的机械手独占执行，每台驱动器分别取得 Raft 多数派许可、设备 PR 和 FDB 执行轮次；同库不同设备可由不同节点承接。健康资源迁移仅在安全边界执行，避免抖动，不为均衡牺牲可用性；故障接管不等待均衡。HTTP VIP 持有者不代表任何驱动器的执行权。管理任务仍遵守 [管理命令互斥](management-task-exclusion.md) 的已批准范围；不能把逐设备并行理解为取消库级管理屏障。
 
 设备任务开始前先提交当前实例/轮次的 busy 证明，结束后报告 idle；健康迁移须在同一共识状态机消费仍有效的 idle 序号，不能用查询时的旧空闲观测绕过进行中的设备任务。所有真实转移继续执行多数派许可、接管轮次、设备 PR/fencing、恢复和就绪确认。调度目标改变不等于设备所有权已经改变；安全性优先于均衡。
 
 ## 运维 CLI
 
-```sh
-ltfsctl -e HOST:7401 library list --json
-ltfsctl -e HOST:7401 library show -l LIBRARY --json
-ltfsctl -e HOST:7401 library rescan -l LIBRARY --request rescan.json
-ltfsctl -e HOST:7401 pool create ARCHIVE -l LIBRARY --request create-pool.json
-ltfsctl -e HOST:7401 pool list -l LIBRARY --json
-ltfsctl -e HOST:7401 pool show ARCHIVE -l LIBRARY
-ltfsctl -e HOST:7401 pool delete EMPTY_POOL -l LIBRARY --request delete-pool.json
-ltfsctl -e HOST:7401 tape list -l LIBRARY --json
-ltfsctl -e HOST:7401 tape list -l LIBRARY -p ARCHIVE --json
-ltfsctl -e HOST:7401 tape import BARCODE -l LIBRARY -p ARCHIVE --request import.json
-ltfsctl -e HOST:7401 tape assign EMPTY_BARCODE -l LIBRARY -p ARCHIVE --yes --request assign.json
-ltfsctl -e HOST:7401 tape validate BARCODE -l LIBRARY -p ARCHIVE --request validate.json
-ltfsctl -e HOST:7401 tape unassign EMPTY_BARCODE -l LIBRARY -p ARCHIVE --request unassign.json
-ltfsctl -e HOST:7401 tape move EMPTY_BARCODE -l LIBRARY -L ieslot --request move-ie.json
-ltfsctl -e HOST:7401 tape move EMPTY_BARCODE -l LIBRARY -L homeslot --request move-home.json
-ltfsctl -e HOST:7401 task show NAMESPACE:LIBRARY_SERIAL:EPOCH:OPERATION -l LIBRARY
-```
+命令、参数、示例及恢复方式统一维护在 [CLI 参考](cli-reference.md) 的带库、池、磁带及异步任务章节。业务范围及不可绕过的介质安全要求见下文；FDB 请求格式、队列及发布协议见 [管理策略与持久化任务](foundationdb.md#管理策略与持久化任务)。多库环境的池操作与导入须明确选库；池名仅为选择器，原请求固定 UUID、namespace 和必要 revision。移除重复的 `fdb pool`、`fdb tape` 及节点组入口，不保留兼容别名。
 
-多库环境的池操作与导入必须明确选库。池可按库内名称或 UUID 选择，但原请求固定 UUID、namespace 和必要 revision。创建池先保存稳定 UUID；响应丢失后 `pool create --request FILE` 使用原文件恢复，不创建替代 UUID。删除和修改也先保存原请求。移除重复的 `fdb pool`、`fdb tape` 及节点组入口，不保留兼容别名。
+### 与 IBM EE 命令的关系
+
+IBM EE 命令参考用于研究业务语义、介质互操作和异常处理。本项目按用户要完成的操作定义接口和验收条件，命令名称、参数和数量无需与 `eeadm` 一一对应。
+
+- 相关操作可以共用入口。例如 `tape import` 同时处理首次导入和已分配卷的索引刷新。
+- 相近名称须核对副作用。`tape move -L ieslot` 只负责搬带和交接，不执行 EE 导出涉及的 GPFS 文件处理。
+- [GPFS/HSM 生命周期](adr/0002-gpfs-independent-runtime.md)和[旧 nodegroup 管理](adr/0001-library-pool-tape-management.md)不作为当前命令覆盖要求。保留读取 EE 介质所需的格式兼容能力。
+
+评估差距时先定位已批准的项目要求，再核对现有入口能否完成该业务和故障恢复。仅缺少同名命令不能判定功能缺失。
 
 ## 首版命令覆盖清单
 
@@ -171,15 +165,7 @@ Writing 的未写关闭另要求 actor 本轮实读证明：DP 紧邻 EOD、原�
 
 ## 异步索引导入
 
-首次接入用 `library list/show` 选库、`tape list/show` 选未分池带，创建或选择该库的 Pool，再提交 `tape import`。已分池条码在原 Pool 内运行同一命令，刷新原卷索引和目录映射。列表只读缓存观测，不扫描每卷 index；提交及设备操作前重新核验真实状态与当前所有权。
-
-- CLI 和 HTTP 受理后返回稳定任务号、原请求身份和状态；没有同步等待模式。受理成功不是导入成功。
-- 任务、阶段、已提交进度、归属和终态由 FDB 持久保存。SQLite 仅为本地索引暂存/重放缓存，CLI JSON 仅用于恢复同一请求。
-- 状态为 queued、running、succeeded、failed、cancelled；结果未定是客户端尚未确认，不允许据此重建新任务。任务号绑定 namespace、library_serial、epoch、operation，独立于 owner 轮次。
-- 原 change 固定 kind、pool、barcode、volume、path、merge_tapes。卷标签与完整原始 index 链核验后，有界流式捕获和分批物化；正文仍在带上，不要求读取全部文件内容。
-- 默认目标 `/IMPORT/BARCODE`；`-P PATH` 改目标前缀；`-R` 直接合并到 PATH。已有目录保留身份和属性，文件重名追加完整文件名后的 `_i`；文件与目录冲突失败。EE 内部数据对象和 shadow link 合为一个用户对象，保留实际 UID、extent、属性及来源。
-- 目标映射、源游标与本任务创建记录原子保存。owner 切换接续原任务，旧 owner 被拒绝；取消/失败只回滚本任务创建内容。池屏障期间不暴露部分目录；来源复核和最终发布完成才算 succeeded。
-- 进度显示来源捕获、预检、物化、回滚及终态，返回实际已提交计数；未知总量为 null，不编造百分比。取消不直接打断正在执行的硬件 CDB。
+导入与已分配卷刷新使用同一 `tape import` 任务。对外请求、路径映射、原身份恢复、进度和可见性以 [顶层磁带导入与异步任务](foundationdb.md#顶层磁带导入与异步任务)、[流式处理与进度](foundationdb.md#流式处理与进度) 和 [索引刷新](foundationdb.md#已分配磁带的索引刷新) 为准；命令示例见 [CLI](cli-reference.md#tape-import)。EE 内部数据对象和 shadow link 归并为用户对象，保留真实 UID、extent、属性及来源。禁止将已受理或部分物化表述为导入成功。
 
 未分配且已装载的磁带可通过同一 `media-move` 持久任务退带归槽；原 home 未知时仅从实际 address map 库存选择空 storage 并保存固定目的。已有管理挂载、归属改变或固定目的被占均拒绝；不读取索引、不追加新数据，UNLOAD 可能刷新设备原有缓冲，故记录潜在介质影响。Execution/Serving 均须持有本轮有效许可与设备预留，Fencing 阶段不能执行此任务。assign 的旧索引只读预检查在 CDB 前后查询原任务取消位与当前 FDB 执行资格，查询超时或丢权即停止；已发出的命令须返回后才能响应取消，FORMAT 仍沿用独立的持久检查点。
 
@@ -187,7 +173,7 @@ Writing 的未写关闭另要求 actor 本轮实读证明：DP 紧邻 EOD、原�
 
 软件必须验证真实 FDB 事务、CLI/HTTP 同源、跨库/跨池拒绝、游标绑定、空池删除约束、无节点组字段、异步快速受理与任务持久性、owner 切换/重放/回滚、真实 EE index 结构和 named-root 行为，以及多库软分散的稳定与故障回退。
 
-现场必须在真实 IBM 带库验证：多库 nodes/active_node 正确、健康节点充足时 active_node 分散、池创建/列表/删除不触带、库存查询不隐式扫描 index、指定介质异步导入到 FDB 并查询最终结果、目录及原物理来源一致、正常重启后任务和结果可查询。按实际条件验证接管/再均衡，记录全部失败与未覆盖边界，不用 Holo 代替。
+现场必须在真实 IBM 带库验证：多库 nodes/active_node 观测正确、各机械手与驱动器执行权独立且无冲突、池创建/列表/删除不触带、库存查询不隐式扫描 index、指定介质异步导入到 FDB 并查询最终结果、目录及原物理来源一致、正常重启后任务和结果可查询。按实际条件验证接管/再均衡，记录全部失败与未覆盖边界，不用 Holo 代替。
 
 首版更改持久格式时先逐项归档核验受影响实验数据，再清理并重建，不实现旧分组或旧请求的读取回退；集群 FDB 系统数据和真实介质内容不得混同于应用实验元数据。
 
@@ -238,15 +224,12 @@ TapeAlert 可能因 LOG SENSE 读取而被消费。执行器一次完整读取�
 监控仅使用 tape-rs 自身的 ScsiTransport → ScsiDevice → Linux SG_IO，以及本项目的 SCSI CDB、库存和响应解析实现。不得调用 IBM EE/LE 的 eeadm、leadm、HTTP/REST、私有接口或常驻进程；也不读取 EE 缓存来作为本项目的监控状态来源。EE 只作为文档和行为调研参考，运行时不需要安装或启动 EE/LE。CLI/HTTP 管理查询从本项目 FDB 监控记录取数。
 
 
-真实设备状态构造、识别时效与当前未验证的故障条件，见 [实带状态矩阵报告](../.scratch/ltfs-ha/reports/tape-monitor-states-physical-20261104.md)。策略状态的可见延迟、真实装载/索引核验耗时、后台采样周期应分别判断，不混为一个30秒时限。
+真实设备状态构造、识别时效与当前未验证的故障条件，见 [实带状态矩阵报告（存档索引）](research/physical-evidence-index.md#tape-monitor-states-physical-20261104)。策略状态的可见延迟、真实装载/索引核验耗时、后台采样周期应分别判断，不混为一个30秒时限。
 
 
 ## 外部状态通知
 
-外部系统以稳定消费者标识主动订阅 SSE，无需配置回调地址。通知日志、订阅范围、每种事件类型的起点、待确认批次和 ACK 都保存于 FDB，独立于带库 active node。原有类型补发未确认积压；扩大订阅新增类型时，从扩展事务之后的新事件开始发送，保留原待确认批次和原 ACK。
-
-CLI `notify create/list/show/read/watch/ack/delete/inject` 与 `/admin/notify/...` HTTP 接口使用同一状态。连接断开、待确认和积压可查询；连接观测租期不会删除事件或推进消费进度。测试事件带注入来源标记，仅进入通知日志。接口、类型边界、HA 重放与测试流程见[外部系统持久通知](fdb-notifications.md)。
-
+外部通知的权威接口、事件类型、消费者身份、SSE 重连、ACK、至少一次投递及注入边界统一见 [FDB 持久通知](fdb-notifications.md)。CLI 用法见 [外部系统通知](cli-reference.md#外部系统通知)。业务事实与通知必须同事务发布，查询或连接状态不得替代真实设备证据。
 
 ### 磁带策略与索引刷新
 

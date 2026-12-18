@@ -1,5 +1,9 @@
 # EE 与 tape-rs 差距现场审计（2026-10-21）
 
+> 下文的 GAP 和优先级保留当时的对照结果。按后续[项目范围](management-model.md#与-ibm-ee-命令的关系)，G01、G05、G06 中的 GPFS 专属行为不属于当前交付要求。G08 应按受支持的管理操作评估，不能用 EE 命令数量衡量。
+
+> 原始探针路径相对于实验归档 `.scratch/ltfs-ha/probes/results/`，本仓未附这些输出。报告查阅方式见[历史现场报告索引](research/physical-evidence-index.md)。
+
 本轮以现场 **IBM Storage Archive EE 1.3.4.0 (53233)** 为运行基准，以当前 `main / 64cbfb8` 加已有未提交实现为项目基准。EE 1.3.5 文档用于检查覆盖范围；新增版本能力不计作现场已确认差距。没有修改生产 Rust 源码。
 
 **结论口径：7 项差距由本轮物理环境运行确认，另 1 项兼容性限制复用既有物理双方对照。其余能力按覆盖边界逐项记录，未验证项目不称为已确认 GAP，也不称为已经对等。没有完成 EE 全产品、所有介质和故障组合的穷举验收。**
@@ -10,8 +14,8 @@
 - Rust 使用原隔离状态 `/root/tape-ha-hw-20261016/state`，三节点 71/72/73、17820/17821、VIP `10.131.7.219`。先备份停机状态，再正常推进；没有回滚数据库、注入目录或替换正式服务。
 - 仅向 RC0018L9 原卷追加新路径 `/comparison/ee-gap-r3-20261021/task-persistence.bin`，1 MiB；另保留 R2 已确认写入的同大小测试文件，本轮合计新增 2 MiB。卷 UUID `4d78dbe5-5d35-4bb1-a0f3-ca2621702349`。RC0017L9 和 CLNU03L1 不装载、不移动。没有 FORMAT/ERASE。
 - EE 正常停服释放设备后，Rust 207 成为实际 owner，208 为控制 Leader；正常停止 207 后，由 208 接管。逐次实际读带核对新文件和原有 64 MiB 文件的 SHA。查询 EE 既有 GPFS 测试对象及任务历史不读取文件正文，不触发新召回。
-- [本轮原始结果](../.scratch/ltfs-ha/probes/results/ee-gap-physical-r3-20261021/)、[汇总与独立收尾核验](../.scratch/ltfs-ha/probes/results/ee-gap-physical-r3-20261021/summary.json)。每条 GAP 以下链接到具体证据，源码和命令帮助只作补充解释。
-- [官方 25 项验收基准](ee-primary-capabilities-20261021.md)由 [`research` skill](/root/.agents/skills/research/SKILL.md)背景核对 IBM 一手资料；该文件本身不是现场证据。
+- 本轮原始结果（`ee-gap-physical-r3-20261021/`）、汇总与独立收尾核验（`ee-gap-physical-r3-20261021/summary.json`）。下文按原始路径列出各项 GAP 的证据，源码和命令帮助只作补充解释。
+- [官方 25 项验收基准](ee-primary-capabilities-20261021.md)由 `research` 技能背景核对 IBM 一手资料；该文件本身不是现场证据。
 
 ## 已由现场确认的差距
 
@@ -23,14 +27,14 @@
 | G04 / P1 | **EE 对象空间计量未实现**：`active_space`、`reclaimable_space`、可回收比例无法直接用于运维决策。 | EE 已入池 RC17 实际返回 active=337696240 B、reclaimable=56568336 B；池也有对应非零统计。 | 已装载并写入的 RC18 主容量、DP/IP 正常，但上述对象字段仍为 null。 | 确认指标缺失，不直接比较不同磁带的 Usable 数值，不以 DP 的 max−remaining 冒充对象活跃/垃圾空间；IBM 私有预留算法等价性未验证。 |
 | G05 / P1 | **EE 原生卷 import/export 的 GPFS 事务入口未实现**：不是简单搬带、分配或导出普通文件。 | 本轮查询真实 export1043/import1048 均 succeeded；原物理记录包含源对象 purge、新前缀 stub/目录/链接重建及冷读 SHA。 | 实际 `/admin/tapes/RC0018L9/import`、`export` 返回 404；现有 assign/unassign/move/restore 不提供这套 GPFS 命名空间与副本事务。 | 普通 EE 保存对象识别及恢复已经有物理成功记录，不能重列为缺失。为核查差距没有重跑会删除 GPFS 测试源对象的 export。 |
 | G06 / P1 | **EE/GPFS 外部策略调用协议未兼容**。现有文件上传接口不能作为 EE 的外部池命令直接接入。 | 现场 `eeadm TEST` 返回 0；历史成功的 migrate/save 使用候选列表，reconcile1036 已实际调用 GPFS snapshot/mmapplypolicy 并完成。 | 现场 `ltfsctl TEST` 返回 2、unknown subcommand；没有策略管理资源，迁移等外部命令入口也缺失。 | 本轮确认协议/接口差距。完整策略选取、转义、重复项和部分失败矩阵未跑，不以一次 TEST 成功宣称 EE 所有策略行为通过。 |
-| G07 / P1 | **活跃增量索引卷不能直接交给当前现场 EE 的 LE 挂载**，须先做 Full/checkpoint 交接。 | 既有同物理介质对照中，EE 1.3.4 的 LE 拒绝 generation15 的 `ltfsincrementalindex`，mount rc=3，`LTFSI5011E Unexpected top tag`；随后 Full16 挂载成功且文件 SHA 一致。 | 项目能读取并重放原生增量；普通活动增量提交不等同 EE 可直接挂载的 Full 交接状态。 | **复用 10 月 16 日双方实测**，本轮确认 EE 版本未变，未声称重新制造过该失败。它是当前 EE 版本的互通限制，不是项目不支持 LTFS 增量。[原失败及清理](../.scratch/ltfs-ha/probes/results/ee-basic-completion-20261016/ee-oracle-incremental.json)。 |
-| G08 / P2 | **集群 CLI 尚未覆盖已提供的 HTTP 管理能力**。运维不能通过统一客户端完成 EE 式资源查询。 | EE 的 tape/drive/node/nodegroup/pool/task 查询实际运行成功。 | 现场带有效 `-e` 的 `ltfsctl tape list`、`drive list`、`node list`、`nodegroup list`、`task list`、`pool show` 六个实际调用均返回2、unrecognized subcommand；对应资源已有 HTTP GET。 | 确认 CLI 覆盖缺口，不把它误报为整个集群没有这些能力；独立 tape-library CLI 不是 Raft 集群客户端。[六次实际返回](../.scratch/ltfs-ha/probes/results/ee-gap-physical-r3-20261021/native-cluster-cli-gaps.json)。 |
+| G07 / P1 | **活跃增量索引卷不能直接交给当前现场 EE 的 LE 挂载**，须先做 Full/checkpoint 交接。 | 既有同物理介质对照中，EE 1.3.4 的 LE 拒绝 generation15 的 `ltfsincrementalindex`，mount rc=3，`LTFSI5011E Unexpected top tag`；随后 Full16 挂载成功且文件 SHA 一致。 | 项目能读取并重放原生增量；普通活动增量提交不等同 EE 可直接挂载的 Full 交接状态。 | **复用 10 月 16 日双方实测**，本轮确认 EE 版本未变，未声称重新制造过该失败。它是当前 EE 版本的互通限制，不是项目不支持 LTFS 增量。原失败及清理（`ee-basic-completion-20261016/ee-oracle-incremental.json`）。 |
+| G08 / P2 | **集群 CLI 尚未覆盖已提供的 HTTP 管理能力**。运维不能通过统一客户端完成 EE 式资源查询。 | EE 的 tape/drive/node/nodegroup/pool/task 查询实际运行成功。 | 现场带有效 `-e` 的 `ltfsctl tape list`、`drive list`、`node list`、`nodegroup list`、`task list`、`pool show` 六个实际调用均返回2、unrecognized subcommand；对应资源已有 HTTP GET。 | 确认 CLI 覆盖缺口，不把它误报为整个集群没有这些能力；独立 tape-library CLI 不是 Raft 集群客户端。六次实际返回（`ee-gap-physical-r3-20261021/native-cluster-cli-gaps.json`）。 |
 
-G01/G02/G03 的本轮证据：[带有效 endpoint 的五个 CLI 实际拒绝](../.scratch/ltfs-ha/probes/results/ee-gap-physical-r3-20261021/native-file-cli-gaps.json)、[状态/任务/新写入与接管结果](../.scratch/ltfs-ha/probes/results/ee-gap-physical-r3-20261021/gap-measurements.json)、[EE 文件状态](../.scratch/ltfs-ha/probes/results/ee-gap-physical-r3-20261021/ee-file-placement.txt)、[EE 保存对象状态](../.scratch/ltfs-ha/probes/results/ee-gap-physical-r3-20261021/ee-saved-placement.txt)。quick 文件状态会明确标记 `check tape state`，不拿它证明介质健康；原状态转换行为证据另见 [10 月 16 日报告](../.scratch/ltfs-ha/reports/rea-ee-gap-report-20261015.md)。副本的官方定义见 [IBM replica creation](https://www.ibm.com/docs/en/storage-archive-ee/1.3.5?topic=migration-replica-redundant-copy-creation)。
+G01/G02/G03 的本轮证据：带有效 endpoint 的五个 CLI 实际拒绝（`ee-gap-physical-r3-20261021/native-file-cli-gaps.json`）、状态/任务/新写入与接管结果（`ee-gap-physical-r3-20261021/gap-measurements.json`）、EE 文件状态（`ee-gap-physical-r3-20261021/ee-file-placement.txt`）、EE 保存对象状态（`ee-gap-physical-r3-20261021/ee-saved-placement.txt`）。quick 文件状态会明确标记 `check tape state`，不拿它证明介质健康；原状态转换行为证据另见 [10 月 16 日报告（存档索引）](research/physical-evidence-index.md#rea-ee-gap-report-20261015)。副本的官方定义见 [IBM replica creation](https://www.ibm.com/docs/en/storage-archive-ee/1.3.5?topic=migration-replica-redundant-copy-creation)。
 
-G04 的证据：[本轮 EE tape JSON](../.scratch/ltfs-ha/probes/results/ee-gap-physical-r3-20261021/ee-tapes.txt)、[Rust 实际状态](../.scratch/ltfs-ha/probes/results/ee-gap-physical-r3-20261021/native-final.json)。
+G04 的证据：本轮 EE tape JSON（`ee-gap-physical-r3-20261021/ee-tapes.txt`）、Rust 实际状态（`ee-gap-physical-r3-20261021/native-final.json`）。
 
-G05/G06 的证据：[已执行请求及真实 404](../.scratch/ltfs-ha/probes/results/ee-gap-physical-r3-20261021/native-interface-absence.json)、[EE import 终态](../.scratch/ltfs-ha/probes/results/ee-gap-physical-r3-20261021/ee-task-import.txt)、[EE export 终态](../.scratch/ltfs-ha/probes/results/ee-gap-physical-r3-20261021/ee-task-export.txt)、[完整命令及返回码/stdout/stderr](../.scratch/ltfs-ha/probes/results/ee-gap-physical-r3-20261021/controller.jsonl)。原 [EE reconcile 成功记录](../.scratch/ltfs-ha/probes/results/ee-full-20261016/reconcile-after-m4-result.log)保留失败后补依赖的过程。未知 URL 的 404 仅证明该管理接口没有实现；已结合现场 CLI 不识别和当前公开接口清单核对，不把一个随意构造的 URL 当作全部后端能力不存在的唯一证据。
+G05/G06 的证据：已执行请求及真实 404（`ee-gap-physical-r3-20261021/native-interface-absence.json`）、EE import 终态（`ee-gap-physical-r3-20261021/ee-task-import.txt`）、EE export 终态（`ee-gap-physical-r3-20261021/ee-task-export.txt`）、完整命令及返回码/stdout/stderr（`ee-gap-physical-r3-20261021/controller.jsonl`）。原 EE reconcile 成功记录（`ee-full-20261016/reconcile-after-m4-result.log`）保留失败后补依赖的过程。未知 URL 的 404 仅证明该管理接口没有实现；已结合现场 CLI 不识别和当前公开接口清单核对，不把一个随意构造的 URL 当作全部后端能力不存在的唯一证据。
 
 ## 25 项覆盖矩阵
 
@@ -77,7 +81,7 @@ G08 是 CLI 覆盖差距；下表“已有”按受支持接口判断，不能�
 5. LTFS读写、内容摘要、元数据保真、增量恢复和按需读带已有，不把 EE 同名操作自动视为缺失。
 6. 历史“约330秒恢复”已被后续有界恢复优化替代，原相近物理场景降至约29–31秒；本轮不提供新的 EE 同口径 RTO 比较，不将历史数值当当前 GAP。
 
-历史证据：[基础能力与对象恢复](../.scratch/ltfs-ha/reports/ee-basic-completion-20261016.html)、[容量/离线/owner专项](../.scratch/ltfs-ha/reports/admin-capacity-physical-20261020.html)、[有界恢复对照](../.scratch/ltfs-ha/reports/recovery-bounded-physical-20261020.html)。每份记录的版本、时点和介质以正文为准。
+历史证据：[基础能力与对象恢复（存档索引）](research/physical-evidence-index.md#ee-basic-completion-20261016)、[容量/离线/owner专项（存档索引）](research/physical-evidence-index.md#admin-capacity-physical-20261020)、[有界恢复对照（存档索引）](research/physical-evidence-index.md#recovery-bounded-physical-20261020)。每份记录的版本、时点和介质以正文为准。
 
 ## 建议推进顺序
 
@@ -97,6 +101,6 @@ R1 在只读预检时未处理 eeadm 将版本写入 stderr 而中止，没有�
 
 ### 后续设备清单补充：主机可见资源与本轮测试范围
 
-同日用户追问后，补查 lisa-2 全部 SCSI generic 设备：按 VPD 序列号/WWID 去重实际可见 **2 个带库、3 台独立驱动**。EE_REA 与本轮 Rust 验收仍只使用库55L3A7802K19LL01及TD9；当时另一库55L3A78011W9LL01和另外两台LTO8驱动尚未纳入测试，库存、预留和现有使用者未核查。本文“一库一驱”描述的是验收/EE配置范围，不能解释为整台主机物理上仅有这些资源。多驱/跨库验证应先评估既有另一库的可用性，不应直接断言必须采购新设备。[只读设备清单](../.scratch/ltfs-ha/probes/results/library-count-20261021/node-208.json)、[WWID去重证据](../.scratch/ltfs-ha/probes/results/library-count-20261021/wwids-node-208.json)。
+同日用户追问后，补查 lisa-2 全部 SCSI generic 设备：按 VPD 序列号/WWID 去重实际可见 **2 个带库、3 台独立驱动**。EE_REA 与本轮 Rust 验收仍只使用库55L3A7802K19LL01及TD9；当时另一库55L3A78011W9LL01和另外两台LTO8驱动尚未纳入测试，库存、预留和现有使用者未核查。本文“一库一驱”描述的是验收/EE配置范围，不能解释为整台主机物理上仅有这些资源。多驱/跨库验证应先评估既有另一库的可用性，不应直接断言必须采购新设备。只读设备清单（`library-count-20261021/node-208.json`）、WWID去重证据（`library-count-20261021/wwids-node-208.json`）。
 
 后续用户授权后，两库已纳入同一 ltfsd Raft 集群并完成真实硬件与 VIP 验收，更新范围及证据见[多库验收](multi-library-physical-acceptance-20261021.md)。此前仅盘点时的未知项不再代表当前多库实现状态；其他 GAP 结论不变。

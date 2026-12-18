@@ -82,15 +82,82 @@ impl FdbClient {
         self.transport.io_timeout = io;
         self
     }
-
-    /// Rotate the first gateway for each bounded read-only polling round.
-    pub fn polling_attempt(&self, round: usize, budget: Duration) -> Self {
-        let mut client = self.clone().with_timeouts(Duration::ZERO, budget);
+    /// Rotate the first gateway between read-only polls. Bound the entire round,
+    /// including failover, by the remaining caller budget.
+    pub fn polling_round(&self, round: usize, budget: Duration) -> Self {
+        let mut client = self
+            .clone()
+            .with_timeouts(Duration::ZERO, budget.min(Duration::from_secs(3)));
         let endpoints = &mut client.transport.endpoints;
-        let start = round % endpoints.len();
-        endpoints.swap(0, start);
-        endpoints.truncate(1);
+        let first = round % endpoints.len();
+        endpoints.rotate_left(first);
         client
+    }
+
+    fn single_gateway(&self) -> Self {
+        let mut once = self.clone();
+        once.transport.endpoints.truncate(1);
+        once.transport.retry_for = Duration::ZERO;
+        once.transport.io_timeout = if self.transport.retry_for.is_zero() {
+            self.transport.io_timeout
+        } else {
+            self.transport.io_timeout.min(self.transport.retry_for)
+        };
+        once
+    }
+
+    // A proxy may lose a receipt after the original operation was accepted.
+    pub(super) fn shared_ie_mutation(
+        &self,
+        route: &str,
+        body: Option<&[u8]>,
+        expected: u16,
+        original: &str,
+    ) -> Result<Response> {
+        let result = self.single_gateway().retry_request(
+            "POST",
+            route,
+            body,
+            &[("content-type", "application/json")],
+        );
+        let detail = match result {
+            Ok(reply)
+                if reply.status == expected
+                    || ((400..500).contains(&reply.status) && reply.status != 408) =>
+            {
+                return Ok(reply);
+            }
+            Ok(reply) => format!("HTTP {}", reply.status),
+            Err(ClientError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidInput => {
+                return Err(ClientError::Io(err));
+            }
+            Err(err) => err.to_string(),
+        };
+        Err(ClientError::Indeterminate(format!(
+            "{original} 未取得可靠回执（{detail}），请查询原操作"
+        )))
+    }
+
+    // A second prepare can select another cartridge if the first RPC never arrived.
+    pub(super) fn shared_ie_proof(
+        &self,
+        base: &str,
+        recover: bool,
+        body: &[u8],
+    ) -> Result<Response> {
+        let headers = &[("content-type", "application/json")];
+        if recover {
+            let reply =
+                self.retry_request("POST", &format!("{base}/recover"), Some(body), headers)?;
+            if matches!(reply.status, 404 | 405 | 409) {
+                return Err(invalid(
+                    "无法恢复原介质绑定，请保留原请求文件，先核实原请求状态和现场介质，再决定是否另建请求文件",
+                ));
+            }
+            return Ok(reply);
+        }
+        self.single_gateway()
+            .retry_request("POST", &format!("{base}/prepare"), Some(body), headers)
     }
 
     pub(super) fn retry_request(
@@ -144,21 +211,14 @@ impl FdbClient {
             };
         let mut attempt = 0;
         loop {
-            for (index, endpoint) in self.transport.endpoints.iter().enumerate() {
+            for endpoint in &self.transport.endpoints {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     return Err(connection_error("重试预算已耗尽"));
                 }
-                // A single-pass GET has only one pass. Reserve time for every
-                // remaining gateway, sharing any unused time with later ones.
-                let budget = if single_attempt && method == "GET" {
-                    remaining / (self.transport.endpoints.len() - index) as u32
-                } else {
-                    remaining
-                };
                 let result = rt.block_on(async {
                     tokio::time::timeout(
-                        budget.min(self.transport.io_timeout),
+                        remaining.min(self.transport.io_timeout),
                         rpc_once(endpoint, method, route, body, headers),
                     )
                     .await
@@ -282,52 +342,6 @@ async fn exchange(
         status,
         body: bytes,
     })
-}
-
-#[test]
-fn move_polling_preserves_the_original_clients_failover() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
-    let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
-    let healthy = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoints = [
-        stalled.local_addr().unwrap().to_string(),
-        healthy.local_addr().unwrap().to_string(),
-    ];
-    let budget = Duration::from_secs(2);
-    let client = FdbClient::new(endpoints.clone())
-        .unwrap()
-        .with_timeouts(Duration::ZERO, budget);
-    for round in 0..4 {
-        assert_eq!(
-            client.polling_attempt(round, budget).transport.endpoints,
-            [endpoints[round % 2].clone()]
-        );
-    }
-    let server = std::thread::spawn(move || {
-        let (mut socket, _) = healthy.accept().unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        for line in BufReader::new(&socket).lines() {
-            if line.unwrap().is_empty() {
-                break;
-            }
-        }
-        write!(
-            socket,
-            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
-        )
-        .unwrap();
-    });
-    assert_eq!(
-        client
-            .retry_request("GET", "/status", None, &[])
-            .unwrap()
-            .status,
-        200
-    );
-    server.join().unwrap();
 }
 
 #[test]

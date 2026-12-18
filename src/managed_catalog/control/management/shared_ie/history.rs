@@ -21,12 +21,16 @@ impl ManagedCatalog {
     ) -> ElementAddressMap {
         use crate::managed_catalog::drive_ownership::{self, Phase};
         let tr = self.db.create_trx().unwrap();
-        let sim = crate::scsi::sim::SimLibrary::new(1, 4, 1);
-        let device = sim.changer();
-        let map = crate::changer::commands::MediumChanger::new(&device)
-            .load_address_map()
-            .unwrap()
-            .clone();
+        let map = ElementAddressMap {
+            transport_start: 0,
+            transport_count: 1,
+            storage_start: 1001,
+            storage_count: 4,
+            ie_start: 101,
+            ie_count: 1,
+            dt_start: 1,
+            dt_count: 1,
+        };
         if bind {
             save(
                 &tr,
@@ -87,20 +91,6 @@ impl ManagedCatalog {
         } else {
             tr.clear(&native);
         }
-        tr.commit().await.unwrap();
-    }
-
-    pub(crate) async fn drive_identity_fault_fixture(&self, serial: &str, identity: Uuid) {
-        let tr = self.db.create_trx().unwrap();
-        write(&tr, &physical_key(serial, 0x01, b"T001L8"), &identity).unwrap();
-        tr.commit().await.unwrap();
-    }
-
-    pub(crate) async fn unbound_mount_fixture(&self, serial: &str, label: &str, id: Uuid) {
-        let tr = self.db.create_trx().unwrap();
-        check_identity(&tr, serial, label, id, false).await.unwrap();
-        tr.clear(&identity_key(id));
-        tr.clear(&physical_key(serial, 0x01, label.as_bytes()));
         tr.commit().await.unwrap();
     }
 }
@@ -203,75 +193,6 @@ pub(in crate::managed_catalog) async fn require_no_direct_history(
 
 fn barcode_key(serial: &str, barcode: &str) -> Vec<u8> {
     physical_key(serial, b'H', barcode.as_bytes())
-}
-
-#[cfg(test)]
-impl ManagedCatalog {
-    pub(crate) async fn stored_conflict_fixture(&self, serial: &str, native: bool) {
-        let tr = self.db.create_trx().unwrap();
-        let mut history = read::<MediaHistory>(&tr, &barcode_key(serial, "TAKE01L8"))
-            .await
-            .unwrap()
-            .unwrap();
-        history.barcode = "NEXT01L8".into();
-        if !native {
-            history.logical_library = Some(Uuid::new_v4());
-        }
-        history.outside = false;
-        history.home += 1;
-        write(&tr, &home_key(serial, history.home), &history.barcode).unwrap();
-        write(&tr, &barcode_key(serial, &history.barcode), &history).unwrap();
-        tr.commit().await.unwrap();
-    }
-
-    pub(crate) async fn stored_evidence_fixture(
-        &self,
-        serial: &str,
-        reverse: Option<&str>,
-        foreign: bool,
-        forward: bool,
-    ) {
-        let tr = self.db.create_trx().unwrap();
-        let barcode = "NEXT01L8";
-        let history = read::<MediaHistory>(&tr, &barcode_key(serial, barcode))
-            .await
-            .unwrap()
-            .unwrap();
-        if !forward {
-            tr.clear(&barcode_key(serial, barcode));
-        }
-        let key = home_key(serial, history.home);
-        if let Some(label) = reverse {
-            write(&tr, &key, &label).unwrap();
-        } else {
-            tr.clear(&key);
-        }
-        let ns = history.namespace;
-        let assignment = foreign.then(|| (Uuid::new_v4(), Uuid::new_v4()));
-        let home = json!({"version":1,"namespace":ns,"library":serial,"barcode":barcode,
-            "pool":assignment.map(|a|a.0),"volume":assignment.map(|a|a.1),"home":history.home,
-            "epoch":1,"operation":Uuid::new_v4(),"fingerprint":"0".repeat(64)});
-        write(&tr, &native_device::home_key(ns, serial, barcode), &home).unwrap();
-        tr.commit().await.unwrap();
-    }
-
-    pub(crate) async fn conflict_return_owner_fixture(
-        &self,
-        serial: &str,
-        barcode: &str,
-        inside: bool,
-    ) {
-        let tr = self.db.create_trx().unwrap();
-        let key = barcode_key(serial, barcode);
-        let mut history = read::<MediaHistory>(&tr, &key).await.unwrap().unwrap();
-        if inside {
-            history.outside = false;
-        } else {
-            history.logical_library = Some(Uuid::new_v4());
-        }
-        write(&tr, &key, &history).unwrap();
-        tr.commit().await.unwrap();
-    }
 }
 
 #[cfg(test)]

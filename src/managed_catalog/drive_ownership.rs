@@ -447,18 +447,6 @@ pub(in crate::managed_catalog) async fn require_at(
 }
 
 impl ManagedCatalog {
-    #[cfg(test)]
-    pub(crate) async fn fixture_drive_returned(&self, ns: Uuid, serial: &str, drive: &str) {
-        let tr = self.db.create_trx().unwrap();
-        let key = owner_key(ns, serial, drive);
-        let mut record = current(&tr, &key).await.unwrap().unwrap();
-        assert!(matches!(record.phase, Phase::Idle | Phase::Reading { .. }));
-        assert!(!record.identity_wait);
-        record.phase = Phase::Idle;
-        store(&tr, &key, record).unwrap();
-        tr.commit().await.unwrap();
-    }
-
     pub(crate) async fn require_drive_read_fence(
         &self,
         serial: &str,

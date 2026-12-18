@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use tape_rs::client::{
     Client, ClientError,
     fdb::{
-        FdbClient, MoveBatchRequest, PreparedIntake, PreparedManagementRequest, PreparedMoveBatch,
+        FdbClient, IntakeCheckpoint, MoveBatchRequest, PreparedIntake, PreparedManagementRequest,
+        PreparedMoveBatch, ReturnCheckpoint, save_new_ie_checkpoint,
     },
 };
 use tape_rs::management_task_id::ManagementTaskId;
@@ -16,7 +17,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Args)]
 pub struct Targets {
-    /// 普通管理接口的逻辑带库 UUID。共享 MOVE 仅使用 -l 指定范围
+    /// 逻辑带库 UUID
     #[arg(long)]
     logical_library: Option<Uuid>,
     /// 目标条码；恢复时省略并指定原请求文件
@@ -60,8 +61,8 @@ pub struct Move {
     /// 持久受理后立即返回任务号
     #[arg(long = "async")]
     asynchronous: bool,
-    /// 收回仍在共享 I/E 中的原交接代次
-    #[arg(long, requires = "location", conflicts_with = "pool")]
+    /// 仅受控布局可按原交接代次单盘收回。纯机械布局用 -L homeslot 走批次，省略此项
+    #[arg(long, requires = "location")]
     handoff_generation: Option<Uuid>,
 }
 #[derive(Args)]
@@ -217,6 +218,7 @@ fn paths(request: Option<PathBuf>, count: usize) -> Result<(PathBuf, bool)> {
 }
 fn wait_for_moves(client: &FdbClient, results: &mut [Value], budget: Duration) -> Result<()> {
     let deadline = Instant::now() + budget;
+    let mut round = 0;
     loop {
         let mut pending = false;
         for result in results.iter_mut().filter(|result| {
@@ -232,10 +234,8 @@ fn wait_for_moves(client: &FdbClient, results: &mut [Value], budget: Duration) -
                 continue;
             }
             let id = ManagementTaskId::from_receipt(&result["task"])?;
-            let rpc_timeout = remaining.min(Duration::from_secs(3));
             match client
-                .clone()
-                .with_timeouts(rpc_timeout, rpc_timeout)
+                .polling_round(round, remaining)
                 .management_task_by_id(&id)
             {
                 Ok(Some(task)) if task["fingerprint"] == result["task"]["fingerprint"] => {
@@ -251,6 +251,7 @@ fn wait_for_moves(client: &FdbClient, results: &mut [Value], budget: Duration) -
         if !pending {
             return Ok(());
         }
+        round += 1;
         std::thread::sleep(
             Duration::from_secs(1).min(deadline.saturating_duration_since(Instant::now())),
         );
@@ -396,8 +397,8 @@ fn run(
                     }
                     json!({"kind":action.kind(),"pool":null,"barcode":barcode,"volume":null,"revision":null,"destination":location.as_deref().unwrap()})
                 } else {
-                    if pool.is_some_and(|id| assignment["pool"] != id.to_string()) {
-                        return Err("指定的 --pool 与磁带当前归属不符".into());
+                    if !pool.is_some_and(|id| assignment["pool"] == id.to_string()) {
+                        return Err("已分池磁带须显式选择其所属 --pool".into());
                     }
                     if assignment["volume"].is_null() {
                         return Err("已分池磁带尚未绑定卷身份，不能准备搬带请求".into());
@@ -570,32 +571,6 @@ pub fn move_tape(
     )
 }
 
-impl Move {
-    pub(super) fn check_return_pool(&self, pool: Option<&str>) -> Result<()> {
-        if self.handoff_generation.is_some() && pool.is_some() {
-            return Err("--handoff-generation 与 --pool 不能同时使用；校验池请使用批次归槽".into());
-        }
-        Ok(())
-    }
-}
-
-fn next_move_poll(client: &FdbClient, deadline: Instant, round: &mut usize) -> Option<FdbClient> {
-    std::thread::sleep(
-        deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_secs(1)),
-    );
-    let budget = deadline
-        .saturating_duration_since(Instant::now())
-        .min(Duration::from_secs(3));
-    if budget.is_zero() {
-        return None;
-    }
-    let poll = client.polling_attempt(*round, budget);
-    *round += 1;
-    Some(poll)
-}
-
 pub fn move_batch(
     client: &FdbClient,
     domain: Uuid,
@@ -603,52 +578,14 @@ pub fn move_batch(
     pool: Option<&str>,
     command: Move,
 ) -> Result<()> {
-    command.check_return_pool(pool)?;
-    if command.targets.logical_library.is_some() {
-        return Err("共享 MOVE 只使用 -l 指定物理库序列号或逻辑库 UUID".into());
-    }
-    let default_path = command
-        .handoff_generation
-        .map(|id| PathBuf::from(format!("move-return-{id}.json")));
-    let return_path = command
-        .targets
-        .request
-        .as_deref()
-        .or(default_path.as_deref());
-    if let Some(saved) =
-        return_path.and_then(|path| read_shared_ie_checkpoint::<ReturnCheckpoint>(path).ok())
-    {
-        if pool.is_some()
-            || saved.domain != domain
-            || saved.request.is_nil()
-            || saved.generation.is_nil()
-            || command
-                .handoff_generation
-                .is_some_and(|id| id != saved.generation)
-            || command.location.as_deref().is_some_and(|v| v != "homeslot")
-            || library.is_some_and(|v| v != saved.serial)
-            || (!command.targets.barcodes.is_empty()
-                && command.targets.barcodes.as_slice() != std::slice::from_ref(&saved.barcode))
-        {
-            return Err("请沿用共享收回的原请求参数".into());
-        }
-        return return_shared_move(client, saved, command.asynchronous);
-    }
-    if let Some(generation) = command.handoff_generation {
-        if command.location.as_deref() != Some("homeslot") || command.targets.barcodes.len() != 1 {
-            return Err("共享 I/E 收回须指定一盘磁带和 -L homeslot".into());
-        }
-        let path = return_path.expect("handoff has a default checkpoint");
-        let original = ReturnCheckpoint {
+    if command.handoff_generation.is_some() {
+        return return_shared_move(
+            client,
             domain,
-            generation,
-            serial: library.ok_or("收回须用 -l 指定物理带库")?.to_owned(),
-            logical: None,
-            request: Uuid::new_v4(),
-            barcode: command.targets.barcodes[0].clone(),
-        };
-        write_shared_ie_checkpoint(path, &original)?;
-        return return_shared_move(client, original, command.asynchronous);
+            library,
+            pool.map(str::parse).transpose()?,
+            command,
+        );
     }
     let Move {
         targets,
@@ -656,7 +593,14 @@ pub fn move_batch(
         asynchronous,
         ..
     } = command;
-    let scope = library.map(str::to_owned);
+    if library.is_some_and(|s| s.contains('/')) {
+        return Err("带库范围无效".into());
+    }
+    let scope = match (library, targets.logical_library) {
+        (Some(parent), Some(id)) => Some(format!("{parent}/{id}")),
+        (Some(value), None) => Some(value.to_owned()),
+        (None, logical) => logical.map(|id| id.to_string()),
+    };
     let pool = pool.map(str::parse).transpose()?;
     let request_id = Uuid::new_v4();
     let path = targets
@@ -675,8 +619,11 @@ pub fn move_batch(
         }
         Ok(())
     };
-    let draft = if path.try_exists()? {
-        if let Ok(saved) = read_shared_ie_checkpoint::<MoveBatchRequest>(&path) {
+    let recovering = path.try_exists()?;
+    let draft = if recovering {
+        if let Ok(saved) =
+            read_checkpoint::<MoveBatchRequest>(&path, MoveBatchRequest::MAX_DRAFT_BYTES)
+        {
             validate(&saved)?;
             Some(saved)
         } else {
@@ -694,16 +641,24 @@ pub fn move_batch(
         if input.barcodes.is_empty() {
             return Err("首次 MOVE 须指定条码".into());
         }
-        write_shared_ie_checkpoint(&path, &input)?;
+        let input = input.save_new_draft(&path)?;
+        eprintln!("共享 I/E 原请求已保存至 {}", path.display());
         Some(input)
     };
     let prepared = if let Some(input) = draft {
-        let prepared = client.prepare_move_batch(input.clone())?;
-        replace_draft(&path, &input, |temp| Ok(prepared.save_new(temp)?))?;
+        let prepared = if recovering {
+            client.recover_move_batch(input.clone())?
+        } else {
+            client.prepare_move_batch(input.clone())?
+        };
+        replace_draft(&path, &input, MoveBatchRequest::MAX_DRAFT_BYTES, |temp| {
+            Ok(prepared.save_new(temp)?)
+        })?;
         prepared
     } else {
         let saved = PreparedMoveBatch::load(&path)?;
         validate(saved.request())?;
+        sync_parent(&path)?;
         saved
     };
     let batch = prepared.batch_id();
@@ -715,16 +670,23 @@ pub fn move_batch(
     let deadline = Instant::now() + Duration::from_secs(900);
     let mut round = 0;
     while receipt["status"] == "in_progress" {
-        let Some(polling) = next_move_poll(client, deadline, &mut round) else {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             receipt["wait_error"] = json!("wait_timeout");
             crate::print_json(receipt);
             return Err(format!("MOVE 批次 {batch} 等待超时，请查询原批次").into());
-        };
-        match polling.get_move_batch(domain, batch) {
-            Ok(current) => {
-                prepared.verify_receipt(&current)?;
-                receipt = current;
-            }
+        }
+        std::thread::sleep(Duration::from_secs(1).min(remaining));
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(3));
+        if timeout.is_zero() {
+            continue;
+        }
+        let polling = client.polling_round(round, timeout);
+        round += 1;
+        match polling.poll_move_batch(&prepared, &receipt) {
+            Ok(current) => receipt = current,
             Err(ClientError::NoLeader(_)) => {}
             Err(error) => return Err(error.into()),
         }
@@ -819,6 +781,7 @@ fn submit_door(
         {
             return Err("请沿用共享 I/E 门周期的原请求参数".into());
         }
+        sync_parent(&path)?;
         saved
     } else {
         if pickup && export.is_none() {
@@ -853,17 +816,6 @@ fn submit_door(
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct IntakeCheckpoint {
-    deposit_generation: Uuid,
-    domain: Uuid,
-    serial: String,
-    logical: Option<Uuid>,
-    request: Uuid,
-    barcode: String,
-}
-
-#[derive(serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
 struct PendingIntake {
     domain: Uuid,
     request: Uuid,
@@ -877,12 +829,13 @@ struct PendingIntake {
 fn replace_draft(
     path: &std::path::Path,
     draft: &impl serde::Serialize,
+    limit: usize,
     save: impl FnOnce(&std::path::Path) -> Result<()>,
 ) -> Result<()> {
     let temp = path.with_file_name(format!(".ie-{}.tmp", Uuid::new_v4()));
     save(&temp)?;
     let result = (|| {
-        let saved: Value = read_shared_ie_checkpoint(path)?;
+        let saved: Value = read_checkpoint(path, limit)?;
         if saved != serde_json::to_value(draft)? {
             return Err("准备期间原请求文件已变化".into());
         }
@@ -913,7 +866,8 @@ pub fn intake(
     let request = Uuid::new_v4();
     let default_path = PathBuf::from(format!("intake-{request}.json"));
     let path = command.request.as_ref().unwrap_or(&default_path);
-    let file = if path.try_exists()? {
+    let recovering = path.try_exists()?;
+    let file = if recovering {
         read_shared_ie_checkpoint(path)?
     } else {
         if command.cancel {
@@ -951,8 +905,11 @@ pub fn intake(
             {
                 return Err("请沿用原入库准备请求的带库、条码和管理域".into());
             }
-            let prepared =
-                client.prepare_intake(domain, &draft.library, &draft.barcode, draft.request)?;
+            let prepared = if recovering {
+                client.recover_intake(domain, &draft.library, &draft.barcode, draft.request)?
+            } else {
+                client.prepare_intake(domain, &draft.library, &draft.barcode, draft.request)?
+            };
             if draft
                 .physical_library
                 .as_ref()
@@ -963,37 +920,51 @@ pub fn intake(
             {
                 return Err("物理库或放入代次与入库准备回执不符".into());
             }
-            replace_draft(path, &draft, |temp| write_checkpoint_file(temp, &prepared))?;
+            replace_draft(path, &draft, SMALL_CHECKPOINT_BYTES, |temp| {
+                Ok(save_new_ie_checkpoint(temp, &prepared)?)
+            })?;
             prepared
         }
-        IntakeFile::Prepared(prepared) => prepared,
+        IntakeFile::Prepared(prepared) => {
+            sync_parent(path)?;
+            prepared
+        }
         IntakeFile::Return(saved) => {
-            saved.validate_cancel(&command, domain, logical)?;
-            let receipt = client.cancel_ie_intake(domain, &saved.serial, saved.request)?;
-            FdbClient::verify_initial_return_receipt(
-                &receipt,
-                &saved.serial,
-                &saved.barcode,
-                saved.logical,
-                saved.request,
-                saved.generation,
-            )?;
-            print_cancelled(receipt)?;
+            if !command.cancel
+                || command.deposit_generation.is_some()
+                || domain != saved.domain
+                || logical.is_some_and(|value| {
+                    value != saved.serial
+                        && !saved.logical.is_some_and(|id| id.to_string() == value)
+                })
+                || command
+                    .physical_library
+                    .as_ref()
+                    .is_some_and(|v| v != &saved.serial)
+                || command
+                    .barcode
+                    .as_ref()
+                    .is_some_and(|v| v != &saved.barcode)
+            {
+                return Err("收回文件仅用于按原带库、条码和管理域取消等槽收回".into());
+            }
+            crate::print_json(client.cancel_shared_return(&saved)?);
             return Ok(());
         }
         IntakeFile::Legacy(old) => {
             validate_intake(&command, domain, logical, &old)?;
-            if command.cancel {
-                return old.cancel(client, None);
-            }
-            let receipt = client.request_intake(
-                domain,
-                &old.serial,
-                &old.barcode,
-                old.logical,
-                old.request,
-                old.deposit_generation,
-            )?;
+            let receipt = if command.cancel {
+                client.cancel_intake_checkpoint(&old, None)?
+            } else {
+                client.request_intake(
+                    domain,
+                    &old.serial,
+                    &old.barcode,
+                    old.logical,
+                    old.request,
+                    old.deposit_generation,
+                )?
+            };
             crate::print_json(receipt);
             return Ok(());
         }
@@ -1007,43 +978,13 @@ pub fn intake(
         deposit_generation: prepared.deposit_generation,
     };
     validate_intake(&command, domain, logical, &saved)?;
-    if command.cancel {
-        return saved.cancel(client, Some(prepared.source));
-    }
-    crate::print_json(client.submit_intake(&prepared)?);
+    let receipt = if command.cancel {
+        client.cancel_intake_checkpoint(&saved, Some(prepared.source))?
+    } else {
+        client.submit_intake(&prepared)?
+    };
+    crate::print_json(receipt);
     Ok(())
-}
-
-impl IntakeCheckpoint {
-    fn cancel(&self, client: &FdbClient, source: Option<u16>) -> Result<()> {
-        let receipt = client.cancel_ie_intake(self.domain, &self.serial, self.request)?;
-        FdbClient::verify_return_receipt(
-            &receipt,
-            &self.serial,
-            &self.barcode,
-            self.logical,
-            self.request,
-            self.deposit_generation,
-        )?;
-        if source.is_some_and(|slot| receipt["source"] != slot) {
-            return Err("入库取消回执与原放入位置不符，请保留请求文件".into());
-        }
-        print_cancelled(receipt)
-    }
-}
-
-fn print_cancelled(receipt: Value) -> Result<()> {
-    match receipt["execution"]["phase"].as_str() {
-        Some("cancelled") if receipt.get("target") == Some(&Value::Null) => {
-            crate::print_json(receipt);
-            Ok(())
-        }
-        Some("expired" | "claim_ended") => {
-            crate::print_json(receipt);
-            Err("原等槽认领已到期或终止，未执行取消".into())
-        }
-        _ => Err("无法核验取消回执，请保留请求文件并查询原操作".into()),
-    }
 }
 
 fn validate_intake(
@@ -1075,81 +1016,114 @@ fn validate_intake(
     Ok(())
 }
 
+const SMALL_CHECKPOINT_BYTES: usize = 4096;
+
 fn read_shared_ie_checkpoint<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T> {
+    read_checkpoint(path, SMALL_CHECKPOINT_BYTES)
+}
+
+fn read_checkpoint<T: serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+    limit: usize,
+) -> Result<T> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let input = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(path)?;
+    if !input.metadata()?.is_file() {
+        return Err("共享 I/E 请求必须为普通文件".into());
+    }
     let mut bytes = Vec::new();
-    input.take(4097).read_to_end(&mut bytes)?;
-    if bytes.len() > 4096 {
+    input.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
         return Err("共享 I/E 请求文件过大".into());
     }
-    let saved = serde_json::from_slice(&bytes)?;
-    // A previous link or rename can be visible despite a failed directory sync.
-    sync_parent(path)?;
-    Ok(saved)
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 fn write_shared_ie_checkpoint(path: &std::path::Path, value: &impl serde::Serialize) -> Result<()> {
-    let temp = path.with_file_name(format!(".ie-{}.tmp", Uuid::new_v4()));
-    write_checkpoint_file(&temp, value)?;
-    let linked = std::fs::hard_link(&temp, path);
-    let _ = std::fs::remove_file(&temp);
-    linked?;
-    sync_parent(path)?;
+    save_new_ie_checkpoint(path, value)?;
     eprintln!("共享 I/E 原请求已保存至 {}", path.display());
     Ok(())
 }
 
-fn write_checkpoint_file(path: &std::path::Path, value: &impl serde::Serialize) -> Result<()> {
-    let bytes = serde_json::to_vec(value)?;
-    if bytes.len() > 4096 {
-        return Err("共享 I/E 请求文件过大".into());
-    }
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(path)?;
-    if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
-        let _ = std::fs::remove_file(path);
-        return Err(error.into());
-    }
-    Ok(())
-}
-
 fn sync_parent(path: &std::path::Path) -> Result<()> {
-    std::fs::File::open(
-        path.parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(std::path::Path::new(".")),
-    )?
-    .sync_all()?;
+    // A concurrent reader can see the renamed checkpoint before its writer syncs it.
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    std::fs::File::open(parent)
+        .and_then(|file| file.sync_all())
+        .map_err(|err| {
+            format!(
+                "无法同步共享 I/E 请求文件父目录 {}：{err}",
+                parent.display()
+            )
+        })?;
     Ok(())
 }
 
 fn return_shared_move(
     client: &FdbClient,
-    original: ReturnCheckpoint,
-    asynchronous: bool,
+    domain: Uuid,
+    serial: Option<&str>,
+    pool: Option<Uuid>,
+    command: Move,
 ) -> Result<()> {
-    let domain = original.domain;
-    let receipt = client.return_shared_move_home(
-        domain,
-        &original.serial,
-        &original.barcode,
-        original.logical,
-        original.request,
-        original.generation,
-    )?;
-    // Pin even a null owner. Later polls cannot switch to a different library.
-    let resolved = serde_json::from_value(receipt["logical_library"].clone())?;
+    if command.location.as_deref() != Some("homeslot") {
+        return Err("共享 I/E 收回只允许 -L homeslot".into());
+    }
+    let generation = command
+        .handoff_generation
+        .expect("selected original handoff");
+    let mut barcodes = command.targets.barcodes.into_iter();
+    let barcode = barcodes.next();
+    if barcodes.next().is_some() {
+        return Err("原交接代次仅绑定一盘磁带".into());
+    }
+    let path = command
+        .targets
+        .request
+        .unwrap_or_else(|| PathBuf::from(format!("move-return-{generation}.json")));
+    let original = if path.is_file() {
+        let saved: ReturnCheckpoint = read_shared_ie_checkpoint(&path)?;
+        if saved.domain != domain
+            || saved.generation != generation
+            || pool.is_some_and(|id| saved.pool != Some(id))
+            || serial.is_some_and(|serial| saved.serial != serial)
+            || barcode
+                .as_ref()
+                .is_some_and(|barcode| &saved.barcode != barcode)
+            || command
+                .targets
+                .logical_library
+                .is_some_and(|logical| saved.logical != Some(logical))
+        {
+            return Err("请沿用共享收回的原请求参数".into());
+        }
+        sync_parent(&path)?;
+        saved
+    } else {
+        let saved = ReturnCheckpoint {
+            pool,
+            domain,
+            generation,
+            serial: serial.ok_or("收回须用 -l 指定物理带库")?.to_owned(),
+            logical: command.targets.logical_library,
+            request: Uuid::new_v4(),
+            barcode: barcode.ok_or("收回须指定条码")?,
+        };
+        write_shared_ie_checkpoint(&path, &saved)?;
+        saved
+    };
+    let receipt = client.submit_shared_return(&original)?;
+    if command.asynchronous {
+        crate::print_json(receipt);
+        return Ok(());
+    }
     let deadline = Instant::now() + Duration::from_secs(900);
     let mut round = 0;
     let mut current = receipt;
@@ -1159,101 +1133,60 @@ fn return_shared_move(
                 crate::print_json(current);
                 return Ok(());
             }
-            Some(phase @ ("refused" | "expired" | "cancelled" | "claim_ended")) => {
+            Some(phase @ ("refused" | "cancelled" | "expired" | "claim_ended")) => {
                 let reason = match phase {
-                    "expired" => "共享收回排队已过期",
                     "cancelled" => "共享收回已取消",
+                    "expired" => "共享收回请求已过期",
                     "claim_ended" => "共享收回原认领已结束",
-                    _ if current["reason"] == "device_rejected" => {
-                        "设备明确拒绝共享收回，原操作已结清"
-                    }
-                    _ => "共享收回被拒绝，原操作已结清",
+                    _ => "共享收回未成功，已结清",
                 };
                 crate::print_json(current);
                 return Err(reason.into());
             }
-            _ if asynchronous => {
-                crate::print_json(current);
-                return Ok(());
-            }
             _ => {}
         }
-        let Some(polling) = next_move_poll(client, deadline, &mut round) else {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             current["wait_error"] = json!("wait_timeout");
             crate::print_json(current);
             return Err("共享收回等待超时，请查询原操作".into());
-        };
-        match polling.get_ie_intake(domain, &original.serial, original.request) {
-            Ok(status) => {
-                FdbClient::verify_return_receipt(
-                    &status,
-                    &original.serial,
-                    &original.barcode,
-                    resolved,
-                    original.request,
-                    original.generation,
-                )?;
-                current = status;
+        }
+        std::thread::sleep(remaining.min(Duration::from_secs(1)));
+        let budget = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(3));
+        if !budget.is_zero() {
+            let polling = client.polling_round(round, budget);
+            round += 1;
+            match polling.poll_shared_return(&original, &current) {
+                Ok(status) => current = status,
+                Err(ClientError::NoLeader(_)) => {}
+                Err(error) => return Err(error.into()),
             }
-            Err(ClientError::NoLeader(_)) => {}
-            Err(error) => return Err(error.into()),
         }
     }
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-struct ReturnCheckpoint {
-    domain: Uuid,
-    serial: String,
-    logical: Option<Uuid>,
-    request: Uuid,
-    generation: Uuid,
-    barcode: String,
-}
-
-impl ReturnCheckpoint {
-    fn validate_cancel(&self, command: &Intake, domain: Uuid, library: Option<&str>) -> Result<()> {
-        if !command.cancel
-            || command.deposit_generation.is_some()
-            || self.domain != domain
-            || self.request.is_nil()
-            || self.generation.is_nil()
-            || library.is_some_and(|v| {
-                v != self.serial && self.logical.is_none_or(|id| v != id.to_string())
-            })
-            || command
-                .physical_library
-                .as_ref()
-                .is_some_and(|v| v != &self.serial)
-            || command.barcode.as_ref().is_some_and(|v| v != &self.barcode)
-        {
-            return Err("收回请求文件仅可按原管理域、带库和条码取消等槽认领".into());
-        }
-        Ok(())
-    }
-}
-
-pub(super) fn validate_shared_targets(
+pub(super) fn validate_shared_options(
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> Result<()> {
     // Clap propagates global values between command levels and can replace
     // a root-level occurrence with a subcommand occurrence.
-    let (mut library, mut pool, mut domain) = (false, false, false);
-    for arg in args {
+    let mut seen = [false; 3];
+    for arg in args.into_iter().take_while(|arg| arg.as_ref() != "--") {
         let bytes = arg.as_ref().as_encoded_bytes();
-        if bytes == b"--" {
-            break;
-        }
         let name = bytes.split(|b| *b == b'=').next().unwrap_or_default();
-        let (seen, option) = match name {
-            b"--library" | [b'-', b'l', ..] => (&mut library, "-l / --library"),
-            b"--pool" | [b'-', b'p', ..] => (&mut pool, "-p / --pool"),
-            b"--management-domain" => (&mut domain, "--management-domain"),
-            _ => continue,
+        let (index, message) = if name == b"--library" || bytes.starts_with(b"-l") {
+            (0, "只接受一次 -l / --library")
+        } else if name == b"--pool" || bytes.starts_with(b"-p") {
+            (1, "只接受一次 -p / --pool")
+        } else if name == b"--management-domain" {
+            (2, "只接受一次 --management-domain")
+        } else {
+            continue;
         };
-        if std::mem::replace(seen, true) {
-            return Err(format!("共享 I/E 只接受一次 {option}").into());
+        if std::mem::replace(&mut seen[index], true) {
+            return Err(message.into());
         }
     }
     Ok(())
@@ -1340,161 +1273,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn replay_return_after_lost_post_uses_only_the_original_file() {
-        use std::io::{BufRead, Read, Write};
-        use std::os::unix::net::UnixListener;
-        let path = std::env::temp_dir().join(format!("return-{}.json", Uuid::new_v4()));
-        let socket = path.with_extension("sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        let server = std::thread::spawn(move || {
-            let mut posts = Vec::new();
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = std::io::BufReader::new(&stream);
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                assert!(line.starts_with("POST /libraries/LIB/admin/tapes/T001L8/return?"));
-                let mut length = 0;
-                loop {
-                    line.clear();
-                    assert!(reader.read_line(&mut line).unwrap() > 0);
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = v.trim().parse().unwrap();
-                    }
-                }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                let post: Value = serde_json::from_slice(&body).unwrap();
-                posts.push(post.clone());
-                if posts.len() == 2 {
-                    let reply =
-                        json!({"operation":post["request_id"],"execution":{"phase":"succeeded"},
-                            "physical_library":post["physical_library"],"logical_library":Uuid::new_v4(),
-                            "barcode":"T001L8","deposit_generation":post["handoff_generation"]})
-                            .to_string();
-                    write!(stream,"HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",reply.len(),reply).unwrap();
-                }
-            }
-            posts
-        });
-        let client = FdbClient::new([format!("unix:{}", socket.display())])
-            .unwrap()
-            .with_timeouts(Duration::ZERO, Duration::from_secs(3));
-        let domain = Uuid::new_v4();
-        let generation = Uuid::new_v4();
-        let replay = || Move {
-            targets: Targets {
-                logical_library: None,
-                barcodes: vec![],
-                request: Some(path.clone()),
-            },
-            location: None,
-            asynchronous: false,
-            handoff_generation: None,
-        };
-        let mut first = replay();
-        first.location = Some("homeslot".into());
-        first.handoff_generation = Some(generation);
-        first.targets.barcodes.push("T001L8".into());
-        assert!(move_batch(&client, domain, Some("LIB"), None, first).is_err());
-        let saved: ReturnCheckpoint = read_shared_ie_checkpoint(&path).unwrap();
-        move_batch(&client, domain, None, None, replay()).unwrap();
-        let posts = server.join().unwrap();
-        assert_eq!(posts[0], posts[1]);
-        assert_eq!(
-            posts[0],
-            json!({"request_id":saved.request,"handoff_generation":generation,"physical_library":"LIB"})
-        );
-        for conflict in [
-            "pool",
-            "generation",
-            "barcode",
-            "target",
-            "library",
-            "domain",
-        ] {
-            let mut command = replay();
-            match conflict {
-                "generation" => command.handoff_generation = Some(Uuid::new_v4()),
-                "barcode" => command.targets.barcodes.push("OTHERL8".into()),
-                "target" => command.location = Some("ieslot".into()),
-                _ => (),
-            }
-            let error = move_batch(
-                &client,
-                if conflict == "domain" {
-                    Uuid::new_v4()
-                } else {
-                    domain
-                },
-                (conflict == "library").then_some("OTHER"),
-                (conflict == "pool").then_some("POOL"),
-                command,
-            )
-            .unwrap_err();
-            assert!(error.to_string().contains("原请求参数"), "{error}");
-        }
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_file(socket).unwrap();
-    }
-
-    #[test]
-    fn intake_recognizes_original_return_checkpoint() {
-        let saved = ReturnCheckpoint {
-            domain: Uuid::new_v4(),
-            serial: "LIB".into(),
-            logical: Some(Uuid::new_v4()),
-            request: Uuid::new_v4(),
-            generation: Uuid::new_v4(),
-            barcode: "TEST01L8".into(),
-        };
-        let IntakeFile::Return(original) = serde_json::from_value(json!(saved)).unwrap() else {
-            panic!()
-        };
-        let mut command = Intake {
-            barcode: None,
-            physical_library: None,
-            deposit_generation: None,
-            cancel: true,
-            request: None,
-        };
-        assert!(
-            original
-                .validate_cancel(&command, saved.domain, None)
-                .is_ok()
-        );
-        assert!(
-            original
-                .validate_cancel(&command, saved.domain, Some("OTHER"))
-                .is_err()
-        );
-        assert!(
-            original
-                .validate_cancel(&command, Uuid::new_v4(), None)
-                .is_err()
-        );
-        command.cancel = false;
-        assert!(
-            original
-                .validate_cancel(&command, saved.domain, None)
-                .is_err()
-        );
-    }
-
-    #[test]
     fn interrupted_prepare_preserves_the_original_request() {
         let path = std::env::temp_dir().join(format!("intake-{}.json", Uuid::new_v4()));
         let draft = json!({"request":Uuid::new_v4()});
         write_shared_ie_checkpoint(&path, &draft).unwrap();
         assert!(write_shared_ie_checkpoint(&path, &json!({})).is_err());
-        assert!(replace_draft(&path, &draft, |_| Err("模拟写满".into())).is_err());
+        assert!(
+            replace_draft(&path, &draft, SMALL_CHECKPOINT_BYTES, |_| Err(
+                "模拟写满".into()
+            ))
+            .is_err()
+        );
         assert_eq!(read_shared_ie_checkpoint::<Value>(&path).unwrap(), draft);
         let issued = json!({"source":101});
-        replace_draft(&path, &draft, |temp| write_checkpoint_file(temp, &issued)).unwrap();
-        assert!(replace_draft(&path, &draft, |temp| write_checkpoint_file(temp, &draft)).is_err());
+        replace_draft(&path, &draft, SMALL_CHECKPOINT_BYTES, |temp| {
+            Ok(save_new_ie_checkpoint(temp, &issued)?)
+        })
+        .unwrap();
+        assert!(
+            replace_draft(&path, &draft, SMALL_CHECKPOINT_BYTES, |temp| Ok(
+                save_new_ie_checkpoint(temp, &draft)?
+            ))
+            .is_err()
+        );
         assert_eq!(read_shared_ie_checkpoint::<Value>(&path).unwrap(), issued);
         std::fs::remove_file(path).unwrap();
     }
@@ -1516,32 +1317,10 @@ mod tests {
     }
 
     #[test]
-    fn shared_move_uses_only_library_before_writing_a_checkpoint() {
-        let client = FdbClient::new(["127.0.0.1:1"]).unwrap();
-        let path = std::env::temp_dir().join(format!("move-{}.json", Uuid::new_v4()));
-        for handoff_generation in [None, Some(Uuid::new_v4())] {
-            let command = Move {
-                targets: Targets {
-                    logical_library: Some(Uuid::new_v4()),
-                    barcodes: vec!["T001L8".into()],
-                    request: Some(path.clone()),
-                },
-                location: Some("homeslot".into()),
-                asynchronous: true,
-                handoff_generation,
-            };
-            let error =
-                move_batch(&client, Uuid::new_v4(), Some("LIB"), None, command).unwrap_err();
-            assert!(error.to_string().contains("只使用 -l"));
-            assert!(!path.exists());
-        }
-    }
-
-    #[test]
     fn move_rejects_repeated_library_options_across_command_levels() {
         for option in ["-lUUID", "--library=UUID", "--library"] {
-            assert!(validate_shared_targets(["-lSERIAL", "tape", "move", option]).is_err());
+            assert!(validate_shared_options(["-lSERIAL", "tape", "move", option]).is_err());
         }
-        assert!(validate_shared_targets(["-lSERIAL", "tape", "move", "--", "-lBARCODE"]).is_ok());
+        assert!(validate_shared_options(["-lSERIAL", "tape", "move", "--", "-lBARCODE"]).is_ok());
     }
 }

@@ -436,15 +436,6 @@ async fn layout_at(tr: &Transaction, serial: &str) -> Result<Option<SharedIeLayo
     Ok(layout)
 }
 
-#[cfg(test)]
-async fn install_layout_at(tr: &Transaction, serial: &str, layout: &SharedIeLayout) -> Result<()> {
-    validate_physical_serial(serial)?;
-    if !layout.valid() || layout_at(tr, serial).await?.is_some() {
-        return Err(CatalogError::Invalid("共享 I/E 布局无效或已存在"));
-    }
-    write(tr, &physical_key(serial, b'l', &[]), layout)
-}
-
 pub(in crate::managed_catalog) async fn require_exclusive_ie_at(
     tr: &Transaction,
     serial: &str,
@@ -1115,47 +1106,6 @@ pub(in crate::managed_catalog) async fn confirm_export_at(
     record.target_placement = observed.target_placement;
     record.media_identity = observed.target_identity;
     save_export(tr, serial, &record)
-}
-
-#[cfg(test)]
-async fn cancel_export_at(
-    tr: &Transaction,
-    serial: &str,
-    binding: &SharedExport,
-    observed: &SharedIeObservation<'_>,
-) -> Result<()> {
-    if export_phase_at(tr, serial, binding).await? == SharedExportPhase::Cancelled {
-        return Ok(());
-    }
-    let mut record = require_reservation(tr, serial, binding).await?;
-    if record.phase != SharedExportPhase::Reserved {
-        return Err(CatalogError::PoolBusy);
-    }
-    require_layout_slot(tr, serial, binding).await?;
-    if record.station_continuity != observed.continuity
-        || record.source_placement != observed.source_placement
-        || !observed.confirms(binding, false)
-    {
-        return Err(CatalogError::Incomplete);
-    }
-    record.phase = SharedExportPhase::Cancelled;
-    save_export(tr, serial, &record)?;
-    for key in &reservation_keys(serial, binding) {
-        tr.clear(key);
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-async fn export_phase_at(
-    tr: &Transaction,
-    serial: &str,
-    binding: &SharedExport,
-) -> Result<SharedExportPhase> {
-    find_export(tr, serial, binding)
-        .await?
-        .map(|record| record.phase)
-        .ok_or(CatalogError::Invalid("缺少原共享 I/E 操作"))
 }
 
 fn local_principal_key() -> Vec<u8> {

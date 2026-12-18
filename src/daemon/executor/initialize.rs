@@ -123,6 +123,3 @@ pub(in crate::daemon) fn initialize_empty(
     }
     Ok(proof)
 }
-
-#[cfg(test)]
-mod tests;

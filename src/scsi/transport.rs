@@ -1,8 +1,7 @@
 //! `ScsiTransport`：SCSI 命令传输 seam。
 //!
 //! 上层（`TapeDrive`、`MediumChanger`、`Mam`、`LtfsVolume`）只依赖这个 trait，
-//! 不关心命令最终走 `SG_IO` ioctl（[`ScsiDevice`]）还是内存模拟器
-//! ([`crate::scsi::sim::SimTransport`])。三个 `execute_*` 的语义与
+//! 由 [`ScsiDevice`] 通过 `SG_IO` 执行。三个 `execute_*` 的语义与
 //! `ScsiDevice` 原有同名方法完全一致：GOOD 返回 `Ok`；CHECK CONDITION 且
 //! sense 非 NO SENSE/RECOVERED 返回 `TapeError::ScsiCommand`；其余状态按
 //! `ScsiDevice` 的分类返回对应错误。

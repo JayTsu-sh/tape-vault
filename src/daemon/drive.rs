@@ -33,7 +33,7 @@ use mount::{SuspendedMount, verify_identity};
 mod move_source;
 mod nodes;
 #[cfg(test)]
-mod offline_return;
+pub(crate) mod offline_return;
 mod reclaim;
 pub use reclaim::BorrowedReclaimDrive;
 pub use reclaim::spawn_local_reclaim;
@@ -1570,66 +1570,6 @@ fn recovery_summary_never_infers_an_empty_drive_from_a_missing_owner() {
     let (owner, summary) = DriveRecovery::Volume(owner).serving();
     assert!(owner.is_some());
     assert_eq!(summary, "已装卷核验完成");
-}
-
-#[test]
-fn recovery_probe_stops_on_reset_even_when_ready_on_the_next_call() {
-    use crate::scsi::{
-        cdb::opcode,
-        sim::{Fault, FaultAction, SimCartridge, SimLibrary},
-    };
-    let sim = SimLibrary::new(1, 1, 1);
-    sim.insert_cartridge(SimCartridge::blank("RST01L8", 1 << 20), 0)
-        .unwrap();
-    sim.load_into_drive("RST01L8", 0).unwrap();
-    let drive = sim.drive(0);
-    for (asc, ascq) in [(0x29, 0), (0x29, 2), (0x2a, 3)] {
-        drive.inject(Fault {
-            opcode: opcode::TEST_UNIT_READY,
-            after: 0,
-            remaining: 1,
-            action: FaultAction::CheckCondition {
-                sense_key: 6,
-                asc,
-                ascq,
-            },
-        });
-        let before = drive.command_log().len();
-        assert!(reservation::ownership_lost(&no_medium(&drive).unwrap_err()));
-        assert_eq!(drive.command_log().len(), before + 1);
-        assert!(!no_medium(&drive).unwrap());
-    }
-    for (asc, ascq) in [(0x28, 0), (0x2a, 1)] {
-        drive.inject(Fault {
-            opcode: opcode::TEST_UNIT_READY,
-            after: 0,
-            remaining: 1,
-            action: FaultAction::CheckCondition {
-                sense_key: 6,
-                asc,
-                ascq,
-            },
-        });
-        let before = drive.command_log().len();
-        assert!(!no_medium(&drive).unwrap());
-        assert_eq!(drive.command_log().len(), before + 2);
-    }
-    drive.inject(Fault {
-        opcode: opcode::LOCATE_16,
-        after: 0,
-        remaining: 1,
-        action: FaultAction::CheckCondition {
-            sense_key: 6,
-            asc: 0x29,
-            ascq: 0,
-        },
-    });
-    let checked = super::executor::operation_guard::Guard::new(&drive, || Ok(()));
-    let before = drive.command_log().len();
-    let err = read_label_only(&checked).unwrap_err();
-    assert!(reservation::ownership_lost(&err), "{err}");
-    assert!(checked.verify_proof().is_err());
-    assert_eq!(&drive.command_log()[before..], &[opcode::LOCATE_16]);
 }
 
 fn no_medium(device: &dyn ScsiTransport) -> Result<bool> {

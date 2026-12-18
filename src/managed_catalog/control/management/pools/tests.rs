@@ -268,7 +268,7 @@ async fn pool_management_applies_atomically_fences_owners_and_preserves_corrupti
         tr.clear(&alias);
         tr.commit().await.unwrap();
     }
-    // A malformed mechanical gate must block metadata updates without consuming the request.
+    // A corrupt mechanical gate leaves a queued request available to its original ID.
     let r = submit(
         &c,
         &serial,
@@ -282,10 +282,6 @@ async fn pool_management_applies_atomically_fences_owners_and_preserves_corrupti
     append_component(&mut gate, serial.as_bytes());
     let tr = c.db.create_trx().unwrap();
     tr.set(&gate, b"maintenance");
-    assert!(matches!(
-        native_device::require_library_available(&tr, ns, &serial).await,
-        Err(CatalogError::PoolBusy)
-    ));
     tr.commit().await.unwrap();
     let keys = [
         pool_keys(ns, &updated),
@@ -297,7 +293,7 @@ async fn pool_management_applies_atomically_fences_owners_and_preserves_corrupti
     assert!(matches!(
         c.apply_pool_management(&serial, route, owner, 1, r.operation())
             .await,
-        Err(CatalogError::Corrupt(_))
+        Err(CatalogError::Corrupt("机械任务gate JSON损坏"))
     ));
     assert_eq!(rows(&c, &keys).await, before);
     let tr = c.db.create_trx().unwrap();

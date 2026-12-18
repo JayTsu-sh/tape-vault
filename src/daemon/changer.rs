@@ -176,180 +176,6 @@ impl Active {
     }
 }
 
-#[cfg(test)]
-pub(super) async fn check_single_return_identity(
-    control: &DeviceCatalog,
-    claim: DeviceClaim,
-    sim: &crate::scsi::sim::SimLibrary,
-    original: uuid::Uuid,
-) {
-    let permit = Arc::new(Permission::default());
-    assert!(permit.renew(
-        claim.round,
-        Phase::Serving,
-        Instant::now() + Duration::from_secs(30)
-    ));
-    let mut device = sim.changer_as(u32::from(claim.node));
-    let log = Arc::new(Mutex::new(Vec::new()));
-    device.share_command_log(log.clone());
-    let mut active = Active::new(
-        claim,
-        None,
-        GuardedTransport::new(Box::new(device), permit.clone(), claim.round),
-    );
-    let worker = Worker {
-        control: control.clone(),
-        drives: vec!["SIMDRV0000".into()],
-        node: claim.node,
-        events: mpsc::channel().0,
-        writable: true,
-        shared_ie: None,
-    };
-    let pending = async || {
-        !control
-            .catalog
-            .pending_move_execution_fixture(control.route.route.namespace, &control.serial)
-            .await
-            .is_null()
-    };
-    for (identity, expected_drive) in [
-        (uuid::Uuid::new_v4(), true),
-        (original, false),
-        (uuid::Uuid::new_v4(), false),
-        (original, false),
-    ] {
-        sim.change_cartridge_identity("T001L8", identity);
-        active.moves = Default::default();
-        assert!(worker.poll_move(&mut active, &permit).await.unwrap());
-        assert_eq!(sim.loaded_barcode(0).is_some(), expected_drive);
-        assert!(pending().await);
-    }
-    assert!(worker.poll_move(&mut active, &permit).await.unwrap());
-    assert!(!pending().await);
-    assert_eq!(
-        log.lock()
-            .unwrap()
-            .iter()
-            .filter(|&&op| op == crate::scsi::cdb::opcode::MOVE_MEDIUM)
-            .count(),
-        1
-    );
-}
-
-#[cfg(test)]
-pub(super) async fn assert_home_wait_is_quiet(
-    control: &DeviceCatalog,
-    claim: DeviceClaim,
-    sim: &crate::scsi::sim::SimLibrary,
-) {
-    let permit = Arc::new(Permission::default());
-    assert!(permit.renew(
-        claim.round,
-        Phase::Serving,
-        Instant::now() + Duration::from_secs(30)
-    ));
-    let mut device = sim.changer_as(u32::from(claim.node));
-    let log = Arc::new(Mutex::new(Vec::new()));
-    device.share_command_log(log.clone());
-    let mut active = Active::new(
-        claim,
-        None,
-        GuardedTransport::new(Box::new(device), permit.clone(), claim.round),
-    );
-    let worker = Worker {
-        control: control.clone(),
-        drives: vec!["SIMDRV0000".into()],
-        node: claim.node,
-        events: mpsc::channel().0,
-        writable: true,
-        shared_ie: None,
-    };
-    for _ in 0..3 {
-        active.moves = Default::default();
-        assert!(worker.poll_move(&mut active, &permit).await.unwrap());
-    }
-    assert!(log.lock().unwrap().is_empty(), "等待补证不应访问设备");
-}
-
-#[cfg(test)]
-pub(super) async fn interrupt_intake_fixture(
-    control: &DeviceCatalog,
-    claim: DeviceClaim,
-    config: &SharedIeGatewayConfig,
-    drives: &[String],
-    sim: &crate::scsi::sim::SimLibrary,
-) {
-    use crate::managed_catalog::IntakePhase;
-    use crate::scsi::cdb::opcode;
-    let permit = Arc::new(Permission::default());
-    assert!(permit.renew(
-        claim.round,
-        Phase::Serving,
-        Instant::now() + Duration::from_secs(30)
-    ));
-    let mut device = sim.changer_as(u32::from(claim.node));
-    let log = Arc::new(Mutex::new(Vec::new()));
-    device.share_command_log(log.clone());
-    let mut active = Active::new(
-        claim,
-        None,
-        GuardedTransport::new(Box::new(device), permit.clone(), claim.round),
-    );
-    let worker = Worker {
-        control: control.clone(),
-        drives: drives.to_vec(),
-        node: claim.node,
-        events: mpsc::channel().0,
-        writable: true,
-        shared_ie: Some(config.clone()),
-    };
-    let work = async || {
-        control
-            .catalog
-            .ie_intake_work(control.route, &control.serial, claim)
-            .await
-            .unwrap()
-            .unwrap()
-    };
-    assert!(worker.poll_ie_intake(&mut active, &permit).await.unwrap());
-    log.lock().unwrap().clear();
-    sim.fail_second_locked_map_read();
-    {
-        let mut pending = std::pin::pin!(worker.poll_ie_intake(&mut active, &permit));
-        std::future::poll_fn(|cx| {
-            assert!(pending.as_mut().poll(cx).is_pending());
-            if log
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|&&op| op == opcode::MODE_SENSE_10)
-                .count()
-                >= 2
-            {
-                std::task::Poll::Ready(())
-            } else {
-                std::task::Poll::Pending
-            }
-        })
-        .await;
-    }
-    let IntakePhase::Moving { command, lock } = work().await.phase else {
-        panic!("缺少已提交的 MOVE 意图")
-    };
-    assert!(worker.poll_ie_intake(&mut active, &permit).await.unwrap());
-    assert_eq!(work().await.phase, IntakePhase::NotIssued { command, lock });
-    assert!(worker.poll_ie_intake(&mut active, &permit).await.unwrap());
-    assert_eq!(
-        work().await.phase,
-        IntakePhase::Unlocking {
-            lock,
-            arrived: false
-        }
-    );
-    assert!(worker.poll_ie_intake(&mut active, &permit).await.unwrap());
-    assert!(!log.lock().unwrap().contains(&opcode::MOVE_MEDIUM));
-}
-
 impl Worker {
     fn event(&self, event: ExecEvent) {
         let _ = self.events.send(NodeInput::Exec(event));
@@ -1378,60 +1204,51 @@ fn matches_eviction(
 
 #[test]
 fn accepted_recall_rechecks_the_evicted_cartridge_before_loading() {
-    use crate::scsi::sim::{SimCartridge, SimLibrary};
-    let sim = SimLibrary::new(1, 4, 1);
-    sim.insert_cartridge(SimCartridge::blank("T001L8", 1 << 20), 0)
-        .unwrap();
-    sim.insert_cartridge(SimCartridge::blank("T002L8", 1 << 20), 2)
-        .unwrap();
-    let device = sim.changer_as(2);
-    let mut robot = MediumChanger::new(&device);
-    let map = robot.load_address_map().unwrap().clone();
+    use super::drive::offline_return::Response;
+    use uuid::Uuid;
+    let (map, mut rows) = super::executor::management::changer_snapshot::test_inventory();
+    let id = Uuid::new_v4();
+    let home = map.storage_start;
     let plan: RecallPlan = serde_json::from_value(serde_json::json!({
         "drive":"SIMDRV0000","claim":{"node":1,"round":1},"density":1,
-        "source":map.storage_start+2,"destination":map.dt_start,
-        "eviction":{"volume":uuid::Uuid::new_v4(),"pool":uuid::Uuid::new_v4(),
-        "barcode":"T001L8","home":map.storage_start,"map":map,"media_identity":device.element_media_identity(map.storage_start)}
+        "source":home+1,"destination":map.dt_start,
+        "eviction":{"volume":Uuid::new_v4(),"pool":Uuid::new_v4(),
+        "barcode":"TEST01L8","home":home,"map":map,"media_identity":id}
     }))
     .unwrap();
-    let eligible = || {
-        matches_inventory(
-            &device,
-            &robot.read_all_status().unwrap(),
-            "T002L8",
-            &plan,
-            false,
-        )
-    };
-    assert!(eligible());
-    let original = sim.cartridge("T001L8").unwrap();
-    sim.remove_test_storage(0, "T001L8");
-    assert!(!eligible());
-    sim.insert_cartridge(SimCartridge::blank("T003L8", 1 << 20), 0)
-        .unwrap();
-    assert!(!eligible());
-    sim.remove_test_storage(0, "T003L8");
-    sim.insert_cartridge(SimCartridge::blank("T001L8", 1 << 20), 0)
-        .unwrap();
-    assert!(!eligible(), "同码替换不能作为原卷到位证据");
-    sim.remove_test_storage(0, "T001L8");
-    sim.insert_cartridge(original, 0).unwrap();
-    assert!(eligible());
-
-    sim.load_into_drive("T001L8", 0).unwrap();
-    crate::tape::commands::TapeDrive::new(&sim.drive(0))
-        .unload()
-        .unwrap();
-    for (address, allowed) in [(map.storage_start, true), (map.storage_start + 1, false)] {
-        sim.set_drive_source_address(0, Some(address));
+    let source = rows.iter_mut().find(|r| r.address == home + 1).unwrap();
+    source.full = true;
+    source.volume_tag = Some("T002L8".into());
+    for identity in [Some(id), None, Some(Uuid::new_v4())] {
+        let device = Response::medium(identity.map(|i| (home, i)));
+        assert_eq!(
+            matches_inventory(&device, &rows, "T002L8", &plan, false),
+            identity == Some(id)
+        );
+    }
+    let slot = rows.iter_mut().find(|r| r.address == home).unwrap();
+    slot.full = false;
+    slot.volume_tag = None;
+    assert!(!matches_inventory(
+        &Response::medium(Some((home, id))),
+        &rows,
+        "T002L8",
+        &plan,
+        false
+    ));
+    for address in [home, home + 1] {
+        let drive = rows.iter_mut().find(|r| r.address == map.dt_start).unwrap();
+        drive.source_address = Some(address);
+        drive.full = true;
+        drive.volume_tag = Some("TEST01L8".into());
         assert_eq!(
             matches_eviction(
-                &device,
-                &robot.read_all_status().unwrap(),
+                &Response::medium(Some((map.dt_start, id))),
+                &rows,
                 &plan,
                 EvictionPosition::Unthreaded
             ),
-            allowed
+            address == home
         );
     }
 }

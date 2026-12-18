@@ -8,15 +8,14 @@ use std::{
 };
 use uuid::Uuid;
 
-fn run(pool_at: Option<usize>, phases: &[&str]) {
+fn run(phases: &[&str]) {
     let dir = std::env::temp_dir().join(format!("ie-cli-{}", Uuid::new_v4()));
     std::fs::create_dir(&dir).unwrap();
     let socket = dir.join("gateway");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let id = Uuid::new_v4().to_string();
-    let assigned = Uuid::new_v4();
-    let mut args = vec![
+    let args = vec![
         "tape",
         "move",
         "T001L8",
@@ -29,9 +28,7 @@ fn run(pool_at: Option<usize>, phases: &[&str]) {
         "--request",
         "checkpoint.json",
     ];
-    if let Some(pos) = pool_at {
-        args.splice(pos..pos, ["--pool", &id]);
-    }
+
     let mut child = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
         .current_dir(&dir)
         .args([
@@ -95,12 +92,8 @@ fn run(pool_at: Option<usize>, phases: &[&str]) {
         let phase = phases[requests];
         let wrong = phase == "wrong";
         let changed = phase == "changed";
-        let logical = if changed {
-            Some(Uuid::new_v4())
-        } else {
-            (phases[0] == "locking").then_some(assigned)
-        };
-        let body = json!({"operation":operation,"physical_library":if wrong {"OTHER"} else {"LIB"},
+        let logical = if changed { Some(Uuid::new_v4()) } else { None };
+        let body = json!({"operation":operation,"source":101,"target":(!matches!(phase,"waiting_resource"|"expired"|"claim_ended"|"cancelled")).then_some(1001),"physical_library":if wrong {"OTHER"} else {"LIB"},
             "logical_library":logical,"barcode":if phase=="label" {"OTHER1L8"} else {"T001L8"},
             "deposit_generation":if phase=="generation" {Uuid::new_v4().to_string()} else {id.clone()},
             "reason":if phases[requests]=="refused" {"device_rejected"} else {""},"execution":{"phase":if wrong || changed || matches!(phase,"label"|"generation") {"succeeded"} else {phase}}})
@@ -127,7 +120,7 @@ fn run(pool_at: Option<usize>, phases: &[&str]) {
     if let Some(phase) = phases.last() {
         assert!(saved);
         if *phase == "refused" {
-            assert!(err.contains("设备明确拒绝"), "{err}");
+            assert!(err.contains("未成功，已结清"), "{err}");
         }
         if matches!(*phase, "wrong" | "changed" | "label" | "generation") {
             assert!(err.contains("回执"), "{err}");
@@ -138,8 +131,6 @@ fn run(pool_at: Option<usize>, phases: &[&str]) {
             *phase,
             "{err}"
         );
-    } else {
-        assert!(!saved && err.contains("--pool"), "{err}");
     }
 }
 
@@ -198,7 +189,7 @@ fn check_polling(slow: bool) {
         let mut served = 0;
         let mut operation = Value::Null;
         let mut batch = json!({"batch_id":format!("batch-{}",Uuid::new_v4()),"source_proofs":{"T001L8":Uuid::new_v4()},
-            "items":[{"item_id":Uuid::new_v4(),"barcode":"T001L8","state":"prepared"}]});
+            "items":[{"item_id":Uuid::new_v4(),"barcode":"T001L8","state":"prepared","scope":{"library_serial":"LIB"},"source":101,"target":1001}]});
         while child.try_wait().unwrap().is_none() {
             if Instant::now() >= deadline {
                 let _ = child.kill();
@@ -247,7 +238,7 @@ fn check_polling(slow: bool) {
                 operation = serde_json::from_slice::<Value>(&bytes).unwrap()["request_id"].clone();
             }
             let body=if single{
-                json!({"operation":operation,"physical_library":"LIB","logical_library":null,"barcode":"T001L8",
+                json!({"operation":operation,"source":101,"target":1001,"physical_library":"LIB","logical_library":null,"barcode":"T001L8",
                     "deposit_generation":generation,"execution":{"phase":if get {"succeeded"}else{"locking"}}})
             } else {
                 batch["request_id"]=operation.clone();
@@ -277,17 +268,10 @@ fn check_polling(slow: bool) {
 }
 
 #[test]
-fn pool_conflicts_before_any_checkpoint_or_request() {
-    for pos in [0, 1, 2] {
-        run(Some(pos), &[]);
-    }
-}
-
-#[test]
 fn terminal_return_receipts_stop_post_and_poll() {
     for phase in ["cancelled", "expired", "claim_ended", "refused"] {
-        run(None, &[phase]);
-        run(None, &["waiting_resource", phase]);
+        run(&[phase]);
+        run(&["waiting_resource", phase]);
     }
 }
 
@@ -336,12 +320,12 @@ fn scoped_batch_queries_and_cancellations_never_contact_gateway() {
 #[test]
 fn reject_wrong_return_on_submission_and_poll() {
     for mismatch in ["wrong", "label", "generation"] {
-        run(None, &[mismatch]);
-        run(None, &["locking", mismatch]);
+        run(&[mismatch]);
+        run(&["locking", mismatch]);
     }
-    run(None, &["locking", "succeeded"]);
-    run(None, &["locking", "changed"]);
-    run(None, &["waiting_resource", "changed"]);
+    run(&["locking", "succeeded"]);
+    run(&["locking", "changed"]);
+    run(&["waiting_resource", "changed"]);
 }
 
 #[test]
@@ -463,6 +447,11 @@ fn cancel_verifies_return_and_deposit_before_reporting_success() {
         ] {
             let mut reply = json!({"physical_library":"LIB","logical_library":logical,"operation":request,
                 "barcode":"T001L8","deposit_generation":generation,"source":101,"target":null,"execution":{"phase":"cancelled"}});
+            if kind == "physical-return" {
+                reply["logical_library"] = Value::Null;
+            }
+            let mut waiting = reply.clone();
+            waiting["execution"]["phase"] = json!("waiting_resource");
             match field {
                 "valid" => (),
                 "target" => reply[field] = json!(1002),
@@ -490,6 +479,7 @@ fn cancel_verifies_return_and_deposit_before_reporting_success() {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
+            let mut calls = 0;
             let until = Instant::now() + Duration::from_secs(4);
             while child.try_wait().unwrap().is_none() {
                 if let Ok((mut stream, _)) = listener.accept() {
@@ -499,12 +489,12 @@ fn cancel_verifies_return_and_deposit_before_reporting_success() {
                     let mut reader = BufReader::new(&stream);
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
-                    assert!(
-                        line.starts_with(&format!(
-                            "POST /libraries/LIB/admin/ie-intakes/{request}/cancel?"
-                        )),
-                        "{line}"
-                    );
+                    let expected = match calls {
+                        0 => format!("GET /libraries/LIB/admin/ie-intakes/{request}?"),
+                        1 => format!("POST /libraries/LIB/admin/ie-intakes/{request}/cancel?"),
+                        _ => panic!("unexpected request {line}"),
+                    };
+                    assert!(line.starts_with(&expected), "{line}");
                     loop {
                         line.clear();
                         assert!(reader.read_line(&mut line).unwrap() > 0);
@@ -512,9 +502,15 @@ fn cancel_verifies_return_and_deposit_before_reporting_success() {
                             break;
                         }
                     }
-                    let mut body = [0; 2];
-                    reader.read_exact(&mut body).unwrap();
-                    let body = reply.to_string();
+                    let body = if calls == 0 {
+                        waiting.to_string()
+                    } else {
+                        let mut body = [0; 2];
+                        reader.read_exact(&mut body).unwrap();
+                        assert_eq!(&body, b"{}");
+                        reply.to_string()
+                    };
+                    calls += 1;
                     write!(
                         stream,
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -527,6 +523,7 @@ fn cancel_verifies_return_and_deposit_before_reporting_success() {
             }
             let out = child.wait_with_output().unwrap();
             let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(calls, 2, "{kind} {field} {err}");
             assert_eq!(
                 out.status.success(),
                 field == "valid",

@@ -324,3 +324,6 @@ impl ScsiTransport for GuardedTransport {
         self.inner.identity()
     }
 }
+
+#[cfg(all(test, feature = "fdb"))]
+mod authority_tests;

@@ -32,12 +32,7 @@ struct Args {
     #[arg(short = 'p', long, global = true)]
     pool: Option<String>,
     /// 外部认证网关的管理域。内置网关使用 -e unix:/绝对路径 自动发现
-    #[arg(
-        long,
-        global = true,
-        env = "TAPE_RS_MANAGEMENT_DOMAIN",
-        hide_env = true
-    )]
+    #[arg(long, global = true)]
     management_domain: Option<uuid::Uuid>,
     #[command(subcommand)]
     cmd: Cmd,
@@ -323,7 +318,7 @@ enum LibraryCmd {
         #[command(flatten)]
         output: inventory::ShowOutput,
     },
-    /// 显式刷新当前库的设备库存
+    /// 刷新指定库的设备库存。新扫描省略 --library 时逐库扫描全部配置库
     Rescan(lifecycle::Rescan),
     /// 将整座带库交给外部应用，保留驱动器内的磁带
     Release(LibraryHandoffArgs),
@@ -444,22 +439,19 @@ fn main() {
         }
     );
     if shared
-        || matches!(
-            &args.cmd,
-            Cmd::Tape {
-                cmd: TapeCmd::Pickup(_) | TapeCmd::Deposit(_) | TapeCmd::InspectRemove(_)
-            }
-        )
-        || matches!(&args.cmd, Cmd::Task { cmd: TaskCmd::Show { id, .. } | TaskCmd::Cancel { id, .. } } if id.starts_with("batch-"))
+        && args.management_domain.is_none()
+        && let Some(value) = std::env::var_os("TAPE_RS_MANAGEMENT_DOMAIN")
     {
-        lifecycle::validate_shared_targets(std::env::args_os().skip(1)).unwrap_or_else(|err| {
-            Args::command()
-                .error(clap::error::ErrorKind::ArgumentConflict, err.to_string())
-                .exit()
-        });
-    }
-    if !shared && matches.value_source("management_domain") == Some(ValueSource::EnvVariable) {
-        args.management_domain = None;
+        args.management_domain = Some(value.to_str().and_then(|s| s.parse().ok()).unwrap_or_else(
+            || {
+                Args::command()
+                    .error(
+                        clap::error::ErrorKind::InvalidValue,
+                        "TAPE_RS_MANAGEMENT_DOMAIN 必须为 UUID",
+                    )
+                    .exit()
+            },
+        ));
     }
     if matches.value_source("endpoints") == Some(ValueSource::EnvVariable)
         && (!shared
@@ -475,32 +467,30 @@ fn main() {
     }
     let mut c = Client::new(args.endpoints.clone());
     let r: Result<(), Box<dyn std::error::Error>> = (|| {
-        if args.pool.is_some()
-            && matches!(
-                &args.cmd,
-                Cmd::Tape {
-                    cmd: TapeCmd::Pickup(_)
-                        | TapeCmd::Deposit(_)
-                        | TapeCmd::InspectRemove(_)
-                        | TapeCmd::Intake(_)
-                }
-            )
-        {
-            return Err("共享 I/E 入库和门操作不接受 --pool 或 -p".into());
+        let no_pool = matches!(
+            &args.cmd,
+            Cmd::Tape {
+                cmd: TapeCmd::Intake(_)
+                    | TapeCmd::Pickup(_)
+                    | TapeCmd::Deposit(_)
+                    | TapeCmd::InspectRemove(_)
+            }
+        );
+        let batch_task = matches!(
+            &args.cmd,
+            Cmd::Task { cmd: TaskCmd::Show {id,..} | TaskCmd::Cancel {id,..} } if id.starts_with("batch-")
+        );
+        if no_pool || shared || batch_task {
+            lifecycle::validate_shared_options(std::env::args_os().skip(1))?;
         }
-        if let Cmd::Tape {
-            cmd: TapeCmd::Move(command),
-        } = &args.cmd
-        {
-            command.check_return_pool(args.pool.as_deref())?;
+        if batch_task && args.library.is_some() {
+            return Err("批次任务不接受 -l / --library，请用 --item 指定单项".into());
         }
-        if args.library.is_some()
-            && let Cmd::Task {
-                cmd: TaskCmd::Show { id, .. } | TaskCmd::Cancel { id, .. },
-            } = &args.cmd
-            && id.starts_with("batch-")
-        {
-            return Err("批次任务不接受 -l，限定单项请使用 --item".into());
+        if batch_task && args.pool.is_some() {
+            return Err("批次任务不接受 --pool".into());
+        }
+        if no_pool && args.pool.is_some() {
+            return Err("共享取放及入库命令不接受 --pool".into());
         }
         if let [endpoint] = args.endpoints.as_slice()
             && endpoint.starts_with("unix:/")
@@ -1422,28 +1412,6 @@ fn print_json(value: serde_json::Value) {
 #[cfg(test)]
 mod inventory_cli_tests {
     use super::*;
-
-    #[test]
-    fn explicit_return_never_discards_pool() {
-        let id = "11111111-1111-4111-8111-111111111111";
-        let mut args = vec![
-            "ltfsctl",
-            "-e",
-            "localhost:1",
-            "tape",
-            "move",
-            "TAPE00L8",
-            "-l",
-            "LIB",
-            "-L",
-            "homeslot",
-            "--handoff-generation",
-            id,
-        ];
-        assert!(Args::try_parse_from(&args).is_ok());
-        args.extend(["--pool", id]);
-        assert!(Args::try_parse_from(args).is_err());
-    }
 
     #[test]
     fn library_handoff_uses_release_and_acquire_commands() {

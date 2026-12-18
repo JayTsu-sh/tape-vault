@@ -40,6 +40,35 @@ pub struct ScsiResult {
     pub duration_ms: u32,
 }
 
+impl ScsiResult {
+    // READ can report filemarks via CHECK CONDITION. Only commands that
+    // require GOOD to establish device state should opt in.
+    pub(crate) fn require_good(self) -> Result<()> {
+        if self.status == SCSI_STATUS_GOOD {
+            return Ok(());
+        }
+        Err(TapeError::ScsiCommand {
+            status: self.status,
+            sense_key: self.sense.sense_key,
+            asc: self.sense.asc,
+            ascq: self.sense.ascq,
+            sense: Some(Box::new(self.sense)),
+        })
+    }
+
+    pub(crate) fn good_transfer(self, capacity: usize) -> Result<usize> {
+        let actual = self.transferred;
+        self.require_good()?;
+        if actual > capacity {
+            return Err(TapeError::InvalidResponse {
+                expected: capacity,
+                actual,
+            });
+        }
+        Ok(actual)
+    }
+}
+
 /// 本句柄请求直接 I/O 后内核报告的结果；只统计已返回的命令。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct IoCounts {
@@ -363,10 +392,7 @@ impl ScsiDevice {
         }
 
         let sense = SenseInfo::from_bytes(&sense_buf[..hdr.sb_len_wr as usize]);
-        // 计算实际传输字节数。resid 理论上为 [0, dxfer_len]，
-        // 但使用 saturating 运算避免驱动返回异常值时的溢出。
-        let resid_nonneg = hdr.resid.max(0) as u32;
-        let transferred = hdr.dxfer_len.saturating_sub(resid_nonneg) as usize;
+        let transferred = transferred_bytes(cdb, hdr.status, hdr.dxfer_len, hdr.resid)?;
 
         debug!(
             "SCSI 命令完成: cdb={:02x?}, status={:#04x}, transferred={}, duration={}ms, info={:#x}, sense={}",
@@ -437,6 +463,24 @@ fn wait_for_io_completion(mut pending: impl FnMut() -> nix::Result<bool>, mut wa
     }
 }
 
+fn transferred_bytes(cdb: &[u8], status: u8, length: u32, resid: i32) -> Result<usize> {
+    use crate::scsi::cdb::opcode::{MODE_SENSE_10, PERSISTENT_RESERVE_IN, READ_ELEMENT_STATUS};
+    // 预留和机械手盘点证据不能掩盖异常残差。非 GOOD 仍保留原始状态和 sense。
+    if status == SCSI_STATUS_GOOD
+        && (matches!(
+            cdb.first(),
+            Some(&PERSISTENT_RESERVE_IN | &READ_ELEMENT_STATUS)
+        ) || matches!(cdb, [MODE_SENSE_10, _, page, ..] if page & 0x3f == 0x1d))
+        && (resid < 0 || resid as u32 > length)
+    {
+        return Err(TapeError::NotReady(format!(
+            "SCSI 命令 {:#04x} 残差异常，resid={resid}，分配长度={length}",
+            cdb[0]
+        )));
+    }
+    Ok(length.saturating_sub(resid.max(0) as u32) as usize)
+}
+
 fn checked_lengths(cdb_len: usize, data_len: usize) -> Result<(u8, u32)> {
     if cdb_len == 0 || cdb_len > u8::MAX as usize || data_len > u32::MAX as usize {
         return Err(TapeError::Refused {
@@ -467,8 +511,6 @@ impl std::fmt::Display for ScsiDevice {
 
 /// 把一次命令的 SCSI 状态、sense 与传输结果归类为 `Result`。
 ///
-/// `ScsiDevice` 与 `SimTransport` 共用这一逻辑，保证模拟器与真实设备对
-/// CHECK CONDITION / RESERVATION CONFLICT / BUSY 等状态的处理完全一致：
 /// status != GOOD 要分门别类报错，而不是当成功返回 — 否则像 0x18
 /// (RESERVATION CONFLICT)、0x08 (BUSY) 这类不带 sense 的状态会被吞掉，
 /// 上层会以为命令成功执行（实际上 target 根本没动）。
@@ -528,6 +570,18 @@ pub(crate) fn finish_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_reads_check_signed_residual_only_on_good_completions() {
+        let cdb = crate::scsi::cdb::persistent_reserve_in(0, 1024);
+        assert!(transferred_bytes(&cdb, 0, 1024, -1).is_err());
+        assert!(transferred_bytes(&cdb, 0, 1024, 1025).is_err());
+        assert_eq!(transferred_bytes(&cdb, 0, 1024, 1016).unwrap(), 8);
+        assert_eq!(transferred_bytes(&cdb, 2, 1024, -1).unwrap(), 1024);
+        assert!(transferred_bytes(&[0xb8], 0, 1024, -1).is_err());
+        assert!(transferred_bytes(&[0x5a, 0, 0x1d], 0, 255, 256).is_err());
+        assert_eq!(transferred_bytes(&[0x08], 0, 1024, -1).unwrap(), 1024);
+    }
 
     #[test]
     fn raw_capture_keeps_unmapped_status_and_signed_residual() {
