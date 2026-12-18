@@ -1103,6 +1103,35 @@ impl ManagedCatalog {
             .await?
     }
 
+    #[cfg(test)]
+    pub(crate) async fn fence_test_changer(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+    ) -> Result<()> {
+        self.begin_recall_changer(
+            serial,
+            route,
+            claim,
+            &PrStatus {
+                generation: 0,
+                keys: Vec::new(),
+                holder: None,
+            },
+        )
+        .await?;
+        let issue = Uuid::new_v4();
+        for update in [
+            super::InitialRegistrationUpdate::Issue,
+            super::InitialRegistrationUpdate::Confirm,
+        ] {
+            self.update_initial_registration(serial, route, serial, claim, issue, update)
+                .await?;
+        }
+        self.confirm_recall_changer(serial, route, claim).await
+    }
+
     pub(crate) async fn begin_recall_changer(
         &self,
         serial: &str,

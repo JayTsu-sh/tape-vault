@@ -221,20 +221,7 @@ pub(super) async fn new_physical_library(
         round: 100,
     };
     catalog
-        .begin_recall_changer(
-            &serial,
-            route,
-            claim,
-            &crate::scsi::reservation::PrStatus {
-                generation: 0,
-                keys: vec![],
-                holder: None,
-            },
-        )
-        .await
-        .unwrap();
-    catalog
-        .confirm_recall_changer(&serial, route, claim)
+        .fence_test_changer(&serial, route, claim)
         .await
         .unwrap();
     (serial, domain, ns, route, claim)

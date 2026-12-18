@@ -394,21 +394,7 @@ async fn legacy_drive_export_closes_only_without_a_command_intent() {
         node: 2,
         round: 100,
     };
-    c.begin_recall_changer(
-        &serial,
-        route,
-        claim,
-        &crate::scsi::reservation::PrStatus {
-            generation: 0,
-            keys: Vec::new(),
-            holder: None,
-        },
-    )
-    .await
-    .unwrap();
-    c.confirm_recall_changer(&serial, route, claim)
-        .await
-        .unwrap();
+    c.fence_test_changer(&serial, route, claim).await.unwrap();
 
     let mut original_plan = plan();
     original_plan.source = MoveLocation {
