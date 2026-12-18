@@ -29,6 +29,11 @@ impl ScsiWriteDispatch {
 }
 
 pub trait ScsiTransport {
+    /// 等待已绑定设备的路径核验。返回 true 时，调用方须重新核验执行许可。
+    fn wait_for_device_path(&self, _permit_deadline: std::time::Instant) -> Result<bool> {
+        Ok(false)
+    }
+
     /// 无数据传输的命令。
     fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult>;
 

@@ -75,6 +75,25 @@ impl FdbClient {
         headers: &[(&str, &str)],
         accept: impl Fn(&Response) -> bool,
     ) -> Result<Response> {
+        self.retry_request_tracking(
+            method,
+            route,
+            body,
+            headers,
+            accept,
+            &std::cell::Cell::new(false),
+        )
+    }
+
+    pub(super) fn retry_request_tracking(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<&[u8]>,
+        headers: &[(&str, &str)],
+        accept: impl Fn(&Response) -> bool,
+        uncertain: &std::cell::Cell<bool>,
+    ) -> Result<Response> {
         let mut scoped_headers;
         let headers = if let Some(logical) = self.file_logical_scope()
             && route.starts_with("/v1/fdb/")
@@ -127,10 +146,11 @@ impl FdbClient {
                 if remaining.is_zero() {
                     return unmatched.ok_or_else(exhausted);
                 }
+                let sent = std::cell::Cell::new(false);
                 let result = rt.block_on(async {
                     tokio::time::timeout(
                         remaining.min(self.transport.io_timeout),
-                        rpc_once(endpoint, method, route, body, headers),
+                        rpc_once(endpoint, method, route, body, headers, &sent),
                     )
                     .await
                 });
@@ -145,7 +165,11 @@ impl FdbClient {
                     Ok(Err(error)) if !matches!(error, ClientError::NoLeader(_)) => {
                         return Err(error);
                     }
-                    _ => {}
+                    _ => {
+                        if sent.get() {
+                            uncertain.set(true);
+                        }
+                    }
                 }
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -166,6 +190,7 @@ async fn rpc_once(
     path: &str,
     body: Option<&[u8]>,
     headers: &[(&str, &str)],
+    sent: &std::cell::Cell<bool>,
 ) -> Result<Response> {
     let socket = tokio::time::timeout(
         Duration::from_secs(3),
@@ -192,6 +217,7 @@ async fn rpc_once(
             body.unwrap_or_default(),
         )))
         .map_err(|_| invalid("FDB 管理请求无效"))?;
+    sent.set(true);
     let response = sender
         .send_request(request)
         .await

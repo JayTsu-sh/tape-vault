@@ -297,6 +297,20 @@ struct Bucket {
     created_at_millis: u64,
 }
 
+fn insert_visible_bucket(
+    all: &mut BTreeMap<String, Bucket>,
+    name: String,
+    bucket: Bucket,
+) -> S3Result<()> {
+    if all.len() >= 4096 {
+        return Err(unavailable("S3 bucket 列表超过本入口上限"));
+    }
+    if all.insert(name, bucket).is_some() {
+        return Err(unavailable("S3 bucket 身份冲突"));
+    }
+    Ok(())
+}
+
 async fn physical_buckets(s: &FdbS3) -> S3Result<BTreeMap<String, Bucket>> {
     let mut all = BTreeMap::new();
     for (serial, route) in s.routes.iter() {
@@ -307,9 +321,6 @@ async fn physical_buckets(s: &FdbS3) -> S3Result<BTreeMap<String, Bucket>> {
                 .list_active_pools_for_route(serial, *route, after.as_deref(), 100)
                 .await
                 .map_err(catalog_error)?;
-            if all.len() + page.items.len() > 4096 {
-                return Err(unavailable("S3 bucket 列表超过本入口上限"));
-            }
             let scopes = s
                 .catalog
                 .active_pool_business_scopes(serial, *route, page.items)
@@ -326,9 +337,7 @@ async fn physical_buckets(s: &FdbS3) -> S3Result<BTreeMap<String, Bucket>> {
                     logical_library,
                     created_at_millis: pool.created_at_millis,
                 };
-                if all.insert(name, bucket).is_some() {
-                    return Err(unavailable("S3 bucket 身份冲突"));
-                }
+                insert_visible_bucket(&mut all, name, bucket)?;
             }
             after = page.next;
             if after.is_none() {
@@ -348,9 +357,6 @@ async fn buckets(s: &FdbS3) -> S3Result<BTreeMap<String, Bucket>> {
             .replicated_buckets(&s.routes, after.as_deref())
             .await
             .map_err(catalog_error)?;
-        if all.len() + page.items.len() > 4096 {
-            return Err(unavailable("S3 bucket 列表超过本入口上限"));
-        }
         for (pool, created_at_millis) in page.items {
             let bucket = Bucket {
                 serial: None,
@@ -358,9 +364,7 @@ async fn buckets(s: &FdbS3) -> S3Result<BTreeMap<String, Bucket>> {
                 logical_library: None,
                 created_at_millis,
             };
-            if all.insert(format!("replica-{pool}"), bucket).is_some() {
-                return Err(unavailable("S3 bucket 身份冲突"));
-            }
+            insert_visible_bucket(&mut all, format!("replica-{pool}"), bucket)?;
         }
         after = page.next;
         if after.is_none() {
@@ -1882,13 +1886,14 @@ mod tests {
                 crate::managed_catalog::ActivePoolCreation::Created(_)
             ));
         };
-        for start in (0..4095).step_by(32) {
+        let id_prefix = ns.as_u128() & !0xffff;
+        for start in (0..4094).step_by(32) {
             let mut batch = tokio::task::JoinSet::new();
-            for n in start..(start + 32).min(4095) {
+            for n in start..(start + 32).min(4094) {
                 let catalog = catalog.clone();
                 let serial = serial.clone();
                 let new_pool = PoolRecord {
-                    id: Uuid::new_v4(),
+                    id: Uuid::from_u128(id_prefix + n),
                     name: format!("other-{n}"),
                     ..pool.clone()
                 };
@@ -1906,9 +1911,37 @@ mod tests {
                 result.unwrap();
             }
         }
-        assert_eq!(physical_buckets(&s).await.unwrap().len(), 4096);
-        create(4095).await;
-        assert_eq!(physical_buckets(&s).await.err().unwrap().status, 503);
+        let parent = Uuid::new_v4();
+        catalog
+            .admit_replicated_pool(
+                &crate::replicated_pool::CreateReplicatedPool {
+                    version: 1,
+                    id: parent,
+                    name: format!("replica-{parent}"),
+                    created_at_millis: 1,
+                    members: (4094..4096)
+                        .map(|n| crate::replicated_pool::ReplicatedPoolMember {
+                            library_serial: serial.clone(),
+                            namespace: ns,
+                            logical_library: Some(logical),
+                            pool_id: Uuid::from_u128(id_prefix + n),
+                            name: format!("hidden-{n}"),
+                            tapes: Vec::new(),
+                            confirm_format: false,
+                        })
+                        .collect(),
+                },
+                &s.routes,
+            )
+            .await
+            .unwrap();
+        catalog.publish_test_replicated_pool(parent).await;
+        s.refresh_catalog_routes().await.unwrap();
+        let listed = buckets(&s).await.unwrap();
+        assert_eq!(listed.len(), 4096);
+        assert!(listed.contains_key(&format!("replica-{parent}")));
+        create(4094).await;
+        assert_eq!(buckets(&s).await.err().unwrap().status, 503);
         for (method, query) in [("HEAD", ""), ("GET", "location")] {
             assert_eq!(
                 send(s.clone(), method, super::query(query).unwrap())

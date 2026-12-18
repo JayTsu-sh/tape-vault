@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,8 @@ use crate::scsi::transport::ScsiTransport;
 const PERIPHERAL_TYPE_TAPE: u8 = 0x01;
 const PERIPHERAL_TYPE_CHANGER: u8 = 0x08;
 const DEFAULT_LOCK_DIR: &str = "/run/lock/tape-rs";
+const SG_IDENTITY_WAIT: Duration = Duration::from_millis(300);
+static SG_SCOPE_REVISION: AtomicU64 = AtomicU64::new(1);
 
 /// 单个设备的只读持久预留（PR）检测摘要。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,7 +444,13 @@ fn open_targets(
     spec: &DynamicDeviceSpec,
     node_label: Option<u64>,
 ) -> Result<Vec<ManagedDevice>> {
-    open_targets_with_explicit_paths(targets, spec, node_label, &BTreeSet::new())
+    open_targets_with_explicit_paths(
+        targets,
+        spec,
+        node_label,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+    )
 }
 
 fn open_targets_with_explicit_paths(
@@ -449,6 +458,7 @@ fn open_targets_with_explicit_paths(
     spec: &DynamicDeviceSpec,
     node_label: Option<u64>,
     explicit: &BTreeSet<&Path>,
+    exclusions: &BTreeSet<&Path>,
 ) -> Result<Vec<ManagedDevice>> {
     if spec.changer_serial.is_none() && spec.drive_serials.is_empty() {
         return Ok(Vec::new());
@@ -469,7 +479,9 @@ fn open_targets_with_explicit_paths(
         BTreeMap::new();
 
     for target in targets {
-        let requested = explicit.contains(Path::new(&target.device_path));
+        let path = Path::new(&target.device_path);
+        let excluded = exclusions.contains(path);
+        let requested = explicit.contains(path) || excluded;
         if !requested
             && let Some(cached) = target.cached_serial.as_deref()
             && spec.changer_serial.as_deref() != Some(cached)
@@ -509,6 +521,17 @@ fn open_targets_with_explicit_paths(
             PERIPHERAL_TYPE_TAPE => DeviceKind::Drive,
             _ => continue,
         };
+        if excluded {
+            if spec.changer_serial.as_deref() == Some(serial.as_str())
+                || spec.drive_serials.contains(&serial)
+            {
+                return Err(TapeError::NotReady(format!(
+                    "离线排除路径 {} 实际属于原设备范围（{serial}）",
+                    target.device_path
+                )));
+            }
+            continue;
+        }
         match kind {
             DeviceKind::Changer if spec.changer_serial.as_deref() == Some(serial.as_str()) => {
                 if requested
@@ -708,7 +731,7 @@ struct SgSerialHints {
     snapshot: Option<Arc<SgPathSnapshot>>,
     pending_resolution: BTreeMap<PathBuf, SgPathIdentity>,
     probing: bool,
-    retry_at: Option<Instant>,
+    retry_at: BTreeMap<PathBuf, (SgPathIdentity, Instant)>,
 }
 
 impl SgSerialHints {
@@ -723,6 +746,9 @@ impl SgSerialHints {
         if serial.is_some() && self.pending_resolution.get(&path) == Some(&identity) {
             self.pending_resolution.remove(&path);
         }
+        if serial.is_some() {
+            self.retry_at.remove(&path);
+        }
         if self.get(&path, &identity).as_ref() != Some(&serial) {
             self.entries.insert(path, (identity, serial));
             self.snapshot = None;
@@ -734,26 +760,39 @@ impl SgSerialHints {
         paths: Vec<(PathBuf, SgPathIdentity)>,
         now: Instant,
     ) -> Option<BTreeMap<PathBuf, SgPathIdentity>> {
-        // Scope polls can overlap an active probe or its cooldown. Retain their
-        // unresolved paths so a long-running fault in one scope cannot starve another.
+        // Queue paths seen during an active batch. Cool down each identity
+        // separately so a newly attached path need not wait for another LUN.
         for (path, identity) in paths {
             if self.get(&path, &identity).flatten().is_none() {
                 self.pending_resolution.insert(path, identity);
             }
         }
-        if self.pending_resolution.is_empty()
-            || self.probing
-            || self.retry_at.is_some_and(|at| at > now)
-        {
+        if self.pending_resolution.is_empty() || self.probing {
             return None;
         }
-        self.probing = true;
-        Some(std::mem::take(&mut self.pending_resolution))
+        self.retry_at.retain(|_, (_, at)| *at > now);
+        let mut batch = BTreeMap::new();
+        self.pending_resolution.retain(|path, identity| {
+            if self
+                .retry_at
+                .get(path)
+                .is_some_and(|(saved, _)| saved == identity)
+            {
+                return true;
+            }
+            self.retry_at.insert(
+                path.clone(),
+                (identity.clone(), now + Duration::from_secs(1)),
+            );
+            batch.insert(path.clone(), identity.clone());
+            false
+        });
+        self.probing = !batch.is_empty();
+        self.probing.then_some(batch)
     }
 
-    fn finish_resolution(&mut self, now: Instant) {
+    fn finish_resolution(&mut self) {
         self.probing = false;
-        self.retry_at = Some(now + Duration::from_secs(1));
     }
 
     fn scoped_snapshot(
@@ -806,6 +845,7 @@ impl SgSerialHints {
             }
             let current: BTreeSet<_> = paths.iter().collect();
             self.entries.retain(|path, _| current.contains(path));
+            self.retry_at.retain(|path, _| current.contains(path));
             if !self.pending_resolution.is_empty() {
                 let unresolved_identities: BTreeMap<_, _> = unresolved
                     .iter()
@@ -900,14 +940,18 @@ impl SgPathSnapshot {
     }
 
     fn has_same_scope(&self, current: &Self, spec: &DynamicDeviceSpec) -> bool {
-        self.known_scope(spec).eq(current.known_scope(spec))
+        let may_match = |entry: &&SgPathObservation| {
+            entry
+                .identity
+                .as_ref()
+                .map_or(true, |identity| identity.may_match(spec))
+        };
+        self.known_scope(spec)
+            .filter(may_match)
+            .eq(current.known_scope(spec).filter(may_match))
             && self
                 .unresolved_scope(spec)
                 .eq(current.unresolved_scope(spec))
-    }
-
-    fn select(&self, spec: &DynamicDeviceSpec) -> Result<Vec<ProbeTarget>> {
-        self.select_with_resolver(spec, resolve_uncached_sg_paths)
     }
 
     fn select_with_resolver(
@@ -925,6 +969,11 @@ impl SgPathSnapshot {
         });
         select_observed_sg_targets(observations, Some(spec), resolve)
     }
+
+    #[cfg(test)]
+    fn select(&self, spec: &DynamicDeviceSpec) -> Result<Vec<ProbeTarget>> {
+        self.select_with_resolver(spec, |_| {})
+    }
 }
 
 fn sg_serial_hints() -> &'static Mutex<SgSerialHints> {
@@ -934,11 +983,35 @@ fn sg_serial_hints() -> &'static Mutex<SgSerialHints> {
 
 fn remember_sg_serial(path: PathBuf, identity: SgPathIdentity, serial: Option<String>) {
     if SgPathIdentity::capture(&path).is_ok_and(|current| current == identity) {
-        sg_serial_hints()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remember(path, identity, serial);
+        let mut hints = sg_serial_hints().lock().unwrap_or_else(|e| e.into_inner());
+        if hints.get(&path, &identity).as_ref() != Some(&serial) {
+            SG_SCOPE_REVISION.fetch_add(1, Ordering::Release);
+        }
+        hints.remember(path, identity, serial);
     }
+}
+
+fn current_sg_snapshot() -> Result<(Arc<SgPathSnapshot>, u64)> {
+    let mut hints = sg_serial_hints().lock().unwrap_or_else(|e| e.into_inner());
+    let previous = hints.snapshot.clone();
+    let changed = std::cell::Cell::new(false);
+    let snapshot = hints.scoped_snapshot(
+        || {
+            let stamp = SgTopologyStamp::read();
+            if previous.as_ref().is_none_or(|old| old.stamp != stamp) && !changed.replace(true) {
+                SG_SCOPE_REVISION.fetch_add(1, Ordering::Release);
+            }
+            stamp
+        },
+        enumerate_sg_nodes,
+        SgPathIdentity::capture,
+    );
+    if !changed.get()
+        && !matches!((&snapshot, previous), (Ok(next), Some(old)) if Arc::ptr_eq(next, &old))
+    {
+        SG_SCOPE_REVISION.fetch_add(1, Ordering::Release);
+    }
+    Ok((snapshot?, SG_SCOPE_REVISION.load(Ordering::Acquire)))
 }
 
 fn resolve_uncached_sg_paths(paths: Vec<(PathBuf, SgPathIdentity)>) {
@@ -982,13 +1055,13 @@ fn resolve_uncached_sg_paths(paths: Vec<(PathBuf, SgPathIdentity)>) {
             hints
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .finish_resolution(Instant::now());
+                .finish_resolution();
         });
     if let Err(error) = result {
         hints
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .finish_resolution(Instant::now());
+            .finish_resolution();
         log::warn!("启动 sg 设备识别线程失败：{error}");
     }
 }
@@ -1024,8 +1097,9 @@ fn sg_probe_targets() -> Result<Vec<ProbeTarget>> {
 pub(super) fn open_offline_sg_scope(
     spec: &DynamicDeviceSpec,
     candidates: &[PathBuf],
+    exclusions: &[PathBuf],
 ) -> Result<Vec<ManagedDevice>> {
-    open_offline_targets(sg_probe_targets()?, spec, candidates)
+    open_offline_targets(sg_probe_targets()?, spec, candidates, exclusions)
 }
 
 #[cfg(feature = "fdb")]
@@ -1033,9 +1107,15 @@ fn open_offline_targets(
     targets: Vec<ProbeTarget>,
     spec: &DynamicDeviceSpec,
     candidates: &[PathBuf],
+    excluded_paths: &[PathBuf],
 ) -> Result<Vec<ManagedDevice>> {
     let mut explicit = BTreeSet::new();
-    for path in candidates {
+    let mut exclusions = BTreeSet::new();
+    for (path, exclude) in candidates
+        .iter()
+        .map(|path| (path, false))
+        .chain(excluded_paths.iter().map(|path| (path, true)))
+    {
         if path.parent() != Some(Path::new("/dev"))
             || !path
                 .file_name()
@@ -1050,6 +1130,9 @@ fn open_offline_targets(
                 "离线核验候选路径无效或重复：{}",
                 path.display()
             )));
+        }
+        if exclude {
+            exclusions.insert(path.as_path());
         }
     }
     let expected_port = spec
@@ -1070,6 +1153,10 @@ fn open_offline_targets(
     let mut selected = Vec::new();
     for target in targets {
         let requested = explicit.contains(Path::new(&target.device_path));
+        if exclusions.contains(Path::new(&target.device_path)) {
+            selected.push(target);
+            continue;
+        }
         if !requested
             && target.cached_serial.is_none()
             && target
@@ -1078,7 +1165,7 @@ fn open_offline_targets(
                 .is_none_or(|identity| identity.may_match(spec))
         {
             return Err(TapeError::NotReady(format!(
-                "路径 {} 的设备身份未确认，离线核验须使用 --offline-sg-path 显式指定可能匹配的路径",
+                "路径 {} 的设备身份未确认，请使用 --offline-sg-path 或 --offline-sg-exclude-path 授权实时核验",
                 target.device_path
             )));
         }
@@ -1116,7 +1203,7 @@ fn open_offline_targets(
             selected.push(target);
         }
     }
-    open_targets_with_explicit_paths(selected, spec, None, &explicit)
+    open_targets_with_explicit_paths(selected, spec, None, &explicit, &exclusions)
 }
 
 fn select_sg_probe_targets(
@@ -1203,40 +1290,161 @@ impl DeviceProvider for DynamicSgProvider {
         if self.spec.changer_serial.is_none() && self.spec.drive_serials.is_empty() {
             return Ok(Vec::new());
         }
-        open_with_scoped_sg_snapshot(
+        let (devices, proof) = open_with_scoped_sg_snapshot(
             &self.spec,
-            || {
-                sg_serial_hints()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .scoped_snapshot(
-                        SgTopologyStamp::read,
-                        enumerate_sg_nodes,
-                        SgPathIdentity::capture,
-                    )
+            || current_sg_snapshot().map(|(snapshot, _)| snapshot),
+            resolve_uncached_sg_paths,
+            |snapshot| {
+                open_targets(
+                    snapshot.select_with_resolver(&self.spec, |_| {})?,
+                    &self.spec,
+                    None,
+                )
             },
-            |snapshot| open_targets(snapshot.select(&self.spec)?, &self.spec, None),
-        )
+        )?;
+        Ok(devices
+            .into_iter()
+            .map(|device| ManagedDevice {
+                dev: Box::new(ScopedSgTransport {
+                    inner: device.dev,
+                    spec: self.spec.clone(),
+                    proof: proof.clone(),
+                    revision: AtomicU64::new(0),
+                }),
+                ..device
+            })
+            .collect())
+    }
+}
+
+fn resolve_scoped_snapshot(
+    spec: &DynamicDeviceSpec,
+    deadline: &mut Option<Instant>,
+    current: impl Fn() -> Result<(Arc<SgPathSnapshot>, u64)>,
+    resolve: impl Fn(Vec<(PathBuf, SgPathIdentity)>),
+) -> Result<(Arc<SgPathSnapshot>, u64)> {
+    let mut pending_path = None;
+    loop {
+        let (snapshot, revision) = current()?;
+        let mut unknown = snapshot.unresolved_scope(spec);
+        let first = unknown.next();
+        if let Some(first) = first {
+            pending_path.get_or_insert_with(|| first.path.clone());
+            deadline.get_or_insert_with(|| Instant::now() + SG_IDENTITY_WAIT);
+        }
+        let remaining = deadline.map(|at| at.saturating_duration_since(Instant::now()));
+        if remaining == Some(Duration::ZERO)
+            && let Some(path) = pending_path
+        {
+            return Err(TapeError::NotReady(format!(
+                "设备 {} 的身份未确认，无法确认范围内设备的路径唯一性",
+                path.display()
+            )));
+        }
+        let Some(first) = first else {
+            drop(unknown);
+            return Ok((snapshot, revision));
+        };
+        resolve(
+            std::iter::once(first)
+                .chain(unknown)
+                .filter_map(|entry| {
+                    Some((entry.path.clone(), entry.identity.as_ref().ok()?.clone()))
+                })
+                .collect(),
+        );
+        std::thread::sleep(remaining.unwrap_or_default().min(Duration::from_millis(10)));
     }
 }
 
 fn open_with_scoped_sg_snapshot(
     spec: &DynamicDeviceSpec,
     current_snapshot: impl Fn() -> Result<Arc<SgPathSnapshot>>,
+    resolve: impl Fn(Vec<(PathBuf, SgPathIdentity)>),
     open: impl Fn(&SgPathSnapshot) -> Result<Vec<ManagedDevice>>,
-) -> Result<Vec<ManagedDevice>> {
-    let mut snapshot = current_snapshot()?;
+) -> Result<(Vec<ManagedDevice>, Arc<SgPathSnapshot>)> {
+    let mut deadline = None;
+    let mut resolved = || {
+        resolve_scoped_snapshot(
+            spec,
+            &mut deadline,
+            || current_snapshot().map(|s| (s, 0)),
+            &resolve,
+        )
+        .map(|(snapshot, _)| snapshot)
+    };
+    let mut snapshot = resolved()?;
     // 全局拓扑与序列号提示只影响快照新鲜度。已打开的设备可继续使用，条件是刷新后
     // 该范围内的候选、其 SG 身份以及可能匹配的未知路径均未变化。
     for _ in 0..3 {
         let devices = open(&snapshot)?;
-        let current = current_snapshot()?;
+        let current = resolved()?;
         if Arc::ptr_eq(&snapshot, &current) || snapshot.has_same_scope(&current, spec) {
-            return Ok(devices);
+            return Ok((devices, current));
         }
         snapshot = current;
     }
     Err(sg_topology_changed())
+}
+
+struct ScopedSgTransport {
+    inner: Box<dyn ScsiTransport + Send>,
+    spec: DynamicDeviceSpec,
+    proof: Arc<SgPathSnapshot>,
+    revision: AtomicU64,
+}
+
+impl ScsiTransport for ScopedSgTransport {
+    fn wait_for_device_path(&self, permit_deadline: Instant) -> Result<bool> {
+        if self.revision.load(Ordering::Acquire) == SG_SCOPE_REVISION.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let budget = permit_deadline.min(Instant::now() + SG_IDENTITY_WAIT);
+        let mut deadline = Some(budget);
+        let lost = |detail| TapeError::OwnershipLost {
+            device: self.identity().into(),
+            detail,
+        };
+        loop {
+            let (snapshot, revision) = resolve_scoped_snapshot(
+                &self.spec,
+                &mut deadline,
+                current_sg_snapshot,
+                resolve_uncached_sg_paths,
+            )
+            .map_err(|error| lost(error.to_string()))?;
+            if !self.proof.has_same_scope(&snapshot, &self.spec) {
+                return Err(lost("当前设备路径或绑定范围已变更".into()));
+            }
+            if Instant::now() >= budget {
+                return Err(lost("设备路径未在有效期内完成核验".into()));
+            }
+            if revision == SG_SCOPE_REVISION.load(Ordering::Acquire) {
+                self.revision.store(revision, Ordering::Release);
+                return Ok(true);
+            }
+        }
+    }
+
+    fn identity(&self) -> &str {
+        self.inner.identity()
+    }
+
+    fn session_epoch(&self) -> Option<u64> {
+        self.inner.session_epoch()
+    }
+
+    fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
+        self.inner.execute_no_data(cdb, timeout)
+    }
+
+    fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+        self.inner.execute_read(cdb, data, timeout)
+    }
+
+    fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
+        self.inner.execute_write(cdb, data, timeout)
+    }
 }
 
 impl DeviceProviderFactory for SgDeviceProviderFactory {
@@ -2752,21 +2960,23 @@ mod tests {
         );
         assert!(collect(&mut state, &changer_spec, now).1.is_none());
         assert!(collect(&mut state, &changer_spec, now).1.is_none());
-        // The drive's probe fails. A drive retry wins the next scheduling slot,
-        // but must carry the queued changer even if it never opened that path.
-        state.finish_resolution(now);
-        assert!(collect(&mut state, &drive_spec, now).1.is_none());
+        // A failed drive is cooling down, but the queued changer can run immediately.
+        state.finish_resolution();
+        let (_, batch) = collect(&mut state, &drive_spec, now);
+        let mut batch = batch.unwrap();
+        assert_eq!(batch.len(), 1);
+        state.remember(
+            changer.clone(),
+            batch.remove(&changer).unwrap(),
+            Some("CHANGER-B".into()),
+        );
+        state.finish_resolution();
         let later = now + Duration::from_secs(1);
         let (_, next) = collect(&mut state, &drive_spec, later);
         let mut next = next.unwrap();
         assert!(next.remove(&drive).is_some());
-        assert_eq!(next.len(), 1);
-        state.remember(
-            changer.clone(),
-            next.remove(&changer).unwrap(),
-            Some("CHANGER-B".into()),
-        );
-        state.finish_resolution(later);
+        assert!(next.is_empty());
+        state.finish_resolution();
         assert!(collect(&mut state, &drive_spec, later).0.is_err());
         assert_eq!(
             collect(&mut state, &changer_spec, later).0.unwrap().len(),
@@ -2881,11 +3091,13 @@ mod tests {
         use std::sync::Barrier;
         use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-        for (new_path, expected_error) in [
-            (None, None),
-            (Some(Some("DRIVE-B")), None),
-            (Some(Some("DRIVE-A")), Some("2 条重复路径")),
-            (Some(None), Some("身份未确认")),
+        for (new_path, initially_known, expected_error) in [
+            (None, false, None),
+            (Some(Some("DRIVE-B")), true, None),
+            (Some(Some("DRIVE-A")), true, Some("2 条重复路径")),
+            (Some(Some("DRIVE-B")), false, None),
+            (Some(Some("DRIVE-A")), false, Some("2 条重复路径")),
+            (Some(None), false, Some("身份未确认")),
         ] {
             let lib = SimLibrary::with_serials("CHANGER", vec!["DRIVE-A".into()], 1, 1);
             let mut hints = SgSerialHints::default();
@@ -2904,7 +3116,7 @@ mod tests {
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     enter_open.wait();
-                    if let Some(Some(serial)) = new_path {
+                    if initially_known && let Some(Some(serial)) = new_path {
                         let path = PathBuf::from("/dev/sg2");
                         hints.lock().unwrap().remember(
                             path.clone(),
@@ -2937,6 +3149,17 @@ mod tests {
                             |path| Ok(test_tape_identity(path)),
                         )
                     },
+                    |paths| {
+                        if let Some(Some(serial)) = new_path {
+                            for (path, identity) in paths {
+                                assert_eq!(path, Path::new("/dev/sg2"));
+                                hints
+                                    .lock()
+                                    .unwrap()
+                                    .remember(path, identity, Some(serial.into()));
+                            }
+                        }
+                    },
                     |snapshot| {
                         let mut targets = snapshot.select_with_resolver(&spec, |_| {})?;
                         let open_before_event = open_count.fetch_add(1, Ordering::Relaxed) == 0;
@@ -2955,11 +3178,44 @@ mod tests {
                     let error = result.err().expect("同范围的新增路径必须重新核验");
                     assert!(error.to_string().contains(detail), "{error}");
                 } else {
-                    assert_eq!(result.unwrap().len(), 1);
+                    assert_eq!(result.unwrap().0.len(), 1);
                     assert_eq!(open_count.load(Ordering::Relaxed), 1);
                 }
             });
         }
+    }
+
+    #[test]
+    fn sg_identity_result_arriving_after_the_wait_deadline_is_rejected() {
+        let path = PathBuf::from("/dev/sg1");
+        let hints = Mutex::new(SgSerialHints::default());
+        let spec = DynamicDeviceSpec::drive("DRIVE-A");
+        let deadline = Instant::now() + Duration::from_millis(25);
+        let result = resolve_scoped_snapshot(
+            &spec,
+            &mut Some(deadline),
+            || {
+                hints
+                    .lock()
+                    .unwrap()
+                    .scoped_snapshot(
+                        || None,
+                        || Ok(vec![path.clone()]),
+                        |path| Ok(test_tape_identity(path)),
+                    )
+                    .map(|snapshot| (snapshot, 0))
+            },
+            |paths| {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                for (path, identity) in paths {
+                    hints
+                        .lock()
+                        .unwrap()
+                        .remember(path, identity, Some("DRIVE-B".into()));
+                }
+            },
+        );
+        assert!(result.err().unwrap().to_string().contains("身份未确认"));
     }
 
     #[test]
@@ -3590,12 +3846,12 @@ mod tests {
             discover_targets(vec![targets().remove(0)], &DiscoveryFilter::default(), None);
         assert_eq!(discovery.drives[0].serial, "DRV-OFFLINE");
         let spec = DynamicDeviceSpec::drive("DRV-OFFLINE");
-        assert!(open_offline_targets(targets(), &spec, &[]).is_err());
+        assert!(open_offline_targets(targets(), &spec, &[], &[]).is_err());
         assert_eq!(
-            open_offline_targets(targets(), &spec, &["/dev/sg19".into()]).unwrap()[0].serial,
+            open_offline_targets(targets(), &spec, &["/dev/sg19".into()], &[]).unwrap()[0].serial,
             "DRV-OFFLINE"
         );
-        assert!(open_offline_targets(targets(), &spec, &["/dev/sg21".into()]).is_err());
+        assert!(open_offline_targets(targets(), &spec, &["/dev/sg21".into()], &[]).is_err());
     }
 
     #[cfg(feature = "fdb")]
@@ -3620,10 +3876,12 @@ mod tests {
         };
         let spec = DynamicDeviceSpec::drive("DRV-OFFLINE");
         assert_eq!(
-            open_offline_targets(targets(), &spec, &[]).unwrap().len(),
+            open_offline_targets(targets(), &spec, &[], &[])
+                .unwrap()
+                .len(),
             1
         );
-        let error = open_offline_targets(targets(), &spec, &["/dev/sg19".into()])
+        let error = open_offline_targets(targets(), &spec, &["/dev/sg19".into()], &[])
             .err()
             .unwrap()
             .to_string();
@@ -3631,6 +3889,46 @@ mod tests {
             error.contains("/dev/sg19") && error.contains("DRV-OLD") && error.contains("不一致"),
             "{error}"
         );
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn offline_identity_exclusion_accepts_only_a_proven_foreign_device() {
+        let library =
+            SimLibrary::with_serials("CH-TEST", vec!["DRIVE-A".into(), "DRIVE-B".into()], 1, 1);
+        let spec = DynamicDeviceSpec::drive("DRIVE-A");
+        let extra = PathBuf::from("/dev/sg20");
+        let targets = |foreign| {
+            [
+                ("/dev/sg19", Some("DRIVE-A"), 0),
+                ("/dev/sg20", None, usize::from(foreign)),
+            ]
+            .into_iter()
+            .map(|(path, serial, index)| {
+                let drive = library.drive_as(index, 1);
+                ProbeTarget {
+                    device_path: path.into(),
+                    cached_serial: serial.map(str::to_owned),
+                    serial_confirmed: serial.is_some(),
+                    fc_target_port: Ok(None),
+                    sg_identity: Some(test_tape_identity(Path::new(path))),
+                    open: Box::new(move || Ok(Box::new(drive))),
+                }
+            })
+            .collect()
+        };
+        assert!(open_offline_targets(targets(true), &spec, &[], &[]).is_err());
+        assert!(
+            open_offline_targets(targets(true), &spec, std::slice::from_ref(&extra), &[]).is_err()
+        );
+        let found =
+            open_offline_targets(targets(true), &spec, &[], std::slice::from_ref(&extra)).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].serial, "DRIVE-A");
+        let alias = open_offline_targets(targets(false), &spec, &[], std::slice::from_ref(&extra))
+            .err()
+            .unwrap();
+        assert!(alias.to_string().contains("实际属于原设备范围"));
     }
 
     #[test]

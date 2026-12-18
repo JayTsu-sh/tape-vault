@@ -64,6 +64,13 @@ struct Args {
         value_name = "PATH"
     )]
     offline_sg_paths: Vec<PathBuf>,
+    /// 离线核验时授权用 INQUIRY 确认这些 /dev/sgN 路径属于范围外设备
+    #[arg(
+        long = "offline-sg-exclude-path",
+        requires = "verify_library_handoff_offline",
+        value_name = "PATH"
+    )]
+    offline_sg_exclude_paths: Vec<PathBuf>,
     /// 原交还或加载所属的 FDB namespace
     #[arg(long, requires = "verify_library_handoff_offline")]
     handoff_namespace: Option<uuid::Uuid>,
@@ -443,7 +450,8 @@ fn main() {
                     drive_serials: library.drive_serials.clone(),
                 },
                 args.offline_sg_paths.clone(),
-            );
+            )
+            .with_identity_exclusions(args.offline_sg_exclude_paths.clone());
             if let Some(operation) = args.verify_acquire_operation {
                 let mut configured = library.drive_serials.clone();
                 configured.push(serial.clone());

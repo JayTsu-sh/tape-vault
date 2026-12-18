@@ -142,6 +142,7 @@ impl SgProvider {
 pub struct OfflineSgProvider {
     spec: super::discovery::DynamicDeviceSpec,
     candidates: Vec<std::path::PathBuf>,
+    exclusions: Vec<std::path::PathBuf>,
 }
 
 #[cfg(feature = "fdb")]
@@ -154,7 +155,13 @@ impl OfflineSgProvider {
                 drive_serials: provider.drive_serials,
             },
             candidates,
+            exclusions: Vec::new(),
         }
+    }
+
+    pub fn with_identity_exclusions(mut self, paths: Vec<std::path::PathBuf>) -> Self {
+        self.exclusions = paths;
+        self
     }
 
     /// Select only a single verified local path for a scoped runtime.
@@ -170,7 +177,7 @@ impl OfflineSgProvider {
 #[cfg(feature = "fdb")]
 impl DeviceProvider for OfflineSgProvider {
     fn open_all(&self) -> Result<Vec<ManagedDevice>> {
-        super::discovery::open_offline_sg_scope(&self.spec, &self.candidates)
+        super::discovery::open_offline_sg_scope(&self.spec, &self.candidates, &self.exclusions)
     }
 }
 

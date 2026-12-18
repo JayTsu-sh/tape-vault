@@ -379,6 +379,13 @@ async fn view_at(tr: &Transaction, creation: &Creation, current_scope: bool) -> 
 }
 
 impl ManagedCatalog {
+    #[cfg(test)]
+    pub(crate) async fn publish_test_replicated_pool(&self, id: Uuid) {
+        let tr = self.db.create_trx().unwrap();
+        assert!(try_publish_at(&tr, id).await.unwrap());
+        tr.commit().await.unwrap();
+    }
+
     pub(crate) async fn require_independent_file_pool(&self, ns: Uuid, pool: Uuid) -> Result<()> {
         let tr = self.db.create_trx()?;
         require_independent_at(&tr, ns, pool).await

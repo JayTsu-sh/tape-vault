@@ -164,8 +164,10 @@ impl OnboardRegistrationPoll {
 
 #[cfg(feature = "fdb")]
 struct ReclaimPlacementPoll {
+    term: Option<u64>,
     next: Instant,
     after: Option<String>,
+    refresh_first: BTreeSet<String>,
     pending: Option<(u64, String, Receiver<ReclaimPlacementReply>)>,
 }
 
@@ -173,8 +175,10 @@ struct ReclaimPlacementPoll {
 impl ReclaimPlacementPoll {
     fn new(now: Instant) -> Self {
         Self {
+            term: None,
             next: now,
             after: None,
+            refresh_first: BTreeSet::new(),
             pending: None,
         }
     }
@@ -187,6 +191,15 @@ impl ReclaimPlacementPoll {
         hook: &Sender<LibraryHookEvent>,
         pairs: &mut BTreeMap<String, (String, String)>,
     ) {
+        if self.term != leader_term {
+            self.term = leader_term;
+            self.refresh_first.extend(std::mem::take(pairs).into_keys());
+            if let Some((_, serial, _)) = self.pending.take() {
+                self.refresh_first.insert(serial);
+            }
+            self.after = None;
+            self.next = now;
+        }
         if let Some((term, serial, reply)) = &self.pending {
             match reply.try_recv() {
                 Ok(result) if leader_term == Some(*term) && controls.contains_key(serial) => {
@@ -230,13 +243,19 @@ impl ReclaimPlacementPoll {
                 .count()
                 == 2
         };
-        let serial = controls
-            .keys()
-            .filter(|serial| self.after.as_ref().is_none_or(|after| *serial > after))
-            .find(eligible)
-            .or_else(|| controls.keys().find(eligible));
+        let priority = std::iter::from_fn(|| self.refresh_first.pop_first())
+            .find(|serial| controls.contains_key(serial) && eligible(&serial));
+        let serial = priority.or_else(|| {
+            let serial = controls
+                .keys()
+                .filter(|serial| self.after.as_ref().is_none_or(|after| *serial > after))
+                .find(eligible)
+                .or_else(|| controls.keys().find(eligible))
+                .cloned();
+            self.after.clone_from(&serial);
+            serial
+        });
         if let Some(serial) = serial {
-            self.after = Some(serial.clone());
             let (reply, result) = mpsc::channel();
             if hook
                 .send(LibraryHookEvent::ReadReclaimPlacement {
@@ -245,7 +264,7 @@ impl ReclaimPlacementPoll {
                 })
                 .is_ok()
             {
-                self.pending = Some((term, serial.clone(), result));
+                self.pending = Some((term, serial, result));
             }
         }
     }
@@ -3615,25 +3634,41 @@ mod tests {
         let next = now + Duration::from_secs(1);
         poll.poll(next, Some(1), &state.controls, &hook, &mut pairs);
         let old_reply = read_reply();
+        for n in 0..64 {
+            apply_entry(
+                &mut state,
+                &mut running,
+                2 + n,
+                &encode_command(
+                    GATEWAY,
+                    &Command::RegisterLibrary {
+                        changer_serial: format!("AAA-{n:02}"),
+                        changer_target_port: None,
+                        drive_serials: vec!["SOURCE".into(), "DESTINATION".into()],
+                    },
+                ),
+                false,
+            )
+            .unwrap();
+        }
         poll.poll(next, Some(2), &state.controls, &hook, &mut pairs);
-        assert!(matches!(
-            requests.try_recv(),
-            Err(mpsc::TryRecvError::Empty)
-        ));
-        old_reply.send(Ok(None)).unwrap();
-        poll.poll(next, Some(2), &state.controls, &hook, &mut pairs);
-        assert_eq!(plan(&pairs)[&source], 2);
-
-        let next = next + Duration::from_secs(1);
-        poll.poll(next, Some(2), &state.controls, &hook, &mut pairs);
-        read_reply().send(Err("FDB timeout".into())).unwrap();
-        poll.poll(next, Some(2), &state.controls, &hook, &mut pairs);
-        assert_eq!(plan(&pairs)[&source], 2);
-
-        let next = next + Duration::from_secs(1);
-        poll.poll(next, Some(2), &state.controls, &hook, &mut pairs);
+        assert!(
+            old_reply
+                .send(Ok(Some(("SOURCE".into(), "DESTINATION".into()))))
+                .is_err()
+        );
+        assert_eq!(plan(&pairs)[&source], 1);
+        assert_eq!(plan(&pairs)[&destination], 3);
+        // Prioritize the stale pair over the newly added libraries, and
+        // continue to avoid a migration even after the stability window.
         read_reply().send(Ok(None)).unwrap();
-        poll.poll(next, Some(2), &state.controls, &hook, &mut pairs);
+        poll.poll(
+            next + Duration::from_secs(20),
+            Some(2),
+            &state.controls,
+            &hook,
+            &mut pairs,
+        );
         assert_eq!(
             plan(&pairs),
             BTreeMap::from([(source, 1), (destination, 3)])

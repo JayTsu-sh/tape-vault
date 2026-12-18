@@ -1356,7 +1356,8 @@ pub struct LibraryAttachConfig {
         Arc<dyn Fn(&LibraryConfig) -> crate::error::Result<Vec<Box<dyn Any + Send>>> + Send + Sync>,
 }
 
-const DEFAULT_ATTACH_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+const ATTACH_RETRY_BATCH: usize = 4;
+const ATTACH_RETRY_BUDGET: Duration = Duration::from_millis(100);
 const PENDING_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const RETRY_BASE_BACKOFF: Duration = Duration::from_millis(200);
 const RETRY_MAX_BACKOFF: Duration = Duration::from_secs(5);
@@ -1593,7 +1594,6 @@ struct RetryEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttachAttemptOutcome {
     AlreadyPresent,
-    Attached,
     Pending,
     Failed,
 }
@@ -2111,9 +2111,7 @@ fn poll_pending_attachments(
 fn start_or_queue_attachment(
     registry: &DynamicLibraryRegistry,
     backend: &dyn AttachBackend,
-    ack_timeout: Duration,
     pending: &mut BTreeMap<String, PendingAttachment>,
-    held_locks: &mut BTreeMap<String, AttachedLibrary>,
     managed: &ManagedPhysicalLibrary,
     route: ActiveLibraryRoute,
 ) -> AttachAttemptOutcome {
@@ -2121,42 +2119,14 @@ fn start_or_queue_attachment(
     if registry.contains_route(&serial) || pending.contains_key(&serial) {
         return AttachAttemptOutcome::AlreadyPresent;
     }
+    if pending.len() >= MAX_RETRY_QUEUE_LEN {
+        return AttachAttemptOutcome::Failed;
+    }
     match backend.prepare_attachment(managed, route) {
-        Ok(att) => match att.reply_rx.recv_timeout(ack_timeout) {
-            Ok(Ok(())) => {
-                finalize_attachment(registry, held_locks, backend, att);
-                AttachAttemptOutcome::Attached
-            }
-            Ok(Err(err)) => {
-                let reason = format!("actor_attach_failed: {err}");
-                drop(att);
-                warn!(
-                    "节点 {} 动态挂载物理带库 {serial} 被 Raft 拒绝：{reason}",
-                    backend.node_id()
-                );
-                backend.mark_blocked(&serial, &reason);
-                AttachAttemptOutcome::Failed
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                let reason = "actor_attach_failed: 本机 Raft 循环已停止".to_owned();
-                drop(att);
-                warn!(
-                    "节点 {} 动态挂载物理带库 {serial} 失败：{reason}",
-                    backend.node_id()
-                );
-                backend.mark_blocked(&serial, &reason);
-                AttachAttemptOutcome::Failed
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                warn!(
-                    "节点 {} 等待 Raft 附加物理带库 {serial} 超过 {:?}，保留设备锁与执行器句柄直至结果结清",
-                    backend.node_id(),
-                    ack_timeout
-                );
-                pending.insert(serial, att);
-                AttachAttemptOutcome::Pending
-            }
-        },
+        Ok(att) => {
+            pending.insert(serial, att);
+            AttachAttemptOutcome::Pending
+        }
         Err(reason) => {
             warn!(
                 "节点 {} 动态挂载物理带库 {serial} 失败：{reason}",
@@ -2171,37 +2141,29 @@ fn start_or_queue_attachment(
 fn poll_retry_queue(
     registry: &DynamicLibraryRegistry,
     backend: &dyn AttachBackend,
-    ack_timeout: Duration,
     pending: &mut BTreeMap<String, PendingAttachment>,
-    held_locks: &mut BTreeMap<String, AttachedLibrary>,
     retry_queue: &mut RetryQueue,
 ) {
     let now = Instant::now();
-    let due: Vec<String> = retry_queue
+    let mut due: Vec<_> = retry_queue
         .entries
         .iter()
         .filter(|(_, entry)| entry.next_attempt <= now)
-        .map(|(serial, _)| serial.clone())
+        .map(|(serial, entry)| (entry.next_attempt, serial.clone()))
         .collect();
-    for serial in due {
+    due.sort_unstable();
+    for (_, serial) in due.into_iter().take(ATTACH_RETRY_BATCH) {
+        if now.elapsed() >= ATTACH_RETRY_BUDGET || pending.len() >= MAX_RETRY_QUEUE_LEN {
+            break;
+        }
         if registry.contains_route(&serial) || pending.contains_key(&serial) {
             retry_queue.entries.remove(&serial);
             continue;
         }
         match backend.load_managed(&serial) {
             Ok(Some((managed, route))) => {
-                match start_or_queue_attachment(
-                    registry,
-                    backend,
-                    ack_timeout,
-                    pending,
-                    held_locks,
-                    &managed,
-                    route,
-                ) {
-                    AttachAttemptOutcome::AlreadyPresent
-                    | AttachAttemptOutcome::Attached
-                    | AttachAttemptOutcome::Pending => {
+                match start_or_queue_attachment(registry, backend, pending, &managed, route) {
+                    AttachAttemptOutcome::AlreadyPresent | AttachAttemptOutcome::Pending => {
                         retry_queue.entries.remove(&serial);
                     }
                     AttachAttemptOutcome::Failed => {
@@ -2243,7 +2205,6 @@ fn run_library_attacher(
     run_library_attacher_loop(
         registry,
         rx,
-        DEFAULT_ATTACH_ACK_TIMEOUT,
         RetryQueue::new(MAX_RETRY_QUEUE_LEN, RETRY_BASE_BACKOFF),
         initial_retry_serials,
         &backend,
@@ -2253,7 +2214,6 @@ fn run_library_attacher(
 fn run_library_attacher_loop(
     registry: DynamicLibraryRegistry,
     rx: Receiver<LibraryHookEvent>,
-    ack_timeout: Duration,
     mut retry_queue: RetryQueue,
     initial_retry_serials: Vec<String>,
     backend: &dyn AttachBackend,
@@ -2273,15 +2233,10 @@ fn run_library_attacher_loop(
             &mut held_locks,
             &mut retry_queue,
         );
-        poll_retry_queue(
-            &registry,
-            backend,
-            ack_timeout,
-            &mut pending,
-            &mut held_locks,
-            &mut retry_queue,
-        );
-        retry_queue.reconcile(backend, &registry, &pending);
+        poll_retry_queue(&registry, backend, &mut pending, &mut retry_queue);
+        if pending.len() < MAX_RETRY_QUEUE_LEN {
+            retry_queue.reconcile(backend, &registry, &pending);
+        }
         for (serial, library) in &mut held_locks {
             start_pending_reclaim(backend, &registry, serial, library);
         }
@@ -2291,7 +2246,9 @@ fn run_library_attacher_loop(
             } else {
                 Some(PENDING_POLL_INTERVAL)
             };
-            if let Some(earliest) = retry_queue.entries.values().map(|e| e.next_attempt).min() {
+            if pending.len() < MAX_RETRY_QUEUE_LEN
+                && let Some(earliest) = retry_queue.entries.values().map(|e| e.next_attempt).min()
+            {
                 let until = earliest.saturating_duration_since(Instant::now());
                 next = Some(match next {
                     Some(cur) => cur.min(until),
@@ -2311,7 +2268,8 @@ fn run_library_attacher_loop(
                 let until = earliest.saturating_duration_since(Instant::now());
                 next = Some(next.map_or(until, |current| current.min(until)));
             }
-            if retry_queue.has_capacity()
+            if pending.len() < MAX_RETRY_QUEUE_LEN
+                && retry_queue.has_capacity()
                 && let Some(at) = retry_queue.reconcile_at
             {
                 let until = at.saturating_duration_since(Instant::now());
@@ -2369,14 +2327,11 @@ fn run_library_attacher_loop(
                         match start_or_queue_attachment(
                             &registry,
                             backend,
-                            ack_timeout,
                             &mut pending,
-                            &mut held_locks,
                             &managed,
                             route,
                         ) {
                             AttachAttemptOutcome::AlreadyPresent
-                            | AttachAttemptOutcome::Attached
                             | AttachAttemptOutcome::Pending => {
                                 retry_queue.entries.remove(&serial);
                             }
@@ -2433,14 +2388,11 @@ fn run_library_attacher_loop(
                             match start_or_queue_attachment(
                                 &registry,
                                 backend,
-                                ack_timeout,
                                 &mut pending,
-                                &mut held_locks,
                                 &managed,
                                 route,
                             ) {
                                 AttachAttemptOutcome::AlreadyPresent
-                                | AttachAttemptOutcome::Attached
                                 | AttachAttemptOutcome::Pending => {
                                     retry_queue.entries.remove(&serial);
                                 }
@@ -3197,7 +3149,6 @@ mod tests {
             run_library_attacher_loop(
                 reg_clone,
                 rx,
-                Duration::from_millis(50),
                 RetryQueue::new(MAX_RETRY_QUEUE_LEN, Duration::from_millis(50)),
                 Vec::new(),
                 &backend,
@@ -3257,6 +3208,142 @@ mod tests {
             lock_dropped.load(Ordering::Acquire),
             "locks are cleanly released on attacher shutdown"
         );
+    }
+
+    #[test]
+    fn slow_attach_retries_yield_to_registration_and_pending_ack() {
+        struct SlowRetryBackend {
+            template: ManagedPhysicalLibrary,
+            route: ActiveLibraryRoute,
+            slow_started: Sender<()>,
+            resume_slow: Receiver<()>,
+            register: Sender<String>,
+            acknowledgements: Sender<Sender<crate::error::Result<()>>>,
+        }
+
+        impl AttachBackend for SlowRetryBackend {
+            fn node_id(&self) -> u8 {
+                1
+            }
+
+            fn record_raft_registration(
+                &self,
+                library: &LibraryConfig,
+            ) -> std::result::Result<(), String> {
+                self.register.send(library.changer_serial.clone()).unwrap();
+                Ok(())
+            }
+
+            fn load_managed(
+                &self,
+                serial: &str,
+            ) -> std::result::Result<Option<(ManagedPhysicalLibrary, ActiveLibraryRoute)>, String>
+            {
+                if serial.starts_with("SLOW-") {
+                    let _ = self.slow_started.send(());
+                    let _ = self.resume_slow.recv_timeout(Duration::from_secs(3));
+                    return Ok(None);
+                }
+                let mut library = self.template.clone();
+                library.changer_serial = serial.into();
+                Ok(Some((library, self.route)))
+            }
+
+            fn mark_blocked(&self, _: &str, reason: &str) {
+                panic!("{reason}");
+            }
+
+            fn list_managed(
+                &self,
+            ) -> std::result::Result<Vec<(ManagedPhysicalLibrary, ActiveLibraryRoute)>, String>
+            {
+                Ok(Vec::new())
+            }
+
+            fn prepare_attachment(
+                &self,
+                managed: &ManagedPhysicalLibrary,
+                route: ActiveLibraryRoute,
+            ) -> std::result::Result<PendingAttachment, String> {
+                let (reply, reply_rx) = mpsc::channel();
+                self.acknowledgements.send(reply).unwrap();
+                Ok(PendingAttachment {
+                    authoritative: managed.to_library_config(),
+                    route,
+                    name: None,
+                    changer_status: Default::default(),
+                    drive_handles: Vec::new(),
+                    actors: Vec::new(),
+                    reclaim_owner: None,
+                    locks: Vec::new(),
+                    reply_rx,
+                })
+            }
+        }
+
+        let template = ManagedPhysicalLibrary {
+            changer_serial: "HEALTHY-A".into(),
+            name: None,
+            changer_target_port: None,
+            drive_serials: vec!["DRIVE".into()],
+            namespace: Uuid::new_v4(),
+            operation: Uuid::new_v4(),
+            created_at_millis: 1,
+        };
+        let first = template.to_library_config();
+        let second = LibraryConfig {
+            changer_serial: "HEALTHY-B".into(),
+            ..first.clone()
+        };
+        let route = ActiveLibraryRoute {
+            route: crate::managed_catalog::PreparedLibraryRoute {
+                namespace: template.namespace,
+                revision: 1,
+            },
+            frozen_index: 1,
+            certificate_sha256: [0; 32],
+            initial_owner_epoch: 2,
+        };
+        let (slow_started, slow) = mpsc::channel();
+        let (resume, resume_slow) = mpsc::channel();
+        let (register, registered) = mpsc::channel();
+        let (acknowledgements, confirmations) = mpsc::channel();
+        let (events, incoming) = mpsc::channel();
+        let registry = DynamicLibraryRegistry::new_empty();
+        let worker_registry = registry.clone();
+        events.send(LibraryHookEvent::Register(first)).unwrap();
+        let worker = thread::spawn(move || {
+            run_library_attacher_loop(
+                worker_registry,
+                incoming,
+                RetryQueue::new(32, Duration::from_millis(300)),
+                (0..24).map(|n| format!("SLOW-{n:02}")).collect(),
+                &SlowRetryBackend {
+                    template,
+                    route,
+                    slow_started,
+                    resume_slow,
+                    register,
+                    acknowledgements,
+                },
+            );
+        });
+        let timeout = Duration::from_secs(3);
+        assert_eq!(registered.recv_timeout(timeout).unwrap(), "HEALTHY-A");
+        let first_ack = confirmations.recv_timeout(timeout).unwrap();
+        slow.recv_timeout(timeout).unwrap();
+        first_ack.send(Ok(())).unwrap();
+        events.send(LibraryHookEvent::Register(second)).unwrap();
+        // Hold the current lookup beyond this batch's time budget.
+        thread::sleep(ATTACH_RETRY_BUDGET);
+        resume.send(()).unwrap();
+        let second_registered = registered.recv_timeout(timeout);
+        let first_published = registry.contains_route("HEALTHY-A");
+        drop(events);
+        drop(resume);
+        worker.join().unwrap();
+        assert_eq!(second_registered.unwrap(), "HEALTHY-B");
+        assert!(first_published);
     }
 
     #[test]
@@ -3417,7 +3504,6 @@ mod tests {
             run_library_attacher_loop(
                 reg_clone,
                 rx,
-                Duration::from_millis(500),
                 RetryQueue::new(MAX_RETRY_QUEUE_LEN, Duration::from_secs(60)),
                 Vec::new(),
                 &backend,
@@ -3600,7 +3686,6 @@ mod tests {
             run_library_attacher_loop(
                 reg_clone,
                 rx,
-                Duration::from_millis(500),
                 RetryQueue::new(1, Duration::from_millis(30)),
                 vec!["LIB-BLOCKED-RETRY".into(), "LIB-ONLINE-RETRY".into()],
                 &backend,
@@ -3750,7 +3835,6 @@ mod tests {
                 run_library_attacher_loop(
                     registry,
                     incoming,
-                    Duration::from_millis(50),
                     RetryQueue::new(16, Duration::from_millis(30)),
                     Vec::new(),
                     &backend,

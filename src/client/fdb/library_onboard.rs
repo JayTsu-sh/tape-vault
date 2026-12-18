@@ -390,19 +390,27 @@ impl FdbClient {
                 "物理带库纳管提交结果未定；请保留原请求文件并使用 --request 重试或查询状态".into(),
             )
         };
+        let uncertain = std::cell::Cell::new(false);
         let response = self
-            .retry_request_accepting(
+            .retry_request_tracking(
                 "PUT",
                 &path,
                 Some(&body),
                 &[("Content-Type", "application/json")],
                 |response| response.status != 404,
+                &uncertain,
             )
             .map_err(|err| match err {
                 ClientError::NoLeader(_) | ClientError::Io(_) => indeterminate(),
                 other => other,
             })?;
         if response.status == 404 {
+            return Err(indeterminate());
+        }
+        if uncertain.get() && (400..500).contains(&response.status) {
+            if let Ok(Some(receipt)) = self.onboard_library_status_for_request(request) {
+                return Ok(receipt);
+            }
             return Err(indeterminate());
         }
         if !matches!(response.status, 200 | 202) {
@@ -810,6 +818,97 @@ mod tests {
                     .unwrap();
                 assert_eq!(&captured[header_end + 4..], body);
             }
+        }
+    }
+
+    #[test]
+    fn onboard_preflight_rejection_after_timed_out_put_checks_the_original_receipt() {
+        use super::super::tests::{response, server};
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::mpsc;
+
+        fn read_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(raw) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = raw.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            (request, body)
+        }
+
+        let request = PreparedLibraryOnboard::new("CH-TIMED-OUT", None, None).unwrap();
+        let rejection = response(412, r#"{"error":"preflight_failed"}"#);
+        let (address, first) = server(rejection.clone(), Duration::ZERO);
+        let direct = FdbClient::new([address]).unwrap().onboard_library(&request);
+        assert!(matches!(
+            direct,
+            Err(ClientError::Rejected { status: 412, .. })
+        ));
+        first.join().unwrap();
+
+        for online in [false, true] {
+            let a = TcpListener::bind("127.0.0.1:0").unwrap();
+            let b = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoints = [
+                a.local_addr().unwrap().to_string(),
+                b.local_addr().unwrap().to_string(),
+            ];
+            let (publish, finish) = mpsc::channel();
+            let a = std::thread::spawn(move || {
+                let mut stream = a.accept().unwrap().0;
+                let put = read_request(&mut stream);
+                drop(a);
+                // A's durable commit may occur only after B's status query.
+                finish.recv_timeout(Duration::from_secs(4)).unwrap();
+                put
+            });
+            let rejected = rejection.clone();
+            let status = if online {
+                response(200, &sample_receipt(&request, "online", None).to_string())
+            } else {
+                response(404, r#"{"error":"onboard_not_found"}"#)
+            };
+            let b = std::thread::spawn(move || {
+                let mut stream = b.accept().unwrap().0;
+                let put = read_request(&mut stream);
+                stream.write_all(&rejected).unwrap();
+                let mut stream = b.accept().unwrap().0;
+                let get = read_request(&mut stream);
+                stream.write_all(&status).unwrap();
+                publish.send(()).unwrap();
+                (put, get)
+            });
+            let result = FdbClient::new(endpoints)
+                .unwrap()
+                .with_timeouts(Duration::from_secs(3), Duration::from_millis(150))
+                .onboard_library(&request);
+            if online {
+                assert_eq!(result.unwrap()["phase"], "online");
+            } else {
+                assert!(matches!(result, Err(ClientError::Indeterminate(_))));
+            }
+            let (put_a, body_a) = a.join().unwrap();
+            let ((put_b, body_b), (get_b, _)) = b.join().unwrap();
+            let path = format!("/admin/libraries/onboard/{}", request.operation());
+            assert_eq!(put_a, format!("PUT {path} HTTP/1.1\r\n"));
+            assert_eq!(put_a, put_b);
+            assert_eq!(body_a, body_b);
+            assert_eq!(get_b, format!("GET {path} HTTP/1.1\r\n"));
         }
     }
 }
