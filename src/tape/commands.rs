@@ -92,10 +92,13 @@ impl<'a> TapeDrive<'a> {
     }
 
     pub(crate) fn test_unit_ready_with_sense(&self) -> Result<()> {
-        let cdb_bytes = cdb::test_unit_ready();
-        retry_unit_attention("TEST UNIT READY", || {
-            self.device.execute_no_data(&cdb_bytes, 10_000)
-        })?;
+        retry_unit_attention("TEST UNIT READY", || self.test_unit_ready_once())
+    }
+
+    /// Under a fenced claim a reset must reach the owner without a retry.
+    pub(crate) fn test_unit_ready_once(&self) -> Result<()> {
+        self.device
+            .execute_no_data(&cdb::test_unit_ready(), 10_000)?;
         Ok(())
     }
 

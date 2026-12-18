@@ -19,6 +19,7 @@ impl Worker {
         active: &mut ActiveDrive,
         permission: &Permission,
         owner: &DriveReadOwner,
+        recall_mount: Option<RecallMount>,
     ) -> Result<()> {
         if !self.writable {
             // Read-only recovery still verifies the physical head before Serving.
@@ -38,6 +39,7 @@ impl Worker {
                 .map_err(catalog)?;
             let _activity = permission.begin_device_activity(active.claim.round)?;
             let checked = Guard::new(&active.device, || {
+                verify_identity(&active.device, recall_mount)?;
                 futures_executor::block_on(control.catalog.require_volume_writer(
                     &control.serial,
                     control.route,
@@ -45,7 +47,10 @@ impl Worker {
                     owner.volume,
                 ))
                 .map_err(catalog)?;
-                reservation::verify_holder(&active.device, active.claim.reservation())
+                reservation::verify_holder_without_ua_retry(
+                    &active.device,
+                    active.claim.reservation(),
+                )
             });
             let mut volume = LtfsVolume::mount(&checked)?;
             volume.set_reservation_guard(Some(active.claim.reservation()));
@@ -80,6 +85,7 @@ impl Worker {
                 epoch,
             )
             .await?;
+            checked.verify_proof()?;
             active.session = recovered.into_volume().into_session();
             active.writer = Some(epoch);
         }
@@ -121,6 +127,9 @@ impl Worker {
         round: u64,
         volume: uuid::Uuid,
     ) -> std::result::Result<u64, ReadError> {
+        self.require_current_mount(active)
+            .await
+            .map_err(|e| ReadError::Busy(e.to_string()))?;
         let owner = active
             .owner
             .as_ref()
@@ -160,6 +169,9 @@ impl Worker {
     ) -> std::result::Result<(), ReadError> {
         use crate::managed_catalog::{RecallRequest, WriteRecall};
         let control = &self.control;
+        if active.suspended.is_some() {
+            return Err(ReadError::Deferred);
+        }
         let request = &queued.request;
         let pool = request
             .pool_id
@@ -197,7 +209,8 @@ impl Worker {
                         write: Some(WriteRecall {
                             avoid_node: None,
                             resume: Some((self.drive.clone(), self.node)),
-                            member: Some(request.operation_id),
+                            member: None,
+                            upload: None,
                             node_epoch: None,
                             rotate_writer: false,
                         }),
@@ -205,7 +218,13 @@ impl Worker {
                     &[&self.drive],
                 )
                 .await
-                .map_err(|e| ReadError::Busy(e.to_string()))?;
+                .map_err(|e| {
+                    if e.recall_rejected() {
+                        ReadError::Deferred
+                    } else {
+                        ReadError::Busy(e.to_string())
+                    }
+                })?;
             return Ok(());
         }
         if control
@@ -223,16 +242,20 @@ impl Worker {
         let file = std::fs::File::open(&queued.body)
             .map_err(|error| ReadError::Failed(error.to_string()))?;
         let (reply, result) = mpsc::channel();
-        self.write_loaded(
-            active,
-            permit,
-            vec![QueuedWrite {
-                request: queued.request,
-                file,
-                reply,
-            }],
-        )
-        .await;
+        if let Some(reason) = self
+            .write_loaded(
+                active,
+                permit,
+                vec![QueuedWrite {
+                    request: queued.request,
+                    file,
+                    reply,
+                }],
+            )
+            .await
+        {
+            return Err(ReadError::Lost(reason));
+        }
         result
             .try_recv()
             .map_err(|error| ReadError::Failed(error.to_string()))?
@@ -251,10 +274,21 @@ impl Worker {
                 .writer
                 .zip(active.owner.as_ref().map(|owner| owner.volume));
             if let Err(error) = self.recall(active, permit).await {
+                if reservation::ownership_lost(&error) {
+                    for write in std::iter::once(first).chain(pending) {
+                        let response = before.map_or_else(
+                            || ReadError::Lost(error.to_string()),
+                            |(_, volume)| self.defer_upload(&write.request, volume),
+                        );
+                        let _ = write.reply.send(Err(response));
+                    }
+                    return Some(error.to_string());
+                }
                 log::debug!("驱动器 {} 冷读让位检查未完成：{error}", self.drive);
             }
             if let Some((epoch, volume)) = before
-                && active.writer != Some(epoch)
+                && (active.writer != Some(epoch)
+                    || self.require_current_mount(active).await.is_err())
             {
                 for write in std::iter::once(first).chain(pending) {
                     let _ = write

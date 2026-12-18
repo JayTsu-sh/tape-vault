@@ -29,6 +29,8 @@ mod proxy;
 #[cfg(feature = "fdb")]
 mod replica_write;
 pub mod s3;
+#[cfg(feature = "fdb")]
+pub mod shared_ie_gateway;
 #[cfg(test)]
 pub(super) mod test_readiness;
 #[cfg(feature = "fdb")]
@@ -94,7 +96,11 @@ fn serve_router_case(listen: &str, app: Router, title_case: bool) -> std::io::Re
     Ok(())
 }
 
-async fn serve_connection(conn: tokio::net::TcpStream, app: Router, title_case: bool) {
+async fn serve_connection(
+    conn: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    app: Router,
+    title_case: bool,
+) {
     let mut http = hyper::server::conn::http1::Builder::new();
     http.keep_alive(false)
         .title_case_headers(title_case)

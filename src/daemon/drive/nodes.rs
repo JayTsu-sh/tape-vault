@@ -25,6 +25,27 @@ pub(super) fn waiting(error: CatalogError) -> ReadError {
     }
 }
 
+// Writing already owns durable per-volume intents and proofs. Preserve
+// those and the serving permit until the original operation can resume.
+fn require_unwritten(
+    state: FilesystemNodeTaskState,
+    reason: &str,
+) -> std::result::Result<(), ReadError> {
+    match state {
+        FilesystemNodeTaskState::Queued | FilesystemNodeTaskState::Prepared => Ok(()),
+        _ => Err(ReadError::Busy(reason.to_owned())),
+    }
+}
+
+#[test]
+fn refused_rename_recalls_wait_without_losing_execution_after_writing_starts() {
+    use FilesystemNodeTaskState::*;
+    assert!(require_unwritten(Prepared, "refused").is_ok());
+    assert!(
+        matches!(require_unwritten(Writing,"refused"),Err(ReadError::Busy(reason)) if reason=="refused")
+    );
+}
+
 impl Worker {
     pub(super) async fn recover_node<'a>(
         &self,
@@ -268,7 +289,7 @@ impl Worker {
                     && crate::daemon::scheduling::barcode_density(&placement.barcode)
                         .is_some_and(|density| densities & recall_density(density) != 0)
             }) {
-                control
+                let outcome = control
                     .catalog
                     .request_drive_recall(
                         serial,
@@ -283,14 +304,26 @@ impl Worker {
                                 avoid_node: None,
                                 resume: None,
                                 member: None,
+                                upload: None,
                                 node_epoch: Some(task.request_epoch),
                                 rotate_writer: true,
                             }),
                         },
                         &drives,
                     )
-                    .await
-                    .map_err(waiting)?;
+                    .await;
+                if let Err(error) = outcome {
+                    if error.recall_rejected() {
+                        let reason = error.to_string();
+                        require_unwritten(task.state, &reason)?;
+                        return self
+                            .reject_node(task, &reason)
+                            .await
+                            // Another executor may have advanced to Writing.
+                            .map_err(|e| ReadError::Busy(e.to_string()));
+                    }
+                    return Err(waiting(error));
+                }
                 return Ok(());
             }
             after = page.next;

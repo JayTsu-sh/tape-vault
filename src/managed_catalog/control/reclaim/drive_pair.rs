@@ -111,6 +111,22 @@ async fn require_pair_at(
     Ok(())
 }
 
+fn require_original_mount(
+    record: drive_ownership::Record,
+    binding: &ReclaimDriveBinding,
+) -> Result<()> {
+    if record.identity_wait {
+        return Err(CatalogError::PoolBusy);
+    }
+    if record
+        .recall_mount
+        .is_some_and(|m| m.volume != binding.volume || m.address != binding.address)
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
+    Ok(())
+}
+
 pub(super) async fn require_maintenance_drive_at(
     tr: &Transaction,
     ns: Uuid,
@@ -120,6 +136,7 @@ pub(super) async fn require_maintenance_drive_at(
     let record = current(tr, &owner_key(ns, serial, &binding.drive_serial))
         .await?
         .ok_or(CatalogError::Incomplete)?;
+    require_original_mount(record, binding)?;
     match record.phase {
         Phase::Idle => {}
         Phase::Reading { volume } | Phase::Draining { volume } if volume == binding.volume => {}
@@ -166,9 +183,92 @@ pub(super) async fn mounted_at(
     volume: Uuid,
 ) -> Result<bool> {
     let key = owner_key(parent.namespace(), parent.serial(), drive);
-    Ok(current(tr, &key)
-        .await?
-        .is_some_and(|record| record.claim == claim && record.phase == (Phase::Reading { volume })))
+    Ok(current(tr, &key).await?.is_some_and(|record| {
+        !record.identity_wait
+            && record.claim == claim
+            && record.phase == (Phase::Reading { volume })
+    }))
+}
+
+#[tokio::test]
+#[ignore = "需要独立 FDB_TEST_CLUSTER，不执行真实格式化"]
+async fn reclaim_retained_mount_rebinds_volume_without_changing_cartridge() {
+    use crate::managed_catalog::drive_ownership::{RecallMount, Record, store};
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    let ns = Uuid::new_v4();
+    let binding = ReclaimDriveBinding {
+        drive_serial: "DRV".into(),
+        barcode: "R001L8".into(),
+        volume: Uuid::new_v4(),
+        address: 12,
+        home: 2,
+        revision: 1,
+    };
+    let key = owner_key(ns, "LIB", "DRV");
+    let mount = RecallMount {
+        volume: binding.volume,
+        address: binding.address,
+        identity: Some(Uuid::new_v4()),
+    };
+    let record = Record {
+        claim: DeviceClaim { node: 1, round: 31 },
+        phase: Phase::Reading {
+            volume: binding.volume,
+        },
+        densities: 1,
+        write_densities: 1,
+        write_after_unix_ms: None,
+        recall_mount: Some(mount),
+        identity_wait: true,
+    };
+    store(&tr, &key, record).unwrap();
+    assert!(matches!(
+        require_maintenance_drive_at(&tr, ns, "LIB", &binding).await,
+        Err(CatalogError::PoolBusy)
+    ));
+    let output = Uuid::new_v4();
+    let next = Phase::Reading { volume: output };
+    assert!(finish_mount_at(&tr, &key, record, &binding, next).is_err());
+    let ready = Record {
+        identity_wait: false,
+        ..record
+    };
+    let mut wrong = binding.clone();
+    wrong.address += 1;
+    assert!(finish_mount_at(&tr, &key, ready, &wrong, next).is_err());
+    wrong = binding.clone();
+    wrong.volume = Uuid::new_v4();
+    assert!(finish_mount_at(&tr, &key, ready, &wrong, next).is_err());
+    assert_eq!(current(&tr, &key).await.unwrap(), Some(record));
+    store(&tr, &key, ready).unwrap();
+    finish_mount_at(&tr, &key, ready, &binding, next).unwrap();
+    tr.commit().await.unwrap();
+    let tr = catalog.db.create_trx().unwrap();
+    let updated = current(&tr, &key).await.unwrap().unwrap();
+    assert_eq!(updated.phase, next);
+    assert_eq!(
+        updated.recall_mount,
+        Some(RecallMount {
+            volume: output,
+            ..mount
+        })
+    );
+    let after = ReclaimDriveBinding {
+        volume: output,
+        ..binding
+    };
+    finish_mount_at(&tr, &key, updated, &after, Phase::Idle).unwrap();
+    assert!(
+        current(&tr, &key)
+            .await
+            .unwrap()
+            .unwrap()
+            .recall_mount
+            .is_none()
+    );
 }
 
 pub(super) async fn finish_drives_at(
@@ -202,15 +302,30 @@ pub(super) async fn finish_drives_at(
         ),
     ] {
         let key = owner_key(parent.namespace(), parent.serial(), &binding.drive_serial);
-        let mut record = current(tr, &key)
+        let record = current(tr, &key)
             .await?
             .filter(|record| record.claim == claim)
             .ok_or(CatalogError::OwnerFenced)?;
+        finish_mount_at(tr, &key, record, binding, phase)?;
         volume_write_binding::retire_evicted_writer(tr, parent.namespace(), binding.volume);
-        record.phase = phase;
-        drive_ownership::store(tr, &key, record)?;
     }
     Ok(())
+}
+
+fn finish_mount_at(
+    tr: &Transaction,
+    key: &[u8],
+    mut record: drive_ownership::Record,
+    binding: &ReclaimDriveBinding,
+    phase: Phase,
+) -> Result<()> {
+    require_original_mount(record, binding)?;
+    // FORMAT changes the logical volume, not the cartridge or its address.
+    if let (Some(mount), Phase::Reading { volume }) = (&mut record.recall_mount, phase) {
+        mount.volume = volume;
+    }
+    record.phase = phase;
+    drive_ownership::store(tr, key, record)
 }
 
 pub(in crate::managed_catalog) async fn require_actor_at(
@@ -290,6 +405,26 @@ async fn retained_at(
         return Err(CatalogError::Corrupt("回收双驱原布局已改变"));
     }
     Ok(Some((reservation, layout)))
+}
+
+// A sealed, reformatted source may already have left its drive. This
+// checkpoint only permits recovery, never publication or a new command.
+pub(in crate::managed_catalog) async fn returning_source_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    drive: &str,
+) -> Result<bool> {
+    let Some((parent, layout)) = retained_at(tr, ns, serial, route).await? else {
+        return Ok(false);
+    };
+    Ok(layout.source.drive_serial == drive
+        && parent.spec().unassign()
+        && tr
+            .get(&format::home::empty_key(&parent), false)
+            .await?
+            .is_some())
 }
 
 pub(in crate::managed_catalog) async fn is_reclaim_destination_at(
@@ -445,6 +580,24 @@ impl ManagedCatalog {
         let tr = self.db.create_trx()?;
         require_actor_volume_at(&tr, parent, owner, drive, claim, volume).await?;
         mounted_at(&tr, parent, drive, claim, volume).await
+    }
+
+    pub(crate) async fn reclaim_actor_mount(
+        &self,
+        reservation: &ReclaimReservation,
+        owner: u64,
+        drive: &str,
+        claim: DeviceClaim,
+    ) -> Result<Option<drive_ownership::RecallMount>> {
+        let tr = self.db.create_trx()?;
+        require_actor_at(&tr, reservation, owner, drive, claim).await?;
+        Ok(current(
+            &tr,
+            &owner_key(reservation.namespace(), reservation.serial(), drive),
+        )
+        .await?
+        .ok_or(CatalogError::OwnerFenced)?
+        .recall_mount)
     }
 
     pub(crate) async fn require_reclaim_drive_claim(

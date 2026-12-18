@@ -71,6 +71,7 @@ pub(super) async fn write(
                 &pool,
                 None,
                 intent.barcode.as_deref(),
+                Some(intent.operation_id),
                 Duration::from_secs(600),
             )
             .await

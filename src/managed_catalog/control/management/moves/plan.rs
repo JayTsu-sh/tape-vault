@@ -36,6 +36,15 @@ pub enum MovePhase {
     Moving,
     Confirmed,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UnloadRejection {
+    pub(super) issuer: DeviceClaim,
+    pub(super) command: Uuid,
+    pub(super) status: u8,
+    pub(super) sense: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DriveUnload {
@@ -44,6 +53,42 @@ pub(super) struct DriveUnload {
     pub(super) volume: Option<Uuid>,
     pub(super) writer_epoch: Option<u64>,
     pub(super) settled: bool,
+    // Historical UNLOAD success survives takeover. A new MOVE also
+    // needs the current drive owner's observation of this exact mount.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) recheck_required: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) unissued: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) generation: Option<crate::scsi::transport::DriveMountGeneration>,
+}
+
+// The drive nominates a command only after checking its own mount.
+// The changer must observe this nomination before confirming the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UnloadCheck {
+    pub(super) command: Uuid,
+    pub(super) verified_by: Option<DeviceClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) verified_version: Option<i64>,
+}
+
+impl UnloadCheck {
+    pub(super) fn pending(command: Uuid) -> Self {
+        Self {
+            command,
+            verified_by: None,
+            verified_version: None,
+        }
+    }
+
+    // Both actors use the same FDB version domain. No cross-node wall clock
+    // can cause an expired grant to become valid again.
+    pub(super) fn current_owner(self, version: i64) -> Option<DeviceClaim> {
+        let age = version.checked_sub(self.verified_version?)?;
+        self.verified_by.filter(|_| (0..1_000_000).contains(&age))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,7 +101,17 @@ pub struct MoveExecution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) command: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) unissued_move: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) unload: Option<DriveUnload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) unload_rejection: Option<UnloadRejection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) unload_check: Option<UnloadCheck>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) cancel_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) preflight_rejection: Option<String>,
 }
 fn contains(start: u16, count: u16, address: u16) -> bool {
     (u32::from(start)..u32::from(start) + u32::from(count)).contains(&u32::from(address))
@@ -130,6 +185,20 @@ impl MovePlan {
         }
         Ok(())
     }
+    pub(crate) fn is_direct_drive_export(&self) -> bool {
+        self.source.kind == MoveLocationKind::Drive
+            && self.destination.kind == MoveLocationKind::ImportExport
+    }
+
+    pub(super) fn require_allowed_command(&self) -> Result<()> {
+        if self.is_direct_drive_export() {
+            return Err(CatalogError::Invalid(
+                crate::library::DRIVE_EXPORT_REQUIRES_HOME,
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn matches(&self, request: &ManagementRequest) -> Result<()> {
         self.validate()?;
         let change = &request.value()["change"];
@@ -151,6 +220,62 @@ impl MovePlan {
     }
 }
 impl MoveExecution {
+    pub(super) fn stopping_preflight(&self) -> bool {
+        self.cancel_requested || self.preflight_rejection.is_some()
+    }
+
+    pub(super) fn stop_preflight(&mut self, rejection: Option<&str>) {
+        self.cancel_requested = rejection.is_none();
+        self.preflight_rejection = rejection.map(str::to_owned);
+        // Revoke the grant now. Only the drive can acknowledge that it
+        // has left the label/writer checks for this nominated command.
+        self.unload_check = self.unload_check_command().map(UnloadCheck::pending);
+        self.error = None;
+    }
+
+    pub(crate) fn unload_verified_by(&self, claim: DeviceClaim) -> bool {
+        self.unload_check
+            .is_some_and(|check| check.verified_by == Some(claim))
+    }
+
+    pub(super) fn unload_refused(&self) -> bool {
+        matches!(
+            self.error.as_deref(),
+            Some("authorization_revoked" | "authorization_interrupted")
+        )
+    }
+
+    pub(super) fn interrupt_unissued_unload(&mut self) {
+        // The old changer could have received a refusal without saving it.
+        // Never infer non-submission from a change of owner alone.
+        if self.unissued_unload_command().is_some() && !self.unload_refused() {
+            self.unload_check = None;
+            self.error = Some("authorization_interrupted".into());
+        }
+    }
+
+    pub(crate) fn unissued_unload_command(&self) -> Option<Uuid> {
+        self.unload
+            .filter(|step| step.unissued)
+            .map(|step| step.command)
+    }
+
+    pub(crate) fn unload_check_command(&self) -> Option<Uuid> {
+        self.unload_check.map(|check| check.command)
+    }
+
+    pub(crate) fn unloaded_generation(
+        &self,
+    ) -> Option<crate::scsi::transport::DriveMountGeneration> {
+        self.unload
+            .filter(|step| step.settled)
+            .and_then(|step| step.generation)
+    }
+
+    pub(crate) fn unload_settled(&self) -> bool {
+        self.unload.is_some_and(|step| step.settled)
+    }
+
     pub fn parse(value: Value, request: &ManagementRequest) -> Result<Self> {
         let execution: Self = serde_json::from_value(value.clone())
             .map_err(|_| CatalogError::Corrupt("搬带检查点字段或类型无效"))?;
@@ -161,11 +286,27 @@ impl MoveExecution {
             .plan
             .matches(request)
             .map_err(|_| CatalogError::Corrupt("搬带检查点计划与原请求不符"))?;
+        if let Some(proof) = &execution.unload_rejection
+            && (execution.phase != MovePhase::Unloading
+                || execution.plan.destination.kind != MoveLocationKind::Storage
+                || execution.unload.is_none_or(|step| {
+                    step.settled || step.unissued || proof.command != step.command
+                })
+                || proof.issuer.validate().is_err()
+                || proof.status != 2
+                || crate::scsi::sense::SenseInfo::from_bytes(&proof.sense)
+                    .current_condition()
+                    .is_none_or(|(key, _, _)| key != 5))
+        {
+            return Err(CatalogError::Corrupt("卸载拒绝证据与原命令不符"));
+        }
         if let Some(step) = execution.unload {
             let original_volume = request.value()["change"]["volume"]
                 .as_str()
                 .and_then(|value| Uuid::parse_str(value).ok());
-            if step.claim.validate().is_err()
+            if step.unissued && (step.settled || execution.phase != MovePhase::Unloading)
+                || (step.recheck_required && (!step.settled || step.generation.is_none()))
+                || step.claim.validate().is_err()
                 || step.command.is_nil()
                 || step.volume != original_volume
                 || step.writer_epoch.is_some_and(|epoch| {
@@ -173,12 +314,46 @@ impl MoveExecution {
                 })
                 || execution.plan.source.kind != MoveLocationKind::Drive
                 || !matches!(execution.phase, MovePhase::Unloading | MovePhase::Moving)
+                || step.generation.is_some() && !step.settled
                 || execution.phase == MovePhase::Moving && !step.settled
             {
                 return Err(CatalogError::Corrupt("搬带卸载检查点与原驱动器或卷不符"));
             }
         }
         if execution.version != 1
+            || execution
+                .preflight_rejection
+                .as_ref()
+                .is_some_and(|reason| {
+                    execution.cancel_requested || reason.is_empty() || reason.len() > 2048
+                })
+            || execution.stopping_preflight()
+                && (execution.phase != MovePhase::Prepared
+                    || execution.plan.source.kind != MoveLocationKind::Drive
+                    || execution.plan.destination.kind != MoveLocationKind::Storage
+                    || execution
+                        .unload_check
+                        .is_some_and(|c| c.verified_by.is_some()))
+            || execution.unload_check.is_some_and(|check| {
+                !(execution.phase == MovePhase::Prepared
+                    || (execution.phase == MovePhase::Unloading
+                        && execution
+                            .unload
+                            .is_some_and(|step| step.unissued && step.command == check.command)))
+                    || execution.plan.source.kind != MoveLocationKind::Drive
+                    || execution.plan.destination.kind != MoveLocationKind::Storage
+                    || check.command.is_nil()
+                    || check.verified_version.is_some() && check.verified_by.is_none()
+                    || check
+                        .verified_by
+                        .is_some_and(|owner| owner.validate().is_err() || execution.error.is_some())
+            })
+            || execution.unissued_move.is_some_and(|id| {
+                id.is_nil()
+                    || execution.phase != MovePhase::Unloading
+                    || execution.unloaded_generation().is_none()
+                    || execution.plan.destination.kind != MoveLocationKind::Storage
+            })
             || execution
                 .error
                 .as_ref()
@@ -203,6 +378,22 @@ impl MoveExecution {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn offline_changer_cannot_leave_a_permanent_unload_grant() {
+        let owner = DeviceClaim { node: 1, round: 2 };
+        let mut check = UnloadCheck {
+            command: Uuid::new_v4(),
+            verified_by: Some(owner),
+            verified_version: Some(2000),
+        };
+        assert_eq!(check.current_owner(1999), None);
+        assert_eq!(check.current_owner(2000), Some(owner));
+        assert_eq!(check.current_owner(1_001_999), Some(owner));
+        assert_eq!(check.current_owner(1_002_000), None);
+        check.verified_version = None;
+        assert_eq!(check.current_owner(2000), None);
+    }
+
     fn plan() -> MovePlan {
         MovePlan {
             version: 1,

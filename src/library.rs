@@ -23,6 +23,8 @@ mod maintenance;
 mod pools;
 pub mod tasks;
 
+pub(crate) const DRIVE_EXPORT_REQUIRES_HOME: &str = "磁带位于驱动器，请先归槽后出库";
+
 /// IBM DVCID 可能含 vendor/product；只匹配完整 ASCII 分量，不用任意子串。
 pub(crate) fn drive_id_matches(id: &str, serial: &str) -> bool {
     !serial.is_empty() && (id == serial || id.split_ascii_whitespace().any(|part| part == serial))

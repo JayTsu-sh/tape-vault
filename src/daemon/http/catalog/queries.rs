@@ -286,44 +286,30 @@ async fn loaded_drives(
             reply(StatusCode::OK, result)
         };
     }
-    let recall = match ctx.catalog.pending_drive_recall(serial, route).await {
-        Ok(value) => value,
-        Err(error) => return catalog_error(error),
-    };
     let mut items = Vec::new();
     for drive in drives
         .iter()
         .filter(|d| d.library == serial && target.is_none_or(|t| t == d.drive))
     {
-        let owner = match ctx
+        let snapshot = match ctx
             .catalog
-            .active_drive_read_owner(serial, route, &drive.drive)
+            .drive_read_status(serial, route, &drive.drive)
             .await
         {
             Ok(value) => value,
             Err(error) => return catalog_error(error),
         };
-        let idle = if owner.is_none() {
-            match ctx
-                .catalog
-                .idle_read_drive(serial, route, &drive.drive)
-                .await
-            {
-                Ok(value) => value,
-                Err(error) => return catalog_error(error),
-            }
-        } else {
-            None
-        };
-        let movement = recall
-            .as_ref()
-            .filter(|recall| recall.phase.plan().is_some_and(|p| p.drive == drive.drive));
+        let owner = snapshot.owner;
+        let idle = snapshot.idle;
+        let paused = snapshot.paused;
+        let movement = snapshot.recall.as_ref();
         let status = drive
             .context
             .status
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let ready = status.executor_ready
+        let ready = !paused
+            && status.executor_ready
             && !status.shutting_down
             && !status.catalog_pending
             && status.executor.as_ref().is_some_and(|e| {
@@ -338,13 +324,24 @@ async fn loaded_drives(
                     && (e.node != status.id
                         || drive.context.files.serving_deadline(e.round).is_some())
             });
-        items.push(json!({"serial":drive.drive,"owner":status.executor.as_ref().map(|e|e.node),
-            "owner_epoch":status.executor.as_ref().map(|e|e.round),
-            "state":if movement.is_some_and(|r| !r.unstarted()) {"recovering"}
-                else if ready && idle.is_some() {"idle"}
-                else if ready {"ready"} else if status.executor.is_some() {"recovering"} else {"unavailable"},
-            "volume":owner.map(|o|o.volume),
-            "recall":movement.map(|r|json!({"operation":r.id,"state":r.phase.state(),"volume":r.volume}))}));
+        let mut item = json!({"serial":drive.drive,"owner":status.executor.as_ref().map(|e|e.node),
+        "owner_epoch":status.executor.as_ref().map(|e|e.round),
+        "state":if paused || movement.is_some_and(|r| !r.unstarted()) {"recovering"}
+            else if ready && idle.is_some() {"idle"}
+            else if ready {"ready"} else if status.executor.is_some() {"recovering"} else {"unavailable"},
+        "volume":owner.map(|o|o.volume),
+        "recall":movement.map(|r|{
+            let mut value=json!({"operation":r.id,"state":r.phase.state(),"volume":r.volume});
+            if r.unload_rejection.is_some(){
+                value["state"]=json!("recovering");
+                value["reason"]=json!("device_rejected");
+            }
+            value
+        })});
+        if paused {
+            item["reason"] = json!("identity_unverified");
+        }
+        items.push(item);
     }
     let mut result = json!({"version":1,"library_serial":serial,"namespace":route.route.namespace});
     if target.is_some() {

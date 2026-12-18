@@ -31,8 +31,10 @@ impl MediaActor {
                     &drive_ownership::owner_key(ns, serial, drive_serial),
                 )
                 .await?
-                .is_some_and(|record| record.claim == *claim && record.phase == Phase::Idle)
-                {
+                .is_some_and(|record| {
+                    record.claim == *claim
+                        && matches!(record.phase, Phase::Idle | Phase::Inspecting { .. })
+                }) {
                     return Err(CatalogError::OwnerFenced);
                 }
             }
@@ -57,11 +59,20 @@ pub(super) async fn publish_drive_at(
     let key = drive_ownership::owner_key(import.request.namespace(), import.serial(), drive);
     let record = drive_ownership::current(tr, &key)
         .await?
-        .filter(|record| record.claim == *claim && record.phase == Phase::Idle)
+        .filter(|record| {
+            record.claim == *claim
+                && (record.phase == Phase::Idle || record.phase == Phase::Inspecting { volume })
+        })
         .ok_or(CatalogError::OwnerFenced)?;
     let progress = load::drive_progress(tr, import, drive)
         .await?
         .ok_or(CatalogError::OwnerFenced)?;
+    if record
+        .recall_mount
+        .is_some_and(|mount| mount.address != progress.plan.destination || mount.volume != volume)
+    {
+        return Err(CatalogError::OwnerFenced);
+    }
     if progress.phase != TapeImportLoadPhase::Loaded {
         return Err(CatalogError::Incomplete);
     }
@@ -70,6 +81,7 @@ pub(super) async fn publish_drive_at(
         &key,
         drive_ownership::Record {
             phase: Phase::Reading { volume },
+            identity_wait: false,
             ..record
         },
     )
@@ -228,8 +240,9 @@ impl ManagedCatalog {
                 || !drive_ownership::current(&tr, &drive_ownership::owner_key(ns, serial, drive))
                     .await?
                     .is_some_and(|record| {
-                        (record.phase == Phase::Idle
-                            || allow_occupied && matches!(record.phase, Phase::Reading { .. }))
+                        !record.identity_wait
+                            && (record.phase == Phase::Idle
+                                || allow_occupied && matches!(record.phase, Phase::Reading { .. }))
                             && record.densities & density != 0
                     })
             {
@@ -282,6 +295,19 @@ impl ManagedCatalog {
             return Ok(None);
         };
         state(&tr, &import, owner).await?;
+        let record =
+            drive_ownership::current(&tr, &drive_ownership::owner_key(ns, serial, drive_serial))
+                .await?
+                .ok_or(CatalogError::OwnerFenced)?;
+        if let Phase::Inspecting { volume } = record.phase
+            && (progress.plan.source != progress.plan.destination
+                || import.assigned_volume()? != Some(volume)
+                || record
+                    .recall_mount
+                    .is_some_and(|mount| mount.address != progress.plan.destination))
+        {
+            return Err(CatalogError::OwnerFenced);
+        }
         Ok(Some((import, owner, progress)))
     }
 }
@@ -338,16 +364,24 @@ impl ManagedCatalog {
                             .await?
                             .filter(|record| record.claim == claim)
                             .ok_or(CatalogError::OwnerFenced)?;
-                        let phase =
-                            draining.map_or(Phase::Idle, |volume| Phase::Draining { volume });
+                        let refreshed =
+                            load::eviction::refresh_volume_at(&tr, &import, drive_serial).await?;
+                        let phase = if let Some(volume) = draining {
+                            Phase::Draining { volume }
+                        } else if let Some(volume) = refreshed {
+                            if record.loaded_volume().is_some_and(|v| v != volume) {
+                                return Err(CatalogError::OwnerFenced);
+                            }
+                            Phase::Inspecting { volume }
+                        } else {
+                            Phase::Idle
+                        };
                         if record.phase == phase {
                             return Ok(true);
                         }
                         if !matches!(record.phase, Phase::Fencing { .. }) {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        let refreshed =
-                            load::eviction::refresh_volume_at(&tr, &import, drive_serial).await?;
                         if let Some(volume) = refreshed {
                             load::eviction::require_refresh_quiet_at(&tr, serial, volume).await?;
                         }

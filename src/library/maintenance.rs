@@ -208,6 +208,21 @@ impl<C: ScsiTransport, D: ScsiTransport> Library<C, D> {
             return Err(refuse("目标条码在库存中缺失或重复"));
         }
         let source = sources[0];
+        if location == "ieslot" && source.element_type == ElementType::DataTransfer {
+            return Err(refuse(DRIVE_EXPORT_REQUIRES_HOME));
+        }
+        if !source.is_data_medium() {
+            return Err(refuse("介质类型待核对，须由设备确认是数据带"));
+        }
+        if location == "homeslot"
+            && source.element_type == ElementType::ImportExport
+            && source.import_enabled != Some(true)
+        {
+            return Err(refuse("原 I/E 槽未确认允许入库"));
+        }
+        if source.operator_inserted == Some(true) {
+            return Err(refuse("I/E 介质由人工放入，须走显式入库流程"));
+        }
         let drive = match source.element_type {
             ElementType::Storage if source.address == home => None,
             ElementType::ImportExport if in_range(source.address, map.ie_start, map.ie_count) => {
@@ -235,11 +250,12 @@ impl<C: ScsiTransport, D: ScsiTransport> Library<C, D> {
                 .filter(|e| {
                     e.element_type == ElementType::ImportExport
                         && !e.full
+                        && e.export_enabled == Some(true)
                         && in_range(e.address, map.ie_start, map.ie_count)
                 })
                 .map(|e| e.address)
                 .min()
-                .ok_or_else(|| refuse("没有空闲 I/E slot"))?
+                .ok_or_else(|| refuse("没有允许出库的空 I/E 槽"))?
         };
         if source.address != destination
             && !inv.iter().any(|e| {
@@ -298,12 +314,17 @@ impl<C: ScsiTransport, D: ScsiTransport> Library<C, D> {
                 || current_map.transport_count != map.transport_count
                 || !now.iter().any(|e| {
                     e.address == source_address
-                        && e.full
+                        && e.is_data_medium()
                         && e.volume_tag.as_deref() == Some(barcode)
+                        && e.operator_inserted != Some(true)
+                        && (e.element_type != ElementType::ImportExport
+                            || e.import_enabled == Some(true))
                 })
                 || !now.iter().any(|e| {
                     e.address == destination
                         && !e.full
+                        && (e.element_type != ElementType::ImportExport
+                            || e.export_enabled == Some(true))
                         && e.element_type
                             == if location == "homeslot" {
                                 ElementType::Storage
@@ -323,7 +344,10 @@ impl<C: ScsiTransport, D: ScsiTransport> Library<C, D> {
             changer.move_medium(source_address, destination)?;
             let (_, after) = self.inventory()?;
             if !after.iter().any(|e| {
-                e.address == destination && e.full && e.volume_tag.as_deref() == Some(barcode)
+                e.address == destination
+                    && e.is_data_medium()
+                    && e.volume_tag.as_deref() == Some(barcode)
+                    && e.operator_inserted != Some(true)
             }) {
                 return Err(TapeError::InconsistentState(format!(
                     "MOVE 后目标条码不符: barcode={barcode}, source={source_address}, destination={destination}"

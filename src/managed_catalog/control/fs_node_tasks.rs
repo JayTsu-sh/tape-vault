@@ -2162,24 +2162,35 @@ mod tests {
             .admit_management(&serial, route, 100, &intake)
             .await
             .unwrap();
-        assert!(matches!(
-            catalog
-                .start_library_tape_import(&serial, route, 100, 1, intake.operation())
-                .await,
-            Err(CatalogError::Incomplete)
-        ));
+        let blocked = catalog
+            .start_library_tape_import(&serial, route, 100, 1, intake.operation())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(blocked.domain(), CatalogError::Incomplete),
+            "{blocked:?}"
+        );
         let deletion=ManagementRequest::parse(json!({"version":1,"library":serial,"namespace":ns.to_string(),"epoch":1,"operation":Uuid::new_v4().to_string(),"change":{"kind":"pool-delete","id":pool.id.to_string(),"revision":1}})).unwrap();
         catalog
             .admit_management(&serial, route, 100, &deletion)
             .await
             .unwrap();
-        assert_ne!(
+        assert!(matches!(
             catalog
                 .apply_management(&serial, route, 100, 1, deletion.operation())
-                .await
-                .unwrap()["status"],
-            "succeeded"
-        );
+                .await,
+            Err(CatalogError::PoolBusy)
+        ));
+        for request in [&intake, &deletion] {
+            assert_eq!(
+                catalog
+                    .management_task(&serial, route, 1, request.operation())
+                    .await
+                    .unwrap()
+                    .unwrap()["status"],
+                "queued"
+            );
+        }
         assert!(
             catalog
                 .active_pool_for_route(&serial, route, pool.id)

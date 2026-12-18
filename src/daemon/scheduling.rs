@@ -33,18 +33,7 @@ pub(super) fn densities(raw: &[u8]) -> Option<BTreeMap<u8, bool>> {
     Some(out)
 }
 
-pub(super) fn barcode_density(barcode: &str) -> Option<u8> {
-    match barcode.get(barcode.len().checked_sub(2)?..)? {
-        "L5" => Some(0x58),
-        "L6" => Some(0x5a),
-        "L7" => Some(0x5c),
-        "M8" => Some(0x5d),
-        "L8" => Some(0x5e),
-        "L9" => Some(0x60),
-        "LA" => Some(0x62),
-        _ => None,
-    }
-}
+pub(super) use crate::tape::barcode_density;
 
 pub(super) fn compatible(densities: &BTreeMap<u8, bool>, barcode: &str, write: bool) -> bool {
     barcode_density(barcode)

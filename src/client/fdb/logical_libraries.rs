@@ -35,7 +35,7 @@ fn verify_definition(value: &Value) -> Result<CreateLogicalLibrary> {
     }
     let result: CreateLogicalLibrary = serde_json::from_value(record).map_err(|_| bad())?;
     let mut normalized = result.clone();
-    normalized.normalize().map_err(|_| bad())?;
+    normalized.normalize_stored().map_err(|_| bad())?;
     if normalized != result {
         return Err(bad());
     }
@@ -216,4 +216,11 @@ impl FdbClient {
         }
         Ok(value)
     }
+}
+
+#[test]
+fn stored_empty_library_is_readable_but_cannot_be_created() {
+    let value = serde_json::json!({"version":1,"id":Uuid::new_v4(),"name":"empty","revision":2,"resources":{"drives":[],"storage_slots":[],"ie_slots":[]}});
+    let mut record = verify_definition(&value).unwrap();
+    assert!(record.normalize().is_err());
 }

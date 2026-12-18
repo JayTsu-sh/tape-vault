@@ -53,10 +53,10 @@ impl<'a> DriveRouting<'a, '_> {
         pool: &crate::managed_catalog::PoolRecord,
         avoid_node: Option<u8>,
         required_barcode: Option<&str>,
+        operation: Option<Uuid>,
         timeout: Duration,
     ) -> Result<Option<(&'a DriveHandle, DriveReadOwner, String)>, DriveAccessError> {
         let mut density_mask = 0;
-        let mut loaded = std::collections::BTreeSet::new();
         for drive in self
             .drives
             .iter()
@@ -71,14 +71,6 @@ impl<'a> DriveRouting<'a, '_> {
             {
                 density_mask |= idle.densities;
             }
-            if let Some(owner) = self
-                .catalog
-                .active_drive_read_owner(self.serial, self.route, &drive.drive)
-                .await
-                .map_err(DriveAccessError::Catalog)?
-            {
-                loaded.insert(owner.volume);
-            }
         }
         if density_mask == 0 {
             return Ok(None);
@@ -90,9 +82,8 @@ impl<'a> DriveRouting<'a, '_> {
                 .appendable_pool_volumes(self.serial, self.route, pool, after.as_deref(), None)
                 .await
                 .map_err(DriveAccessError::Catalog)?;
-            if let Some(found) = page.items.into_iter().find(|(volume, barcode)| {
-                !loaded.contains(volume)
-                    && required_barcode.is_none_or(|required| required == barcode)
+            if let Some(found) = page.items.into_iter().find(|(_, barcode)| {
+                required_barcode.is_none_or(|required| required == barcode)
                     && crate::daemon::scheduling::barcode_density(barcode)
                         .is_some_and(|density| density_mask & super::recall_density(density) != 0)
             }) {
@@ -111,6 +102,7 @@ impl<'a> DriveRouting<'a, '_> {
                     avoid_node,
                     resume: None,
                     member: None,
+                    upload: operation,
                     node_epoch: None,
                     rotate_writer: false,
                 }),

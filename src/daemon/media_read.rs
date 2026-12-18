@@ -22,10 +22,10 @@ use crate::ltfs::volume::{
 };
 use crate::managed_catalog::{
     ActiveFileRequest, ActiveIndexIdentity, ActiveLibraryRoute, ActiveLoadedVolumeHead,
-    ActiveReadSource, ContentDigest, DriveReadOwner, ManagedCatalog, ReadCatalogFence,
-    ReadMetadata, ReclaimFile, ReclaimFileMetadata, ReclaimNodeMetadata, ReclaimNodeReadRequest,
-    ReclaimReservation, ReclaimSourceInventory, ReclaimSourceRead, ReplicaRead,
-    VerifiedExistingCopyLayout, VerifiedPhysicalPlan,
+    ActiveReadSource, ContentDigest, DriveMoveRecovery, DriveReadOwner, ManagedCatalog,
+    ReadCatalogFence, ReadMetadata, ReclaimFile, ReclaimFileMetadata, ReclaimNodeMetadata,
+    ReclaimNodeReadRequest, ReclaimReservation, ReclaimSourceInventory, ReclaimSourceRead,
+    ReplicaRead, VerifiedExistingCopyLayout, VerifiedPhysicalPlan,
 };
 use crate::scsi::reservation::{ReservationKey, verify_holder};
 use crate::scsi::transport::ScsiTransport;
@@ -89,6 +89,7 @@ enum ReadTarget<'a> {
 enum ReadAuthority<'a> {
     Published,
     LoadedDrive(&'a DriveReadOwner),
+    RejectedUnload(&'a DriveReadOwner),
     RecalledDrive(&'a DriveReadOwner),
     Reclaim(&'a ReclaimReservation, Uuid),
 }
@@ -96,7 +97,9 @@ enum ReadAuthority<'a> {
 impl<'a> ReadAuthority<'a> {
     fn catalog_fence(self, reader: &ActiveMediaReader<'a>) -> ReadCatalogFence<'a> {
         match self {
-            Self::LoadedDrive(owner) => ReadCatalogFence::Drive(owner),
+            Self::LoadedDrive(owner) | Self::RejectedUnload(owner) => {
+                ReadCatalogFence::Drive(owner)
+            }
             Self::RecalledDrive(owner) => ReadCatalogFence::Recalled(owner),
             Self::Published => ReadCatalogFence::Library(reader.key.round()),
             Self::Reclaim(parent, volume) => match reader.reclaim {
@@ -603,7 +606,9 @@ impl ActiveMediaReader<'_> {
     async fn check_read_catalog_for(&self, authority: ReadAuthority<'_>) -> Result<()> {
         match authority {
             ReadAuthority::Published => self.check_published_read_catalog().await,
-            ReadAuthority::LoadedDrive(owner) | ReadAuthority::RecalledDrive(owner) => {
+            ReadAuthority::LoadedDrive(owner)
+            | ReadAuthority::RejectedUnload(owner)
+            | ReadAuthority::RecalledDrive(owner) => {
                 if owner.claim.reservation() != self.key {
                     return Err(TapeError::NotReady("驱动器读取不属于本轮执行许可".into()));
                 }
@@ -704,7 +709,10 @@ impl ActiveMediaReader<'_> {
             .map_err(|error| TapeError::Catalog(error.to_string()))?
             .ok_or_else(|| TapeError::Catalog("FDB 读取卷未绑定当前带库".into()))?;
         self.check_readable_for(authority).await?;
-        if !head.online || head.blacklisted {
+        // Only a durable rejection tied to this exact volume can finish
+        // recovery while offline. Reads never supply this checkpoint.
+        let settling_rejection = matches!(authority, ReadAuthority::RejectedUnload(_));
+        if head.blacklisted || (!head.online && !settling_rejection) {
             return Err(TapeError::MediaUnavailable {
                 barcode: barcode.into(),
             });
@@ -845,8 +853,15 @@ impl ActiveMediaReader<'_> {
         barcode: &str,
         label: &LtfsLabel,
         spool_dir: &Path,
+        recovery: DriveMoveRecovery,
     ) -> Result<crate::managed_catalog::ActiveIndexIdentity> {
-        let authority = ReadAuthority::LoadedDrive(owner);
+        let authority = match recovery {
+            DriveMoveRecovery::RejectedUnload(volume) if volume == owner.volume => {
+                ReadAuthority::RejectedUnload(owner)
+            }
+            DriveMoveRecovery::Normal => ReadAuthority::LoadedDrive(owner),
+            _ => return Err(TapeError::Catalog("驱动器恢复检查点与已装卷不符".into())),
+        };
         self.verify_media_head_with_prior_label(
             barcode,
             owner.volume,

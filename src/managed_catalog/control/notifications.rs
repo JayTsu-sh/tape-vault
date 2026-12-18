@@ -479,7 +479,7 @@ pub(super) async fn tape_changed_at(
         if routing::decode_active(&active)?.route.namespace != ns { return Ok(()); }
         let data = inventory::inventory_entry(tr, serial, ns, barcode).await?
             .unwrap_or_else(|| json!({"barcode":barcode,"assignment":null,"pool":null}));
-        let (observation, owner_matches) = if active[0] == routing::DRIVE_ROUTE_VERSION {
+        let (observation, owner_matches) = if routing::is_drive_route(active[0]) {
             let (inventory, current) = library_observations::management_inventory_at(
                 tr, ns, serial, None, true,
             ).await?;
@@ -840,6 +840,16 @@ impl ManagedCatalog {
                 let mut events = Vec::new();
                 for event in scanned {
                     if filter.matches(&event) {
+                        // Keep the immutable journal and ACK positions intact, but
+                        // apply the ordinary task API's visibility on every delivery.
+                        if event["event_type"]=="task.status.changed" && event["injected"]==false
+                            && let Some(raw)=event["data"]["current"]["task_id"].as_str() {
+                            let id=raw.parse::<crate::management_task_id::ManagementTaskId>()
+                                .map_err(CatalogError::Corrupt)?;
+                            if management::shared_ie::is_drive_return(&tr,ns,serial,id.epoch,id.operation).await? {
+                                continue;
+                            }
+                        }
                         let kind = event["event_type"].as_str().expect("validated event type");
                         let start = consumer["type_starts"][kind].as_u64().expect("validated type start");
                         if event["sequence"].as_u64().unwrap() > start { events.push(event); }

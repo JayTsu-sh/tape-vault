@@ -10,7 +10,23 @@ pub(in crate::daemon) fn confirmed_device_failure(error: &TapeError) -> bool {
         if !matches!(sense_key,2|6|0x0b) && sense.as_deref().and_then(|raw|raw.current_condition())==Some((*sense_key,*asc,*ascq)))
 }
 
-fn confirmed_response(cdb: &[u8], error: &TapeError) -> bool {
+// A hardware or medium error can indicate partial motion. Only a complete
+// current ILLEGAL REQUEST proves that the submitted command was rejected.
+pub(in crate::daemon) fn current_device_rejection(error: &TapeError) -> Option<&[u8]> {
+    if crate::scsi::reservation::ownership_lost(error) || !confirmed_device_failure(error) {
+        return None;
+    }
+    match error {
+        TapeError::ScsiCommand {
+            sense_key: 5,
+            sense: Some(sense),
+            ..
+        } => Some(sense.raw_bytes()),
+        _ => None,
+    }
+}
+
+pub(in crate::daemon) fn confirmed_response(cdb: &[u8], error: &TapeError) -> bool {
     if crate::scsi::reservation::ownership_lost(error) {
         return false;
     }
@@ -59,10 +75,13 @@ fn confirmed_response(cdb: &[u8], error: &TapeError) -> bool {
             ))
 }
 
+type Preflight<'a> = &'a dyn Fn(&[u8]) -> Result<()>;
+
 /// 每条 CDB 前后核实原任务；一次失权即锁定此实例，不能因依赖恢复自行续写。
 pub(in crate::daemon) struct Guard<'a, F> {
     inner: &'a dyn ScsiTransport,
     authority: F,
+    preflight: Option<Preflight<'a>>,
     lost: Mutex<Option<String>>,
     latch_unit_attention: bool,
 }
@@ -72,9 +91,16 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
         Self {
             inner,
             authority,
+            preflight: None,
             lost: Mutex::new(None),
             latch_unit_attention: false,
         }
+    }
+
+    /// Verify command preconditions that the command itself can invalidate.
+    pub(in crate::daemon) fn with_preflight(mut self, preflight: Preflight<'a>) -> Self {
+        self.preflight = Some(preflight);
+        self
     }
 
     /// A read that brackets several tape operations with one pair of
@@ -123,20 +149,31 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
         operation: impl FnOnce() -> Result<ScsiResult>,
     ) -> Result<ScsiResult> {
         self.check()?;
+        if let Some(preflight) = self.preflight {
+            preflight(cdb)?;
+        }
         let result = operation();
         if let Err(error) = &result
             && (!confirmed_response(cdb, error)
                 || self.latch_unit_attention
                     && matches!(error, TapeError::ScsiCommand { sense_key: 6, .. }))
-            && let Ok(mut lost) = self.lost.lock()
         {
-            *lost = Some(format!("原设备命令结果未确认: {error}"));
+            if let Ok(mut lost) = self.lost.lock() {
+                *lost = Some(format!("原设备命令结果未确认: {error}"));
+            }
+            return result;
         }
-        let checked = self.check();
-        // 保留设备本身返回的诊断；权限失效仍已锁定，后续重试不能发出 CDB。
-        match result {
-            Err(error) => Err(error),
-            Ok(value) => {
+        // A confirmed rejection can coincide with loss of authority. Surface
+        // both before the caller drops this guard or waits on a catalog write.
+        match (result, self.check()) {
+            (Err(error), Err(TapeError::OwnershipLost { device, detail })) => {
+                Err(TapeError::OwnershipLost {
+                    device,
+                    detail: format!("{detail}；设备命令同时失败：{error}"),
+                })
+            }
+            (Err(error), _) => Err(error),
+            (Ok(value), checked) => {
                 checked?;
                 Ok(value)
             }
@@ -159,6 +196,18 @@ impl<F: Fn() -> Result<()>> ScsiTransport for Guard<'_, F> {
     }
     fn medium_change_token(&self) -> Option<[u8; 32]> {
         self.inner.medium_change_token()
+    }
+    fn ie_station_continuity(&self, address: u16) -> Option<[u8; 24]> {
+        self.check().ok()?;
+        self.inner.ie_station_continuity(address)
+    }
+    fn changer_inventory_revision(&self) -> Option<[u8; 24]> {
+        self.check().ok()?;
+        self.inner.changer_inventory_revision()
+    }
+    fn storage_placement(&self, address: u16) -> Option<[u8; 24]> {
+        self.check().ok()?;
+        self.inner.storage_placement(address)
     }
     fn session_epoch(&self) -> Option<u64> {
         self.inner.session_epoch()

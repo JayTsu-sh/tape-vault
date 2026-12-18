@@ -7,7 +7,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use crate::changer::commands::MediumChanger;
-use crate::changer::element::{ElementStatus, ElementType};
+use crate::changer::element::{ElementAddressMap, ElementStatus, ElementType};
 use crate::error::Result;
 use crate::managed_catalog::{
     CatalogError, ChangerRescanSample, DeviceClaim, DriveRecall, ManagementRequest,
@@ -19,6 +19,7 @@ use crate::scsi::transport::ScsiTransport;
 use super::drive::{catalog, recall_density, unavailable};
 use super::executor::management::changer_snapshot::Snapshot;
 use super::executor::{DeviceCatalog, ExecEvent, ExecRequest};
+use super::http::shared_ie_gateway::SharedIeGatewayConfig;
 use super::multilib::{LibraryRuntime, scoped_sender};
 use super::net::NodeInput;
 use super::node::RaftNodeStatus;
@@ -29,6 +30,9 @@ mod device;
 mod intake;
 mod media_move;
 mod reclaim;
+pub(super) mod shared_ie;
+mod shared_ie_door;
+mod shared_ie_intake;
 
 type OpenChanger = dyn Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync;
 const INVENTORY_INTERVAL: Duration = Duration::from_secs(30);
@@ -46,6 +50,18 @@ pub fn spawn_changer_actor(
     node: u8,
     events: mpsc::Sender<NodeInput>,
     writable: bool,
+    open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
+) -> Result<LibraryRuntime> {
+    spawn_changer_actor_with_shared_ie(control, drives, node, events, writable, None, open)
+}
+
+pub fn spawn_changer_actor_with_shared_ie(
+    control: DeviceCatalog,
+    drives: Vec<String>,
+    node: u8,
+    events: mpsc::Sender<NodeInput>,
+    writable: bool,
+    shared_ie: Option<SharedIeGatewayConfig>,
     open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
 ) -> Result<LibraryRuntime> {
     for drive in &drives {
@@ -71,6 +87,7 @@ pub fn spawn_changer_actor(
                 node,
                 events: scoped,
                 writable,
+                shared_ie,
             }
             .run(Arc::new(open), inbox)
         })?;
@@ -83,18 +100,40 @@ struct Worker {
     node: u8,
     events: mpsc::Sender<NodeInput>,
     writable: bool,
+    shared_ie: Option<SharedIeGatewayConfig>,
 }
 
 struct Active {
     claim: DeviceClaim,
     reload: Option<uuid::Uuid>,
     device: GuardedTransport,
+    rejection_check: Instant,
     observed_recall: Option<(uuid::Uuid, Instant)>,
     inventory_due: Instant,
-    pending_inventory: Option<serde_json::Value>,
+    pending_inventory: Option<Snapshot>,
     rescan_due: Instant,
     pending_rescan: Option<(ManagementRequest, ChangerRescanSample)>,
     moves: media_move::MoveProgress,
+    stopped_export_move: Option<shared_ie::StoppedMove<uuid::Uuid>>,
+    // The Moving phase binds both command and original station lock.
+    stopped_intake_move: Option<shared_ie::StoppedMove<crate::managed_catalog::IntakePhase>>,
+    shared_export_due: Instant,
+    expiry_due: Instant,
+    deferred_exports: std::collections::BTreeSet<uuid::Uuid>,
+    // A cancelled or failed FDB write cannot make this round retry a
+    // rejected authorization. Only the catalog may complete cleanup.
+    stopped_door: Option<(uuid::Uuid, crate::managed_catalog::DoorDecision)>,
+    stopped_export: Option<(
+        uuid::Uuid,
+        Option<crate::scsi::transport::IeLockState>,
+        crate::managed_catalog::CleanupReason,
+    )>,
+    stopped_intake: Option<(
+        uuid::Uuid,
+        crate::scsi::transport::IeLockState,
+        crate::managed_catalog::CleanupReason,
+    )>,
+    intake_retry: Instant,
     import_due: Instant,
     assign_due: Instant,
     device_due: Instant,
@@ -102,6 +141,39 @@ struct Active {
     reclaim_cleanup_after: Option<Vec<u8>>,
     device_command: Option<(uuid::Uuid, uuid::Uuid)>,
     assign_command: Option<(uuid::Uuid, uuid::Uuid)>,
+}
+
+impl Active {
+    fn new(claim: DeviceClaim, reload: Option<uuid::Uuid>, device: GuardedTransport) -> Self {
+        Self {
+            claim,
+            reload,
+            device,
+            rejection_check: Instant::now(),
+            observed_recall: None,
+            inventory_due: Instant::now(),
+            pending_inventory: None,
+            rescan_due: Instant::now(),
+            pending_rescan: None,
+            moves: media_move::MoveProgress::default(),
+            stopped_export_move: None,
+            stopped_intake_move: None,
+            shared_export_due: Instant::now(),
+            expiry_due: Instant::now(),
+            deferred_exports: Default::default(),
+            stopped_door: None,
+            stopped_export: None,
+            stopped_intake: None,
+            intake_retry: Instant::now(),
+            import_due: Instant::now(),
+            assign_due: Instant::now(),
+            device_due: Instant::now(),
+            reclaim_due: Instant::now(),
+            reclaim_cleanup_after: None,
+            device_command: None,
+            assign_command: None,
+        }
+    }
 }
 
 impl Worker {
@@ -143,24 +215,7 @@ impl Worker {
                 _ => return Err(unavailable("机械手持久预留未确认")),
             }
         }
-        Ok(Active {
-            claim,
-            reload,
-            device,
-            observed_recall: None,
-            inventory_due: Instant::now(),
-            pending_inventory: None,
-            rescan_due: Instant::now(),
-            pending_rescan: None,
-            moves: media_move::MoveProgress::default(),
-            import_due: Instant::now(),
-            assign_due: Instant::now(),
-            device_due: Instant::now(),
-            reclaim_due: Instant::now(),
-            reclaim_cleanup_after: None,
-            device_command: None,
-            assign_command: None,
-        })
+        Ok(Active::new(claim, reload, device))
     }
 
     async fn recover(&self, active: &mut Active, permit: &Permission) -> Result<()> {
@@ -211,11 +266,18 @@ impl Worker {
     }
 
     fn inventory_deadline(&self, permit: &Permission, round: u64) -> Result<tokio::time::Instant> {
+        self.operation_deadline(permit, round, INVENTORY_RPC_BUDGET)
+    }
+
+    fn operation_deadline(
+        &self,
+        permit: &Permission,
+        round: u64,
+        budget: Duration,
+    ) -> Result<tokio::time::Instant> {
         permit
             .deadline(round, Phase::Serving)
-            .map(|end| {
-                tokio::time::Instant::from_std(end.min(Instant::now() + INVENTORY_RPC_BUDGET))
-            })
+            .map(|end| tokio::time::Instant::from_std(end.min(Instant::now() + budget)))
             .ok_or_else(|| crate::error::TapeError::OwnershipLost {
                 device: self.control.serial.clone(),
                 detail: "机械手库存观测的执行许可已失效".into(),
@@ -258,24 +320,46 @@ impl Worker {
             active.inventory_due = Instant::now() + INVENTORY_INTERVAL;
             return Ok(());
         }
-        if active.pending_inventory.is_none() {
-            active.pending_inventory = Some(self.capture_inventory(active, permit)?.observation);
+        if active.pending_inventory.is_none()
+            || active
+                .pending_inventory
+                .as_ref()
+                .and_then(|sample| sample.element_placements.as_ref())
+                .is_some_and(|placements| {
+                    active.device.changer_inventory_revision()
+                        != Some(placements.inventory_revision)
+                })
+        {
+            active.pending_inventory = Some(self.capture_inventory(active, permit)?);
         } else {
             reservation::verify_holder(&active.device, claim.reservation())?;
         }
-        let value = active
+        let sample = active
             .pending_inventory
             .as_ref()
             .expect("captured inventory");
-        tokio::time::timeout_at(
+        let published = tokio::time::timeout_at(
             self.inventory_deadline(permit, claim.round)?,
-            control
-                .catalog
-                .record_changer_inventory(&control.serial, control.route, claim, value),
+            control.catalog.publish_changer_inventory(
+                &control.serial,
+                control.route,
+                claim,
+                &sample.observation,
+                sample.element_placements.as_ref().map(|proof| &proof.slots),
+                self.shared_ie
+                    .as_ref()
+                    .map(SharedIeGatewayConfig::inventory_policy),
+            ),
         )
         .await
-        .map_err(|_| unavailable("机械手库存发布回执超时"))?
-        .map_err(catalog)?;
+        .map_err(|_| unavailable("机械手库存发布回执超时"))?;
+        if published
+            .as_ref()
+            .is_err_and(|error| matches!(error.domain(), CatalogError::Invalid(_)))
+        {
+            active.pending_inventory = None;
+        }
+        published.map_err(catalog)?;
         active.pending_inventory = None;
         active.inventory_due = Instant::now() + INVENTORY_INTERVAL;
         Ok(())
@@ -357,16 +441,73 @@ impl Worker {
     }
 
     async fn tick(&self, active: &mut Active, permit: &Permission) -> Result<()> {
+        if self.shared_ie.is_some() && Instant::now() >= active.expiry_due {
+            active.expiry_due = Instant::now() + Duration::from_secs(1);
+            let control = &self.control;
+            if let Err(error) = tokio::time::timeout(
+                INVENTORY_RPC_BUDGET,
+                control
+                    .catalog
+                    .expire_ie_waiters(control.route, &control.serial, active.claim),
+            )
+            .await
+            .map_err(|_| unavailable("共享 I/E 等待期限检查超时"))
+            .and_then(|r| r.map_err(catalog))
+            {
+                log::warn!("共享 I/E 等待期限检查失败，保留在途任务：{error}");
+            }
+        }
         if active.pending_rescan.is_some() {
             self.poll_rescan(active, permit).await?;
             return Ok(());
         }
-        if tokio::time::timeout_at(
-            self.inventory_deadline(permit, active.claim.round)?,
-            self.poll_move(active, permit),
-        )
-        .await
-        .map_err(|_| unavailable("搬带原任务回执超时"))??
+        if self.shared_ie.is_some()
+            && shared_ie_door::within_permit(
+                permit,
+                active.claim.round,
+                self.poll_ie_door(active, permit),
+            )
+            .await?
+        {
+            active.inventory_due = Instant::now();
+            return Ok(());
+        }
+        if self.shared_ie.is_some() && Instant::now() >= active.intake_retry {
+            // Lock acquisition and locked verification run on separate ticks. The
+            // latter can require both an issuance attestation and a fresh grant.
+            let budget = INVENTORY_RPC_BUDGET + 2 * super::http::shared_ie_gateway::AUTH_TIMEOUT;
+            let result = tokio::time::timeout_at(
+                self.operation_deadline(permit, active.claim.round, budget)?,
+                Box::pin(self.poll_ie_intake(active, permit)),
+            )
+            .await
+            .map_err(|_| unavailable("共享 I/E 入库回执超时"))
+            .and_then(|result| result);
+            if result.is_err() {
+                active.intake_retry = Instant::now() + Duration::from_secs(1);
+            }
+            if result? {
+                return Ok(());
+            }
+        }
+        if self.shared_ie.is_some()
+            && tokio::time::timeout_at(
+                // A new plan can require authorization at selection, before
+                // interlocking and after interlocking. Never outlive the lease.
+                self.operation_deadline(
+                    permit,
+                    active.claim.round,
+                    INVENTORY_RPC_BUDGET + 3 * super::http::shared_ie_gateway::AUTH_TIMEOUT,
+                )?,
+                Box::pin(self.poll_shared_export(active, permit)),
+            )
+            .await
+            .map_err(|_| unavailable("共享出库回执超时"))??
+        {
+            return Ok(());
+        }
+        if shared_ie_door::within_permit(permit, active.claim.round, self.poll_move(active, permit))
+            .await?
         {
             return Ok(());
         }
@@ -445,6 +586,17 @@ impl Worker {
             active.inventory_due = Instant::now();
             return self.refresh_inventory(active, permit).await;
         };
+        if let Some(proof) = &recall.unload_rejection {
+            let changed = proof
+                .inventory
+                .is_some_and(|proof| proof.revision != active.device.changer_inventory_revision());
+            if changed || Instant::now() >= active.rejection_check {
+                active.rejection_check = Instant::now() + Duration::from_secs(3);
+                let _activity = permit.begin_device_activity(active.claim.round)?;
+                verify_rejected_inventory(control, active.claim, &active.device, &recall).await?;
+            }
+            return Ok(());
+        }
         if !matches!(
             recall.phase,
             RecallPhase::Waiting
@@ -470,12 +622,23 @@ impl Worker {
             None
         };
         let mut robot = MediumChanger::new(&active.device);
-        robot.load_address_map()?;
+        let map = robot.load_address_map()?.clone();
         let inventory = robot.read_all_status()?;
         reservation::verify_holder_without_ua_retry(&active.device, active.claim.reservation())?;
+        if recall
+            .phase
+            .plan()
+            .and_then(|p| p.eviction.as_ref())
+            .is_some_and(|old| old.map != map)
+        {
+            return Err(unavailable("召回让驱地址图已变化，保留原计划核对"));
+        }
         match &recall.phase {
             RecallPhase::Waiting => {
-                if let Some(plan) = self.select(&recall, &inventory).await? {
+                if let Some(plan) = self
+                    .select(&recall, &active.device, &map, &inventory)
+                    .await?
+                {
                     log::debug!("召回 {} 提议驱动器 {}", recall.id, plan.drive);
                     control
                         .catalog
@@ -490,7 +653,14 @@ impl Worker {
                         .map_err(catalog)?;
                 }
             }
-            RecallPhase::Unthreaded { plan } if matches_eviction(&inventory, plan, false) => {
+            RecallPhase::Unthreaded { plan }
+                if matches_eviction(
+                    &active.device,
+                    &inventory,
+                    plan,
+                    EvictionPosition::Unthreaded,
+                ) =>
+            {
                 let phase = RecallPhase::Returning {
                     plan: plan.clone(),
                     changer: active.claim,
@@ -513,7 +683,9 @@ impl Worker {
                     robot.move_medium_once(plan.destination, old.home)?;
                 }
             }
-            RecallPhase::Returning { plan, .. } if matches_eviction(&inventory, plan, true) => {
+            RecallPhase::Returning { plan, .. }
+                if matches_eviction(&active.device, &inventory, plan, EvictionPosition::Home) =>
+            {
                 let next = if plan.eviction_only {
                     RecallPhase::Waiting
                 } else {
@@ -532,7 +704,7 @@ impl Worker {
                     .map_err(catalog)?;
             }
             RecallPhase::Accepted { plan }
-                if matches_inventory(&inventory, &recall, plan, false) =>
+                if matches_inventory(&active.device, &inventory, &recall.barcode, plan, false) =>
             {
                 let phase = RecallPhase::Moving {
                     plan: plan.clone(),
@@ -556,7 +728,7 @@ impl Worker {
                 }
             }
             RecallPhase::Moving { plan, changer }
-                if matches_inventory(&inventory, &recall, plan, true) =>
+                if matches_inventory(&active.device, &inventory, &recall.barcode, plan, true) =>
             {
                 control
                     .catalog
@@ -581,6 +753,8 @@ impl Worker {
     async fn select(
         &self,
         recall: &DriveRecall,
+        device: &dyn ScsiTransport,
+        map: &ElementAddressMap,
         inventory: &[ElementStatus],
     ) -> Result<Option<RecallPlan>> {
         let Some(density) = super::scheduling::barcode_density(&recall.barcode).map(recall_density)
@@ -646,7 +820,7 @@ impl Worker {
                     else {
                         continue;
                     };
-                    Some((barcode, home))
+                    Some((barcode, home, device.element_media_identity(row.address)))
                 } else if accessible(row) {
                     None
                 } else {
@@ -660,6 +834,7 @@ impl Worker {
                         self.control.route,
                         recall,
                         RecallCandidate {
+                            map,
                             drive,
                             density,
                             source: source.address,
@@ -916,11 +1091,20 @@ fn unique_drive<'a>(inventory: &'a [ElementStatus], serial: &str) -> Option<&'a 
 }
 
 fn matches_inventory(
+    device: &dyn ScsiTransport,
     inventory: &[ElementStatus],
-    recall: &DriveRecall,
+    barcode: &str,
     plan: &RecallPlan,
     moved: bool,
 ) -> bool {
+    // Accepted can outlive the changer that confirmed the eviction.
+    // Verify both cartridges in this snapshot before the second MOVE.
+    if !moved
+        && plan.eviction.is_some()
+        && !matches_eviction(device, inventory, plan, EvictionPosition::Home)
+    {
+        return false;
+    }
     let source = inventory
         .iter()
         .find(|row| row.address == plan.source && row.element_type == ElementType::Storage);
@@ -935,10 +1119,65 @@ fn matches_inventory(
                 && r.full == moved
                 && (!moved || r.source_address.is_none_or(|home| home == plan.source))
         })
-        && unique_cartridge(inventory, &recall.barcode).is_some_and(|r| r.address == loaded_address)
+        && unique_cartridge(inventory, barcode).is_some_and(|r| r.address == loaded_address)
 }
 
-fn matches_eviction(inventory: &[ElementStatus], plan: &RecallPlan, returned: bool) -> bool {
+pub(super) async fn verify_rejected_inventory(
+    control: &DeviceCatalog,
+    claim: DeviceClaim,
+    device: &dyn ScsiTransport,
+    recall: &DriveRecall,
+) -> Result<()> {
+    let RecallPhase::Unthreading { plan } = &recall.phase else {
+        return Err(unavailable("退带拒绝缺少原意图"));
+    };
+    let version = control
+        .catalog
+        .refresh_rejected_recall_inventory(&control.serial, control.route, claim, recall, None)
+        .await
+        .map_err(catalog)?;
+    reservation::verify_holder(device, claim.reservation())?;
+    let revision = device.changer_inventory_revision();
+    let mut robot = MediumChanger::new(device);
+    let map = robot.load_address_map()?.clone();
+    let inventory = robot.read_all_status()?;
+    if plan.eviction.as_ref().is_none_or(|old| old.map != map)
+        || !matches_eviction(device, &inventory, plan, EvictionPosition::Threaded)
+    {
+        return Err(unavailable("召回退带拒绝后原装载或归槽位置待核验"));
+    }
+    reservation::verify_holder_without_ua_retry(device, claim.reservation())?;
+    if device.changer_inventory_revision() != revision {
+        return Err(unavailable("退带拒绝核验期间库存已变化"));
+    }
+    control
+        .catalog
+        .refresh_rejected_recall_inventory(
+            &control.serial,
+            control.route,
+            claim,
+            recall,
+            Some((version, revision)),
+        )
+        .await
+        .map(|_| ())
+        .map_err(catalog)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum EvictionPosition {
+    Threaded,
+    Unthreaded,
+    Home,
+}
+
+fn matches_eviction(
+    device: &dyn ScsiTransport,
+    inventory: &[ElementStatus],
+    plan: &RecallPlan,
+    position: EvictionPosition,
+) -> bool {
+    let returned = position == EvictionPosition::Home;
     let Some(old) = &plan.eviction else {
         return false;
     };
@@ -948,6 +1187,68 @@ fn matches_eviction(inventory: &[ElementStatus], plan: &RecallPlan, returned: bo
     let drive = unique_drive(inventory, &plan.drive).filter(|row| row.address == plan.destination);
     let loaded_address = if returned { old.home } else { plan.destination };
     home.is_some_and(|r| accessible(r) && r.full == returned)
-        && drive.is_some_and(|r| accessible(r) && r.full != returned)
+        && drive.is_some_and(|r| {
+            // A refused UNLOAD leaves a threaded cartridge. The drive
+            // independently proves readiness and reads the label.
+            !r.exception
+                && !r.disabled
+                && r.accessible == Some(position != EvictionPosition::Threaded)
+                && r.full != returned
+                && (returned || r.source_address.is_none_or(|address| address == old.home))
+        })
         && unique_cartridge(inventory, &old.barcode).is_some_and(|r| r.address == loaded_address)
+        && old
+            .media_identity
+            .is_none_or(|id| device.element_media_identity(loaded_address) == Some(id))
+}
+
+#[test]
+fn accepted_recall_rechecks_the_evicted_cartridge_before_loading() {
+    use super::drive::offline_return::Response;
+    use uuid::Uuid;
+    let (map, mut rows) = super::executor::test_inventory();
+    let id = Uuid::new_v4();
+    let home = map.storage_start;
+    let plan: RecallPlan = serde_json::from_value(serde_json::json!({
+        "drive":"SIMDRV0000","claim":{"node":1,"round":1},"density":1,
+        "source":home+1,"destination":map.dt_start,
+        "eviction":{"volume":Uuid::new_v4(),"pool":Uuid::new_v4(),
+        "barcode":"TEST01L8","home":home,"map":map,"media_identity":id}
+    }))
+    .unwrap();
+    let source = rows.iter_mut().find(|r| r.address == home + 1).unwrap();
+    source.full = true;
+    source.volume_tag = Some("T002L8".into());
+    for identity in [Some(id), None, Some(Uuid::new_v4())] {
+        let device = Response::medium(identity.map(|i| (home, i)));
+        assert_eq!(
+            matches_inventory(&device, &rows, "T002L8", &plan, false),
+            identity == Some(id)
+        );
+    }
+    let slot = rows.iter_mut().find(|r| r.address == home).unwrap();
+    slot.full = false;
+    slot.volume_tag = None;
+    assert!(!matches_inventory(
+        &Response::medium(Some((home, id))),
+        &rows,
+        "T002L8",
+        &plan,
+        false
+    ));
+    for address in [home, home + 1] {
+        let drive = rows.iter_mut().find(|r| r.address == map.dt_start).unwrap();
+        drive.source_address = Some(address);
+        drive.full = true;
+        drive.volume_tag = Some("TEST01L8".into());
+        assert_eq!(
+            matches_eviction(
+                &Response::medium(Some((map.dt_start, id))),
+                &rows,
+                &plan,
+                EvictionPosition::Unthreaded
+            ),
+            address == home
+        );
+    }
 }

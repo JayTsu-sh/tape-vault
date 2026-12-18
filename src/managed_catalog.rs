@@ -54,6 +54,8 @@ pub(crate) use control::reclaim::{
     RetainedLedgerAuthority,
 };
 use control::tape_monitor;
+pub(crate) use control::validate_barcode;
+pub(crate) use control::validate_physical_serial;
 pub use tape_monitor::{
     TapeCapacity, TapeMediaFault, TapeMonitorError, TapeMonitorRecord, TapeMonitorSample,
 };
@@ -65,11 +67,23 @@ mod volume_write_binding;
 pub(crate) use control::management::handoff::drive::{
     DeviceAcquireEvidence, DeviceAcquireWork, DeviceReleaseWork,
 };
+pub(crate) use control::management::moves::{
+    ChangerMove, DriveMoveRecovery, LegacyMoveReconciliation, RejectedUnload, UnloadAdmission,
+    UnloadHold,
+};
+pub(crate) use control::management::shared_ie::{
+    CleanupReason, DispatchPhase, DoorDecision, DoorPhase, DoorRequest, DoorScope,
+    ExportCleanupEvidence, ExportDispatch, ExportPickupPreview, ExportPickupReconciliation,
+    ExportPositionReview, ExportWork, HistoryReview, InboundPreview, InboundReconciliation,
+    IntakePhase, IntakeProof, IntakeRequest, MoveBatchScope, PrepareIntake, PrepareMoveBatch,
+    QueuedMove, RemovalReconciliation, RestorePickupReconciliation, SharedIeHandoffRequest,
+    SharedIeLayoutIntent, SharedIeObservation, StationTask,
+};
 pub(crate) use drive_ownership::recall::{
     DriveRecall, RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan, RecallRequest,
     WriteRecall,
 };
-pub(crate) use drive_ownership::{DriveReadOwner, ReadCatalogFence};
+pub(crate) use drive_ownership::{DriveReadOwner, ReadCatalogFence, RecallMount};
 mod ee_internal;
 mod history;
 mod import_materialize;
@@ -212,6 +226,10 @@ pub enum CatalogError {
     Fdb(#[from] FdbBindingError),
     #[error("FDB 客户端初始化失败: {0}")]
     Client(#[from] foundationdb::FdbError),
+    #[error("入库目标与介质的原逻辑库不符")]
+    IntakeLibraryMismatch,
+    #[error("共享 I/E 原交接与介质归槽历史冲突")]
+    HomeConflict,
     #[error("无效目录参数: {0}")]
     Invalid(&'static str),
     #[error("FDB 目录记录损坏: {0}")]

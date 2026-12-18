@@ -64,20 +64,171 @@ pub(in crate::daemon) fn capture_changer(
     node: u8,
     round: u64,
 ) -> Result<changer_snapshot::Snapshot> {
+    let inventory_revision = changer.changer_inventory_revision();
     let mut robot = MediumChanger::new(changer);
     let map = robot.load_address_map()?.clone();
     let rows = robot.read_all_status()?;
+    build_snapshot(
+        changer,
+        serial,
+        drives,
+        node,
+        round,
+        inventory_revision,
+        (map, rows),
+    )
+}
+
+#[cfg(feature = "fdb")]
+pub(in crate::daemon) fn capture_arrival(
+    observed: &crate::managed_catalog::SharedIeObservation<'_>,
+    serial: &str,
+    drives: &[String],
+    node: u8,
+    round: u64,
+) -> Result<changer_snapshot::Snapshot> {
+    let changer = observed.device();
+    let Some((revision, map, rows)) = observed.versioned_inventory() else {
+        // Basic changers need an independent second sample for comparison.
+        return capture_changer(changer, serial, drives, node, round);
+    };
+    if changer.changer_inventory_revision() != Some(revision) {
+        return Err(error("共享 I/E 到位后库存代次已变化"));
+    }
+    let snapshot = build_snapshot(
+        changer,
+        serial,
+        drives,
+        node,
+        round,
+        Some(revision),
+        (map.clone(), rows.to_vec()),
+    )?;
+    if snapshot.element_placements.is_none() {
+        return Err(error("共享 I/E 到位核验期间库存代次已变化"));
+    }
+    Ok(snapshot)
+}
+
+#[cfg(feature = "fdb")]
+pub(in crate::daemon) fn build_snapshot(
+    changer: &dyn ScsiTransport,
+    serial: &str,
+    drives: &[String],
+    node: u8,
+    round: u64,
+    inventory_revision: Option<[u8; 24]>,
+    (map, rows): (
+        crate::changer::element::ElementAddressMap,
+        Vec<crate::changer::element::ElementStatus>,
+    ),
+) -> Result<changer_snapshot::Snapshot> {
     let descriptor = crate::scsi::inquiry::standard_inquiry(changer)?;
     let drives: Vec<_> = drives.iter().map(String::as_str).collect();
-    let observation =
+    let mut observation =
         observation_for_drives(serial, &drives, node, round, &map, &rows, &descriptor)?;
     if observation["slot_layout"].is_null() {
         return Err(error("机械手库存缺少完整的槽位或驱动器证据"));
     }
+    observation["move_map"] = json!(map);
+    // Empty elements have no volume row. Keep their accessibility with this sample.
+    let unavailable: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row.element_type == ElementType::Storage
+                && (row.disabled || row.exception || row.accessible != Some(true))
+        })
+        .map(|row| row.address)
+        .collect();
+    if !unavailable.is_empty() {
+        observation["unavailable_storage"] = json!(unavailable);
+    }
+    let unavailable_drives: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row.element_type == ElementType::DataTransfer && (row.disabled || row.exception)
+        })
+        .map(|row| row.address)
+        .collect();
+    if !unavailable_drives.is_empty() {
+        observation["unavailable_drives"] = json!(unavailable_drives);
+    }
+    let deposit_slots: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row.element_type == ElementType::ImportExport
+                && !row.full
+                && row.import_enabled == Some(true)
+                && changer_snapshot::Snapshot::enabled(row, true).is_ok()
+        })
+        .map(|row| row.address)
+        .collect();
+    observation["deposit_slots"] = json!(deposit_slots);
+    let element_placements = inventory_revision.and_then(|inventory_revision| {
+        let media = rows
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.element_type,
+                    ElementType::Storage | ElementType::DataTransfer | ElementType::ImportExport
+                ) && row.is_data_medium()
+                    && row.volume_tag.is_some()
+            })
+            .filter_map(|row| {
+                changer
+                    .element_media_identity(row.address)
+                    .map(|identity| (row.address, identity))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let slots = rows
+            .iter()
+            .filter(|row| {
+                !row.exception
+                    && !row.disabled
+                    && (row.accessible == Some(true)
+                        || row.element_type == ElementType::DataTransfer)
+            })
+            .filter_map(|row| {
+                let generation = match row.element_type {
+                    ElementType::Storage if row.is_data_medium() && row.volume_tag.is_some() => {
+                        changer.storage_placement(row.address)
+                    }
+                    ElementType::ImportExport => changer.ie_slot_generation(row.address),
+                    ElementType::DataTransfer
+                        if row.is_data_medium() && row.volume_tag.is_some() =>
+                    {
+                        changer
+                            .drive_mount_generation(row.address)
+                            .map(|mount| mount.0)
+                    }
+                    _ => None,
+                };
+                generation.map(|proof| (row.address, proof))
+            })
+            .collect();
+        (changer.changer_inventory_revision() == Some(inventory_revision)).then(|| {
+            if let Some(volumes) = observation["volumes"].as_array_mut() {
+                for volume in volumes {
+                    if let Some(identity) = volume["address"]
+                        .as_u64()
+                        .and_then(|address| u16::try_from(address).ok())
+                        .and_then(|address| media.get(&address))
+                    {
+                        volume["media_identity"] = json!(identity);
+                    }
+                }
+            }
+            changer_snapshot::ElementPlacementSample {
+                inventory_revision,
+                slots,
+            }
+        })
+    });
     Ok(changer_snapshot::Snapshot {
         map,
         rows,
         observation,
+        element_placements,
     })
 }
 

@@ -39,6 +39,17 @@ pub struct ElementAddressMap {
     pub dt_count: u16,
 }
 
+impl ElementAddressMap {
+    pub(crate) fn shared_ie_addresses(&self) -> Option<std::collections::BTreeSet<u16>> {
+        if self.ie_count > 256 {
+            return None;
+        }
+        (0..self.ie_count)
+            .map(|offset| self.ie_start.checked_add(offset))
+            .collect()
+    }
+}
+
 /// 单个 Element 的状态
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ElementStatus {
@@ -88,6 +99,11 @@ impl ElementStatus {
 
     pub fn is_cleaning(&self) -> bool {
         self.cleaning_source().is_some()
+    }
+
+    pub(crate) fn is_data_medium(&self) -> bool {
+        // TS4300 Element Status: 1 = data medium, 4 = WORM medium.
+        self.full && matches!(self.medium_type, Some(1 | 4)) && !self.is_cleaning()
     }
 }
 

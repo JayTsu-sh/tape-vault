@@ -17,6 +17,7 @@ pub struct TapeImportLoadPlan {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TapeImportEvictionPlan {
+    pub map: crate::changer::element::ElementAddressMap,
     pub drive_serial: String,
     pub source: u16,
     pub barcode: String,
@@ -104,7 +105,7 @@ fn validate_plan(plan: &TapeImportLoadPlan) -> Result<()> {
     }
     Ok(())
 }
-async fn require_plan_scope(
+pub(super) async fn require_plan_scope(
     tr: &Transaction,
     import: &TapeImport,
     plan: &TapeImportLoadPlan,
@@ -125,7 +126,7 @@ async fn require_plan_scope(
         kind: MoveLocationKind::Drive,
         drive_serial: Some(plan.drive_serial.clone()),
     };
-    logical_libraries::require_mechanical_locations(
+    logical_libraries::recheck_mechanical_locations(
         tr,
         ns,
         serial,
@@ -143,13 +144,28 @@ async fn require_plan_scope(
             kind: MoveLocationKind::Drive,
             drive_serial: Some(eviction.drive_serial.clone()),
         };
-        logical_libraries::require_mechanical_locations(
+        let assignment = ManagedCatalog::verified_assignment(tr, serial, &eviction.barcode).await?;
+        if management::shared_ie::history::mounted_home(
             tr,
             ns,
             serial,
+            &eviction.barcode,
+            expected,
+            &eviction.map,
+            assignment.as_ref(),
+        )
+        .await?
+            != Some(eviction.home)
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        logical_libraries::recheck_eviction(
+            tr,
+            serial,
             request,
-            &[&victim],
-            Some(eviction.home),
+            &victim,
+            &eviction.barcode,
+            eviction.home,
         )
         .await?;
     }
@@ -284,6 +300,26 @@ pub(in super::super) async fn require_settled_at(
     }
     Ok(())
 }
+pub(super) async fn end_refresh_at(
+    tr: &Transaction,
+    import: &TapeImport,
+    volume: Uuid,
+) -> Result<()> {
+    if let Some(record) = read_at(tr, import).await?
+        && record.plan.source == record.plan.destination
+    {
+        crate::managed_catalog::drive_ownership::end_inspection_at(
+            tr,
+            import.request().namespace(),
+            import.serial(),
+            &record.plan.drive_serial,
+            volume,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 pub(in super::super) fn clear_at(tr: &Transaction, import: &TapeImport) {
     tr.clear(&key(import));
 }
@@ -380,6 +416,24 @@ impl ManagedCatalog {
                             }
                             return Ok(progress(saved));
                         }
+                        let request = import.request();
+                        let source = if plan.source != plan.destination {
+                            Some(plan.source)
+                        } else {
+                            plan.home
+                        };
+                        let storage: Vec<_> = source
+                            .into_iter()
+                            .chain(plan.eviction.as_ref().map(|e| e.home))
+                            .collect();
+                        management::shared_ie::require_return_capacity(
+                            &tr,
+                            request.namespace(),
+                            import.serial(),
+                            request.logical_library(),
+                            &storage,
+                        )
+                        .await?;
                         if state["abort"] == true {
                             return Err(CatalogError::PoolImporting);
                         }

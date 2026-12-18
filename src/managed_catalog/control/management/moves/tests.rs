@@ -32,6 +32,106 @@ fn plan() -> MovePlan {
         home_address: Some(1001),
     }
 }
+#[test]
+fn terminal_drive_receipts_require_preflight_exit() {
+    let request = request(Uuid::new_v4(), "SIMLIB0001", "homeslot");
+    let mut home = plan();
+    home.destination = home.source.clone();
+    home.source = MoveLocation {
+        address: home.map.dt_start,
+        kind: MoveLocationKind::Drive,
+        drive_serial: Some("SIMDRV0000".into()),
+    };
+    let command = Uuid::new_v4();
+    for (status, result, stop) in [
+        (
+            "cancelled",
+            json!({"cancelled":true}),
+            json!({"cancel_requested":true}),
+        ),
+        (
+            "failed",
+            json!({"effects":"not_started"}),
+            json!({"preflight_rejection":"授权拒绝"}),
+        ),
+        (
+            "failed",
+            json!({"effects":"not_started","unload_not_issued":command}),
+            json!({"phase":"unloading","unload":{"claim":{"node":1,"round":2},"command":command,"volume":null,"writer_epoch":null,"settled":false,"unissued":true}}),
+        ),
+    ] {
+        let mut execution = json!({"version":1,"plan":home,"phase":"prepared","error":null,
+            "unload_check":{"command":command,"verified_by":null}});
+        execution
+            .as_object_mut()
+            .unwrap()
+            .extend(stop.as_object().unwrap().clone());
+        let mut task = json!({"status":"running","execution":execution});
+        validate_execution(&task, &request).unwrap();
+        task["status"] = json!(status);
+        task["result"] = result;
+        assert!(
+            matches!(
+                validate_execution(&task, &request),
+                Err(CatalogError::Corrupt(_))
+            ),
+            "{task}"
+        );
+        task["execution"]
+            .as_object_mut()
+            .unwrap()
+            .remove("unload_check");
+        validate_execution(&task, &request).unwrap();
+    }
+}
+
+#[test]
+fn unload_rejection_requires_current_sense_and_the_same_command() {
+    let request = request(Uuid::new_v4(), "SIMLIB0001", "homeslot");
+    let mut home = plan();
+    home.destination = home.source.clone();
+    home.source = MoveLocation {
+        address: home.map.dt_start,
+        kind: MoveLocationKind::Drive,
+        drive_serial: Some("SIMDRV0000".into()),
+    };
+    let command = Uuid::new_v4();
+    let proof = json!({"issuer":{"node":1,"round":2},"command":command,"status":2,
+        "sense":[0x72,5,0x24,0,0,0,0,0]});
+    let mut task = json!({"status":"running","execution":{"version":1,"plan":home,"phase":"unloading",
+        "error":"device_rejected","unload_rejection":proof,
+        "unload":{"claim":{"node":1,"round":2},"command":command,"volume":null,"writer_epoch":null,"settled":false}}});
+    validate_execution(&task, &request).unwrap();
+    // A successor owns the recovery, never the original response.
+    task["execution"]["unload"]["claim"] = json!({"node":2,"round":3});
+    task["status"] = json!("failed");
+    task["result"] = json!({"effects":"device_rejected","unload_device_rejected":command});
+    validate_execution(&task, &request).unwrap();
+    for (path, value) in [
+        ("/execution/unload_rejection/command", json!(Uuid::new_v4())),
+        (
+            "/execution/unload_rejection/sense",
+            json!([0x73, 5, 0x24, 0, 0, 0, 0, 0]),
+        ),
+        (
+            "/execution/unload_rejection/sense",
+            json!([0x72, 5, 0x24, 0]),
+        ),
+        (
+            "/execution/unload_rejection/sense",
+            json!([0x72, 4, 0x24, 0, 0, 0, 0, 0]),
+        ),
+        ("/execution/unload_rejection/status", json!(0x18)),
+        ("/execution/unload/settled", json!(true)),
+        ("/result/effects", json!("not_started")),
+        ("/result/unload_device_rejected", json!(Uuid::new_v4())),
+    ] {
+        let mut invalid = task.clone();
+        *invalid.pointer_mut(path).unwrap() = value;
+        assert!(validate_execution(&invalid, &request).is_err(), "{invalid}");
+    }
+}
+
 async fn observe(
     c: &ManagedCatalog,
     serial: &str,
@@ -283,4 +383,239 @@ async fn media_move_journal_keeps_original_plan_and_gate_until_confirmed() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；验证旧版直出检查点升级，无硬件操作"]
+async fn legacy_drive_export_closes_only_without_a_command_intent() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let c = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let ns = Uuid::new_v4();
+    let serial = format!("OLD-MOVE-{ns}");
+    let challenge = Uuid::new_v4();
+    let replies: Vec<_> = (1..=3)
+        .map(|node| {
+            json!({"version":1,"library_serial":serial,"challenge":challenge,
+            "node_id":node,"term":7,"leader":2,"role":if node==2 {"Leader"} else {"Follower"},
+            "members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,
+            "applied_index":92,"executor_absent":true,"catalog_pending":false,
+            "shutting_down":false,"catalog_empty":true,"devices":[serial,"SIMDRV0000"]})
+        })
+        .collect();
+    let proof =
+        crate::managed_catalog::verify_native_barriers(&serial, challenge, &replies).unwrap();
+    let route = c.initialize_native_drive_library(ns, &proof).await.unwrap();
+    let claim = DeviceClaim {
+        node: 2,
+        round: 100,
+    };
+    c.begin_recall_changer(
+        &serial,
+        route,
+        claim,
+        &crate::scsi::reservation::PrStatus {
+            generation: 0,
+            keys: Vec::new(),
+            holder: None,
+        },
+    )
+    .await
+    .unwrap();
+    c.confirm_recall_changer(&serial, route, claim)
+        .await
+        .unwrap();
+
+    let mut original_plan = plan();
+    original_plan.source = MoveLocation {
+        address: 1,
+        kind: MoveLocationKind::Drive,
+        drive_serial: Some("SIMDRV0000".into()),
+    };
+    use super::legacy_reconciliation::LegacyMoveOutcome;
+    use crate::managed_catalog::drive_ownership::{Phase, Record, owner_key, store};
+    let domain = Uuid::from_u128(0xcf3129de_60df_439e_a6ff_17cbe603e741);
+    c.bind_shared_ie_management_domain(domain).await.unwrap();
+    let principal = Uuid::new_v4();
+    let drive_claim = DeviceClaim { node: 3, round: 99 };
+    for (phase, exported) in [
+        (MovePhase::Prepared, false),
+        (MovePhase::Unloading, false),
+        (MovePhase::Moving, false),
+        (MovePhase::Moving, true),
+    ] {
+        let original_request = request(ns, &serial, "ieslot");
+        let mut task = c
+            .admit_changer_move(&serial, route, &original_request)
+            .await
+            .unwrap();
+        assert_eq!(task["status"], "queued");
+        // Restore the v1 checkpoint a previous daemon could have written.
+        let tr = c.db.create_trx().unwrap();
+        task["status"] = json!("running");
+        task["owner_epoch"] = json!(claim.round);
+        let execution = MoveExecution {
+            version: 1,
+            plan: original_plan.clone(),
+            phase,
+            error: None,
+            unissued_move: None,
+            unload_rejection: None,
+            unload_check: None,
+            cancel_requested: false,
+            preflight_rejection: None,
+            command: (phase == MovePhase::Moving).then(Uuid::new_v4),
+            unload: (phase != MovePhase::Prepared).then(|| super::plan::DriveUnload {
+                unissued: false,
+                claim: drive_claim,
+                command: Uuid::new_v4(),
+                volume: None,
+                writer_epoch: None,
+                settled: true,
+                recheck_required: false,
+                generation: None,
+            }),
+        };
+        save(&tr, &original_request, &mut task, &execution)
+            .await
+            .unwrap();
+        tr.set(
+            &native_device::library_gate(ns, &serial),
+            &encode(&json!({"version":1,
+            "epoch":original_request.epoch(),"operation":original_request.operation(),
+            "fingerprint":original_request.fingerprint()})),
+        );
+        if phase == MovePhase::Prepared {
+            tr.set(&home_key(ns, &serial, &original_plan.barcode), &encode(&json!({"version":1,
+                "epoch":original_request.epoch(),"operation":original_request.operation(),"address":1001})));
+        }
+        store(
+            &tr,
+            &owner_key(ns, &serial, "SIMDRV0000"),
+            Record {
+                claim: drive_claim,
+                phase: Phase::Idle,
+                densities: 1,
+                write_densities: 1,
+                write_after_unix_ms: None,
+                identity_wait: false,
+                recall_mount: None,
+            },
+        )
+        .unwrap();
+        tr.commit().await.unwrap();
+
+        let rejected = c
+            .reject_obsolete_prepared_move(&serial, route, claim, &original_request)
+            .await
+            .unwrap();
+        assert_eq!(rejected, phase == MovePhase::Prepared);
+        let replay = c
+            .admit_changer_move(&serial, route, &original_request)
+            .await
+            .unwrap();
+        let tr = c.db.create_trx().unwrap();
+        if phase == MovePhase::Prepared {
+            assert_eq!(replay["status"], "failed");
+            assert_eq!(replay["result"]["effects"], "not_started");
+            assert!(pending_at(&tr, ns, &serial).await.unwrap().is_none());
+            assert_eq!(
+                home_at(&tr, ns, &serial, &original_plan.barcode)
+                    .await
+                    .unwrap(),
+                Some(original_plan.clone())
+            );
+        } else {
+            assert_eq!(replay, task);
+            assert_eq!(pending_at(&tr, ns, &serial).await.unwrap(), Some(task));
+            assert!(
+                c.require_changer_move_command(
+                    &serial,
+                    route,
+                    claim,
+                    &original_request,
+                    execution.command.unwrap_or_else(Uuid::new_v4),
+                )
+                .await
+                .is_err()
+            );
+            let operation = original_request.operation();
+            let input = LegacyMoveReconciliation {
+                request_id: Uuid::new_v4(),
+                epoch: 1,
+                evidence_id: Uuid::new_v4(),
+                outcome: if exported {
+                    LegacyMoveOutcome::Exported
+                } else {
+                    LegacyMoveOutcome::UnloadedNotExported
+                },
+            };
+            let publish = |at: String, on_target: bool| {
+                let value = json!({"num_of_slots":3,"num_of_ieslots":1,"scsi_vendor_id":"SIM",
+                    "scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001","library_serial":serial,
+                    "owner":claim.node,"round":claim.round,"observed_at":at,
+                    "slot_layout":{"storage_start":1001,"ie_start":101},"move_map":original_plan.map,
+                    "volumes":[{"barcode":"TEST01L8","address":if on_target {101} else {1},
+                        "element_type":if on_target {3} else {4},"medium_type":1,
+                        "source_address":1001,"home_slot":null}],
+                    "drives":[{"serial":"SIMDRV0000","address":1,"barcode":if on_target {None} else {Some("TEST01L8")}}]});
+                let c = &c;
+                let serial = &serial;
+                async move {
+                    c.record_changer_inventory_sample(serial, route, claim, &value, None)
+                        .await
+                        .unwrap();
+                }
+            };
+            publish(crate::ltfs::label::ltfs_time_now(), !exported).await;
+            assert!(
+                c.inspect_legacy_move_reconciliation(
+                    domain, principal, &serial, route, operation, &input
+                )
+                .await
+                .is_err()
+            );
+            publish(crate::ltfs::label::ltfs_time_now(), exported).await;
+            let stale = c
+                .inspect_legacy_move_reconciliation(
+                    domain, principal, &serial, route, operation, &input,
+                )
+                .await
+                .unwrap();
+            publish(crate::ltfs::label::ltfs_time_now(), exported).await;
+            assert!(
+                c.settle_attested_legacy_move(domain, principal, &serial, route, &input, &stale)
+                    .await
+                    .is_err()
+            );
+            let evidence = c
+                .inspect_legacy_move_reconciliation(
+                    domain, principal, &serial, route, operation, &input,
+                )
+                .await
+                .unwrap();
+            let receipt = c
+                .settle_attested_legacy_move(domain, principal, &serial, route, &input, &evidence)
+                .await
+                .unwrap();
+            assert_eq!(receipt["operation"], json!(operation));
+            assert_eq!(receipt["outcome"], json!(input.outcome));
+            assert_eq!(
+                c.settle_attested_legacy_move(domain, principal, &serial, route, &input, &evidence)
+                    .await
+                    .unwrap(),
+                receipt
+            );
+            let tr = c.db.create_trx().unwrap();
+            assert!(pending_at(&tr, ns, &serial).await.unwrap().is_none());
+            let terminal = read_task_at(&tr, ns, &serial, input.epoch, operation)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                terminal["status"],
+                if exported { "succeeded" } else { "failed" }
+            );
+        }
+    }
 }

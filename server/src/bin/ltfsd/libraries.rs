@@ -67,7 +67,7 @@ pub(super) fn run_libraries(
     };
     use std::collections::BTreeMap;
     use tape_rs::daemon::{
-        http::control,
+        http::{control, shared_ie_gateway},
         multilib::{self, GATEWAY, LibrariesConfig, LibraryRuntime},
     };
     let value = serde_json::from_slice(&std::fs::read(args.libraries_config.as_ref().unwrap())?)
@@ -143,6 +143,18 @@ pub(super) fn run_libraries(
         tx.clone(),
         bootstrap.then(|| tape_rs::daemon::directory::Directory::snapshot_path(&bundle)),
     )?;
+    let ie_gateway = match (&args.shared_ie_gateway_config, drive_service) {
+        (Some(path), Some(service)) => {
+            Some(shared_ie_gateway::Gateway::prepare(path, &service.catalog)?)
+        }
+        (Some(_), None) => {
+            return Err(tape_rs::error::TapeError::NotReady(
+                "共享 I/E 需要可写驱动器服务".into(),
+            ));
+        }
+        _ => None,
+    };
+    let shared_ie = ie_gateway.as_ref().map(shared_ie_gateway::Gateway::config);
     let fetcher = net.fetcher();
     let validity = Duration::from_millis(args.execution_permit_ms);
     let group = format!(
@@ -204,7 +216,7 @@ pub(super) fn run_libraries(
                     changer_target_port: None,
                     drive_serials: vec![drive.clone()],
                 });
-                let (runtime, reader) = drive::spawn_drive_actor(
+                let (runtime, reader) = drive::spawn_drive_actor_with_shared_ie(
                     owner.clone(),
                     drive.clone(),
                     args.id,
@@ -214,7 +226,10 @@ pub(super) fn run_libraries(
                         None,
                     )?,
                     tx.clone(),
-                    mode.writable,
+                    drive::DriveActorOptions {
+                        writable: mode.writable,
+                        shared_ie: shared_ie.clone(),
+                    },
                     move || open_device(&provider),
                 )?;
                 runtimes.push(runtime);
@@ -232,12 +247,13 @@ pub(super) fn run_libraries(
                 changer_target_port: library.changer_target_port.clone(),
                 drive_serials: Vec::new(),
             });
-            let changer = changer::spawn_changer_actor(
+            let changer = changer::spawn_changer_actor_with_shared_ie(
                 owner,
                 library.drive_serials.clone(),
                 args.id,
                 tx.clone(),
                 mode.writable,
+                shared_ie.clone(),
                 move || open_device(&provider),
             )?;
             changer_statuses.insert(serial.clone(), changer.status.clone());
@@ -364,6 +380,9 @@ pub(super) fn run_libraries(
                 client_addrs.clone(),
             )?;
         } else if let Some(mode) = drive_service {
+            if let Some(gateway) = ie_gateway {
+                gateway.serve(mode.catalog.clone(), mode.routes.clone())?;
+            }
             let cluster = args
                 .fdb_cluster_file
                 .as_ref()

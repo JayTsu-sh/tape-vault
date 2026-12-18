@@ -136,11 +136,12 @@ async fn apply_change(
     match text(change, "kind")? {
         "pool-delete" => Err(CatalogError::Invalid("池操作必须由共享池执行器处理")),
         "tape" => {
+            let barcode = text(change, "barcode")?;
             logical_libraries::mechanical_resources_at(tr, namespace, serial, request).await?;
             exclusion::require_available_at(tr, namespace, serial).await?;
+            moves::require_tape_policy_change_at(tr, namespace, serial, barcode).await?;
             reclaim::require_pool_write_at(tr, namespace, id(change, "pool")?).await?;
-            let mut assignment =
-                tape_policy_at(tr, namespace, serial, text(change, "barcode")?).await?;
+            let mut assignment = tape_policy_at(tr, namespace, serial, barcode).await?;
             super::tape_import::require_pool_readable(tr, namespace, assignment.pool_id).await?;
             if assignment.pool_id != id(change, "pool")?
                 || assignment.volume_id != Some(id(change, "volume")?)
@@ -291,7 +292,19 @@ async fn require_drive_policy_change(
             logical_libraries::require_business_scope_at(tr, ns, serial, request.logical_library())
                 .await?;
             if change["patch"]["online"] == false || change["patch"]["blacklisted"] == true {
-                require_policy_writer_idle(tr, ns, serial, id(change, "volume")?).await?;
+                use crate::managed_catalog::{RecallPhase, drive_ownership::recall};
+                let volume = id(change, "volume")?;
+                // Serialize disabling the victim with the gap between its
+                // UNLOAD and MOVE intents. Once Returning is committed, only
+                // reconciliation of that original MOVE remains for this tape.
+                if let Some(recall) = recall::pending(tr, ns, serial).await?
+                    && let RecallPhase::Unthreading { plan } | RecallPhase::Unthreaded { plan } =
+                        recall.phase
+                    && plan.eviction.is_some_and(|old| old.volume == volume)
+                {
+                    return Err(CatalogError::PoolBusy);
+                }
+                require_policy_writer_idle(tr, ns, serial, volume).await?;
             }
         }
         "drive" => {

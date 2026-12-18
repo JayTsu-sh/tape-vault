@@ -118,8 +118,10 @@ pub(in crate::daemon) fn reconcile(snapshot: &Snapshot, plan: &AssignPlan) -> Re
         return Err(refused("原目标驱动器身份改变"));
     }
     if actual.address == plan.drive.address {
-        if plan.source.address != plan.drive.address && snapshot.at(plan.source.address)?.full {
-            return Err(refused("原源位置又被占用，须核对原装载结果"));
+        if plan.source.address != plan.drive.address
+            && !Snapshot::confirmed_empty(snapshot.at(plan.source.address)?)
+        {
+            return Err(refused("无法确认原源位置为空，须核对原装载结果"));
         }
         return Ok(true);
     }

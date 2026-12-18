@@ -1,18 +1,22 @@
 # 逻辑带库资源登记
 
-`ltfsctl logical-library` 在指定物理带库中登记、列出和查看逻辑带库。资源清单使用驱动器序列号、存储元素地址和 I/E 元素地址。列表的 `unallocated_resources` 给出尚未登记归属的资源，`inventory.observation` 给出观测时间和介质位置。`inventory.status` 为 `current` 时，本轮完整库存可用于分配。缺失、未完整或过期时，先通过物理库 `library rescan` 刷新库存并确认任务成功。
+> 共享 I/E 允许复用及改划无活动引用的历史空槽。必须保护当前库存、在途预约、驱动器回程槽和纯机械模式的回程容量，保留库外带的逻辑库归属。 参见[动态归槽设计](../shared-ie-media-move.md)。
+
+`ltfsctl logical-library` 在指定物理带库中登记、列出和查看逻辑带库。资源清单使用驱动器序列号和存储元素地址。启用可信 Unix 网关后，当前机械手执行者按完整地址表自动登记物理库的全部 I/E 槽。同一物理库下的所有逻辑库共享这些槽，无需逐槽配置、分配逻辑库名单或为首次共享交还整库。共享地址不填入 `ie_slots`。仅未启用共享的原生路径可独占分配 I/E。列表的 `unallocated_resources` 给出尚未登记归属的资源，`inventory.observation` 给出观测时间和介质位置。`inventory.status` 为 `current` 时，本轮完整库存可用于分配。缺失、未完整或过期时，先通过物理库 `library rescan` 刷新库存并确认任务成功。
 
 ```sh
 ltfsctl -e HOST:7401 -l LIBRARY logical-library list --namespace NAMESPACE_UUID
 ltfsctl -e HOST:7401 -l LIBRARY logical-library create archive-a \
   --namespace NAMESPACE_UUID --id REQUEST_UUID \
-  --drive DRIVE_SERIAL --storage-slot 1001 --ie-slot 101
+  --drive DRIVE_SERIAL --storage-slot 1001
 ltfsctl -e HOST:7401 -l LIBRARY logical-library show archive-a --namespace NAMESPACE_UUID
 ```
 
-物理库必须先完成[离线启用](#首次启用已有物理带库)，才能在线新增逻辑库。创建前生成并保存 UUID 与选择的全部资源。新增或移除资源需要当前完整库存证明资源为空，且没有未结清动作或 home 引用。可以重复使用 `--drive`、`--storage-slot` 和 `--ie-slot` 指定同类资源。创建响应丢失时，按原 UUID 查询，或用相同 UUID 和完整参数重试。重复分配和篡改原请求都会返回冲突。创建只登记共享目录中的资源归属。
+已有物理库直接归属的共享 I/E 历史时，首次划库会拒绝执行，避免把旧带静默转给默认库。当前未提供历史迁移命令。已有逻辑库若仅分配了独占 I/E，自动共享后保留库身份，独占资源可为空。新建时仍须指定资源。
 
-HTTP 使用 `/libraries/{serial}/admin/logical-libraries` 的 `GET` 和 `POST`。详情使用 `GET /libraries/{serial}/admin/logical-libraries/{selector}`，选择器为名称或 UUID。所有请求携带 `x-tapers-catalog-namespace`。`POST` 的 JSON 包含 `version`、`id`、`name` 和 `resources`，资源对象包含 `drives`、`storage_slots` 和 `ie_slots` 三个数组。首次成功返回 201，重试成功返回 200。Rust 客户端提供 `FdbClient::create_logical_library`、`list_logical_libraries` 和 `logical_library`。
+物理库必须先完成[离线启用](#首次启用已有物理带库)，才能在线新增逻辑库。创建前生成并保存 UUID 与选择的全部资源。新增或移除资源需要当前完整库存证明资源为空，且没有未结清动作或 home 引用。可以重复使用 `--drive` 和 `--storage-slot` 指定同类资源。仅原生独占路径使用 `--ie-slot`。创建响应丢失时，按原 UUID 查询，或用相同 UUID 和完整参数重试。重复分配和篡改原请求都会返回冲突。创建只登记共享目录中的资源归属。
+
+HTTP 使用 `/libraries/{serial}/admin/logical-libraries` 的 `GET` 和 `POST`。详情使用 `GET /libraries/{serial}/admin/logical-libraries/{selector}`，选择器为名称或 UUID。所有请求携带 `x-tapers-catalog-namespace`。`POST` 的 JSON 包含 `version`、`id`、`name` 和 `resources`，资源对象包含 `drives`、`storage_slots` 和 `ie_slots` 三个数组。共享模式下 `ie_slots` 传空数组。首次成功返回 201，重试成功返回 200。Rust 客户端提供 `FdbClient::create_logical_library`、`list_logical_libraries` 和 `logical_library`。
 
 ## 修改、删除及查询回执
 
@@ -21,7 +25,7 @@ HTTP 使用 `/libraries/{serial}/admin/logical-libraries` 的 `GET` 和 `POST`�
 ```sh
 ltfsctl -e HOST:7401 -l LIBRARY logical-library set LOGICAL_UUID \
   --namespace NAMESPACE_UUID --revision 1 --operation OPERATION_UUID \
-  --name archive-b --drive DRIVE_SERIAL --storage-slot 1001 --ie-slot 101
+  --name archive-b --drive DRIVE_SERIAL --storage-slot 1001
 ltfsctl -e HOST:7401 -l LIBRARY logical-library delete LOGICAL_UUID \
   --namespace NAMESPACE_UUID --revision 2 --operation DELETE_UUID
 ltfsctl -e HOST:7401 -l LIBRARY logical-library change-status LOGICAL_UUID \
@@ -41,14 +45,14 @@ ltfsctl -e HOST:7401 -l LIBRARY pool list --logical-library LOGICAL_UUID --json
 
 ## 搬带、分池和介质维护
 
-在逻辑带库内执行 `tape move` 或 `tape assign` 时使用 `--logical-library LOGICAL_UUID`。分池须明确指定所属 pool。移动已分池介质时同样指定该 pool。未分池介质可直接指定逻辑带库和条码。
+在逻辑带库内执行 `tape move` 或 `tape assign` 时使用 `--logical-library LOGICAL_UUID`。分池须明确指定所属 pool。`tape move` 从原归属填入池、卷和修订号，提供 `--pool` 时校验其与当前池一致。未分池介质可直接指定逻辑带库和条码。
 
 ```sh
 ltfsctl -e HOST:7401 -l LIBRARY tape move --logical-library LOGICAL_UUID -L ieslot BARCODE
 ltfsctl -e HOST:7401 -l LIBRARY tape assign -p archive --logical-library LOGICAL_UUID --yes BARCODE
 ```
 
-HTTP 和 Rust SDK 将 UUID 固定在原管理请求的 `change.logical_library`。设备命令前核对源位置、目标和 home 的归属。没有归属当前逻辑库且可访问的空 I/E 槽或可用驱动器时，任务记录拒绝原因。结果未知时保留原检查点与请求文件。
+HTTP 和 Rust SDK 将 UUID 固定在原管理请求的 `change.logical_library`。设备命令前核对源位置、目标和 home 的归属。原生独占路径缺少本库可访问的空 I/E 槽或可用驱动器时，任务记录拒绝原因。结果未知时保留原检查点与请求文件。
 
 `tape import`、`validate`、`online`、`offline`、`set`、`unassign` 和 `reclaim` 也使用 `--logical-library LOGICAL_UUID` 及所属 pool。索引导入使用原归位槽。回收在源带和目标带就位前固定两台所属驱动器和各自的归位槽。驱动器不足时，原回收任务保留等待状态和原因。
 

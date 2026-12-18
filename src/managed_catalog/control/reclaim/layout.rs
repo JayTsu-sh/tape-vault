@@ -31,6 +31,40 @@ pub(crate) struct ReclaimLayoutScope {
     pub(crate) drives: BTreeMap<String, u16>,
     pub(crate) resources: Option<crate::logical_library::LogicalLibraryResources>,
 }
+#[cfg(test)]
+impl ManagedCatalog {
+    // Model the committed layout racing a local pause; no format authority.
+    pub(crate) async fn paused_reclaim_layout_fixture(
+        &self,
+        ns: Uuid,
+        serial: &str,
+        owner: &drive_ownership::DriveReadOwner,
+        other: Uuid,
+        mut map: ElementAddressMap,
+    ) {
+        map.dt_count = 2;
+        let binding =
+            |drive_serial: String, barcode: &str, volume, offset: u16| ReclaimDriveBinding {
+                barcode: barcode.into(),
+                volume,
+                revision: 1,
+                drive_serial,
+                address: map.dt_start + offset,
+                home: map.storage_start + offset,
+            };
+        let layout = ReclaimLayout {
+            version: 1,
+            parent: "a".repeat(64),
+            source: binding(owner.drive.clone(), "T001L8", owner.volume, 0),
+            destination: binding("SIMDRV0001".into(), "T002L8", other, 1),
+            map,
+        };
+        let tr = self.db.create_trx().unwrap();
+        tr.set(&gate(ns, serial), &layout.encode().unwrap());
+        tr.commit().await.unwrap();
+    }
+}
+
 impl ReclaimLayout {
     fn validate(&self) -> Result<()> {
         if self.version != 1
@@ -389,7 +423,8 @@ impl ManagedCatalog {
         {
             let key = drive_ownership::owner_key(ns, serial, drive);
             if let Some(record) = drive_ownership::current(&tr, &key).await?.filter(|record| {
-                record.write_densities != 0
+                !record.identity_wait
+                    && record.write_densities != 0
                     && matches!(
                         record.phase,
                         drive_ownership::Phase::Idle | drive_ownership::Phase::Reading { .. }

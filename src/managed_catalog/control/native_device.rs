@@ -120,7 +120,7 @@ fn home_prefix(ns: Uuid, serial: &str) -> Vec<u8> {
     append_component(&mut out, serial.as_bytes());
     out
 }
-fn home_key(ns: Uuid, serial: &str, barcode: &str) -> Vec<u8> {
+pub(super) fn home_key(ns: Uuid, serial: &str, barcode: &str) -> Vec<u8> {
     let mut out = home_prefix(ns, serial);
     append_component(&mut out, barcode.as_bytes());
     out
@@ -417,7 +417,7 @@ async fn require_plan_scope(tr: &Transaction, task: &NativeDeviceTask, plan: &Va
         drive_serial: Some(serial.to_owned()),
     });
     let home = plan["home"].as_u64().expect("validated home") as u16;
-    logical_libraries::require_mechanical_locations(
+    logical_libraries::recheck_mechanical_locations(
         tr,
         task.request.namespace(),
         task.serial(),
@@ -1108,6 +1108,22 @@ impl ManagedCatalog {
                     async {
                         let mut value = read_state(&tr, task, owner).await?;
                         require_plan_scope(&tr, task, plan).await?;
+                        if value["plan"].is_null()
+                            && matches!(
+                                task.kind(),
+                                "media-unassign" | "media-validate" | "media-online"
+                            )
+                        {
+                            let home = plan["home"].as_u64().expect("validated home") as u16;
+                            logical_libraries::require_plan_capacity(
+                                &tr,
+                                task.serial(),
+                                &task.request,
+                                &[],
+                                Some(home),
+                            )
+                            .await?;
+                        }
                         if matches!(task.kind(), "media-validate" | "media-online")
                             && next_phase == "verified"
                         {
@@ -1340,6 +1356,17 @@ impl ManagedCatalog {
                                 drive::publish_device_result_at(&tr, task, &state).await?;
                             } else if cancelled && task.kind() == "media-unassign" {
                                 drive::settle_unassign_drive(&tr, task, &state).await?;
+                            } else if matches!(task.kind(), "media-validate" | "media-online")
+                                && let Some(name) = state["plan"]["drive_serial"].as_str()
+                            {
+                                crate::managed_catalog::drive_ownership::end_inspection_at(
+                                    &tr,
+                                    task.request.namespace(),
+                                    task.serial(),
+                                    name,
+                                    drive::request_volume(task),
+                                )
+                                .await?;
                             }
                         }
                         if let Some((a, attributes)) = online {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::daemon::http::shared_ie_gateway::SharedIeGatewayConfig;
 use crate::managed_catalog::{CatalogError, LibraryHandoff, LibraryHandoffPhase as Phase};
 
 fn scope(devices: &[ManagedDevice], serial: &str) -> Result<Vec<String>> {
@@ -153,6 +154,191 @@ pub async fn verify_library_acquire_offline(
 pub(crate) struct OfflineLogicalLibraryInventory {
     pub(crate) release: LibraryHandoff,
     pub(crate) observation: serde_json::Value,
+}
+
+pub(crate) struct OfflineSharedIeInventory {
+    release: LibraryHandoff,
+    addresses: std::collections::BTreeSet<u16>,
+    geometry: serde_json::Value,
+    map: crate::changer::element::ElementAddressMap,
+    elements: Vec<crate::changer::element::ElementStatus>,
+}
+
+impl OfflineSharedIeInventory {
+    pub(crate) fn release(&self) -> &LibraryHandoff {
+        &self.release
+    }
+
+    pub(crate) fn addresses(&self) -> &std::collections::BTreeSet<u16> {
+        &self.addresses
+    }
+
+    pub(crate) fn geometry(&self) -> &serde_json::Value {
+        &self.geometry
+    }
+
+    pub(crate) fn map(&self) -> &crate::changer::element::ElementAddressMap {
+        &self.map
+    }
+
+    pub(crate) fn elements(&self) -> &[crate::changer::element::ElementStatus] {
+        &self.elements
+    }
+}
+
+/// Apply an original approved layout during an offline maintenance window.
+/// The caller keeps all executors and external device access stopped through commit.
+pub async fn apply_shared_ie_layout_offline(
+    catalog: &crate::managed_catalog::ManagedCatalog,
+    serial: &str,
+    namespace: uuid::Uuid,
+    operation: uuid::Uuid,
+    authorization: &SharedIeGatewayConfig,
+    provider: &dyn DeviceProvider,
+) -> Result<serde_json::Value> {
+    use crate::changer::{commands::MediumChanger, element::ElementType};
+
+    let catalog_error = |error: CatalogError| TapeError::Catalog(error.to_string());
+    let route = catalog
+        .active_library_route(serial)
+        .await
+        .map_err(catalog_error)?
+        .filter(|route| route.route.namespace == namespace)
+        .ok_or_else(|| TapeError::NotReady("共享 I/E 布局申请的原 namespace 不符".into()))?;
+    let domain = authorization.management_domain();
+    let application = catalog
+        .shared_ie_layout_application(serial, route, domain, operation)
+        .await
+        .map_err(catalog_error)?;
+    authorization
+        .authorize_layout_change(application.principal(), serial, application.intent())
+        .await?;
+    if let Some(receipt) = application.receipt {
+        return Ok(receipt);
+    }
+    let release = catalog
+        .library_handoff(serial, route, None)
+        .await
+        .map_err(catalog_error)?
+        .filter(|row| row.operation == application.release() && row.phase == Phase::Released)
+        .ok_or_else(|| {
+            TapeError::NotReady("须先确认共享 I/E 布局申请绑定的原整库交还已完成".into())
+        })?;
+    let devices = provider.open_all()?;
+    if scope(&devices, serial)? != release.devices {
+        return Err(TapeError::NotReady(
+            "当前设备组与共享 I/E 布局申请的原交还不符".into(),
+        ));
+    }
+    let check_quiet = || -> Result<()> {
+        for device in &devices {
+            let status = reservation::read_handoff_status(device.dev.as_ref())?;
+            if !status.keys.is_empty() || status.holder.is_some() {
+                return Err(TapeError::NotReady(format!(
+                    "设备 {} 仍有持有者或注册",
+                    device.serial
+                )));
+            }
+        }
+        Ok(())
+    };
+    check_quiet()?;
+    let device = devices
+        .iter()
+        .find(|device| device.kind == DeviceKind::Changer)
+        .expect("scope checked one changer");
+    let transport = device.dev.as_ref();
+    let revision = transport.changer_inventory_revision();
+    let door = transport.ie_door_revision();
+    let mut changer = MediumChanger::new(device.dev.as_ref());
+    let map = changer.load_address_map()?.clone();
+    let elements = changer.read_all_status()?;
+    let addresses = map
+        .shared_ie_addresses()
+        .ok_or_else(|| TapeError::NotReady("共享 I/E 地址范围无效".into()))?;
+    for &address in &addresses {
+        if !elements.iter().any(|element| {
+            element.address == address
+                && element.element_type == ElementType::ImportExport
+                && element.accessible == Some(true)
+                && !element.full
+                && !element.exception
+                && !element.disabled
+                && element.import_enabled == Some(true)
+                && element.export_enabled == Some(true)
+        }) {
+            return Err(TapeError::Refused {
+                reason: format!("I/E 元素 {address} 未确认是可访问且支持双向搬运的空槽"),
+            });
+        }
+    }
+    let drives = elements
+        .iter()
+        .filter(|row| row.element_type == ElementType::DataTransfer)
+        .map(|row| {
+            row.drive_serial()
+                .map(|serial| serde_json::json!({"address":row.address,"serial":serial}))
+                .ok_or_else(|| {
+                    TapeError::NotReady(format!("驱动元素 {} 的序列号不可核验", row.address))
+                })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let geometry = serde_json::json!({"slot_layout":{"storage_start":map.storage_start,"ie_start":map.ie_start},
+        "num_of_slots":map.storage_count,"num_of_ieslots":map.ie_count,"drives":drives});
+    authorization
+        .authorize_layout_change(application.principal(), serial, application.intent())
+        .await?;
+    check_quiet()?;
+    if !application.robot_only() {
+        // Do not publish a layout which this controller cannot protect. This
+        // read-only check does not acquire a lock or consume a door permit.
+        use crate::scsi::transport::IeLockState;
+        for &address in &addresses {
+            if transport.ie_lock_state(address, operation)? != IeLockState::Available {
+                return Err(TapeError::NotReady(format!(
+                    "共享 I/E 元素 {address} 站锁不可用或无法核验"
+                )));
+            }
+            if transport.ie_slot_generation(address).is_none() {
+                return Err(TapeError::NotReady(format!(
+                    "共享 I/E 元素 {address} 缺少在位代次"
+                )));
+            }
+        }
+        let mut scope = elements
+            .iter()
+            .filter(|row| row.element_type == ElementType::ImportExport)
+            .map(|row| row.address)
+            .collect::<Vec<_>>();
+        scope.sort_unstable();
+        if scope.len() != usize::from(map.ie_count)
+            || transport.ie_door_scope() != Some(scope)
+            || door.is_none()
+            || door != transport.ie_door_revision()
+        {
+            return Err(TapeError::NotReady(
+                "共享 I/E 站门范围或代次无法核验".into(),
+            ));
+        }
+        if revision.is_none() || revision != transport.changer_inventory_revision() {
+            return Err(TapeError::NotReady(
+                "共享 I/E 库存代次缺失或核验期间发生变化".into(),
+            ));
+        }
+    } else if changer.load_address_map()? != &map || changer.read_all_status()? != elements {
+        return Err(TapeError::NotReady("共享 I/E 布局核验期间库存变化".into()));
+    }
+    let proof = OfflineSharedIeInventory {
+        release,
+        addresses,
+        geometry,
+        map,
+        elements,
+    };
+    catalog
+        .publish_shared_ie_layout(route, domain, &application, &proof)
+        .await
+        .map_err(catalog_error)
 }
 
 /// 在原设备组已交还且所有执行器离线时，预览或提交一次性迁移。

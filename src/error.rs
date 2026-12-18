@@ -59,6 +59,8 @@ pub enum TapeError {
 
     #[error("Device not ready: {0}")]
     NotReady(String),
+    #[error("完整库存中驱动器元素 {addresses:?} 有带但无法读取条码")]
+    UnreadableDriveBarcode { addresses: Vec<u16> },
     #[error("磁带 {barcode} 离线或在黑名单中，暂不能执行数据读写")]
     MediaUnavailable { barcode: String },
 

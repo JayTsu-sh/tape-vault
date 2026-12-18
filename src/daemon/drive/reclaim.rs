@@ -3,6 +3,21 @@ use crate::managed_catalog::{
     CatalogError, DriveReclaimWork, ReclaimMediaAction, ReclaimReservation,
 };
 
+pub(super) fn verify_reclaim_mount(
+    device: &dyn ScsiTransport,
+    mount: Option<RecallMount>,
+    returning_source: bool,
+) -> Result<()> {
+    if returning_source
+        && let Some(expected) = mount
+        && device.element_media_identity(expected.address).is_none()
+        && no_medium(device)?
+    {
+        return Ok(());
+    }
+    verify_identity(device, mount)
+}
+
 pub struct BorrowedReclaimDrive {
     pub(in crate::daemon) device: GuardedTransport,
     pub(in crate::daemon) permission: Arc<Permission>,
@@ -211,18 +226,23 @@ impl Worker {
         parent: &ReclaimReservation,
         epoch: u64,
     ) -> std::result::Result<BorrowedReclaimDrive, ReadError> {
+        if active.suspended.is_some() {
+            return Err(ReadError::Busy("原装载尚待补证".into()));
+        }
         let claim = active.claim;
         let busy = |error: TapeError| ReadError::Busy(error.to_string());
         if !permit.allows(claim.round, Phase::Serving) {
             return Err(ReadError::Busy("回收驱动器多数派许可已变化".into()));
         }
-        self.control
+        let mount = self
+            .control
             .catalog
-            .require_reclaim_drive_claim(parent, epoch, &self.drive, claim)
+            .reclaim_actor_mount(parent, epoch, &self.drive, claim)
             .await
             .map_err(|error| ReadError::Busy(error.to_string()))?;
         let device = GuardedTransport::new(open().map_err(busy)?, permit.clone(), claim.round);
         reservation::verify_holder(&device, claim.reservation()).map_err(busy)?;
+        verify_identity(&device, mount).map_err(busy)?;
         active.session = None;
         active.read_session = None;
         let release = Arc::new(AtomicBool::new(true));
@@ -364,6 +384,11 @@ impl Worker {
         {
             return Err(unavailable("归位前源驱的实际标签与原回收输出卷不同"));
         }
+        let mount = catalog
+            .reclaim_actor_mount(&parent, epoch, &self.drive, claim)
+            .await
+            .map_err(super::catalog)?;
+        verify_identity(&active.device, mount)?;
         let (command, issued) = match catalog
             .issue_reclaim_drive_command(&parent, epoch, claim, &plan)
             .await

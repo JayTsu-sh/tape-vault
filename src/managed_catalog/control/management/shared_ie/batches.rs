@@ -1,0 +1,2188 @@
+//! Durable authenticated MOVE manifests and opaque source receipts.
+
+use super::*;
+use crate::managed_catalog::control::library_observations::{
+    StoragePlacementProof, current_barcode_location_at, current_move_source_at,
+};
+
+pub(crate) use crate::client::fdb::MoveBatchRequest as PrepareMoveBatch;
+pub(super) mod dispatch;
+pub(super) mod drive_return;
+
+const PROOF_LIFETIME_SECONDS: i64 = 300;
+
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MoveBatchScope {
+    pub(crate) library_serial: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) logical_library: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ExportSource {
+    namespace: Uuid,
+    layout: Uuid,
+    logical_revision: Option<u64>,
+    placement: StoragePlacementProof,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    returning: Option<(Uuid, u16)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_return: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home_identity: Option<(Uuid, Option<Uuid>)>,
+    assignment: Option<Value>,
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ResolvedSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rejected_pool: Option<VerifiedPool>,
+    scope: Option<MoveBatchScope>,
+    source: Option<ExportSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inbound: Option<intake::IntakeTask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drive: Option<drive_return::DriveReturn>,
+    reason: Option<String>,
+}
+
+// Missing evidence and a verified unassigned tape have distinct wire receipts.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+struct VerifiedPool {
+    pool: Option<Uuid>,
+}
+
+impl ResolvedSource {
+    fn rejected_with_pool(scope: Option<MoveBatchScope>, reason: &str, pool: Option<Uuid>) -> Self {
+        Self {
+            rejected_pool: Some(VerifiedPool { pool }),
+            ..Self::rejection(scope, reason)
+        }
+    }
+
+    fn add_pool_to(&self, item: &mut Value) {
+        if let Some(verified) = &self.rejected_pool {
+            item["pool"] = json!(verified.pool);
+            return;
+        }
+        let assignment = if let Some(source) = &self.source {
+            &source.assignment
+        } else if let Some(task) = &self.inbound {
+            &task.assignment
+        } else if let Some(path) = &self.drive {
+            &path.assignment
+        } else {
+            return;
+        };
+        item["pool"] = assignment
+            .as_ref()
+            .map_or(Value::Null, |a| a["pool"].clone());
+    }
+
+    fn rejection(scope: Option<MoveBatchScope>, reason: &str) -> Self {
+        Self {
+            rejected_pool: None,
+            scope,
+            source: None,
+            inbound: None,
+            drive: None,
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedItem {
+    item_id: Uuid,
+    proof: Uuid,
+    resolution: ResolvedSource,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedBatch {
+    batch_id: Uuid,
+    principal: Uuid,
+    request: PrepareMoveBatch,
+    expires_at: i64,
+    items: Vec<PreparedItem>,
+}
+
+impl PreparedBatch {
+    fn matches_resolution(expected: &[ResolvedSource], fresh: &[ResolvedSource]) -> bool {
+        expected.len() == fresh.len()
+            && expected.iter().zip(fresh).all(|(old, new)| {
+                if let (Some(old_task), Some(new_task)) = (&old.inbound, &new.inbound) {
+                    old.scope == new.scope && old_task.same_bound_path(new_task)
+                } else if let (Some(old_path), Some(new_path)) = (&old.drive, &new.drive) {
+                    old.scope == new.scope && old_path.same_path(new_path)
+                } else {
+                    old == new
+                }
+            })
+    }
+
+    fn resolutions(&self) -> Vec<ResolvedSource> {
+        self.items
+            .iter()
+            .map(|item| item.resolution.clone())
+            .collect()
+    }
+
+    fn receipt(&self) -> Value {
+        let mut proofs = BTreeMap::new();
+        let items = self
+            .request
+            .barcodes
+            .iter()
+            .zip(&self.items)
+            .map(|(barcode, item)| {
+                proofs.insert(barcode, item.proof);
+                let mut result = json!({"barcode":barcode,"item_id":item.item_id});
+                item.resolution.add_pool_to(&mut result);
+                if let Some(source) = &item.resolution.source {
+                    result["state"] = json!("prepared");
+                    result["scope"] = json!(item.resolution.scope);
+                    result["source"] = json!(source.placement.address);
+                    if let Some((id, _)) = source.returning {
+                        result["handoff_generation"] = json!(id);
+                        if self.request.location == "ieslot" {
+                            result["target"] = json!(source.placement.address);
+                        }
+                    }
+                } else if let Some(task) = &item.resolution.inbound {
+                    result["state"] = json!("prepared");
+                    result["scope"] = json!(item.resolution.scope);
+                    result["source"] = json!(task.plan.source.address);
+                    if !task.select_on_dispatch {
+                        result["target"] = json!(task.plan.destination.address);
+                    }
+                    result["handoff_generation"] = json!(task.request.handoff_generation);
+                } else if let Some(path) = &item.resolution.drive {
+                    result["state"] = json!("prepared");
+                    result["scope"] = json!(item.resolution.scope);
+                    result["source"] = json!(path.plan.source.address);
+                    result["target"] = json!(path.plan.destination.address);
+                } else {
+                    result["state"] = json!("rejected");
+                    result["reason"] = json!(item.resolution.reason);
+                }
+                result
+            })
+            .collect::<Vec<_>>();
+        json!({"batch_id":batch_name(self.batch_id),"request_id":self.request.request_id,
+            "expires_at":self.expires_at,"items":items,"source_proofs":proofs})
+    }
+}
+
+fn batch_name(id: Uuid) -> String {
+    format!("batch-{id}")
+}
+
+fn prepare_key(domain: Uuid, principal: Uuid, request_id: Uuid) -> Vec<u8> {
+    [
+        PREFIX,
+        b"shared-ie/prepare/1/",
+        domain.as_bytes(),
+        principal.as_bytes(),
+        request_id.as_bytes(),
+    ]
+    .concat()
+}
+
+struct SourceCandidates {
+    matches: Vec<ResolvedSource>,
+    uncertain: bool,
+}
+
+impl SourceCandidates {
+    fn authorized(&self, denied: &BTreeSet<MoveBatchScope>) -> ResolvedSource {
+        let mut visible = self.matches.iter().filter(|item| {
+            item.scope
+                .as_ref()
+                .is_none_or(|scope| !denied.contains(scope))
+        });
+        match (visible.next(), visible.next()) {
+            (None, _) => ResolvedSource::rejection(None, "shared_ie_forbidden"),
+            (_, Some(_)) => ResolvedSource::rejection(None, "source_ambiguous"),
+            (Some(_), None) if self.uncertain => {
+                ResolvedSource::rejection(None, "source_unverified")
+            }
+            (Some(one), None) => one.clone(),
+        }
+    }
+}
+
+pub(crate) struct MoveBatchPreview {
+    candidates: Vec<SourceCandidates>,
+    pub(crate) replay: bool,
+}
+
+impl MoveBatchPreview {
+    fn saved(batch: &PreparedBatch) -> Self {
+        Self {
+            candidates: batch
+                .resolutions()
+                .into_iter()
+                .map(|one| SourceCandidates {
+                    matches: vec![one],
+                    uncertain: false,
+                })
+                .collect(),
+            replay: true,
+        }
+    }
+
+    fn resolutions(&self, denied: &BTreeSet<MoveBatchScope>) -> Vec<ResolvedSource> {
+        self.candidates
+            .iter()
+            .map(|group| group.authorized(denied))
+            .collect()
+    }
+
+    pub(crate) fn scopes(&self) -> BTreeSet<MoveBatchScope> {
+        self.candidates
+            .iter()
+            .flat_map(|group| &group.matches)
+            .filter_map(|item| item.scope.clone())
+            .collect()
+    }
+}
+
+// A new roundtrip invalidates any old preparation for this same barcode and home.
+fn last_return_key(serial: &str, barcode: &str) -> Vec<u8> {
+    physical_key(serial, 0x19, barcode.as_bytes())
+}
+
+// Only a pool verified against the location's logical library may appear
+// in a rejection, including early policy and home-location failures.
+async fn pool_scope_rejection(
+    tr: &Transaction,
+    ns: Uuid,
+    scope: &MoveBatchScope,
+    assignment: Option<&crate::managed_catalog::control::TapeAssignment>,
+) -> Result<Option<ResolvedSource>> {
+    let Some(assignment) = assignment else {
+        return Ok(None);
+    };
+    if assignment.namespace != ns {
+        return Err(CatalogError::Corrupt("搬带介质归属与活动 namespace 不符"));
+    }
+    match logical_libraries::require_pool_scope_at(
+        tr,
+        ns,
+        &scope.library_serial,
+        assignment.pool_id,
+        scope.logical_library,
+    )
+    .await
+    {
+        Ok(()) => Ok(None),
+        Err(error)
+            if matches!(
+                error.domain(),
+                CatalogError::Invalid(_) | CatalogError::LogicalInventoryBlocked(_)
+            ) =>
+        {
+            Ok(Some(ResolvedSource::rejection(
+                Some(scope.clone()),
+                "logical_inventory_blocked",
+            )))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn source_change_reason(
+    fresh: Option<&ResolvedSource>,
+    expected: &ExportSource,
+) -> Option<CleanupReason> {
+    if fresh.and_then(|item| item.source.as_ref()) == Some(expected) {
+        None
+    } else if fresh.and_then(|item| item.reason.as_deref()) == Some("home_conflict") {
+        Some(CleanupReason::HomeConflict)
+    } else {
+        Some(CleanupReason::OriginalSourceChanged)
+    }
+}
+
+async fn resolve_move_source(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+    requested: &PrepareMoveBatch,
+    logical_filter: Option<Uuid>,
+) -> Result<Option<ResolvedSource>> {
+    let layout = layout_at(tr, serial).await?;
+    let robot_only = layout.as_ref().is_some_and(|l| l.robot_only);
+    let original = if robot_only
+        && let Some(raw) = tr
+            .get(&physical_key(serial, b'b', barcode.as_bytes()), false)
+            .await?
+    {
+        let record = read_export(tr, serial, uuid_from(&raw)?)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        if record.binding.namespace != ns
+            || record.binding.plan.barcode != barcode
+            || !matches!(record.phase, SharedExportPhase::AwaitingPickup { .. })
+        {
+            return Ok(None);
+        }
+        require_reservation(tr, serial, &record.binding).await?;
+        require_layout_slot(tr, serial, &record.binding).await?;
+        Some(record)
+    } else {
+        None
+    };
+    let placement =
+        current_move_source_at(tr, ns, serial, barcode, robot_only, original.is_some()).await?;
+    let returning = original
+        .as_ref()
+        .map(|r| (r.binding.operation, r.binding.plan.source.address));
+    // Authorization and duplicate checks use the observed owner even if
+    // this cartridge lacks the stronger evidence required for motion.
+    let home = if let Some((_, home)) = returning {
+        home
+    } else if let Some((proof, _)) = &placement {
+        proof.address
+    } else if let Some(Some((2, address))) =
+        current_barcode_location_at(tr, ns, serial, barcode).await?
+    {
+        address
+    } else {
+        return Ok(None);
+    };
+    let owner = if let Some(record) = &original {
+        if let Some(logical) = record.binding.logical_library {
+            Some((
+                logical,
+                logical_libraries::revision_at(tr, ns, serial, logical).await?,
+            ))
+        } else {
+            None
+        }
+    } else {
+        logical_libraries::storage_library_at(tr, ns, serial, home).await?
+    };
+    let (logical, logical_revision) = owner.unzip();
+    if owner.is_none() && logical_libraries::logical_business_enabled_at(tr, serial).await? {
+        if logical_filter.is_some() {
+            return Ok(None);
+        }
+        return Ok(Some(ResolvedSource::rejection(
+            Some(MoveBatchScope {
+                library_serial: serial.to_owned(),
+                logical_library: None,
+            }),
+            "source_scope_unknown",
+        )));
+    };
+    if logical_filter.is_some_and(|filter| Some(filter) != logical) {
+        return Ok(None);
+    }
+    let scope = MoveBatchScope {
+        library_serial: serial.to_owned(),
+        logical_library: logical,
+    };
+    let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
+    if let Some(rejection) = pool_scope_rejection(tr, ns, &scope, assignment.as_ref()).await? {
+        return Ok(Some(rejection));
+    }
+    let scope = Some(scope);
+    let reject = |reason: &str| {
+        ResolvedSource::rejected_with_pool(
+            scope.clone(),
+            reason,
+            assignment.as_ref().map(|a| a.pool_id),
+        )
+    };
+    let Some((placement, current_map)) = placement else {
+        return Ok(Some(reject("source_unverified")));
+    };
+    if requested
+        .pool
+        .is_some_and(|pool| assignment.as_ref().map(|a| a.pool_id) != Some(pool))
+    {
+        return Ok(Some(reject("pool_scope_mismatch")));
+    }
+    if assignment.as_ref().is_some_and(|a| a.online) {
+        return Ok(Some(reject("tape_online")));
+    }
+    let Some(layout) = layout else {
+        return Ok(Some(reject("no_authorized_shared_slot")));
+    };
+    let identity_revision = if robot_only || placement.identity.is_some() {
+        match history::check_robot_identity(tr, serial, barcode, placement.identity, false).await {
+            Ok(revision) => revision,
+            Err(error)
+                if matches!(
+                    error.domain(),
+                    CatalogError::Incomplete | CatalogError::Invalid(_)
+                ) =>
+            {
+                return Ok(Some(reject("identity_unverified")));
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    let mut home_identity = None;
+    if let Some(record) = &original {
+        let plan = &record.binding.plan;
+        if record.binding.logical_library != logical
+            || plan.destination.address != placement.address
+            || placement.robot_map.as_ref() != Some(&plan.map)
+            || record.media_identity != placement.identity
+            || record.target_placement != placement.generation
+        {
+            return Ok(Some(reject("original_handoff_unavailable")));
+        }
+        match history::intake_home(tr, ns, serial, barcode, logical).await {
+            Ok(Some((address, map))) if address == home && map == plan.map => {}
+            Ok(_) => return Ok(Some(reject("original_handoff_unavailable"))),
+            Err(err)
+                if matches!(
+                    err.domain(),
+                    CatalogError::IntakeLibraryMismatch | CatalogError::HomeConflict
+                ) =>
+            {
+                return Ok(Some(reject("home_conflict")));
+            }
+            Err(err) => return Err(err),
+        }
+    } else if requested.location == "homeslot" {
+        match history::checked_home_address(
+            tr,
+            ns,
+            serial,
+            barcode,
+            logical,
+            history::HomeLocation::Storage {
+                map: current_map.as_ref(),
+                address: placement.address,
+                robot_only,
+            },
+            assignment.as_ref(),
+        )
+        .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(Some(reject("home_unverified"))),
+            Err(error) if matches!(error.domain(), CatalogError::HomeConflict) => {
+                return Ok(Some(reject("home_conflict")));
+            }
+            Err(error) => return Err(error),
+        }
+        if !robot_only {
+            let Some(identity) = placement.identity.filter(|id| !id.is_nil()) else {
+                return Ok(Some(reject("home_unverified")));
+            };
+            home_identity = Some((identity, identity_revision));
+        }
+    }
+    Ok(Some(ResolvedSource {
+        rejected_pool: None,
+        scope,
+        inbound: None,
+        drive: None,
+        source: Some(ExportSource {
+            namespace: ns,
+            layout: layout.generation,
+            logical_revision,
+            placement,
+            returning,
+            last_return: if robot_only {
+                read(tr, &last_return_key(serial, barcode)).await?
+            } else {
+                None
+            },
+            home_identity,
+            assignment: assignment.as_ref().map(TapeAssignment::to_json),
+        }),
+        reason: None,
+    }))
+}
+
+async fn resolve_return(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+    principal: Uuid,
+    request: &PrepareMoveBatch,
+    logical_filter: Option<Uuid>,
+) -> Result<Option<ResolvedSource>> {
+    let Some(raw) = tr
+        .get(&physical_key(serial, b'b', barcode.as_bytes()), false)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let operation = uuid_from(&raw)?;
+    let record = read_export(tr, serial, operation)
+        .await?
+        .filter(|record| record.binding.namespace == ns && record.binding.plan.barcode == barcode)
+        .ok_or(CatalogError::Corrupt("原共享出库条码索引与归槽路径不符"))?;
+    let logical = record.binding.logical_library;
+    if logical_filter.is_some_and(|filter| Some(filter) != logical) {
+        return Ok(None);
+    }
+    let scope = MoveBatchScope {
+        library_serial: serial.to_owned(),
+        logical_library: logical,
+    };
+    if !matches!(record.phase, SharedExportPhase::AwaitingPickup { .. }) {
+        return Ok(Some(ResolvedSource::rejection(
+            Some(scope),
+            "original_handoff_unavailable",
+        )));
+    }
+    if layout_at(tr, serial).await?.is_some_and(|l| l.robot_only) {
+        return resolve_move_source(tr, ns, serial, barcode, request, logical_filter).await;
+    }
+    if let Err(error) =
+        intake::waiting::require_free(tr, serial, record.binding.plan.destination.address).await
+    {
+        return match error.domain() {
+            CatalogError::PoolBusy => {
+                Ok(Some(ResolvedSource::rejection(Some(scope), "source_busy")))
+            }
+            _ => Err(error),
+        };
+    }
+    let original = intake::IntakeRequest {
+        version: None,
+        management_domain: None,
+        source_proofs: None,
+        request_id: request.request_id,
+        logical_library: logical,
+        physical_library: logical.is_none().then(|| serial.to_owned()),
+        handoff_generation: Some(operation),
+        deposit_generation: None,
+    };
+    let task = match intake::plan(
+        tr,
+        ns,
+        serial,
+        request.management_domain,
+        principal,
+        barcode,
+        intake::SourceRequest::Batch(&original),
+    )
+    .await
+    {
+        Ok(task) => task,
+        Err(error)
+            if matches!(
+                error.domain(),
+                CatalogError::IntakeLibraryMismatch | CatalogError::HomeConflict
+            ) =>
+        {
+            let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
+            if let Some(rejection) =
+                pool_scope_rejection(tr, ns, &scope, assignment.as_ref()).await?
+            {
+                return Ok(Some(rejection));
+            }
+            return Ok(Some(ResolvedSource::rejected_with_pool(
+                Some(scope),
+                "home_conflict",
+                assignment.map(|a| a.pool_id),
+            )));
+        }
+        Err(error) if matches!(error.domain(), CatalogError::LogicalInventoryBlocked(_)) => {
+            return Ok(Some(ResolvedSource::rejection(
+                Some(scope),
+                "logical_inventory_blocked",
+            )));
+        }
+        Err(error)
+            if matches!(
+                error.domain(),
+                CatalogError::Invalid(_)
+                    | CatalogError::Incomplete
+                    | CatalogError::OwnerFenced
+                    | CatalogError::PoolBusy
+            ) =>
+        {
+            return Ok(Some(ResolvedSource::rejection(
+                Some(scope),
+                "original_handoff_unavailable",
+            )));
+        }
+        Err(error) => return Err(error),
+    };
+    if request.pool.is_some_and(|pool| {
+        task.assignment
+            .as_ref()
+            .is_none_or(|assignment| assignment["pool"] != json!(pool))
+    }) {
+        let pool = task
+            .assignment
+            .as_ref()
+            .map(|a| {
+                serde_json::from_value(a["pool"].clone())
+                    .map_err(|_| CatalogError::Corrupt("收回介质的池身份无效"))
+            })
+            .transpose()?;
+        return Ok(Some(ResolvedSource::rejected_with_pool(
+            Some(scope),
+            "pool_scope_mismatch",
+            pool,
+        )));
+    }
+    Ok(Some(ResolvedSource {
+        rejected_pool: None,
+        scope: Some(scope),
+        source: None,
+        inbound: Some(task),
+        drive: None,
+        reason: None,
+    }))
+}
+
+async fn resolve(
+    tr: &Transaction,
+    routes: &BTreeMap<String, ActiveLibraryRoute>,
+    request: &PrepareMoveBatch,
+    principal: Uuid,
+) -> Result<MoveBatchPreview> {
+    let explicit_serial = request
+        .library
+        .as_deref()
+        .filter(|serial| routes.contains_key(*serial));
+    let uuid = request.library.as_deref().and_then(|scope| {
+        Uuid::parse_str(scope)
+            .ok()
+            .filter(|id| !id.is_nil() && id.to_string() == scope)
+    });
+    let logical_filter = uuid.filter(|_| explicit_serial.is_none());
+    if request.library.is_some() && explicit_serial.is_none() && logical_filter.is_none() {
+        return Err(CatalogError::Invalid("带库范围无效"));
+    }
+    let mut candidates = Vec::new();
+    for (serial, &route) in routes {
+        if uuid.is_none() && explicit_serial.is_some_and(|target| target != serial) {
+            continue;
+        }
+        let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
+        if let Some(id) = uuid {
+            let registered = logical_libraries::library_exists_at(tr, ns, serial, id).await?;
+            if registered && (explicit_serial.is_some() || !candidates.is_empty()) {
+                return Err(CatalogError::Invalid("带库标识不唯一"));
+            }
+            if !registered && explicit_serial != Some(serial.as_str()) {
+                continue;
+            }
+        }
+        candidates.push((serial, ns));
+    }
+    let mut result = Vec::new();
+    for barcode in &request.barcodes {
+        let mut matches = Vec::new();
+        let mut unknown = false;
+        for (serial, ns) in &candidates {
+            let mut found =
+                resolve_return(tr, *ns, serial, barcode, principal, request, logical_filter)
+                    .await?;
+            if found.is_none() {
+                found =
+                    drive_return::resolve(tr, *ns, serial, barcode, request, logical_filter, None)
+                        .await?;
+            }
+            if found.is_none() {
+                found =
+                    resolve_move_source(tr, *ns, serial, barcode, request, logical_filter).await?;
+            }
+            if let Some(item) = found {
+                matches.push(item);
+                continue;
+            }
+            if logical_filter.is_some() {
+                continue;
+            }
+            match current_barcode_location_at(tr, *ns, serial, barcode).await? {
+                Some(Some(_)) => matches.push(ResolvedSource::rejection(
+                    Some(MoveBatchScope {
+                        library_serial: (*serial).clone(),
+                        logical_library: None,
+                    }),
+                    "source_unverified",
+                )),
+                Some(None) => {}
+                None => unknown = true,
+            }
+        }
+        if matches.is_empty() {
+            matches.push(ResolvedSource::rejection(
+                explicit_serial
+                    .map(|serial| MoveBatchScope {
+                        library_serial: serial.to_owned(),
+                        logical_library: None,
+                    })
+                    .or_else(|| {
+                        logical_filter
+                            .zip(candidates.first())
+                            .map(|(id, (serial, _))| MoveBatchScope {
+                                library_serial: (*serial).clone(),
+                                logical_library: Some(id),
+                            })
+                    }),
+                "source_unverified",
+            ));
+        }
+        result.push(SourceCandidates {
+            matches,
+            uncertain: unknown && explicit_serial.is_none(),
+        });
+    }
+    Ok(MoveBatchPreview {
+        candidates: result,
+        replay: false,
+    })
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn preview_move_batch(
+        &self,
+        routes: &BTreeMap<String, ActiveLibraryRoute>,
+        principal: Uuid,
+        request: &PrepareMoveBatch,
+    ) -> Result<MoveBatchPreview> {
+        let tr = self.db.create_trx()?;
+        require_management_domain(&tr, request.management_domain).await?;
+        let key = prepare_key(request.management_domain, principal, request.request_id);
+        if let Some(original) = read::<PreparedBatch>(&tr, &key).await? {
+            return Ok(MoveBatchPreview::saved(&original));
+        }
+        resolve(&tr, routes, request, principal).await
+    }
+
+    pub(crate) async fn preview_prepared_move_batch(
+        &self,
+        principal: Uuid,
+        request: &PrepareMoveBatch,
+    ) -> Result<MoveBatchPreview> {
+        let tr = self.db.create_trx()?;
+        let domain = request.management_domain;
+        require_management_domain(&tr, domain).await?;
+        let saved = read::<PreparedBatch>(&tr, &prepare_key(domain, principal, request.request_id))
+            .await?
+            .ok_or(CatalogError::Invalid("缺少 MOVE 原准备回执"))?;
+        Ok(MoveBatchPreview::saved(&saved))
+    }
+
+    pub(crate) async fn prepare_move_batch(
+        &self,
+        routes: &BTreeMap<String, ActiveLibraryRoute>,
+        principal: Uuid,
+        request: &PrepareMoveBatch,
+        preview: &MoveBatchPreview,
+        denied: &BTreeSet<MoveBatchScope>,
+    ) -> Result<Value> {
+        if principal.is_nil() {
+            return Err(CatalogError::Invalid("MOVE 操作者无效"));
+        }
+        let key = prepare_key(request.management_domain, principal, request.request_id);
+        let proposed = PreparedBatch {
+            batch_id: Uuid::new_v4(),
+            principal,
+            request: request.clone(),
+            expires_at: chrono::Utc::now().timestamp() + PROOF_LIFETIME_SECONDS,
+            items: preview
+                .resolutions(denied)
+                .into_iter()
+                .map(|resolution| PreparedItem {
+                    item_id: Uuid::new_v4(),
+                    proof: Uuid::new_v4(),
+                    resolution,
+                })
+                .collect(),
+        };
+        self.db
+            .run(|tr, _| {
+                let key = &key;
+                let proposed = &proposed;
+                async move {
+                    requests::retry_result(
+                        async {
+                            require_management_domain(&tr, request.management_domain).await?;
+                            if let Some(original) = read::<PreparedBatch>(&tr, key).await? {
+                                if original.request != *request || original.principal != principal {
+                                    return Err(CatalogError::IdempotencyMismatch);
+                                }
+                                if !denied.is_empty()
+                                    || original.resolutions() != proposed.resolutions()
+                                {
+                                    return Err(CatalogError::OwnerFenced);
+                                }
+                                return Ok(original.receipt());
+                            }
+                            let fresh = resolve(&tr, routes, request, principal).await?;
+                            if fresh.scopes() != preview.scopes()
+                                || !PreparedBatch::matches_resolution(
+                                    &proposed.resolutions(),
+                                    &fresh.resolutions(denied),
+                                )
+                            {
+                                return Err(CatalogError::OwnerFenced);
+                            }
+                            write(&tr, key, proposed)?;
+                            Ok(proposed.receipt())
+                        }
+                        .await
+                        .map_err(notifications::atomic_error),
+                    )
+                }
+            })
+            .await?
+    }
+}
+
+const MAX_WAITING_ITEMS: usize = 100;
+const QUEUE_LIFETIME_SECONDS: i64 = 900;
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum BatchItemState {
+    Rejected,
+    WaitingResource,
+    Dispatching,
+    OutcomeUnconfirmed,
+    Unlocking,
+    Succeeded,
+    Cancelled,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BatchItemResult {
+    state: BatchItemState,
+    reason: Option<String>,
+    queue_order: Option<u64>,
+    target: Option<u16>,
+}
+
+impl BatchItemResult {
+    fn reject(reason: impl Into<String>) -> Self {
+        Self {
+            state: BatchItemState::Rejected,
+            reason: Some(reason.into()),
+            queue_order: None,
+            target: None,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptedBatch {
+    prepared: PreparedBatch,
+    supplied_proofs: BTreeMap<String, Uuid>,
+    queue_deadline: i64,
+    items: Vec<BatchItemResult>,
+}
+
+#[test]
+fn queued_drive_failure_preserves_rejection_reason() {
+    for reason in [
+        "identity_unverified",
+        "identity_revision_changed",
+        "home_unverified",
+        "home_conflict",
+        "tape_blacklisted",
+    ] {
+        let task = json!({"status":"failed","result":{"effects":"not_started","reason":reason}});
+        let mut row = json!({});
+        project_drive_return(&mut row, &task);
+        assert_eq!(row["state"], "rejected");
+        assert_eq!(row["reason"], reason);
+    }
+}
+
+fn project_drive_return(item: &mut Value, task: &Value) {
+    let execution = &task["execution"];
+    if execution.is_object() {
+        // Whitelist operator-visible checkpoints. No raw sense, claims or mount tokens.
+        let mut visible = json!({"phase":execution["phase"]});
+        for field in ["command", "unissued_move"] {
+            if execution[field].is_string() {
+                visible[field] = execution[field].clone();
+            }
+        }
+        let unload = &execution["unload"];
+        if unload.is_object() {
+            visible["unload"] = json!({"command":unload["command"],"settled":unload["settled"]});
+            for field in ["unissued", "recheck_required"] {
+                if unload[field] == true {
+                    visible["unload"][field] = json!(true);
+                }
+            }
+        }
+        if task["status"] == "succeeded" {
+            visible["command"] = task["result"]["move_command"].clone();
+            visible["unload"] = json!({"command":task["result"]["unload_command"],"settled":true});
+        }
+        item["execution"] = visible;
+    }
+    if execution["unload_rejection"].is_object() {
+        item["reason"] = json!("device_rejected");
+    }
+    item["state"] = json!(match task["status"].as_str() {
+        Some("failed") if execution["unload_rejection"].is_object() => BatchItemState::Rejected,
+        Some("running") if execution["unload_rejection"].is_object() => BatchItemState::Dispatching,
+        Some("succeeded") => BatchItemState::Succeeded,
+        Some("failed") => {
+            item["reason"] = if task["execution"]["cancel_requested"] == true {
+                json!("original_drive_mount_ended")
+            } else if let Some(reason) = task["result"]["reason"].as_str().filter(|reason| {
+                matches!(*reason, "identity_unverified" | "identity_revision_changed")
+                    || moves::home_hold(reason)
+            }) {
+                json!(reason)
+            } else {
+                json!("drive_return_refused")
+            };
+            BatchItemState::Rejected
+        }
+        Some("cancelled") => BatchItemState::Cancelled,
+        Some("running")
+            if task["execution"]["phase"] == "moving"
+                || (task["execution"]["phase"] == "unloading"
+                    && task["execution"]["unload"]["settled"] != true
+                    && task["execution"]["unload"]["unissued"] != true) =>
+            BatchItemState::OutcomeUnconfirmed,
+        Some("running") if task["execution"]["preflight_rejection"].is_string() => {
+            item["reason"] = json!("preflight_stopping");
+            BatchItemState::Dispatching
+        }
+        Some("running") if task["execution"]["cancel_requested"] == true => {
+            item["reason"] = json!("cancel_requested");
+            BatchItemState::Dispatching
+        }
+        Some("running") if task["execution"]["unload"]["recheck_required"] == true => {
+            item["reason"] = json!("identity_unverified");
+            BatchItemState::Dispatching
+        }
+        Some("running")
+            if (task["execution"]["phase"] == "prepared"
+                || task["execution"]["unload"]["unissued"] == true)
+                && task["execution"]["error"]
+                    .as_str()
+                    .is_some_and(|reason| moves::home_hold(reason)
+                        || matches!(
+                            reason,
+                            "source_unavailable"
+                                | "storage_unavailable"
+                                | "authorization_unavailable"
+                        )) =>
+        {
+            item["reason"] = task["execution"]["error"].clone();
+            BatchItemState::Dispatching
+        }
+        Some("running")
+            if matches!(
+                task["execution"]["error"].as_str(),
+                Some("authorization_revoked" | "move_not_issued")
+            ) || (task["execution"]["unload"]["unissued"] == true
+                && matches!(
+                    task["execution"]["error"].as_str(),
+                    Some("unload_not_issued" | "authorization_interrupted")
+                ))
+                || ((task["execution"]["unload"]["settled"] == true
+                    || task["execution"]["unload"]["unissued"] == true)
+                    && task["execution"]["error"] == "identity_unverified") =>
+        {
+            item["reason"] = task["execution"]["error"].clone();
+            BatchItemState::Dispatching
+        }
+        // A generic inventory diagnostic cannot turn a proven non-command
+        // into an unknown device outcome. Prefer the specific reasons above.
+        Some("running")
+            if task["execution"]["unissued_move"].is_string()
+                || (task["execution"]["phase"] == "unloading"
+                    && task["execution"]["unload"]["settled"] == true
+                    && task["execution"]["error"].is_string()) =>
+        {
+            item["reason"] = json!("move_not_issued");
+            BatchItemState::Dispatching
+        }
+        Some("running") if task["execution"]["error"].is_string() =>
+            BatchItemState::OutcomeUnconfirmed,
+        _ => BatchItemState::Dispatching,
+    });
+}
+
+#[test]
+fn drive_receipt_keeps_unissued_move_distinct_from_unknown_submission() {
+    let dispatched = json!({"status":"running","execution":{"phase":"unloading",
+        "unload":{"settled":false,"command":Uuid::new_v4(),"claim":"private"},"error":null}});
+    let mut pending = json!({});
+    project_drive_return(&mut pending, &dispatched);
+    assert_eq!(
+        pending,
+        json!({"state":"outcome_unconfirmed","execution":{"phase":"unloading","unload":{"settled":false,"command":dispatched["execution"]["unload"]["command"]}}})
+    );
+    let interrupted = json!({"status":"running","execution":{"phase":"unloading",
+        "unload":{"unissued":true},"error":"authorization_interrupted"}});
+    let mut refusal = json!({});
+    project_drive_return(&mut refusal, &interrupted);
+    assert_eq!(refusal["execution"]["unload"]["unissued"], json!(true));
+    assert_eq!(refusal["state"], "dispatching");
+    assert_eq!(refusal["reason"], "authorization_interrupted");
+    let mut task = json!({"status":"running","execution":{
+        "phase":"unloading","unissued_move":Uuid::new_v4(),
+        "unload":{"settled":true},"error":"模拟盘点失败"
+    }});
+    let mut held = json!({});
+    project_drive_return(&mut held, &task);
+    assert_eq!(
+        held["execution"]["unissued_move"],
+        task["execution"]["unissued_move"]
+    );
+    assert_eq!(held["state"], "dispatching");
+    assert_eq!(held["reason"], "move_not_issued");
+    assert_eq!(held["execution"]["unload"]["settled"], true);
+    task["execution"]["phase"] = json!("moving");
+    task["execution"]["command"] = json!(Uuid::new_v4());
+    task["execution"]
+        .as_object_mut()
+        .unwrap()
+        .remove("unissued_move");
+    let mut unknown = json!({});
+    project_drive_return(&mut unknown, &task);
+    assert_eq!(unknown["state"], "outcome_unconfirmed");
+    assert_eq!(unknown["execution"]["phase"], "moving");
+    assert_eq!(
+        unknown["execution"]["command"],
+        task["execution"]["command"]
+    );
+    assert_eq!(unknown["execution"]["unload"]["settled"], true);
+}
+
+impl AcceptedBatch {
+    fn wait_reason(
+        &mut self,
+        tr: &Transaction,
+        key: &[u8],
+        pos: usize,
+        reason: &str,
+    ) -> Result<()> {
+        if self.items[pos].reason.as_deref() != Some(reason) {
+            self.items[pos].reason = Some(reason.into());
+            write(tr, key, self)?;
+        }
+        Ok(())
+    }
+
+    async fn receipt(&self, tr: &Transaction, selected: Option<Uuid>) -> Result<Value> {
+        let prepared = &self.prepared;
+        let batch = batch_name(prepared.batch_id);
+        let status_url = format!("/admin/move-batches/{batch}");
+        let mut items = Vec::new();
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut timeouts = BTreeMap::new();
+        let mut stations = BTreeMap::new();
+        for ((barcode, original), result) in prepared
+            .request
+            .barcodes
+            .iter()
+            .zip(&prepared.items)
+            .zip(&self.items)
+        {
+            if selected.is_some_and(|id| id != original.item_id) {
+                continue;
+            }
+            let mut item =
+                json!({"item_id":original.item_id,"barcode":barcode,"state":result.state});
+            original.resolution.add_pool_to(&mut item);
+            if original.resolution.source.is_some()
+                || original.resolution.inbound.is_some()
+                || original.resolution.drive.is_some()
+            {
+                item["queue_deadline"] = json!(self.queue_deadline);
+            }
+            if result.state == BatchItemState::WaitingResource
+                && let Some(path) = &original.resolution.drive
+                && let Some(scope) = &original.resolution.scope
+            {
+                if let Some(reason) = path
+                    .waiting_reason(tr, &scope.library_serial, original.item_id)
+                    .await?
+                {
+                    item["reason"] = json!(reason);
+                }
+            } else if let Some(reason) = &result.reason {
+                item["reason"] = json!(reason);
+            }
+            if let Some(source) = &original.resolution.source {
+                item["scope"] = json!(original.resolution.scope);
+                item["source"] = json!(source.placement.address);
+                if result.state == BatchItemState::OutcomeUnconfirmed {
+                    let scope = original
+                        .resolution
+                        .scope
+                        .as_ref()
+                        .ok_or(CatalogError::Incomplete)?;
+                    let gate = dispatch::dispatch_at(tr, source.namespace, &scope.library_serial)
+                        .await?
+                        .filter(|g| {
+                            g.matches_item(prepared, original.item_id)
+                                && g.scope == *scope
+                                && g.binding.plan.barcode == *barcode
+                                && g.returning == source.returning.map(|v| v.0)
+                        })
+                        .ok_or(CatalogError::Corrupt("共享搬带核对命令与原批次项不符"))?;
+                    gate.show_pending_command(&mut item);
+                }
+                if let Some((id, _)) = source.returning {
+                    item["handoff_generation"] = json!(id);
+                }
+            }
+            if let Some(task) = &original.resolution.inbound {
+                item["scope"] = json!(original.resolution.scope);
+                item["source"] = json!(task.plan.source.address);
+                item["handoff_generation"] = json!(task.request.handoff_generation);
+                if matches!(
+                    result.state,
+                    BatchItemState::Dispatching
+                        | BatchItemState::OutcomeUnconfirmed
+                        | BatchItemState::Unlocking
+                ) {
+                    item["operation"] = json!(original.item_id);
+                    item["execution"] = task
+                        .batch_execution(tr, prepared.batch_id, original.item_id)
+                        .await?
+                        .ok_or(CatalogError::Corrupt("批次收回缺少原执行记录"))?;
+                }
+            }
+            if let Some(path) = &original.resolution.drive {
+                let scope = original
+                    .resolution
+                    .scope
+                    .as_ref()
+                    .ok_or(CatalogError::Corrupt("驱动器归槽缺少原授权范围"))?;
+                item["scope"] = json!(scope);
+                item["source"] = json!(path.plan.source.address);
+                if result.state == BatchItemState::Dispatching
+                    && let Some((task, binding)) =
+                        drive_return::receipt(tr, &scope.library_serial, path, original.item_id)
+                            .await?
+                {
+                    if task["status"] == "queued"
+                        && let Some(reason) = binding
+                            .wait_reason(
+                                tr,
+                                &scope.library_serial,
+                                original.item_id,
+                                now,
+                                &mut timeouts,
+                            )
+                            .await?
+                    {
+                        item["reason"] = json!(reason);
+                        item["state"] = json!(BatchItemState::WaitingResource);
+                    } else {
+                        project_drive_return(&mut item, &task);
+                    }
+                }
+            }
+            if let Some(target) = result.target {
+                item["target"] = json!(target);
+            }
+            if result.state == BatchItemState::Succeeded
+                && prepared.request.location == "ieslot"
+                && original
+                    .resolution
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| s.returning.is_none())
+            {
+                let scope = original
+                    .resolution
+                    .scope
+                    .as_ref()
+                    .ok_or(CatalogError::Corrupt("成功的共享出库缺少原物理库"))?;
+                let saved = read_export(tr, &scope.library_serial, original.item_id)
+                    .await?
+                    .ok_or(CatalogError::Corrupt("成功的共享出库缺少原交接记录"))?;
+                item["handoff_generation"] = json!(saved.binding.operation);
+                item["handoff"] = json!(match saved.phase {
+                    SharedExportPhase::AwaitingPickup { .. }
+                        if original
+                            .resolution
+                            .source
+                            .as_ref()
+                            .is_some_and(|s| s.placement.robot_map.is_some()) =>
+                        "at_ie",
+                    SharedExportPhase::AwaitingPickup { .. } => "awaiting_pickup",
+                    SharedExportPhase::PickedUp { .. } => "picked_up",
+                    SharedExportPhase::Returning { .. } => "outcome_unconfirmed",
+                    SharedExportPhase::Returned { .. } => "returned",
+                    SharedExportPhase::NeedsReconciliation { .. } => "needs_reconciliation",
+                    _ => return Err(CatalogError::Corrupt("成功的共享出库与原交接阶段不符")),
+                });
+                if matches!(
+                    saved.phase,
+                    SharedExportPhase::AwaitingPickup { .. } | SharedExportPhase::Returned { .. }
+                ) {
+                    let ns = saved.binding.namespace;
+                    let serial = &scope.library_serial;
+                    let address = saved.binding.plan.destination.address;
+                    let activity = match stations.entry((ns, serial)) {
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            e.insert(StationActivity::load(tr, ns, serial).await?)
+                        }
+                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    };
+                    let inbound = &activity.inbound;
+                    if matches!(saved.phase, SharedExportPhase::AwaitingPickup { .. })
+                        || inbound.as_ref().is_some_and(|task| {
+                            task.deposit == saved.binding.operation
+                                && task.plan.source.address == address
+                        })
+                    {
+                        let mut row = json!({"handoff_generation":saved.binding.operation,"state":item["handoff"]});
+                        project_station_activity(
+                            tr,
+                            ns,
+                            serial,
+                            address,
+                            activity,
+                            door::quarantine_case_at(tr, serial, address).await?,
+                            &mut row,
+                        )
+                        .await?;
+                        item["handoff"] = row["state"].take();
+                    }
+                }
+            }
+            items.push(item);
+        }
+        if selected.is_some() {
+            return items
+                .pop()
+                .ok_or(CatalogError::Invalid("MOVE 批次项不存在"));
+        }
+        if items.iter().any(|item| {
+            !matches!(
+                item["state"].as_str(),
+                Some(
+                    "waiting_resource"
+                        | "dispatching"
+                        | "outcome_unconfirmed"
+                        | "unlocking"
+                        | "succeeded"
+                        | "cancelled"
+                        | "rejected"
+                )
+            )
+        }) {
+            return Err(CatalogError::Corrupt("MOVE 批次项状态无效"));
+        }
+        let status = crate::client::fdb::MoveBatchRequest::aggregate_status(&items);
+        Ok(
+            json!({"batch_id":batch,"request_id":prepared.request.request_id,
+            "status_url":status_url,"status":status,"items":items}),
+        )
+    }
+}
+
+fn accepted_key(domain: Uuid, principal: Uuid, batch: Uuid) -> Vec<u8> {
+    [
+        PREFIX,
+        b"shared-ie/batch/1/",
+        domain.as_bytes(),
+        principal.as_bytes(),
+        batch.as_bytes(),
+    ]
+    .concat()
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct QueuedItem {
+    domain: Uuid,
+    principal: Uuid,
+    batch: Uuid,
+    item: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handoff: Option<(u16, Uuid)>,
+}
+
+pub(super) async fn queued_returns(
+    tr: &Transaction,
+    serial: &str,
+) -> Result<BTreeMap<(u16, Uuid), Uuid>> {
+    let mut returns = BTreeMap::new();
+    let prefix = physical_key(serial, b'q', &[]);
+    for (_, raw) in read_page(tr, &prefix, None, MAX_WAITING_ITEMS, false)
+        .await?
+        .items
+    {
+        let queued: QueuedItem =
+            serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("MOVE 等待索引无效"))?;
+        if let Some(key) = queued.handoff {
+            returns.entry(key).or_insert(queued.item);
+        }
+    }
+    Ok(returns)
+}
+
+fn queue_key(serial: &str, order: u64) -> Vec<u8> {
+    physical_key(serial, b'q', &order.to_be_bytes())
+}
+
+async fn queued_return_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    claim: DeviceClaim,
+    order: u64,
+    operation: Uuid,
+) -> Result<Option<(Vec<u8>, QueuedItem)>> {
+    let key = queue_key(serial, order);
+    let Some(idx) = read::<QueuedItem>(tr, &key).await? else {
+        return Ok(None);
+    };
+    if idx.item != operation {
+        return Err(CatalogError::OwnerFenced);
+    }
+    require_management_domain(tr, idx.domain).await?;
+    rescan::require_changer_inflight_at(tr, ns, serial, claim).await?;
+    if drive_return::queued_child_at(tr, ns, serial)
+        .await?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    Ok(Some((key, idx)))
+}
+
+// The station remembers a released operation across slots. Keep the
+// batch ID reserved even if cancellation precedes the first MOVE record.
+pub(super) fn batch_operation_key(serial: &str, operation: Uuid) -> Vec<u8> {
+    physical_key(serial, 0x1b, operation.as_bytes())
+}
+
+async fn queue_item(
+    tr: &Transaction,
+    serial: &str,
+    item: &QueuedItem,
+    target: Option<u16>,
+) -> Result<BatchItemResult> {
+    let prefix = physical_key(serial, b'q', &[]);
+    let current = read_page(tr, &prefix, None, MAX_WAITING_ITEMS, false).await?;
+    if current.items.len() >= MAX_WAITING_ITEMS {
+        return Ok(BatchItemResult::reject("waiting_queue_full"));
+    }
+    let operation = batch_operation_key(serial, item.item);
+    if tr.get(&operation, false).await?.is_some()
+        || intake::operation_exists(tr, serial, item.item).await?
+        || read_export(tr, serial, item.item).await?.is_some()
+    {
+        return Ok(BatchItemResult::reject("operation_id_conflict"));
+    }
+    tr.set(&operation, item.batch.as_bytes());
+    let sequence = physical_key(serial, b'n', &[]);
+    let previous = match tr.get(&sequence, false).await? {
+        None => 0,
+        Some(raw) if raw.len() == 8 => read_u64(&raw),
+        Some(_) => return Err(CatalogError::Corrupt("共享出库等槽顺序无效")),
+    };
+    let order = previous
+        .checked_add(1)
+        .ok_or(CatalogError::Corrupt("共享出库等槽顺序超限"))?;
+    tr.set(&sequence, &order.to_be_bytes());
+    write(tr, &queue_key(serial, order), item)?;
+    Ok(BatchItemResult {
+        state: BatchItemState::WaitingResource,
+        reason: None,
+        queue_order: Some(order),
+        target,
+    })
+}
+
+async fn already_there(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    address: u16,
+    reason: &str,
+) -> Result<BatchItemResult> {
+    handoff::drive::require_admitting(tr, ns, serial).await?;
+    if tr
+        .get(&native_device::library_gate(ns, serial), false)
+        .await?
+        .is_some()
+        || moves::pending_at(tr, ns, serial).await?.is_some()
+        || exclusion::current_at(tr, ns, serial).await?.is_some()
+    {
+        return Ok(BatchItemResult::reject("source_busy"));
+    }
+    Ok(BatchItemResult {
+        state: BatchItemState::Succeeded,
+        reason: Some(reason.to_owned()),
+        queue_order: None,
+        target: Some(address),
+    })
+}
+
+async fn accept_item(
+    tr: &Transaction,
+    routes: &BTreeMap<String, ActiveLibraryRoute>,
+    prepared: &PreparedBatch,
+    index: usize,
+    proofs: &BTreeMap<String, Uuid>,
+    now: i64,
+) -> Result<BatchItemResult> {
+    let original = &prepared.items[index];
+    let barcode = &prepared.request.barcodes[index];
+    match proofs.get(barcode) {
+        None => return Ok(BatchItemResult::reject("source_proof_missing")),
+        Some(&proof) if proof != original.proof => {
+            return Ok(BatchItemResult::reject("source_proof_mismatch"));
+        }
+        _ => {}
+    }
+    if let Some(task) = &original.resolution.inbound {
+        if prepared.expires_at <= now {
+            return Ok(BatchItemResult::reject("source_proof_expired"));
+        }
+        let serial = &task.scope.library_serial;
+        let route = routes
+            .get(serial)
+            .copied()
+            .ok_or(CatalogError::Incomplete)?;
+        let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
+        if library_observations::waiting_for_source_sample(
+            tr,
+            ns,
+            serial,
+            &task.plan.barcode,
+            task.plan.source.address,
+            Some(task.placement),
+            task.media_identity,
+        )
+        .await?
+        {
+            return Ok(BatchItemResult::reject("original_handoff_unavailable"));
+        }
+        let reason = match inbound_change_reason(tr, ns, task).await {
+            Err(error) if matches!(error.domain(), CatalogError::LogicalInventoryBlocked(_)) => {
+                Some("logical_inventory_blocked")
+            }
+            result => result?,
+        };
+        if let Some(reason) = reason {
+            return Ok(BatchItemResult::reject(reason));
+        }
+        if prepared.request.location == "ieslot" {
+            return already_there(tr, ns, serial, task.plan.source.address, "already_at_ie").await;
+        }
+        let queued = QueuedItem {
+            handoff: Some((task.plan.source.address, task.deposit)),
+            domain: prepared.request.management_domain,
+            principal: prepared.principal,
+            batch: prepared.batch_id,
+            item: original.item_id,
+        };
+        return queue_item(
+            tr,
+            serial,
+            &queued,
+            (!task.select_on_dispatch).then_some(task.plan.destination.address),
+        )
+        .await;
+    }
+    if let Some(path) = &original.resolution.drive {
+        if prepared.expires_at <= now {
+            return Ok(BatchItemResult::reject("source_proof_expired"));
+        }
+        let scope = original
+            .resolution
+            .scope
+            .as_ref()
+            .ok_or(CatalogError::Corrupt("驱动器归槽缺少原授权范围"))?;
+        let serial = &scope.library_serial;
+        let route = routes
+            .get(serial)
+            .copied()
+            .ok_or(CatalogError::Incomplete)?;
+        let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
+        match drive_return::check_binding(tr, ns, serial, &prepared.request, path).await? {
+            drive_return::BindingCheck::Current => {}
+            drive_return::BindingCheck::Missing => {
+                return Ok(BatchItemResult::reject("source_unverified"));
+            }
+            drive_return::BindingCheck::Rejected(reason) => {
+                return Ok(BatchItemResult::reject(reason));
+            }
+        }
+        let queued = QueuedItem {
+            handoff: None,
+            domain: prepared.request.management_domain,
+            principal: prepared.principal,
+            batch: prepared.batch_id,
+            item: original.item_id,
+        };
+        let result = queue_item(tr, serial, &queued, Some(path.plan.destination.address)).await?;
+        if result.state == BatchItemState::WaitingResource {
+            path.bind_mount(tr, serial).await?;
+        }
+        return Ok(result);
+    }
+    let Some(source) = &original.resolution.source else {
+        return Ok(BatchItemResult::reject(
+            original
+                .resolution
+                .reason
+                .as_deref()
+                .ok_or(CatalogError::Corrupt("MOVE 拒绝记录缺少原因"))?,
+        ));
+    };
+    if prepared.expires_at <= now {
+        return Ok(BatchItemResult::reject("source_proof_expired"));
+    }
+    let scope = original
+        .resolution
+        .scope
+        .as_ref()
+        .ok_or(CatalogError::Corrupt("MOVE 源缺少授权范围"))?;
+    let serial = &scope.library_serial;
+    let Some(&route) = routes.get(serial) else {
+        return Err(CatalogError::Incomplete);
+    };
+    let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
+    let fresh = resolve_move_source(
+        tr,
+        ns,
+        serial,
+        barcode,
+        &prepared.request,
+        scope.logical_library,
+    )
+    .await?;
+    if fresh.as_ref().and_then(|item| item.reason.as_deref()) == Some("home_unverified") {
+        return Ok(BatchItemResult::reject("home_unverified"));
+    }
+    if let Some(reason) = source_change_reason(fresh.as_ref(), source) {
+        return Ok(BatchItemResult::reject(reason.code()));
+    }
+    if source.returning.is_some() && prepared.request.location == "ieslot" {
+        return already_there(tr, ns, serial, source.placement.address, "already_at_ie").await;
+    }
+    if source.returning.is_none() && prepared.request.location == "homeslot" {
+        return already_there(tr, ns, serial, source.placement.address, "already_home").await;
+    }
+    let queued = QueuedItem {
+        handoff: source
+            .returning
+            .map(|(id, _)| (source.placement.address, id)),
+        domain: prepared.request.management_domain,
+        principal: prepared.principal,
+        batch: prepared.batch_id,
+        item: original.item_id,
+    };
+    queue_item(tr, serial, &queued, None).await
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn submit_move_batch(
+        &self,
+        routes: &BTreeMap<String, ActiveLibraryRoute>,
+        principal: Uuid,
+        request: &PrepareMoveBatch,
+        preview: &MoveBatchPreview,
+        proofs: &BTreeMap<String, Uuid>,
+    ) -> Result<(Value, bool)> {
+        if proofs
+            .keys()
+            .any(|barcode| !request.barcodes.contains(barcode))
+        {
+            return Err(CatalogError::Invalid("MOVE 源凭证包含原请求范围外的条码"));
+        }
+        let domain = request.management_domain;
+        let key = prepare_key(domain, principal, request.request_id);
+        self.db
+            .run(|tr, _| {
+                let key = &key;
+                async move {
+                    requests::retry_result(
+                        async {
+                            require_management_domain(&tr, domain).await?;
+                            let prepared = read::<PreparedBatch>(&tr, key)
+                                .await?
+                                .ok_or(CatalogError::Invalid("缺少 MOVE 原准备回执"))?;
+                            if prepared.request != *request || prepared.principal != principal {
+                                return Err(CatalogError::IdempotencyMismatch);
+                            }
+                            if prepared.resolutions() != preview.resolutions(&BTreeSet::new()) {
+                                return Err(CatalogError::OwnerFenced);
+                            }
+                            let index = accepted_key(domain, principal, prepared.batch_id);
+                            if let Some(batch) = read::<AcceptedBatch>(&tr, &index).await? {
+                                if batch.supplied_proofs != *proofs {
+                                    return Err(CatalogError::IdempotencyMismatch);
+                                }
+                                return Ok((batch.receipt(&tr, None).await?, true));
+                            }
+                            let now = chrono::Utc::now().timestamp();
+                            let mut items = Vec::with_capacity(prepared.items.len());
+                            for index in 0..prepared.items.len() {
+                                items.push(
+                                    accept_item(&tr, routes, &prepared, index, proofs, now).await?,
+                                );
+                            }
+                            let batch = AcceptedBatch {
+                                prepared,
+                                supplied_proofs: proofs.clone(),
+                                queue_deadline: now + QUEUE_LIFETIME_SECONDS,
+                                items,
+                            };
+                            write(&tr, &index, &batch)?;
+                            Ok((batch.receipt(&tr, None).await?, false))
+                        }
+                        .await
+                        .map_err(notifications::atomic_error),
+                    )
+                }
+            })
+            .await?
+    }
+
+    pub(crate) async fn move_batch_scopes(
+        &self,
+        domain: Uuid,
+        principal: Uuid,
+        batch: Uuid,
+        item: Option<Uuid>,
+    ) -> Result<Option<BTreeSet<MoveBatchScope>>> {
+        let tr = self.db.create_trx()?;
+        require_management_domain(&tr, domain).await?;
+        let Some(saved) =
+            read::<AcceptedBatch>(&tr, &accepted_key(domain, principal, batch)).await?
+        else {
+            return Ok(None);
+        };
+        if item.is_some_and(|id| {
+            !saved
+                .prepared
+                .items
+                .iter()
+                .any(|record| record.item_id == id)
+        }) {
+            return Ok(None);
+        }
+        Ok(Some(
+            saved
+                .prepared
+                .items
+                .iter()
+                .filter(|record| item.is_none_or(|id| record.item_id == id))
+                .filter_map(|record| record.resolution.scope.clone())
+                .collect(),
+        ))
+    }
+
+    pub(crate) async fn get_move_batch(
+        &self,
+        domain: Uuid,
+        principal: Uuid,
+        batch: Uuid,
+        item: Option<Uuid>,
+    ) -> Result<Option<Value>> {
+        let tr = self.db.create_trx()?;
+        require_management_domain(&tr, domain).await?;
+        let Some(saved) =
+            read::<AcceptedBatch>(&tr, &accepted_key(domain, principal, batch)).await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(saved.receipt(&tr, item).await?))
+    }
+
+    pub(crate) async fn cancel_move_batch(
+        &self,
+        domain: Uuid,
+        principal: Uuid,
+        batch: Uuid,
+        item: Option<Uuid>,
+    ) -> Result<Option<Value>> {
+        let key = accepted_key(domain, principal, batch);
+        self.db
+            .run(|tr, _| {
+                let key = &key;
+                async move {
+                    requests::retry_result(
+                        async {
+                            require_management_domain(&tr, domain).await?;
+                            let Some(mut saved) = read::<AcceptedBatch>(&tr, key).await? else {
+                                return Ok(None);
+                            };
+                            let expired = chrono::Utc::now().timestamp() >= saved.queue_deadline;
+                            for (original, result) in
+                                saved.prepared.items.iter().zip(&mut saved.items)
+                            {
+                                if item.is_some_and(|id| id != original.item_id) {
+                                    continue;
+                                }
+                                if result.state == BatchItemState::Dispatching {
+                                    // The original lock owner must finish cleanup. A late
+                                    // cancellation cannot supersede the deadline or an earlier cancel.
+                                    if expired && original.resolution.drive.is_none() {
+                                        continue;
+                                    }
+                                    if let Some(source) = &original.resolution.source {
+                                        let serial = &original
+                                            .resolution
+                                            .scope
+                                            .as_ref()
+                                            .ok_or(CatalogError::Incomplete)?
+                                            .library_serial;
+                                        dispatch::cancel_locking(
+                                            &tr,
+                                            source.namespace,
+                                            serial,
+                                            original.item_id,
+                                            batch,
+                                        )
+                                        .await?;
+                                        result.reason = Some("cancel_requested".into());
+                                    } else if let Some(task) = &original.resolution.inbound {
+                                        intake::cancel_locking(&tr, task, original.item_id, batch)
+                                            .await?;
+                                        result.reason = Some("cancel_requested".into());
+                                    } else if let (Some(path), Some(scope)) =
+                                        (&original.resolution.drive, &original.resolution.scope)
+                                        && drive_return::cancel(
+                                            &tr,
+                                            &scope.library_serial,
+                                            path,
+                                            original.item_id,
+                                        )
+                                        .await?
+                                    {
+                                        result.state = BatchItemState::Cancelled;
+                                    }
+                                    continue;
+                                }
+                                if result.state != BatchItemState::WaitingResource {
+                                    continue;
+                                }
+                                let scope = original
+                                    .resolution
+                                    .scope
+                                    .as_ref()
+                                    .ok_or(CatalogError::Corrupt("排队项缺少原授权范围"))?;
+                                let order = result
+                                    .queue_order
+                                    .ok_or(CatalogError::Corrupt("排队项缺少原排队顺序"))?;
+                                let queue = queue_key(&scope.library_serial, order);
+                                let entry = read::<QueuedItem>(&tr, &queue)
+                                    .await?
+                                    .ok_or(CatalogError::Corrupt("排队项缺少原排队索引"))?;
+                                if entry.domain != domain
+                                    || entry.principal != principal
+                                    || entry.batch != batch
+                                    || entry.item != original.item_id
+                                {
+                                    return Err(CatalogError::Corrupt("MOVE 排队索引与原任务不符"));
+                                }
+                                tr.clear(&queue);
+                                if expired {
+                                    *result = BatchItemResult::reject("queue_deadline_exceeded");
+                                    continue;
+                                }
+                                result.state = BatchItemState::Cancelled;
+                                result.reason = None;
+                                result.queue_order = None;
+                            }
+                            let receipt = saved.receipt(&tr, item).await?;
+                            write(&tr, key, &saved)?;
+                            Ok(Some(receipt))
+                        }
+                        .await
+                        .map_err(notifications::atomic_error),
+                    )
+                }
+            })
+            .await?
+    }
+}
+
+async fn inbound_change_reason(
+    tr: &Transaction,
+    ns: Uuid,
+    task: &intake::IntakeTask,
+) -> Result<Option<&'static str>> {
+    if intake::waiting::snapshot(tr, ns, &task.scope.library_serial, task.plan.source.address)
+        .await?
+        .is_some()
+    {
+        return Ok(Some("original_handoff_ended"));
+    }
+    match intake::plan(
+        tr,
+        ns,
+        &task.scope.library_serial,
+        task.domain,
+        task.principal,
+        &task.plan.barcode,
+        intake::SourceRequest::Batch(&task.request),
+    )
+    .await
+    {
+        Ok(fresh) => Ok((!task.same_bound_path(&fresh)).then_some("original_handoff_ended")),
+        Err(error)
+            if matches!(
+                error.domain(),
+                CatalogError::IntakeLibraryMismatch | CatalogError::HomeConflict
+            ) =>
+        {
+            Ok(Some("home_conflict"))
+        }
+        Err(error) if matches!(error.domain(), CatalogError::Invalid(_)) => {
+            Ok(Some("original_handoff_ended"))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) async fn inbound_expired(tr: &Transaction, task: &intake::IntakeTask) -> Result<bool> {
+    let Some(batch) = task.batch else {
+        return Ok(false);
+    };
+    let saved = read::<AcceptedBatch>(tr, &accepted_key(task.domain, task.principal, batch))
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    Ok(chrono::Utc::now().timestamp() >= saved.queue_deadline)
+}
+
+pub(super) async fn project_inbound_phase(
+    tr: &Transaction,
+    task: &intake::IntakeTask,
+) -> Result<()> {
+    let Some(batch) = task.batch else {
+        return Ok(());
+    };
+    let key = accepted_key(task.domain, task.principal, batch);
+    let mut saved = read::<AcceptedBatch>(tr, &key)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let pos = saved
+        .prepared
+        .items
+        .iter()
+        .position(|item| item.item_id == task.request.request_id)
+        .ok_or(CatalogError::Corrupt("共享归槽任务缺少原批次项"))?;
+    let result = &mut saved.items[pos];
+    if let Some(reason) = task.reason_code() {
+        result.reason = Some(reason.into());
+    }
+    result.state = match task.phase {
+        intake::IntakePhase::Locking => BatchItemState::Dispatching,
+        intake::IntakePhase::DeviceRejected { .. }
+        | intake::IntakePhase::Moving { .. }
+        | intake::IntakePhase::NotIssued { .. } => BatchItemState::OutcomeUnconfirmed,
+        intake::IntakePhase::Unlocking { .. } => BatchItemState::Unlocking,
+        intake::IntakePhase::Succeeded => BatchItemState::Succeeded,
+        intake::IntakePhase::Refused if task.cancel_requested => {
+            result.reason = None;
+            BatchItemState::Cancelled
+        }
+        intake::IntakePhase::Refused => {
+            result
+                .reason
+                .get_or_insert_with(|| "original_handoff_ended_or_refused".into());
+            BatchItemState::Rejected
+        }
+    };
+    write(tr, &key, &saved)
+}
+
+enum WaiterCheck {
+    Inventory,
+    MountEnded,
+}
+
+// Live and published source conflicts settle the same original queued
+// child, both indexes and the parent. A running child has no queue index.
+async fn reconcile_waiter(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    queue: Vec<u8>,
+    idx: &QueuedItem,
+    now: i64,
+    check: WaiterCheck,
+) -> Result<()> {
+    let (key, mut batch, pos) = dispatch::indexed(tr, idx).await?;
+    let item = &mut batch.items[pos];
+    // A second return may have finished this mount while
+    // the first child was backing off. The physical index
+    // exists only until the child acquires the gate.
+    let reason = if now >= batch.queue_deadline {
+        "queue_deadline_exceeded"
+    } else if item.state == BatchItemState::Dispatching
+        && let Some(path) = &batch.prepared.items[pos].resolution.drive
+        && path.namespace == ns
+        && (matches!(check, WaiterCheck::MountEnded)
+            || path.source_evidence(tr, serial).await?
+                == library_observations::SourceEvidence::Changed)
+    {
+        "original_drive_mount_ended"
+    } else {
+        return Ok(());
+    };
+    if item
+        .queue_order
+        .is_none_or(|n| queue_key(serial, n) != queue)
+        || batch.prepared.items[pos]
+            .resolution
+            .scope
+            .as_ref()
+            .is_none_or(|s| s.library_serial != serial)
+    {
+        return Err(CatalogError::Corrupt("等待队列与原任务不符"));
+    }
+    require_management_domain(tr, idx.domain).await?;
+    if item.state == BatchItemState::Dispatching {
+        let path = batch.prepared.items[pos]
+            .resolution
+            .drive
+            .as_ref()
+            .ok_or(CatalogError::Corrupt("排队归槽缺少原驱动器路径"))?;
+        if !drive_return::cancel(tr, serial, path, idx.item).await? {
+            return Err(CatalogError::Corrupt("排队归槽子任务不在等待队列"));
+        }
+    } else if item.state != BatchItemState::WaitingResource {
+        return Err(CatalogError::Corrupt("等待队列与原任务状态不符"));
+    }
+    *item = BatchItemResult::reject(reason);
+    write(tr, &key, &batch)?;
+    tr.clear(&queue);
+    Ok(())
+}
+
+impl ManagedCatalog {
+    // No admission or gate transfer here. A stuck device command must not
+    // extend a waiting claim or cause a queued return to start.
+    pub(crate) async fn expire_ie_waiters(
+        &self,
+        route: ActiveLibraryRoute,
+        serial: &str,
+        claim: DeviceClaim,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        let prefix = physical_key(serial, b'q', &[]);
+                        let mut waiting = intake::waiting::ordered(&tr, ns, serial).await?;
+                        let page = read_page(&tr, &prefix, None, MAX_WAITING_ITEMS, false).await?;
+                        if waiting.is_empty() && page.items.is_empty() {
+                            return Ok(());
+                        }
+                        if let Err(error) = handoff::drive::require_admitting(&tr, ns, serial).await
+                        {
+                            return if matches!(error.domain(), CatalogError::OwnerFenced) {
+                                Ok(())
+                            } else {
+                                Err(error)
+                            };
+                        }
+                        rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
+                        for wait in waiting.iter_mut().filter(|w| now >= w.deadline) {
+                            require_management_domain(&tr, wait.domain).await?;
+                            intake::waiting::finish(
+                                &tr,
+                                wait,
+                                intake::waiting::ClaimPhase::Expired,
+                            )
+                            .await?;
+                        }
+                        for (queue, raw) in page.items {
+                            let idx: QueuedItem = serde_json::from_slice(&raw)
+                                .map_err(|_| CatalogError::Corrupt("归槽队列索引无效"))?;
+                            reconcile_waiter(
+                                &tr,
+                                ns,
+                                serial,
+                                queue,
+                                &idx,
+                                now,
+                                WaiterCheck::Inventory,
+                            )
+                            .await?;
+                        }
+                        Ok(())
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn try_arm_queued_return(
+        &self,
+        route: ActiveLibraryRoute,
+        serial: &str,
+        claim: DeviceClaim,
+        order: u64,
+        operation: Uuid,
+    ) -> Result<Option<intake::IntakeTask>> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        let gate = native_device::library_gate(ns, serial);
+                        let Some((queue, idx)) =
+                            queued_return_at(&tr, ns, serial, claim, order, operation).await?
+                        else {
+                            return Ok(None);
+                        };
+                        if tr.get(&gate, false).await?.is_some()
+                            || layout_at(&tr, serial).await?.is_none()
+                        {
+                            return Ok(None);
+                        }
+                        if let Err(error) = handoff::drive::require_admitting(&tr, ns, serial).await
+                        {
+                            return if matches!(error.domain(), CatalogError::OwnerFenced) {
+                                Ok(None)
+                            } else {
+                                Err(error)
+                            };
+                        }
+                        let (key, mut saved, pos) = dispatch::indexed(&tr, &idx).await?;
+                        let Some(task) = saved.prepared.items[pos].resolution.inbound.as_ref()
+                        else {
+                            return Ok(None);
+                        };
+                        if task.scope.library_serial != serial
+                            || idx.domain != task.domain
+                            || idx.principal != task.principal
+                            || saved.items[pos].state != BatchItemState::WaitingResource
+                            || saved.items[pos]
+                                .queue_order
+                                .is_none_or(|order| queue_key(serial, order) != queue)
+                        {
+                            return Err(CatalogError::Corrupt("归槽队列与原范围不符"));
+                        }
+                        let expired = chrono::Utc::now().timestamp() >= saved.queue_deadline;
+                        if !expired {
+                            if library_observations::waiting_for_source_sample(
+                                &tr,
+                                ns,
+                                serial,
+                                &task.plan.barcode,
+                                task.plan.source.address,
+                                Some(task.placement),
+                                task.media_identity,
+                            )
+                            .await?
+                            {
+                                saved.wait_reason(&tr, &key, pos, "source_unavailable")?;
+                                return Ok(None);
+                            }
+                            match inbound_change_reason(&tr, ns, task).await {
+                                Err(e) if intake::keep_waiting(&e) => {
+                                    if matches!(
+                                        e.domain(),
+                                        CatalogError::LogicalInventoryBlocked(_)
+                                    ) {
+                                        saved.wait_reason(
+                                            &tr,
+                                            &key,
+                                            pos,
+                                            "logical_inventory_blocked",
+                                        )?;
+                                    }
+                                    return Ok(None);
+                                }
+                                Ok(None) => (),
+                                Ok(Some(reason)) => {
+                                    saved.items[pos] = BatchItemResult::reject(reason);
+                                    write(&tr, &key, &saved)?;
+                                    tr.clear(&queue);
+                                    return Ok(None);
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        } else {
+                            saved.items[pos] = BatchItemResult::reject("queue_deadline_exceeded");
+                            write(&tr, &key, &saved)?;
+                            tr.clear(&queue);
+                            return Ok(None);
+                        }
+                        if intake::operation_exists(&tr, serial, idx.item).await? {
+                            saved.items[pos] = BatchItemResult::reject("operation_id_conflict");
+                            write(&tr, &key, &saved)?;
+                            tr.clear(&queue);
+                            return Ok(None);
+                        }
+                        let available =
+                            native_device::require_library_available(&tr, ns, serial).await;
+                        if available
+                            .as_ref()
+                            .is_err_and(|error| matches!(error.domain(), CatalogError::PoolBusy))
+                            || exclusion::current_at(&tr, ns, serial).await?.is_some()
+                        {
+                            return Ok(None);
+                        }
+                        available?;
+                        let mut task = task.clone();
+                        if task.select_on_dispatch {
+                            let inv =
+                                library_observations::current_ie_inventory_at(&tr, ns, serial)
+                                    .await?
+                                    .ok_or(CatalogError::Incomplete)?;
+                            let Some(target) = intake::select_home(
+                                &tr,
+                                ns,
+                                serial,
+                                task.scope.logical_library,
+                                &task.plan.map,
+                                &inv,
+                                task.plan.home_address,
+                            )
+                            .await?
+                            else {
+                                saved.wait_reason(&tr, &key, pos, "storage_unavailable")?;
+                                return Ok(None);
+                            };
+                            task.plan.destination.address = target;
+                            task.plan.home_address = Some(target);
+                            task.plan.validate()?;
+                            task.select_on_dispatch = false;
+                            saved.items[pos].target = Some(target);
+                        }
+                        task.request.request_id = idx.item;
+                        task.batch = Some(idx.batch);
+                        saved.items[pos].reason = None;
+                        saved.items[pos].state = BatchItemState::Dispatching;
+                        saved.items[pos].queue_order = None;
+                        write(&tr, &key, &saved)?;
+                        tr.clear(&queue);
+                        intake::save(&tr, &task)?;
+                        Ok(Some(task))
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+}

@@ -199,7 +199,8 @@ async fn check_loaded(
     if !current(tr, &owner_key(ns, serial, &owner.drive))
         .await?
         .is_some_and(|record| {
-            record.claim == owner.claim
+            !record.identity_wait
+                && record.claim == owner.claim
                 && record.phase
                     == Phase::Reading {
                         volume: owner.volume,
@@ -397,6 +398,32 @@ async fn appendable_at(
     Ok(Some(placement.barcode))
 }
 
+pub(super) async fn excluded_write_volumes(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    exclude_loaded: bool,
+) -> Result<std::collections::BTreeSet<Uuid>> {
+    // A paused owner is hidden from business lookups, but the medium
+    // is still physically loaded. Filter it in the candidate page snapshot.
+    let mut excluded = std::collections::BTreeSet::new();
+    for drive in control::management::handoff::drive::devices_at(tr, ns, serial).await? {
+        if drive != serial
+            && let Some(record) = current(tr, &owner_key(ns, serial, &drive)).await?
+            && let Some(volume) = record.loaded_volume()
+            && (exclude_loaded
+                || record.identity_wait
+                || matches!(
+                    record.phase,
+                    Phase::Fencing { .. } | Phase::Inspecting { .. }
+                ))
+        {
+            excluded.insert(volume);
+        }
+    }
+    Ok(excluded)
+}
+
 async fn require_append_pool(
     tr: &Transaction,
     ns: Uuid,
@@ -496,22 +523,34 @@ impl ManagedCatalog {
     ) -> Result<Option<WriteRecallDrive>> {
         let tr = self.db.create_trx()?;
         let ns = read_namespace(&tr, serial, route).await?;
-        let Some(record) = current(&tr, &owner_key(ns, serial, drive))
+        Self::write_recall_drive_at(&tr, ns, serial, drive, pool, include_loaded).await
+    }
+
+    pub(super) async fn write_recall_drive_at(
+        tr: &Transaction,
+        ns: Uuid,
+        serial: &str,
+        drive: &str,
+        pool: Uuid,
+        include_loaded: bool,
+    ) -> Result<Option<WriteRecallDrive>> {
+        let Some(record) = current(tr, &owner_key(ns, serial, drive))
             .await?
             .filter(|r| {
-                r.write_densities != 0
+                !r.identity_wait
+                    && r.write_densities != 0
                     && (r.phase == Phase::Idle
                         || include_loaded && matches!(r.phase, Phase::Reading { .. }))
             })
         else {
             return Ok(None);
         };
-        let policy = control::management::extensions::settings(&tr, ns, drive).await?;
+        let policy = control::management::extensions::settings(tr, ns, drive).await?;
         if policy["enabled"] != true
             || !policy["role"]
                 .as_str()
                 .is_some_and(|r| r.contains('m') && r.contains('r'))
-            || control::logical_libraries::pool_resources_at(&tr, ns, serial, pool)
+            || control::logical_libraries::pool_resources_at(tr, ns, serial, pool)
                 .await?
                 .is_some_and(|r| !r.drives.iter().any(|candidate| candidate == drive))
         {
@@ -537,6 +576,7 @@ impl ManagedCatalog {
         control::logical_libraries::require_pool_inventory_ready_at(&tr, ns, serial, pool.id)
             .await?;
         require_append_pool(&tr, ns, pool.id, member, None, true).await?;
+        let excluded = excluded_write_volumes(&tr, ns, serial, member.is_none()).await?;
         let prefix = control::pool_assignment_prefix(ns, pool.id);
         if after.is_some_and(|after| !after.starts_with(&prefix)) {
             return Err(CatalogError::Invalid("写卷分页不属于原池"));
@@ -554,7 +594,8 @@ impl ManagedCatalog {
             else {
                 continue;
             };
-            if writer_at(&tr, ns, volume).await?.is_none()
+            if !excluded.contains(&volume)
+                && writer_at(&tr, ns, volume).await?.is_none()
                 && appendable_at(&tr, ns, serial, volume, pool)
                     .await?
                     .is_some()

@@ -28,9 +28,15 @@ impl Worker {
             {
                 let _activity = permit.begin_device_activity(claim.round)?;
                 reservation::verify_holder(&active.device, claim.reservation())?;
+                let mount = catalog
+                    .maintenance_mount(serial, route, &self.drive, claim)
+                    .await
+                    .map_err(super::catalog)?;
+                verify_identity(&active.device, mount)?;
                 if read_label_only(&active.device)?.volume_uuid != volume {
                     return Err(unavailable("在位刷新实际卷与原任务不符"));
                 }
+                verify_identity(&active.device, mount)?;
                 if catalog
                     .begin_in_place_refresh(serial, route, &self.drive, claim, volume)
                     .await
@@ -71,6 +77,11 @@ impl Worker {
             }
             return Ok(true);
         }
+        let mount = catalog
+            .maintenance_mount(serial, route, &self.drive, claim)
+            .await
+            .map_err(super::catalog)?;
+        verify_identity(&active.device, mount)?;
         let index = if work.command.is_none() {
             if active
                 .owner
@@ -118,6 +129,7 @@ impl Worker {
         active.recalled_at = None;
         active.yielded = active.writer.take().map(|epoch| (epoch, work.volume));
         reservation::verify_holder(&active.device, claim.reservation())?;
+        verify_identity(&active.device, mount)?;
         active.intake_unload = None;
         TapeDrive::new(&active.device).set_threaded_once(false)?;
         catalog
@@ -145,15 +157,21 @@ impl Worker {
             .map_err(super::catalog)?
         else {
             // Publication may succeed after its RPC reply is lost.
-            if let Some(owner) = catalog
-                .active_drive_read_owner(&control.serial, route, &self.drive)
+            if let Some((owner, mount, paused)) = catalog
+                .recovering_read_mount(&control.serial, route, &self.drive, claim)
                 .await
                 .map_err(super::catalog)?
-                .filter(|owner| owner.claim == claim)
             {
+                if paused {
+                    active.owner = Some(owner);
+                    active.suspend_mount(mount);
+                    return Ok(true);
+                }
                 let _activity = permit.begin_device_activity(claim.round)?;
                 reservation::verify_holder(&active.device, claim.reservation())?;
+                verify_identity(&active.device, mount)?;
                 let label = read_label_only(&active.device)?;
+                verify_identity(&active.device, mount)?;
                 let placement = catalog
                     .volume_placement(owner.volume)
                     .await
@@ -165,7 +183,13 @@ impl Worker {
                     })
                     .ok_or_else(|| unavailable("接入发布后物理驱动器位置或卷身份不符"))?;
                 self.reader(active, permit)
-                    .verify_loaded_drive(&owner, &placement.barcode, &label, self.files.spool_dir())
+                    .verify_loaded_drive(
+                        &owner,
+                        &placement.barcode,
+                        &label,
+                        self.files.spool_dir(),
+                        DriveMoveRecovery::Normal,
+                    )
                     .await
                     .map_err(|error| unavailable(format!("{error:?}")))?;
                 active.owner = Some(owner);
@@ -173,6 +197,11 @@ impl Worker {
             return Ok(false);
         };
         let _activity = permit.begin_device_activity(claim.round)?;
+        let mount = catalog
+            .maintenance_mount(&control.serial, route, &self.drive, claim)
+            .await
+            .map_err(super::catalog)?;
+        verify_identity(&active.device, mount)?;
         let state = catalog
             .tape_import_status(&import, owner)
             .await
@@ -207,13 +236,14 @@ impl Worker {
             }
             Ok(state)
         };
+        let guarded = Guard::new(&active.device, || {
+            verify_identity(&active.device, mount)?;
+            futures_executor::block_on(live())
+                .map_err(|error| crate::error::TapeError::Catalog(format!("{error:?}")))?;
+            reservation::verify_holder(&active.device, claim.reservation())
+        });
         let result = async {
             live().await?;
-            let guarded = Guard::new(&active.device, || {
-                futures_executor::block_on(live())
-                    .map_err(|error| crate::error::TapeError::Catalog(format!("{error:?}")))?;
-                reservation::verify_holder(&active.device, claim.reservation())
-            });
             let drive = TapeDrive::new(&guarded);
             if progress.phase != TapeImportLoadPhase::Loaded {
                 if !drive
@@ -258,8 +288,14 @@ impl Worker {
             .await
         }
         .await;
+        // Helpers can translate SCSI errors to Busy. Never lose the guard's
+        // latched device failure when unwinding through those layers.
+        if result.is_err() {
+            guarded.verify_proof()?;
+        }
         match result {
             Ok(proof) => {
+                verify_identity(&active.device, mount)?;
                 active.owner = Some(DriveReadOwner {
                     drive: self.drive.clone(),
                     claim,
@@ -292,8 +328,11 @@ impl Worker {
                     .await
                     .map_err(super::catalog)?;
             }
-            Err(error) => {
-                log::debug!("逐驱导入 {} 暂停：{error:?}", import.request().operation());
+            Err(ReadError::Lost(detail)) => {
+                return Err(TapeError::OwnershipLost {
+                    device: self.drive.clone(),
+                    detail,
+                });
             }
         }
         Ok(true)

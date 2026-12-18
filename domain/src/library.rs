@@ -94,13 +94,25 @@ pub fn valid_name(name: &str) -> bool {
 
 impl CreateLogicalLibrary {
     pub fn normalize(&mut self) -> Result<(), &'static str> {
+        if self.resources.drives.is_empty()
+            && self.resources.storage_slots.is_empty()
+            && self.resources.ie_slots.is_empty()
+        {
+            return Err("逻辑带库资源数量或驱动器序列号无效");
+        }
+        self.normalize_stored()
+    }
+
+    /// Moving the last exclusive I/E slot to physical sharing may leave an
+    /// existing library without exclusive resources. New requests still need one.
+    pub fn normalize_stored(&mut self) -> Result<(), &'static str> {
         if self.version != 1 || self.id.is_nil() || !valid_name(&self.name) {
             return Err("逻辑带库版本、UUID 或名称无效");
         }
         let resources = &mut self.resources;
         let count =
             resources.drives.len() + resources.storage_slots.len() + resources.ie_slots.len();
-        if !(1..=MAX_RESOURCES).contains(&count)
+        if count > MAX_RESOURCES
             || resources.drives.iter().any(|drive| {
                 drive.is_empty()
                     || drive.len() > 255
@@ -131,6 +143,24 @@ impl CreateLogicalLibrary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_only_library_is_readable_but_not_creatable_without_resources() {
+        let mut library = CreateLogicalLibrary {
+            version: 1,
+            id: Uuid::from_u128(1),
+            name: "archive".into(),
+            resources: LogicalLibraryResources {
+                drives: vec![],
+                storage_slots: vec![],
+                ie_slots: vec![101],
+            },
+        };
+        library.normalize().unwrap();
+        library.resources.ie_slots.clear();
+        assert!(library.normalize().is_err());
+        library.normalize_stored().unwrap();
+    }
 
     #[test]
     fn inventory_and_replacement_preserve_element_kind() {

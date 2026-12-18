@@ -168,18 +168,12 @@ impl ManagedCatalog {
         if observation["slot_layout"].is_null() {
             return Err(CatalogError::Incomplete);
         }
-        let mut logical = CreateLogicalLibrary {
+        let logical = CreateLogicalLibrary {
             version: 1,
             id: operation,
             name: "default".into(),
             resources: observed_resources(&observation),
         };
-        logical.normalize().map_err(CatalogError::Invalid)?;
-        let encoded = serde_json::to_vec(&logical)
-            .map_err(|_| CatalogError::Invalid("默认逻辑带库无法编码"))?;
-        if encoded.len() > MAX_REQUEST_BYTES {
-            return Err(CatalogError::Invalid("默认逻辑带库的资源清单超过大小限制"));
-        }
         // 预览和提交都读设备，忽略两次采集的时钟和节点号。
         for transient in ["observed_at", "owner"] {
             observation
@@ -188,7 +182,8 @@ impl ManagedCatalog {
                 .remove(transient);
         }
         self.db.run(|tr, _| {
-            let (logical, encoded, observation) = (&logical, &encoded, &observation);
+            let mut logical = logical.clone();
+            let observation = &observation;
             async move {
                 requests::retry_result(
                     async {
@@ -200,7 +195,7 @@ impl ManagedCatalog {
                         }
                         let active = routing::active_key(serial);
                         let raw = tr.get(&active, false).await?.ok_or(CatalogError::Incomplete)?;
-                        if !matches!(raw[0], routing::HANDOFF_ROUTE_VERSION | routing::DRIVE_ROUTE_VERSION) {
+                        if raw[0] != routing::HANDOFF_ROUTE_VERSION && !routing::is_drive_route(raw[0]) {
                             return Err(CatalogError::Invalid("首次启用逻辑带库须采用受保护的交还路由"));
                         }
                         if release.phase != LibraryHandoffPhase::Released
@@ -209,6 +204,17 @@ impl ManagedCatalog {
                             return Err(CatalogError::Invalid("首次启用逻辑带库须引用当前已完成的原交还"));
                         }
                         management::handoff::require_drained_at(&tr, ns, serial).await?;
+                        management::shared_ie::history::require_no_direct_history(&tr,serial).await?;
+                        let shared = management::shared_ie::configured_ie_at(&tr, serial).await?;
+                        logical.resources.ie_slots.retain(|slot| !shared.contains(slot));
+                        logical.normalize().map_err(CatalogError::Invalid)?;
+                        let encoded = serde_json::to_vec(&logical)
+                            .map_err(|_| CatalogError::Invalid("默认逻辑带库无法编码"))?;
+                        if encoded.len() > MAX_REQUEST_BYTES {
+                            return Err(CatalogError::Invalid("默认逻辑带库的资源清单超过大小限制"));
+                        }
+                        let logical = &logical;
+                        let encoded = &encoded;
                         for &kind in b"lnrpmcE" {
                             let prefix = at(ns, serial, kind);
                             if !read_page(&tr, &prefix, None, 1, false).await?.items.is_empty() {

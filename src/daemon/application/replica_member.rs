@@ -163,6 +163,7 @@ impl<'a> MemberWriter<'a> {
                     avoid_node: None,
                     resume: None,
                     member: Some(upload.spec.operation_id),
+                    upload: None,
                     node_epoch: None,
                     rotate_writer: rotate,
                 }),

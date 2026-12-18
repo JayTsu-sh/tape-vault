@@ -3,18 +3,66 @@ use super::*;
 use crate::managed_catalog::DeviceClaim;
 use crate::managed_catalog::drive_ownership::recall::{pending, ready_changer_at};
 mod drive;
+pub(crate) use drive::{DriveMoveRecovery, RejectedUnload, UnloadAdmission, UnloadHold};
+mod legacy_reconciliation;
+pub(crate) use legacy_reconciliation::LegacyMoveReconciliation;
 mod plan;
 pub(in crate::managed_catalog) use drive::require_move_drive_record;
+pub(super) use drive::require_prepare_at;
 pub use plan::{MoveExecution, MoveLocation, MoveLocationKind, MovePhase, MovePlan};
 
 pub(super) fn validate_execution(task: &Value, request: &ManagementRequest) -> Result<()> {
     if request.value()["change"]["kind"] != "media-move" {
         return Ok(());
     }
-    match task["status"].as_str() {
-        Some("queued" | "cancelled" | "failed") if task["execution"].is_null() => Ok(()),
+    let status = task["status"].as_str();
+    if matches!(status, Some("queued" | "cancelled" | "failed")) && task["execution"].is_null() {
+        return Ok(());
+    }
+    let execution = MoveExecution::parse(task["execution"].clone(), request)?;
+    if status != Some("running") && execution.unload_check.is_some() {
+        return Err(CatalogError::Corrupt("搬带终态仍保留驱动器预检提名"));
+    }
+    if let Some(proof) = &execution.unload_rejection {
+        return match status {
+            Some("running") => Ok(()),
+            Some("failed")
+                if task["result"]["effects"] == "device_rejected"
+                    && task["result"]["unload_device_rejected"] == json!(proof.command) =>
+            {
+                Ok(())
+            }
+            _ => Err(CatalogError::Corrupt("驱动器拒绝回执与原卸载命令不符")),
+        };
+    }
+    match status {
+        Some("cancelled") if task["result"]["cancelled"] == true && execution.cancel_requested => {
+            Ok(())
+        }
+        Some("failed") if task["result"]["effects"] == "not_started" => {
+            let unissued = execution.phase == MovePhase::Unloading
+                && execution.plan.destination.kind == MoveLocationKind::Storage
+                && execution.unload.is_some_and(|step| {
+                    !step.settled && task["result"]["unload_not_issued"] == json!(step.command)
+                });
+            if !unissued && execution.phase != MovePhase::Prepared {
+                return Err(CatalogError::Corrupt("未发令的搬带失败回执与机械阶段不符"));
+            }
+            Ok(())
+        }
+        Some("failed") if task["result"]["outcome"] == "unloaded_not_exported" => {
+            if !matches!(
+                (execution.phase, execution.command),
+                (MovePhase::Unloading, None) | (MovePhase::Moving, Some(_))
+            ) || !execution.plan.is_direct_drive_export()
+                || !execution.unload_settled()
+                || task["result"]["move_command"] != json!(execution.command)
+            {
+                return Err(CatalogError::Corrupt("旧直出结清回执与原卸载阶段不符"));
+            }
+            Ok(())
+        }
         Some("running" | "succeeded") => {
-            let execution = MoveExecution::parse(task["execution"].clone(), request)?;
             if (task["status"] == "succeeded") != (execution.phase == MovePhase::Confirmed) {
                 return Err(CatalogError::Corrupt("搬带任务终态与机械阶段不符"));
             }
@@ -57,6 +105,15 @@ pub(in crate::managed_catalog::control) async fn pending_at(
     ns: Uuid,
     serial: &str,
 ) -> Result<Option<Value>> {
+    if let Some(task) = shared_ie::shared_export_gate_at(tr, ns, serial).await? {
+        return Ok(Some(task));
+    }
+    if let Some(task) = shared_ie::door_gate_at(tr, ns, serial).await? {
+        return Ok(Some(task));
+    }
+    if let Some(task) = shared_ie::intake_gate_at(tr, ns, serial).await? {
+        return Ok(Some(task));
+    }
     let Some(raw) = tr
         .get(&native_device::library_gate(ns, serial), false)
         .await?
@@ -146,6 +203,10 @@ fn home_key(ns: Uuid, serial: &str, barcode: &str) -> Vec<u8> {
     key
 }
 
+pub(super) fn clear_home_at(tr: &Transaction, ns: Uuid, serial: &str, barcode: &str) {
+    tr.clear(&home_key(ns, serial, barcode));
+}
+
 pub(in crate::managed_catalog::control) async fn home_claims_in(
     tr: &Transaction,
     ns: Uuid,
@@ -227,39 +288,248 @@ pub(in crate::managed_catalog::control) async fn home_at(
     let execution = MoveExecution::parse(task["execution"].clone(), &request)?;
     if execution.plan.barcode != barcode
         || execution.plan.home_address.map(u64::from) != home["address"].as_u64()
-        || !matches!(task["status"].as_str(), Some("running" | "succeeded"))
+        || !matches!(
+            task["status"].as_str(),
+            Some("running" | "succeeded" | "failed" | "cancelled")
+        )
     {
         return Err(CatalogError::Corrupt("home与原条码、检查点或任务状态不符"));
     }
     Ok(Some(execution.plan))
 }
+
+struct MovePolicy {
+    home_block: Option<(&'static str, &'static str)>,
+    assignment: Option<TapeAssignment>,
+    rejection: Option<(&'static str, CatalogError)>,
+}
+
+pub(super) fn home_hold(reason: &str) -> bool {
+    matches!(
+        reason,
+        "home_conflict" | "home_unverified" | "tape_blacklisted"
+    )
+}
+
+impl MovePolicy {
+    fn unload_block(&self, phase: MovePhase) -> Option<(&'static str, &'static str)> {
+        if phase == MovePhase::Unloading {
+            return self.home_block;
+        }
+        let (reason, error) = self.rejection.as_ref()?;
+        match error.domain() {
+            CatalogError::Invalid(detail) if phase == MovePhase::Prepared => {
+                Some((*reason, *detail))
+            }
+            _ => None,
+        }
+    }
+
+    fn require_command(self, ns: Uuid, request: &ManagementRequest) -> Result<()> {
+        let assignment = self.require_assignment(ns, request)?;
+        if request.value()["change"]["destination"] == "ieslot"
+            && assignment.is_some_and(|a| a.online)
+        {
+            return Err(CatalogError::Invalid("已分池磁带出库前须先离线"));
+        }
+        Ok(())
+    }
+
+    fn require_assignment(
+        self,
+        ns: Uuid,
+        request: &ManagementRequest,
+    ) -> Result<Option<TapeAssignment>> {
+        let change = &request.value()["change"];
+        if let Some((_, error)) = self.rejection {
+            return Err(error);
+        }
+        match self.assignment {
+            None if change["pool"].is_null() => Ok(None),
+            Some(a)
+                if a.namespace == ns
+                    && change["pool"] == a.pool_id.to_string()
+                    && change["volume"]
+                        == a.volume_id
+                            .map(|id| json!(id.to_string()))
+                            .unwrap_or(Value::Null)
+                    && change["revision"] == a.revision =>
+            {
+                Ok(Some(a))
+            }
+            _ => Err(CatalogError::Invalid(
+                "磁带归属、卷或修订号已改变，保留原搬带请求核对",
+            )),
+        }
+    }
+}
+
+async fn drive_home_rejection(
+    tr: &Transaction,
+    serial: &str,
+    request: &ManagementRequest,
+    plan: &MovePlan,
+    assignment: Option<&TapeAssignment>,
+    location: shared_ie::history::HomeLocation<'_>,
+) -> Result<Option<(&'static str, CatalogError)>> {
+    use shared_ie::history::checked_home_address;
+    if assignment.is_some_and(|a| a.blacklisted) {
+        return Ok(Some((
+            "tape_blacklisted",
+            CatalogError::Invalid("黑名单卷不能从驱动器发起归槽"),
+        )));
+    }
+    match checked_home_address(
+        tr,
+        request.namespace(),
+        serial,
+        &plan.barcode,
+        request.logical_library(),
+        location,
+        assignment,
+    )
+    .await
+    {
+        Ok(Some(home)) if home == plan.destination.address => Ok(None),
+        Ok(None) => Ok(Some((
+            "home_unverified",
+            CatalogError::Invalid("归槽缺少原 home 预约证明"),
+        ))),
+        Ok(Some(_)) | Err(CatalogError::HomeConflict) => Ok(Some((
+            "home_conflict",
+            CatalogError::Invalid("归槽原 home 与当前记录冲突"),
+        ))),
+        Err(error) => Err(error),
+    }
+}
+
+async fn move_policy_at(
+    tr: &Transaction,
+    serial: &str,
+    request: &ManagementRequest,
+    plan: Option<&MovePlan>,
+) -> Result<MovePolicy> {
+    let change = &request.value()["change"];
+    let barcode = change["barcode"].as_str().expect("validated barcode");
+    let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
+    use shared_ie::history::HomeLocation;
+    // Gate acquisition, command guards and arrival use the same original
+    // identity and home, including disputes opened under another label.
+    let mut identity = None;
+    let home = if change["destination"] == "homeslot"
+        && let Some(binding) = shared_ie::drive_return_binding_at(tr, serial, request).await?
+    {
+        // A simultaneous identity dispute cannot mask a missing reservation
+        // when granting or consuming an unload confirmation.
+        identity = binding.identity_rejection(tr).await?;
+        drive_home_rejection(
+            tr,
+            serial,
+            request,
+            binding.plan(),
+            assignment.as_ref(),
+            HomeLocation::Drive {
+                map: &binding.plan().map,
+                expected: Some(binding.plan().destination.address),
+            },
+        )
+        .await?
+    } else if let Some(plan) = plan.filter(|p| {
+        p.source.kind == MoveLocationKind::Drive && p.destination.kind == MoveLocationKind::Storage
+    }) {
+        drive_home_rejection(
+            tr,
+            serial,
+            request,
+            plan,
+            assignment.as_ref(),
+            HomeLocation::DriveSource {
+                map: &plan.map,
+                address: plan.destination.address,
+            },
+        )
+        .await?
+    } else {
+        None
+    };
+    let home_block = home
+        .as_ref()
+        .and_then(|(reason, error)| match error.domain() {
+            CatalogError::Invalid(detail) => Some((*reason, *detail)),
+            _ => None,
+        });
+    Ok(MovePolicy {
+        home_block,
+        assignment,
+        rejection: identity.or(home),
+    })
+}
+
 async fn assignment_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     request: &ManagementRequest,
-) -> Result<()> {
-    let change = &request.value()["change"];
-    let barcode = change["barcode"].as_str().expect("validated barcode");
-    let assignment = ManagedCatalog::verified_assignment(tr, serial, barcode).await?;
-    match assignment {
-        None if change["pool"].is_null() => Ok(()),
-        Some(a)
-            if a.namespace == ns
-                && change["pool"] == a.pool_id.to_string()
-                && change["volume"]
-                    == a.volume_id
-                        .map(|id| json!(id.to_string()))
-                        .unwrap_or(Value::Null)
-                && change["revision"] == a.revision =>
-        {
-            Ok(())
-        }
-        _ => Err(CatalogError::Invalid(
-            "磁带归属、卷或修订号已改变，保留原搬带请求核对",
-        )),
-    }
+) -> Result<Option<TapeAssignment>> {
+    move_policy_at(tr, serial, request, None)
+        .await?
+        .require_assignment(ns, request)
 }
+
+async fn require_command_assignment_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    request: &ManagementRequest,
+    plan: Option<&MovePlan>,
+) -> Result<()> {
+    move_policy_at(tr, serial, request, plan)
+        .await?
+        .require_command(ns, request)
+}
+
+pub(super) async fn require_tape_policy_change_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+) -> Result<()> {
+    shared_ie::require_unreserved_barcode_at(tr, serial, barcode).await?;
+    if pending_at(tr, ns, serial).await?.is_some_and(|task| {
+        let change = &task["request"]["change"];
+        change["barcode"] == barcode
+            && (matches!(
+                change["kind"].as_str(),
+                Some("shared-ie-export" | "shared-ie-intake")
+            ) || change["kind"] == "media-move" && task["execution"]["phase"] != "prepared")
+    }) {
+        return Err(CatalogError::PoolBusy);
+    }
+    Ok(())
+}
+
+// Destination identity alone cannot attest an empty drive. Check the
+// original descriptor in this same inventory before publishing any writes.
+fn require_empty_drive_source(source: &MoveLocation, inventory: &Value) -> Result<()> {
+    if source.kind != MoveLocationKind::Drive {
+        return Ok(());
+    }
+    let unavailable = inventory["unavailable_drives"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|address| *address == source.address));
+    let empty = inventory["drives"].as_array().is_some_and(|drives| {
+        drives.iter().any(|drive| {
+            drive["address"] == source.address
+                && drive["serial"].as_str() == source.drive_serial.as_deref()
+                && drive["barcode"].is_null()
+        })
+    });
+    if unavailable || !empty {
+        return Err(CatalogError::Invalid("归槽库存无法确认原驱动器为空"));
+    }
+    Ok(())
+}
+
 async fn require_move_scope(
     tr: &Transaction,
     ns: Uuid,
@@ -267,7 +537,7 @@ async fn require_move_scope(
     request: &ManagementRequest,
     plan: &MovePlan,
 ) -> Result<()> {
-    logical_libraries::require_mechanical_locations(
+    logical_libraries::recheck_mechanical_locations(
         tr,
         ns,
         serial,
@@ -276,6 +546,70 @@ async fn require_move_scope(
         plan.home_address,
     )
     .await
+}
+
+// This write conflicts with both nomination and consumption of a grant.
+// Keep the gate until its owner has observed the original mount and empty home.
+pub(super) async fn request_prepared_drive_cancel(
+    tr: &Transaction,
+    serial: &str,
+    request: &ManagementRequest,
+    plan: &MovePlan,
+) -> Result<()> {
+    let mut task = require_gate(tr, request.namespace(), serial, request).await?;
+    let mut execution = MoveExecution::parse(task["execution"].clone(), request)?;
+    if execution.phase == MovePhase::Prepared && !execution.stopping_preflight() {
+        if execution.plan != *plan {
+            return Err(CatalogError::Corrupt("归槽取消与原计划不符"));
+        }
+        execution.stop_preflight(None);
+        save(tr, request, &mut task, &execution).await?;
+    }
+    Ok(())
+}
+
+async fn fail_unissued_at(
+    tr: &Transaction,
+    serial: &str,
+    request: &ManagementRequest,
+    task: &mut Value,
+    detail: &str,
+    unload: Option<Uuid>,
+) -> Result<()> {
+    if !task["execution"]["unload_check"].is_null() {
+        return Err(CatalogError::PoolBusy);
+    }
+    task["result"] = json!({"error":detail,"effects":"not_started"});
+    if task["execution"]["preflight_rejection"].is_string()
+        && let Some(reason) = task["execution"]["error"].as_str()
+    {
+        task["result"]["reason"] = json!(reason);
+    }
+    if let Some(command) = unload {
+        task["result"]["unload_not_issued"] = json!(command);
+    }
+    finish_failed_move_at(tr, serial, request, task).await
+}
+
+async fn finish_failed_move_at(
+    tr: &Transaction,
+    serial: &str,
+    request: &ManagementRequest,
+    task: &mut Value,
+) -> Result<()> {
+    task["status"] = json!("failed");
+    task["completed_at_millis"] =
+        json!(now().max(task["created_at_millis"].as_u64().expect("time")));
+    write_task(tr, request, task).await?;
+    tr.clear(&identity_key(
+        request.namespace(),
+        serial,
+        b'q',
+        request.epoch(),
+        request.operation(),
+    ));
+    tr.clear(&native_device::library_gate(request.namespace(), serial));
+    Ok(())
 }
 
 async fn save(
@@ -292,7 +626,7 @@ pub(in crate::managed_catalog) async fn require_readable_at(
     ns: Uuid,
     serial: &str,
 ) -> Result<()> {
-    require_readable_in(tr, ns, serial, false).await
+    require_readable_in(tr, ns, serial, false, false).await
 }
 
 pub(in crate::managed_catalog) async fn require_drive_readable_at(
@@ -300,7 +634,31 @@ pub(in crate::managed_catalog) async fn require_drive_readable_at(
     ns: Uuid,
     serial: &str,
 ) -> Result<()> {
-    require_readable_in(tr, ns, serial, routing::drive_mode_at(tr, serial).await?).await
+    require_readable_in(
+        tr,
+        ns,
+        serial,
+        routing::drive_mode_at(tr, serial).await?,
+        false,
+    )
+    .await
+}
+
+// A successor must fence the old changer before it can settle a shared gate.
+// This exception does not grant admission to any new media work.
+pub(in crate::managed_catalog) async fn require_changer_recovery_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<()> {
+    require_readable_in(
+        tr,
+        ns,
+        serial,
+        routing::drive_mode_at(tr, serial).await?,
+        true,
+    )
+    .await
 }
 
 async fn require_readable_in(
@@ -308,6 +666,7 @@ async fn require_readable_in(
     ns: Uuid,
     serial: &str,
     drive_scope: bool,
+    recovering: bool,
 ) -> Result<()> {
     // Same read version and conflict ranges. Inspect errors in admission order.
     let (media, layout, explicit, automatic) = tokio::join!(
@@ -319,6 +678,15 @@ async fn require_readable_in(
     media?;
     layout?;
     if explicit?.is_some_and(|task| {
+        if drive_scope
+            && recovering
+            && matches!(
+                task["request"]["change"]["kind"].as_str(),
+                Some("shared-ie-export" | "shared-ie-intake" | "shared-ie-door")
+            )
+        {
+            return false;
+        }
         !drive_scope
             || !matches!(
                 task["request"]["change"]["kind"].as_str(),
@@ -379,10 +747,14 @@ impl MoveAuthority {
 }
 
 pub(crate) struct ChangerMove {
+    pub(crate) recall_mount: Option<crate::managed_catalog::RecallMount>,
+    pub(crate) waiting_for_home: bool,
     pub(crate) request: ManagementRequest,
+    pub(crate) drive_return: Option<shared_ie::DriveReturnBinding>,
     pub(crate) execution: Option<MoveExecution>,
     pub(crate) home: Option<MovePlan>,
     pub(crate) resources: Option<crate::logical_library::LogicalLibraryResources>,
+    pub(crate) shared_ie_addresses: Vec<u16>,
 }
 
 #[derive(Clone, Copy)]
@@ -394,6 +766,8 @@ enum MoveObservation<'a> {
     Changer {
         claim: DeviceClaim,
         value: &'a Value,
+        placements: Option<&'a std::collections::BTreeMap<u16, [u8; 24]>>,
+        arrival: Option<Uuid>,
     },
 }
 
@@ -413,6 +787,14 @@ impl ManagedCatalog {
                 requests::retry_result(
                     async {
                         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        require_ordinary_task(
+                            &tr,
+                            ns,
+                            serial,
+                            request.epoch(),
+                            request.operation(),
+                        )
+                        .await?;
                         if let Some(task) =
                             read_task_at(&tr, ns, serial, request.epoch(), request.operation())
                                 .await?
@@ -430,7 +812,7 @@ impl ManagedCatalog {
                             return Err(CatalogError::Invalid("管理请求代次已关闭"));
                         }
                         selected_pool::require_tape_available(&tr, ns, serial, barcode).await?;
-                        assignment_at(&tr, ns, serial, request).await?;
+                        require_command_assignment_at(&tr, ns, serial, request, None).await?;
                         logical_libraries::require_business_scope_at(
                             &tr,
                             ns,
@@ -467,11 +849,26 @@ impl ManagedCatalog {
             rescan::require_changer_inflight_at(&tr, ns, serial, claim).await?;
             let request = ManagementRequest::parse(task["request"].clone())?;
             let execution = MoveExecution::parse(task["execution"].clone(), &request)?;
+            let drive_return = shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
+            let recall_mount = if execution.unload_settled() {
+                drive::settled_owner_at(&tr, ns, serial, &execution)
+                    .await?
+                    .recall_mount
+            } else {
+                None
+            };
             return Ok(Some(ChangerMove {
+                recall_mount,
+                // The issuing drive must reauthorize and nominate the original
+                // command again. A successor must first adopt the held intent.
+                waiting_for_home: task["owner_epoch"] == claim.round
+                    && execution.waiting_for_home(),
                 request,
+                drive_return,
                 execution: Some(execution),
                 home: None,
                 resources: None,
+                shared_ie_addresses: Vec::new(),
             }));
         }
         if exclusion::current_at(&tr, ns, serial).await?.is_some()
@@ -491,11 +888,17 @@ impl ManagedCatalog {
         let home = home_at(&tr, ns, serial, barcode).await?;
         let resources =
             logical_libraries::mechanical_resources_at(&tr, ns, serial, &request).await?;
+        let shared_ie_addresses = shared_ie::configured_ie_at(&tr, serial).await?;
+        let drive_return = shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
         Ok(Some(ChangerMove {
+            recall_mount: None,
+            waiting_for_home: false,
             request,
+            drive_return,
             execution: None,
             home,
             resources,
+            shared_ie_addresses,
         }))
     }
 
@@ -509,6 +912,67 @@ impl ManagedCatalog {
     ) -> Result<Value> {
         self.prepare_move(serial, route, MoveAuthority::Changer(claim), request, plan)
             .await
+    }
+
+    /// Retire only an unsent MOVE, preserving the completed drive unload and gate.
+    pub(crate) async fn record_unissued_drive_return(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        request: &ManagementRequest,
+        refusal: (Option<Uuid>, &'static str),
+        generation: crate::scsi::transport::DriveMountGeneration,
+    ) -> Result<()> {
+        require_request(serial, route, request)?;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = MoveAuthority::Changer(claim)
+                            .require(&tr, serial, route)
+                            .await?;
+                        let mut task = require_gate(&tr, ns, serial, request).await?;
+                        if task["owner_epoch"] != claim.round {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        let mut execution =
+                            MoveExecution::parse(task["execution"].clone(), request)?;
+                        let binding = shared_ie::drive_return_binding_at(&tr, serial, request)
+                            .await?
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        if binding.plan() != &execution.plan
+                            || execution.unloaded_generation() != Some(generation)
+                            || !generation.after_unload(binding.generation())
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        drive::settled_owner_at(&tr, ns, serial, &execution).await?;
+                        let (command, reason) = refusal;
+                        if let Some(command) = command {
+                            if execution.unissued_move == Some(command) {
+                                return Ok(());
+                            }
+                            if execution.phase != MovePhase::Moving
+                                || execution.command != Some(command)
+                            {
+                                return Err(CatalogError::OwnerFenced);
+                            }
+                            execution.phase = MovePhase::Unloading;
+                            execution.unissued_move = execution.command.take();
+                        } else if execution.phase != MovePhase::Unloading {
+                            return Err(CatalogError::OwnerFenced);
+                        } else if execution.error.as_deref() == Some(reason) {
+                            return Ok(());
+                        }
+                        execution.error = Some(reason.into());
+                        save(&tr, request, &mut task, &execution).await
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
     }
 
     pub(crate) async fn stage_changer_move(
@@ -550,10 +1014,11 @@ impl ManagedCatalog {
             return Err(CatalogError::OwnerFenced);
         }
         let execution = MoveExecution::parse(task["execution"].clone(), request)?;
+        execution.plan.require_allowed_command()?;
         if execution.phase != MovePhase::Moving || execution.command != Some(command) {
             return Err(CatalogError::OwnerFenced);
         }
-        assignment_at(&tr, ns, serial, request).await?;
+        require_command_assignment_at(&tr, ns, serial, request, Some(&execution.plan)).await?;
         require_move_scope(&tr, ns, serial, request, &execution.plan).await?;
         if execution.plan.source.kind == MoveLocationKind::Drive {
             drive::require_unloaded_at(&tr, ns, serial, &execution).await?;
@@ -580,6 +1045,179 @@ impl ManagedCatalog {
         }
     }
 
+    pub(crate) async fn finish_prepared_drive_cancel(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        request: &ManagementRequest,
+        observed: &MovePlan,
+        mount_ended: bool,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = MoveAuthority::Changer(claim)
+                            .require(&tr, serial, route)
+                            .await?;
+                        let task = original(&tr, serial, request).await?;
+                        if task["status"] == "cancelled"
+                            || (task["status"] == "failed"
+                                && task["execution"]["cancel_requested"] == true)
+                        {
+                            return Ok(());
+                        }
+                        require_gate(&tr, ns, serial, request).await?;
+                        let execution = MoveExecution::parse(task["execution"].clone(), request)?;
+                        if task["owner_epoch"] != claim.round
+                            || !execution.cancel_requested
+                            || execution.plan != *observed
+                            || shared_ie::drive_return_binding_at(&tr, serial, request)
+                                .await?
+                                .is_none_or(|binding| binding.plan() != observed)
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        if execution.unload_check.is_some() {
+                            return Ok(());
+                        }
+                        if mount_ended {
+                            let mut task = task;
+                            return fail_unissued_at(
+                                &tr,
+                                serial,
+                                request,
+                                &mut task,
+                                "取消核对时原驱动器装载已结束",
+                                None,
+                            )
+                            .await;
+                        }
+                        cancel_queued_at(&tr, serial, claim.round, request, task).await?;
+                        tr.clear(&native_device::library_gate(ns, serial));
+                        Ok(())
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn reject_bound_drive_before_unload(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        request: &ManagementRequest,
+        detail: &str,
+    ) -> Result<bool> {
+        self.reject_prepared_without_effects(serial, route, claim, request, Some(detail))
+            .await
+    }
+
+    pub(crate) async fn reject_obsolete_prepared_move(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        request: &ManagementRequest,
+    ) -> Result<bool> {
+        self.reject_prepared_without_effects(serial, route, claim, request, None)
+            .await
+    }
+
+    async fn reject_prepared_without_effects(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        request: &ManagementRequest,
+        bound_drive_detail: Option<&str>,
+    ) -> Result<bool> {
+        require_request(serial, route, request)?;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = MoveAuthority::Changer(claim)
+                            .require(&tr, serial, route)
+                            .await?;
+                        let mut task = original(&tr, serial, request).await?;
+                        if task["status"] == "failed" && task["result"]["effects"] == "not_started"
+                        {
+                            return Ok(true);
+                        }
+                        require_gate(&tr, ns, serial, request).await?;
+                        if task["status"] != "running" || task["owner_epoch"] != claim.round {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        let mut execution =
+                            MoveExecution::parse(task["execution"].clone(), request)?;
+                        if execution.phase != MovePhase::Prepared || execution.cancel_requested {
+                            return Ok(false);
+                        }
+                        if let Some(detail) = &execution.preflight_rejection {
+                            if execution.unload_check.is_none() {
+                                fail_unissued_at(&tr, serial, request, &mut task, detail, None)
+                                    .await?;
+                            }
+                            return Ok(true);
+                        }
+                        let detail = if let Some(detail) = bound_drive_detail {
+                            if execution.unload.is_some()
+                                || shared_ie::drive_return_binding_at(&tr, serial, request)
+                                    .await?
+                                    .is_none()
+                            {
+                                return Ok(false);
+                            }
+                            detail
+                        } else {
+                            let eligibility = match execution.plan.require_allowed_command() {
+                                Ok(()) => {
+                                    require_command_assignment_at(
+                                        &tr,
+                                        ns,
+                                        serial,
+                                        request,
+                                        Some(&execution.plan),
+                                    )
+                                    .await
+                                }
+                                denied => denied,
+                            };
+                            match eligibility {
+                                Ok(()) => return Ok(false),
+                                Err(CatalogError::Invalid(detail)) => detail,
+                                Err(error) => return Err(error),
+                            }
+                        };
+                        // Pin the decision in the same transaction as the stop.
+                        // A later identity review must not alter it during exit.
+                        let rejection = move_policy_at(&tr, serial, request, Some(&execution.plan))
+                            .await?
+                            .rejection;
+                        if execution.unload_check.is_some() || rejection.is_some() {
+                            execution.stop_preflight(Some(detail));
+                            execution.error = rejection.map(|(reason, _)| reason.to_owned());
+                            task["execution"] = execution.value();
+                        }
+                        if execution.unload_check.is_some() {
+                            write_task(&tr, request, &task).await?;
+                        } else {
+                            fail_unissued_at(&tr, serial, request, &mut task, detail, None).await?;
+                        }
+                        Ok(true)
+                    }
+                    .await
+                    .map_err(notifications::atomic_error),
+                )
+            })
+            .await?
+    }
+
     pub(crate) async fn complete_changer_move(
         &self,
         serial: &str,
@@ -587,12 +1225,22 @@ impl ManagedCatalog {
         claim: DeviceClaim,
         request: &ManagementRequest,
         value: &Value,
+        evidence: (
+            Option<&std::collections::BTreeMap<u16, [u8; 24]>>,
+            Option<Uuid>,
+        ),
     ) -> Result<Value> {
+        let (placements, arrival) = evidence;
         self.complete_move(
             serial,
             route,
             request,
-            MoveObservation::Changer { claim, value },
+            MoveObservation::Changer {
+                claim,
+                value,
+                placements,
+                arrival,
+            },
         )
         .await
     }
@@ -671,7 +1319,7 @@ impl ManagedCatalog {
                 if !matches!(task["status"].as_str(), Some("queued" | "running")) { return Ok(task); }
                 if task["status"] == "running" {
                     let current = require_gate(&tr, ns, serial, request).await?;
-                    let execution = MoveExecution::parse(current["execution"].clone(), request)?;
+                    let mut execution = MoveExecution::parse(current["execution"].clone(), request)?;
                     if execution.plan != *plan { return Err(CatalogError::Corrupt("禁止替换已准备的原搬带计划")); }
                     if task["owner_epoch"].as_u64().is_none_or(|old| old > owner) { return Err(CatalogError::Corrupt("搬带原owner轮次无效")); }
                     // Adopt recovery even if an assignment changed. Every command
@@ -679,17 +1327,22 @@ impl ManagedCatalog {
                     // the new owner can then persist the unresolved diagnostic.
                     if task["owner_epoch"] != owner {
                         task["owner_epoch"] = json!(owner);
-                        write_task(&tr, request, &task).await?;
+                        if matches!(authority, MoveAuthority::Changer(_)) {
+                            execution.interrupt_unissued_unload();
+                        }
+                        save(&tr, request, &mut task, &execution).await?;
                     }
                     return Ok(task);
                 }
-                if matches!(authority, MoveAuthority::Changer(_)) {
-                    if exclusion::current_at(&tr, ns, serial).await?.is_some() {
-                        return Err(CatalogError::PoolBusy);
-                    }
+                if matches!(authority, MoveAuthority::Changer(_))
+                    && exclusion::current_at(&tr, ns, serial).await?.is_some()
+                {
+                    return Err(CatalogError::PoolBusy);
                 }
-                assignment_at(&tr, ns, serial, request).await?;
+                plan.require_allowed_command()?;
+                require_command_assignment_at(&tr, ns, serial, request,Some(plan)).await?;
                 require_move_scope(&tr, ns, serial, request, plan).await?;
+                logical_libraries::require_plan_capacity(&tr, serial, request, &[&plan.source, &plan.destination], plan.home_address).await?;
                 native_device::require_library_available(&tr, ns, serial).await?;
                 if matches!(authority, MoveAuthority::Changer(_)) {
                     drive::require_prepare_at(&tr, ns, serial, request, plan).await?;
@@ -706,7 +1359,7 @@ impl ManagedCatalog {
                 }
                 task["status"] = json!("running");
                 task["owner_epoch"] = json!(owner);
-                save(&tr, request, &mut task, &MoveExecution { version:1, plan:plan.clone(), phase:MovePhase::Prepared, error:None, command:None, unload:None }).await?;
+                save(&tr, request, &mut task, &MoveExecution { version:1, plan:plan.clone(), phase:MovePhase::Prepared, error:None, command:None, unissued_move:None, unload:None, unload_rejection:None, unload_check:None, cancel_requested:false, preflight_rejection:None }).await?;
                 tr.set(&native_device::library_gate(ns, serial), &encode(&json!({"version":1,"epoch":request.epoch(),"operation":request.operation().to_string(),"fingerprint":request.fingerprint()})));
                 Ok(task)
             }.await;
@@ -759,9 +1412,17 @@ impl ManagedCatalog {
                         if task["status"] != "running" || task["owner_epoch"] != owner {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        assignment_at(&tr, ns, serial, request).await?;
                         let mut execution =
                             MoveExecution::parse(task["execution"].clone(), request)?;
+                        require_command_assignment_at(
+                            &tr,
+                            ns,
+                            serial,
+                            request,
+                            Some(&execution.plan),
+                        )
+                        .await?;
+                        execution.plan.require_allowed_command()?;
                         require_move_scope(&tr, ns, serial, request, &execution.plan).await?;
                         let valid = next == execution.phase
                             || matches!(
@@ -794,6 +1455,7 @@ impl ManagedCatalog {
                         logical_libraries::note_mechanical_observation_stale(&tr, ns, serial);
                         execution.phase = next;
                         execution.error = None;
+                        execution.unissued_move = None;
                         execution.command = command;
                         save(&tr, request, &mut task, &execution).await?;
                         Ok((task, fresh_command))
@@ -849,7 +1511,20 @@ impl ManagedCatalog {
                         require_gate(&tr, ns, serial, request).await?;
                         let mut execution =
                             MoveExecution::parse(task["execution"].clone(), request)?;
-                        if execution.error.as_deref() == Some(detail) {
+                        // A generic placement diagnostic must not overwrite a
+                        // dispatch refusal or an unissued-command checkpoint.
+                        if execution.stopping_preflight()
+                            || execution.unload_rejection.is_some()
+                            || execution.unload.is_some_and(|step| step.unissued)
+                            || execution.unissued_move.is_some()
+                            || (execution.phase == MovePhase::Unloading
+                                && execution.unload_settled()
+                                && matches!(
+                                    execution.error.as_deref(),
+                                    Some("identity_unverified" | "authorization_revoked")
+                                ))
+                            || execution.error.as_deref() == Some(detail)
+                        {
                             return Ok(task);
                         }
                         execution.error = Some(detail.into());
@@ -918,6 +1593,11 @@ impl ManagedCatalog {
                         task["completed_at_millis"] =
                             json!(now().max(task["created_at_millis"].as_u64().expect("time")));
                         task["result"] = json!({"error":detail,"effects":"not_started"});
+                        if let Some((reason, _)) =
+                            move_policy_at(&tr, serial, request, None).await?.rejection
+                        {
+                            task["result"]["reason"] = json!(reason);
+                        }
                         write_task(&tr, request, &task).await?;
                         tr.clear(&identity_key(
                             ns,
@@ -980,9 +1660,12 @@ impl ManagedCatalog {
                         if task["status"] != "running" || task["owner_epoch"] != owner {
                             return Err(CatalogError::OwnerFenced);
                         }
-                        assignment_at(&tr, ns, serial, request).await?;
                         let mut execution =
                             MoveExecution::parse(task["execution"].clone(), request)?;
+                        move_policy_at(&tr,serial,request,Some(&execution.plan)).await?.require_assignment(ns,request)?;
+                        if execution.plan.is_direct_drive_export() {
+                            return Err(CatalogError::Invalid("旧版直出缺少原交接的连续性证明"));
+                        }
                         if matches!(authority, MoveAuthority::Changer(_)) {
                             require_move_scope(&tr, ns, serial, request, &execution.plan).await?;
                         }
@@ -1003,11 +1686,23 @@ impl ManagedCatalog {
                                     .ok_or(CatalogError::Corrupt("搬带完成缺少确认库存"))?;
                                 (result, inventory)
                             }
-                            MoveObservation::Changer { claim, value } => {
+                            MoveObservation::Changer {
+                                claim,
+                                value,
+                                placements,
+                                ..
+                            } => {
+                                library_observations::validate_element_placements(
+                                    serial, claim, value, placements,
+                                )?;
+                                require_empty_drive_source(&execution.plan.source, value)?;
                                 let result = library_observations::commit_changer_inventory_at(
                                     &tr, ns, serial, claim, value,
                                 )
                                 .await?;
+                                library_observations::write_element_placements_at(
+                                    &tr, ns, serial, value, placements,
+                                );
                                 (result, value.clone())
                             }
                         };
@@ -1033,6 +1728,20 @@ impl ManagedCatalog {
                                 "搬带目标或原源位置尚未由完整库存确认",
                             ));
                         }
+                        if let Some(binding) =
+                            shared_ie::drive_return_binding_at(&tr, serial, request).await?
+                        {
+                            if !execution.unload_settled() || execution.command.is_none()
+                                || execution.phase != MovePhase::Moving
+                                || !matches!(sample, MoveObservation::Changer { placements, arrival, .. }
+                                    if binding.confirms_arrival(&inventory, placements, arrival))
+                            {
+                                return Err(CatalogError::Invalid("归槽目标缺少原装载介质的到位证明"));
+                            }
+                            // Retain only command IDs after releasing the live checkpoints.
+                            result["move_command"] = json!(execution.command);
+                            result["unload_command"] = json!(execution.unload.expect("settled").command);
+                        }
                         result["barcode"] = json!(plan.barcode);
                         result["from"] = json!(plan.source.address);
                         result["to"] = json!(plan.destination.address);
@@ -1040,6 +1749,12 @@ impl ManagedCatalog {
                         if matches!(authority, MoveAuthority::Changer(_))
                             && execution.plan.source.kind == MoveLocationKind::Drive
                         {
+                            if let Some(mount)=drive::settled_owner_at(&tr,ns,serial,&execution).await?.recall_mount
+                                && (mount.address!=plan.source.address ||
+                                    mount.identity.is_some_and(|id| !matches!(sample,MoveObservation::Changer{arrival:Some(actual),..} if id==actual)))
+                            {
+                                return Err(CatalogError::Invalid("归槽到位实物与原召回装载不符"));
+                            }
                             drive::settle_source_at(&tr, ns, serial, &execution).await?;
                         }
                         task["status"] = json!("succeeded");

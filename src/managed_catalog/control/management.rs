@@ -10,6 +10,7 @@ pub(in crate::managed_catalog) mod handoff;
 pub(super) mod rescan;
 
 pub(in crate::managed_catalog) mod moves;
+pub(in crate::managed_catalog) mod shared_ie;
 
 pub(super) mod assigns;
 
@@ -23,6 +24,20 @@ pub(super) async fn retained(
     require_retained(window, request.epoch(), request.operation())?;
     Ok(window)
 }
+// The gateway owns shared children. Keep internal executor reads unrestricted.
+async fn require_ordinary_task(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    epoch: u64,
+    operation: Uuid,
+) -> Result<()> {
+    if shared_ie::is_drive_return(tr, ns, serial, epoch, operation).await? {
+        return Err(CatalogError::Invalid("管理请求不存在"));
+    }
+    Ok(())
+}
+
 pub(super) async fn task_for_identity(
     tr: &Transaction,
     serial: &str,
@@ -86,6 +101,8 @@ async fn project_progress(tr: &Transaction, value: &mut Value) -> Result<()> {
 }
 
 const MAX_QUEUED: usize = 100;
+// One empty key per ordinary task. The paginated API never walks private children.
+const VISIBLE_TASK: u8 = 0x90;
 
 pub(crate) fn prefix(namespace: Uuid, kind: u8) -> Vec<u8> {
     let mut out = key(b'@');
@@ -498,6 +515,12 @@ pub(super) async fn write_task(
             {
                 return Err(CatalogError::Corrupt("任务原身份、创建时间或终态被改写"));
             }
+            if old["status"] == "queued"
+                && value["status"] != "queued"
+                && request.value()["change"]["kind"] == "media-move"
+            {
+                shared_ie::leave_drive_queue(tr, serial, request).await?;
+            }
             Some(task_event_view(&old))
         }
         None => {
@@ -521,6 +544,25 @@ pub(super) async fn write_task(
 }
 
 pub(super) async fn enqueue_at(
+    tr: &Transaction,
+    serial: &str,
+    request: &ManagementRequest,
+) -> Result<Value> {
+    let value = enqueue_task_at(tr, serial, request).await?;
+    tr.set(
+        &identity_key(
+            request.namespace(),
+            serial,
+            VISIBLE_TASK,
+            request.epoch(),
+            request.operation(),
+        ),
+        b"",
+    );
+    Ok(value)
+}
+
+async fn enqueue_task_at(
     tr: &Transaction,
     serial: &str,
     request: &ManagementRequest,
@@ -606,6 +648,14 @@ impl ManagedCatalog {
                         routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
                         let ns = request.namespace();
                         let w = window(&tr, ns).await?;
+                        require_ordinary_task(
+                            &tr,
+                            ns,
+                            serial,
+                            request.epoch(),
+                            request.operation(),
+                        )
+                        .await?;
                         if let Some(saved) =
                             read_task_at(&tr, ns, serial, request.epoch(), request.operation())
                                 .await?
@@ -684,6 +734,7 @@ impl ManagedCatalog {
                     async {
                         routing::require_runtime_active_owner(&tr, serial, route, owner).await?;
                         let ns = route.route.namespace;
+                        require_ordinary_task(&tr, ns, serial, epoch, operation).await?;
                         let value = read_task_at(&tr, ns, serial, epoch, operation)
                             .await?
                             .ok_or(CatalogError::Invalid("管理请求不存在"))?;
@@ -740,6 +791,9 @@ impl ManagedCatalog {
     ) -> Result<Option<Value>> {
         let tr = self.db.create_trx()?;
         let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        if shared_ie::is_drive_return(&tr, ns, serial, epoch, operation).await? {
+            return Ok(None);
+        }
         let mut value = read_task_at(&tr, ns, serial, epoch, operation).await?;
         if let Some(value) = value.as_mut() {
             project_progress(&tr, value).await?;
@@ -758,32 +812,24 @@ impl ManagedCatalog {
         }
         let tr = self.db.create_trx()?;
         let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
-        let w = window(&tr, ns).await?;
-        let prefix = library_prefix(ns, serial, b'o');
+        let prefix = library_prefix(ns, serial, VISIBLE_TASK);
         if after.is_some_and(|key| !key.starts_with(&prefix) || key.len() != prefix.len() + 24) {
             return Err(CatalogError::Invalid("管理分页游标无效"));
         }
         let rows = read_page(&tr, &prefix, after, limit, false).await?;
-        let mut items = Vec::new();
+        let mut items = Vec::with_capacity(rows.items.len());
         for (key, raw) in rows.items {
-            if key.len() != prefix.len() + 24 {
-                return Err(CatalogError::Corrupt("管理请求键编码"));
+            if key.len() != prefix.len() + 24 || !raw.is_empty() {
+                return Err(CatalogError::Corrupt("管理任务索引编码"));
             }
             let epoch = read_u64(&key[prefix.len()..prefix.len() + 8]);
             let operation = uuid_from(&key[prefix.len() + 8..])?;
-            require_retained(w, epoch, operation)
-                .map_err(|_| CatalogError::Corrupt("管理记录代次无效"))?;
-            let mut value = task(&raw, serial, ns, epoch, operation)?;
-            require_queue(&tr, ns, serial, epoch, operation, &value).await?;
-            notifications::require_changed_at(
-                &tr,
-                ns,
-                serial,
-                &task_entity(epoch, operation),
-                "task.status.changed",
-                Some(&task_event_view(&value)),
-            )
-            .await?;
+            if shared_ie::is_drive_return(&tr, ns, serial, epoch, operation).await? {
+                return Err(CatalogError::Corrupt("公开任务索引包含内部归槽任务"));
+            }
+            let mut value = read_task_at(&tr, ns, serial, epoch, operation)
+                .await?
+                .ok_or(CatalogError::Corrupt("管理任务索引缺少原请求"))?;
             project_progress(&tr, &mut value).await?;
             items.push(value);
         }
@@ -1279,6 +1325,28 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        // A dense prefix of private task rows cannot delay a limit=1 query.
+        // Deliberately omit their projections: listing must not read them.
+        let tr = c.db.create_trx().unwrap();
+        for i in 1..=2_000 {
+            tr.set(
+                &identity_key(ns, &serial, b'o', 1, Uuid::from_u128(i)),
+                b"{}",
+            );
+        }
+        tr.commit().await.unwrap();
+        let first_page = c
+            .list_management_tasks(&serial, route, None, 1)
+            .await
+            .unwrap();
+        let cursor = first_page.next.unwrap();
+        let first_id = Uuid::parse_str(first_page.items[0]["operation"].as_str().unwrap()).unwrap();
+        assert!(cursor.ends_with(first_id.as_bytes()));
+        let next = c
+            .list_management_tasks(&serial, route, Some(&cursor), 1)
+            .await
+            .unwrap();
+        assert_ne!(first_page.items, next.items);
         let mut cursor = None;
         let mut count = 0;
         loop {
