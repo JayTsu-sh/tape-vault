@@ -464,13 +464,18 @@ fn wait_for_io_completion(mut pending: impl FnMut() -> nix::Result<bool>, mut wa
 }
 
 fn transferred_bytes(cdb: &[u8], status: u8, length: u32, resid: i32) -> Result<usize> {
-    // PR IN 不能用饱和计算掩盖异常残差。非 GOOD 仍由 finish_command 保留原始状态和 sense。
+    use crate::scsi::cdb::opcode::{MODE_SENSE_10, PERSISTENT_RESERVE_IN, READ_ELEMENT_STATUS};
+    // 预留和机械手盘点证据不能掩盖异常残差。非 GOOD 仍保留原始状态和 sense。
     if status == SCSI_STATUS_GOOD
-        && cdb.first() == Some(&crate::scsi::cdb::opcode::PERSISTENT_RESERVE_IN)
+        && (matches!(
+            cdb.first(),
+            Some(&PERSISTENT_RESERVE_IN | &READ_ELEMENT_STATUS)
+        ) || matches!(cdb, [MODE_SENSE_10, _, page, ..] if page & 0x3f == 0x1d))
         && (resid < 0 || resid as u32 > length)
     {
         return Err(TapeError::NotReady(format!(
-            "PR IN 残差异常，resid={resid}，分配长度={length}"
+            "SCSI 命令 {:#04x} 残差异常，resid={resid}，分配长度={length}",
+            cdb[0]
         )));
     }
     Ok(length.saturating_sub(resid.max(0) as u32) as usize)
@@ -567,12 +572,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pr_in_checks_signed_residual_only_on_good_completions() {
+    fn status_reads_check_signed_residual_only_on_good_completions() {
         let cdb = crate::scsi::cdb::persistent_reserve_in(0, 1024);
         assert!(transferred_bytes(&cdb, 0, 1024, -1).is_err());
         assert!(transferred_bytes(&cdb, 0, 1024, 1025).is_err());
         assert_eq!(transferred_bytes(&cdb, 0, 1024, 1016).unwrap(), 8);
         assert_eq!(transferred_bytes(&cdb, 2, 1024, -1).unwrap(), 1024);
+        assert!(transferred_bytes(&[0xb8], 0, 1024, -1).is_err());
+        assert!(transferred_bytes(&[0x5a, 0, 0x1d], 0, 255, 256).is_err());
         assert_eq!(transferred_bytes(&[0x08], 0, 1024, -1).unwrap(), 1024);
     }
 

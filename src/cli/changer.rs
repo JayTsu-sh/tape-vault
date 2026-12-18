@@ -352,17 +352,17 @@ fn load_cached_capacity(catalog_path: Option<&str>) -> HashMap<String, CapacityS
 
 /// 把 SCSI 绝对地址翻成 "存储槽 3" 这类 1-based 描述。
 fn describe_source(map: &ElementAddressMap, addr: u16) -> String {
-    if addr >= map.storage_start && addr < map.storage_start + map.storage_count {
-        format!("存储槽 {}", addr - map.storage_start + 1)
-    } else if addr >= map.ie_start && addr < map.ie_start + map.ie_count {
-        format!("I/E 口 {}", addr - map.ie_start + 1)
-    } else if addr >= map.dt_start && addr < map.dt_start + map.dt_count {
-        format!("驱动器 {}", addr - map.dt_start + 1)
-    } else if addr >= map.transport_start && addr < map.transport_start + map.transport_count {
-        format!("机械手 {}", addr - map.transport_start + 1)
-    } else {
-        format!("addr={:#06x}", addr)
+    for (name, start, count) in [
+        ("存储槽", map.storage_start, map.storage_count),
+        ("I/E 口", map.ie_start, map.ie_count),
+        ("驱动器", map.dt_start, map.dt_count),
+        ("机械手", map.transport_start, map.transport_count),
+    ] {
+        if let Some(offset) = addr.checked_sub(start).filter(|offset| *offset < count) {
+            return format!("{name} {}", offset + 1);
+        }
     }
+    format!("addr={addr:#06x}")
 }
 
 /// slot 为 1-based，转换为绝对 storage element 地址。
@@ -372,7 +372,7 @@ fn slot_to_addr(map: &ElementAddressMap, slot: u16) -> Result<u16> {
             reason: format!("slot {} 越界（可用 1..={}）", slot, map.storage_count),
         });
     }
-    Ok(map.storage_start + slot - 1)
+    Ok(map.storage_start + (slot - 1))
 }
 
 /// drive 为 0-based，转换为绝对 data transfer element 地址。
@@ -579,12 +579,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn final_slot_may_use_the_last_scsi_address() {
+        let mut map = fixture_map();
+        map.storage_start = u16::MAX - 1;
+        map.storage_count = 2;
+        assert_eq!(describe_source(&map, u16::MAX), "存储槽 2");
+        assert_eq!(slot_to_addr(&map, 2).unwrap(), u16::MAX);
+        assert!(slot_to_addr(&map, 3).is_err());
+    }
+
     fn elem(addr: u16, ty: ElementType, full: bool, tag: Option<&str>) -> ElementStatus {
         ElementStatus {
             address: addr,
             element_type: ty,
             full,
             accessible: Some(true),
+            import_enabled: None,
+            export_enabled: None,
+            operator_inserted: None,
             exception: false,
             asc: 0,
             ascq: 0,
