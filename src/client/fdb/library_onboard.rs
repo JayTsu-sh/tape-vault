@@ -44,19 +44,15 @@ fn verify_onboard_receipt(
         Some("onboarding" | "blocked" | "online")
     ) || value["auto_resume"].as_bool().is_none()
         || value["updated_at_millis"].as_u64().is_none()
-        || !value["drive_serials"].as_array().is_some_and(|drives| {
-            !drives.is_empty()
-                && drives.iter().all(|drive| {
-                    drive
-                        .as_str()
-                        .is_some_and(|serial| validate_changer_serial(serial).is_ok())
-                })
-        })
     {
         return Err(ClientError::Verification(
             "纳管回执状态、续跑选项或驱动器范围无效".into(),
         ));
     }
+    let drives = serde_json::from_value::<Vec<String>>(value["drive_serials"].clone())
+        .map_err(|_| ClientError::Verification("纳管回执驱动器范围无效".into()))?;
+    crate::library::validate_onboard_scope(serial, &drives)
+        .map_err(|reason| ClientError::Verification(reason.into()))?;
     if options
         .name
         .as_deref()
@@ -80,7 +76,7 @@ fn onboard_unavailable(response: &Response) -> bool {
     response.status == 503
         && matches!(
             response.json()["error"].as_str(),
-            Some("catalog_unavailable" | "discovery_busy")
+            Some("catalog_unavailable" | "discovery_busy" | "onboard_indeterminate")
         )
 }
 
@@ -117,7 +113,12 @@ impl FdbClient {
                 ClientError::NoLeader(_) | ClientError::Io(_) => indeterminate(),
                 other => other,
             })?;
-        if response.status == 404 || uncertain.get() && matches!(response.status, 400 | 412) {
+        let authoritative_conflict =
+            response.status == 409 && response.json()["error"] == "onboard_conflict";
+        if response.status == 404
+            || response.status == 503 && response.json()["error"] == "onboard_indeterminate"
+            || uncertain.get() && !matches!(response.status, 200 | 202) && !authoritative_conflict
+        {
             return Err(indeterminate());
         }
         if !matches!(response.status, 200 | 202) {
@@ -243,6 +244,24 @@ mod tests {
             Err(ClientError::Rejected { status: 503, body }) if body.contains("discovery_busy")
         ));
         assert!(task.join().unwrap().ends_with(b"{}"));
+    }
+
+    #[test]
+    fn preflight_conflict_on_peer_does_not_resolve_sent_request_after_timeout() {
+        let (first, first_task) = server(
+            response(202, &receipt("IBM-01", "onboarding")),
+            Duration::from_millis(300),
+        );
+        let (peer, peer_task) = server(response(409, r#"{"error":"pr_occupied"}"#), Duration::ZERO);
+        let client = FdbClient::new([first, peer])
+            .unwrap()
+            .with_timeouts(Duration::from_secs(2), Duration::from_millis(150));
+        assert!(matches!(
+            client.onboard_library("IBM-01", LibraryOnboardOptions::default()),
+            Err(ClientError::Indeterminate(_))
+        ));
+        first_task.join().unwrap();
+        peer_task.join().unwrap();
     }
 
     #[test]

@@ -144,6 +144,13 @@ pub(crate) struct OnboardCheck {
     pub changer: DeviceClaim,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OnboardCheckStart {
+    Started,
+    AlreadyOnline,
+    WaitingForSubmit,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct OnboardDriveProof {
     check: Uuid,
@@ -227,6 +234,11 @@ async fn onboard_by_serial_at(
     serial: &str,
 ) -> Result<Option<LibraryOnboardRecord>> {
     let Some(raw) = tr.get(&onboard_record_key(serial), false).await? else {
+        if tr.get(&library_key(serial), false).await?.is_some() {
+            return Err(CatalogError::Corrupt(
+                "受管带库缺少当前纳管记录，无法确认首次上线",
+            ));
+        }
         return Ok(None);
     };
     Ok(Some(decode_record_for_serial(serial, &raw)?))
@@ -258,7 +270,14 @@ where
             .map(|serial| start_read(onboard_record_key(serial)))
             .collect();
         for (&serial, read) in page.iter().zip(reads) {
-            let Some(raw) = read.await? else { continue };
+            let Some(raw) = read.await? else {
+                if start_read(library_key(serial)).await?.is_some() {
+                    return Err(CatalogError::Corrupt(
+                        "受管带库缺少当前纳管记录，无法确认首次上线",
+                    ));
+                }
+                continue;
+            };
             let record = decode_record_for_serial(serial, raw.as_ref())?;
             if record.phase != LibraryOnboardPhase::Online {
                 return Ok(Some(record));
@@ -1196,7 +1215,13 @@ impl ManagedCatalog {
                             let current = onboard_by_serial_at(&tr, serial)
                                 .await?
                                 .ok_or(CatalogError::Incomplete)?;
-                            if current != *original {
+                            if current != *original
+                                || tr
+                                    .get(&onboard_raft_registration_key(current.namespace), false)
+                                    .await?
+                                    .as_deref()
+                                    == Some(current.namespace.as_bytes())
+                            {
                                 return Ok(current);
                             }
                             match current.phase {
@@ -1230,14 +1255,17 @@ impl ManagedCatalog {
         &self,
         serial: &str,
         check: OnboardCheck,
-    ) -> Result<bool> {
+    ) -> Result<OnboardCheckStart> {
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
                         let Some(record) = pending_onboard_at(&tr, serial).await? else {
-                            return Ok(false);
+                            return Ok(OnboardCheckStart::AlreadyOnline);
                         };
+                        if record.phase == LibraryOnboardPhase::Blocked && !record.auto_resume {
+                            return Ok(OnboardCheckStart::WaitingForSubmit);
+                        }
                         if tr
                             .get(&onboard_raft_registration_key(record.namespace), false)
                             .await?
@@ -1260,7 +1288,7 @@ impl ManagedCatalog {
                             &onboard_check_key(serial),
                             &serde_json::to_vec(&check).unwrap(),
                         );
-                        Ok(true)
+                        Ok(OnboardCheckStart::Started)
                     }
                     .await,
                 )
@@ -1274,13 +1302,15 @@ impl ManagedCatalog {
         serial: &str,
     ) -> Result<(bool, Option<OnboardCheck>)> {
         let tr = self.db.create_trx()?;
-        let pending = pending_onboard_at(&tr, serial).await?.is_some();
-        let check = if pending {
-            read_onboard_proof(&tr, &onboard_check_key(serial)).await?
-        } else {
-            None
+        let Some(record) = pending_onboard_at(&tr, serial).await? else {
+            return Ok((false, None));
         };
-        Ok((pending, check))
+        let check = if record.phase == LibraryOnboardPhase::Blocked && !record.auto_resume {
+            None
+        } else {
+            read_onboard_proof(&tr, &onboard_check_key(serial)).await?
+        };
+        Ok((true, check))
     }
 
     pub(crate) async fn publish_onboard_drive_proof(
@@ -1297,6 +1327,9 @@ impl ManagedCatalog {
                         let Some(record) = pending_onboard_at(&tr, serial).await? else {
                             return Ok(false);
                         };
+                        if record.phase == LibraryOnboardPhase::Blocked && !record.auto_resume {
+                            return Ok(false);
+                        }
                         if read_onboard_proof::<OnboardCheck>(&tr, &onboard_check_key(serial))
                             .await?
                             != Some(check)
@@ -1995,7 +2028,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(catalog.start_onboard_check(&serial, check).await.unwrap());
+        assert_eq!(
+            catalog.start_onboard_check(&serial, check).await.unwrap(),
+            OnboardCheckStart::Started
+        );
         let tr = catalog.db.create_trx().unwrap();
         for (i, drive) in drives.iter().enumerate() {
             drive_ownership::store(
@@ -2088,7 +2124,10 @@ mod tests {
             id: Uuid::new_v4(),
             changer: claim,
         };
-        assert!(catalog.start_onboard_check(&serial, check).await.unwrap());
+        assert_eq!(
+            catalog.start_onboard_check(&serial, check).await.unwrap(),
+            OnboardCheckStart::Started
+        );
         for drive in &drives {
             assert!(
                 catalog
@@ -2488,6 +2527,20 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "blocked transition must preserve active route in FDB"
+        );
+
+        assert_eq!(
+            catalog
+                .start_onboard_check(
+                    &serial,
+                    OnboardCheck {
+                        id: Uuid::new_v4(),
+                        changer: DeviceClaim { node: 1, round: 1 },
+                    }
+                )
+                .await
+                .unwrap(),
+            OnboardCheckStart::WaitingForSubmit
         );
 
         // Second block call while already blocked preserves original reason.

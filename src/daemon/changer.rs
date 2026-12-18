@@ -7,8 +7,8 @@ use crate::changer::element::{ElementAddressMap, ElementStatus, ElementType};
 use crate::error::Result;
 use crate::managed_catalog::{
     CatalogError, ChangerRescanSample, DeviceClaim, DriveRecall, LibraryOnboardPhase,
-    ManagementRequest, ONBOARD_CHECK_WINDOW, ONBOARD_PROOF_TIMEOUT, OnboardCheck, RecallCandidate,
-    RecallCandidateKind, RecallPhase, RecallPlan,
+    ManagementRequest, ONBOARD_CHECK_WINDOW, ONBOARD_PROOF_TIMEOUT, OnboardCheck,
+    OnboardCheckStart, RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan,
 };
 use crate::scsi::reservation::{self, FenceOutcome};
 use crate::scsi::transport::ScsiTransport;
@@ -310,8 +310,11 @@ impl Worker {
             )
             .await;
             match result {
-                Ok(Ok(true)) => active.onboard_check = Some((check, now + ONBOARD_CHECK_WINDOW)),
-                Ok(Ok(false)) => active.onboarding_confirmed = true,
+                Ok(Ok(OnboardCheckStart::Started)) => {
+                    active.onboard_check = Some((check, now + ONBOARD_CHECK_WINDOW));
+                }
+                Ok(Ok(OnboardCheckStart::AlreadyOnline)) => active.onboarding_confirmed = true,
+                Ok(Ok(OnboardCheckStart::WaitingForSubmit)) => active.onboard_missed_checks = 0,
                 Ok(Err(error)) => {
                     log::debug!("带库 {} 开始纳管就绪核对失败：{error}", self.control.serial);
                     if !matches!(error.domain(), CatalogError::OwnerFenced) {

@@ -303,7 +303,7 @@ enum LibraryCmd {
         #[command(flatten)]
         output: inventory::ListOutput,
     },
-    /// 在线纳管一台已发现的物理带库；提交前持久化请求文件，支持 --request 幂等重试
+    /// 按机械手序列号在线纳管一台已发现的物理带库，支持重复提交
     Onboard(LibraryOnboardArgs),
     /// 查询物理带库在线纳管进度、阻塞原因与终态回执
     OnboardStatus(LibraryOnboardStatusArgs),
@@ -535,7 +535,7 @@ fn main() {
                 }
             )
         {
-            return Err("library onboard 与 onboard-status 不接受 --library，目标由命令参数或原请求文件确定".into());
+            return Err("library onboard 与 onboard-status 不接受 --library，目标由位置参数中的机械手序列号确定".into());
         }
         if let Some(serial) = &args.library {
             c = c.with_library(serial.clone())?;

@@ -116,8 +116,8 @@ pub use physical::{
 };
 mod library_registry;
 pub(crate) use library_registry::{
-    ONBOARD_CHECK_WINDOW, ONBOARD_PROOF_TIMEOUT, OnboardCheck, validate_onboard_scope,
-    validate_onboard_serial,
+    ONBOARD_CHECK_WINDOW, ONBOARD_PROOF_TIMEOUT, OnboardCheck, OnboardCheckStart,
+    validate_onboard_scope, validate_onboard_serial,
 };
 mod native_init;
 pub use library_registry::{
@@ -226,7 +226,7 @@ pub(super) const RECLAIM_COPY_GROUP_DOMAIN: u8 = 0x82;
 pub(super) const RECLAIM_GROUP_ONLY_DOMAIN: u8 = 0x83;
 // Authoritative physical library registry and device ownership index.
 const LIBRARY_REGISTRY_KIND: u8 = 0x84;
-// Online physical library onboarding operation receipts and active pointers.
+// Current physical library onboarding records and temporary readiness proofs.
 const LIBRARY_ONBOARD_KIND: u8 = 0x85;
 const MAX_PAGE: usize = 1000;
 const MAX_NAME: usize = 255;

@@ -1079,7 +1079,11 @@ async fn finish_admission(
             | LibraryOnboardOutcome::Admitted { record, .. }
             | LibraryOnboardOutcome::Resumed { record, .. },
         ) => onboard_receipt(&record),
-        Err(err) => catalog_error_response(err),
+        Err(err) if matches!(err.domain(), CatalogError::Invalid(_)) => catalog_error_response(err),
+        Err(err) => reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "onboard_indeterminate", "detail": format!("无法核实 FDB 纳管登记结果：{err}")}),
+        ),
     }
 }
 
@@ -1100,7 +1104,10 @@ async fn replicate_onboard_record(
             .await
         {
             Ok(record) => onboard_receipt(&record),
-            Err(err) => catalog_error_response(err),
+            Err(err) => {
+                warn!("无法更新带库 {} 的纳管回执：{err}", library.changer_serial);
+                onboard_receipt(&record)
+            }
         };
     }
     onboard_receipt(&record)

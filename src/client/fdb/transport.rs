@@ -362,13 +362,17 @@ async fn exchange(
         .await
         .map_err(connection_error)?;
     let status = response.status().as_u16();
-    if matches!(status, 429 | 503 | 504) {
+    let transient_onboard =
+        status == 503 && path.starts_with("/admin/libraries/") && path.ends_with("/onboarding");
+    if matches!(status, 429 | 503 | 504) && !transient_onboard {
         return Ok(Response {
             status,
             body: Vec::new(),
         });
     }
-    let limit = if path.starts_with("/v1/fdb/attributes/") {
+    let limit = if transient_onboard {
+        16 << 10
+    } else if path.starts_with("/v1/fdb/attributes/") {
         64 << 20
     } else if path.starts_with("/v1/fdb/nodes/") || path.starts_with("/v1/fdb/renames/") {
         (8 << 20) + 4096

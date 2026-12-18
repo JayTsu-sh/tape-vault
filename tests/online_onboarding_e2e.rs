@@ -2980,43 +2980,50 @@ async fn concurrent_serial_put_is_idempotent_and_payload_mismatch_conflicts() {
         start_barrier_onboard_server(catalog.clone(), &topo1, 1, discovery_barrier.clone()).await;
     let (peer, peer_task, _peer_tx) =
         start_barrier_onboard_server(catalog.clone(), &topo1, 2, discovery_barrier).await;
-    let body1 = json!({
-        "name": "same-payload"
-    });
-    let start_barrier = Arc::new(tokio::sync::Barrier::new(2));
-    let b1 = start_barrier.clone();
-    let b2 = start_barrier.clone();
-    let path1 = format!("/admin/libraries/{lib1_serial}/onboarding");
+    use tape_rs::client::{
+        ClientError,
+        fdb::{FdbClient, LibraryOnboardOptions},
+    };
+    let submit = |addr: SocketAddr, serial: String| {
+        tokio::task::spawn_blocking(move || {
+            FdbClient::new([addr.to_string()])
+                .unwrap()
+                .onboard_library(
+                    &serial,
+                    LibraryOnboardOptions {
+                        name: Some("same-payload".into()),
+                        auto_resume: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        })
+    };
     let (r1, r2) = tokio::join!(
-        async {
-            b1.wait().await;
-            http_request(addr1, "PUT", &path1, &[], Some(&body1)).await
-        },
-        async {
-            b2.wait().await;
-            http_request(peer, "PUT", &path1, &[], Some(&body1)).await
-        }
+        submit(addr1, lib1_serial.clone()),
+        submit(peer, lib1_serial.clone())
     );
-    assert!(
-        r1.0 == 200 || r1.0 == 202,
-        "concurrent identical PUT #1 must return 200/202, got {}: {}",
-        r1.0,
-        r1.1
-    );
-    assert!(
-        r2.0 == 200 || r2.0 == 202,
-        "concurrent identical PUT #2 must return 200/202, got {}: {}",
-        r2.0,
-        r2.1
-    );
-    assert_eq!(r1.1["namespace"], r2.1["namespace"]);
-    assert!(r1.1["namespace"].as_str().is_some());
-    assert_eq!(r1.1["auto_resume"], false);
+    let r1 = r1.unwrap();
+    let r2 = r2.unwrap();
+    assert_eq!(r1["namespace"], r2["namespace"]);
+    assert!(r1["namespace"].as_str().is_some());
+    assert_eq!(r1["auto_resume"], true);
     let reads_before_query = topo1.command_log().len();
+    let path1 = format!("/admin/libraries/{lib1_serial}/onboarding");
     let (status, receipt) = http_request(peer, "GET", &path1, &[], None).await;
     assert_eq!(status, 200);
-    assert_eq!(receipt["namespace"], r1.1["namespace"]);
+    assert_eq!(receipt["namespace"], r1["namespace"]);
     assert_eq!(topo1.command_log().len(), reads_before_query);
+    tokio::task::spawn_blocking(move || {
+        let client = FdbClient::new([peer.to_string()]).unwrap();
+        let replay = client.onboard_library(&lib1_serial, LibraryOnboardOptions::default()).unwrap();
+        assert_eq!(replay["namespace"], receipt["namespace"]);
+        assert_eq!(replay["name"], "same-payload");
+        assert!(matches!(
+            client.onboard_library(&lib1_serial, LibraryOnboardOptions { auto_resume: Some(false), ..Default::default() }),
+            Err(ClientError::Rejected { status: 409, body }) if body.contains("onboard_conflict")
+        ));
+    }).await.unwrap();
     task1.abort();
     peer_task.abort();
 
