@@ -80,6 +80,10 @@ fn onboard_unavailable(response: &Response) -> bool {
         )
 }
 
+fn onboard_result_unknown(response: &Response) -> bool {
+    response.status == 503 && response.json()["error"] == "onboard_indeterminate"
+}
+
 impl FdbClient {
     /// 按机械手序列号首次提交或幂等接续。成功时返回当前纳管状态。
     pub fn onboard_library(
@@ -106,7 +110,12 @@ impl FdbClient {
                 Some(&body),
                 &[("Content-Type", "application/json")],
                 |response| response.status != 404,
-                onboard_unavailable,
+                |response| {
+                    if onboard_result_unknown(response) {
+                        uncertain.set(true);
+                    }
+                    onboard_unavailable(response)
+                },
                 &uncertain,
             )
             .map_err(|err| match err {
@@ -116,7 +125,7 @@ impl FdbClient {
         let authoritative_conflict =
             response.status == 409 && response.json()["error"] == "onboard_conflict";
         if response.status == 404
-            || response.status == 503 && response.json()["error"] == "onboard_indeterminate"
+            || onboard_result_unknown(&response)
             || uncertain.get() && !matches!(response.status, 200 | 202) && !authoritative_conflict
         {
             return Err(indeterminate());
@@ -256,6 +265,24 @@ mod tests {
         let client = FdbClient::new([first, peer])
             .unwrap()
             .with_timeouts(Duration::from_secs(2), Duration::from_millis(150));
+        assert!(matches!(
+            client.onboard_library("IBM-01", LibraryOnboardOptions::default()),
+            Err(ClientError::Indeterminate(_))
+        ));
+        first_task.join().unwrap();
+        peer_task.join().unwrap();
+    }
+
+    #[test]
+    fn preflight_conflict_on_peer_cannot_override_indeterminate_admission() {
+        let (first, first_task) = server(
+            response(503, r#"{"error":"onboard_indeterminate"}"#),
+            Duration::ZERO,
+        );
+        let (peer, peer_task) = server(response(409, r#"{"error":"pr_occupied"}"#), Duration::ZERO);
+        let client = FdbClient::new([first, peer])
+            .unwrap()
+            .with_timeouts(Duration::from_secs(2), Duration::from_secs(1));
         assert!(matches!(
             client.onboard_library("IBM-01", LibraryOnboardOptions::default()),
             Err(ClientError::Indeterminate(_))
