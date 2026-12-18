@@ -1,0 +1,35 @@
+<!doctype html>
+<!-- 由 tools/generate-shared-ie.py 从 docs/shared-ie-media-move.md 生成 -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>共享 I/E 搬带与动态归槽设计 · Tape Vault · PR #81</title>
+<style>
+*{box-sizing:border-box}html{scroll-padding-top:18px}body{margin:0;color:#18343c;background:#f5f7f6;font:16px/1.85 system-ui,"Microsoft YaHei",sans-serif}header{background:#102f38;color:white;border-bottom:4px solid #54c3ad}
+.wrap,main{width:min(1390px,94%);margin:auto}.wrap{padding:38px 0 40px;display:flex;align-items:center;justify-content:space-between;gap:24px}.brand{font:600 13px monospace;letter-spacing:.14em;color:#92dfd0}h1{font-size:clamp(26px,3vw,42px);line-height:1.35;margin:16px 0 10px}header p{color:#c0d9dd;margin:0}svg{width:390px;max-width:100%;height:auto;flex-shrink:0}
+main{display:grid;grid-template-columns:226px minmax(0,1fr);gap:34px;padding:28px 0}nav{position:sticky;top:16px;align-self:start;max-height:calc(100vh - 32px);overflow:auto}nav a{display:block;text-decoration:none;font-size:14px;line-height:1.5;padding:6px 8px;border-left:3px solid transparent;color:#37525c}nav a span{font:12px monospace;color:#63838c;margin-right:12px}nav a:hover,nav .on{background:#daeee9;color:#085c52;border-color:#088573}nav b{display:block;padding:3px 10px 10px}article{min-width:0;overflow-wrap:anywhere}
+section{padding:clamp(16px,3vw,36px);margin-bottom:22px;border:1px solid #d8e4e2;background:white;border-radius:12px}h2{font-size:clamp(21px,2vw,27px);line-height:1.45;margin:0 0 18px;letter-spacing:.01em}h3{font-size:19px;color:#116d65;margin:26px 0 8px}strong{color:#113f44}a{color:#026d65}article>p:first-of-type{padding:14px 20px;background:#fff4da;border-left:4px solid #c58a2b;margin:0 0 18px;color:#714d16}p{margin:12px 0}code{font: .91em/1.65 ui-monospace,monospace;background:#edf4f4;color:#134f5a;padding:2px 4px;border-radius:4px}pre{overflow:auto;padding:14px;background:#edf4f4}ol,ul{padding-left:1.5em}li{margin:9px 0}li::marker{color:#08756b;font-weight:700}
+.table{overflow:auto;margin:18px 0;border-radius:8px;border:1px solid #d6e4e3}table{border-spacing:0;width:100%;min-width:620px;font-size:15px;line-height:1.72}th,td{text-align:left;vertical-align:top;padding:12px 15px}th{background:#20515b;color:white;font-weight:600}td{border-top:1px solid #dfebea}td:first-child{min-width:9em;font-weight:550;color:#204951}tr:nth-child(even){background:#f5f9f8}tbody tr:hover{background:#e7f6f2}#decision .table:nth-of-type(2) td:first-child{width:30%}#decision .table:nth-of-type(2) tr:last-child{background:#e1f5ed}button,select{font:inherit;color:inherit}select{display:none}footer{font-size:14px;color:#486065}a:focus-visible,select:focus-visible{outline:3px solid #d19426}
+@media(max-width:970px){main{display:block;padding-top:12px}nav{display:none}select{display:block;position:sticky;top:0;width:100%;background:white;padding:10px;border:1px solid #bfd3d0;border-radius:6px;margin-bottom:12px}html{scroll-padding-top:62px}.wrap{flex-wrap:wrap;padding:26px 0}svg{width:340px}body{font-size:15px}section{margin-bottom:14px}}
+@media print{nav,select,svg{display:none}main,.wrap{display:block;width:100%}header,header p,.brand{background:white;color:black}section{padding:0;border:0}body,table{font-size:10pt;background:white}.table,pre{overflow:visible;white-space:pre-wrap}table{min-width:0}th{color:black;background:#eee}tr,h2,h3{break-inside:avoid}h2,h3{break-after:avoid}}
+</style></head>
+<body id="top"><header><div class="wrap"><div><div class="brand">TAPE VAULT　 /　 PR #81　 /　 动态归槽设计</div>
+<h1>共享 I/E 搬带与动态归槽</h1><p>逻辑库归属保持不变，存储位置随实际搬运更新。</p></div>
+<svg viewBox="0 0 390 146" role="img" aria-label="T001 从共享 I/E 101 回到 A 库的 1002，原槽 1001 已被 T004 占用">
+<g fill="none" stroke="#699199"><rect x="171" y="2" width="217" height="142" rx="12"/><rect x="3" y="71" width="110" height="50" rx="7"/><rect x="191" y="36" width="177" height="38" rx="6"/></g>
+<rect x="191" y="85" width="177" height="40" rx="6" fill="#91e3c9"/>
+<path d="M114 96 H147 V105 H185 M177 99 L185 105 L177 111" stroke="#91e3c9" fill="none" stroke-width="2"/>
+<g fill="#c3dadd" font-size="14"><text x="191" y="25">逻辑库 A</text><text x="5" y="58">共享 I/E · 101</text><text x="34" y="102" fill="white">T001</text><text x="208" y="60">1001　　 T004</text><text x="208" y="110" fill="#103934" font-weight="bold">1002　　 T001</text></g></svg>
+</div></header>
+<main><nav aria-label="章节导航"><b>设计目录</b>{{links}}</nav>
+<article><select aria-label="跳转章节" onchange="location.hash=this.value">{{options}}</select>
+{{body}}
+<footer>PR #81　·　单一动态归槽规则　　<a href="#top">返回顶部 ↑</a></footer>
+</article></main>
+<script>
+const sections=[...document.querySelectorAll('section')],links=document.querySelectorAll('nav a'),sel=document.querySelector('select')
+let prev=-1
+function track(){let i=0;sections.forEach((s,k)=>{if(s.getBoundingClientRect().top<110)i=k});if(prev===i)return;links[prev]?.classList.remove('on');links[i].classList.add('on');sel.selectedIndex=i;prev=i;const nav=document.querySelector('nav');if(links[i].offsetTop>nav.scrollTop+nav.clientHeight-38||links[i].offsetTop<nav.scrollTop)nav.scrollTop=Math.max(0,links[i].offsetTop-70)}
+addEventListener('scroll',track,{passive:true});track()
+</script></body></html>
