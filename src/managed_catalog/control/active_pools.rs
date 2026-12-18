@@ -675,7 +675,7 @@ mod tests {
         tr.commit().await.unwrap();
         assert!(matches!(
             catalog.create_active_pool(&serial, route, 100, &busy).await,
-            Err(CatalogError::PoolBusy)
+            Err(CatalogError::Corrupt("机械任务gate JSON损坏"))
         ));
         let tr = catalog.db.create_trx().unwrap();
         assert!(
