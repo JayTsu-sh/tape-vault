@@ -387,8 +387,9 @@ pub(super) use library_handoff::require_handoff_released;
 pub(crate) use library_handoff::{OfflineLogicalLibraryInventory, OfflineSharedIeInventory};
 #[cfg(feature = "fdb")]
 pub use library_handoff::{
-    activate_logical_library_offline, apply_shared_ie_layout_offline, logical_activation_device_scope,
-    verify_library_acquire_offline, verify_library_release_offline,
+    activate_logical_library_offline, apply_shared_ie_layout_offline,
+    logical_activation_device_scope, verify_library_acquire_offline,
+    verify_library_release_offline,
 };
 
 /// Shared catalog identity for independently fenced physical actors.
@@ -562,6 +563,16 @@ pub(in crate::daemon) fn test_inventory() -> (ElementAddressMap, Vec<ElementStat
     .into_iter()
     .map(|(element_type, address)| {
         let full = address == map.storage_start;
+        let drive_id =
+            (element_type == DataTransfer).then(|| format!("SIMDRV{:04}", address - map.dt_start));
+        let drive_identifier =
+            drive_id
+                .as_ref()
+                .map(|serial| crate::changer::element::DriveIdentifier {
+                    code_set: 2,
+                    identifier_type: 0,
+                    raw: serial.as_bytes().to_vec(),
+                });
         ElementStatus {
             address,
             element_type,
@@ -577,9 +588,8 @@ pub(in crate::daemon) fn test_inventory() -> (ElementAddressMap, Vec<ElementStat
             medium_type: Some(1),
             volume_tag: full.then(|| "TEST01L8".into()),
             source_address: None,
-            drive_id: (element_type == DataTransfer)
-                .then(|| format!("SIMDRV{:04}", address - map.dt_start)),
-            drive_identifier: None,
+            drive_id,
+            drive_identifier,
         }
     })
     .collect();

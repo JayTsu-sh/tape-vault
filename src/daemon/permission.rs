@@ -219,6 +219,13 @@ impl GuardedTransport {
 }
 
 impl ScsiTransport for GuardedTransport {
+    fn wait_for_device_path(&self, permit_deadline: Instant) -> Result<bool> {
+        let deadline = self.check(&[])?.min(permit_deadline);
+        let rechecked = self.inner.wait_for_device_path(deadline)?;
+        self.check(&[])?;
+        Ok(rechecked)
+    }
+
     fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult> {
         self.check_before_dispatch(cdb)?;
         let result = self.inner.execute_no_data(cdb, timeout_ms);

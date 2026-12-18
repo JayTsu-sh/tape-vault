@@ -3070,6 +3070,21 @@ mod tests {
                 .any(|reason| reason.code == "dvcid_mismatch")
         );
 
+        let mut incomplete = report.clone();
+        let alternative = &mut incomplete.changers[0].paths[1];
+        alternative.observed_drive_count = Some(2);
+        alternative.loaded_drive_serials = None;
+        alternative.dvcid_unavailable = true;
+        let conflicting_count =
+            aggregate_cluster_discovery(vec![(1, None, incomplete)], Vec::new(), &BTreeSet::new());
+        let err = validate_preflight(&conflicting_count, "CH-DUAL-WWPN", Some(wwpn_a)).unwrap_err();
+        assert_eq!(err.status, StatusCode::PRECONDITION_FAILED);
+        assert!(
+            err.blocking_reasons
+                .iter()
+                .any(|reason| reason.code == "dvcid_mismatch")
+        );
+
         let mut missing = report.clone();
         missing.changers[0].paths[0].pr = None;
         let incomplete = aggregate_cluster_discovery(

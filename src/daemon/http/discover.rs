@@ -1150,6 +1150,28 @@ pub fn aggregate_cluster_discovery(
                     }
                 }
             }
+            let conflicting_counts: Vec<_> = nodes
+                .iter()
+                .flat_map(|node| {
+                    node.changer_path_details.iter().filter_map(|path| {
+                        path.observed_drive_count
+                            .filter(|&count| usize::from(count) != first_set.len())
+                            .map(|count| format!("{} {}={count}", node.node_id, path.device_path))
+                    })
+                })
+                .collect();
+            if !conflicting_counts.is_empty() {
+                has_dvcid_blocker = true;
+                blocking_reasons.push(BlockingReason {
+                    code: "dvcid_mismatch".into(),
+                    message: format!(
+                        "机械手 {changer_serial} 的路径报告驱动器数量与已核验的 {} 台不符（{}）",
+                        first_set.len(),
+                        conflicting_counts.join(", ")
+                    ),
+                    device_serial: Some(changer_serial.clone()),
+                });
+            }
             if !conflict_nodes.is_empty() {
                 has_dvcid_blocker = true;
                 let node_list: Vec<String> =

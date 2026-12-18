@@ -460,7 +460,20 @@ impl ActiveMediaReader<'_> {
         let checked = Guard::new(&tracked, || {
             reject_error()?;
             check_local()?;
-            if !bracketed_read.get() {
+            let round = body_reader.key.round();
+            let path_deadline = self
+                .permission
+                .deadline(round, Phase::Serving)
+                .or_else(|| self.permission.deadline(round, Phase::Execution))
+                .ok_or_else(|| TapeError::OwnershipLost {
+                    device: body_reader.device.identity().into(),
+                    detail: "读取设备的执行许可已失效".into(),
+                })?;
+            let path_rechecked = self.device.wait_for_device_path(path_deadline)?;
+            if path_rechecked {
+                check_local()?;
+            }
+            if path_rechecked || !bracketed_read.get() {
                 let start = measure.then(Instant::now);
                 reservation.verify(body_reader.device, body_reader.key, check_local)?;
                 check_local()?;
