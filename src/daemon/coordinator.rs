@@ -12,6 +12,8 @@ use super::raft_store::RaftStorageView;
 use super::state::{Command, ControlState};
 use crate::error::{Result, TapeError};
 
+const OWNER_CHECKS_PER_VALIDITY: u32 = 4;
+
 struct Check {
     context: Vec<u8>,
     term: u64,
@@ -95,7 +97,7 @@ pub(super) struct Coordinator {
     report_sequence: u64,
     reports: VecDeque<Command>,
     pending: VecDeque<PendingReport>,
-    check: Option<Check>,
+    checks: VecDeque<Check>,
     serial: u64,
     next_check: Instant,
     next_report: Instant,
@@ -160,7 +162,7 @@ impl Coordinator {
             report_sequence: 0,
             reports: VecDeque::new(),
             pending: VecDeque::new(),
-            check: None,
+            checks: VecDeque::new(),
             serial: 0,
             next_check: now,
             next_report: now,
@@ -503,7 +505,7 @@ impl Coordinator {
             self.next_report = now;
             self.reports.clear();
             self.retire_pending();
-            self.check = None;
+            self.checks.clear();
             self.next_check = now;
         }
         if let Some(round) = own {
@@ -551,6 +553,14 @@ impl Coordinator {
                 });
             }
             if directory_ready && now >= self.cooldown_until && now >= self.next_check {
+                let term = node.raft.term;
+                self.checks.retain(|check| {
+                    check.term == term && check.phase == phase && check.deadline > now
+                });
+                // Later reads overlap earlier ones without superseding their original deadlines.
+                if self.checks.len() == OWNER_CHECKS_PER_VALIDITY as usize {
+                    self.checks.pop_front();
+                }
                 self.serial += 1;
                 let context = format!(
                     "owner:{}:{}:{}:{}:{}",
@@ -561,15 +571,15 @@ impl Coordinator {
                     self.serial
                 )
                 .into_bytes();
-                self.check = Some(Check {
+                self.checks.push_back(Check {
                     context: context.clone(),
-                    term: node.raft.term,
+                    term,
                     round,
                     phase,
                     deadline: now + self.cfg.validity,
                 });
                 node.read_index(context);
-                self.next_check = now + self.cfg.validity / 4;
+                self.next_check = now + self.cfg.validity / OWNER_CHECKS_PER_VALIDITY;
             }
             if !self.started && self.catalog_ready && self.permission.allows(round, Phase::Fencing)
             {
@@ -718,9 +728,9 @@ impl Coordinator {
         applied: u64,
         directory_ready: bool,
     ) {
-        let Some(check) = self.check.as_ref() else {
+        if !directory_ready || ctl.executor_instance != self.instance || reads.is_empty() {
             return;
-        };
+        }
         let current_phase = if ctl.executor_ready {
             Phase::Serving
         } else if ctl.executor.as_ref().is_some_and(|e| e.fenced) {
@@ -728,22 +738,25 @@ impl Coordinator {
         } else {
             Phase::Fencing
         };
-        if directory_ready
-            && node.raft.term == check.term
-            && check.phase == current_phase
-            && ctl.executor_instance == self.instance
-            && ctl
-                .executor
-                .as_ref()
-                .is_some_and(|e| e.node == self.id && e.round == check.round)
-            && reads
-                .iter()
-                .any(|r| r.request_ctx == check.context && r.index <= applied)
-        {
-            self.permission
-                .renew(check.round, check.phase, check.deadline);
-            self.check = None;
-        }
+        let Some(executor) = ctl.executor.as_ref().filter(|e| e.node == self.id) else {
+            return;
+        };
+        let now = Instant::now();
+        let Some(confirmed) = self.checks.iter().rposition(|check| {
+            check.term == node.raft.term
+                && check.phase == current_phase
+                && check.round == executor.round
+                && check.deadline > now
+                && reads
+                    .iter()
+                    .any(|r| r.request_ctx == check.context && r.index <= applied)
+        }) else {
+            return;
+        };
+        let check = &self.checks[confirmed];
+        self.permission
+            .renew(check.round, check.phase, check.deadline);
+        self.checks.drain(..=confirmed);
     }
 }
 
@@ -849,6 +862,62 @@ mod placement_tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.root).unwrap();
         }
+    }
+
+    #[test]
+    fn accepts_older_unexpired_read_index_after_sending_the_next_check() {
+        let mut case = Case::new();
+        case.control.executor.as_mut().unwrap().node = 2;
+        case.coordinator.set_placement(Some((2, 1)));
+        case.tick();
+
+        let first = case.coordinator.checks.back().unwrap();
+        let first_context = first.context.clone();
+        let first_deadline = first.deadline;
+        case.coordinator.next_check = Instant::now();
+        case.tick();
+        let next_context = case.coordinator.checks.back().unwrap().context.clone();
+        assert_ne!(first_context, next_context);
+
+        case.coordinator.confirm(
+            vec![ReadState {
+                index: 43,
+                request_ctx: first_context.clone(),
+            }],
+            &case.node,
+            &case.control,
+            42,
+            true,
+        );
+        assert!(!case.coordinator.permission.allows(42, Phase::Serving));
+
+        case.coordinator.confirm(
+            vec![ReadState {
+                index: 43,
+                request_ctx: first_context,
+            }],
+            &case.node,
+            &case.control,
+            43,
+            true,
+        );
+        assert_eq!(
+            case.coordinator.permission.deadline(42, Phase::Serving),
+            Some(first_deadline)
+        );
+
+        case.coordinator.permission.close(42);
+        case.coordinator.confirm(
+            vec![ReadState {
+                index: 43,
+                request_ctx: next_context,
+            }],
+            &case.node,
+            &case.control,
+            43,
+            true,
+        );
+        assert!(!case.coordinator.permission.allows(42, Phase::Serving));
     }
 
     #[test]
