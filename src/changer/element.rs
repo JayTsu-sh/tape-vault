@@ -40,7 +40,7 @@ pub struct ElementAddressMap {
 }
 
 /// 单个 Element 的状态
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ElementStatus {
     /// Element 地址
     pub address: u16,
@@ -50,6 +50,11 @@ pub struct ElementStatus {
     pub full: bool,
     /// Access 位；机械手 descriptor 没有该字段。
     pub accessible: Option<bool>,
+    /// InEnab 和 ExEnab 只存在于 I/E 元素描述符。
+    pub import_enabled: Option<bool>,
+    pub export_enabled: Option<bool>,
+    /// I/E 描述符的 ImpExp 位，表示介质由操作员放入。
+    pub operator_inserted: Option<bool>,
     /// Except 位；异常细节保留原始 ASC/ASCQ。
     pub exception: bool,
     pub asc: u8,
@@ -117,6 +122,9 @@ mod tests {
             element_type: ElementType::DataTransfer,
             full: false,
             accessible: Some(true),
+            import_enabled: None,
+            export_enabled: None,
+            operator_inserted: None,
             exception: false,
             asc: 0,
             ascq: 0,

@@ -25,26 +25,47 @@ impl<'a> MediumChanger<'a> {
 
     /// 获取 element 地址映射（MODE SENSE page 0x1D）
     pub fn load_address_map(&mut self) -> Result<&ElementAddressMap> {
+        self.address_map = None;
         let cdb_bytes = cdb::mode_sense_10(0x1D, 255);
         let mut buf = [0u8; 255];
         let result = retry_unit_attention("changer", || {
             self.device.execute_read(&cdb_bytes, &mut buf, 30_000)
         })?;
 
+        let transferred = result.good_transfer(buf.len())?;
+        if transferred < 8 {
+            return Err(TapeError::InvalidResponse {
+                expected: 8,
+                actual: transferred,
+            });
+        }
         // 解析 Mode Parameter Header (10-byte 版本: 8 字节 header)
         // 然后是 Block Descriptor（如果有），然后是 Page 数据
         let header_len = 8;
         let bd_len = u16::from_be_bytes([buf[6], buf[7]]) as usize;
         let page_offset = header_len + bd_len;
 
-        if page_offset + 20 > result.transferred {
+        let declared = usize::from(u16::from_be_bytes([buf[0], buf[1]])) + 2;
+        let descriptor_size = if buf[4] & 1 != 0 { 16 } else { 8 };
+        if declared > transferred || !bd_len.is_multiple_of(descriptor_size) {
+            return Err(TapeError::NotReady(
+                "MODE SENSE 响应或块描述符长度异常".into(),
+            ));
+        }
+        if page_offset + 20 > declared {
             return Err(TapeError::InvalidResponse {
                 expected: page_offset + 20,
-                actual: result.transferred,
+                actual: declared,
             });
         }
 
-        let page = &buf[page_offset..];
+        let page = &buf[page_offset..declared];
+        // PS 可变。SPF 必须为零，避免将子页头解释为地址。
+        if page[0] & 0x7f != 0x1d || page[1] < 18 || 2 + usize::from(page[1]) > page.len() {
+            return Err(TapeError::NotReady(
+                "MODE SENSE 未返回完整的 0x1D 地址页".into(),
+            ));
+        }
         // Page 0x1D: Element Address Assignment
         // Byte 2-3: First Transport Element Address
         // Byte 4-5: Number of Transport Elements
@@ -66,6 +87,26 @@ impl<'a> MediumChanger<'a> {
             dt_count: u16::from_be_bytes([page[16], page[17]]),
         };
 
+        let mut ranges = [
+            (map.transport_start, map.transport_count),
+            (map.storage_start, map.storage_count),
+            (map.ie_start, map.ie_count),
+            (map.dt_start, map.dt_count),
+        ];
+        ranges.sort_unstable();
+        let mut end = 0;
+        for (start, count) in ranges {
+            if count == 0 {
+                continue;
+            }
+            let start = u32::from(start);
+            if start < end || start + u32::from(count) > 65536 {
+                return Err(TapeError::NotReady(
+                    "机械手元素地址重叠或超出 16 位范围".into(),
+                ));
+            }
+            end = start + u32::from(count);
+        }
         debug!("Element Address Map: {:?}", map);
         Ok(&*self.address_map.insert(map))
     }
@@ -107,7 +148,8 @@ impl<'a> MediumChanger<'a> {
             self.device.execute_read(&cdb_bytes, &mut buf, 60_000)
         })?;
 
-        let elements = parse_element_status_data(&buf[..result.transferred])?;
+        let transferred = result.good_transfer(buf.len())?;
+        let elements = parse_element_status_data(&buf[..transferred])?;
         // This call requests the whole map. A protocol-valid partial reply is
         // still insufficient to infer absence or choose a mechanical target.
         if elements.len() != total_u32 as usize {
@@ -262,7 +304,7 @@ impl<'a> MediumChanger<'a> {
             });
         }
         let src = map.ie_start + ie_offset;
-        let dst = map.storage_start + storage_slot - 1;
+        let dst = map.storage_start + (storage_slot - 1);
         info!(
             "导入: I/E {} ({:#06x}) → slot {} ({:#06x})",
             ie_offset, src, storage_slot, dst
@@ -289,7 +331,7 @@ impl<'a> MediumChanger<'a> {
                 reason: format!("I/E 偏移 {} 越界（可用 0..{}）", ie_offset, map.ie_count),
             });
         }
-        let src = map.storage_start + storage_slot - 1;
+        let src = map.storage_start + (storage_slot - 1);
         let dst = map.ie_start + ie_offset;
         info!(
             "导出: slot {} ({:#06x}) → I/E {} ({:#06x})",
@@ -462,6 +504,10 @@ fn parse_descriptor(
         full,
         // IBM TS4300 SC27-4641-00，printed50–58；固定 descriptor 前缀为12字节。
         accessible: (element_type != ElementType::Transport).then_some(desc[2] & 0x08 != 0),
+        import_enabled: (element_type == ElementType::ImportExport).then_some(desc[2] & 0x20 != 0),
+        export_enabled: (element_type == ElementType::ImportExport).then_some(desc[2] & 0x10 != 0),
+        operator_inserted: (element_type == ElementType::ImportExport)
+            .then_some(desc[2] & 0x02 != 0),
         exception: desc[2] & 0x04 != 0,
         asc: desc.get(4).copied().unwrap_or(0),
         ascq: desc.get(5).copied().unwrap_or(0),
@@ -555,6 +601,28 @@ mod tests {
     }
 
     #[test]
+    fn ie_direction_bits_are_independent_and_do_not_apply_to_storage() {
+        for (bits, import, export) in [(0x20, true, false), (0x10, false, true), (0, false, false)]
+        {
+            let mut report = one_element_report();
+            report[8] = 3;
+            report[18] = 0x08 | bits;
+            let rows = parse_element_status_data(&report).unwrap();
+            assert_eq!(rows[0].import_enabled, Some(import));
+            assert_eq!(rows[0].export_enabled, Some(export));
+            assert_eq!(rows[0].operator_inserted, Some(false));
+            report[18] |= 0x03;
+            let rows = parse_element_status_data(&report).unwrap();
+            assert_eq!(rows[0].operator_inserted, Some(true));
+            report[8] = 2;
+            let rows = parse_element_status_data(&report).unwrap();
+            assert_eq!(rows[0].import_enabled, None);
+            assert_eq!(rows[0].export_enabled, None);
+            assert_eq!(rows[0].operator_inserted, None);
+        }
+    }
+
+    #[test]
     fn cleaning_barcode_fallback_does_not_classify_data_l1() {
         use crate::changer::element::cleaning_source;
         for barcode in ["CLNU03L1", "CLN001", "CLNI01L1"] {
@@ -580,6 +648,134 @@ mod tests {
         bytes[16..18].copy_from_slice(&1001u16.to_be_bytes());
         bytes
     }
+    use crate::scsi::{device::ScsiResult, sense::SenseInfo};
+
+    #[derive(Default)]
+    struct FixedReport {
+        count: u16,
+        failure: std::cell::Cell<Option<(u8, u8)>>,
+        corrupt: std::cell::Cell<Option<(usize, u8)>>,
+    }
+    impl ScsiTransport for FixedReport {
+        fn identity(&self) -> &str {
+            "fixed-map"
+        }
+        fn execute_read(&self, cdb: &[u8], buf: &mut [u8], _: u32) -> Result<ScsiResult> {
+            let transferred = match cdb[0] {
+                0x5a => {
+                    assert_eq!(cdb[2] & 0x3f, 0x1d);
+                    buf[1] = 26;
+                    buf[8..10].copy_from_slice(&[0x1d, 18]);
+                    buf[14..16].copy_from_slice(&1001u16.to_be_bytes());
+                    buf[16..18].copy_from_slice(&self.count.to_be_bytes());
+                    if let Some((offset, value)) = self.corrupt.get() {
+                        buf[offset] = value;
+                    }
+                    28
+                }
+                0xb8 => {
+                    let report = one_element_report();
+                    buf[..report.len()].copy_from_slice(&report);
+                    report.len()
+                }
+                _ => panic!("意外的读取命令 {cdb:?}"),
+            };
+            Ok(ScsiResult {
+                status: if self.failure.get() == Some((cdb[0], cdb[1])) {
+                    2
+                } else {
+                    0
+                },
+                sense: SenseInfo::from_bytes(&[]),
+                transferred,
+                duration_ms: 1,
+            })
+        }
+        fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+            panic!("盘点不得写入")
+        }
+        fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+            panic!("盘点不得移动介质")
+        }
+    }
+
+    #[test]
+    fn invalid_refresh_discards_the_previous_address_map() {
+        let report = FixedReport {
+            count: 1,
+            ..Default::default()
+        };
+        let mut changer = MediumChanger::new(&report);
+        for invalid in [
+            (8, 0x1c),
+            (8, 0x5d),
+            (1, 6),
+            (1, 27),
+            (9, 0),
+            (9, 19),
+            (7, 255),
+            (12, 4),   // 传输元素范围与存储槽重叠
+            (16, 255), // 存储槽范围超过 u16
+        ] {
+            report.corrupt.set(None);
+            changer.load_address_map().unwrap();
+            report.corrupt.set(Some(invalid));
+            assert!(changer.load_address_map().is_err(), "{invalid:?}");
+            assert!(changer.address_map().is_none());
+            assert!(matches!(
+                changer.read_all_status(),
+                Err(TapeError::NotReady(_))
+            ));
+            assert!(matches!(
+                changer.move_medium(1, 2),
+                Err(TapeError::NotReady(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn complete_status_requires_every_mapped_address_even_for_a_valid_short_report() {
+        let read = |count| {
+            let report = FixedReport {
+                count,
+                ..Default::default()
+            };
+            let mut changer = MediumChanger::new(&report);
+            changer.load_address_map().unwrap();
+            changer.read_all_status()
+        };
+        assert_eq!(read(1).unwrap().len(), 1);
+        assert!(matches!(read(2), Err(TapeError::Refused { .. })));
+    }
+
+    #[test]
+    fn inventory_rejects_failed_completions() {
+        // Valid bytes with CHECK CONDITION and no sense never prove state.
+        let rejected = |error| {
+            matches!(
+                error,
+                TapeError::ScsiCommand {
+                    status: 2,
+                    sense: Some(_),
+                    ..
+                }
+            )
+        };
+
+        let report = FixedReport {
+            count: 1,
+            ..Default::default()
+        };
+        let mut changer = MediumChanger::new(&report);
+        changer.load_address_map().unwrap();
+        report.failure.set(Some((0x5a, 0)));
+        assert!(rejected(changer.load_address_map().unwrap_err()));
+        assert!(changer.address_map().is_none());
+        report.failure.set(Some((0xb8, 0x10)));
+        changer.load_address_map().unwrap();
+        assert!(rejected(changer.read_all_status().unwrap_err()));
+    }
+
     #[test]
     fn complete_status_rejects_every_truncated_prefix_and_inconsistent_counts() {
         let bytes = one_element_report();
@@ -698,56 +894,6 @@ mod tests {
                 parse_element_status_data(&descriptor_report(4, flags, &descriptor)).unwrap();
             assert_eq!(rows[0].drive_id.as_deref(), Some("ABC"));
         }
-    }
-    #[test]
-    fn complete_status_requires_every_mapped_address_even_for_a_valid_short_report() {
-        use crate::scsi::{device::ScsiResult, sense::SenseInfo};
-
-        struct FixedReport(u16);
-        impl ScsiTransport for FixedReport {
-            fn identity(&self) -> &str {
-                "fixed-map"
-            }
-            fn execute_read(&self, cdb: &[u8], buf: &mut [u8], _: u32) -> Result<ScsiResult> {
-                let transferred = match cdb[0] {
-                    0x5a => {
-                        assert_eq!(cdb[2] & 0x3f, 0x1d);
-                        buf[1] = 26;
-                        buf[8..10].copy_from_slice(&[0x1d, 18]);
-                        buf[14..16].copy_from_slice(&1001u16.to_be_bytes());
-                        buf[16..18].copy_from_slice(&self.0.to_be_bytes());
-                        28
-                    }
-                    0xb8 => {
-                        let report = one_element_report();
-                        buf[..report.len()].copy_from_slice(&report);
-                        report.len()
-                    }
-                    _ => panic!("意外的读取命令 {cdb:?}"),
-                };
-                Ok(ScsiResult {
-                    status: 0,
-                    sense: SenseInfo::from_bytes(&[]),
-                    transferred,
-                    duration_ms: 1,
-                })
-            }
-            fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
-                panic!("盘点不得写入")
-            }
-            fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
-                panic!("盘点不得移动介质")
-            }
-        }
-
-        let read = |count| {
-            let report = FixedReport(count);
-            let mut changer = MediumChanger::new(&report);
-            changer.load_address_map().unwrap();
-            changer.read_all_status()
-        };
-        assert_eq!(read(1).unwrap().len(), 1);
-        assert!(matches!(read(2), Err(TapeError::Refused { .. })));
     }
 
     #[test]
