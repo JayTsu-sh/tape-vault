@@ -475,10 +475,10 @@ async fn initial_fence_admits_round_65_after_64_failures_before_register() {
     );
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
-fn existing_fence_does_not_consult_an_initial_registration_journal() {
-    use crate::managed_catalog::{ActiveLibraryRoute, ManagedCatalog, PreparedLibraryRoute};
+async fn existing_fence_does_not_consult_an_initial_registration_journal() {
+    use crate::managed_catalog::ManagedCatalog;
     use crate::scsi::onboarding_test_fixture::SimLibrary;
     use std::sync::Arc;
     use uuid::Uuid;
@@ -486,38 +486,48 @@ fn existing_fence_does_not_consult_an_initial_registration_journal() {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let namespace = Uuid::new_v4();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+    let serial = format!("EXISTING-FENCE-{namespace}");
+    let drive = &format!("DRV-{namespace}");
+    let route = catalog
+        .onboard_test_library_with_drives(&serial, namespace, &[drive])
+        .await
+        .unwrap();
     let control = DeviceCatalog {
-        catalog: Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap()),
-        serial: format!("UNROUTED-{namespace}"),
-        route: ActiveLibraryRoute {
-            route: PreparedLibraryRoute {
-                namespace,
-                revision: 1,
-            },
-            frozen_index: 0,
-            certificate_sha256: [0; 32],
-            initial_owner_epoch: 1,
-        },
+        catalog: catalog.clone(),
+        serial,
+        route,
         storage: Default::default(),
     };
     let prior = DeviceClaim { node: 1, round: 10 };
     let claim = DeviceClaim { node: 2, round: 20 };
     let library = SimLibrary::new(1, 1, 1);
+    let old_device = library.drive_as(0, 1);
+    let empty = reservation::read_handoff_status(&old_device).unwrap();
+    let initial = catalog
+        .begin_drive_read_fence(&control.serial, route, drive, prior, &empty)
+        .await
+        .unwrap();
     assert!(matches!(
-        reservation::fence(&library.drive_as(0, 1), prior.reservation()).unwrap(),
+        fence_after_intent(&control, drive, &old_device, prior, initial, &empty).unwrap(),
         reservation::FenceOutcome::Fenced { .. }
     ));
+    catalog
+        .begin_drive_read_recovery(&control.serial, route, drive, prior)
+        .await
+        .unwrap();
+    catalog
+        .confirm_idle_read_drive(&control.serial, route, drive, prior, (0, 0))
+        .await
+        .unwrap();
     let successor = library.drive_as(0, 2);
     let before = reservation::read_handoff_status(&successor).unwrap();
-    let outcome = fence_after_intent(
-        &control,
-        "DRV-1",
-        &successor,
-        claim,
-        DeviceFencePlan::Existing(Some(prior)),
-        &before,
-    )
-    .unwrap();
+    let plan = catalog
+        .begin_drive_read_fence(&control.serial, route, drive, claim, &before)
+        .await
+        .unwrap();
+    assert!(matches!(plan, DeviceFencePlan::Existing(Some(saved)) if saved == prior));
+    let outcome = fence_after_intent(&control, drive, &successor, claim, plan, &before).unwrap();
     assert!(matches!(
         outcome,
         reservation::FenceOutcome::Fenced { after, .. }
