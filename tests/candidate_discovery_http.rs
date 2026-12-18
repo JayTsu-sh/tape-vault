@@ -1,3 +1,5 @@
+#![cfg(feature = "onboarding-test-fixtures")]
+
 //! 端到端模拟多节点 HTTP 候选物理带库发现测试（无需 FDB 或真实 /dev/sg*）。
 
 use std::collections::{BTreeSet, HashMap};
@@ -11,8 +13,8 @@ use tape_rs::daemon::discovery::{
 };
 use tape_rs::daemon::http::discover::{ClusterDiscoveryResponse, DiscoverConfig, serve_discover};
 use tape_rs::error::Result;
+use tape_rs::scsi::onboarding_test_fixture::SimLibrary;
 use tape_rs::scsi::reservation::{self, ReservationKey};
-use tape_rs::scsi::sim::SimLibrary;
 
 fn alloc_addr() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

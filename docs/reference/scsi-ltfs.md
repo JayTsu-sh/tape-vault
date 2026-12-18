@@ -49,9 +49,9 @@ On the real TS4300 we see: Transport `0x0000×1`, Drives `0x0001×2`, I/E `0x006
 
 `read_all_status()` calls `READ ELEMENT STATUS` with `voltag=true` across all element types in one shot, then `parse_element_status_data` walks the response: 8-byte header → one or more Element Status Pages, each with its own 8-byte header, fixed `desc_len`, and a run of descriptors. When `desc_len >= 48` and the PVolTag flag is set, bytes `offset+12..offset+44` hold the barcode. Empty slots return 32 NUL bytes there — `String::from_utf8_lossy(...).trim()` does not strip NULs, so empty barcodes currently render as 32 `^@` chars; if that matters, filter with `tag_bytes.iter().any(|&b| b != 0)` before constructing the string.
 
-### Transport seam and simulator
+### Transport seam
 
-`scsi/transport.rs` defines `ScsiTransport` (execute_no_data / execute_read / execute_write / identity). `ScsiDevice` implements it over `SG_IO`; `scsi/sim.rs` implements it as an in-memory library (`SimLibrary::changer()` / `SimLibrary::drive(i)`) that parses the same CDB bytes. `TapeDrive`, `MediumChanger`, `Mam`, `LtfsVolume`, `mkltfs`, `standard_inquiry` and `sync_from_device` all take `&dyn ScsiTransport`, so `&ScsiDevice` call sites coerce without change. Status classification is shared via `device::finish_command`, so filemark detection is `Ok(transferred = 0)` and BLANK CHECK is `ScsiCommand { sense_key: 0x08 }` on both. The simulator models records/filemarks per partition, buffered-vs-flushed objects (`SimLibrary::power_cut()` drops unflushed), and per-opcode fault injection (`Fault { opcode, action, after, remaining }`). Integration tests in `tests/` run the full LTFS path on it; a simulator pass never substitutes for hardware verification.
+[ScsiTransport](../../src/scsi/transport.rs) 定义命令传输接口。[ScsiDevice](../../src/scsi/device.rs) 通过 SG_IO 执行实际命令。固定应答测试只能核对预设的命令与结果，不能证明硬件行为。
 
 ### Sense flags and UNIT ATTENTION
 
@@ -106,7 +106,7 @@ For server startup, control requests, drive ownership, catalog transactions, and
 
 ### Commit semantics (S3–S5; low-level legacy Full commit, not the managed Incremental contract)
 
-`LtfsVolume` keeps two indexes: `working` (includes uncommitted appends; `pending_files()`) and `index` (the published committed view served by `list`/`read_file_to_writer`/`index()`). `commit` runs the device steps in stages (`locate`, `opening_fm`, `index_records`, `closing_fm`, `index_partition` (filemark + index + filemark from block 4), `barrier`, `vci`) and on any failure returns `TapeError::CommitFailed { stage, .. }`, freezes the volume (`writable() == false`, further `append_file`/`commit` return `RecoveryRestricted`) and leaves the published view untouched. A failed commit is "result indeterminate": the caller must remount and let the recovery protocol decide — the DP index may be complete (stages `index_partition` and later) even though the call failed. `unmount` no longer auto-commits a frozen volume. `tests/sim_commit_faults.rs` covers each stage plus the 04 "threading scenario" (files 甲/乙 under three fault branches recovered by a fresh instance).
+`LtfsVolume` keeps two indexes: `working` (includes uncommitted appends; `pending_files()`) and `index` (the published committed view served by `list`/`read_file_to_writer`/`index()`). `commit` runs the device steps in stages (`locate`, `opening_fm`, `index_records`, `closing_fm`, `index_partition` (filemark + index + filemark from block 4), `barrier`, `vci`) and on any failure returns `TapeError::CommitFailed { stage, .. }`, freezes the volume (`writable() == false`, further `append_file`/`commit` return `RecoveryRestricted`) and leaves the published view untouched. A failed commit is "result indeterminate": the caller must remount and let the recovery protocol decide — the DP index may be complete (stages `index_partition` and later) even though the call failed. `unmount` no longer auto-commits a frozen volume. [Fixed replies](../../src/ltfs/volume/commit_tests.rs) cover commit failure boundaries. Physical recovery after loss of power or remount requires separate validation.
 
 ### Core volume state (D03; historical in-process sequencer)
 
@@ -125,7 +125,7 @@ Timeouts are baked into each call site (ms): INQUIRY 10s, MODE SENSE 30s, READ E
 - Errors: every fallible function returns `crate::error::Result<T>` (alias for `Result<T, TapeError>`). `nix::errno::Errno` and `std::io::Error` have `From` impls; don't wrap them manually.
 - Logging: `info!` for user-visible milestones, `debug!` for per-CDB detail. User-facing output in `main.rs` uses `println!` directly.
 - Hardware scenarios: `examples/hw_tapers.rs` runs the D02 recovery scenarios on a real drive. It is destructive (mkltfs per scenario), requires `TAPE_RS_HW_DRIVE` and `TAPE_RS_HW_SERIAL`, and refuses to run unless the drive's VPD 0x80 serial matches. It is an example rather than a `#[test]` because libtest needs GLIBC_2.39 (`pidfd_spawnp`) and the lab hosts run glibc 2.34.
-- Tests: unit tests live next to the code; `tests/sim_ltfs.rs` and `tests/sim_recovery.rs` exercise the full stack on `SimTransport` and run anywhere (`cargo test`). Anything touching `/dev/sg*` must stay behind an env var or `#[ignore]` — CI and non-hardware hosts can't run it.
+- Tests use fixed replies and recorded data. Anything touching `/dev/sg*` must stay behind an env var or `#[ignore]` — CI and non-hardware hosts can't run it.
 
 ### Reclaim initialization recovery (2026-09-27; historical Raft implementation, current managed protocol see native-reclaim.md)
 

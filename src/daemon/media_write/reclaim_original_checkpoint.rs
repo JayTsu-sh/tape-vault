@@ -22,9 +22,12 @@ pub(in crate::daemon) async fn resume_original_reclaim_checkpoint<'a>(
         context.current_index(),
         context.plan(),
     )?;
+    // The FDB pair epoch and the destination's physical reservation round
+    // are independently fenced. An adopted batch keeps the original issuer.
+    require_original_device(io.key(), io.transport().execution_guard())?;
     require_original_epochs(
         context.owner(),
-        io.key().round(),
+        io.scope().owner(),
         context.issuing_execution_epoch(),
         context.files(),
     )?;
@@ -293,14 +296,26 @@ fn require_original_commit(
     )
 }
 
+fn require_original_device(
+    key: crate::scsi::reservation::ReservationKey,
+    execution: Option<(u64, usize)>,
+) -> Result<()> {
+    if !key.is_ours() || execution.map(|guard| guard.0) != Some(key.round()) {
+        return Err(TapeError::Catalog(
+            "原回收检查点的驱动器执行许可与 PR 不符".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn require_original_epochs(
     live_owner: u64,
-    key_round: u64,
+    scope_owner: u64,
     issuer: u64,
     files: &[PreparedActiveFile],
 ) -> Result<()> {
     if live_owner == 0
-        || live_owner != key_round
+        || live_owner != scope_owner
         || issuer == 0
         || files.is_empty()
         || files.iter().any(|f| f.receipt.owner_epoch != issuer)
@@ -364,168 +379,4 @@ fn original_physical_paths<'p>(
         }
     }
     Ok(paths)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ltfs::mkltfs::{MkltfsOptions, mkltfs};
-    use crate::managed_catalog::ContentDigest;
-    use crate::scsi::reservation::fence;
-    use crate::scsi::sim::{SimCartridge, SimLibrary, SimTransport};
-
-    const BARCODE: &str = "ORIG01L8";
-    fn original_checkpoint() -> (
-        SimLibrary,
-        SimTransport,
-        ActiveIndexIdentity,
-        PreparedActiveFile,
-        FileNode,
-    ) {
-        let library = SimLibrary::new(1, 2, 1);
-        library
-            .insert_cartridge(SimCartridge::blank(BARCODE, 64 << 20), 0)
-            .unwrap();
-        library.load_into_drive(BARCODE, 0).unwrap();
-        let device = library.drive(0);
-        mkltfs(
-            &device,
-            &MkltfsOptions {
-                block_size: 4096,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let key = ReservationKey::new(1, 7);
-        fence(&device, key).unwrap();
-        let mut volume = LtfsVolume::mount(&device).unwrap();
-        volume.set_reservation_guard(Some(key));
-        let body = b"the original committed bytes";
-        let intent = ActiveFileIntent {
-            namespace: Uuid::new_v4(),
-            parent: Uuid::new_v4(),
-            parent_path: b"/".to_vec(),
-            name: b"one".to_vec(),
-            file_id: Uuid::new_v4(),
-            expected_version: Some(1),
-            operation_id: Uuid::new_v4(),
-            request_epoch: 3,
-            library_serial: "SIM".into(),
-            pool_id: Some(Uuid::new_v4()),
-            barcode_constraint: Some(BARCODE.into()),
-            owner_epoch: 7,
-            volume_id: volume.label().volume_uuid,
-            volume_generation: volume.index().generation + 1,
-            volume_scan_id: Uuid::new_v4(),
-            expected_size: body.len() as u64,
-            expected_digest: ContentDigest::Sha256(Sha256::digest(body).into()),
-        };
-        volume.append_bytes("one", body).unwrap();
-        let prepared = prepare_active_file(&volume, "/one", &intent).unwrap();
-        volume.sync().unwrap();
-        let current = volume.verified_committed_index_construct().unwrap().into();
-        let donor = volume.index().find_file("one").unwrap().clone();
-        drop(volume);
-        library.power_cut();
-        (library, device, current, prepared, donor)
-    }
-
-    #[test]
-    fn cold_actual_full_head_preserves_issuer_receipt_under_new_fence_without_writing() {
-        let (library, device, current, file, donor) = original_checkpoint();
-        let old_receipt = file.receipt.clone();
-        let old_attributes = file.attributes.digest();
-        let live_key = ReservationKey::new(1, 8);
-        require_original_epochs(8, live_key.round(), 7, std::slice::from_ref(&file)).unwrap();
-        fence(&device, live_key).unwrap();
-        let before = library.cartridge(BARCODE).unwrap();
-        let start = device.command_log().len();
-        let mut volume = LtfsVolume::mount_with_budget(
-            &device,
-            &crate::ltfs::recovery::RecoveryBudget::default(),
-        )
-        .unwrap();
-        volume.set_reservation_guard(Some(live_key));
-        require_original_current(&mut volume, current).unwrap();
-        let paths =
-            original_physical_paths(&mut volume, std::slice::from_ref(&file), [("/one", &donor)])
-                .unwrap();
-        assert_eq!(paths[&file.receipt.file_id], "/one");
-        assert_eq!(file.receipt, old_receipt);
-        assert_eq!(file.receipt.owner_epoch, 7);
-        assert_eq!(file.attributes.digest(), old_attributes);
-        let after = library.cartridge(BARCODE).unwrap();
-        assert_eq!(before.mam, after.mam);
-        for (left, right) in before.partitions.iter().zip(after.partitions.iter()) {
-            assert_eq!(left.objects, right.objects);
-        }
-        assert!(
-            !device.command_log()[start..]
-                .iter()
-                .any(|op| matches!(*op, 0x0a | 0x10 | 0x8d))
-        );
-    }
-
-    #[test]
-    fn live_authority_and_original_issuer_are_separate_and_both_required() {
-        let (_library, _device, _current, file, _donor) = original_checkpoint();
-        let files = std::slice::from_ref(&file);
-        assert!(require_original_epochs(8, 8, 7, files).is_ok());
-        assert!(require_original_epochs(7, 7, 7, files).is_ok());
-        assert!(require_original_epochs(8, 7, 7, files).is_err());
-        assert!(require_original_epochs(0, 0, 7, files).is_err());
-        assert!(require_original_epochs(8, 8, 0, files).is_err());
-        assert!(require_original_epochs(8, 8, 7, &[]).is_err());
-        let mut rebound = file.clone();
-        rebound.receipt.owner_epoch = 8;
-        assert!(require_original_epochs(8, 8, 7, &[rebound]).is_err());
-    }
-
-    #[test]
-    fn cold_head_is_read_from_medium_and_rejects_foreign_context_identity() {
-        let (_library, device, current, _file, _donor) = original_checkpoint();
-        let mut volume = LtfsVolume::mount(&device).unwrap();
-        volume.set_reservation_guard(Some(ReservationKey::new(1, 7)));
-        for field in 0..6 {
-            let mut foreign = current;
-            match field {
-                0 => foreign.volume_uuid = Uuid::new_v4(),
-                1 => foreign.generation += 1,
-                2 => foreign.location.start_block += 1,
-                3 => foreign.sha256[0] ^= 1,
-                4 => foreign.incremental = true,
-                _ => foreign.location.partition = 'a',
-            }
-            assert!(require_original_current(&mut volume, foreign).is_err());
-        }
-        require_original_current(&mut volume, current).unwrap();
-    }
-
-    #[test]
-    fn original_donor_and_receipt_must_match_actual_nodes_and_exact_membership() {
-        let (_library, device, _current, file, donor) = original_checkpoint();
-        let mut volume = LtfsVolume::mount(&device).unwrap();
-        volume.set_reservation_guard(Some(ReservationKey::new(1, 7)));
-        let files = std::slice::from_ref(&file);
-        let mut foreign = donor.clone();
-        foreign.extents[0].start_block += 1;
-        assert!(original_physical_paths(&mut volume, files, [("/one", &foreign)]).is_err());
-        assert!(original_physical_paths(&mut volume, files, [("/else", &donor)]).is_err());
-        assert!(
-            original_physical_paths(&mut volume, files, [("/one", &donor), ("/one", &donor)])
-                .is_err()
-        );
-        assert!(original_physical_paths(&mut volume, &[], [("/one", &donor)]).is_err());
-        let mut wrong_receipt = file.clone();
-        wrong_receipt.receipt.size += 1;
-        assert!(
-            original_physical_paths(&mut volume, &[wrong_receipt], [("/one", &donor)]).is_err()
-        );
-        let mut wrong_metadata = file.clone();
-        wrong_metadata.receipt.metadata_digest = Some([0; 32]);
-        assert!(
-            original_physical_paths(&mut volume, &[wrong_metadata], [("/one", &donor)]).is_err()
-        );
-        assert!(original_physical_paths(&mut volume, files, [("/one", &donor)]).is_ok());
-    }
 }

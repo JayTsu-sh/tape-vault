@@ -1305,8 +1305,8 @@ mod onboard_tests {
     use crate::daemon::multilib::LibraryConfig;
     use crate::managed_catalog::{LibraryOnboardInput, LibraryOnboardOutcome, ManagedCatalog};
     use crate::scsi::{
+        onboarding_test_fixture::SimLibrary,
         reservation::onboard_pr_fixture::{PrRead, ReadFault},
-        sim::SimLibrary,
     };
     use uuid::Uuid;
 

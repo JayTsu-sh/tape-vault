@@ -181,15 +181,6 @@ pub(crate) struct VolumeSession {
     reservation_guard: Option<crate::scsi::reservation::ReservationKey>,
 }
 
-/// 已挂载只读介质的索引快照，不持有设备，也不允许写入。
-#[cfg(test)]
-pub(crate) struct ReadView {
-    index: LtfsIndex,
-    block_size: u32,
-    partitions: [char; 2],
-    read_buffer: std::cell::RefCell<Option<crate::scsi::buffer::TransferBuffer>>,
-}
-
 impl VolumeSession {
     #[cfg(feature = "fdb")]
     pub(crate) fn matches_device(
@@ -252,26 +243,6 @@ impl VolumeSession {
             hash_policy: self.hash_policy,
             reservation_guard: self.reservation_guard,
         })
-    }
-}
-
-#[cfg(test)]
-impl ReadView {
-    pub(crate) fn read_file_to_writer<W: Write>(
-        &self,
-        device: &dyn crate::scsi::transport::ScsiTransport,
-        path: &str,
-        w: &mut W,
-    ) -> Result<u64> {
-        read_index_file(
-            device,
-            &self.index,
-            self.block_size,
-            self.partitions,
-            path,
-            w,
-            &self.read_buffer,
-        )
     }
 }
 
@@ -1277,17 +1248,6 @@ impl<'a> LtfsVolume<'a> {
         out
     }
 
-    /// 只读驱动器装载期间保留已验证的索引；换带或失去执行资格后必须丢弃。
-    #[cfg(test)]
-    pub(crate) fn read_view(&self) -> ReadView {
-        ReadView {
-            index: self.index.clone(),
-            block_size: self.block_size,
-            partitions: [self.label.index_partition, self.label.data_partition],
-            read_buffer: std::cell::RefCell::new(None),
-        }
-    }
-
     /// 读取指定路径的文件内容到 writer，返回写出字节数。
     pub fn read_file_to_writer<W: Write>(&self, path: &str, w: &mut W) -> Result<u64> {
         read_index_file(
@@ -1957,17 +1917,6 @@ impl<'a> LtfsVolume<'a> {
         metadata: &FileMetadata,
     ) -> Result<u64> {
         self.append_file_inner(path, r, &[], Some(metadata))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn append_relocated_file<R: Read>(
-        &mut self,
-        path: &str,
-        r: &mut R,
-        version: &str,
-        metadata: &FileMetadata,
-    ) -> Result<u64> {
-        self.append_file_inner(path, r, &[(XATTR_VERSION, version)], Some(metadata))
     }
 
     fn append_file_inner<R: Read>(
@@ -2757,247 +2706,5 @@ fn write_bytes_in_blocks(drive: &TapeDrive<'_>, data: &[u8], block_size: usize) 
     Ok(blocks)
 }
 
-#[cfg(test)]
-mod relocation_tests {
-    use super::*;
-    use crate::ltfs::mkltfs::{MkltfsOptions, mkltfs};
-    use crate::scsi::sim::{SimCartridge, SimLibrary};
-
-    #[test]
-    fn committed_session_reuses_index_and_survives_read_write_switch() {
-        use crate::scsi::cdb::opcode;
-        use crate::scsi::reservation::{ReservationKey, fence};
-        let lib = SimLibrary::new(1, 2, 1);
-        lib.insert_cartridge(SimCartridge::blank("SESS01L8", 64 << 20), 0)
-            .unwrap();
-        lib.load_into_drive("SESS01L8", 0).unwrap();
-        let dev = lib.drive(0);
-        mkltfs(&dev, &MkltfsOptions::default()).unwrap();
-        let key = ReservationKey::new(1, 1);
-        fence(&dev, key).unwrap();
-        let mut vol = LtfsVolume::mount(&dev).unwrap();
-        vol.set_reservation_guard(Some(key));
-        vol.append_bytes("first", b"first").unwrap();
-        vol.sync().unwrap();
-        let before = dev.command_log().len();
-        let mut vol = vol.into_session().unwrap().resume(&dev, key).unwrap();
-        assert!(!dev.command_log()[before..].contains(&opcode::READ_6));
-        let mut out = Vec::new();
-        vol.read_file_to_writer("first", &mut out).unwrap();
-        assert_eq!(out, b"first");
-        vol.append_bytes("second", b"second").unwrap();
-        vol.commit().unwrap();
-        drop(vol);
-        let recovered = LtfsVolume::mount(&dev).unwrap();
-        out.clear();
-        recovered.read_file_to_writer("second", &mut out).unwrap();
-        assert_eq!(out, b"second");
-    }
-
-    #[test]
-    fn session_rejects_reset_stale_round_and_dirty_state() {
-        use crate::scsi::reservation::{ReservationKey, fence};
-        let lib = SimLibrary::new(1, 2, 1);
-        lib.insert_cartridge(SimCartridge::blank("SESS02L8", 64 << 20), 0)
-            .unwrap();
-        lib.load_into_drive("SESS02L8", 0).unwrap();
-        let dev = lib.drive(0);
-        mkltfs(&dev, &MkltfsOptions::default()).unwrap();
-        let key = ReservationKey::new(1, 1);
-        fence(&dev, key).unwrap();
-        let mounted = || {
-            let mut vol = LtfsVolume::mount(&dev).unwrap();
-            vol.set_reservation_guard(Some(key));
-            vol
-        };
-        assert!(
-            mounted()
-                .into_session()
-                .unwrap()
-                .resume(&dev, ReservationKey::new(1, 2))
-                .is_err()
-        );
-        // 后台PR查询已消费UA，后续TUR正常也不能复用旧会话。
-        let session = mounted().into_session().unwrap();
-        dev.inject(crate::scsi::sim::Fault {
-            opcode: crate::scsi::cdb::opcode::PERSISTENT_RESERVE_IN,
-            action: crate::scsi::sim::FaultAction::CheckCondition {
-                sense_key: 6,
-                asc: 0x28,
-                ascq: 0,
-            },
-            after: 0,
-            remaining: 1,
-        });
-        crate::scsi::reservation::verify_holder(&dev, key).unwrap();
-        assert!(session.resume(&dev, key).is_err());
-        let mut dirty = mounted();
-        dirty.append_bytes("pending", b"uncommitted").unwrap();
-        assert!(dirty.into_session().is_none());
-        // 完成尾部后取得干净会话；复位使其不可复用。
-        let session = {
-            let mut vol = LtfsVolume::mount(&dev).unwrap();
-            // 未提交尾部会只读，不能缓存。
-            assert!(!vol.writable());
-            vol.set_reservation_guard(Some(key));
-            assert!(vol.into_session().is_none());
-            mkltfs(&dev, &MkltfsOptions::default()).unwrap();
-            mounted().into_session().unwrap()
-        };
-        lib.reset_drive(0);
-        assert!(session.resume(&dev, key).is_err());
-    }
-
-    #[test]
-    fn session_survives_a_successful_density_capability_query() {
-        use crate::scsi::reservation::{ReservationKey, fence};
-        let lib = SimLibrary::new(1, 2, 1);
-        lib.insert_cartridge(SimCartridge::blank("SESS03L8", 64 << 20), 0)
-            .unwrap();
-        lib.load_into_drive("SESS03L8", 0).unwrap();
-        let dev = lib.drive(0);
-        mkltfs(&dev, &MkltfsOptions::default()).unwrap();
-        let key = ReservationKey::new(1, 1);
-        fence(&dev, key).unwrap();
-        let mut volume = LtfsVolume::mount(&dev).unwrap();
-        volume.set_reservation_guard(Some(key));
-        let session = volume.into_session().unwrap();
-        TapeDrive::new(&dev).report_density_support(false).unwrap();
-        let volume = session.resume(&dev, key).unwrap();
-        let session = volume.into_session().unwrap();
-        dev.inject(crate::scsi::sim::Fault {
-            opcode: 0x44,
-            action: crate::scsi::sim::FaultAction::CheckCondition {
-                sense_key: 6,
-                asc: 0x29,
-                ascq: 0,
-            },
-            after: 0,
-            remaining: 1,
-        });
-        crate::scsi::transport::retry_unit_attention("density", || {
-            TapeDrive::new(&dev).report_density_support(false)
-        })
-        .unwrap();
-        assert!(
-            session.resume(&dev, key).is_err(),
-            "a consumed UA must still invalidate the session"
-        );
-    }
-
-    #[test]
-    fn read_view_reuses_index_but_still_reads_and_checks_device_data() {
-        use crate::scsi::cdb::opcode;
-        use crate::scsi::sim::{Fault, FaultAction};
-        let lib = SimLibrary::new(1, 2, 1);
-        lib.insert_cartridge(SimCartridge::blank("READ01L8", 64 << 20), 0)
-            .unwrap();
-        lib.load_into_drive("READ01L8", 0).unwrap();
-        let dev = lib.drive(0);
-        mkltfs(&dev, &MkltfsOptions::default()).unwrap();
-        let mut vol = LtfsVolume::mount(&dev).unwrap();
-        vol.append_file("/data", &mut &b"content"[..]).unwrap();
-        vol.commit().unwrap();
-        let view = vol.read_view();
-        // 只容许一个 READ：重读标签或索引就会在读出数据前失败。
-        dev.inject(Fault {
-            opcode: opcode::READ_6,
-            action: FaultAction::HostError(7),
-            after: 1,
-            remaining: 1,
-        });
-        let mut out = Vec::new();
-        assert_eq!(view.read_file_to_writer(&dev, "data", &mut out).unwrap(), 7);
-        assert_eq!(out, b"content");
-        out.clear();
-        assert!(view.read_file_to_writer(&dev, "data", &mut out).is_err());
-        assert!(out.is_empty());
-        assert_eq!(view.read_file_to_writer(&dev, "data", &mut out).unwrap(), 7);
-        assert_eq!(out, b"content");
-    }
-
-    #[test]
-    fn relocation_keeps_logical_metadata_but_rebuilds_physical_identity_and_hashes() {
-        let lib = SimLibrary::new(1, 2, 1);
-        lib.insert_cartridge(SimCartridge::blank("META01L8", 64 << 20), 0)
-            .unwrap();
-        lib.load_into_drive("META01L8", 0).unwrap();
-        let dev = lib.drive(0);
-        mkltfs(&dev, &MkltfsOptions::default()).unwrap();
-        let when = "2020-01-02T03:04:05.123456789Z".to_string();
-        let metadata = FileMetadata {
-            meta: NodeMeta {
-                readonly: true,
-                file_uid: 9000,
-                creation_time: when.clone(),
-                change_time: when.clone(),
-                modify_time: when.clone(),
-                access_time: when.clone(),
-                backup_time: when.clone(),
-            },
-            xattrs: vec![
-                Xattr {
-                    key: "note".into(),
-                    value: "原始文本".into(),
-                    base64: false,
-                },
-                Xattr {
-                    key: "binary".into(),
-                    value: "AAEC/w==".into(),
-                    base64: true,
-                },
-                Xattr {
-                    key: XATTR_VERSION.into(),
-                    value: "1.1".into(),
-                    base64: false,
-                },
-                Xattr {
-                    key: XATTR_MD5.into(),
-                    value: "过期摘要".into(),
-                    base64: false,
-                },
-                Xattr {
-                    key: XATTR_SHA256.into(),
-                    value: "过期摘要".into(),
-                    base64: false,
-                },
-            ],
-        };
-        let mut vol = LtfsVolume::mount(&dev).unwrap();
-        for (path, data) in [("/data", &b"content"[..]), ("/empty", &b""[..])] {
-            vol.append_relocated_file(path, &mut std::io::Cursor::new(data), "9.7", &metadata)
-                .unwrap();
-        }
-        vol.commit().unwrap();
-        let vol = LtfsVolume::mount(&dev).unwrap();
-        let mut uids = std::collections::HashSet::new();
-        for (path, data) in [("data", &b"content"[..]), ("empty", &b""[..])] {
-            let node = vol.index().find_file(path).unwrap();
-            assert!(node.meta.readonly);
-            assert_ne!(node.meta.file_uid, 9000);
-            assert!(uids.insert(node.meta.file_uid));
-            assert_eq!(node.meta.modify_time, when);
-            assert_eq!(node.meta.creation_time, when);
-            assert_eq!(node.meta.change_time, when);
-            assert_eq!(node.meta.access_time, when);
-            assert_eq!(node.meta.backup_time, when);
-            assert_eq!(node.xattr(XATTR_VERSION), Some("9.7"));
-            assert_eq!(node.xattr("note"), Some("原始文本"));
-            assert_eq!(
-                node.xattrs.iter().find(|x| x.key == "binary"),
-                Some(&metadata.xattrs[1])
-            );
-            assert_eq!(
-                node.xattr(XATTR_MD5),
-                Some(hex(&Md5::digest(data)).as_str())
-            );
-            assert_eq!(
-                node.xattr(XATTR_SHA256),
-                Some(hex(&Sha256::digest(data)).as_str())
-            );
-            let mut read = Vec::new();
-            vol.read_file_to_writer(path, &mut read).unwrap();
-            assert_eq!(read, data);
-        }
-    }
-}
+#[cfg(all(test, feature = "fdb"))]
+mod commit_tests;

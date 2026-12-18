@@ -1,5 +1,7 @@
 # 磁带容量的用户展示建议
 
+> 原始探针路径相对于实验归档 `.scratch/ltfs-ha/probes/results/`，本仓未附这些输出。报告查阅方式见[历史现场报告索引](research/physical-evidence-index.md)。
+
 调研日期：2026-10-20。范围：LTFS 磁带、IBM Storage Archive LE/EE 与 tape-rs HTTP。本文是展示口径建议，不代表源码已全部实现；初次调研未访问真实设备，后续经授权只读获取了 EE 实机列表，见末节。
 
 ## 结论与厂商依据
@@ -86,7 +88,7 @@ SNIA 规范区分正常同步与最终一致状态，IP 只能存完整索引。
 
 ## 物理专项验收结果
 
-2026-10-20 在三台 lisa 物理节点、IBM TD9 11EB4A80F1 / 换带器 55L3A7802K19LL01 完成容量专项验收，使用现有 RC0018L9 追加数据；详细证据和范围见[现场报告](../.scratch/ltfs-ha/reports/admin-capacity-physical-20261020.html)。
+2026-10-20 在三台 lisa 物理节点、IBM TD9 11EB4A80F1 / 换带器 55L3A7802K19LL01 完成容量专项验收，使用现有 RC0018L9 追加数据；详细证据和范围见[现场报告（存档索引）](research/physical-evidence-index.md#admin-capacity-physical-20261020)。
 
 DP/IP 的 HTTP 数值与独立 `sg_read_attr --readonly` 原始 MAM 响应一致，三节点经 Raft 收敛一致。48 次管理 GET 未增加搬带、装卸、MAM 读写或写带命令；离线归槽后保留物理缓存，主 Available 归零、余量转入 non_appendable，池汇总一致；上线和 owner 转换后继续刷新。实写后已用容量增长，正常检查点自身也消耗 DP 空间，再次说明 Used 不等同当前用户文件大小。
 
@@ -102,4 +104,4 @@ IBM TS4300 SCSI Reference 的 READ ELEMENT STATUS 定义 descriptor byte 9 的�
 
 新增库存 medium_type、cleaning、cleaning_source，优先设备类型 2，兼容标准 CLN 条码；普通 DATA01L1 不会仅因 L1 后缀被判断为清洗带。HTTP 采用现场 EE 的 non_supported/info，容量业务零、appendable=no，分区物理容量未知；不把清洗带作为普通未分配数据带，不启动清洗。分配和 LTFS 数据任务拒绝已识别清洗带，实际装载前由新鲜库存再次防护，包含旧分配记录。新字段无需数据库迁移；旧缓存使用条码兜底，重新 rescan 后获得设备类型。
 
-现场只读验证通过：lisa-2 的新鲜 SCSI 响应确认 CLNU03L1 位于 I/E 口 2、medium_type=2；新 CLI 标注清洗带，生产 HTTP 共享投影返回 non_supported/info、appendable=no。未启动物理 HA HTTP 服务；在线端点流程由三节点模拟设备集成测试覆盖，正式服务尚未升级。[验收证据](../.scratch/ltfs-ha/probes/results/cleaning-identification-20261021/summary.json)
+现场只读验证通过：lisa-2 的新鲜 SCSI 响应确认 CLNU03L1 位于 I/E 口 2、medium_type=2；新 CLI 标注清洗带，生产 HTTP 共享投影返回 non_supported/info、appendable=no。未启动物理 HA HTTP 服务；在线端点流程由三节点模拟设备集成测试覆盖，正式服务尚未升级。验收证据（`cleaning-identification-20261021/summary.json`）

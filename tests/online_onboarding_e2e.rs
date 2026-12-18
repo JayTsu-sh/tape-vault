@@ -1,4 +1,4 @@
-#![cfg(feature = "fdb")]
+#![cfg(all(feature = "fdb", feature = "onboarding-test-fixtures"))]
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
@@ -33,8 +33,8 @@ use tape_rs::daemon::net::{Network, NodeInput};
 use tape_rs::daemon::node::{CoordinationConfig, NodeConfig, RaftNodeStatus, SharedStatus};
 use tape_rs::daemon::raft_store::{RaftStore, SnapshotPolicy};
 use tape_rs::managed_catalog::{LibraryOnboardInput, ManagedCatalog};
+use tape_rs::scsi::onboarding_test_fixture::SimLibrary;
 use tape_rs::scsi::reservation;
-use tape_rs::scsi::sim::SimLibrary;
 
 struct MemNet(HashMap<u64, mpsc::Sender<NodeInput>>);
 
@@ -4087,7 +4087,7 @@ async fn invalid_inventory_is_recaptured_after_barcode_is_corrected() {
     use tape_rs::scsi::transport::ScsiTransport;
 
     struct InventoryBarcode {
-        changer: tape_rs::scsi::sim::SimTransport,
+        changer: tape_rs::scsi::onboarding_test_fixture::SimTransport,
         invalid: Arc<AtomicBool>,
         registered: Arc<AtomicBool>,
     }
@@ -4137,7 +4137,7 @@ async fn invalid_inventory_is_recaptured_after_barcode_is_corrected() {
     let lib = SimLibrary::with_serials(serial.clone(), vec![format!("DRV-{suffix}")], 2, 1);
     lib.enable_changer_pr();
     lib.insert_cartridge(
-        tape_rs::scsi::sim::SimCartridge::blank("GOOD01", 1 << 20),
+        tape_rs::scsi::onboarding_test_fixture::SimCartridge::blank("GOOD01", 1 << 20),
         0,
     )
     .unwrap();
@@ -4334,7 +4334,7 @@ async fn onboard_refreshes_leader_hint_after_forward_connection_failure() {
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn onboarding_rejects_loaded_drive_but_allows_tapes_in_storage_slots() {
-    use tape_rs::scsi::sim::SimCartridge;
+    use tape_rs::scsi::onboarding_test_fixture::SimCartridge;
     let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
     boot_fdb();
     let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
@@ -4385,7 +4385,8 @@ async fn onboarding_rejects_loaded_drive_but_allows_tapes_in_storage_slots() {
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn onboarding_rejects_blank_changer_inquiry_identity_before_fdb_admission() {
     use tape_rs::scsi::{
-        cdb::opcode, device::ScsiResult, sim::SimTransport, transport::ScsiTransport,
+        cdb::opcode, device::ScsiResult, onboarding_test_fixture::SimTransport,
+        transport::ScsiTransport,
     };
 
     struct BlankDescriptor {
@@ -4469,7 +4470,7 @@ async fn onboarding_rejects_blank_changer_inquiry_identity_before_fdb_admission(
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn preflight_rejects_wrong_dvcid_suffix_and_unpersistable_inventory() {
-    use tape_rs::scsi::{cdb::opcode, sim::SimCartridge};
+    use tape_rs::scsi::{cdb::opcode, onboarding_test_fixture::SimCartridge};
 
     boot_fdb();
     let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
@@ -4536,7 +4537,8 @@ async fn preflight_rejects_wrong_dvcid_suffix_and_unpersistable_inventory() {
 async fn stale_serial_hint_blocks_unique_binding_until_another_node_can_bind() {
     use tape_rs::daemon::discovery::DynamicDeviceSpec;
     use tape_rs::scsi::{
-        cdb::opcode, device::ScsiResult, sim::SimTransport, transport::ScsiTransport,
+        cdb::opcode, device::ScsiResult, onboarding_test_fixture::SimTransport,
+        transport::ScsiTransport,
     };
 
     struct ShortVpd(SimTransport);

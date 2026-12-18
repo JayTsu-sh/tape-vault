@@ -1575,7 +1575,7 @@ mod onboard_proof_tests {
     use crate::scsi::{
         cdb::opcode,
         device::ScsiResult,
-        sim::{SimLibrary, SimTransport},
+        onboarding_test_fixture::{SimLibrary, SimTransport},
     };
 
     #[test]

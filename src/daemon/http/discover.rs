@@ -1652,7 +1652,7 @@ mod tests {
     #[tokio::test]
     async fn authoritative_managed_serials_failure_aborts_local_probe_without_scsi_commands() {
         use crate::daemon::discovery::SimTopology;
-        use crate::scsi::sim::SimLibrary;
+        use crate::scsi::onboarding_test_fixture::SimLibrary;
 
         let lib = SimLibrary::with_serials("CH-AUTH", vec!["DR-AUTH".into()], 2, 1);
         lib.enable_changer_pr();

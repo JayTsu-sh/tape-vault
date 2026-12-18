@@ -206,7 +206,7 @@ async fn initial_fence_admits_round_65_after_64_failures_before_register() {
     use crate::managed_catalog::ManagedCatalog;
     use crate::scsi::{
         cdb::opcode,
-        sim::{Fault, FaultAction, SimLibrary},
+        onboarding_test_fixture::{Fault, FaultAction, SimLibrary},
     };
     use std::sync::Arc;
     use uuid::Uuid;
@@ -288,7 +288,7 @@ async fn initial_fence_admits_round_65_after_64_failures_before_register() {
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
 fn existing_fence_does_not_consult_an_initial_registration_journal() {
     use crate::managed_catalog::{ActiveLibraryRoute, ManagedCatalog, PreparedLibraryRoute};
-    use crate::scsi::sim::SimLibrary;
+    use crate::scsi::onboarding_test_fixture::SimLibrary;
     use std::sync::Arc;
     use uuid::Uuid;
 
@@ -340,7 +340,7 @@ async fn ordinary_takeover_rejects_a_registration_without_original_holder() {
     use crate::managed_catalog::ManagedCatalog;
     use crate::scsi::{
         cdb::{opcode, persistent_reserve_out},
-        sim::SimLibrary,
+        onboarding_test_fixture::SimLibrary,
     };
     use std::sync::Arc;
     use uuid::Uuid;
@@ -618,7 +618,7 @@ pub(super) async fn fence_acquire(
 async fn initial_register_distinguishes_pre_dispatch_and_post_dispatch_permission_loss() {
     use crate::daemon::permission::{GuardedTransport, Permission, Phase};
     use crate::managed_catalog::ManagedCatalog;
-    use crate::scsi::{cdb::opcode, device::ScsiResult, sim::SimLibrary};
+    use crate::scsi::{cdb::opcode, device::ScsiResult, onboarding_test_fixture::SimLibrary};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -735,7 +735,7 @@ async fn initial_register_distinguishes_pre_dispatch_and_post_dispatch_permissio
         let writes = Arc::new(AtomicUsize::new(0));
         let simulated_drive = lib.drive_as(0, 1);
         if after_unit_attention {
-            use crate::scsi::sim::{Fault, FaultAction};
+            use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
             simulated_drive.inject(Fault {
                 opcode: opcode::PERSISTENT_RESERVE_OUT,
                 action: FaultAction::CheckCondition {
@@ -816,7 +816,7 @@ async fn ordinary_fence_failure_before_register_allows_either_visible_node_to_re
     use crate::managed_catalog::{CatalogError, ManagedCatalog};
     use crate::scsi::{
         cdb::{opcode, persistent_reserve_out},
-        sim::{Fault, FaultAction, SimLibrary},
+        onboarding_test_fixture::{Fault, FaultAction, SimLibrary},
     };
     use std::sync::Arc;
     use uuid::Uuid;
@@ -945,7 +945,7 @@ async fn ordinary_fence_failure_before_register_allows_either_visible_node_to_re
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
 async fn rejected_register_and_lost_rekey_receipt_allow_takeover_recovery() {
     use crate::managed_catalog::ManagedCatalog;
-    use crate::scsi::sim::SimLibrary;
+    use crate::scsi::onboarding_test_fixture::SimLibrary;
     use std::sync::Arc;
     use uuid::Uuid;
 
@@ -1082,7 +1082,7 @@ async fn rejected_register_and_lost_rekey_receipt_allow_takeover_recovery() {
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
 async fn initial_fence_does_not_reserve_after_inconsistent_pr_readback() {
     use crate::managed_catalog::ManagedCatalog;
-    use crate::scsi::{cdb::opcode, device::ScsiResult, sim::SimLibrary};
+    use crate::scsi::{cdb::opcode, device::ScsiResult, onboarding_test_fixture::SimLibrary};
     use std::sync::Arc;
     use uuid::Uuid;
 
@@ -1182,7 +1182,7 @@ async fn unit_attention_exhaustion_and_unissued_quiesced_fences_can_resume() {
     use crate::managed_catalog::ManagedCatalog;
     use crate::scsi::{
         cdb::opcode,
-        sim::{Fault, FaultAction, SimLibrary},
+        onboarding_test_fixture::{Fault, FaultAction, SimLibrary},
     };
     use std::sync::Arc;
     use uuid::Uuid;
@@ -1299,3 +1299,6 @@ async fn unit_attention_exhaustion_and_unissued_quiesced_fences_can_resume() {
         ));
     }
 }
+
+#[cfg(test)]
+mod actor_regressions;

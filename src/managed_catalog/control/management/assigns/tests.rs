@@ -155,6 +155,16 @@ async fn media_assign_journal_pins_format_intent_and_atomic_membership() {
         .await
         .unwrap();
     assert_eq!(running["execution"]["plan"], p.value());
+    // A valid assignment excludes metadata changes only for its own pool.
+    let tr = c.db.create_trx().unwrap();
+    assert!(matches!(
+        native_device::require_pool_metadata_available(&tr, ns, &serial, pool.id).await,
+        Err(CatalogError::PoolBusy)
+    ));
+    native_device::require_pool_metadata_available(&tr, ns, &serial, Uuid::new_v4())
+        .await
+        .unwrap();
+    drop(tr);
     assert!(
         c.tape_assignment(&serial, "TEST01L8")
             .await

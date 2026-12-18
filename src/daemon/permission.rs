@@ -307,3 +307,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(all(test, feature = "fdb"))]
+mod authority_tests;

@@ -18,6 +18,16 @@ pub(super) fn retry_delay(attempt: u32) -> Duration {
 impl FdbClient {
     pub fn new<S: Into<String>>(endpoints: impl IntoIterator<Item = S>) -> Result<Self> {
         let transport = Client::new(endpoints);
+        if let [endpoint] = transport.endpoints.as_slice()
+            && let Some(path) = endpoint.strip_prefix("unix:")
+            && std::path::Path::new(path).is_absolute()
+            && !path.contains('\0')
+        {
+            return Ok(Self {
+                transport,
+                logical_library: None,
+            });
+        }
         if transport.endpoints.is_empty()
             || transport.endpoints.iter().any(|address| {
                 address
@@ -35,6 +45,23 @@ impl FdbClient {
             transport,
             logical_library: None,
         })
+    }
+
+    /// Discover the domain only on a local root-owned gateway. Checkpoints
+    /// still carry and validate their original domain on every retry.
+    pub fn local_ie_domain(&self) -> Result<Uuid> {
+        if !matches!(self.transport.endpoints.as_slice(),[endpoint] if endpoint.starts_with("unix:/"))
+        {
+            return Err(invalid("管理域发现仅支持本机共享 I/E socket"));
+        }
+        let reply = self.retry_request("GET", "/admin/shared-ie/domain", None, &[])?;
+        if reply.status != 200 {
+            return Err(rejected(reply));
+        }
+        serde_json::from_value::<Uuid>(reply.json()["management_domain"].clone())
+            .ok()
+            .filter(|id| !id.is_nil())
+            .ok_or_else(|| invalid("共享 I/E 管理域无效"))
     }
 
     /// Select the owning logical library for native file metadata, reads and new uploads.
@@ -55,6 +82,84 @@ impl FdbClient {
         self.transport.io_timeout = io;
         self
     }
+    /// Rotate the first gateway between read-only polls. Bound the entire round,
+    /// including failover, by the remaining caller budget.
+    pub fn polling_round(&self, round: usize, budget: Duration) -> Self {
+        let mut client = self
+            .clone()
+            .with_timeouts(Duration::ZERO, budget.min(Duration::from_secs(3)));
+        let endpoints = &mut client.transport.endpoints;
+        let first = round % endpoints.len();
+        endpoints.rotate_left(first);
+        client
+    }
+
+    fn single_gateway(&self) -> Self {
+        let mut once = self.clone();
+        once.transport.endpoints.truncate(1);
+        once.transport.retry_for = Duration::ZERO;
+        once.transport.io_timeout = if self.transport.retry_for.is_zero() {
+            self.transport.io_timeout
+        } else {
+            self.transport.io_timeout.min(self.transport.retry_for)
+        };
+        once
+    }
+
+    // A proxy may lose a receipt after the original operation was accepted.
+    pub(super) fn shared_ie_mutation(
+        &self,
+        route: &str,
+        body: Option<&[u8]>,
+        expected: u16,
+        original: &str,
+    ) -> Result<Response> {
+        let result = self.single_gateway().retry_request(
+            "POST",
+            route,
+            body,
+            &[("content-type", "application/json")],
+        );
+        let detail = match result {
+            Ok(reply)
+                if reply.status == expected
+                    || ((400..500).contains(&reply.status) && reply.status != 408) =>
+            {
+                return Ok(reply);
+            }
+            Ok(reply) => format!("HTTP {}", reply.status),
+            Err(ClientError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidInput => {
+                return Err(ClientError::Io(err));
+            }
+            Err(err) => err.to_string(),
+        };
+        Err(ClientError::Indeterminate(format!(
+            "{original} 未取得可靠回执（{detail}），请查询原操作"
+        )))
+    }
+
+    // A second prepare can select another cartridge if the first RPC never arrived.
+    pub(super) fn shared_ie_proof(
+        &self,
+        base: &str,
+        recover: bool,
+        body: &[u8],
+    ) -> Result<Response> {
+        let headers = &[("content-type", "application/json")];
+        if recover {
+            let reply =
+                self.retry_request("POST", &format!("{base}/recover"), Some(body), headers)?;
+            if matches!(reply.status, 404 | 405 | 409) {
+                return Err(invalid(
+                    "无法恢复原介质绑定，请保留原请求文件，先核实原请求状态和现场介质，再决定是否另建请求文件",
+                ));
+            }
+            return Ok(reply);
+        }
+        self.single_gateway()
+            .retry_request("POST", &format!("{base}/prepare"), Some(body), headers)
+    }
+
     pub(super) fn retry_request(
         &self,
         method: &str,
@@ -192,6 +297,22 @@ async fn rpc_once(
     headers: &[(&str, &str)],
     sent: &std::cell::Cell<bool>,
 ) -> Result<Response> {
+    if let Some(file) = endpoint
+        .strip_prefix("unix:")
+        .filter(|path| path.starts_with('/'))
+    {
+        let socket = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::UnixStream::connect(file),
+        )
+        .await
+        .map_err(connection_error)?
+        .map_err(connection_error)?;
+        if socket.peer_cred().map_err(connection_error)?.uid() != 0 {
+            return Err(invalid("共享 I/E 服务端必须由 root 运行"));
+        }
+        return exchange(socket, "localhost", method, path, body, headers, sent).await;
+    }
     let socket = tokio::time::timeout(
         Duration::from_secs(3),
         tokio::net::TcpStream::connect(endpoint),
@@ -199,6 +320,18 @@ async fn rpc_once(
     .await
     .map_err(connection_error)?
     .map_err(connection_error)?;
+    exchange(socket, endpoint, method, path, body, headers, sent).await
+}
+
+async fn exchange(
+    socket: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    endpoint: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    headers: &[(&str, &str)],
+    sent: &std::cell::Cell<bool>,
+) -> Result<Response> {
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
         .await
         .map_err(connection_error)?;
@@ -259,4 +392,11 @@ async fn rpc_once(
         status,
         body: bytes,
     })
+}
+
+#[test]
+fn local_gateway_is_explicit_and_never_fails_over_to_tcp() {
+    assert!(FdbClient::new(["unix:/run/tape-rs/ie.sock"]).is_ok());
+    assert!(FdbClient::new(["unix:relative"]).is_err());
+    assert!(FdbClient::new(["unix:/run/tape-rs/ie.sock", "127.0.0.1:8080"]).is_err());
 }

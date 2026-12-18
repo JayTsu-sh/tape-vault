@@ -685,11 +685,12 @@ fn library_inventory_contains_rejects_wrong_json_shapes() {
     assert!(library_inventory_contains(&missing_serial, "55L3A78011W9LL01").is_err());
 }
 
+#[cfg(feature = "onboarding-test-fixtures")]
 #[test]
 fn clear_pr_requires_every_dvcid_drive_without_an_explicit_inventory() {
     use tape_rs::daemon::discovery::SimTopology;
     use tape_rs::scsi::reservation::{self, ReservationKey};
-    let library = tape_rs::scsi::sim::SimLibrary::new(2, 1, 1);
+    let library = tape_rs::scsi::onboarding_test_fixture::SimLibrary::new(2, 1, 1);
     let topology = SimTopology::new();
     topology.attach_changer(1, "/dev/sg1", &library, 1, None);
     topology.attach_drive(1, "/dev/sg2", &library, 0, 1, None);

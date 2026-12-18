@@ -3,9 +3,9 @@
 该只读查询用于显式无业务控制副本的来源审计。首次接入物理带库见[在线纳管](foundationdb.md#在线纳管物理带库)。
 
 ```http
-GET /libraries/55L3A78011W9LL01/admin/catalog/current/native-barrier?challenge=<UUID>
+GET /libraries/55L3A78011W9LL01/admin/catalog/native-barrier?challenge=<UUID>
 ```
 
 查询地址须为具体的物理节点。查询校验来源绑定、冻结水位和空目录快照。节点状态或冻结水位在读取期间变化时，查询返回冲突。需要比较多节点结果时，使用同一 challenge 并核对成员、任期和水位。
 
-缺失/重复/额外查询参数、nil challenge或请求体返回400；非GET返回405；非空、未冻结或变化中的事实返回409；无法读取目录返回503；未知库404。读取在受并发限制的blocking线程执行，不阻塞Raft或执行设备命令。
+缺失、重复或额外的查询参数、零值 challenge 或请求体返回 400。无业务控制入口对非 GET 请求和未知库返回 403。目录非空、未冻结或读取期间状态变化返回 409。无法读取目录或并发已满返回 503。读取在有并发限制的阻塞线程中执行。

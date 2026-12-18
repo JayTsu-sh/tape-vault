@@ -256,7 +256,7 @@ async fn pool_management_applies_atomically_fences_owners_and_preserves_corrupti
         tr.clear(&alias);
         tr.commit().await.unwrap();
     }
-    // Library maintenance leaves a queued request available to its original ID.
+    // A corrupt mechanical gate leaves a queued request available to its original ID.
     let r = submit(
         &c,
         &serial,
@@ -281,7 +281,7 @@ async fn pool_management_applies_atomically_fences_owners_and_preserves_corrupti
     assert!(matches!(
         c.apply_pool_management(&serial, route, owner, 1, r.operation())
             .await,
-        Err(CatalogError::PoolBusy)
+        Err(CatalogError::Corrupt("机械任务gate JSON损坏"))
     ));
     assert_eq!(rows(&c, &keys).await, before);
     let tr = c.db.create_trx().unwrap();

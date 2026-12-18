@@ -34,7 +34,7 @@ IBM 明确说明：`tape replace` 成功后，原 `need_replace` / `require_repl
 
 ## 已有真实 TS4300 证据及其限度
 
-下表来自已保存的[生命周期研究报告](ee-management-lifecycle.md)与[索引/导入报告](../../.scratch/ltfs-ha/reports/ee-index-import-model-20261103.md)，不是本轮重新执行的实验。环境为真实 FC IBM 库 A **55L3A7802K19LL01**、drive **11EB4A80F1**、上述 EE/LE 版本；Holo 结果不纳入。
+下表来自已保存的[生命周期研究报告](ee-management-lifecycle.md)与[索引/导入报告（存档索引）](physical-evidence-index.md#ee-index-import-model-20261103)，不是本轮重新执行的实验。环境为真实 FC IBM 库 A **55L3A7802K19LL01**、drive **11EB4A80F1**、上述 EE/LE 版本；Holo 结果不纳入。
 
 | 已有实验报告的观察 | 支持的结论 | 观察边界 |
 |---|---|---|

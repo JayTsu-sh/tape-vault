@@ -24,8 +24,9 @@ use crate::scsi::inquiry::{
     InquiryStandard, enumerate_sg_nodes, fc_target_port_for_device, normalize_fc_target_port,
     read_unit_serial, read_unit_serial_checked, standard_inquiry, sysfs_device_unit_serial,
 };
+#[cfg(any(test, feature = "onboarding-test-fixtures"))]
+use crate::scsi::onboarding_test_fixture::SimLibrary;
 use crate::scsi::reservation::{self, PrStatus};
-use crate::scsi::sim::SimLibrary;
 use crate::scsi::transport::ScsiTransport;
 
 const PERIPHERAL_TYPE_TAPE: u8 = 0x01;
@@ -1510,17 +1511,20 @@ impl DeviceProviderFactory for SgDeviceProviderFactory {
 
 /// 内存模拟多节点拓扑：支持多带库、VTL 非共享 Target、FC 多路径、外部 PR 占用及故障注入。
 #[derive(Clone, Default)]
+#[cfg(any(test, feature = "onboarding-test-fixtures"))]
 pub struct SimTopology {
     state: Arc<Mutex<SimTopologyState>>,
 }
 
 #[derive(Default)]
+#[cfg(any(test, feature = "onboarding-test-fixtures"))]
 struct SimTopologyState {
     nodes: BTreeMap<u64, Vec<SimNodeEndpoint>>,
     commands: Vec<(u64, String, u8)>,
 }
 
 #[derive(Clone)]
+#[cfg(any(test, feature = "onboarding-test-fixtures"))]
 struct SimNodeEndpoint {
     device_path: String,
     cached_serial: Option<String>,
@@ -1529,6 +1533,7 @@ struct SimNodeEndpoint {
     opener: Arc<dyn Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync>,
 }
 
+#[cfg(any(test, feature = "onboarding-test-fixtures"))]
 impl SimTopology {
     pub fn new() -> Self {
         Self::default()
@@ -1676,17 +1681,20 @@ impl SimTopology {
 
 /// 测试实现：从 [`SimTopology`] 为指定节点动态构造 `DeviceProvider`。
 #[derive(Clone)]
+#[cfg(any(test, feature = "onboarding-test-fixtures"))]
 pub struct SimDeviceProviderFactory {
     topology: SimTopology,
     node_id: u64,
 }
 
+#[cfg(any(test, feature = "onboarding-test-fixtures"))]
 struct SimDynamicProvider {
     topology: SimTopology,
     node_id: u64,
     spec: DynamicDeviceSpec,
 }
 
+#[cfg(any(test, feature = "onboarding-test-fixtures"))]
 fn sim_probe_targets(topology: &SimTopology, node_id: u64, scoped: bool) -> Vec<ProbeTarget> {
     let endpoints = topology
         .state
@@ -1731,6 +1739,7 @@ fn sim_probe_targets(topology: &SimTopology, node_id: u64, scoped: bool) -> Vec<
         .collect()
 }
 
+#[cfg(any(test, feature = "onboarding-test-fixtures"))]
 impl DeviceProvider for SimDynamicProvider {
     fn open_all(&self) -> Result<Vec<ManagedDevice>> {
         open_targets(
@@ -1741,6 +1750,7 @@ impl DeviceProvider for SimDynamicProvider {
     }
 }
 
+#[cfg(any(test, feature = "onboarding-test-fixtures"))]
 impl DeviceProviderFactory for SimDeviceProviderFactory {
     fn build_provider(&self, spec: &DynamicDeviceSpec) -> Result<Box<dyn DeviceProvider>> {
         let normalized_port = spec
@@ -1760,12 +1770,14 @@ impl DeviceProviderFactory for SimDeviceProviderFactory {
     }
 }
 
+#[cfg(any(test, feature = "onboarding-test-fixtures"))]
 pub struct SimNodeDiscovery {
     topology: SimTopology,
     node_id: u64,
     lock_dir: Option<PathBuf>,
 }
 
+#[cfg(any(test, feature = "onboarding-test-fixtures"))]
 impl SimNodeDiscovery {
     /// 指定本机设备锁目录（用于测试跳过已被本机 `ltfsd` 加锁的设备）。
     pub fn with_lock_dir(mut self, lock_dir: impl Into<PathBuf>) -> Self {
@@ -1809,6 +1821,7 @@ impl NodeDeviceDiscovery for SgNodeDiscovery {
     }
 }
 
+#[cfg(any(test, feature = "onboarding-test-fixtures"))]
 struct RecordingTransport {
     inner: Box<dyn ScsiTransport + Send>,
     node_id: u64,
@@ -1816,6 +1829,7 @@ struct RecordingTransport {
     log: Arc<Mutex<SimTopologyState>>,
 }
 
+#[cfg(any(test, feature = "onboarding-test-fixtures"))]
 impl ScsiTransport for RecordingTransport {
     fn identity(&self) -> &str {
         self.inner.identity()
@@ -2407,6 +2421,7 @@ fn discover_targets(
     }
 }
 
+#[cfg(any(test, feature = "onboarding-test-fixtures"))]
 impl NodeDeviceDiscovery for SimNodeDiscovery {
     fn discover(&self, filter: &DiscoveryFilter) -> Result<NodeDiscoveryReport> {
         Ok(discover_targets(
@@ -2421,7 +2436,7 @@ impl NodeDeviceDiscovery for SimNodeDiscovery {
 mod tests {
     use super::*;
     use crate::scsi::cdb::opcode;
-    use crate::scsi::sim::SimQuirks;
+    use crate::scsi::onboarding_test_fixture::SimQuirks;
 
     #[test]
     fn serial_cache_conflict_blocks_discovery_and_binding_until_reverified() {

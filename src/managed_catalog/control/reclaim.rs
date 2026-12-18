@@ -142,6 +142,20 @@ pub struct ReclaimReservation {
 }
 
 impl ReclaimReservation {
+    // A drive-pair epoch is never a whole-library owner. Recheck both live
+    // claims and the exact parent journal before accepting the original header.
+    pub(in crate::managed_catalog) async fn require_checkpoint_owner_at(
+        &self,
+        tr: &Transaction,
+        owner: u64,
+    ) -> Result<()> {
+        let parent = record_at(tr, self, owner).await?;
+        if parent["owner_epoch"] != owner {
+            return Err(CatalogError::OwnerFenced);
+        }
+        Ok(())
+    }
+
     pub fn intent(&self) -> &Value {
         &self.intent
     }

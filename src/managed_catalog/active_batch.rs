@@ -603,25 +603,6 @@ fn layout_requirement(
     }
 }
 
-#[cfg(test)]
-pub(in crate::managed_catalog) async fn test_layout_requirement_at(
-    tr: &Transaction,
-    serial: &str,
-    volume: Uuid,
-    generation: u64,
-) -> Result<body_layouts::BatchLayoutRequirement> {
-    let header = Header::decode(
-        &tr.get(&batch_key(volume, generation), false)
-            .await?
-            .ok_or(CatalogError::Incomplete)?,
-    )?;
-    let (scan, source) = active_volume::observed_at(tr, serial, volume).await?;
-    if source.generation != generation || header.scan_id != scan.id {
-        return Err(CatalogError::Incomplete);
-    }
-    Ok(layout_requirement(header, source))
-}
-
 async fn complete_preparation_at(
     tr: &Transaction,
     volume: Uuid,
@@ -1194,7 +1175,7 @@ fn require_original_manifest(
 /// candidate without an already saved physical observation. Never an S4 proof.
 pub(in crate::managed_catalog) async fn original_checkpoint_candidate_header_at(
     tr: &Transaction,
-    serial: &str,
+    parent: &ReclaimReservation,
     owner: u64,
     issuer: u64,
     batch: Uuid,
@@ -1206,10 +1187,9 @@ pub(in crate::managed_catalog) async fn original_checkpoint_candidate_header_at(
     if owner == 0 || issuer == 0 || issuer > owner || receipts.is_empty() {
         return Err(CatalogError::OwnerFenced);
     }
-    let namespace = routing::require_active_namespace(tr, serial).await?;
-    if !routing::require_active_owner(tr, namespace, serial, owner).await? {
-        return Err(CatalogError::OwnerFenced);
-    }
+    parent.require_checkpoint_owner_at(tr, owner).await?;
+    let namespace = parent.namespace();
+    let serial = parent.serial();
     let Some(raw) = tr.get(&batch_key(volume, generation), false).await? else {
         return Ok(false);
     };
@@ -1237,7 +1217,7 @@ pub(in crate::managed_catalog) async fn original_checkpoint_candidate_header_at(
 
 pub(in crate::managed_catalog) async fn require_original_checkpoint_header_at(
     tr: &Transaction,
-    serial: &str,
+    parent: &ReclaimReservation,
     owner: u64,
     issuer: u64,
     batch: Uuid,
@@ -1249,10 +1229,9 @@ pub(in crate::managed_catalog) async fn require_original_checkpoint_header_at(
     if owner == 0 || issuer == 0 || issuer > owner || receipts.is_empty() {
         return Err(CatalogError::OwnerFenced);
     }
-    let namespace = routing::require_active_namespace(tr, serial).await?;
-    if !routing::require_active_owner(tr, namespace, serial, owner).await? {
-        return Err(CatalogError::OwnerFenced);
-    }
+    parent.require_checkpoint_owner_at(tr, owner).await?;
+    let namespace = parent.namespace();
+    let serial = parent.serial();
     let open = tr
         .get(&batch_key(index.volume_uuid, index.generation), false)
         .await?;
