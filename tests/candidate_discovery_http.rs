@@ -218,18 +218,32 @@ fn degrades_to_200_with_node_errors_when_peer_is_down_or_times_out() {
 #[test]
 fn discovery_requires_equivalent_fc_evidence_before_disregarding_peer_read_failures() {
     let port = "0x500507630f001111";
-    for (other_port, pr_commands_before_failure, eligible, expected_blocker) in [
-        (port, 0, true, None),
-        ("0x500507630f002222", 0, false, Some("dvcid_failed")),
-        (port, 1, false, Some("pr_probe_error")),
+    for (other_port, pr_commands_before_failure, extra_drive, eligible, expected_blocker) in [
+        (port, 0, false, true, None),
+        ("0x500507630f003333", 0, false, false, Some("dvcid_failed")),
+        (port, 1, false, false, Some("pr_probe_error")),
+        (port, 0, true, false, Some("dvcid_failed")),
     ] {
         let library = SimLibrary::with_serials("CH-READ-FAIL", vec!["DR-READ-FAIL".into()], 2, 1);
         library.enable_changer_pr();
         let topology = SimTopology::new();
         topology.attach_changer(1, "/dev/sg1", &library, 1, Some(port));
         topology.attach_drive(1, "/dev/sg2", &library, 0, 1, None);
+        topology.attach_changer(1, "/dev/sg4", &library, 1, Some("0x500507630f002222"));
+        let peer_library = if extra_drive {
+            let peer = SimLibrary::with_serials(
+                "CH-READ-FAIL",
+                vec!["DR-READ-FAIL".into(), "DR-EXTRA".into()],
+                2,
+                1,
+            );
+            peer.enable_changer_pr();
+            peer
+        } else {
+            library
+        };
         topology.attach_custom(2, "/dev/sg3", None, Some(other_port), move || {
-            let changer = library.changer_as(2);
+            let changer = peer_library.changer_as(2);
             for (opcode, after) in [
                 (opcode::READ_ELEMENT_STATUS, 0),
                 (opcode::PERSISTENT_RESERVE_IN, pr_commands_before_failure),
@@ -268,6 +282,10 @@ fn discovery_requires_equivalent_fc_evidence_before_disregarding_peer_read_failu
         );
         let failed_path = &candidate.nodes[1].changer_path_details[0];
         assert!(failed_path.dvcid_error.is_some());
+        assert_eq!(
+            failed_path.observed_drive_count,
+            Some(if extra_drive { 2 } else { 1 })
+        );
         assert!(failed_path.pr.as_ref().unwrap().error.is_some());
         if let Some(code) = expected_blocker {
             assert!(

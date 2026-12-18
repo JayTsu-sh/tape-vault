@@ -46,6 +46,8 @@ pub(super) fn loaded_drive_blocker(serial: &str) -> BlockingReason {
 /// 单节点单条换带器路径的详细观测（含 FC 目标端口、端口读取错误及逐路径 DVCID 结果）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateChangerPath {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_drive_count: Option<u16>,
     #[serde(default)]
     pub dvcid_unavailable: bool,
     #[serde(default)]
@@ -156,6 +158,7 @@ pub struct CandidateLibrary {
 /// 已核实同一机械手、完整 DVCID、空驱动器和 PR 的节点，按 FC 端口归组。
 pub(super) struct ChangerFcEvidence<'a> {
     nodes_by_port: BTreeMap<&'a str, BTreeSet<u64>>,
+    drive_count: usize,
 }
 
 impl<'a> ChangerFcEvidence<'a> {
@@ -187,6 +190,7 @@ impl<'a> ChangerFcEvidence<'a> {
                             )
                             && node.changer_path_details.iter().any(|path| {
                                 path.fc_target_port.as_deref() == Some(port)
+                                    && path.fc_target_port_error.is_none()
                                     && path.dvcid_error.is_none()
                                     && path.dvcid_drive_serials.as_ref().is_some_and(|serials| {
                                         serials.len() == expected.len()
@@ -196,7 +200,13 @@ impl<'a> ChangerFcEvidence<'a> {
                                         .loaded_drive_serials
                                         .as_ref()
                                         .is_some_and(Vec::is_empty)
-                                    && path.pr.as_ref().is_some_and(PrObservation::is_clear)
+                                    && path.pr.as_ref().is_some_and(|pr| {
+                                        pr.is_clear()
+                                            && pr.generation.is_some()
+                                            && pr.keys.is_empty()
+                                            && pr.holder_key.is_none()
+                                            && pr.holder_type.is_none()
+                                    })
                             })
                     })
                     .map(|node| node.node_id)
@@ -206,7 +216,10 @@ impl<'a> ChangerFcEvidence<'a> {
                 }
             }
         }
-        Self { nodes_by_port }
+        Self {
+            nodes_by_port,
+            drive_count: expected.len(),
+        }
     }
 
     fn has_other_node(&self, node: u64, path: &CandidateChangerPath) -> bool {
@@ -223,15 +236,23 @@ impl<'a> ChangerFcEvidence<'a> {
             && path.dvcid_error.is_some()
             && path.dvcid_drive_serials.is_none()
             && path.loaded_drive_serials.is_none()
+            && path
+                .observed_drive_count
+                .is_none_or(|count| usize::from(count) == self.drive_count)
             && self.has_other_node(node, path)
     }
 
     fn covers_pr_error(&self, node: u64, path: &CandidateChangerPath) -> bool {
         path.pr_unavailable
-            && path
-                .pr
-                .as_ref()
-                .is_some_and(|pr| pr.error.is_some() && !pr.pr_unsupported && !pr.pr_occupied)
+            && path.pr.as_ref().is_some_and(|pr| {
+                pr.error.is_some()
+                    && !pr.pr_unsupported
+                    && !pr.pr_occupied
+                    && pr.generation.is_none()
+                    && pr.keys.is_empty()
+                    && pr.holder_key.is_none()
+                    && pr.holder_type.is_none()
+            })
             && self.has_other_node(node, path)
     }
 
@@ -955,6 +976,7 @@ pub fn aggregate_cluster_discovery(
                         .paths
                         .iter()
                         .map(|p| CandidateChangerPath {
+                            observed_drive_count: p.observed_drive_count,
                             dvcid_unavailable: p.dvcid_unavailable,
                             pr_unavailable: p.pr_unavailable,
                             device_path: p.device_path.clone(),
@@ -1342,6 +1364,7 @@ mod tests {
         let dev_paths: Vec<DiscoveredDevicePath> = paths
             .iter()
             .map(|(p, port)| DiscoveredDevicePath {
+                observed_drive_count: None,
                 dvcid_unavailable: false,
                 pr_unavailable: false,
                 device_path: (*p).to_owned(),
@@ -1389,6 +1412,7 @@ mod tests {
             product: "ULTRIUM-HH8".to_owned(),
             revision: "N9M0".to_owned(),
             paths: vec![DiscoveredDevicePath {
+                observed_drive_count: None,
                 dvcid_unavailable: false,
                 pr_unavailable: false,
                 device_path: path.to_owned(),

@@ -113,6 +113,8 @@ impl PrObservation {
 /// 单个设备在节点上的可见路径及对应 FC 目标端口、PR 与逐路径 DVCID 观测。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredDevicePath {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_drive_count: Option<u16>,
     /// 读取无结果的传输故障或设备忙；无效或矛盾的响应保持为 false。
     #[serde(default)]
     pub dvcid_unavailable: bool,
@@ -1991,14 +1993,15 @@ fn probe_changer_dvcid(
     dev: &dyn ScsiTransport,
     #[cfg(feature = "fdb")] changer_serial: &str,
     #[cfg(feature = "fdb")] descriptor: &InquiryStandard,
+    observed_drive_count: &mut Option<u16>,
 ) -> Result<(Vec<String>, Vec<String>)> {
     let mut changer = MediumChanger::new(dev);
+    let map = changer.load_address_map()?;
+    *observed_drive_count = Some(map.dt_count);
     #[cfg(feature = "fdb")]
-    let map = changer.load_address_map()?.clone();
+    let map = map.clone();
     #[cfg(feature = "fdb")]
     super::executor::management::require_inventory_resource_limit(&map)?;
-    #[cfg(not(feature = "fdb"))]
-    changer.load_address_map()?;
     let elements = changer.read_all_status()?;
     let mut serial_to_addr: BTreeMap<String, u16> = BTreeMap::new();
     let mut loaded = BTreeSet::new();
@@ -2351,6 +2354,7 @@ fn discover_with_budget(
                         .entry(serial)
                         .or_default()
                         .push(DiscoveredDevicePath {
+                            observed_drive_count: None,
                             dvcid_unavailable: false,
                             pr_unavailable: false,
                             device_path: target.device_path,
@@ -2420,6 +2424,7 @@ fn discover_with_budget(
             |error| (PrObservation::probe_error(error.clone()), false),
         );
         let mut path_entry = DiscoveredDevicePath {
+            observed_drive_count: None,
             dvcid_unavailable: false,
             pr_unavailable,
             device_path: target.device_path,
@@ -2440,6 +2445,7 @@ fn discover_with_budget(
                     &serial,
                     #[cfg(feature = "fdb")]
                     &inq,
+                    &mut path_entry.observed_drive_count,
                 ) {
                     Ok((drive_serials, loaded)) => {
                         path_entry.dvcid_drive_serials = Some(drive_serials);

@@ -2531,6 +2531,7 @@ mod tests {
                 fc_port_path_counts: std::collections::BTreeMap::new(),
                 fc_port_error_paths: 0,
                 changer_path_details: vec![CandidateChangerPath {
+                    observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
                     device_path: "/dev/sg1".into(),
@@ -2828,6 +2829,7 @@ mod tests {
                 revision: "1.0".into(),
                 identity_conflict: false,
                 paths: vec![DiscoveredDevicePath {
+                    observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
                     device_path: "/dev/sg1".into(),
@@ -2852,6 +2854,7 @@ mod tests {
                 revision: "1.0".into(),
                 paths: vec![
                     DiscoveredDevicePath {
+                        observed_drive_count: None,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
                         device_path: "/dev/sg2".into(),
@@ -2863,6 +2866,7 @@ mod tests {
                         dvcid_error: None,
                     },
                     DiscoveredDevicePath {
+                        observed_drive_count: None,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
                         device_path: "/dev/sg3".into(),
@@ -2900,6 +2904,7 @@ mod tests {
                 revision: "1.0".into(),
                 identity_conflict: false,
                 paths: vec![DiscoveredDevicePath {
+                    observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
                     device_path: "/dev/sg1".into(),
@@ -2923,6 +2928,7 @@ mod tests {
                 product: "ULT3580-TD8".into(),
                 revision: "1.0".into(),
                 paths: vec![DiscoveredDevicePath {
+                    observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
                     device_path: "/dev/sg2".into(),
@@ -2984,6 +2990,7 @@ mod tests {
                 identity_conflict: false,
                 paths: vec![
                     DiscoveredDevicePath {
+                        observed_drive_count: None,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
                         device_path: "/dev/sg1".into(),
@@ -2995,6 +3002,7 @@ mod tests {
                         dvcid_error: None,
                     },
                     DiscoveredDevicePath {
+                        observed_drive_count: None,
                         dvcid_unavailable: false,
                         pr_unavailable: false,
                         device_path: "/dev/sg2".into(),
@@ -3019,6 +3027,7 @@ mod tests {
                 product: "ULT3580-TD8".into(),
                 revision: "1.0".into(),
                 paths: vec![DiscoveredDevicePath {
+                    observed_drive_count: None,
                     dvcid_unavailable: false,
                     pr_unavailable: false,
                     device_path: "/dev/sg3".into(),
