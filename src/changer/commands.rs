@@ -699,77 +699,57 @@ mod tests {
             assert_eq!(rows[0].drive_id.as_deref(), Some("ABC"));
         }
     }
-    struct OmitOneStorage(crate::scsi::sim::SimTransport);
-    impl crate::scsi::transport::ScsiTransport for OmitOneStorage {
-        fn identity(&self) -> &str {
-            self.0.identity()
-        }
-        fn execute_no_data(
-            &self,
-            cdb: &[u8],
-            timeout: u32,
-        ) -> Result<crate::scsi::device::ScsiResult> {
-            self.0.execute_no_data(cdb, timeout)
-        }
-        fn execute_write(
-            &self,
-            cdb: &[u8],
-            data: &[u8],
-            timeout: u32,
-        ) -> Result<crate::scsi::device::ScsiResult> {
-            self.0.execute_write(cdb, data, timeout)
-        }
-        fn execute_read(
-            &self,
-            cdb: &[u8],
-            data: &mut [u8],
-            timeout: u32,
-        ) -> Result<crate::scsi::device::ScsiResult> {
-            let mut result = self.0.execute_read(cdb, data, timeout)?;
-            if cdb[0] == crate::scsi::cdb::opcode::READ_ELEMENT_STATUS {
-                let mut offset = 8;
-                while offset + 8 <= result.transferred {
-                    let size = u16::from_be_bytes([data[offset + 2], data[offset + 3]]) as usize;
-                    let count = u32::from_be_bytes([
-                        0,
-                        data[offset + 5],
-                        data[offset + 6],
-                        data[offset + 7],
-                    ]) as usize;
-                    if data[offset] == 2 && count >= size && size > 0 {
-                        let end = offset + 8 + count;
-                        data.copy_within(end..result.transferred, end - size);
-                        let remaining = (count - size) as u32;
-                        data[offset + 5..offset + 8].copy_from_slice(&remaining.to_be_bytes()[1..]);
-                        let elements = u16::from_be_bytes([data[2], data[3]]) - 1;
-                        data[2..4].copy_from_slice(&elements.to_be_bytes());
-                        let bytes =
-                            u32::from_be_bytes([0, data[5], data[6], data[7]]) - size as u32;
-                        data[5..8].copy_from_slice(&bytes.to_be_bytes()[1..]);
-                        result.transferred -= size;
-                        break;
-                    }
-                    offset += 8 + count;
-                }
-            }
-            Ok(result)
-        }
-    }
     #[test]
     fn complete_status_requires_every_mapped_address_even_for_a_valid_short_report() {
-        let library = crate::scsi::sim::SimLibrary::new(1, 3, 1);
-        let device = library.changer();
-        let mut changer = MediumChanger::new(&device);
-        changer.load_address_map().unwrap();
-        assert_eq!(changer.read_all_status().unwrap().len(), 6);
-        let short = OmitOneStorage(library.changer());
-        let mut changer = MediumChanger::new(&short);
-        changer.load_address_map().unwrap();
-        assert!(
-            changer.read_all_status().is_err(),
-            "协议长度自洽也不能缺少map中的一个槽位"
-        );
+        use crate::scsi::{device::ScsiResult, sense::SenseInfo};
+
+        struct FixedReport(u16);
+        impl ScsiTransport for FixedReport {
+            fn identity(&self) -> &str {
+                "fixed-map"
+            }
+            fn execute_read(&self, cdb: &[u8], buf: &mut [u8], _: u32) -> Result<ScsiResult> {
+                let transferred = match cdb[0] {
+                    0x5a => {
+                        assert_eq!(cdb[2] & 0x3f, 0x1d);
+                        buf[1] = 26;
+                        buf[8..10].copy_from_slice(&[0x1d, 18]);
+                        buf[14..16].copy_from_slice(&1001u16.to_be_bytes());
+                        buf[16..18].copy_from_slice(&self.0.to_be_bytes());
+                        28
+                    }
+                    0xb8 => {
+                        let report = one_element_report();
+                        buf[..report.len()].copy_from_slice(&report);
+                        report.len()
+                    }
+                    _ => panic!("意外的读取命令 {cdb:?}"),
+                };
+                Ok(ScsiResult {
+                    status: 0,
+                    sense: SenseInfo::from_bytes(&[]),
+                    transferred,
+                    duration_ms: 1,
+                })
+            }
+            fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+                panic!("盘点不得写入")
+            }
+            fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+                panic!("盘点不得移动介质")
+            }
+        }
+
+        let read = |count| {
+            let report = FixedReport(count);
+            let mut changer = MediumChanger::new(&report);
+            changer.load_address_map().unwrap();
+            changer.read_all_status()
+        };
+        assert_eq!(read(1).unwrap().len(), 1);
+        assert!(matches!(read(2), Err(TapeError::Refused { .. })));
     }
+
     #[test]
     fn short_descriptor_is_an_error_instead_of_a_panic() {
         for len in 1..4 {

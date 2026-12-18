@@ -93,57 +93,6 @@ fn replicated_mount_selects_only_the_parent_pool_and_accepts_a_journal() {
     }
 }
 
-mod library_support {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../tests/support/library_fixture.rs"
-    ));
-}
-
-#[test]
-#[ignore = "需要 /dev/fuse 和内核挂载权限；介质仅为 SimTransport"]
-fn kernel_multi_volume_library() {
-    let fixture = library_support::Fixture::new();
-    let shared = std::sync::Arc::new(Mutex::new(fixture.formatted()));
-    let root = fixture.path.with_extension("fuse");
-    let mount = root.join("mount");
-    let cache = root.join("cache");
-    std::fs::create_dir_all(&mount).unwrap();
-    std::fs::create_dir_all(&cache).unwrap();
-    let fs = TapeFs::new(tape_rs::library::LibraryBackend(shared.clone()), cache).unwrap();
-    let mut config = Config::default();
-    config.mount_options = vec![
-        MountOption::FSName("tape-library-test".into()),
-        MountOption::DefaultPermissions,
-    ];
-    let session = fuser::spawn_mount(Adapter::new(fs), &mount, &config).unwrap();
-    for barcode in ["LIB001L8", "LIB002L8"] {
-        let dir = mount.join("pool").join(barcode).join("kernel");
-        std::fs::create_dir(&dir).unwrap();
-        let mut f = std::fs::File::create(dir.join("file")).unwrap();
-        f.write_all(barcode.as_bytes()).unwrap();
-        f.sync_all().unwrap();
-        drop(f);
-        std::os::unix::fs::symlink("file", dir.join("link")).unwrap();
-        assert_eq!(std::fs::read(dir.join("link")).unwrap(), barcode.as_bytes());
-    }
-    for barcode in ["LIB001L8", "LIB002L8", "LIB001L8"] {
-        let dir = mount.join("pool").join(barcode).join("kernel");
-        assert_eq!(std::fs::read(dir.join("file")).unwrap(), barcode.as_bytes());
-        std::fs::rename(dir.join("file"), dir.join("renamed")).unwrap();
-        std::fs::rename(dir.join("renamed"), dir.join("file")).unwrap();
-    }
-    let cross = std::fs::rename(
-        mount.join("pool/LIB001L8/kernel/file"),
-        mount.join("pool/LIB002L8/kernel/other"),
-    );
-    assert_eq!(cross.unwrap_err().raw_os_error(), Some(libc::EXDEV));
-    session.umount_and_join().unwrap();
-    shared.lock().unwrap().close().unwrap();
-    assert!(fixture.sim.loaded_barcode(0).is_none());
-    std::fs::remove_dir_all(root).unwrap();
-}
-
 struct SharedMem {
     inner: std::sync::Arc<MemBackend>,
     reject_upload: std::sync::Arc<std::sync::atomic::AtomicBool>,

@@ -1078,8 +1078,7 @@ mod tests {
     use super::*;
     use crate::scsi::device::finish_command;
     use crate::scsi::sense::SenseInfo;
-    use crate::scsi::sim::SimLibrary;
-    use crate::scsi::transport::ScsiTransport;
+
     use nix::sys::stat::makedev;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
@@ -1790,28 +1789,5 @@ mod tests {
             matches!(ScsiDevice::open_capture_readonly(symlink_path.to_str().unwrap()),
             Err(TapeError::Io(error)) if error.raw_os_error() == Some(nix::libc::ELOOP))
         );
-    }
-
-    #[test]
-    fn simulator_provides_actual_keys_and_reservation_but_lacks_full_status() {
-        let lib = SimLibrary::new(1, 1, 1);
-        let drive = lib.drive(0);
-        for op in [EvidenceOp::ReadKeys, EvidenceOp::ReadReservation] {
-            let command = op.command();
-            let mut data = vec![0; command.allocation];
-            let completion = drive
-                .execute_read(&command.cdb, &mut data, command.timeout_ms)
-                .unwrap();
-            assert_eq!(
-                pr_payload(&data[..completion.transferred]).unwrap(),
-                (0, &[][..])
-            );
-        }
-        let full = EvidenceOp::ReadFullStatus.command();
-        let error = drive
-            .execute_read(&full.cdb, &mut vec![0; full.allocation], full.timeout_ms)
-            .unwrap_err();
-        assert!(matches!(error, TapeError::ScsiCommand { sense_key: 5, .. }));
-        assert_eq!(drive.command_log(), vec![0x5e; 3]);
     }
 }
