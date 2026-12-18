@@ -392,7 +392,6 @@ pub fn validate_preflight(
                 code,
                 "invalid_device_scope"
                     | "dvcid_failed"
-                    | "dvcid_mismatch"
                     | "dvcid_duplicate_serial"
                     | "no_drives_found"
                     | "changer_fc_port_error"
@@ -401,7 +400,6 @@ pub fn validate_preflight(
                     | "drive_path_ambiguous"
                     | "drive_identity_unresolved"
                     | "drive_already_managed"
-                    | "drive_loaded"
                     | "pr_occupied"
                     | "pr_unsupported"
                     | "pr_probe_error"
@@ -2696,31 +2694,18 @@ mod tests {
             "changer_target_port_not_found"
         );
 
-        // Only the other WWPN reports a drive already assigned to another library.
         let managed = "OTHER-MANAGED";
-        cand.nodes[0].changer_path_details[1]
-            .dvcid_drive_serials
-            .as_mut()
-            .unwrap()
-            .push(managed.into());
+        for path in &mut cand.nodes[0].changer_path_details {
+            path.dvcid_drive_serials
+                .as_mut()
+                .unwrap()
+                .push(managed.into());
+        }
         cand.blocking_reasons.push(BlockingReason {
             code: "drive_already_managed".into(),
             message: "驱动器已受管".into(),
             device_serial: Some(managed.into()),
         });
-        let valid =
-            validate_preflight(&wrap(cand.clone()), "CH-01", Some("0x500507630f001111")).unwrap();
-        assert_eq!(
-            valid.changer_target_port.as_deref(),
-            Some("0x500507630f001111")
-        );
-        assert!(!valid.drive_serials.iter().any(|drive| drive == managed));
-
-        cand.nodes[0].changer_path_details[0]
-            .dvcid_drive_serials
-            .as_mut()
-            .unwrap()
-            .push(managed.into());
         let failure =
             validate_preflight(&wrap(cand), "CH-01", Some("0x500507630f001111")).unwrap_err();
         assert_eq!(failure.status, StatusCode::CONFLICT);
@@ -3068,6 +3053,22 @@ mod tests {
             .expect("WWPN A DVCID 正常时显式指定 WWPN A 应通过前置校验");
         assert_eq!(valid.changer_target_port.as_deref(), Some(wwpn_a));
         assert_eq!(valid.drive_serials, vec!["DRV-A01"]);
+
+        // A verified alternate path with a different drive range is a
+        // scope conflict even when the selected path is independently valid.
+        let mut conflicting = report.clone();
+        let alternative = &mut conflicting.changers[0].paths[1];
+        alternative.dvcid_drive_serials = Some(vec!["DRV-A01".into(), "DRV-OTHER".into()]);
+        alternative.dvcid_error = None;
+        let conflicting =
+            aggregate_cluster_discovery(vec![(1, None, conflicting)], Vec::new(), &BTreeSet::new());
+        let err = validate_preflight(&conflicting, "CH-DUAL-WWPN", Some(wwpn_a)).unwrap_err();
+        assert_eq!(err.status, StatusCode::PRECONDITION_FAILED);
+        assert!(
+            err.blocking_reasons
+                .iter()
+                .any(|reason| reason.code == "dvcid_mismatch")
+        );
 
         let mut missing = report.clone();
         missing.changers[0].paths[0].pr = None;

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::error::{Result, TapeError};
+use crate::scsi::cdb::opcode;
 use crate::scsi::device::ScsiResult;
 use crate::scsi::transport::ScsiTransport;
 
@@ -204,6 +205,14 @@ impl GuardedTransport {
         let deadline = self.check(cdb)?;
         if self.inner.wait_for_device_path(deadline)? {
             self.check(cdb)?;
+            // Tape READ admission can include a shorter PR window than the
+            // device lease. End the read so a new attempt rechecks that proof.
+            if cdb.first() == Some(&opcode::READ_6) {
+                return Err(TapeError::OwnershipLost {
+                    device: self.identity().to_owned(),
+                    detail: "路径已重新核验，发出磁带 READ 前须重新完成读取准入".into(),
+                });
+            }
         }
         Ok(())
     }
@@ -391,11 +400,13 @@ mod tests {
     use crate::scsi::transport::ScsiWriteDispatch;
     use std::time::Duration;
 
-    struct CloseDuringPathCheck(Arc<Permission>);
+    struct RecheckedPath(Option<Arc<Permission>>);
 
-    impl ScsiTransport for CloseDuringPathCheck {
+    impl ScsiTransport for RecheckedPath {
         fn wait_for_device_path(&self, _: Instant) -> Result<bool> {
-            self.0.close(1);
+            if let Some(permit) = &self.0 {
+                permit.close(1);
+            }
             Ok(true)
         }
 
@@ -453,11 +464,23 @@ mod tests {
     }
 
     #[test]
+    fn path_recheck_requires_fresh_tape_read_admission() {
+        let permit = Arc::new(Permission::default());
+        assert!(permit.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(5)));
+        let device = GuardedTransport::new(Box::new(RecheckedPath(None)), permit, 1);
+        let cdb = crate::scsi::cdb::read_6(true, 1);
+        assert!(matches!(
+            device.execute_read(&cdb, &mut [0; 8], 1_000),
+            Err(TapeError::OwnershipLost { .. })
+        ));
+    }
+
+    #[test]
     fn path_recheck_revalidates_permission_before_dispatch() {
         let permit = Arc::new(Permission::default());
         assert!(permit.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(5)));
         let device =
-            GuardedTransport::new(Box::new(CloseDuringPathCheck(permit.clone())), permit, 1);
+            GuardedTransport::new(Box::new(RecheckedPath(Some(permit.clone()))), permit, 1);
         assert!(matches!(
             device.execute_write_with_dispatch(&[0x0a], &[0], 1_000),
             ScsiWriteDispatch::NotDispatched(TapeError::OwnershipLost { .. })

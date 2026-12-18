@@ -871,6 +871,33 @@ impl ManagedCatalog {
             .map_err(CatalogError::from)?
     }
 
+    /// Validate the scope of gateway operations that must consider every library.
+    /// Use non-snapshot reads so onboarding a library conflicts with publication
+    /// of a receipt prepared from a previous route set.
+    pub(super) async fn require_complete_managed_routes_at(
+        tr: &Transaction,
+        routes: &std::collections::BTreeMap<String, ActiveLibraryRoute>,
+    ) -> Result<()> {
+        let prefix = library_prefix();
+        let mut after = None;
+        loop {
+            let page = read_page(tr, &prefix, after.as_deref(), 64, false).await?;
+            for (_, raw) in page.items {
+                let library = decode_library(&raw)?;
+                let Some(route) = routes.get(&library.changer_serial) else {
+                    return Err(CatalogError::OwnerFenced);
+                };
+                if route.route.namespace != library.namespace {
+                    return Err(CatalogError::OwnerFenced);
+                }
+            }
+            after = page.next;
+            if after.is_none() {
+                return Ok(());
+            }
+        }
+    }
+
     /// Bounded scan for reconciling local attachments against the FDB registry.
     pub(crate) async fn managed_library_serials_page(
         &self,

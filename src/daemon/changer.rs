@@ -260,6 +260,7 @@ impl Worker {
                 if !reservation::ownership_lost(&error) && !is_superseded_round_error(&error) {
                     self.record_missed_onboard_check(
                         active,
+                        permit,
                         &format!("onboard_changer_pr_failed: {error}"),
                     )
                     .await;
@@ -285,6 +286,7 @@ impl Worker {
                     if !matches!(error.domain(), CatalogError::OwnerFenced) {
                         self.record_missed_onboard_check(
                             active,
+                            permit,
                             &format!("onboard_catalog_check_failed: {error}"),
                         )
                         .await;
@@ -293,7 +295,7 @@ impl Worker {
             }
         } else if permit_deadline.saturating_duration_since(now) >= ONBOARD_CHECK_WINDOW {
             if active.onboard_check.take().is_some() {
-                self.record_missed_onboard_check(active, ONBOARD_PROOF_TIMEOUT)
+                self.record_missed_onboard_check(active, permit, ONBOARD_PROOF_TIMEOUT)
                     .await;
             }
             let check = OnboardCheck {
@@ -315,13 +317,14 @@ impl Worker {
                     if !matches!(error.domain(), CatalogError::OwnerFenced) {
                         self.record_missed_onboard_check(
                             active,
+                            permit,
                             &format!("onboard_catalog_check_failed: {error}"),
                         )
                         .await;
                     }
                 }
                 Err(_) => {
-                    self.record_missed_onboard_check(active, ONBOARD_PROOF_TIMEOUT)
+                    self.record_missed_onboard_check(active, permit, ONBOARD_PROOF_TIMEOUT)
                         .await;
                 }
             }
@@ -329,23 +332,46 @@ impl Worker {
         Ok(())
     }
 
-    async fn record_missed_onboard_check(&self, active: &mut Active, reason: &str) {
+    async fn record_missed_onboard_check(
+        &self,
+        active: &mut Active,
+        permit: &Permission,
+        reason: &str,
+    ) {
         active.onboard_missed_checks = active.onboard_missed_checks.saturating_add(1);
-        if active.onboard_missed_checks >= 3 {
-            let result = tokio::time::timeout(
-                Duration::from_millis(250),
-                self.control.catalog.mark_changer_onboard_blocked(
-                    &self.control.serial,
-                    self.control.route,
-                    active.claim,
-                    &reason[..reason.floor_char_boundary(2048)],
-                ),
-            )
-            .await;
-            if matches!(result, Ok(Ok(_))) {
-                active.onboard_missed_checks = 0;
-            }
+        if active.onboard_missed_checks >= 3
+            && self
+                .record_serving_onboard_failure(permit, active.claim, reason)
+                .await
+        {
+            active.onboard_missed_checks = 0;
         }
+    }
+
+    async fn record_serving_onboard_failure(
+        &self,
+        permit: &Permission,
+        claim: DeviceClaim,
+        reason: &str,
+    ) -> bool {
+        let Ok(deadline) = self.operation_deadline(permit, claim.round, Duration::from_millis(250))
+        else {
+            return false;
+        };
+        let result = tokio::time::timeout_at(
+            deadline,
+            self.control.catalog.mark_changer_onboard_blocked(
+                &self.control.serial,
+                self.control.route,
+                claim,
+                &reason[..reason.floor_char_boundary(2048)],
+            ),
+        )
+        .await;
+        if let Ok(Err(error)) = &result {
+            log::warn!("带库 {} 写入纳管阻塞状态失败：{error}", self.control.serial);
+        }
+        matches!(result, Ok(Ok(_)))
     }
 
     async fn clear_onboard_proof(&self, active: &Active) {
@@ -534,26 +560,25 @@ impl Worker {
             }
         }
         if active.pending_inventory.is_none()
-            || active.pending_inventory.as_ref()
+            || active
+                .pending_inventory
+                .as_ref()
                 .and_then(|sample| sample.element_placements.as_ref())
-                .is_some_and(|placements| active.device.changer_inventory_revision() != Some(placements.inventory_revision))
+                .is_some_and(|placements| {
+                    active.device.changer_inventory_revision()
+                        != Some(placements.inventory_revision)
+                })
         {
             match self.capture_inventory(active, permit) {
                 Ok(sample) => active.pending_inventory = Some(sample),
                 Err(error) => {
-                    if !is_superseded_round_error(&error)
-                        && let Err(fdb_err) = control
-                            .catalog
-                            .mark_library_onboard_blocked_by_serial(
-                                &control.serial,
-                                &format!("initial_inventory_failed: {error}"),
-                            )
-                            .await
-                    {
-                        log::warn!(
-                            "带库 {} 在阶段 initial_inventory_capture 写入 blocked 状态失败（原错误：{error}；FDB 错误：{fdb_err}）",
-                            control.serial
-                        );
+                    if !is_superseded_round_error(&error) {
+                        self.record_serving_onboard_failure(
+                            permit,
+                            claim,
+                            &format!("initial_inventory_failed: {error}"),
+                        )
+                        .await;
                     }
                     return Err(error);
                 }
@@ -591,19 +616,13 @@ impl Worker {
             .map_err(|_| unavailable("机械手库存发布回执超时"))
             .and_then(|res| res.map_err(catalog));
         if let Err(error) = recorded {
-            if !is_superseded_round_error(&error)
-                && let Err(fdb_err) = control
-                    .catalog
-                    .mark_library_onboard_blocked_by_serial(
-                        &control.serial,
-                        &format!("initial_inventory_failed: {error}"),
-                    )
-                    .await
-            {
-                log::warn!(
-                    "带库 {} 在阶段 initial_inventory_record 写入 blocked 状态失败（原错误：{error}；FDB 错误：{fdb_err}）",
-                    control.serial
-                );
+            if !is_superseded_round_error(&error) {
+                self.record_serving_onboard_failure(
+                    permit,
+                    claim,
+                    &format!("initial_inventory_failed: {error}"),
+                )
+                .await;
             }
             return Err(error);
         }

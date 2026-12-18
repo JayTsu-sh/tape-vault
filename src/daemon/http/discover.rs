@@ -558,23 +558,25 @@ async fn fetch_peer_discovery(
                 ),
             ));
         }
-        if status.as_u16() == 503
-            && serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
-                .and_then(|v| {
-                    v.get("error")
-                        .and_then(|e| e.as_str())
-                        .map(|s| s == "catalog_unavailable")
-                })
-                .unwrap_or(false)
+        if status == axum::http::StatusCode::SERVICE_UNAVAILABLE
+            && let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes)
         {
-            return Err(err(
-                "catalog_unavailable",
-                format!(
-                    "节点 {endpoint} 无法确认权威受管设备清单：{}",
-                    String::from_utf8_lossy(&bytes)
-                ),
-            ));
+            let failure = match body.get("error").and_then(serde_json::Value::as_str) {
+                Some("catalog_unavailable") => {
+                    Some(("catalog_unavailable", "无法确认权威受管设备清单"))
+                }
+                Some("discovery_busy") => Some(("busy", "设备发现并发已满")),
+                _ => None,
+            };
+            if let Some((code, reason)) = failure {
+                return Err(err(
+                    code,
+                    format!(
+                        "节点 {endpoint} {reason}：{}",
+                        String::from_utf8_lossy(&bytes)
+                    ),
+                ));
+            }
         }
         if !status.is_success() {
             return Err(err(

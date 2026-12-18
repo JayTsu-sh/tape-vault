@@ -84,7 +84,10 @@ async fn local_cluster_reuses_identity_and_rejects_impersonation() {
     );
     let serial = format!("GW-{}", Uuid::new_v4());
     let namespace = Uuid::new_v4();
-    let route = catalog.onboard_test_library(&serial, namespace).await.unwrap();
+    let route = catalog
+        .onboard_test_library(&serial, namespace)
+        .await
+        .unwrap();
     let mut intent = json!({"version":1,"operation":Uuid::new_v4(),"release":Uuid::new_v4()});
     let plain = serde_json::from_value(intent.clone()).unwrap();
     config
@@ -103,7 +106,8 @@ async fn local_cluster_reuses_identity_and_rejects_impersonation() {
     let other = SharedIeGatewayConfig::local(second.clone(), domain, operator).unwrap();
     let registry = DynamicLibraryRegistry::new_empty();
     let first_registry = registry.clone();
-    let peer_registry = DynamicLibraryRegistry::from_routes(BTreeMap::from([(serial.clone(), route)]));
+    let peer_registry =
+        DynamicLibraryRegistry::from_routes(BTreeMap::from([(serial.clone(), route)]));
     tokio::task::spawn_blocking(move || {
         serve(config, catalog.clone(), first_registry)?;
         serve(other, catalog, peer_registry)
@@ -119,7 +123,10 @@ async fn local_cluster_reuses_identity_and_rejects_impersonation() {
         query_gateway(&path, "UNKNOWN", domain, &[]).await.0,
         StatusCode::NOT_FOUND
     );
-    assert_eq!(query_gateway(&path, &serial, domain, &[]).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        query_gateway(&path, &serial, domain, &[]).await.0,
+        StatusCode::NOT_FOUND
+    );
     registry.upsert_metadata_route(
         LibraryConfig {
             changer_serial: serial.clone(),
@@ -129,7 +136,10 @@ async fn local_cluster_reuses_identity_and_rejects_impersonation() {
         route,
         None,
     );
-    assert_eq!(query_gateway(&path, &serial, domain, &[]).await.0, StatusCode::OK);
+    assert_eq!(
+        query_gateway(&path, &serial, domain, &[]).await.0,
+        StatusCode::OK
+    );
     let request = hyper::Request::get("/admin/shared-ie/domain")
         .header("host", "localhost")
         .body(Full::new(Bytes::new()))
@@ -169,6 +179,52 @@ async fn local_cluster_reuses_identity_and_rejects_impersonation() {
     .unwrap();
     std::fs::remove_file(second).unwrap();
     std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "需要全新隔离 FDB_TEST_CLUSTER，无硬件操作"]
+async fn unscoped_move_preparation_rejects_a_stale_library_snapshot() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (domain, operator) = catalog.local_ie_identity(true).await.unwrap();
+    let serial = format!("GW-{}", Uuid::new_v4());
+    let route = catalog
+        .onboard_test_library(&serial, Uuid::new_v4())
+        .await
+        .unwrap();
+    let routes = BTreeMap::from([(serial, route)]);
+    let request = PrepareMoveBatch {
+        management_domain: domain,
+        request_id: Uuid::new_v4(),
+        barcodes: vec!["T001".into()],
+        location: "ieslot".into(),
+        library: None,
+        pool: None,
+    };
+    let preview = catalog
+        .preview_move_batch(&routes, operator, &request)
+        .await
+        .unwrap();
+
+    let second = format!("GW-{}", Uuid::new_v4());
+    catalog
+        .onboard_test_library(&second, Uuid::new_v4())
+        .await
+        .unwrap();
+
+    assert!(
+        catalog
+            .prepare_move_batch(&routes, operator, &request, &preview, &BTreeSet::new())
+            .await
+            .is_err_and(|error| matches!(error.domain(), CatalogError::OwnerFenced))
+    );
+    assert!(
+        catalog
+            .preview_move_batch(&routes, operator, &request)
+            .await
+            .is_err_and(|error| matches!(error.domain(), CatalogError::OwnerFenced))
+    );
 }
 
 fn serve(

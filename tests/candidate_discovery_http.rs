@@ -163,7 +163,7 @@ fn partial_visibility_across_nodes_aggregates_matrix_and_remains_eligible() {
 }
 
 #[test]
-fn degrades_to_200_with_node_errors_when_peer_is_down_or_times_out() {
+fn degrades_to_200_with_node_errors_when_peers_are_down_busy_or_time_out() {
     let lib = SimLibrary::with_serials("CH-DEG", vec!["DR-D1".into()], 2, 1);
     lib.enable_changer_pr();
     let topo = SimTopology::new();
@@ -173,10 +173,12 @@ fn degrades_to_200_with_node_errors_when_peer_is_down_or_times_out() {
     let addr1 = alloc_addr();
     let dead_addr = alloc_addr(); // 不启动监听 -> 连接拒绝
     let slow_addr = alloc_addr();
+    let busy_addr = alloc_addr();
     let peers: HashMap<u64, String> = [
         (1, addr1.clone()),
         (2, dead_addr.clone()),
         (3, slow_addr.clone()),
+        (4, busy_addr.clone()),
     ]
     .into_iter()
     .collect();
@@ -193,14 +195,22 @@ fn degrades_to_200_with_node_errors_when_peer_is_down_or_times_out() {
 
     let mut cfg3 = DiscoverConfig::new(
         3,
-        peers,
+        peers.clone(),
         Arc::new(SlowDiscovery {
             delay: Duration::from_secs(2),
         }),
-        empty_managed,
+        Arc::clone(&empty_managed),
     );
     cfg3.node_timeout = Duration::from_secs(5);
     serve_discover(&slow_addr, cfg3).unwrap();
+
+    let busy = DiscoverConfig::new(4, peers, Arc::new(topo.discovery_for(4)), empty_managed);
+    let _occupied = busy
+        .local_scans
+        .clone()
+        .try_acquire_many_owned(busy.local_scans.available_permits().try_into().unwrap())
+        .unwrap();
+    serve_discover(&busy_addr, busy).unwrap();
 
     let res = fetch_discover(&addr1);
     assert_eq!(res.scanned_nodes, vec![1]);
@@ -208,11 +218,13 @@ fn degrades_to_200_with_node_errors_when_peer_is_down_or_times_out() {
     assert_eq!(res.candidates[0].changer_serial, "CH-DEG");
     assert!(res.candidates[0].eligible);
 
-    assert_eq!(res.node_errors.len(), 2);
+    assert_eq!(res.node_errors.len(), 3);
     assert_eq!(res.node_errors[0].node_id, 2);
     assert_eq!(res.node_errors[0].code, "connect_failed");
     assert_eq!(res.node_errors[1].node_id, 3);
     assert_eq!(res.node_errors[1].code, "timeout");
+    assert_eq!(res.node_errors[2].node_id, 4);
+    assert_eq!(res.node_errors[2].code, "busy");
 }
 
 #[test]
