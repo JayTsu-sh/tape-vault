@@ -1,9 +1,33 @@
 //! Inventory reads join cached physical observations and current FDB ownership.
 //! No query in this module opens a device or queues an executor request.
 use super::*;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-type Cursor = (u8, BTreeMap<String, String>, String, String);
+type LegacyCursor = (u8, BTreeMap<String, String>, String, String);
+type Cursor = (u8, [u8; 32], String, String);
+
+fn scope_digest(scopes: &BTreeMap<String, String>) -> [u8; 32] {
+    Sha256::digest(serde_json::to_vec(scopes).expect("库范围可以编码")).into()
+}
+
+fn decode_cursor(
+    encoded: &str,
+    scopes: &BTreeMap<String, String>,
+    digest: [u8; 32],
+) -> Option<(String, String)> {
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    if let Ok((2, bound, library, barcode)) = serde_json::from_slice::<Cursor>(&bytes)
+        && bound == digest
+        && scopes.contains_key(&library)
+    {
+        return Some((library, barcode));
+    }
+    let (1, bound, library, barcode) = serde_json::from_slice::<LegacyCursor>(&bytes).ok()? else {
+        return None;
+    };
+    (bound == *scopes && scopes.contains_key(&library)).then_some((library, barcode))
+}
 
 pub(super) struct InventorySnapshot {
     pub(super) status: crate::daemon::node::RaftNodeStatus,
@@ -14,10 +38,8 @@ pub(super) struct InventorySnapshot {
 pub(super) async fn snapshot(
     ctx: &Context,
     serial: &str,
+    route: ActiveLibraryRoute,
 ) -> Result<InventorySnapshot, CatalogError> {
-    let route = ctx
-        .route(serial)
-        .ok_or(CatalogError::Invalid("带库未配置"))?;
     let view = ctx
         .catalog
         .active_library_management_view(serial, route)
@@ -125,6 +147,7 @@ fn tape_view(serial: &str, snapshot: &InventorySnapshot, data: Value) -> Value {
 pub(super) async fn enrich_tape(
     ctx: &Context,
     serial: &str,
+    route: ActiveLibraryRoute,
     status: &InventorySnapshot,
     row: &mut Value,
 ) -> Result<(), CatalogError> {
@@ -137,7 +160,7 @@ pub(super) async fn enrich_tape(
             && status.observation["observed_at"] == sample["observed_at"];
         row["observation"]["owner_current"] = json!(current);
     }
-    let presentation = tape_with_statistics(ctx, serial, status, row.clone()).await?;
+    let presentation = tape_with_statistics(ctx, serial, route, status, row.clone()).await?;
     row["location_kind"] = presentation["location"].clone();
     for (key, value) in presentation.as_object().expect("tape view") {
         if !row.as_object().expect("tape row").contains_key(key) {
@@ -149,6 +172,7 @@ pub(super) async fn enrich_tape(
 pub(super) async fn tape_with_statistics(
     ctx: &Context,
     serial: &str,
+    route: ActiveLibraryRoute,
     status: &InventorySnapshot,
     mut row: Value,
 ) -> Result<Value, CatalogError> {
@@ -156,9 +180,6 @@ pub(super) async fn tape_with_statistics(
         .as_str()
         .expect("validated inventory barcode")
         .to_owned();
-    let route = ctx
-        .route(serial)
-        .ok_or(CatalogError::Invalid("带库未配置"))?;
     row["statistics"] = ctx
         .catalog
         .active_tape_statistics(serial, route, &barcode)
@@ -181,7 +202,14 @@ fn selected(
 }
 
 async fn list(ctx: Arc<Context>, serial: Option<String>, request: Request) -> Response {
-    let routes = ctx.routes_snapshot();
+    let _permit = match pools::budget(&ctx) {
+        Ok(v) => v,
+        Err(e) => return *e,
+    };
+    let routes = match ctx.catalog_routes().await {
+        Ok(routes) => routes,
+        Err(error) => return catalog_error(error),
+    };
     let names = match selected(&routes, serial) {
         Ok(v) => v,
         Err(e) => return *e,
@@ -198,19 +226,12 @@ async fn list(ctx: Arc<Context>, serial: Option<String>, request: Request) -> Re
         .iter()
         .map(|s| (s.clone(), routes[s].route.namespace.to_string()))
         .collect();
+    let digest = scope_digest(&scopes);
     let cursor = match query_value(&request, "after") {
         Ok(None) => None,
-        Ok(Some(s)) if s.len() <= 16384 => match URL_SAFE_NO_PAD
-            .decode(s)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Cursor>(&b).ok())
-        {
-            Some((1, bound, library, barcode))
-                if bound == scopes && scopes.contains_key(&library) =>
-            {
-                Some((library, barcode))
-            }
-            _ => return invalid("磁带游标不属于当前带库或 namespace"),
+        Ok(Some(s)) if s.len() <= 16384 => match decode_cursor(s, &scopes, digest) {
+            Some(cursor) => Some(cursor),
+            None => return invalid("磁带游标不属于当前带库或 namespace"),
         },
         _ => return invalid("磁带分页游标无效"),
     };
@@ -225,14 +246,15 @@ async fn list(ctx: Arc<Context>, serial: Option<String>, request: Request) -> Re
             .as_ref()
             .filter(|(last, _)| *last == serial)
             .map(|(_, b)| b.as_str());
-        let status = match snapshot(&ctx, &serial).await {
+        let route = routes[&serial];
+        let status = match snapshot(&ctx, &serial, route).await {
             Ok(v) => v,
             Err(e) => return catalog_error(e),
         };
         let remaining = limit - rows.len();
         let mut page = match ctx
             .catalog
-            .active_tape_page_for_route(&serial, routes[&serial], None, after, remaining.max(1))
+            .active_tape_page_for_route(&serial, route, None, after, remaining.max(1))
             .await
         {
             Ok(page) => page,
@@ -251,7 +273,7 @@ async fn list(ctx: Arc<Context>, serial: Option<String>, request: Request) -> Re
             continue;
         }
         for mut row in page["items"].as_array_mut().expect("tape page").drain(..) {
-            if let Err(error) = enrich_tape(&ctx, &serial, &status, &mut row).await {
+            if let Err(error) = enrich_tape(&ctx, &serial, route, &status, &mut row).await {
                 return catalog_error(error);
             }
             rows.push(row);
@@ -262,7 +284,7 @@ async fn list(ctx: Arc<Context>, serial: Option<String>, request: Request) -> Re
         }
     }
     let next = next
-        .map(|(s, b)| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(1u8, scopes, s, b)).unwrap()));
+        .map(|(s, b)| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(2u8, digest, s, b)).unwrap()));
     reply(
         StatusCode::OK,
         json!({"version":1,"items":rows,"limit":limit,"next":next,"inventory_available":availability}),
@@ -348,4 +370,36 @@ pub(super) async fn pool_import(
         Err(e) => return *e,
     };
     import(ctx, Some(serial), barcode, pool, request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_cursor_remains_small_and_rejects_namespace_changes() {
+        let mut scopes: BTreeMap<_, _> = (0..256)
+            .map(|n| (format!("LIB-{n:04}"), Uuid::new_v4().to_string()))
+            .collect();
+        let serial = "LIB-0001";
+        let barcode = "TEST0001";
+        let digest = scope_digest(&scopes);
+        let cursor =
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(2u8, digest, serial, barcode)).unwrap());
+        assert!(cursor.len() < 512);
+        assert_eq!(
+            decode_cursor(&cursor, &scopes, digest),
+            Some((serial.into(), barcode.into()))
+        );
+        scopes.insert(serial.into(), Uuid::new_v4().to_string());
+        assert!(decode_cursor(&cursor, &scopes, scope_digest(&scopes)).is_none());
+
+        let scopes = BTreeMap::from([(serial.to_owned(), scopes[serial].clone())]);
+        let legacy =
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(1u8, &scopes, serial, barcode)).unwrap());
+        assert_eq!(
+            decode_cursor(&legacy, &scopes, scope_digest(&scopes)),
+            Some((serial.into(), barcode.into()))
+        );
+    }
 }

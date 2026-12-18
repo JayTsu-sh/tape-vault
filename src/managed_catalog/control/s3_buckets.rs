@@ -31,6 +31,16 @@ fn index_key(name: &str) -> Vec<u8> {
     out
 }
 
+fn complete_index_key(namespace: Uuid) -> Vec<u8> {
+    let mut out = index_key("complete/");
+    out.extend_from_slice(namespace.as_bytes());
+    out
+}
+
+pub(in crate::managed_catalog) fn initialize_complete_index(tr: &Transaction, namespace: Uuid) {
+    tr.set(&complete_index_key(namespace), &[1]);
+}
+
 fn decode(raw: &[u8]) -> Result<Binding> {
     serde_json::from_slice(raw).map_err(|_| CatalogError::Corrupt("S3 桶索引格式无效"))
 }
@@ -42,6 +52,19 @@ pub(in crate::managed_catalog::control) async fn record(
     pool: Uuid,
     logical: Option<Uuid>,
 ) -> Result<()> {
+    if let Some((key, value)) = prepare_binding(tr, serial, namespace, pool, logical).await? {
+        tr.set(&key, &value);
+    }
+    Ok(())
+}
+
+pub(in crate::managed_catalog::control) async fn prepare_binding(
+    tr: &Transaction,
+    serial: &str,
+    namespace: Uuid,
+    pool: Uuid,
+    logical: Option<Uuid>,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
     let key = index_key(&name_for_pool(serial, pool, logical));
     let binding = Binding {
         serial: serial.into(),
@@ -56,14 +79,13 @@ pub(in crate::managed_catalog::control) async fn record(
             return Err(CatalogError::Corrupt("S3 桶名称索引冲突"));
         }
         if existing == binding {
-            return Ok(());
+            return Ok(None);
         }
     }
-    tr.set(
-        &key,
-        &serde_json::to_vec(&binding).expect("S3 池身份可编码"),
-    );
-    Ok(())
+    Ok(Some((
+        key,
+        serde_json::to_vec(&binding).expect("S3 池身份可编码"),
+    )))
 }
 
 pub(in crate::managed_catalog::control) async fn matching_key(
@@ -122,9 +144,10 @@ async fn verify_pool(tr: &Transaction, binding: &Binding, ns: Uuid) -> Result<Op
 
 impl ManagedCatalog {
     #[cfg(test)]
-    pub(crate) async fn forget_s3_bucket_index_for_test(&self, name: &str) {
+    pub(crate) async fn forget_s3_bucket_index_for_test(&self, name: &str, namespace: Uuid) {
         let tr = self.db.create_trx().unwrap();
         tr.clear(&index_key(name));
+        tr.clear(&complete_index_key(namespace));
         tr.commit().await.unwrap();
     }
 
@@ -200,6 +223,11 @@ impl ManagedCatalog {
                 let tr = self.db.create_trx()?;
                 let ns =
                     routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+                match tr.get(&complete_index_key(ns), false).await?.as_deref() {
+                    Some([1]) => break,
+                    Some(_) => return Err(CatalogError::Corrupt("S3 桶索引覆盖标记无效")),
+                    None => {}
+                }
                 let logical_business =
                     logical_libraries::logical_business_enabled_at(&tr, serial).await?;
                 let page = read_page(&tr, &prefix, after.as_deref(), 100, false).await?;

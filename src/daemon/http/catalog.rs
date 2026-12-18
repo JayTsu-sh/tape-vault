@@ -71,6 +71,20 @@ impl Context {
         self.registry.routes_snapshot()
     }
 
+    async fn catalog_routes(&self) -> Result<BTreeMap<String, ActiveLibraryRoute>, CatalogError> {
+        let mut routes = self.routes_snapshot();
+        if self.owner.is_some() || self.discover_replica_member_routes {
+            routes.extend(
+                self.catalog
+                    .list_active_managed_libraries()
+                    .await?
+                    .into_iter()
+                    .map(|(library, route)| (library.changer_serial, route)),
+            );
+        }
+        Ok(routes)
+    }
+
     pub(super) fn changer(&self, serial: &str) -> Option<crate::daemon::node::SharedStatus> {
         self.registry.changer(serial)
     }
@@ -148,9 +162,17 @@ async fn refresh_metadata_only_routes_middleware(
     } else {
         path_library_serial(path).map(http::percent_decode)
     };
+    let _readiness_permit = if path == "/readyz" {
+        match pools::budget(&ctx) {
+            Ok(permit) => Some(permit),
+            Err(error) => return *error,
+        }
+    } else {
+        None
+    };
     let refresh = if let Some(serial) = scope.as_deref().or(selected.as_deref()) {
         ctx.refresh_metadata_route(serial).await
-    } else if scoped_query || path == "/admin/tapes" {
+    } else if path == "/readyz" {
         ctx.refresh_metadata_routes().await
     } else {
         Ok(())

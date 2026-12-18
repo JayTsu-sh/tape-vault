@@ -236,6 +236,14 @@ impl DiscoveryFilter {
 /// 节点级只读设备发现抽象（Seam）。
 pub trait NodeDeviceDiscovery: Send + Sync {
     fn discover(&self, filter: &DiscoveryFilter) -> Result<NodeDiscoveryReport>;
+
+    fn discover_until(
+        &self,
+        filter: &DiscoveryFilter,
+        _deadline: Instant,
+    ) -> Result<NodeDiscoveryReport> {
+        self.discover(filter)
+    }
 }
 
 /// 动态构造 `DeviceProvider` 所需的目标设备范围。
@@ -936,7 +944,7 @@ fn sg_topology_changed() -> TapeError {
     TapeError::NotReady("确认设备路径唯一性期间 sg 拓扑发生变化".into())
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct SgPathObservation {
     path: PathBuf,
     identity: std::result::Result<SgPathIdentity, String>,
@@ -1407,7 +1415,7 @@ fn open_with_scoped_sg_snapshot(
     current_snapshot: impl Fn() -> Result<Arc<SgPathSnapshot>>,
     resolve: impl Fn(Vec<(PathBuf, SgPathIdentity)>),
     open: impl Fn(&SgPathSnapshot) -> Result<Vec<ManagedDevice>>,
-) -> Result<(Vec<ManagedDevice>, Arc<SgPathSnapshot>)> {
+) -> Result<(Vec<ManagedDevice>, Arc<[SgPathObservation]>)> {
     let mut deadline = None;
     let mut resolved = || {
         resolve_scoped_snapshot(
@@ -1425,7 +1433,7 @@ fn open_with_scoped_sg_snapshot(
         let devices = open(&snapshot)?;
         let current = resolved()?;
         if Arc::ptr_eq(&snapshot, &current) || snapshot.has_same_scope(&current, spec) {
-            return Ok((devices, current));
+            return Ok((devices, current.known_scope(spec).cloned().collect()));
         }
         snapshot = current;
     }
@@ -1435,7 +1443,7 @@ fn open_with_scoped_sg_snapshot(
 struct ScopedSgTransport {
     inner: Box<dyn ScsiTransport + Send>,
     spec: DynamicDeviceSpec,
-    proof: Arc<SgPathSnapshot>,
+    proof: Arc<[SgPathObservation]>,
     revision: AtomicU64,
 }
 
@@ -1458,7 +1466,7 @@ impl ScsiTransport for ScopedSgTransport {
                 resolve_uncached_sg_paths,
             )
             .map_err(|error| lost(error.to_string()))?;
-            if !self.proof.has_same_scope(&snapshot, &self.spec) {
+            if !self.proof.iter().eq(snapshot.known_scope(&self.spec)) {
                 return Err(lost("当前设备路径或绑定范围已变更".into()));
             }
             if Instant::now() >= budget {
@@ -1813,11 +1821,27 @@ impl SgNodeDiscovery {
 
 impl NodeDeviceDiscovery for SgNodeDiscovery {
     fn discover(&self, filter: &DiscoveryFilter) -> Result<NodeDiscoveryReport> {
-        Ok(discover_targets(
+        Ok(discover_with_budget(
             sg_probe_targets()?,
             filter,
             Some(&self.lock_dir),
+            None,
         ))
+    }
+
+    fn discover_until(
+        &self,
+        filter: &DiscoveryFilter,
+        deadline: Instant,
+    ) -> Result<NodeDiscoveryReport> {
+        let report = discover_with_budget(
+            sg_probe_targets()?,
+            filter,
+            Some(&self.lock_dir),
+            Some(deadline),
+        );
+        remaining_discovery_timeout(Some(deadline), u32::MAX)?;
+        Ok(report)
     }
 }
 
@@ -2161,10 +2185,60 @@ fn summarize_changer_dvcid(paths: &[DiscoveredDevicePath]) -> (Vec<String>, Opti
     (all_serials.into_iter().collect(), first_error)
 }
 
+fn remaining_discovery_timeout(deadline: Option<Instant>, timeout_ms: u32) -> Result<u32> {
+    let Some(deadline) = deadline else {
+        return Ok(timeout_ms);
+    };
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis();
+    if remaining == 0 {
+        return Err(TapeError::NotReady("节点设备发现已到截止时间".into()));
+    }
+    Ok(remaining.min(u128::from(timeout_ms)) as u32)
+}
+
+struct DiscoveryTransport {
+    inner: Box<dyn ScsiTransport + Send>,
+    deadline: Option<Instant>,
+}
+
+impl ScsiTransport for DiscoveryTransport {
+    fn identity(&self) -> &str {
+        self.inner.identity()
+    }
+
+    fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout_ms: u32) -> Result<ScsiResult> {
+        self.inner.execute_read(
+            cdb,
+            data,
+            remaining_discovery_timeout(self.deadline, timeout_ms)?,
+        )
+    }
+
+    fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+        Err(TapeError::NotReady("设备发现只允许读取 SCSI 数据".into()))
+    }
+
+    fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+        Err(TapeError::NotReady("设备发现只允许读取 SCSI 数据".into()))
+    }
+}
+
+#[cfg(any(test, feature = "onboarding-test-fixtures"))]
 fn discover_targets(
     targets: Vec<ProbeTarget>,
     filter: &DiscoveryFilter,
     lock_dir: Option<&Path>,
+) -> NodeDiscoveryReport {
+    discover_with_budget(targets, filter, lock_dir, None)
+}
+
+fn discover_with_budget(
+    targets: Vec<ProbeTarget>,
+    filter: &DiscoveryFilter,
+    lock_dir: Option<&Path>,
+    deadline: Option<Instant>,
 ) -> NodeDiscoveryReport {
     struct ChangerAccum {
         vendor: String,
@@ -2187,6 +2261,9 @@ fn discover_targets(
     let mut warnings = Vec::new();
 
     for target in targets {
+        if remaining_discovery_timeout(deadline, u32::MAX).is_err() {
+            break;
+        }
         let unresolved_device = || UnresolvedDevicePath {
             device_path: target.device_path.clone(),
             peripheral_type: target
@@ -2225,7 +2302,13 @@ fn discover_targets(
         let mut cache_conflict = false;
         let (dev, inq, serial) = match probe_target_identity(
             &target.device_path,
-            target.open,
+            Box::new(move || {
+                remaining_discovery_timeout(deadline, u32::MAX)?;
+                Ok(Box::new(DiscoveryTransport {
+                    inner: (target.open)()?,
+                    deadline,
+                }))
+            }),
             target.cached_serial.as_deref(),
             target.sg_identity.as_ref(),
             || cache_conflict = true,
@@ -2253,8 +2336,12 @@ fn discover_targets(
                         .or_default()
                         .push(DiscoveredDevicePath {
                             device_path: target.device_path,
-                            fc_target_port: None,
-                            fc_target_port_error: Some(message.clone()),
+                            fc_target_port: target.fc_target_port.as_ref().ok().cloned().flatten(),
+                            fc_target_port_error: target
+                                .fc_target_port
+                                .as_ref()
+                                .err()
+                                .map(ToString::to_string),
                             pr: Some(PrObservation::probe_error(message.clone())),
                             dvcid_drive_serials: None,
                             loaded_drive_serials: None,
@@ -3062,7 +3149,10 @@ mod tests {
                 release_changer.wait();
                 assert!(changer_still_inflight);
                 if identified == "DRIVE-B" {
-                    assert_eq!(bound.unwrap().0.len(), 1);
+                    let (devices, proof) = bound.unwrap();
+                    assert_eq!(devices.len(), 1);
+                    assert_eq!(proof.len(), 1);
+                    assert_eq!(proof[0].serial.as_deref(), Some("DRIVE-A"));
                 } else {
                     assert!(bound.err().unwrap().to_string().contains("2 条重复路径"));
                 }
@@ -3148,6 +3238,44 @@ mod tests {
             wwpn: Ok(None),
             peripheral_type: Some(PERIPHERAL_TYPE_TAPE),
         }
+    }
+
+    #[test]
+    fn discovery_deadline_stops_later_targets_after_current_probe_returns() {
+        let (entered, started) = std::sync::mpsc::channel();
+        let (resume, release) = std::sync::mpsc::channel();
+        let deadline = Instant::now() + Duration::from_millis(200);
+        std::thread::scope(|scope| {
+            let probe = scope.spawn(move || {
+                let targets = vec![
+                    ProbeTarget {
+                        device_path: "/dev/sg1".into(),
+                        cached_serial: None,
+                        serial_confirmed: false,
+                        fc_target_port: Ok(None),
+                        sg_identity: None,
+                        open: Box::new(move || {
+                            entered.send(()).unwrap();
+                            release.recv_timeout(Duration::from_secs(2)).unwrap();
+                            Err(TapeError::NotReady("注入慢设备".into()))
+                        }),
+                    },
+                    ProbeTarget {
+                        device_path: "/dev/sg2".into(),
+                        cached_serial: None,
+                        serial_confirmed: false,
+                        fc_target_port: Ok(None),
+                        sg_identity: None,
+                        open: Box::new(|| panic!("已过截止时间，后续设备不得被打开")),
+                    },
+                ];
+                discover_with_budget(targets, &DiscoveryFilter::default(), None, Some(deadline))
+            });
+            started.recv_timeout(Duration::from_secs(2)).unwrap();
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            resume.send(()).unwrap();
+            assert!(probe.join().unwrap().changers.is_empty());
+        });
     }
 
     #[test]

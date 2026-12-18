@@ -715,8 +715,35 @@ pub fn validate_preflight(
     // 纵深防御：核对所有目标设备（机械手 + 全部驱动器）均至少在 1 个在线节点可见且 PR 空闲。
     let effective_drive_set: BTreeSet<&str> =
         effective_drive_serials.iter().map(String::as_str).collect();
+    let scoped_changer_pr = requested_port.map(|port| {
+        let missing = crate::daemon::discovery::PrObservation::probe_error(format!(
+            "机械手 {changer_serial} 目标端口 {port} 存在缺少 PR 观测的路径"
+        ));
+        let evidence: Vec<_> = candidate
+            .nodes
+            .iter()
+            .flat_map(|node| &node.changer_path_details)
+            .filter(|path| {
+                path.fc_target_port.as_deref() == Some(port) || path.fc_target_port_error.is_some()
+            })
+            .map(|path| {
+                if path.fc_target_port_error.is_some() {
+                    &missing
+                } else {
+                    path.pr.as_ref().unwrap_or(&missing)
+                }
+            })
+            .collect();
+        discover::merge_device_pr(changer_serial, "changer", &evidence)
+    });
     let mut pr_blockers = Vec::new();
-    for pr in &candidate.pr_status {
+    for aggregate in &candidate.pr_status {
+        // A positive reservation remains a conflict on any observed path.
+        let pr = if aggregate.serial == changer_serial && !aggregate.pr_occupied {
+            scoped_changer_pr.as_ref().unwrap_or(aggregate)
+        } else {
+            aggregate
+        };
         let in_scope =
             pr.serial == changer_serial || effective_drive_set.contains(pr.serial.as_str());
         if !in_scope {
@@ -2411,41 +2438,12 @@ fn run_library_attacher_loop(
                     backend.node_id(),
                     restored_serials
                 );
-                match backend.list_managed() {
-                    Ok(entries) => {
-                        for (managed, route) in entries {
-                            let serial = managed.changer_serial.clone();
-                            if retry_queue.waiting(&serial) {
-                                continue;
-                            }
-                            match start_or_queue_attachment(
-                                &registry,
-                                backend,
-                                &mut pending,
-                                &managed,
-                                route,
-                            ) {
-                                AttachAttemptOutcome::AlreadyPresent => {
-                                    retry_queue.entries.remove(&serial);
-                                }
-                                AttachAttemptOutcome::Pending => {}
-                                AttachAttemptOutcome::Failed => {
-                                    retry_queue.schedule(serial);
-                                }
-                            }
-                        }
-                    }
-                    Err(reason) => {
-                        warn!(
-                            "节点 {} 快照恢复后读取 FDB 受管带库清单失败：{reason}",
-                            backend.node_id()
-                        );
-                        for serial in restored_serials {
-                            if !registry.contains_route(&serial) {
-                                retry_queue.schedule(serial);
-                            }
-                        }
-                    }
+                // Page the full authority through the normal bounded attachment queue.
+                // A new snapshot may include entries before the current paging cursor.
+                if retry_queue.reconcile_at.is_some() && retry_queue.cursor.is_some() {
+                    retry_queue.rescan = true;
+                } else {
+                    retry_queue.reconcile_at = Some(Instant::now());
                 }
             }
         }
@@ -2506,7 +2504,13 @@ mod tests {
                     dvcid_drive_serials: Some(vec!["DRV-01".into(), "DRV-02".into()]),
                     dvcid_error: None,
                     loaded_drive_serials: Some(Vec::new()),
-                    pr: None,
+                    pr: Some(crate::daemon::discovery::PrObservation::from_status(
+                        &crate::scsi::reservation::PrStatus {
+                            generation: 1,
+                            keys: Vec::new(),
+                            holder: None,
+                        },
+                    )),
                 }],
                 multipath_ambiguous: false,
                 visible_drives: vec!["DRV-01".into(), "DRV-02".into()],
@@ -2885,7 +2889,7 @@ mod tests {
         counts.insert(wwpn_a.to_owned(), 1);
         counts.insert(wwpn_b.to_owned(), 1);
 
-        let report = NodeDiscoveryReport {
+        let mut report = NodeDiscoveryReport {
             changers: vec![DiscoveredChanger {
                 serial: "CH-DUAL-WWPN".into(),
                 vendor: "IBM".into(),
@@ -2905,7 +2909,7 @@ mod tests {
                         device_path: "/dev/sg2".into(),
                         fc_target_port: Some(wwpn_b.into()),
                         fc_target_port_error: None,
-                        pr: Some(ok_pr.clone()),
+                        pr: Some(PrObservation::probe_error("SCSI INQUIRY on WWPN B failed")),
                         dvcid_drive_serials: None,
                         loaded_drive_serials: Some(Vec::new()),
                         dvcid_error: Some("SCSI NOT READY on WWPN B".into()),
@@ -2916,7 +2920,7 @@ mod tests {
                 multipath_ambiguous: true,
                 dvcid_drive_serials: vec!["DRV-A01".into()],
                 dvcid_error: Some("SCSI NOT READY on WWPN B".into()),
-                pr: ok_pr.clone(),
+                pr: PrObservation::probe_error("SCSI INQUIRY on WWPN B failed"),
             }],
             drives: vec![DiscoveredDrive {
                 serial: "DRV-A01".into(),
@@ -2941,8 +2945,11 @@ mod tests {
             warnings: Vec::new(),
         };
 
-        let disc =
-            aggregate_cluster_discovery(vec![(1, None, report)], Vec::new(), &BTreeSet::new());
+        let disc = aggregate_cluster_discovery(
+            vec![(1, None, report.clone())],
+            Vec::new(),
+            &BTreeSet::new(),
+        );
 
         // 显式指定 WWPN B：不得继承 WWPN A 的 DVCID，必须返回 412 dvcid_failed
         let err = validate_preflight(&disc, "CH-DUAL-WWPN", Some(wwpn_b)).unwrap_err();
@@ -2954,6 +2961,23 @@ mod tests {
             .expect("WWPN A DVCID 正常时显式指定 WWPN A 应通过前置校验");
         assert_eq!(valid.changer_target_port.as_deref(), Some(wwpn_a));
         assert_eq!(valid.drive_serials, vec!["DRV-A01"]);
+
+        let mut missing = report.clone();
+        missing.changers[0].paths[0].pr = None;
+        let incomplete = aggregate_cluster_discovery(
+            vec![(1, None, report.clone()), (2, None, missing)],
+            Vec::new(),
+            &BTreeSet::new(),
+        );
+        let err = validate_preflight(&incomplete, "CH-DUAL-WWPN", Some(wwpn_a)).unwrap_err();
+        assert_eq!(err.status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(err.blocking_reasons[0].code, "pr_probe_error");
+
+        report.changers[0].pr.pr_occupied = true;
+        let occupied =
+            aggregate_cluster_discovery(vec![(1, None, report)], Vec::new(), &BTreeSet::new());
+        let err = validate_preflight(&occupied, "CH-DUAL-WWPN", Some(wwpn_a)).unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT);
     }
 
     #[test]
@@ -3291,7 +3315,19 @@ mod tests {
                 &self,
             ) -> std::result::Result<Vec<(ManagedPhysicalLibrary, ActiveLibraryRoute)>, String>
             {
-                Ok(Vec::new())
+                Err("snapshot reconciliation must page the registry".into())
+            }
+
+            fn managed_serials_page(
+                &self,
+                after: Option<&str>,
+                limit: usize,
+            ) -> std::result::Result<Vec<String>, String> {
+                Ok((0..24)
+                    .map(|n| format!("SLOW-{n:02}"))
+                    .filter(|serial| after.is_none_or(|after| serial.as_str() > after))
+                    .take(limit)
+                    .collect())
             }
 
             fn prepare_attachment(
@@ -3346,12 +3382,17 @@ mod tests {
         let registry = DynamicLibraryRegistry::new_empty();
         let worker_registry = registry.clone();
         events.send(LibraryHookEvent::Register(first)).unwrap();
+        events
+            .send(LibraryHookEvent::ReconcileFromSnapshot {
+                restored_serials: Vec::new(),
+            })
+            .unwrap();
         let worker = thread::spawn(move || {
             run_library_attacher_loop(
                 worker_registry,
                 incoming,
                 RetryQueue::new(32, Duration::from_millis(300)),
-                (0..24).map(|n| format!("SLOW-{n:02}")).collect(),
+                Vec::new(),
                 &SlowRetryBackend {
                     template,
                     route,

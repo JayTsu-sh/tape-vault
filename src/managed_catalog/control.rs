@@ -34,7 +34,7 @@ pub(super) mod replicated_pools;
 pub(crate) use replicated_pools::archive::{ReplicaObjectMetadata, ReplicaUpload};
 pub(crate) use replicated_pools::files::ReplicaFile;
 pub use replicated_pools::files::ReplicaRead;
-mod s3_buckets;
+pub(super) mod s3_buckets;
 pub(crate) use s3_buckets::S3BucketLookup;
 mod scoped_pools;
 mod selected_pool;

@@ -1187,6 +1187,7 @@ impl ManagedCatalog {
                             );
                             tr.set(&control::managed_key(input.namespace), b"");
                             control::initialize_managed_layout(&tr, input.namespace);
+                            control::s3_buckets::initialize_complete_index(&tr, input.namespace);
                             tr.set(&control::library_key(input.namespace, serial), b"");
                             control::management::initialize(&tr, input.namespace);
                             tr.set(&source_revision_key(input.namespace), &0u64.to_be_bytes());

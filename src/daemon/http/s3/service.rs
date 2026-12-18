@@ -1858,8 +1858,16 @@ mod tests {
             );
         }
         Arc::make_mut(&mut s.routes).retain(|library, _| library == &serial);
+        // A missing name in a fully indexed namespace never falls back to scanning its pools.
+        assert!(
+            catalog
+                .legacy_s3_bucket(&bucket, s.routes.as_ref())
+                .await
+                .unwrap()
+                .is_none()
+        );
         // Reopen a pool created before the bucket index existed.
-        catalog.forget_s3_bucket_index_for_test(&bucket).await;
+        catalog.forget_s3_bucket_index_for_test(&bucket, ns).await;
         assert_eq!(
             ordinary_bucket(&mut s, &bucket).await.unwrap().pool,
             pool.id

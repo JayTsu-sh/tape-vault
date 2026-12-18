@@ -869,6 +869,8 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first() {
+    use tape_rs::scsi::onboarding_test_fixture::SimCartridge;
+
     let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
     boot_fdb();
     let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
@@ -878,6 +880,9 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
     let lib_a =
         SimLibrary::with_serials(lib_a_serial.clone(), vec![format!("DRVA1-{suffix}")], 2, 1);
     lib_a.enable_changer_pr();
+    lib_a
+        .insert_cartridge(SimCartridge::blank("R15AL8", 1024), 0)
+        .unwrap();
 
     let topology = SimTopology::new();
     attach_sim_library(&topology, &lib_a, 10, &[None]);
@@ -913,6 +918,9 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
         1,
     );
     lib_b.enable_changer_pr();
+    lib_b
+        .insert_cartridge(SimCartridge::blank("R15BL8", 1024), 0)
+        .unwrap();
     let port1 = "0x500507630f001111";
     let port2 = "0x500507630f002222";
     attach_sim_library(&topology, &lib_b, 30, &[Some(port1), Some(port2)]);
@@ -1036,6 +1044,46 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
     .await;
     assert_eq!(st, 200, "Library B show failed: {show_b}");
 
+    // Resume globally scoped tape pages on an owner without local device routes.
+    let partial = catalog::drive_ha_router_with_registry(
+        catalog.clone(),
+        DynamicLibraryRegistry::new_empty(),
+        HashMap::new(),
+        Some(ReadStorageBudget::default()),
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let partial_addr = listener.local_addr().unwrap();
+    let partial_task = tokio::spawn(async move {
+        axum::serve(listener, partial).await.unwrap();
+    });
+    let mut path = "/admin/tapes?limit=1".to_string();
+    let mut locations = Vec::new();
+    for page in 0..100 {
+        let endpoint = if page == 0 { addr } else { partial_addr };
+        let (status, list) = http_request(endpoint, "GET", &path, &[], None).await;
+        assert_eq!(status, 200, "{list}");
+        for row in list["items"].as_array().unwrap() {
+            if row["library_serial"] == lib_a_serial || row["library_serial"] == lib_b_serial {
+                locations.push((
+                    row["barcode"].as_str().unwrap().to_owned(),
+                    row["location_kind"].clone(),
+                ));
+            }
+        }
+        let Some(next) = list["next"].as_str() else {
+            break;
+        };
+        path = format!("/admin/tapes?limit=1&after={next}");
+    }
+    assert_eq!(
+        locations,
+        vec![
+            ("R15AL8".into(), json!("homeslot")),
+            ("R15BL8".into(), json!("homeslot"))
+        ]
+    );
+    partial_task.abort();
     cluster.shutdown();
 }
 
@@ -2604,6 +2652,89 @@ async fn drive_pr_fence_failure_blocks_onboarding_until_all_drives_ready() {
 
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn partial_owner_uses_shared_catalog_for_notify_scope_and_tape_listing() {
+    let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    boot_fdb();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
+    let suffix = Uuid::new_v4().simple().to_string();
+    let libraries = [format!("AUTH-A-{suffix}"), format!("AUTH-B-{suffix}")];
+    let mut servers = Vec::new();
+    for serial in &libraries {
+        catalog
+            .admit_library_onboard(LibraryOnboardInput {
+                operation: Uuid::new_v4(),
+                changer_serial: serial.clone(),
+                namespace: Uuid::new_v4(),
+                name: None,
+                changer_target_port: None,
+                requested_changer_target_port: None,
+                drive_serials: vec![format!("D-{serial}")],
+            })
+            .await
+            .unwrap();
+        let (_, route) = catalog
+            .get_active_managed_library(serial)
+            .await
+            .unwrap()
+            .unwrap();
+        let registry =
+            DynamicLibraryRegistry::from_routes(BTreeMap::from([(serial.clone(), route)]));
+        let app = catalog::drive_ha_router_with_registry(
+            catalog.clone(),
+            registry,
+            HashMap::new(),
+            Some(ReadStorageBudget::default()),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        servers.push((address, route, server));
+    }
+
+    let consumer = "/admin/notify/consumers/routed-by-library";
+    let body = json!({"filter": {}, "from_start": true});
+    for (serial, (address, route, _)) in libraries.iter().zip(&servers) {
+        let (status, response) = http_request(*address, "PUT", consumer, &[], Some(&body)).await;
+        assert_eq!(status, 400, "{response}");
+        let (status, response) = http_request(
+            *address,
+            "POST",
+            "/admin/notify/events/inject",
+            &[],
+            Some(&json!({"operation": Uuid::new_v4(), "event_type": "custom.test", "data": {}})),
+        )
+        .await;
+        assert_eq!(status, 400, "{response}");
+        assert!(response["error"].as_str().unwrap().contains("library"));
+        let value = catalog
+            .list_notify_consumers(serial, *route, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(value["consumers"], json!([]), "{value}");
+
+        let (status, response) = http_request(*address, "GET", "/admin/tapes", &[], None).await;
+        assert_eq!(status, 200, "{response}");
+        for library in &libraries {
+            assert!(
+                response["inventory_available"].get(library).is_some(),
+                "{response}"
+            );
+        }
+
+        let path = format!("{consumer}?library={serial}");
+        let (status, response) = http_request(*address, "PUT", &path, &[], Some(&body)).await;
+        assert_eq!(status, 200, "{response}");
+    }
+    for (_, _, server) in servers {
+        server.abort();
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn readyz_returns_503_when_fdb_has_managed_library_but_local_registry_is_empty() {
     let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
     boot_fdb();
@@ -3693,8 +3824,9 @@ async fn path_disappearing_after_preflight_blocks_then_recovers() {
     let trigger = Arc::new(AtomicBool::new(true));
     let lock_hook: LockDevicesHook = {
         let disconnected = disconnected.clone();
-        Arc::new(move |_| {
-            if trigger.swap(false, Ordering::AcqRel) {
+        let serial = serial.clone();
+        Arc::new(move |library| {
+            if library.changer_serial == serial && trigger.swap(false, Ordering::AcqRel) {
                 disconnected.store(true, Ordering::Release);
             }
             Ok(Vec::new())

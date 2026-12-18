@@ -290,15 +290,17 @@ async fn run_local_discovery(
 ) -> std::result::Result<NodeDiscoveryReport, (&'static str, String)> {
     // 将 permit 移入阻塞扫描闭包，确保即使外层 timeout 提前返回，
     // 许可也保持占用直到阻塞扫描真正退出，防止慢扫描无限堆积。
+    let deadline = std::time::Instant::now() + timeout;
     let handle = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        discovery.discover(&filter)
+        let result = discovery.discover_until(&filter, deadline);
+        (std::time::Instant::now() < deadline, result)
     });
-    match tokio::time::timeout(timeout, handle).await {
-        Ok(Ok(Ok(report))) => Ok(report),
-        Ok(Ok(Err(err))) => Err(("scan_failed", err.to_string())),
+    match tokio::time::timeout_at(deadline.into(), handle).await {
+        Ok(Ok((true, Ok(report)))) => Ok(report),
+        Ok(Ok((true, Err(err)))) => Err(("scan_failed", err.to_string())),
         Ok(Err(join_err)) => Err(("scan_failed", format!("本机发现任务异常中断：{join_err}"))),
-        Err(_) => Err((
+        Ok(Ok((false, _))) | Err(_) => Err((
             "timeout",
             format!("本机设备扫描超过 {}ms 未完成", timeout.as_millis()),
         )),
@@ -585,7 +587,11 @@ pub fn serve_discover(listen: &str, config: DiscoverConfig) -> std::io::Result<(
     super::serve_router(listen, discover_router(config))
 }
 
-fn merge_device_pr(serial: &str, kind: &str, observations: &[&PrObservation]) -> CandidateDevicePr {
+pub(super) fn merge_device_pr(
+    serial: &str,
+    kind: &str,
+    observations: &[&PrObservation],
+) -> CandidateDevicePr {
     if observations.is_empty() {
         return CandidateDevicePr {
             serial: serial.to_owned(),

@@ -408,6 +408,8 @@ async fn pool_management_applies_atomically_fences_owners_and_preserves_corrupti
     let tr = c.db.create_trx().unwrap();
     tr.clear(&index);
     tr.commit().await.unwrap();
+    let deleted_bucket = crate::daemon::http::s3::bucket_name(&serial, &d.id.to_string());
+    c.forget_s3_bucket_index_for_test(&deleted_bucket, ns).await;
     // An old owner cannot execute; a new owner completes the original request.
     let r = submit(
         &c,
@@ -432,6 +434,13 @@ async fn pool_management_applies_atomically_fences_owners_and_preserves_corrupti
     let deleted = apply(&c, &serial, route, new_owner, &r).await;
     assert_eq!(deleted["status"], "succeeded");
     assert_eq!(deleted["result"]["pool"]["revision"], 2);
+    let routes = std::collections::BTreeMap::from([(serial.clone(), route)]);
+    assert!(matches!(
+        c.indexed_s3_bucket(&deleted_bucket, Some(&routes))
+            .await
+            .unwrap(),
+        crate::managed_catalog::S3BucketLookup::Ineligible
+    ));
     assert_eq!(
         c.active_pool_for_route(&serial, route, d.id).await.unwrap(),
         None

@@ -137,8 +137,10 @@ async fn prepare(
             Mutation::Delete(node_key(ns, root)),
             Mutation::Put(retired_pool_key(ns, id), retirement),
         ];
-        if let Some(key) = s3_buckets::matching_key(tr, serial, ns, id, logical).await? {
-            mutations.push(Mutation::Delete(key));
+        // Retain the name binding as negative evidence after the pool's atomic retirement.
+        if let Some((key, value)) = s3_buckets::prepare_binding(tr, serial, ns, id, logical).await?
+        {
+            mutations.push(Mutation::Put(key, value));
         }
         if let Some(logical) = logical {
             mutations.push(Mutation::Delete(pool_binding_key(ns, serial, id)));

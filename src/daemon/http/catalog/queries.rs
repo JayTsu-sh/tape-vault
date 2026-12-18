@@ -138,28 +138,16 @@ pub(super) async fn libraries(State(ctx): State<Arc<Context>>, request: Request)
         Ok(v) => v,
         Err(e) => return invalid(e),
     };
-    let routes = if ctx.owner.is_some() {
-        match filter {
-            Some(serial) => match read_library_route(&ctx, serial).await {
-                Ok(Some(route)) => BTreeMap::from([(serial.to_owned(), route)]),
-                Ok(None) => BTreeMap::new(),
-                Err(error) => return pools::failure(error),
-            },
-            None => match ctx.catalog.list_active_managed_libraries().await {
-                Ok(entries) => {
-                    let mut routes = ctx.routes_snapshot();
-                    routes.extend(
-                        entries
-                            .into_iter()
-                            .map(|(library, route)| (library.changer_serial, route)),
-                    );
-                    routes
-                }
-                Err(error) => return pools::failure(error),
-            },
-        }
-    } else {
-        ctx.routes_snapshot()
+    let routes = match filter {
+        Some(serial) => match read_library_route(&ctx, serial).await {
+            Ok(Some(route)) => BTreeMap::from([(serial.to_owned(), route)]),
+            Ok(None) => BTreeMap::new(),
+            Err(error) => return pools::failure(error),
+        },
+        None => match ctx.catalog_routes().await {
+            Ok(routes) => routes,
+            Err(error) => return pools::failure(error),
+        },
     };
     if filter.is_some_and(|v| !routes.contains_key(v)) {
         return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
@@ -509,12 +497,13 @@ pub(super) async fn tapes(
         .await
     {
         Ok(mut v) => {
-            let status = match inventory::snapshot(&ctx, &serial).await {
+            let status = match inventory::snapshot(&ctx, &serial, route).await {
                 Ok(value) => value,
                 Err(error) => return pools::failure(error),
             };
             for row in v["items"].as_array_mut().expect("catalog tape page") {
-                if let Err(error) = inventory::enrich_tape(&ctx, &serial, &status, row).await {
+                if let Err(error) = inventory::enrich_tape(&ctx, &serial, route, &status, row).await
+                {
                     return pools::failure(error);
                 }
             }
@@ -551,11 +540,13 @@ pub(super) async fn tape(
         Ok(Some(mut value))
             if pool.is_none_or(|p| value["assignment"]["pool"] == p.to_string()) =>
         {
-            let status = match inventory::snapshot(&ctx, &serial).await {
+            let status = match inventory::snapshot(&ctx, &serial, route).await {
                 Ok(value) => value,
                 Err(error) => return pools::failure(error),
             };
-            if let Err(error) = inventory::enrich_tape(&ctx, &serial, &status, &mut value).await {
+            if let Err(error) =
+                inventory::enrich_tape(&ctx, &serial, route, &status, &mut value).await
+            {
                 return pools::failure(error);
             }
             reply(
