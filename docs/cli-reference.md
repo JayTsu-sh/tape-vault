@@ -69,8 +69,8 @@ install -d -m 700 /var/lib/tape-client
 
 | 选项 | 含义 |
 |---|---|
-| `-e, --endpoint HOST:PORT` | 节点 HTTP 地址；至少一个，在顶层命令前指定 |
-| `-l, --library SERIAL` | 目标带库真实 changer 序列号；可放在子命令后 |
+| `-e, --endpoint HOST:PORT` | 在顶层命令前指定节点 HTTP 地址。共享入口也支持单个 `unix:/绝对路径` |
+| `-l, --library SERIAL` | 目标带库真实 changer 序列号。认证 MOVE 也支持逻辑库 UUID |
 | `-p, --pool SELECTOR` | 池名称或 UUID，按具体命令解释；FDB 文件操作要求 UUID |
 | `-h, --help` | 当前命令的帮助；不执行业务操作 |
 
@@ -98,14 +98,14 @@ install -d -m 700 /var/lib/tape-client
 |---|---|
 | `library list [--jsonpp]` | 查看全部带库 |
 | `library show -l SERIAL [--jsonpp]` | 查看库身份、nodes、active_node 和库存观测 |
-| `library rescan -l SERIAL [--request FILE]` | 异步刷新指定库库存 |
+| `library rescan [-l SERIAL] [--request FILE]` | 省略目标时为每个配置库创建独立的刷新任务 |
 | `pool create NAME -l SERIAL [--request FILE]` | 创建库内逻辑池 |
 | `pool delete SELECTOR -l SERIAL [--request FILE]` | 删除无引用空池 |
 | `pool list -l SERIAL [--jsonpp]` | 列出库内全部池，自动续页 |
 | `pool show SELECTOR -l SERIAL` | 查看池详情 |
 | `tape list -l SERIAL [-p POOL] [--jsonpp]` | 查询整库库存或池成员 |
 | `tape import BARCODE... -l SERIAL -p POOL [--request PATH]` | 异步导入已有文件索引 |
-| `tape move BARCODE... -l SERIAL [-p POOL] -L homeslot\|ieslot` | 异步改变真实位置 |
+| `tape move BARCODE... -l SERIAL [-p POOL] -L homeslot\|ieslot [--async]` | 移动介质，默认等待任务结果 |
 | `tape assign BARCODE... -l SERIAL -p POOL --yes` | 异步检查/初始化介质并入池 |
 | `tape unassign BARCODE... -l SERIAL -p POOL` | 异步证明无引用后解除归属 |
 | `tape validate BARCODE... -l SERIAL -p POOL` | 异步核验标签和索引结构 |
@@ -266,6 +266,8 @@ ctl tape unassign EMPTY001L8 -l LIBRARY_SERIAL -p archive \
 
 ### tape move
 
+`tape move` 在受理后默认轮询，最多等待 900 秒。指定 `--async` 可在持久受理后返回。超时不会取消任务，保留原请求文件并查询原操作。以下示例使用原生 TCP 路径。
+
 ```sh
 ctl tape move TAPE001L8 -l LIBRARY_SERIAL -L homeslot \
   --request /var/lib/tape-client/move-home.json
@@ -278,6 +280,15 @@ ctl tape move TAPE001L8 -l LIBRARY_SERIAL -L ieslot \
 `homeslot` 回到可信原存储槽，`ieslot` 移到可用 I/E 槽，不接受任意整数槽地址。执行前核验条码、实际位置、address map、home、目的槽空闲及当前所有权；已知 home 被占、无效或来源冲突时拒绝。move 不隐式分池或导入目录；从驱动器移出可能先执行正常关闭和退带。
 
 未分配磁带位于驱动器时，也可直接提交 move；若其原 home 未知，则从实际库存选择空存储槽并固定在原任务中。存在已管理挂载时拒绝此路径。退带不读取或重写 LTFS 索引，但 UNLOAD 可能刷出驱动器已有缓冲，因此任务会记录潜在介质影响。已分配磁带仍要求可信 home 和本轮核验的挂载。
+
+#### 共享 I/E 客户端
+
+这些命令需要另行部署兼容的认证网关。本批客户端不会启动网关或更改已有带库配置。普通 TCP 节点无法提供共享接口。
+
+- 通过单个本机入口使用 `ltfsctl -e unix:/run/tape-rs/ie.sock -l SERIAL library shared-ie` 查询布局和预约。客户端核对服务端 UID 并发现管理域。外部网关须指定 `--management-domain UUID`。
+- `tape move`、`tape intake` 和 `library shared-ie` 可从 `TAPE_RS_ENDPOINT` 与 `TAPE_RS_MANAGEMENT_DOMAIN` 读取配置，显式参数优先。执行原生 TCP 搬带前清除网关环境变量。认证批次的 `-p` 使用 UUID，原生已分池介质仍须显式选择所属池。
+- 认证 MOVE 支持最多 32 个不同条码。用 `--request PATH` 保存草稿和原介质凭证。重启后只用原文件恢复，不重复提供条码。恢复失败时保留文件，先核实原操作及现场介质。用 `task show batch-UUID` 查询批次，`task cancel batch-UUID` 请求取消，`--item UUID` 限定单项。
+- `tape pickup`、`deposit`、`inspect-remove` 和 `intake` 涉及站门或介质操作，需要受控布局、相应权限和独立设备证明。单盘收回使用 `-L homeslot --handoff-generation UUID` 并保留原请求文件。不能用纯机械布局代替受控取放。参数见 [ltfsctl 帮助](reference/ltfsctl.md)。
 
 ### tape validate
 
@@ -333,7 +344,7 @@ ctl -l LIBRARY_SERIAL notify delete ops-platform --generation GENERATION_UUID --
 
 ### 受理与完成
 
-rescan、import、assign、move、unassign、validate、reclaim 先保存原请求，再持久登记任务，返回后后台执行。典型输出身份为：
+rescan、import、assign、move、unassign、validate、reclaim 先保存原请求，再持久登记任务。除默认等待结果的 move 外，客户端在受理后返回。原生任务的典型输出身份为：
 
 ```text
 task_id: NAMESPACE_UUID:LIBRARY_SERIAL:EPOCH:OPERATION_UUID
@@ -542,13 +553,13 @@ FDB namespace 模式默认只读；显式提供 `--fdb-journal-dir` 才启用持
 - [tape-library：独占单机库命令](reference/tape-library.md)
 - [tape-rs：底层 SCSI/LTFS/PR 命令](reference/tape-rs.md)
 
-附录由本轮发布产物采集，记录各自 SHA256：`ltfsctl` 为 `fuse` 客户端构建，其余四个工具为 `fdb,fuse` 服务端构建。需要直接初始化空 FDB 目录时，部署包另提供 `ltfsctl-init`（`fdb,fuse` 构建）；普通客户端附录不包含 `fdb init`。帮助是参数事实，服务模式和操作语义以本手册及链接的功能文档为准；本轮物理验收范围见[管理模型现场报告](../.scratch/ltfs-ha/reports/management-model-physical-20261104.md)。未把附录中全部底层命令作为本轮实带测试项目。
+本次 `ltfsctl` 附录来自启用 FDB 的工作区测试构建，记录二进制 SHA256。实际部署可用命令随构建特性及服务模式变化。其余工具保留各自标注版本的帮助。历史现场测试范围见[管理模型报告索引](research/physical-evidence-index.md#management-model-physical-20261104)。
 
 修改 CLI 后，用相应版本的构建产物更新附录：
 
 ```sh
-cargo build --release --bins
-cargo build --release -p tape-rs -p tape-fuse --bin ltfsctl --bin tape-fuse
+cargo build --locked --release --workspace --bins --features fdb
+cargo build --locked --release -p tape-rs -p tape-fuse --bin ltfsctl --bin tape-fuse
 python3 tools/generate-cli-reference.py --bin-dir target/release
 ```
 
