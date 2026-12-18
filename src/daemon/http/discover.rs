@@ -149,6 +149,59 @@ pub struct CandidateLibrary {
     pub blocking_reasons: Vec<BlockingReason>,
 }
 
+pub(super) fn automatic_fc_port<'a>(
+    changer_serial: &str,
+    drive_serials: &[String],
+    ports: &'a [String],
+    nodes: &[CandidateNodeVisibility],
+    unresolved_devices: &BTreeMap<u64, Vec<UnresolvedDevicePath>>,
+) -> Option<&'a str> {
+    let expected: BTreeSet<_> = drive_serials.iter().collect();
+    let visible_nodes = nodes.iter().filter(|node| node.changer_visible);
+    if expected.is_empty()
+        || visible_nodes
+            .clone()
+            .flat_map(|node| &node.changer_path_details)
+            .any(|path| {
+                path.dvcid_error.is_some()
+                    || path.dvcid_drive_serials.as_ref().is_none_or(|serials| {
+                        serials.len() != expected.len()
+                            || serials.iter().collect::<BTreeSet<_>>() != expected
+                    })
+            })
+    {
+        return None;
+    }
+
+    ports
+        .iter()
+        .map(String::as_str)
+        .filter(|port| {
+            let scope = DynamicDeviceSpec::changer(changer_serial, Some((*port).to_owned()));
+            visible_nodes.clone().any(|node| {
+                node.unresolved_path(unresolved_devices, &scope).is_none()
+                    && matches!(
+                        evaluate_changer_port_counts_with_errors(
+                            node.changer_paths.len(),
+                            &node.fc_port_path_counts,
+                            node.fc_port_error_paths,
+                            Some(port),
+                        ),
+                        ChangerPathBinding::Unique(_)
+                    )
+                    && node.changer_path_details.iter().any(|path| {
+                        path.fc_target_port.as_deref() == Some(port)
+                            && path
+                                .loaded_drive_serials
+                                .as_ref()
+                                .is_some_and(Vec::is_empty)
+                            && path.pr.as_ref().is_some_and(PrObservation::is_clear)
+                    })
+            })
+        })
+        .min()
+}
+
 /// 集群聚合发现时的单节点失败或超时明细。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeDiscoveryError {
@@ -722,12 +775,16 @@ pub fn aggregate_cluster_discovery(
         let mut drive_set = BTreeSet::new();
         let mut fc_ports = BTreeSet::new();
         let mut any_multipath_ambiguous = false;
+        let mut identity_conflict = false;
         let mut first_dvcid_error: Option<String> = None;
         let mut dvcid_sets_by_obs: Vec<(u64, BTreeSet<String>)> = Vec::new();
         let mut single_node_dvcid_duplicates: Vec<(u64, Vec<String>)> = Vec::new();
         let mut changer_by_node: BTreeMap<u64, &DiscoveredChanger> = BTreeMap::new();
 
         for (node_id, ch) in &observations {
+            identity_conflict |= ch.identity_conflict
+                || (!vendor.is_empty() && !ch.vendor.is_empty() && vendor != ch.vendor)
+                || (!product.is_empty() && !ch.product.is_empty() && product != ch.product);
             if vendor.is_empty() && !ch.vendor.is_empty() {
                 vendor = ch.vendor.clone();
             }
@@ -912,6 +969,13 @@ pub fn aggregate_cluster_discovery(
         }
 
         let mut blocking_reasons = Vec::new();
+        if identity_conflict {
+            blocking_reasons.push(BlockingReason {
+                code: "changer_identity_conflict".into(),
+                message: format!("序列号 {changer_serial} 的机械手路径报告了不同的厂商或型号"),
+                device_serial: Some(changer_serial.clone()),
+            });
+        }
         let loaded_drives: BTreeSet<_> = nodes
             .iter()
             .flat_map(|node| &node.changer_path_details)
@@ -989,23 +1053,30 @@ pub fn aggregate_cluster_discovery(
             });
         }
 
-        if changer_target_ports.len() > 1 || any_multipath_ambiguous {
+        let has_multipath = changer_target_ports.len() > 1 || any_multipath_ambiguous;
+        let selected_port = if has_multipath {
+            automatic_fc_port(
+                &changer_serial,
+                &drive_serials,
+                &changer_target_ports,
+                &nodes,
+                &unresolved_devices,
+            )
+        } else {
+            changer_target_ports.first().map(String::as_str)
+        };
+        if has_multipath && selected_port.is_none() {
             blocking_reasons.push(BlockingReason {
                 code: "changer_multipath_ambiguous".into(),
                 message: format!(
-                    "机械手 {changer_serial} 存在多条控制路径，纳管时须通过 --changer-target-port 指定唯一 FC 目标端口"
+                    "机械手 {changer_serial} 存在多条控制路径，无法以现有证据自动选定 FC 目标端口"
                 ),
                 device_serial: Some(changer_serial.clone()),
             });
         }
 
-        let default_port = if changer_target_ports.len() == 1 {
-            Some(changer_target_ports[0].as_str())
-        } else {
-            None
-        };
         let scope =
-            DynamicDeviceSpec::changer(changer_serial.clone(), default_port.map(str::to_owned));
+            DynamicDeviceSpec::changer(changer_serial.clone(), selected_port.map(str::to_owned));
         let changer_has_unresolved_path = nodes
             .iter()
             .any(|n| n.changer_visible && n.unresolved_path(&unresolved_devices, &scope).is_some());
@@ -1019,7 +1090,7 @@ pub fn aggregate_cluster_discovery(
                         n.changer_paths.len(),
                         &n.fc_port_path_counts,
                         n.fc_port_error_paths,
-                        default_port,
+                        selected_port,
                     ),
                     ChangerPathBinding::Unique(_)
                 )
@@ -1207,6 +1278,7 @@ mod tests {
             vendor: "IBM".to_owned(),
             product: "03592E08".to_owned(),
             revision: "1.0".to_owned(),
+            identity_conflict: false,
             paths: dev_paths,
             fc_target_ports: fc_ports,
             fc_port_path_counts,
@@ -1464,7 +1536,60 @@ mod tests {
     }
 
     #[test]
-    fn marks_ineligible_with_structured_blocking_reasons_for_missing_drive_pr_and_multipath() {
+    fn selects_lowest_verified_fc_port_and_rejects_conflicting_drive_ranges() {
+        let high_port = "0x500507630f00bbbb";
+        let low_port = "0x500507630f00aaaa";
+        let mut report = NodeDiscoveryReport {
+            changers: vec![changer(
+                "CH-FC",
+                vec![("/dev/sg1", Some(high_port)), ("/dev/sg2", Some(low_port))],
+                vec!["DR-A"],
+                clear_pr(),
+            )],
+            drives: vec![drive("DR-A", "/dev/sg3", clear_pr())],
+            skipped_managed_serials: Vec::new(),
+            unresolved_devices: Vec::new(),
+            warnings: Vec::new(),
+        };
+
+        let discover = |report| {
+            aggregate_cluster_discovery(vec![(1, None, report)], Vec::new(), &BTreeSet::new())
+        };
+        let healthy = discover(report.clone());
+        let candidate = &healthy.candidates[0];
+        assert!(candidate.eligible, "{:?}", candidate.blocking_reasons);
+        assert_eq!(candidate.changer_target_ports, [low_port, high_port]);
+
+        let mut other_node = report.clone();
+        other_node.changers[0].product = "DIFFERENT".into();
+        let conflict = aggregate_cluster_discovery(
+            vec![(1, None, report.clone()), (2, None, other_node)],
+            Vec::new(),
+            &BTreeSet::new(),
+        );
+        let candidate = &conflict.candidates[0];
+        assert!(!candidate.eligible);
+        assert!(
+            candidate
+                .blocking_reasons
+                .iter()
+                .any(|reason| reason.code == "changer_identity_conflict")
+        );
+
+        report.changers[0].paths[1].dvcid_drive_serials = Some(vec!["DR-OTHER".to_owned()]);
+        let conflicting = discover(report);
+        let candidate = &conflicting.candidates[0];
+        assert!(!candidate.eligible);
+        assert!(
+            candidate
+                .blocking_reasons
+                .iter()
+                .any(|reason| reason.code == "dvcid_mismatch")
+        );
+    }
+
+    #[test]
+    fn marks_ineligible_with_structured_blocking_reasons_for_missing_drive_and_pr() {
         let n1 = NodeDiscoveryReport {
             changers: vec![changer(
                 "CH-BLOCKED",
@@ -1515,7 +1640,7 @@ mod tests {
             "codes: {codes:?}"
         );
         assert!(
-            codes.contains(&("changer_multipath_ambiguous", Some("CH-BLOCKED"))),
+            !codes.contains(&("changer_multipath_ambiguous", Some("CH-BLOCKED"))),
             "codes: {codes:?}"
         );
     }

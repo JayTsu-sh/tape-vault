@@ -925,7 +925,7 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
     let port2 = "0x500507630f002222";
     attach_sim_library(&topology, &lib_b, 30, &[Some(port1), Some(port2)]);
 
-    // Discovery sees Library B as multipath-ambiguous and excludes Library A.
+    // Discovery finds both verified FC ports for Library B.
     let (st, disc) = http_request(addr, "GET", "/admin/libraries/discover", &[], None).await;
     assert_eq!(st, 200);
     let cand_b = disc["candidates"]
@@ -934,22 +934,16 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
         .iter()
         .find(|c| c["changer_serial"] == lib_b_serial)
         .expect("Library B discovered");
-    assert_eq!(cand_b["eligible"], false);
-    assert!(
-        cand_b["blocking_reasons"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["code"] == "changer_multipath_ambiguous")
-    );
+    assert_eq!(cand_b["eligible"], true, "{cand_b}");
+    assert_eq!(cand_b["changer_target_ports"], json!([port1, port2]));
 
-    // Onboard Library B WITHOUT changer_target_port -> 412, zero FDB writes.
-    let op_b_fail = Uuid::new_v4();
+    // Onboard Library B with automatic port selection.
     let ns_b = Uuid::new_v4();
-    let (st, fail_body) = http_request(
+    let op_b = Uuid::new_v4();
+    let (st, admit_b) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op_b_fail}"),
+        &format!("/admin/libraries/onboard/{op_b}"),
         &[],
         Some(&json!({
             "version": 1,
@@ -958,21 +952,12 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
         })),
     )
     .await;
-    assert_eq!(
-        st, 412,
-        "expected 412 without changer_target_port: {fail_body}"
-    );
-    assert!(
-        catalog
-            .get_managed_library(&lib_b_serial)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert_eq!(st, 202, "{admit_b}");
+    let online_b = wait_onboard_online(addr, op_b).await;
+    assert_eq!(online_b["changer_target_port"], port1);
 
-    // Onboard Library B WITH changer_target_port -> 202 -> online!
-    let op_b = Uuid::new_v4();
-    let (st, admit_b) = http_request(
+    // Strict replay check: specifying a port after automatic selection returns 409 Conflict.
+    let (st, explicit_port_replay) = http_request(
         addr,
         "PUT",
         &format!("/admin/libraries/onboard/{op_b}"),
@@ -985,26 +970,9 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
         })),
     )
     .await;
-    assert_eq!(st, 202, "{admit_b}");
-    let online_b = wait_onboard_online(addr, op_b).await;
-    assert_eq!(online_b["changer_target_port"], port1);
-
-    // Strict replay check: omitting originally specified changer_target_port returns 409 Conflict.
-    let (st, omitted_port_replay) = http_request(
-        addr,
-        "PUT",
-        &format!("/admin/libraries/onboard/{op_b}"),
-        &[],
-        Some(&json!({
-            "version": 1,
-            "changer_serial": lib_b_serial,
-            "namespace": ns_b
-        })),
-    )
-    .await;
     assert_eq!(
         st, 409,
-        "omitting originally specified changer_target_port must return 409: {omitted_port_replay}"
+        "specifying a port after automatic selection must return 409: {explicit_port_replay}"
     );
 
     // Verify BOTH Library A and Library B are online & routable on every node,
@@ -3249,8 +3217,8 @@ async fn explicit_wwpn_dvcid_failure_returns_412_with_zero_fdb_writes() {
                     out.fill(0);
                     out[0] = 0x08;
                     out[4] = 91;
-                    out[8..16].copy_from_slice(b"IBM     ");
-                    out[16..32].copy_from_slice(b"3573-TL         ");
+                    out[8..16].copy_from_slice(b"SIM     ");
+                    out[16..32].copy_from_slice(b"TAPE-RS CHANGER ");
                     out[32..36].copy_from_slice(b"0001");
                     Ok(ScsiResult {
                         status: 0,

@@ -47,7 +47,7 @@ ltfsctl -e NODE:7401 library onboard SERIAL --request onboard.json
 ltfsctl -e NODE:7401 library onboard-status --request onboard.json
 ```
 
-发现只读取设备、驱动器装载状态和 PR。开始纳管前，须从选定机械手控制路径确认全部驱动器为空，可以保留槽位中的磁带。使用发现返回的机械手序列号，存在多条 FC 控制路径时通过 `--changer-target-port WWPN` 指定目标端口。提交前 CLI 将操作 UUID、namespace 和请求参数保存到同目录的草稿，先同步文件，再原子发布并同步父目录。结果未知或故障排除后，用 `ltfsctl -e NODE:7401 library onboard --request onboard.json` 接续原操作。重试也会在发送 PUT 前同步原请求文件和父目录。
+发现只读取设备、驱动器装载状态和 PR。开始纳管前，须从选定机械手控制路径确认全部驱动器为空，可以保留槽位中的磁带。使用发现返回的机械手序列号，存在多条可核验的 FC 控制路径时，服务按 WWPN 字典顺序选择可唯一绑定且具备完整证据的端口。管理员也可通过 `--changer-target-port WWPN` 指定目标端口。提交前 CLI 将操作 UUID、namespace 和请求参数保存到同目录的草稿，先同步文件，再原子发布并同步父目录。结果未知或故障排除后，用 `ltfsctl -e NODE:7401 library onboard --request onboard.json` 接续原操作。重试也会在发送 PUT 前同步原请求文件和父目录。
 
 `library onboard` 和 `library onboard-status` 拒绝全局 `--library` 参数。发起纳管时指定机械手序列号，接续时使用原请求文件。查询状态可以指定操作 UUID 或原请求文件。使用 `onboard-status --request` 时，CLI 会将回执中的名称及原请求 WWPN 与请求文件核对。自动选定的有效 WWPN 可在回执中查看。遇到未挂载纳管接口的端点时，提交和查询会尝试其他已配置端点。提交无法取得回执时，使用同一请求文件接续。只有状态查询返回 `onboard_not_found` 表示该操作记录不存在。
 

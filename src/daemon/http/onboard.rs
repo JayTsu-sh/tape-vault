@@ -563,12 +563,24 @@ pub fn validate_preflight(
             (Some(port.to_owned()), drives)
         }
         None => {
-            if has_multipath {
+            let effective = if has_multipath {
+                discover::automatic_fc_port(
+                    changer_serial,
+                    &candidate.drive_serials,
+                    &candidate.changer_target_ports,
+                    &candidate.nodes,
+                    &discovery.unresolved_devices,
+                )
+                .map(str::to_owned)
+            } else {
+                candidate.changer_target_ports.first().cloned()
+            };
+            if has_multipath && effective.is_none() {
                 return Err(PreflightFailure {
                     status: StatusCode::PRECONDITION_FAILED,
                     error: "preflight_failed",
                     detail: format!(
-                        "机械手 {changer_serial} 存在多条控制路径，纳管时须通过 changer_target_port 指定唯一 FC 目标端口"
+                        "机械手 {changer_serial} 存在多条控制路径，无法以现有证据自动选定 FC 目标端口"
                     ),
                     blocking_reasons: vec![BlockingReason {
                         code: "changer_multipath_ambiguous".into(),
@@ -579,11 +591,6 @@ pub fn validate_preflight(
                     }],
                 });
             }
-            let effective = if candidate.changer_target_ports.len() == 1 {
-                Some(candidate.changer_target_ports[0].clone())
-            } else {
-                None
-            };
             let mut any_unique = false;
             let mut any_port_error = false;
             let scope = DynamicDeviceSpec::changer(changer_serial, effective.clone());
@@ -2624,7 +2631,7 @@ mod tests {
     }
 
     #[test]
-    fn preflight_requires_fc_target_port_for_multipath_and_accepts_disambiguated_port() {
+    fn preflight_selects_lowest_verified_port_and_accepts_explicit_port() {
         let mut cand = base_candidate();
         cand.eligible = false;
         cand.changer_target_ports = vec!["0x500507630f001111".into(), "0x500507630f002222".into()];
@@ -2648,10 +2655,26 @@ mod tests {
             device_serial: Some("CH-01".into()),
         });
 
-        // Without changer_target_port -> 412
-        let err = validate_preflight(&wrap(cand.clone()), "CH-01", None).unwrap_err();
-        assert_eq!(err.status, StatusCode::PRECONDITION_FAILED);
-        assert_eq!(err.blocking_reasons[0].code, "changer_multipath_ambiguous");
+        let automatic = validate_preflight(&wrap(cand.clone()), "CH-01", None).unwrap();
+        assert_eq!(
+            automatic.changer_target_port.as_deref(),
+            Some("0x500507630f001111")
+        );
+
+        let explicit =
+            validate_preflight(&wrap(cand.clone()), "CH-01", Some("0x500507630f002222")).unwrap();
+        assert_eq!(
+            explicit.changer_target_port.as_deref(),
+            Some("0x500507630f002222")
+        );
+
+        let mut missing_proof = cand.clone();
+        missing_proof.nodes[0].changer_path_details[0].pr = None;
+        let automatic = validate_preflight(&wrap(missing_proof), "CH-01", None).unwrap();
+        assert_eq!(
+            automatic.changer_target_port.as_deref(),
+            Some("0x500507630f002222")
+        );
 
         // With unknown changer_target_port -> 412
         let err = validate_preflight(&wrap(cand.clone()), "CH-01", Some("0x500507630f009999"))
@@ -2798,6 +2821,7 @@ mod tests {
                 vendor: "IBM".into(),
                 product: "3573-TL".into(),
                 revision: "1.0".into(),
+                identity_conflict: false,
                 paths: vec![DiscoveredDevicePath {
                     device_path: "/dev/sg1".into(),
                     fc_target_port: None,
@@ -2863,6 +2887,7 @@ mod tests {
                 vendor: "IBM".into(),
                 product: "3573-TL".into(),
                 revision: "1.0".into(),
+                identity_conflict: false,
                 paths: vec![DiscoveredDevicePath {
                     device_path: "/dev/sg1".into(),
                     fc_target_port: None,
@@ -2941,6 +2966,7 @@ mod tests {
                 vendor: "IBM".into(),
                 product: "3573-TL".into(),
                 revision: "1.0".into(),
+                identity_conflict: false,
                 paths: vec![
                     DiscoveredDevicePath {
                         device_path: "/dev/sg1".into(),

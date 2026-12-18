@@ -205,6 +205,24 @@ fn cli_library_discover_json_and_jsonpp_emit_valid_json_and_stderr_warning() {
     );
     let parsed: Value = serde_json::from_str(&stdout).expect("valid pretty json");
     assert_eq!(parsed["candidates"][1]["changer_serial"], "CH-BLOCKED");
+
+    let empty_candidates = json!({"candidates": [], "node_errors": parsed["node_errors"]});
+    let (addr, server) = serve_once(
+        "/admin/libraries/discover",
+        200,
+        &empty_candidates.to_string(),
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+        .args(["-e", &addr, "library", "discover", "--json"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        empty_candidates
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("timeout"));
 }
 
 #[test]

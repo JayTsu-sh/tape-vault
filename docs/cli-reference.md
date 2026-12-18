@@ -504,6 +504,8 @@ FDB namespace 模式默认只读；显式提供 `--fdb-journal-dir` 才启用持
 
 新增物理带库时，通过 `ltfsctl library discover` 只读发现候选物理带库，再用 `ltfsctl library onboard <CHANGER_SERIAL>` 提交幂等在线纳管并通过 `ltfsctl library onboard-status` 查询进度与终态回执。部署步骤见[在线纳管物理带库](foundationdb.md#在线纳管物理带库)。
 
+脚本可使用 `ltfsctl library discover --json`。标准输出为一个 JSON 对象，包含候选库 `candidates` 和节点错误 `node_errors`。默认输出为表格。
+
 ## 常用操作流程
 
 ### 导入现有磁带目录

@@ -215,7 +215,7 @@ fn degrades_to_200_with_node_errors_when_peer_is_down_or_times_out() {
 }
 
 #[test]
-fn detects_external_pr_occupancy_and_fc_multipath_ambiguity_over_http() {
+fn detects_external_pr_occupancy_with_distinct_fc_ports_over_http() {
     let lib = SimLibrary::with_serials("CH-PR", vec!["DR-PR1".into()], 2, 1);
     lib.enable_changer_pr();
     // 外部应用（initiator 99）在驱动器上持有 PR 预留
@@ -261,7 +261,7 @@ fn detects_external_pr_occupancy_and_fc_multipath_ambiguity_over_http() {
         .collect();
     assert!(codes.contains(&"pr_occupied"), "codes: {codes:?}");
     assert!(
-        codes.contains(&"changer_multipath_ambiguous"),
+        !codes.contains(&"changer_multipath_ambiguous"),
         "codes: {codes:?}"
     );
 }

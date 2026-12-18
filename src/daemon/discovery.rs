@@ -135,6 +135,8 @@ pub struct DiscoveredChanger {
     pub vendor: String,
     pub product: String,
     pub revision: String,
+    #[serde(default)]
+    pub identity_conflict: bool,
     pub paths: Vec<DiscoveredDevicePath>,
     /// 本节点观察到的去重、规范化 FC Target Port WWPN 列表。
     pub fc_target_ports: Vec<String>,
@@ -2244,6 +2246,7 @@ fn discover_with_budget(
         vendor: String,
         product: String,
         revision: String,
+        identity_conflict: bool,
         paths: Vec<DiscoveredDevicePath>,
     }
     struct DriveAccum {
@@ -2431,11 +2434,13 @@ fn discover_with_budget(
                 }
             }
             let entry = changers.entry(serial).or_insert_with(|| ChangerAccum {
-                vendor: inq.vendor,
-                product: inq.product,
+                vendor: inq.vendor.clone(),
+                product: inq.product.clone(),
                 revision: inq.revision,
+                identity_conflict: false,
                 paths: Vec::new(),
             });
+            entry.identity_conflict |= entry.vendor != inq.vendor || entry.product != inq.product;
             entry.paths.push(path_entry);
         } else {
             let entry = drives.entry(serial).or_insert_with(|| DriveAccum {
@@ -2469,6 +2474,7 @@ fn discover_with_budget(
                 vendor: acc.vendor,
                 product: acc.product,
                 revision: acc.revision,
+                identity_conflict: acc.identity_conflict,
                 paths: acc.paths,
                 fc_target_ports,
                 fc_port_path_counts,
