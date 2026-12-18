@@ -1307,6 +1307,10 @@ async fn initial_fence_does_not_reserve_after_inconsistent_pr_readback() {
     }
 
     impl<T: ScsiTransport> ScsiTransport for BadRegistrationRead<T> {
+        fn pr_initiator_port(&self) -> Option<u64> {
+            self.io.pr_initiator_port()
+        }
+
         fn identity(&self) -> &str {
             self.io.identity()
         }
