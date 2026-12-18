@@ -2331,6 +2331,38 @@ mod tests {
                     .unwrap()
             );
         }
+        let drive = &drives[63];
+        let successor = DeviceClaim { node: 2, round: 2 };
+        let tr = catalog.db.create_trx().unwrap();
+        let owner_key = drive_ownership::owner_key(namespace, &serial, drive);
+        let mut owner = drive_ownership::current(&tr, &owner_key)
+            .await
+            .unwrap()
+            .unwrap();
+        owner.claim = successor;
+        drive_ownership::store(&tr, &owner_key, owner).unwrap();
+        tr.commit().await.unwrap();
+        assert!(matches!(
+            catalog
+                .publish_onboard_drive_proof(&serial, drive, claim, check)
+                .await
+                .unwrap_err()
+                .domain(),
+            CatalogError::OwnerFenced
+        ));
+        assert!(
+            !catalog
+                .finish_onboard_check(&serial, check, deadline())
+                .await
+                .unwrap(),
+            "旧轮次的证明必须阻止整库上线"
+        );
+        assert!(
+            catalog
+                .publish_onboard_drive_proof(&serial, drive, successor, check)
+                .await
+                .unwrap()
+        );
         // Exercise the final deadline check even when every point read succeeds.
         let tr = catalog.db.create_trx().unwrap();
         assert!(
