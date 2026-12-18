@@ -127,9 +127,10 @@ pub(super) async fn context(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let expected = match route(&ctx, &serial) {
-        Ok(v) => v,
-        Err(r) => return *r,
+    let expected = match super::queries::read_library_route(&ctx, &serial).await {
+        Ok(Some(route)) => route,
+        Ok(None) => return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"})),
+        Err(error) => return failure(error),
     };
     match ctx
         .catalog

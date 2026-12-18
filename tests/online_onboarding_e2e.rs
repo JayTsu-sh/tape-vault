@@ -1607,23 +1607,31 @@ async fn ltfsctl_onboard_and_onboard_status_cli_e2e() {
 
     let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
     let endpoint = cluster.follower_addr().to_string();
+    let metadata = catalog::metadata_only_router(catalog.clone(), Default::default());
+    let metadata_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metadata_endpoint = metadata_listener.local_addr().unwrap().to_string();
+    let metadata_server = tokio::spawn(async move {
+        let _ = axum::serve(metadata_listener, metadata).await;
+    });
+    let discover = |owner: String, metadata: String| {
+        tokio::task::spawn_blocking(move || {
+            std::process::Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+                .args([
+                    "-e", &metadata, "-e", &owner, "library", "discover", "--json",
+                ])
+                .output()
+                .unwrap()
+        })
+    };
 
     let req_dir = std::env::temp_dir().join(format!("ltfsctl-onboard-e2e-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&req_dir).unwrap();
     let req_path = req_dir.join("onboard.json");
 
     // 1. Run `ltfsctl library discover --json`
-    let disc_out = tokio::task::spawn_blocking({
-        let endpoint = endpoint.clone();
-        move || {
-            std::process::Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
-                .args(["-e", &endpoint, "library", "discover", "--json"])
-                .output()
-                .unwrap()
-        }
-    })
-    .await
-    .unwrap();
+    let disc_out = discover(endpoint.clone(), metadata_endpoint.clone())
+        .await
+        .unwrap();
     assert!(
         disc_out.status.success(),
         "discover stderr: {}",
@@ -1763,6 +1771,15 @@ async fn ltfsctl_onboard_and_onboard_status_cli_e2e() {
         .filter_map(Value::as_str)
         .collect();
     assert!(drives.contains(&drv1.as_str()) && drives.contains(&drv2.as_str()));
+    let empty_discover = discover(endpoint.clone(), metadata_endpoint).await.unwrap();
+    assert!(
+        empty_discover.status.success(),
+        "{}",
+        String::from_utf8_lossy(&empty_discover.stderr)
+    );
+    let empty_result: Value = serde_json::from_slice(&empty_discover.stdout).unwrap();
+    assert_eq!(empty_result["candidates"], json!([]));
+    metadata_server.abort();
 
     // 5. Readable `ltfsctl library onboard-status <operation_uuid>`
     let readable_out = tokio::task::spawn_blocking({
@@ -2664,9 +2681,32 @@ async fn readyz_returns_503_when_fdb_has_managed_library_but_local_registry_is_e
     let wrong_headers = [("x-tapers-catalog-namespace", wrong.as_str())];
     let (status, body) = http_request(addr, "GET", &detail, &wrong_headers, None).await;
     assert_eq!(status, 409, "{body}");
-    let absent = format!("/libraries/absent-{suffix}/admin/library");
+    let absent_serial = format!("absent-{suffix}");
+    let absent = format!("/libraries/{absent_serial}/admin/library");
     let (status, body) = http_request(addr, "GET", &absent, &headers, None).await;
     assert_eq!(status, 404, "{body}");
+
+    let (found, missing) = tokio::task::spawn_blocking(move || {
+        let endpoint = addr.to_string();
+        let show = |serial: &str| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+                .args(["-e", &endpoint, "library", "show", serial, "--json"])
+                .output()
+                .unwrap()
+        };
+        (show(&lib_serial), show(&absent_serial))
+    })
+    .await
+    .unwrap();
+    assert!(
+        found.status.success(),
+        "{}",
+        String::from_utf8_lossy(&found.stderr)
+    );
+    let shown: Value = serde_json::from_slice(&found.stdout).unwrap();
+    assert_eq!(shown["local_attached"], false);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("404"));
 
     server.abort();
 }

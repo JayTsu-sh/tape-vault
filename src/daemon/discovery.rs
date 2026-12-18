@@ -32,6 +32,8 @@ const PERIPHERAL_TYPE_TAPE: u8 = 0x01;
 const PERIPHERAL_TYPE_CHANGER: u8 = 0x08;
 const DEFAULT_LOCK_DIR: &str = "/run/lock/tape-rs";
 const SG_IDENTITY_WAIT: Duration = Duration::from_millis(300);
+const SG_IDENTITY_WORKERS: usize = 4;
+const SG_IDENTITY_QUEUE_LIMIT: usize = 1024;
 static SG_SCOPE_REVISION: AtomicU64 = AtomicU64::new(1);
 
 /// 单个设备的只读持久预留（PR）检测摘要。
@@ -729,8 +731,9 @@ struct SgSerialHints {
     // until a new read-only probe confirms the remapped LUN.
     entries: BTreeMap<PathBuf, (SgPathIdentity, Option<String>)>,
     snapshot: Option<Arc<SgPathSnapshot>>,
-    pending_resolution: BTreeMap<PathBuf, SgPathIdentity>,
-    probing: bool,
+    pending_resolution: BTreeMap<PathBuf, (SgPathIdentity, Instant)>,
+    in_flight: BTreeMap<PathBuf, (SgPathIdentity, bool)>,
+    workers: usize,
     retry_at: BTreeMap<PathBuf, (SgPathIdentity, Instant)>,
 }
 
@@ -743,7 +746,15 @@ impl SgSerialHints {
     }
 
     fn remember(&mut self, path: PathBuf, identity: SgPathIdentity, serial: Option<String>) {
-        if serial.is_some() && self.pending_resolution.get(&path) == Some(&identity) {
+        if let Some((_, invalidated)) = self.in_flight.get_mut(&path) {
+            *invalidated = true;
+        }
+        if serial.is_some()
+            && self
+                .pending_resolution
+                .get(&path)
+                .is_some_and(|(queued, _)| queued == &identity)
+        {
             self.pending_resolution.remove(&path);
         }
         if serial.is_some() {
@@ -759,40 +770,67 @@ impl SgSerialHints {
         &mut self,
         paths: Vec<(PathBuf, SgPathIdentity)>,
         now: Instant,
-    ) -> Option<BTreeMap<PathBuf, SgPathIdentity>> {
-        // Queue paths seen during an active batch. Cool down each identity
-        // separately so a newly attached path need not wait for another LUN.
-        for (path, identity) in paths {
-            if self.get(&path, &identity).flatten().is_none() {
-                self.pending_resolution.insert(path, identity);
-            }
-        }
-        if self.pending_resolution.is_empty() || self.probing {
-            return None;
-        }
+    ) -> usize {
         self.retry_at.retain(|_, (_, at)| *at > now);
-        let mut batch = BTreeMap::new();
-        self.pending_resolution.retain(|path, identity| {
-            if self
-                .retry_at
-                .get(path)
-                .is_some_and(|(saved, _)| saved == identity)
+        for (path, identity) in paths {
+            if self.get(&path, &identity).flatten().is_some()
+                || self
+                    .in_flight
+                    .get(&path)
+                    .is_some_and(|(active, invalidated)| !invalidated && active == &identity)
+                || self
+                    .retry_at
+                    .get(&path)
+                    .is_some_and(|(saved, _)| saved == &identity)
             {
-                return true;
+                continue;
             }
-            self.retry_at.insert(
-                path.clone(),
-                (identity.clone(), now + Duration::from_secs(1)),
-            );
-            batch.insert(path.clone(), identity.clone());
-            false
-        });
-        self.probing = !batch.is_empty();
-        self.probing.then_some(batch)
+            if let Some((queued, _)) = self.pending_resolution.get_mut(&path) {
+                *queued = identity;
+            } else if self.pending_resolution.len() < SG_IDENTITY_QUEUE_LIMIT {
+                self.pending_resolution.insert(path, (identity, now));
+            }
+        }
+        let available = self
+            .pending_resolution
+            .keys()
+            .filter(|path| !self.in_flight.contains_key(*path))
+            .count();
+        let wanted = (self.in_flight.len() + available).min(SG_IDENTITY_WORKERS);
+        let start = wanted.saturating_sub(self.workers);
+        self.workers += start;
+        start
     }
 
-    fn finish_resolution(&mut self) {
-        self.probing = false;
+    fn take_resolution(&mut self) -> Option<(PathBuf, SgPathIdentity)> {
+        let next = self
+            .pending_resolution
+            .iter()
+            .filter(|(path, _)| !self.in_flight.contains_key(*path))
+            .min_by_key(|(_, (_, queued_at))| *queued_at)
+            .map(|(path, _)| path.clone());
+        if let Some(path) = next {
+            let (identity, _) = self
+                .pending_resolution
+                .remove(&path)
+                .expect("已选中待探测路径");
+            self.in_flight
+                .insert(path.clone(), (identity.clone(), false));
+            Some((path, identity))
+        } else {
+            self.workers -= 1;
+            None
+        }
+    }
+
+    fn finish_resolution(&mut self, path: PathBuf, identity: SgPathIdentity, now: Instant) {
+        let prior = self.in_flight.remove(&path);
+        if prior.is_some_and(|(_, invalidated)| !invalidated)
+            && self.get(&path, &identity).flatten().is_none()
+        {
+            self.retry_at
+                .insert(path, (identity, now + Duration::from_secs(1)));
+        }
     }
 
     fn scoped_snapshot(
@@ -851,7 +889,7 @@ impl SgSerialHints {
                     .iter()
                     .filter_map(|entry| Some((&entry.path, entry.identity.as_ref().ok()?)))
                     .collect();
-                self.pending_resolution.retain(|path, identity| {
+                self.pending_resolution.retain(|path, (identity, _)| {
                     unresolved_identities.get(path).copied() == Some(&*identity)
                 });
             }
@@ -904,6 +942,14 @@ struct SgPathObservation {
     serial: Option<String>,
 }
 
+impl SgPathObservation {
+    fn may_match(&self, spec: &DynamicDeviceSpec) -> bool {
+        self.identity
+            .as_ref()
+            .map_or(true, |identity| identity.may_match(spec))
+    }
+}
+
 struct SgPathSnapshot {
     stamp: Option<SgTopologyStamp>,
     captured: Instant,
@@ -925,30 +971,18 @@ impl SgPathSnapshot {
             .into_iter()
             .filter_map(|serial| self.by_serial.get(serial))
             .flatten()
+            .filter(move |entry| entry.may_match(spec))
     }
 
     fn unresolved_scope<'a>(
         &'a self,
         spec: &'a DynamicDeviceSpec,
     ) -> impl Iterator<Item = &'a SgPathObservation> {
-        self.unresolved.iter().filter(|entry| {
-            entry
-                .identity
-                .as_ref()
-                .map_or(true, |identity| identity.may_match(spec))
-        })
+        self.unresolved.iter().filter(|entry| entry.may_match(spec))
     }
 
     fn has_same_scope(&self, current: &Self, spec: &DynamicDeviceSpec) -> bool {
-        let may_match = |entry: &&SgPathObservation| {
-            entry
-                .identity
-                .as_ref()
-                .map_or(true, |identity| identity.may_match(spec))
-        };
-        self.known_scope(spec)
-            .filter(may_match)
-            .eq(current.known_scope(spec).filter(may_match))
+        self.known_scope(spec).eq(current.known_scope(spec))
             && self
                 .unresolved_scope(spec)
                 .eq(current.unresolved_scope(spec))
@@ -959,14 +993,17 @@ impl SgPathSnapshot {
         spec: &DynamicDeviceSpec,
         resolve: impl FnOnce(Vec<(PathBuf, SgPathIdentity)>),
     ) -> Result<Vec<ProbeTarget>> {
-        let observations = self.known_scope(spec).chain(&self.unresolved).map(|entry| {
-            (
-                entry.path.clone(),
-                entry.identity.clone().map_err(TapeError::NotReady),
-                entry.serial.clone(),
-                entry.serial.is_some(),
-            )
-        });
+        let observations = self
+            .known_scope(spec)
+            .chain(self.unresolved_scope(spec))
+            .map(|entry| {
+                (
+                    entry.path.clone(),
+                    entry.identity.clone().map_err(TapeError::NotReady),
+                    entry.serial.clone(),
+                    entry.serial.is_some(),
+                )
+            });
         select_observed_sg_targets(observations, Some(spec), resolve)
     }
 
@@ -1019,50 +1056,55 @@ fn resolve_uncached_sg_paths(paths: Vec<(PathBuf, SgPathIdentity)>) {
         return;
     }
     let hints = sg_serial_hints();
-    let Some(paths) = hints
+    let start = hints
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .schedule_resolution(paths, Instant::now())
-    else {
-        return;
-    };
-    let result = std::thread::Builder::new()
-        .name("ltfsd-device-identity".into())
-        .spawn(move || {
-            let worker_count = paths.len().min(4);
-            let pending = Mutex::new(paths.into_iter());
-            std::thread::scope(|scope| {
-                let resolve = || loop {
-                    let next = pending.lock().unwrap_or_else(|e| e.into_inner()).next();
-                    let Some((path, identity)) = next else { break };
-                    let Some(display) = path.to_str() else {
-                        continue;
-                    };
-                    let Ok(device) = identity.open_verified(&path, display) else {
-                        continue;
-                    };
-                    if let Some(serial) = read_unit_serial(&device) {
-                        remember_sg_serial(path, identity, Some(serial));
-                    }
-                };
-                for _ in 1..worker_count {
-                    if let Err(error) = std::thread::Builder::new().spawn_scoped(scope, resolve) {
-                        log::warn!("启动 sg 设备识别工作线程失败：{error}");
-                    }
-                }
-                resolve();
-            });
-            hints
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .finish_resolution();
-        });
-    if let Err(error) = result {
-        hints
+        .schedule_resolution(paths, Instant::now());
+    for _ in 0..start {
+        if let Err(error) = std::thread::Builder::new()
+            .name("ltfsd-device-identity".into())
+            .spawn(move || {
+                run_sg_resolution(hints, |path, identity| {
+                    let device = identity.open_verified(path, path.to_str()?).ok()?;
+                    read_unit_serial(&device).filter(|_| {
+                        SgPathIdentity::capture(path).is_ok_and(|saved| saved == *identity)
+                    })
+                })
+            })
+        {
+            hints.lock().unwrap_or_else(|e| e.into_inner()).workers -= 1;
+            log::warn!("启动 sg 设备识别线程失败：{error}");
+        }
+    }
+}
+
+fn run_sg_resolution(
+    hints: &Mutex<SgSerialHints>,
+    probe: impl Fn(&Path, &SgPathIdentity) -> Option<String>,
+) {
+    loop {
+        let job = hints
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .finish_resolution();
-        log::warn!("启动 sg 设备识别线程失败：{error}");
+            .take_resolution();
+        let Some((path, identity)) = job else { return };
+        let serial = probe(&path, &identity);
+        let mut state = hints.lock().unwrap_or_else(|e| e.into_inner());
+        // Drop observations for an identity superseded while the probe was in flight.
+        if let Some(serial) = serial
+            && state
+                .in_flight
+                .get(&path)
+                .is_some_and(|(_, invalidated)| !invalidated)
+            && state
+                .pending_resolution
+                .get(&path)
+                .is_none_or(|(next, _)| *next == identity)
+        {
+            SG_SCOPE_REVISION.fetch_add(1, Ordering::Release);
+            state.remember(path.clone(), identity.clone(), Some(serial));
+        }
+        state.finish_resolution(path, identity, Instant::now());
     }
 }
 
@@ -1157,8 +1199,18 @@ fn open_offline_targets(
             selected.push(target);
             continue;
         }
+        let known_changer = target
+            .cached_serial
+            .as_ref()
+            .is_some_and(|serial| spec.changer_serial.as_ref() == Some(serial));
+        let known_drive = target
+            .cached_serial
+            .as_ref()
+            .is_some_and(|serial| spec.drive_serials.contains(serial));
         if !requested
-            && target.cached_serial.is_none()
+            && !known_changer
+            && !known_drive
+            && (!target.serial_confirmed || target.cached_serial.is_none())
             && target
                 .sg_identity
                 .as_ref()
@@ -1169,21 +1221,13 @@ fn open_offline_targets(
                 target.device_path
             )));
         }
-        let known_changer = target
-            .cached_serial
+        let kind = target
+            .sg_identity
             .as_ref()
-            .is_some_and(|serial| spec.changer_serial.as_ref() == Some(serial));
-        let known_drive = target
-            .cached_serial
-            .as_ref()
-            .is_some_and(|serial| spec.drive_serials.contains(serial));
-        let possible_changer = known_changer
-            || (!known_drive
-                && target
-                    .sg_identity
-                    .as_ref()
-                    .is_some_and(|id| id.peripheral_type == Some(PERIPHERAL_TYPE_CHANGER)));
-        if possible_changer
+            .and_then(|id| id.peripheral_type);
+        let only_changer = kind == Some(PERIPHERAL_TYPE_CHANGER)
+            || (kind.is_none() && known_changer && spec.drive_serials.is_empty());
+        if only_changer
             && (known_changer || requested)
             && target
                 .fc_target_port
@@ -2919,69 +2963,167 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_sg_scope_probes_do_not_starve_a_changer() {
-        let drive = PathBuf::from("/dev/sg1");
-        let changer = PathBuf::from("/dev/sg2");
-        let drive_identity = test_tape_identity(&drive);
-        let changer_identity = SgPathIdentity {
-            peripheral_type: Some(PERIPHERAL_TYPE_CHANGER),
-            ..test_tape_identity(&changer)
-        };
-        let snapshot = |state: &mut SgSerialHints| {
-            state
-                .scoped_snapshot(
-                    || None,
-                    || Ok(vec![drive.clone(), changer.clone()]),
-                    |path| {
-                        Ok(if path == drive {
-                            drive_identity.clone()
-                        } else {
-                            changer_identity.clone()
-                        })
+    fn an_inflight_changer_probe_does_not_block_drive_path_revalidation() {
+        use std::sync::Barrier;
+
+        for identified in ["DRIVE-B", "DRIVE-A"] {
+            let path_a = PathBuf::from("/dev/sg1");
+            let path_b = PathBuf::from("/dev/sg2");
+            let changer = PathBuf::from("/dev/sg3");
+            let changer_identity = SgPathIdentity {
+                peripheral_type: Some(PERIPHERAL_TYPE_CHANGER),
+                ..test_tape_identity(&changer)
+            };
+            let hints = Mutex::new(SgSerialHints::default());
+            let slow_started = Barrier::new(2);
+            let release_changer = Barrier::new(2);
+            let spec = DynamicDeviceSpec::drive("DRIVE-A");
+            let lib = SimLibrary::with_serials("CHANGER", vec!["DRIVE-A".into()], 1, 1);
+            {
+                let mut state = hints.lock().unwrap();
+                state.remember(
+                    path_a.clone(),
+                    test_tape_identity(&path_a),
+                    Some("DRIVE-A".into()),
+                );
+                assert_eq!(
+                    state.schedule_resolution(
+                        vec![(changer.clone(), changer_identity.clone())],
+                        Instant::now()
+                    ),
+                    1
+                );
+            }
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    run_sg_resolution(&hints, |path, _| {
+                        assert_eq!(path, changer);
+                        slow_started.wait();
+                        release_changer.wait();
+                        None
+                    })
+                });
+                slow_started.wait();
+                let snapshot = || {
+                    hints.lock().unwrap().scoped_snapshot(
+                        || None,
+                        || Ok(vec![path_a.clone(), path_b.clone(), changer.clone()]),
+                        |path| {
+                            Ok(if path == changer {
+                                changer_identity.clone()
+                            } else {
+                                test_tape_identity(path)
+                            })
+                        },
+                    )
+                };
+                let bound = open_with_scoped_sg_snapshot(
+                    &spec,
+                    snapshot,
+                    |paths| {
+                        let start = hints
+                            .lock()
+                            .unwrap()
+                            .schedule_resolution(paths, Instant::now());
+                        for _ in 0..start {
+                            scope.spawn(|| {
+                                run_sg_resolution(&hints, |path, _| {
+                                    assert_eq!(path, path_b);
+                                    Some(identified.into())
+                                })
+                            });
+                        }
                     },
-                )
-                .unwrap()
-        };
-        let mut state = SgSerialHints::default();
-        let collect = |state: &mut SgSerialHints, spec, now| {
-            let mut batch = None;
-            let selected = snapshot(state).select_with_resolver(spec, |paths| {
-                batch = state.schedule_resolution(paths, now);
+                    |snap| {
+                        let mut targets = snap.select(&spec)?;
+                        for target in &mut targets {
+                            let device = lib.drive_as(0, 1);
+                            target.open = Box::new(move || Ok(Box::new(device)));
+                        }
+                        open_targets(targets, &spec, None)
+                    },
+                );
+                let changer_still_inflight = hints.lock().unwrap().in_flight.contains_key(&changer);
+                release_changer.wait();
+                assert!(changer_still_inflight);
+                if identified == "DRIVE-B" {
+                    assert_eq!(bound.unwrap().0.len(), 1);
+                } else {
+                    assert!(bound.err().unwrap().to_string().contains("2 条重复路径"));
+                }
             });
-            (selected, batch)
+        }
+    }
+
+    #[test]
+    fn sg_worker_cannot_overwrite_a_newer_live_identity_observation() {
+        let path = PathBuf::from("/dev/sg1");
+        let identity = test_tape_identity(&path);
+        for newer in [Some("NEW"), None] {
+            let hints = Mutex::new(SgSerialHints::default());
+            let started = std::sync::Barrier::new(2);
+            let finish = std::sync::Barrier::new(2);
+            assert_eq!(
+                hints
+                    .lock()
+                    .unwrap()
+                    .schedule_resolution(vec![(path.clone(), identity.clone())], Instant::now()),
+                1
+            );
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    run_sg_resolution(&hints, |_, _| {
+                        started.wait();
+                        finish.wait();
+                        Some("OLD".into())
+                    })
+                });
+                started.wait();
+                hints.lock().unwrap().remember(
+                    path.clone(),
+                    identity.clone(),
+                    newer.map(str::to_owned),
+                );
+                finish.wait();
+            });
+            assert_eq!(
+                hints.lock().unwrap().get(&path, &identity),
+                Some(newer.map(str::to_owned))
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_changer_never_probes_another_confirmed_target_port() {
+        let lib = SimLibrary::with_serials("CH-PORT", vec!["DRIVE-A".into()], 1, 1);
+        let selected = "0x5000000000000001";
+        let other = "0x5000000000000002";
+        let spec = DynamicDeviceSpec::changer("CH-PORT", Some(selected.into()));
+        let paths = [PathBuf::from("/dev/sg1"), PathBuf::from("/dev/sg2")];
+        let identity = |path: &Path| SgPathIdentity {
+            peripheral_type: Some(PERIPHERAL_TYPE_CHANGER),
+            wwpn: Ok(Some(if path == paths[0] { selected } else { other }.into())),
+            ..test_tape_identity(path)
         };
-        let drive_spec = DynamicDeviceSpec::drive("DRIVE-A");
-        let changer_spec = DynamicDeviceSpec::changer("CHANGER-B", None);
-        let now = Instant::now();
-        let (_, first) = collect(&mut state, &drive_spec, now);
-        assert_eq!(
-            first.unwrap().into_keys().collect::<Vec<_>>(),
-            vec![drive.clone()]
-        );
-        assert!(collect(&mut state, &changer_spec, now).1.is_none());
-        assert!(collect(&mut state, &changer_spec, now).1.is_none());
-        // A failed drive is cooling down, but the queued changer can run immediately.
-        state.finish_resolution();
-        let (_, batch) = collect(&mut state, &drive_spec, now);
-        let mut batch = batch.unwrap();
-        assert_eq!(batch.len(), 1);
-        state.remember(
-            changer.clone(),
-            batch.remove(&changer).unwrap(),
-            Some("CHANGER-B".into()),
-        );
-        state.finish_resolution();
-        let later = now + Duration::from_secs(1);
-        let (_, next) = collect(&mut state, &drive_spec, later);
-        let mut next = next.unwrap();
-        assert!(next.remove(&drive).is_some());
-        assert!(next.is_empty());
-        state.finish_resolution();
-        assert!(collect(&mut state, &drive_spec, later).0.is_err());
-        assert_eq!(
-            collect(&mut state, &changer_spec, later).0.unwrap().len(),
-            1
-        );
+        let mut hints = SgSerialHints::default();
+        for path in &paths {
+            hints.remember(path.clone(), identity(path), Some("CH-PORT".into()));
+        }
+        let snapshot = hints
+            .scoped_snapshot(|| None, || Ok(paths.to_vec()), |path| Ok(identity(path)))
+            .unwrap();
+        let mut targets = snapshot.select(&spec).unwrap();
+        for target in &mut targets {
+            let changer = lib.changer_as(1);
+            target.open = if target.device_path == "/dev/sg1" {
+                Box::new(move || Ok(Box::new(changer)))
+            } else {
+                Box::new(|| Err(TapeError::NotReady("另一 WWPN 的 INQUIRY 失败".into())))
+            };
+        }
+        let devices = open_targets(targets, &spec, None).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert!(devices[0].name.contains("/dev/sg1"));
     }
 
     fn test_tape_identity(path: &Path) -> SgPathIdentity {
@@ -3858,7 +4000,7 @@ mod tests {
     #[test]
     fn offline_requested_path_with_stale_serial_cannot_hide_a_duplicate() {
         let library = SimLibrary::with_serials("CH-OFFLINE", vec!["DRV-OFFLINE".into()], 1, 1);
-        let targets = || {
+        let targets = |confirmed| {
             [("/dev/sg18", "DRV-OFFLINE"), ("/dev/sg19", "DRV-OLD")]
                 .into_iter()
                 .map(|(path, cached)| {
@@ -3866,7 +4008,7 @@ mod tests {
                     ProbeTarget {
                         device_path: path.into(),
                         cached_serial: Some(cached.into()),
-                        serial_confirmed: true,
+                        serial_confirmed: confirmed,
                         fc_target_port: Ok(None),
                         sg_identity: Some(test_tape_identity(Path::new(path))),
                         open: Box::new(move || Ok(Box::new(drive))),
@@ -3876,17 +4018,39 @@ mod tests {
         };
         let spec = DynamicDeviceSpec::drive("DRV-OFFLINE");
         assert_eq!(
-            open_offline_targets(targets(), &spec, &[], &[])
+            open_offline_targets(targets(true), &spec, &[], &[])
                 .unwrap()
                 .len(),
             1
         );
-        let error = open_offline_targets(targets(), &spec, &["/dev/sg19".into()], &[])
+        let unresolved = open_offline_targets(targets(false), &spec, &[], &[])
+            .err()
+            .unwrap();
+        assert!(unresolved.to_string().contains("/dev/sg19"));
+        let error = open_offline_targets(targets(false), &spec, &["/dev/sg19".into()], &[])
             .err()
             .unwrap()
             .to_string();
         assert!(
             error.contains("/dev/sg19") && error.contains("DRV-OLD") && error.contains("不一致"),
+            "{error}"
+        );
+        let mut mixed = targets(false);
+        mixed[1].cached_serial = Some("CH-OFFLINE".into());
+        let alternate = Some("5000000000000002".to_owned());
+        mixed[1].fc_target_port = Ok(alternate.clone());
+        mixed[1].sg_identity.as_mut().unwrap().wwpn = Ok(alternate);
+        let spec = DynamicDeviceSpec {
+            changer_serial: Some("CH-OFFLINE".into()),
+            changer_target_port: Some("5000000000000001".into()),
+            drive_serials: vec!["DRV-OFFLINE".into()],
+        };
+        let error = open_offline_targets(mixed, &spec, &[], &[])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("/dev/sg19") && error.contains("不一致"),
             "{error}"
         );
     }

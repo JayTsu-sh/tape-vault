@@ -86,15 +86,18 @@ pub struct CandidateNodeVisibility {
     /// 本节点存在多路径歧义、无法唯一绑定的驱动器序列号及路径数量。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ambiguous_drives: BTreeMap<String, usize>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unresolved_devices: Vec<UnresolvedDevicePath>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dvcid_error: Option<String>,
 }
 
 impl CandidateNodeVisibility {
-    pub(super) fn unresolved_path(&self, spec: &DynamicDeviceSpec) -> Option<&str> {
-        self.unresolved_devices
+    pub(super) fn unresolved_path<'a>(
+        &self,
+        unresolved_devices: &'a BTreeMap<u64, Vec<UnresolvedDevicePath>>,
+        spec: &DynamicDeviceSpec,
+    ) -> Option<&'a str> {
+        unresolved_devices
+            .get(&self.node_id)?
             .iter()
             .find(|path| path.may_match(spec))
             .map(|path| path.device_path.as_str())
@@ -160,6 +163,9 @@ pub struct ClusterDiscoveryResponse {
     pub candidates: Vec<CandidateLibrary>,
     pub node_errors: Vec<NodeDiscoveryError>,
     pub scanned_nodes: Vec<u64>,
+    /// 身份未确认的路径按节点记录，候选库通过 node_id 引用。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unresolved_devices: BTreeMap<u64, Vec<UnresolvedDevicePath>>,
     pub warnings: Vec<String>,
 }
 
@@ -649,6 +655,11 @@ pub fn aggregate_cluster_discovery(
     node_errors.sort_by_key(|e| e.node_id);
 
     let scanned_nodes: Vec<u64> = node_reports.iter().map(|(id, _, _)| *id).collect();
+    let unresolved_devices: BTreeMap<_, _> = node_reports
+        .iter()
+        .filter(|(_, _, report)| !report.unresolved_devices.is_empty())
+        .map(|(node, _, report)| (*node, report.unresolved_devices.clone()))
+        .collect();
     let mut warnings = Vec::new();
     for (node_id, _, report) in &node_reports {
         for w in &report.warnings {
@@ -860,7 +871,6 @@ pub fn aggregate_cluster_discovery(
                 missing_drives,
                 bindable_drives,
                 ambiguous_drives,
-                unresolved_devices: report.unresolved_devices.clone(),
                 dvcid_error,
             });
         }
@@ -975,12 +985,12 @@ pub fn aggregate_cluster_discovery(
             DynamicDeviceSpec::changer(changer_serial.clone(), default_port.map(str::to_owned));
         let changer_has_unresolved_path = nodes
             .iter()
-            .any(|n| n.changer_visible && n.unresolved_path(&scope).is_some());
+            .any(|n| n.changer_visible && n.unresolved_path(&unresolved_devices, &scope).is_some());
         let any_node_port_error = nodes
             .iter()
             .any(|n| n.changer_visible && n.fc_port_error_paths > 0);
         let any_node_uniquely_binds_changer = nodes.iter().filter(|n| n.changer_visible).any(|n| {
-            n.unresolved_path(&scope).is_none()
+            n.unresolved_path(&unresolved_devices, &scope).is_none()
                 && matches!(
                     evaluate_changer_port_counts_with_errors(
                         n.changer_paths.len(),
@@ -1028,7 +1038,7 @@ pub fn aggregate_cluster_discovery(
                 if let Some(path) = nodes
                     .iter()
                     .filter(|n| n.visible_drives.contains(ds))
-                    .find_map(|n| n.unresolved_path(&scope))
+                    .find_map(|n| n.unresolved_path(&unresolved_devices, &scope))
                 {
                     blocking_reasons.push(BlockingReason {
                         code: "drive_identity_unresolved".into(),
@@ -1103,6 +1113,7 @@ pub fn aggregate_cluster_discovery(
         candidates,
         node_errors,
         scanned_nodes,
+        unresolved_devices,
         warnings,
     }
 }
@@ -1249,6 +1260,61 @@ mod tests {
                         .any(|reason| reason.code == "invalid_device_scope")
                 );
             }
+        }
+    }
+
+    #[test]
+    fn unresolved_path_evidence_is_shared_across_candidates() {
+        let mut report = NodeDiscoveryReport {
+            changers: Vec::new(),
+            drives: Vec::new(),
+            skipped_managed_serials: Vec::new(),
+            unresolved_devices: (0..256)
+                .map(|n| UnresolvedDevicePath {
+                    device_path: format!("/dev/sg{n}"),
+                    peripheral_type: Some(1),
+                    fc_target_port: Ok(None),
+                })
+                .collect(),
+            warnings: Vec::new(),
+        };
+        for n in 0..128 {
+            let changer_id = format!("CH-{n:03}");
+            let drive_id = format!("DR-{n:03}");
+            report.changers.push(changer(
+                &changer_id,
+                vec![("/dev/sg256", None)],
+                vec![&drive_id],
+                clear_pr(),
+            ));
+            report
+                .drives
+                .push(drive(&drive_id, "/dev/sg257", clear_pr()));
+        }
+        let discovery =
+            aggregate_cluster_discovery(vec![(1, None, report)], vec![], &BTreeSet::new());
+        let wire = serde_json::to_vec(&discovery).unwrap();
+        assert!(wire.len() < 2 * 1024 * 1024, "{}", wire.len());
+        let round_trip: ClusterDiscoveryResponse = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(round_trip.candidates.len(), 128);
+        assert_eq!(round_trip.unresolved_devices[&1].len(), 256);
+        assert!(
+            round_trip
+                .candidates
+                .iter()
+                .all(|candidate| !candidate.eligible)
+        );
+        #[cfg(feature = "fdb")]
+        {
+            let failure =
+                crate::daemon::http::onboard::validate_preflight(&round_trip, "CH-000", None)
+                    .unwrap_err();
+            assert!(
+                failure
+                    .blocking_reasons
+                    .iter()
+                    .any(|reason| reason.code == "drive_identity_unresolved")
+            );
         }
     }
 

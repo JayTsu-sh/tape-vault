@@ -39,7 +39,7 @@ fn age(time: &Value) -> Value {
         .unwrap_or(Value::Null)
 }
 
-async fn read_library_route(
+pub(super) async fn read_library_route(
     ctx: &Context,
     serial: &str,
 ) -> crate::managed_catalog::Result<Option<ActiveLibraryRoute>> {

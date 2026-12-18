@@ -57,6 +57,8 @@ ltfsctl -e NODE:7401 library onboard-status --request onboard.json
 
 HTTP 管理入口为 `GET /admin/libraries/discover`、`PUT /admin/libraries/onboard/{operation}` 和 `GET /admin/libraries/onboard/{operation}`。
 
+发现响应在顶层 `unresolved_devices` 中按节点 ID 保存身份仍待核验的路径。候选库的 `nodes[].node_id` 对应此表。混合使用 owner 端点和未提供发现接口的元数据端点时，客户端会继续尝试其余端点。
+
 受管 namespace 必须有布局版本 2 标记。磁带反向归属键包含 namespace、布局版本、池 UUID、带库和条码，使空池检查可按池进行有界查询。目录及设备执行权通过活动路由核验。开发环境验证使用隔离 FDB 和新建测试数据。
 
 ## Active 池

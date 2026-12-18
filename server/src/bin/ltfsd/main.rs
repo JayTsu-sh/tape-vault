@@ -25,7 +25,12 @@ use libraries::{ControlOnlyMode, DriveService, LibraryMode, run_libraries};
 #[command(
     name = "ltfsd",
     about = "磁带库高可用守护进程：Raft 控制面、设备隔离与 FDB 业务服务",
-    group(clap::ArgGroup::new("s3_access_mode").multiple(true))
+    group(clap::ArgGroup::new("s3_access_mode").multiple(true)),
+    group(clap::ArgGroup::new("offline_device_identity").args([
+        "verify_library_release_offline",
+        "verify_library_acquire_offline",
+        "activate_logical_library_offline",
+    ]))
 )]
 struct Args {
     /// 本节点编号（1..=255，同时写进预留键）
@@ -60,14 +65,14 @@ struct Args {
     /// 离线核验时允许实时查询这些 /dev/sgN 路径的身份，路径可重复指定
     #[arg(
         long = "offline-sg-path",
-        requires = "verify_library_handoff_offline",
+        requires = "offline_device_identity",
         value_name = "PATH"
     )]
     offline_sg_paths: Vec<PathBuf>,
     /// 离线核验时授权用 INQUIRY 确认这些 /dev/sgN 路径属于范围外设备
     #[arg(
         long = "offline-sg-exclude-path",
-        requires = "verify_library_handoff_offline",
+        requires = "offline_device_identity",
         value_name = "PATH"
     )]
     offline_sg_exclude_paths: Vec<PathBuf>,
@@ -417,8 +422,9 @@ fn main() {
                             changer_target_port: library.changer_target_port.clone(),
                             drive_serials: library.drive_serials.clone(),
                         },
-                        Vec::new(),
-                    );
+                        args.offline_sg_paths.clone(),
+                    )
+                    .with_identity_exclusions(args.offline_sg_exclude_paths.clone());
                     runtime.block_on(
                         tape_rs::daemon::executor::activate_logical_library_offline(
                             &catalog,

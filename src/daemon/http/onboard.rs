@@ -294,9 +294,16 @@ fn derive_dvcid_for_paths(
     Ok(first_set.iter().cloned().collect())
 }
 
-fn node_uniquely_binds_drive(node: &CandidateNodeVisibility, drive_serial: &str) -> bool {
+fn node_uniquely_binds_drive(
+    discovery: &ClusterDiscoveryResponse,
+    node: &CandidateNodeVisibility,
+    drive_serial: &str,
+) -> bool {
     if node
-        .unresolved_path(&DynamicDeviceSpec::drive(drive_serial))
+        .unresolved_path(
+            &discovery.unresolved_devices,
+            &DynamicDeviceSpec::drive(drive_serial),
+        )
         .is_some()
     {
         return false;
@@ -448,7 +455,7 @@ pub fn validate_preflight(
             let scope = DynamicDeviceSpec::changer(changer_serial, Some(port.to_owned()));
             let mut unresolved_path = None;
             for n in candidate.nodes.iter().filter(|n| n.changer_visible) {
-                if let Some(path) = n.unresolved_path(&scope) {
+                if let Some(path) = n.unresolved_path(&discovery.unresolved_devices, &scope) {
                     unresolved_path.get_or_insert(path);
                     continue;
                 }
@@ -567,7 +574,7 @@ pub fn validate_preflight(
             let scope = DynamicDeviceSpec::changer(changer_serial, effective.clone());
             let mut unresolved_path = None;
             for n in candidate.nodes.iter().filter(|n| n.changer_visible) {
-                if let Some(path) = n.unresolved_path(&scope) {
+                if let Some(path) = n.unresolved_path(&discovery.unresolved_devices, &scope) {
                     unresolved_path.get_or_insert(path);
                     continue;
                 }
@@ -656,14 +663,14 @@ pub fn validate_preflight(
         let any_bindable = candidate
             .nodes
             .iter()
-            .any(|n| node_uniquely_binds_drive(n, ds));
+            .any(|n| node_uniquely_binds_drive(discovery, n, ds));
         if !any_bindable {
             let scope = DynamicDeviceSpec::drive(ds.clone());
             if let Some(path) = candidate
                 .nodes
                 .iter()
                 .filter(|n| n.visible_drives.contains(ds))
-                .find_map(|n| n.unresolved_path(&scope))
+                .find_map(|n| n.unresolved_path(&discovery.unresolved_devices, &scope))
             {
                 drive_bind_blockers.push(BlockingReason {
                     code: "drive_identity_unresolved".into(),
@@ -2028,6 +2035,12 @@ impl RetryQueue {
         self.entries.len() < self.limit
     }
 
+    fn waiting(&self, serial: &str) -> bool {
+        self.entries
+            .get(serial)
+            .is_some_and(|entry| entry.next_attempt > Instant::now())
+    }
+
     fn reconcile(
         &mut self,
         backend: &dyn AttachBackend,
@@ -2101,7 +2114,11 @@ fn poll_pending_attachments(
                         backend.node_id()
                     );
                     backend.mark_blocked(&serial, &reason);
-                    retry_queue.schedule(serial);
+                    if retry_queue.has_capacity() {
+                        retry_queue.schedule(serial);
+                    } else {
+                        retry_queue.defer_failed(serial);
+                    }
                 }
             }
         }
@@ -2116,8 +2133,11 @@ fn start_or_queue_attachment(
     route: ActiveLibraryRoute,
 ) -> AttachAttemptOutcome {
     let serial = managed.changer_serial.clone();
-    if registry.contains_route(&serial) || pending.contains_key(&serial) {
+    if registry.contains_route(&serial) {
         return AttachAttemptOutcome::AlreadyPresent;
+    }
+    if pending.contains_key(&serial) {
+        return AttachAttemptOutcome::Pending;
     }
     if pending.len() >= MAX_RETRY_QUEUE_LEN {
         return AttachAttemptOutcome::Failed;
@@ -2148,7 +2168,7 @@ fn poll_retry_queue(
     let mut due: Vec<_> = retry_queue
         .entries
         .iter()
-        .filter(|(_, entry)| entry.next_attempt <= now)
+        .filter(|(serial, entry)| entry.next_attempt <= now && !pending.contains_key(*serial))
         .map(|(serial, entry)| (entry.next_attempt, serial.clone()))
         .collect();
     due.sort_unstable();
@@ -2156,16 +2176,18 @@ fn poll_retry_queue(
         if now.elapsed() >= ATTACH_RETRY_BUDGET || pending.len() >= MAX_RETRY_QUEUE_LEN {
             break;
         }
-        if registry.contains_route(&serial) || pending.contains_key(&serial) {
+        if registry.contains_route(&serial) {
             retry_queue.entries.remove(&serial);
             continue;
         }
         match backend.load_managed(&serial) {
             Ok(Some((managed, route))) => {
                 match start_or_queue_attachment(registry, backend, pending, &managed, route) {
-                    AttachAttemptOutcome::AlreadyPresent | AttachAttemptOutcome::Pending => {
+                    AttachAttemptOutcome::AlreadyPresent => {
                         retry_queue.entries.remove(&serial);
                     }
+                    // Retain the current backoff until Raft acknowledges the attachment.
+                    AttachAttemptOutcome::Pending => {}
                     AttachAttemptOutcome::Failed => {
                         retry_queue.defer_failed(serial);
                     }
@@ -2247,7 +2269,12 @@ fn run_library_attacher_loop(
                 Some(PENDING_POLL_INTERVAL)
             };
             if pending.len() < MAX_RETRY_QUEUE_LEN
-                && let Some(earliest) = retry_queue.entries.values().map(|e| e.next_attempt).min()
+                && let Some(earliest) = retry_queue
+                    .entries
+                    .iter()
+                    .filter(|(serial, _)| !pending.contains_key(*serial))
+                    .map(|(_, entry)| entry.next_attempt)
+                    .min()
             {
                 let until = earliest.saturating_duration_since(Instant::now());
                 next = Some(match next {
@@ -2307,8 +2334,11 @@ fn run_library_attacher_loop(
                         backend.node_id()
                     );
                 }
-                if registry.contains_route(&serial) || pending.contains_key(&serial) {
+                if registry.contains_route(&serial) {
                     retry_queue.entries.remove(&serial);
+                    continue;
+                }
+                if pending.contains_key(&serial) || retry_queue.waiting(&serial) {
                     continue;
                 }
                 match backend.load_managed(&serial) {
@@ -2331,10 +2361,10 @@ fn run_library_attacher_loop(
                             &managed,
                             route,
                         ) {
-                            AttachAttemptOutcome::AlreadyPresent
-                            | AttachAttemptOutcome::Pending => {
+                            AttachAttemptOutcome::AlreadyPresent => {
                                 retry_queue.entries.remove(&serial);
                             }
+                            AttachAttemptOutcome::Pending => {}
                             AttachAttemptOutcome::Failed => {
                                 retry_queue.schedule(serial);
                             }
@@ -2385,6 +2415,9 @@ fn run_library_attacher_loop(
                     Ok(entries) => {
                         for (managed, route) in entries {
                             let serial = managed.changer_serial.clone();
+                            if retry_queue.waiting(&serial) {
+                                continue;
+                            }
                             match start_or_queue_attachment(
                                 &registry,
                                 backend,
@@ -2392,10 +2425,10 @@ fn run_library_attacher_loop(
                                 &managed,
                                 route,
                             ) {
-                                AttachAttemptOutcome::AlreadyPresent
-                                | AttachAttemptOutcome::Pending => {
+                                AttachAttemptOutcome::AlreadyPresent => {
                                     retry_queue.entries.remove(&serial);
                                 }
+                                AttachAttemptOutcome::Pending => {}
                                 AttachAttemptOutcome::Failed => {
                                     retry_queue.schedule(serial);
                                 }
@@ -2480,7 +2513,6 @@ mod tests {
                 missing_drives: Vec::new(),
                 bindable_drives: vec!["DRV-01".into(), "DRV-02".into()],
                 ambiguous_drives: std::collections::BTreeMap::new(),
-                unresolved_devices: Vec::new(),
                 dvcid_error: None,
             }],
             pr_status: vec![
@@ -2498,6 +2530,7 @@ mod tests {
             candidates: vec![candidate],
             node_errors: Vec::new(),
             scanned_nodes: vec![1],
+            unresolved_devices: BTreeMap::new(),
             warnings: Vec::new(),
         }
     }
@@ -2524,6 +2557,7 @@ mod tests {
             candidates: Vec::new(),
             node_errors: Vec::new(),
             scanned_nodes: vec![1],
+            unresolved_devices: BTreeMap::new(),
             warnings: Vec::new(),
         };
         let err = validate_preflight(&empty, "CH-MISSING", None).unwrap_err();
@@ -3373,6 +3407,7 @@ mod tests {
         struct RejectingBackend {
             managed: ManagedPhysicalLibrary,
             route: ActiveLibraryRoute,
+            reject: AtomicBool,
             actor_exited: Arc<AtomicBool>,
             lock_released: Arc<AtomicBool>,
             actor_was_dead_at_unlock: Arc<AtomicBool>,
@@ -3433,11 +3468,19 @@ mod tests {
 
                 let (reply_tx, reply_rx) = mpsc::channel();
                 // Simulate Raft rejecting AttachRuntimes (e.g. 2nd runtime staging failure).
-                reply_tx
-                    .send(Err(crate::error::TapeError::Ltfs(
+                let mut actors = vec![SpawnedActor {
+                    exec: exec_tx,
+                    handle,
+                }];
+                let result = if self.reject.load(Ordering::Acquire) {
+                    Err(crate::error::TapeError::Ltfs(
                         "injected AttachRuntimes failure".into(),
-                    )))
-                    .unwrap();
+                    ))
+                } else {
+                    stop_and_join_actors(&mut actors);
+                    Ok(())
+                };
+                reply_tx.send(result).unwrap();
 
                 Ok(PendingAttachment {
                     authoritative: managed.to_library_config(),
@@ -3445,10 +3488,7 @@ mod tests {
                     name: managed.name.clone(),
                     changer_status: Arc::new(Mutex::new(RaftNodeStatus::default())),
                     drive_handles: Vec::new(),
-                    actors: vec![SpawnedActor {
-                        exec: exec_tx,
-                        handle,
-                    }],
+                    actors,
                     reclaim_owner: None,
                     locks: vec![Box::new(OrderingLockGuard {
                         actor_exited: self.actor_exited.clone(),
@@ -3480,7 +3520,7 @@ mod tests {
             certificate_sha256: [0u8; 32],
             initial_owner_epoch: 2,
         };
-        let lib_cfg = managed.to_library_config();
+        let serial = managed.changer_serial.clone();
         let actor_exited = Arc::new(AtomicBool::new(false));
         let lock_released = Arc::new(AtomicBool::new(false));
         let actor_was_dead_at_unlock = Arc::new(AtomicBool::new(false));
@@ -3490,6 +3530,7 @@ mod tests {
         let backend = RejectingBackend {
             managed,
             route,
+            reject: AtomicBool::new(true),
             actor_exited: actor_exited.clone(),
             lock_released: lock_released.clone(),
             actor_was_dead_at_unlock: actor_was_dead_at_unlock.clone(),
@@ -3498,26 +3539,19 @@ mod tests {
         };
 
         let registry = DynamicLibraryRegistry::new_empty();
-        let (tx, rx) = mpsc::channel();
-        let reg_clone = registry.clone();
-        let handle = thread::spawn(move || {
-            run_library_attacher_loop(
-                reg_clone,
-                rx,
-                RetryQueue::new(MAX_RETRY_QUEUE_LEN, Duration::from_secs(60)),
-                Vec::new(),
-                &backend,
-            );
-        });
-
-        tx.send(LibraryHookEvent::Register(lib_cfg)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !lock_released.load(Ordering::Acquire) {
-            assert!(
-                Instant::now() < deadline,
-                "lock was never released on failure"
-            );
-            thread::sleep(Duration::from_millis(10));
+        let mut pending = BTreeMap::new();
+        let mut held = BTreeMap::new();
+        let mut queue = RetryQueue::new(MAX_RETRY_QUEUE_LEN, RETRY_BASE_BACKOFF);
+        queue.schedule(serial.clone());
+        for expected in [400, 800, 1600, 3200, 5000, 5000] {
+            queue.entries.get_mut(&serial).unwrap().next_attempt = Instant::now();
+            poll_retry_queue(&registry, &backend, &mut pending, &mut queue);
+            assert!(pending.contains_key(&serial));
+            let before = Instant::now();
+            poll_pending_attachments(&registry, &backend, &mut pending, &mut held, &mut queue);
+            let retry = &queue.entries[&serial];
+            assert_eq!(retry.backoff, Duration::from_millis(expected));
+            assert!(retry.next_attempt >= before + retry.backoff);
         }
 
         assert!(
@@ -3533,8 +3567,21 @@ mod tests {
         );
         assert!(!registry.contains_route("LIB-FAIL"));
 
-        drop(tx);
-        handle.join().unwrap();
+        let mut saturated = RetryQueue::new(1, RETRY_BASE_BACKOFF);
+        saturated.schedule(serial.clone());
+        saturated.schedule("UNSEEN".into());
+        saturated.entries.get_mut(&serial).unwrap().next_attempt = Instant::now();
+        poll_retry_queue(&registry, &backend, &mut pending, &mut saturated);
+        poll_pending_attachments(&registry, &backend, &mut pending, &mut held, &mut saturated);
+        assert!(saturated.has_capacity());
+        assert!(saturated.reconcile_at.is_some());
+
+        backend.reject.store(false, Ordering::Release);
+        queue.entries.get_mut(&serial).unwrap().next_attempt = Instant::now();
+        poll_retry_queue(&registry, &backend, &mut pending, &mut queue);
+        poll_pending_attachments(&registry, &backend, &mut pending, &mut held, &mut queue);
+        assert!(registry.contains_route(&serial));
+        assert!(!queue.entries.contains_key(&serial));
     }
 
     #[test]

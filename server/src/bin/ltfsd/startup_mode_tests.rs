@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn offline_activation_accepts_explicit_device_identity_paths() {
+    let id = uuid::Uuid::new_v4().to_string();
+    let args = Args::try_parse_from([
+        "ltfsd",
+        "--id",
+        "1",
+        "--listen",
+        "127.0.0.1:7400",
+        "--data-dir",
+        "/tmp/node",
+        "--fdb-cluster-file",
+        "/tmp/fdb.cluster",
+        "--activate-logical-library-offline",
+        "B",
+        "--logical-library-namespace",
+        &id,
+        "--logical-library-operation",
+        &id,
+        "--logical-library-release",
+        &id,
+        "--offline-sg-path",
+        "/dev/sg1",
+        "--offline-sg-exclude-path",
+        "/dev/sg2",
+    ])
+    .unwrap();
+    assert_eq!(args.offline_sg_paths, [PathBuf::from("/dev/sg1")]);
+    assert_eq!(args.offline_sg_exclude_paths, [PathBuf::from("/dev/sg2")]);
+    assert!(require_startup_mode(&args).is_ok());
+}
+
+#[test]
 fn startup_without_a_business_mode_is_rejected_and_legacy_flags_are_removed() {
     let mut argv = vec![
         "ltfsd",
