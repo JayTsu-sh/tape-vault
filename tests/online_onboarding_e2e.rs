@@ -2728,6 +2728,22 @@ async fn partial_owner_uses_shared_catalog_for_notify_scope_and_tape_listing() {
         let (status, response) = http_request(*address, "PUT", &path, &[], Some(&body)).await;
         assert_eq!(status, 200, "{response}");
     }
+    let cross_consumer = format!(
+        "/admin/notify/consumers/cross-owner?library={}",
+        libraries[1]
+    );
+    let (status, response) =
+        http_request(servers[0].0, "PUT", &cross_consumer, &[], Some(&body)).await;
+    assert_eq!(status, 200, "{response}");
+    let (status, observed) = http_request(servers[1].0, "GET", &cross_consumer, &[], None).await;
+    assert_eq!(status, 200, "{observed}");
+    for field in ["id", "library", "namespace", "generation"] {
+        assert_eq!(observed[field], response[field], "{observed}");
+    }
+    let unknown = format!("/admin/notify/consumers?library=UNKNOWN-{suffix}");
+    let (status, response) = http_request(servers[0].0, "GET", &unknown, &[], None).await;
+    assert_eq!(status, 404, "{response}");
+
     for (_, _, server) in servers {
         server.abort();
     }

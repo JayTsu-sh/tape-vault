@@ -352,24 +352,38 @@ pub fn validate_preflight(
         });
     };
 
-    if candidate
-        .blocking_reasons
-        .iter()
-        .any(|r| r.code == "drive_already_managed")
-    {
-        return Err(PreflightFailure {
-            status: StatusCode::CONFLICT,
-            error: "drive_already_managed",
-            detail: format!("物理带库 {changer_serial} 包含已被本集群其他带库纳管的驱动器"),
-            blocking_reasons: candidate.blocking_reasons.clone(),
-        });
-    }
-
     let has_per_path_dvcid = candidate.nodes.iter().any(|n| {
         n.changer_path_details
             .iter()
             .any(|p| p.dvcid_drive_serials.is_some() || p.dvcid_error.is_some())
     });
+
+    let scoped_drives = requested_port.is_some() && has_per_path_dvcid;
+    let managed_drive_conflict = |drives: Option<&[String]>| {
+        let blocking_reasons: Vec<_> = candidate
+            .blocking_reasons
+            .iter()
+            .filter(|reason| {
+                reason.code == "drive_already_managed"
+                    && drives.is_none_or(|drives| {
+                        reason
+                            .device_serial
+                            .as_ref()
+                            .is_none_or(|serial| drives.contains(serial))
+                    })
+            })
+            .cloned()
+            .collect();
+        (!blocking_reasons.is_empty()).then(|| PreflightFailure {
+            status: StatusCode::CONFLICT,
+            error: "drive_already_managed",
+            detail: format!("物理带库 {changer_serial} 包含已被本集群其他带库纳管的驱动器"),
+            blocking_reasons,
+        })
+    };
+    if !scoped_drives && let Some(failure) = managed_drive_conflict(None) {
+        return Err(failure);
+    }
 
     let reevaluated_for_explicit_port = |code: &str| {
         requested_port.is_some()
@@ -386,6 +400,7 @@ pub fn validate_preflight(
                     | "drive_not_visible"
                     | "drive_path_ambiguous"
                     | "drive_identity_unresolved"
+                    | "drive_already_managed"
                     | "drive_loaded"
                     | "pr_occupied"
                     | "pr_unsupported"
@@ -643,6 +658,10 @@ pub fn validate_preflight(
             (effective, drives)
         }
     };
+
+    if scoped_drives && let Some(failure) = managed_drive_conflict(Some(&effective_drive_serials)) {
+        return Err(failure);
+    }
 
     if effective_drive_serials.is_empty() {
         return Err(PreflightFailure {
@@ -1066,11 +1085,15 @@ async fn handle_onboard_submit(
     }
 
     // 2. 实时跨节点只读发现 + 严格前置校验（任何失败均返回 4xx 且零 FDB 写入）。
-    let discovery = discover::collect_cluster_discovery(
-        &state.config.discover,
-        &state.config.discover.local_scans,
-    )
-    .await;
+    let discovery = match discover::try_collect_cluster_discovery(&state.config.discover).await {
+        Ok(response) => response,
+        Err(detail) => {
+            return reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "discovery_busy", "detail": detail}),
+            );
+        }
+    };
     let preflight =
         match validate_preflight(&discovery, &req.changer_serial, normalized_port.as_deref()) {
             Ok(valid) => valid,
@@ -2639,12 +2662,35 @@ mod tests {
             "changer_target_port_not_found"
         );
 
-        // With valid changer_target_port -> passes!
-        let valid = validate_preflight(&wrap(cand), "CH-01", Some("0x500507630f001111")).unwrap();
+        // Only the other WWPN reports a drive already assigned to another library.
+        let managed = "OTHER-MANAGED";
+        cand.nodes[0].changer_path_details[1]
+            .dvcid_drive_serials
+            .as_mut()
+            .unwrap()
+            .push(managed.into());
+        cand.blocking_reasons.push(BlockingReason {
+            code: "drive_already_managed".into(),
+            message: "驱动器已受管".into(),
+            device_serial: Some(managed.into()),
+        });
+        let valid =
+            validate_preflight(&wrap(cand.clone()), "CH-01", Some("0x500507630f001111")).unwrap();
         assert_eq!(
             valid.changer_target_port.as_deref(),
             Some("0x500507630f001111")
         );
+        assert!(!valid.drive_serials.iter().any(|drive| drive == managed));
+
+        cand.nodes[0].changer_path_details[0]
+            .dvcid_drive_serials
+            .as_mut()
+            .unwrap()
+            .push(managed.into());
+        let failure =
+            validate_preflight(&wrap(cand), "CH-01", Some("0x500507630f001111")).unwrap_err();
+        assert_eq!(failure.status, StatusCode::CONFLICT);
+        assert_eq!(failure.error, "drive_already_managed");
     }
 
     #[test]

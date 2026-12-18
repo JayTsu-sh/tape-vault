@@ -144,6 +144,19 @@ struct Active {
     assign_command: Option<(uuid::Uuid, uuid::Uuid)>,
 }
 
+fn onboard_check_wait(active: &Active, now: Instant) -> Option<Duration> {
+    active
+        .onboard_check
+        .as_ref()
+        .and_then(|(_, deadline)| {
+            deadline
+                .checked_duration_since(now)
+                .filter(|remaining| !remaining.is_zero())
+                .map(|remaining| remaining.min(Duration::from_millis(100)))
+        })
+        .filter(|_| !active.onboarding_confirmed)
+}
+
 impl Worker {
     fn event(&self, event: ExecEvent) {
         let _ = self.events.send(NodeInput::Exec(event));
@@ -620,8 +633,13 @@ impl Worker {
 
     async fn tick(&self, active: &mut Active, permit: &Permission) -> Result<()> {
         if !active.onboarding_confirmed {
-            self.refresh_inventory(active, permit).await?;
+            if onboard_check_wait(active, Instant::now()).is_none() {
+                self.refresh_inventory(active, permit).await?;
+            }
             self.check_onboard_devices(active, permit).await?;
+            if onboard_check_wait(active, Instant::now()).is_some() {
+                return Ok(());
+            }
         }
         if active.pending_rescan.is_some() {
             self.poll_rescan(active, permit).await?;
@@ -1057,8 +1075,12 @@ impl Worker {
         let mut active: Option<Active> = None;
         let mut last_release_check = Instant::now();
         let shutdown = loop {
-            if last_release_check.elapsed() >= Duration::from_secs(1) {
-                last_release_check = Instant::now();
+            let proving_onboard = active
+                .as_ref()
+                .and_then(|a| onboard_check_wait(a, Instant::now()));
+            // The short proof window is serviced before the periodic FDB release poll.
+            // Explicit Stop and Shutdown messages still interrupt recv_timeout.
+            if proving_onboard.is_none() && last_release_check.elapsed() >= Duration::from_secs(1) {
                 let held = active
                     .as_ref()
                     .zip(permission.as_deref())
@@ -1094,8 +1116,13 @@ impl Worker {
                     }
                     _ => {}
                 }
+                last_release_check = Instant::now();
             }
-            match inbox.recv_timeout(Duration::from_millis(250)) {
+            let wait = active
+                .as_ref()
+                .and_then(|a| onboard_check_wait(a, Instant::now()))
+                .unwrap_or(Duration::from_millis(250));
+            match inbox.recv_timeout(wait) {
                 Ok(ExecRequest::AttachPermission { permission: permit })
                     if permission.is_none() =>
                 {
@@ -1200,6 +1227,14 @@ impl Worker {
                 Ok(ExecRequest::Shutdown { done }) => break done,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break None,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if last_release_check.elapsed() >= Duration::from_secs(1)
+                        && active
+                            .as_ref()
+                            .and_then(|a| onboard_check_wait(a, Instant::now()))
+                            .is_none()
+                    {
+                        continue;
+                    }
                     if let (Some(a), Some(permit)) = (active.as_mut(), permission.as_deref())
                         && permit.allows(a.claim.round, Phase::Serving)
                         && let Err(error) = runtime.block_on(self.tick(a, permit))
@@ -1458,21 +1493,23 @@ mod onboard_tests {
                 .starts_with("onboard_changer_pr_failed:")
         );
 
-        worker
-            .check_onboard_devices(&mut active, &permit)
-            .await
-            .unwrap();
-        let (check, _) = active.onboard_check.unwrap();
+        let rescan_due = Instant::now();
+        active.rescan_due = rescan_due;
+        worker.tick(&mut active, &permit).await.unwrap();
+        let (check, deadline) = active.onboard_check.unwrap();
+        assert_eq!(active.rescan_due, rescan_due);
+        assert_eq!(
+            onboard_check_wait(&active, deadline - Duration::from_millis(20)),
+            Some(Duration::from_millis(20))
+        );
+        assert!(onboard_check_wait(&active, deadline).is_none());
         assert!(
             catalog
                 .publish_onboard_drive_proof(&serial, &drive, claim, check)
                 .await
                 .unwrap()
         );
-        worker
-            .check_onboard_devices(&mut active, &permit)
-            .await
-            .unwrap();
+        worker.tick(&mut active, &permit).await.unwrap();
         assert_eq!(
             catalog
                 .get_library_onboard(operation)

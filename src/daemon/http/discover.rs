@@ -28,6 +28,8 @@ use super::plain_json;
 pub const DEFAULT_NODE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PEER_DISCOVERY_BODY_BYTES: usize = 4 * 1024 * 1024;
 const LOCAL_DISCOVERY_CONCURRENCY: usize = 8;
+const CLUSTER_DISCOVERY_CONCURRENCY: usize = 8;
+static CLUSTER_DISCOVERY_SCANS: Semaphore = Semaphore::const_new(CLUSTER_DISCOVERY_CONCURRENCY);
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
@@ -308,6 +310,15 @@ async fn run_local_discovery(
 }
 
 async fn handle_local_discover(State(state): State<Arc<DiscoverState>>) -> Response {
+    let Ok(permit) = state.config.local_scans.clone().try_acquire_owned() else {
+        return plain_json(
+            503,
+            json!({
+                "error": "discovery_busy",
+                "detail": "本节点设备发现并发已满，请稍后重试"
+            }),
+        );
+    };
     let managed_serials = match state.config.resolve_managed_serials().await {
         Ok(serials) => serials,
         Err(detail) => {
@@ -319,15 +330,6 @@ async fn handle_local_discover(State(state): State<Arc<DiscoverState>>) -> Respo
                 }),
             );
         }
-    };
-    let Ok(permit) = state.config.local_scans.clone().try_acquire_owned() else {
-        return plain_json(
-            503,
-            json!({
-                "error": "discovery_busy",
-                "detail": "本节点设备发现并发已满，请稍后重试"
-            }),
-        );
     };
     let filter = DiscoveryFilter { managed_serials };
     match run_local_discovery(
@@ -488,98 +490,113 @@ pub async fn collect_cluster_discovery(
     config: &DiscoverConfig,
     local_scans: &Arc<Semaphore>,
 ) -> ClusterDiscoveryResponse {
-    let managed_res = config.resolve_managed_serials().await;
-    let managed_for_aggregate = match &managed_res {
-        Ok(serials) => serials.clone(),
-        Err(_) => (config.managed_serials)(),
-    };
-    let mut targets: BTreeMap<u64, Option<String>> = config
-        .peers
-        .iter()
-        .map(|(&id, addr)| (id, Some(addr.clone())))
-        .collect();
-    targets.entry(config.local_node_id).or_insert(None);
-
-    let mut handles = Vec::with_capacity(targets.len());
-    for (node_id, endpoint) in targets {
-        let local_node_id = config.local_node_id;
-        let discovery = Arc::clone(&config.discovery);
-        let node_timeout = config.node_timeout;
-        let local_scans = Arc::clone(local_scans);
-        let managed_res = managed_res.clone();
-        handles.push(tokio::spawn(async move {
-            if node_id == local_node_id {
-                let managed = match managed_res {
-                    Ok(managed) => managed,
-                    Err(message) => {
-                        return (
-                            node_id,
-                            endpoint.clone(),
-                            Err(NodeDiscoveryError {
-                                node_id,
-                                endpoint,
-                                code: "catalog_unavailable".to_owned(),
-                                message,
-                            }),
-                        );
-                    }
-                };
-                let Ok(permit) = local_scans.try_acquire_owned() else {
-                    return (
-                        node_id,
-                        endpoint.clone(),
-                        Err(NodeDiscoveryError {
-                            node_id,
-                            endpoint,
-                            code: "busy".to_owned(),
-                            message: "本节点设备发现并发已满".to_owned(),
-                        }),
-                    );
-                };
-                let filter = DiscoveryFilter {
-                    managed_serials: managed,
-                };
-                let res = run_local_discovery(discovery, filter, node_timeout, permit)
-                    .await
-                    .map_err(|(code, message)| NodeDiscoveryError {
-                        node_id,
-                        endpoint: endpoint.clone(),
-                        code: code.to_owned(),
-                        message,
-                    });
-                (node_id, endpoint, res)
-            } else {
-                let addr = endpoint.clone().unwrap_or_default();
-                let res = fetch_peer_discovery(node_id, addr, node_timeout).await;
-                (node_id, endpoint, res)
-            }
-        }));
+    match collect_bounded(config, local_scans, &CLUSTER_DISCOVERY_SCANS).await {
+        Ok(response) => response,
+        Err(message) => ClusterDiscoveryResponse {
+            candidates: Vec::new(),
+            node_errors: vec![NodeDiscoveryError {
+                node_id: config.local_node_id,
+                endpoint: config.peers.get(&config.local_node_id).cloned(),
+                code: "busy".into(),
+                message: message.into(),
+            }],
+            scanned_nodes: Vec::new(),
+            unresolved_devices: BTreeMap::new(),
+            warnings: Vec::new(),
+        },
     }
+}
 
+pub(super) async fn try_collect_cluster_discovery(
+    config: &DiscoverConfig,
+) -> std::result::Result<ClusterDiscoveryResponse, &'static str> {
+    collect_bounded(config, &config.local_scans, &CLUSTER_DISCOVERY_SCANS).await
+}
+
+async fn collect_bounded(
+    config: &DiscoverConfig,
+    local_scans: &Arc<Semaphore>,
+    cluster_scans: &Semaphore,
+) -> std::result::Result<ClusterDiscoveryResponse, &'static str> {
+    let _cluster_permit = cluster_scans
+        .try_acquire()
+        .map_err(|_| "集群设备发现并发已满，请稍后重试")?;
+    let managed_res = config.resolve_managed_serials().await;
     let mut reports = Vec::new();
     let mut errors = Vec::new();
-    for handle in handles {
-        match handle.await {
-            Ok((node_id, endpoint, Ok(report))) => reports.push((node_id, endpoint, report)),
-            Ok((_, _, Err(err))) => errors.push(err),
+    let node_id = config.local_node_id;
+    let endpoint = config.peers.get(&node_id).cloned();
+    let timeout = config.node_timeout;
+    let mut scans = tokio::task::JoinSet::new();
+    match &managed_res {
+        Ok(managed) => match local_scans.clone().try_acquire_owned() {
+            Ok(permit) => {
+                let discovery = Arc::clone(&config.discovery);
+                let filter = DiscoveryFilter {
+                    managed_serials: managed.clone(),
+                };
+                scans.spawn(async move {
+                    let report = run_local_discovery(discovery, filter, timeout, permit)
+                        .await
+                        .map_err(|(code, message)| NodeDiscoveryError {
+                            node_id,
+                            endpoint: endpoint.clone(),
+                            code: code.to_owned(),
+                            message,
+                        })?;
+                    Ok((node_id, endpoint, report))
+                });
+            }
+            Err(_) => errors.push(NodeDiscoveryError {
+                node_id,
+                endpoint,
+                code: "busy".into(),
+                message: "本节点设备发现并发已满".into(),
+            }),
+        },
+        Err(message) => errors.push(NodeDiscoveryError {
+            node_id,
+            endpoint,
+            code: "catalog_unavailable".into(),
+            message: message.clone(),
+        }),
+    }
+    for (&peer, address) in &config.peers {
+        if peer != node_id {
+            let address = address.clone();
+            scans.spawn(async move {
+                let report = fetch_peer_discovery(peer, address.clone(), timeout).await?;
+                Ok((peer, Some(address), report))
+            });
+        }
+    }
+    while let Some(result) = scans.join_next().await {
+        match result {
+            Ok(Ok(report)) => reports.push(report),
+            Ok(Err(error)) => errors.push(error),
             Err(join_err) => errors.push(NodeDiscoveryError {
                 node_id: 0,
                 endpoint: None,
-                code: "internal_error".to_owned(),
+                code: "internal_error".into(),
                 message: format!("并发汇总任务异常：{join_err}"),
             }),
         }
     }
-
-    aggregate_cluster_discovery(reports, errors, &managed_for_aggregate)
+    // Completion order is independent of the stable per-node presentation order.
+    reports.sort_by_key(|(node, _, _)| *node);
+    errors.sort_by_key(|error| error.node_id);
+    let managed = managed_res.unwrap_or_else(|_| (config.managed_serials)());
+    Ok(aggregate_cluster_discovery(reports, errors, &managed))
 }
 
 async fn handle_cluster_discover(State(state): State<Arc<DiscoverState>>) -> Response {
-    let response = collect_cluster_discovery(&state.config, &state.config.local_scans).await;
-    plain_json(
-        200,
-        serde_json::to_value(response).expect("ClusterDiscoveryResponse serializes"),
-    )
+    match try_collect_cluster_discovery(&state.config).await {
+        Ok(response) => plain_json(
+            200,
+            serde_json::to_value(response).expect("ClusterDiscoveryResponse serializes"),
+        ),
+        Err(detail) => plain_json(503, json!({"error": "discovery_busy", "detail": detail})),
+    }
 }
 
 /// 独立启动发现 HTTP 服务（常用于模拟多节点测试或独立只读发现入口）。
@@ -1653,6 +1670,55 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(sem.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn saturated_discovery_rejects_before_reading_managed_serials() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let config = DiscoverConfig::new(
+            1,
+            HashMap::new(),
+            Arc::new(crate::daemon::discovery::SimTopology::new().discovery_for(1)),
+            Arc::new(BTreeSet::new),
+        )
+        .with_authoritative_managed_serials(Arc::new({
+            let calls = Arc::clone(&calls);
+            move || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Ok(BTreeSet::new()) })
+            }
+        }));
+        let local = config
+            .local_scans
+            .acquire_many(LOCAL_DISCOVERY_CONCURRENCY as u32)
+            .await
+            .unwrap();
+        let cluster_scans = Semaphore::new(1);
+        let cluster = cluster_scans.try_acquire().unwrap();
+        let state = Arc::new(DiscoverState {
+            config: config.clone(),
+        });
+        assert_eq!(
+            handle_local_discover(State(state.clone())).await.status(),
+            503
+        );
+        assert!(
+            collect_bounded(&config, &config.local_scans, &cluster_scans)
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        drop(local);
+        drop(cluster);
+        assert_eq!(handle_local_discover(State(state)).await.status(), 200);
+        assert!(
+            collect_bounded(&config, &config.local_scans, &cluster_scans)
+                .await
+                .is_ok()
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]

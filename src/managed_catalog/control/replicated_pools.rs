@@ -397,7 +397,6 @@ impl ManagedCatalog {
         routes: &BTreeMap<String, ActiveLibraryRoute>,
     ) -> Result<Value> {
         validate(input)?;
-        require_configured(input, routes)?;
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
@@ -406,8 +405,10 @@ impl ManagedCatalog {
                             if saved.input != *input {
                                 return Err(CatalogError::IdempotencyMismatch);
                             }
+                            require_query_members(&tr, &saved.input, None).await?;
                             return view_at(&tr, &saved, false).await;
                         }
+                        require_configured(input, routes)?;
                         let name = name_key(&input.name);
                         if tr.get(&name, false).await?.is_some() {
                             return Err(CatalogError::Invalid("多副本池名称已存在"));
@@ -740,12 +741,38 @@ mod query_tests {
             ));
         }
 
-        for (router, allowed) in [(unscoped, true), (scoped, false)] {
+        let first_member = &input.members[0].library_serial;
+        let partial = crate::daemon::http::catalog::drive_ha_router_with_registry(
+            catalog.clone(),
+            crate::daemon::http::DynamicLibraryRegistry::from_routes(BTreeMap::from([(
+                first_member.clone(),
+                routes[first_member],
+            )])),
+            Default::default(),
+            Some(Default::default()),
+        )
+        .unwrap();
+        for (router, allowed, replay) in [
+            (unscoped, true, None),
+            (scoped, false, None),
+            (partial, true, Some(input.clone())),
+        ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap().to_string();
             let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
             tokio::task::spawn_blocking(move || {
                 let client = FdbClient::new([address]).unwrap();
+                if let Some(mut request) = replay {
+                    assert_eq!(
+                        client.create_replicated_pool(&request).unwrap()["status"],
+                        "succeeded"
+                    );
+                    request.name.push_str("-conflict");
+                    assert!(matches!(
+                        client.create_replicated_pool(&request),
+                        Err(crate::client::ClientError::Rejected { status: 409, .. })
+                    ));
+                }
                 let files = client.replicated_pool_files(id, None, 10);
                 let status = client.replicated_pool_status(id);
                 if allowed {

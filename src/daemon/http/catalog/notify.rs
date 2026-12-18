@@ -12,7 +12,10 @@ async fn scope(
     match library.map_err(bad)? {
         Some(serial) => {
             let serial = http::percent_decode(serial);
-            let route = ctx.route(&serial).ok_or_else(configured)?;
+            let route = queries::read_library_route(ctx, &serial)
+                .await
+                .map_err(|error| Box::new(catalog_error(error)))?
+                .ok_or_else(configured)?;
             Ok((serial, route))
         }
         None => {

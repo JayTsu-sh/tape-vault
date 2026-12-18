@@ -222,7 +222,7 @@ fn verify_onboard_holder(
                 deadline.saturating_duration_since(Instant::now()) >= ONBOARD_CHECK_WINDOW
             })
     };
-    if !has_window() {
+    if !permit.allows(claim.round, Phase::Serving) {
         return Ok(false);
     }
     reservation::verify_initial_online_holder(device, claim.reservation())?;
@@ -1615,6 +1615,7 @@ mod onboard_proof_tests {
     #[derive(Clone, Copy)]
     enum DuringRead {
         Renew,
+        NoRenewal,
         Close,
         Replace,
     }
@@ -1638,12 +1639,13 @@ mod onboard_proof_tests {
         fn execute_read(&self, cdb: &[u8], output: &mut [u8], timeout: u32) -> Result<ScsiResult> {
             assert_eq!(cdb[0], opcode::PERSISTENT_RESERVE_IN);
             if cdb[1] & 0x1f == 0 {
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(120));
                 let renewal = Instant::now() + Duration::from_secs(1);
                 match self.action {
                     DuringRead::Renew => {
                         assert!(self.permit.renew(self.round, Phase::Serving, renewal))
                     }
+                    DuringRead::NoRenewal => {}
                     DuringRead::Close => self.permit.close(self.round),
                     DuringRead::Replace => {
                         assert!(self.permit.renew(self.round + 1, Phase::Serving, renewal))
@@ -1661,11 +1663,16 @@ mod onboard_proof_tests {
     #[test]
     fn onboard_drive_proof_uses_renewed_deadline_only_for_the_same_serving_round() {
         let claim = DeviceClaim { node: 1, round: 10 };
-        for action in [DuringRead::Renew, DuringRead::Close, DuringRead::Replace] {
+        for action in [
+            DuringRead::Renew,
+            DuringRead::NoRenewal,
+            DuringRead::Close,
+            DuringRead::Replace,
+        ] {
             let drive = SimLibrary::new(1, 1, 1).drive_as(0, 1);
             reservation::reserve_for_reload(&drive, claim.reservation()).unwrap();
             let permit = Arc::new(Permission::default());
-            let original_deadline = Instant::now() + Duration::from_secs(1);
+            let original_deadline = Instant::now() + Duration::from_millis(700);
             assert!(permit.renew(claim.round, Phase::Serving, original_deadline));
             let guard = GuardedTransport::new(
                 Box::new(DelayedStatus {
@@ -1681,10 +1688,12 @@ mod onboard_proof_tests {
             assert!(
                 original_deadline.saturating_duration_since(Instant::now()) < ONBOARD_CHECK_WINDOW
             );
-            if matches!(action, DuringRead::Renew) {
-                assert!(proof.unwrap());
-            } else {
-                assert!(matches!(proof, Err(TapeError::OwnershipLost { .. })));
+            match action {
+                DuringRead::Renew => assert!(proof.unwrap()),
+                DuringRead::NoRenewal => assert!(!proof.unwrap()),
+                DuringRead::Close | DuringRead::Replace => {
+                    assert!(matches!(proof, Err(TapeError::OwnershipLost { .. })));
+                }
             }
         }
     }
