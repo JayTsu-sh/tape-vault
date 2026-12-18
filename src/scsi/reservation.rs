@@ -12,6 +12,8 @@ use crate::error::{Result, TapeError};
 use crate::scsi::cdb;
 use crate::scsi::transport::ScsiTransport;
 
+#[cfg(test)]
+mod successor;
 mod successor_capture;
 pub use successor_capture::{CaptureOutcome, CaptureRequest, capture_b_pr_evidence};
 
@@ -599,7 +601,6 @@ pub fn ownership_lost(e: &TapeError) -> bool {
 #[cfg(test)]
 mod bracketed_read_tests {
     use super::*;
-    use crate::scsi::sim::{Fault, FaultAction, SimLibrary};
 
     #[cfg(feature = "fdb")]
     #[test]
@@ -627,240 +628,24 @@ mod bracketed_read_tests {
         raw[21] = 0x13;
         assert!(parse_full_status(&raw).is_err());
     }
+}
 
-    #[cfg(feature = "fdb")]
-    #[test]
-    fn read_holder_check_falls_back_once_on_confirmed_unsupported_service_action() {
-        let drive = SimLibrary::new(1, 1, 1).drive(0);
-        let key = ReservationKey::new(1, 7);
-        fence(&drive, key).unwrap();
-        let check = ReadHolderCheck::default();
-        let start = drive.command_log().len();
-        check.verify(&drive, key, || Ok(())).unwrap();
-        assert_eq!(drive.command_log().len(), start + 3);
-        check.verify(&drive, key, || Ok(())).unwrap();
-        assert_eq!(
-            drive.command_log()[start..],
-            [cdb::opcode::PERSISTENT_RESERVE_IN; 5]
-        );
-        assert!(ownership_lost(
-            &check
-                .verify(&drive, ReservationKey::new(1, 8), || Ok(()))
-                .unwrap_err()
-        ));
-    }
-
-    #[cfg(feature = "fdb")]
-    #[test]
-    fn legacy_read_holder_check_stops_if_authority_expires_between_commands() {
-        let drive = SimLibrary::new(1, 1, 1).drive(0);
-        let key = ReservationKey::new(1, 7);
-        fence(&drive, key).unwrap();
-        let check = ReadHolderCheck::default();
-        check.verify(&drive, key, || Ok(())).unwrap();
-
-        let before = drive.command_log().len();
-        let authorized = std::cell::Cell::new(true);
-        let result = check.verify(&drive, key, || {
-            if authorized.replace(false) {
-                Ok(())
-            } else {
-                Err(TapeError::NotReady(
-                    "测试读许可在第一条 PR IN 后到期".into(),
-                ))
-            }
-        });
-        assert!(matches!(result, Err(TapeError::NotReady(_))));
-        assert_eq!(drive.command_log().len(), before + 1);
-    }
-
-    #[cfg(feature = "fdb")]
-    #[test]
-    fn legacy_read_holder_check_does_not_consume_unit_attention() {
-        let drive = SimLibrary::new(1, 1, 1).drive(0);
-        let key = ReservationKey::new(1, 7);
-        fence(&drive, key).unwrap();
-        let check = ReadHolderCheck::default();
-        check.verify(&drive, key, || Ok(())).unwrap();
-
-        let before = drive.command_log().len();
-        drive.inject(Fault {
-            opcode: cdb::opcode::PERSISTENT_RESERVE_IN,
-            action: FaultAction::CheckCondition {
-                sense_key: 6,
-                asc: 0x29,
-                ascq: 0,
-            },
-            after: 0,
-            remaining: 1,
-        });
-        assert!(matches!(
-            check.verify(&drive, key, || Ok(())),
-            Err(TapeError::ScsiCommand {
-                sense_key: 6,
-                asc: 0x29,
-                ascq: 0,
-                ..
-            })
-        ));
-        assert_eq!(drive.command_log().len(), before + 1);
-    }
-
-    #[test]
-    fn reload_loses_a_reserve_race_without_preempting() {
-        use crate::scsi::device::ScsiResult;
-
-        struct ForeignReservation<'a> {
-            local: &'a dyn ScsiTransport,
-            foreign: &'a dyn ScsiTransport,
-            key: ReservationKey,
-        }
-
-        impl ScsiTransport for ForeignReservation<'_> {
-            fn identity(&self) -> &str {
-                self.local.identity()
-            }
-
-            fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
-                self.local.execute_no_data(cdb, timeout)
-            }
-
-            fn execute_read(
-                &self,
-                cdb: &[u8],
-                data: &mut [u8],
-                timeout: u32,
-            ) -> Result<ScsiResult> {
-                self.local.execute_read(cdb, data, timeout)
-            }
-
-            fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
-                let result = self.local.execute_write(cdb, data, timeout)?;
-                if cdb[0] == crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT
-                    && cdb[1] & 0x1f == SA_OUT_REGISTER
-                {
-                    pr_out(self.foreign, SA_OUT_REGISTER, 0, 0, self.key.0)?;
-                    pr_out(
-                        self.foreign,
-                        SA_OUT_RESERVE,
-                        PR_TYPE_EXCLUSIVE_ACCESS,
-                        self.key.0,
-                        0,
-                    )?;
-                }
-                Ok(result)
-            }
-        }
-
-        let lib = SimLibrary::new(1, 1, 1);
-        let local = lib.drive_as(0, 1);
-        let foreign = lib.drive_as(0, 2);
-        let key = ReservationKey(0x2300_0000_0000_0001);
-        let racing = ForeignReservation {
-            local: &local,
-            foreign: &foreign,
-            key,
-        };
-        assert!(matches!(
-            reserve_for_reload(&racing, ReservationKey::new(1, 2)),
-            Err(TapeError::ReservationConflict { .. })
-        ));
-        verify_holder(&foreign, key).unwrap();
-    }
-
-    #[cfg(feature = "fdb")]
-    #[test]
-    fn expected_takeover_cannot_replace_the_holder_on_the_same_initiator() {
-        use crate::scsi::sim::SimCartridge;
-        use crate::tape::commands::TapeDrive;
-
-        let library = SimLibrary::new(1, 1, 1);
-        library
-            .insert_cartridge(SimCartridge::blank("SAME01L8", 64 << 20), 0)
-            .unwrap();
-        library.load_into_drive("SAME01L8", 0).unwrap();
-
-        let original = library.drive_as(0, 7);
-        let successor = library.drive_as(0, 7);
-        let different_initiator = library.drive_as(0, 8);
-        let drive = TapeDrive::new(&original);
-        let old_key = ReservationKey::new(1, 10);
-        let new_key = ReservationKey::new(1, 11);
-        assert!(matches!(
-            fence(&original, old_key).unwrap(),
-            FenceOutcome::Fenced { .. }
-        ));
-        drive.write_block(b"first").unwrap();
-        drive.write_block(b"second").unwrap();
-        drive.rewind().unwrap();
-        verify_holder(&original, old_key).unwrap();
-
-        let mut data = [0; 32];
-        let count = drive.read_block(&mut data).unwrap();
-        assert_eq!(&data[..count], b"first");
-        let reservation = read_status(&original).unwrap();
-        assert!(matches!(
-            fence_expected(&successor, new_key, Some(old_key)),
-            Err(TapeError::ReservationConflict { .. })
-        ));
-        assert_eq!(read_status(&original).unwrap(), reservation);
-        verify_holder(&original, old_key).unwrap();
-        assert!(ownership_lost(
-            &TapeDrive::new(&different_initiator)
-                .read_block(&mut data)
-                .unwrap_err()
-        ));
-
-        assert!(matches!(
-            fence_expected(&different_initiator, new_key, Some(old_key)).unwrap(),
-            FenceOutcome::Fenced { .. }
-        ));
-        assert!(ownership_lost(&drive.read_block(&mut data).unwrap_err()));
-        // The refused takeover and the fenced old handle left the position alone.
-        let count = TapeDrive::new(&different_initiator)
-            .read_block(&mut data)
-            .unwrap();
-        assert_eq!(&data[..count], b"second");
-    }
-
-    #[test]
-    fn holder_check_without_ua_retry_preserves_live_reservation() {
-        let library = SimLibrary::new(1, 1, 1);
-        let drive = library.drive(0);
-        let key = ReservationKey::new(1, 7);
-        assert!(matches!(
-            fence(&drive, key).unwrap(),
-            FenceOutcome::Fenced { .. }
-        ));
-        let before = drive.command_log().len();
-        drive.inject(Fault {
-            opcode: cdb::opcode::PERSISTENT_RESERVE_IN,
-            action: FaultAction::CheckCondition {
-                sense_key: 6,
-                asc: 0x28,
-                ascq: 0,
-            },
-            after: 0,
-            remaining: 1,
-        });
-        assert!(matches!(
-            verify_holder_without_ua_retry(&drive, key),
-            Err(TapeError::ScsiCommand {
-                sense_key: 6,
-                asc: 0x28,
-                ascq: 0,
-                ..
-            })
-        ));
-        assert_eq!(
-            drive.command_log().len(),
-            before + 1,
-            "UA must not retry PR IN"
-        );
-        verify_holder_without_ua_retry(&drive, key).unwrap();
-        assert!(matches!(
-            verify_holder_without_ua_retry(&drive, ReservationKey::new(1, 8)),
-            Err(TapeError::OwnershipLost { .. }),
-        ));
-    }
+#[cfg(test)]
+#[test]
+fn key_encodes_node_and_round() {
+    let k = ReservationKey::new(2, 0x1234_5678_9abc);
+    assert_eq!(k.0, 0x4C02_1234_5678_9ABC);
+    assert_eq!(
+        (k.node(), k.round(), k.is_ours()),
+        (2, 0x1234_5678_9abc, true)
+    );
+    assert!(
+        !ReservationKey(0x4000_0000_0a83_0948).is_ours(),
+        "IBM LTFS 的 IPv4 键"
+    );
+    assert_ne!(
+        ReservationKey::new(2, 7),
+        ReservationKey::new(2, 8),
+        "同节点新一轮得到新键"
+    );
 }

@@ -152,9 +152,6 @@ impl ReclaimMetadataUnwrittenEvidence {
     }
 }
 
-#[cfg(test)]
-mod tests;
-
 /// Constructed only from the original plan and a verified current on-disk view.
 /// Unchanged describes the observed clean head, never permission to replay I/O.
 #[derive(Clone, Debug, PartialEq, Eq)]

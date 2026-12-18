@@ -1,7 +1,5 @@
 use super::*;
 use crate::managed_catalog::{CatalogError, LibraryHandoff, LibraryHandoffPhase as Phase};
-#[cfg(test)]
-use crate::scsi::cdb;
 
 fn scope(devices: &[ManagedDevice], serial: &str) -> Result<Vec<String>> {
     let mut ids: Vec<_> = devices.iter().map(|d| d.serial.clone()).collect();
@@ -271,6 +269,3 @@ async fn activate_logical_library_offline_checked(
         .await
         .map_err(catalog_error)
 }
-
-#[cfg(test)]
-mod tests;

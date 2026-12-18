@@ -1,4 +1,4 @@
-//! 实机（Holo-VTL 专属库 TAPERS）上的 D02 恢复场景，镜像 `tests/sim_recovery.rs`。
+//! 实机（Holo-VTL 专属库 TAPERS）上的 D02 恢复场景。
 //!
 //! **破坏性**：每个用例都会对驱动器内的磁带执行 mkltfs。做成 example 而不是 `#[test]`：libtest 依赖 GLIBC_2.39 的 `pidfd_spawnp`，
 //! 无法在 Rocky 9.4（glibc 2.34）上运行。只有在
