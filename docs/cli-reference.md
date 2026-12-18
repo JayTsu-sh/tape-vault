@@ -283,7 +283,7 @@ ctl tape move TAPE001L8 -l LIBRARY_SERIAL -L ieslot \
 
 #### 共享 I/E 客户端
 
-这些命令需要另行部署兼容的认证网关。本批客户端不会启动网关或更改已有带库配置。普通 TCP 节点无法提供共享接口。
+这些命令需要另行部署兼容的认证网关。配套服务端的[对接契约](reference/shared-ie-gateway.md)和[设计说明](shared-ie-media-move.md)列出了启用条件与未验收能力。普通 TCP 节点无法提供共享接口。
 
 - 通过单个本机入口使用 `ltfsctl -e unix:/run/tape-rs/ie.sock -l SERIAL library shared-ie` 查询布局和预约。客户端核对服务端 UID 并发现管理域。外部网关须指定 `--management-domain UUID`。
 - `tape move`、`tape intake` 和 `library shared-ie` 可从 `TAPE_RS_ENDPOINT` 与 `TAPE_RS_MANAGEMENT_DOMAIN` 读取配置，显式参数优先。执行原生 TCP 搬带前清除网关环境变量。认证批次的 `-p` 使用 UUID，原生已分池介质仍须显式选择所属池。
