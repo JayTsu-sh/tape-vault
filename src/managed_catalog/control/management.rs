@@ -918,23 +918,23 @@ mod tests {
             json!({"kind":"media-move","pool":null,
             "volume":null,"revision":null,"barcode":"TEST01L8","destination":"ieslot"}),
         );
-        // ADR 0004 permits direct physical ownership until logical activation.
-        // A logical scope must still be rejected, even for the same operation.
+        // ADR 0004 permits direct physical-library business before cutover.
+        // A logical scope is invalid and must not consume the operation ID.
         let mut scoped = intent.value().clone();
         scoped["change"]["logical_library"] = json!(Uuid::new_v4());
         let scoped = ManagementRequest::parse(scoped).unwrap();
-        assert!(
-            catalog
-                .admit_management(&serial, route, owner, &scoped)
-                .await
-                .is_err()
-        );
+        let error = catalog
+            .admit_management(&serial, route, owner, &scoped)
+            .await
+            .unwrap_err();
+        assert!(matches!(error.domain(), CatalogError::Invalid(_)));
 
         let previous = catalog
             .admit_management(&serial, route, owner, &intent)
             .await
             .unwrap();
         assert_eq!(previous["status"], "queued");
+        assert_eq!(previous["request"], *intent.value());
         assert_eq!(previous["operation"], json!(operation));
         assert_eq!(
             catalog
