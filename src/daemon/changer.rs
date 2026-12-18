@@ -1663,18 +1663,17 @@ mod onboard_tests {
         let _network = unsafe { foundationdb::boot() };
         let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
         let namespace = Uuid::new_v4();
-        let operation = Uuid::new_v4();
         let serial = format!("PR-CHECK-{namespace}");
         let drive = format!("DRV-{namespace}");
         let drives = vec![drive.clone()];
         let LibraryOnboardOutcome::Admitted { route, .. } = catalog
             .admit_library_onboard(LibraryOnboardInput {
-                operation,
                 namespace,
                 changer_serial: serial.clone(),
                 drive_serials: drives.clone(),
                 name: None,
                 changer_target_port: None,
+                auto_resume: Some(true),
                 requested_changer_target_port: None,
             })
             .await
@@ -1784,7 +1783,7 @@ mod onboard_tests {
             }
             assert_ne!(
                 catalog
-                    .get_library_onboard(operation)
+                    .get_library_onboard_by_serial(&serial)
                     .await
                     .unwrap()
                     .unwrap()
@@ -1793,7 +1792,7 @@ mod onboard_tests {
             );
         }
         let blocked = catalog
-            .get_library_onboard(operation)
+            .get_library_onboard_by_serial(&serial)
             .await
             .unwrap()
             .unwrap();
@@ -1824,7 +1823,7 @@ mod onboard_tests {
         worker.tick(&mut active, &permit).await.unwrap();
         assert_eq!(
             catalog
-                .get_library_onboard(operation)
+                .get_library_onboard_by_serial(&serial)
                 .await
                 .unwrap()
                 .unwrap()

@@ -271,16 +271,16 @@ pub fn onboard_receipt(
     }
     let phase = match value["phase"].as_str() {
         Some("onboarding") => "onboarding (纳管中，等待带库初始化与首次库存同步)".to_owned(),
-        Some("blocked") => "blocked (已阻塞，修复原因后可使用原请求文件重试)".to_owned(),
+        Some("blocked") => "blocked (已阻塞，修复原因后可按原机械手序列号重新提交)".to_owned(),
         Some("online") => "online (已上线)".to_owned(),
         _ => text(&value["phase"]),
     };
     let mut rows = vec![
-        ["Operation".into(), text(&value["operation"])],
         ["Changer serial".into(), text(&value["changer_serial"])],
         ["Name".into(), text(&value["name"])],
         ["Namespace".into(), text(&value["namespace"])],
         ["Phase".into(), phase],
+        ["Auto resume".into(), text(&value["auto_resume"])],
         ["FC target port".into(), text(&value["changer_target_port"])],
         ["Drives".into(), join_strings(&value["drive_serials"])],
     ];

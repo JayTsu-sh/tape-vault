@@ -1,4 +1,4 @@
-//! 物理带库在线纳管 API（`PUT/GET /admin/libraries/onboard/{operation}`）、
+//! 物理带库在线纳管 API（`PUT/GET /admin/libraries/{changer_serial}/onboarding`）、
 //! 跨节点 Raft 范围复制与动态运行时挂载器。
 
 use std::any::Any;
@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::client::fdb::LibraryOnboardOptions;
 use crate::daemon::changer;
 use crate::daemon::discovery::{
     ChangerPathBinding, DeviceProviderFactory, DynamicDeviceSpec,
@@ -44,32 +45,15 @@ use crate::daemon::state::Command;
 use crate::managed_catalog::{
     ActiveLibraryRoute, CatalogError, LibraryOnboardInput, LibraryOnboardOutcome,
     LibraryOnboardPhase, LibraryOnboardRecord, ManagedCatalog, ManagedPhysicalLibrary,
-    OnboardLookupState,
 };
 
 /// 物理带库在线纳管提交与查询路径。
-pub const ONBOARD_PATH: &str = "/admin/libraries/onboard/{operation}";
+pub const ONBOARD_PATH: &str = "/admin/libraries/{changer_serial}/onboarding";
 /// 节点内部 Raft 范围复制转发路径（仅用于将 `RegisterLibrary` 提案转发至当前 Raft Leader）。
 pub const INTERNAL_REPLICATE_PATH: &str = "/internal/libraries/replicate";
 
 const MAX_ONBOARD_BODY_BYTES: usize = 16 * 1024;
 const DEFAULT_REPLICATE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// `PUT /admin/libraries/onboard/{operation}` 请求体。
-///
-/// 采用整库全量纳管语义：驱动器列表由服务端在只读前置发现中通过机械手 DVCID
-/// 自动读取并校验，不允许用户手工裁剪驱动器子集。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OnboardLibraryRequest {
-    pub version: u8,
-    pub changer_serial: String,
-    pub namespace: Uuid,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub changer_target_port: Option<String>,
-}
 
 /// 内部 Raft 范围复制请求体。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,7 +114,7 @@ struct OnboardState {
     config: OnboardConfig,
 }
 
-/// 挂载物理带库在线纳管 HTTP 路由（`PUT/GET /admin/libraries/onboard/{operation}`
+/// 挂载物理带库在线纳管 HTTP 路由（`PUT/GET /admin/libraries/{changer_serial}/onboarding`
 /// 与内部 Raft 复制转发端点 `POST /internal/libraries/replicate`）。
 pub fn onboard_router(config: OnboardConfig) -> Router {
     let state = Arc::new(OnboardState { config });
@@ -849,22 +833,10 @@ pub fn validate_preflight(
 }
 
 fn validate_basic_request(
-    operation: Uuid,
-    req: &OnboardLibraryRequest,
+    changer_serial: &str,
+    req: &LibraryOnboardOptions,
 ) -> std::result::Result<Option<String>, String> {
-    if req.version != 1 {
-        return Err(format!(
-            "不支持的纳管请求版本 {}（仅支持 version=1）",
-            req.version
-        ));
-    }
-    if operation.is_nil() {
-        return Err("纳管 operation UUID 不能为 nil".into());
-    }
-    if req.namespace.is_nil() {
-        return Err("纳管 namespace UUID 不能为 nil".into());
-    }
-    crate::managed_catalog::validate_onboard_serial(&req.changer_serial)
+    crate::managed_catalog::validate_onboard_serial(changer_serial)
         .map_err(|error| error.to_string())?;
     if let Some(name) = req.name.as_deref() {
         let trimmed = name.trim();
@@ -908,68 +880,47 @@ fn catalog_error_response(error: CatalogError) -> Response {
     }
 }
 
-fn parse_operation(raw: &str) -> std::result::Result<Uuid, Response> {
-    let op = Uuid::parse_str(raw).map_err(|_| {
-        reply(
-            StatusCode::BAD_REQUEST,
-            json!({"error": "invalid_operation", "detail": "operation 必须是有效的 UUID"}),
-        )
-    })?;
-    if op.is_nil() {
-        return Err(reply(
-            StatusCode::BAD_REQUEST,
-            json!({"error": "invalid_operation", "detail": "纳管 operation UUID 不能为 nil"}),
-        ));
-    }
-    Ok(op)
-}
-
 async fn handle_onboard_status(
     State(state): State<Arc<OnboardState>>,
-    Path(operation): Path<String>,
+    Path(serial): Path<String>,
 ) -> Response {
-    let op = match parse_operation(&operation) {
-        Ok(op) => op,
-        Err(resp) => return resp,
-    };
-    match state.config.catalog.get_library_onboard(op).await {
+    match state
+        .config
+        .catalog
+        .get_library_onboard_by_serial(&serial)
+        .await
+    {
         Ok(Some(record)) => reply(StatusCode::OK, json!(record)),
         Ok(None) => reply(
             StatusCode::NOT_FOUND,
-            json!({"error": "onboard_not_found", "detail": "纳管操作记录不存在"}),
+            json!({"error": "onboard_not_found", "detail": "该机械手序列号的纳管记录不存在"}),
         ),
         Err(err) => catalog_error_response(err),
     }
 }
 
-fn request_matches_existing(
-    req: &OnboardLibraryRequest,
-    normalized_port: Option<&str>,
-    existing: &LibraryOnboardRecord,
-) -> bool {
-    existing.changer_serial == req.changer_serial
-        && existing.namespace == req.namespace
-        && existing.name == req.name
-        && existing.requested_changer_target_port.as_deref() == normalized_port
-}
-
-async fn handle_existing_operation(
+async fn existing_onboard_response(
     config: &OnboardConfig,
-    op: Uuid,
-    req: &OnboardLibraryRequest,
+    serial: &str,
+    options: &LibraryOnboardOptions,
     normalized_port: Option<&str>,
-    existing: LibraryOnboardRecord,
-) -> Response {
-    if !request_matches_existing(req, normalized_port, &existing) {
-        return reply(
+) -> Option<Response> {
+    let existing = match config.catalog.get_library_onboard_by_serial(serial).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return None,
+        Err(error) => return Some(catalog_error_response(error)),
+    };
+    if !existing.matches_options(
+        options.name.as_deref(),
+        normalized_port,
+        options.auto_resume,
+    ) {
+        return Some(reply(
             StatusCode::CONFLICT,
-            json!({
-                "error": "onboard_conflict",
-                "detail": "相同 operation UUID 的纳管参数与原请求不一致"
-            }),
-        );
+            json!({"error": "onboard_conflict", "detail": "该机械手序列号的纳管参数与原请求不一致"}),
+        ));
     }
-    match existing.phase {
+    Some(match existing.phase {
         LibraryOnboardPhase::Online => onboard_receipt(&existing),
         LibraryOnboardPhase::Onboarding => {
             let library = LibraryConfig {
@@ -983,75 +934,36 @@ async fn handle_existing_operation(
             let resumed = config
                 .catalog
                 .admit_library_onboard(LibraryOnboardInput {
-                    operation: op,
-                    changer_serial: existing.changer_serial.clone(),
+                    changer_serial: existing.changer_serial,
                     namespace: existing.namespace,
-                    name: existing.name.clone(),
-                    changer_target_port: existing.changer_target_port.clone(),
-                    requested_changer_target_port: existing.requested_changer_target_port.clone(),
-                    drive_serials: existing.drive_serials.clone(),
+                    name: options.name.clone(),
+                    changer_target_port: existing.changer_target_port,
+                    requested_changer_target_port: normalized_port.map(str::to_owned),
+                    auto_resume: options.auto_resume,
+                    drive_serials: existing.drive_serials,
                 })
                 .await;
             finish_admission(config, resumed).await
         }
-    }
-}
-
-async fn existing_onboard_response(
-    config: &OnboardConfig,
-    op: Uuid,
-    req: &OnboardLibraryRequest,
-    normalized_port: Option<&str>,
-) -> Option<Response> {
-    let response = match config
-        .catalog
-        .lookup_onboard_state(op, &req.changer_serial)
-        .await
-    {
-        Ok(OnboardLookupState::ExistingOperation(existing)) => {
-            handle_existing_operation(config, op, req, normalized_port, existing).await
-        }
-        Ok(OnboardLookupState::SerialOnboardingByOther(other)) => reply(
-            StatusCode::CONFLICT,
-            json!({
-                "error": "library_already_onboarding",
-                "detail": format!(
-                    "物理带库 {} 正由操作 {} 纳管中（阶段：{}）",
-                    req.changer_serial,
-                    other.operation,
-                    other.phase.as_str()
-                )
-            }),
-        ),
-        Ok(OnboardLookupState::SerialAlreadyManaged(_)) => reply(
-            StatusCode::CONFLICT,
-            json!({
-                "error": "library_already_managed",
-                "detail": format!("物理带库 {} 已受管，禁止重复纳管", req.changer_serial)
-            }),
-        ),
-        Ok(OnboardLookupState::Available) => return None,
-        Err(err) => catalog_error_response(err),
-    };
-    Some(response)
+    })
 }
 
 async fn handle_onboard_submit(
     State(state): State<Arc<OnboardState>>,
-    Path(operation): Path<String>,
+    Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let op = match parse_operation(&operation) {
-        Ok(op) => op,
-        Err(resp) => return resp,
-    };
     let Ok(bytes) = axum::body::to_bytes(request.into_body(), MAX_ONBOARD_BODY_BYTES).await else {
         return reply(
             StatusCode::BAD_REQUEST,
             json!({"error": "invalid_request", "detail": "纳管请求体过长或读取失败"}),
         );
     };
-    let req: OnboardLibraryRequest = match serde_json::from_slice(&bytes) {
+    let req: LibraryOnboardOptions = match if bytes.is_empty() {
+        Ok(LibraryOnboardOptions::default())
+    } else {
+        serde_json::from_slice(&bytes)
+    } {
         Ok(req) => req,
         Err(err) => {
             return reply(
@@ -1060,11 +972,11 @@ async fn handle_onboard_submit(
             );
         }
     };
-    if let Err(error) = crate::managed_catalog::validate_onboard_serial(&req.changer_serial) {
+    if let Err(error) = crate::managed_catalog::validate_onboard_serial(&serial) {
         let reason = BlockingReason {
             code: "invalid_device_scope".into(),
             message: error.to_string(),
-            device_serial: Some(req.changer_serial.clone()),
+            device_serial: Some(serial.clone()),
         };
         return reply(
             StatusCode::BAD_REQUEST,
@@ -1074,7 +986,7 @@ async fn handle_onboard_submit(
             }),
         );
     }
-    let normalized_port = match validate_basic_request(op, &req) {
+    let normalized_port = match validate_basic_request(&serial, &req) {
         Ok(port) => port,
         Err(detail) => {
             return reply(
@@ -1084,10 +996,9 @@ async fn handle_onboard_submit(
         }
     };
 
-    // 1. 在单次 FDB 事务快照中同时核对 operation 与 changer_serial，
-    //    始终优先匹配同一 operation（避免并发相同 PUT 误判为 409）。
+    // Read the current record before initiating any physical discovery.
     if let Some(response) =
-        existing_onboard_response(&state.config, op, &req, normalized_port.as_deref()).await
+        existing_onboard_response(&state.config, &serial, &req, normalized_port.as_deref()).await
     {
         return response;
     }
@@ -1102,40 +1013,39 @@ async fn handle_onboard_submit(
             );
         }
     };
-    let preflight =
-        match validate_preflight(&discovery, &req.changer_serial, normalized_port.as_deref()) {
-            Ok(valid) => valid,
-            Err(failure) => {
-                // 发现期间可能有并发操作登记了同一带库。
-                if let Some(response) =
-                    existing_onboard_response(&state.config, op, &req, normalized_port.as_deref())
-                        .await
-                {
-                    return response;
-                }
-                return reply(
-                    failure.status,
-                    json!({
-                        "error": failure.error,
-                        "detail": failure.detail,
-                        "blocking_reasons": failure.blocking_reasons,
-                        "node_errors": discovery.node_errors,
-                    }),
-                );
+    let preflight = match validate_preflight(&discovery, &serial, normalized_port.as_deref()) {
+        Ok(valid) => valid,
+        Err(failure) => {
+            // 发现期间可能有并发操作登记了同一带库。
+            if let Some(response) =
+                existing_onboard_response(&state.config, &serial, &req, normalized_port.as_deref())
+                    .await
+            {
+                return response;
             }
-        };
+            return reply(
+                failure.status,
+                json!({
+                    "error": failure.error,
+                    "detail": failure.detail,
+                    "blocking_reasons": failure.blocking_reasons,
+                    "node_errors": discovery.node_errors,
+                }),
+            );
+        }
+    };
 
     // 3. FDB 原子意图落盘 + 初始化驱动器级 HA 路由与原生逻辑带库支持。
     let outcome = state
         .config
         .catalog
         .admit_library_onboard(LibraryOnboardInput {
-            operation: op,
             changer_serial: preflight.changer_serial,
-            namespace: req.namespace,
+            namespace: Uuid::new_v4(),
             name: req.name,
             changer_target_port: preflight.changer_target_port,
             requested_changer_target_port: normalized_port,
+            auto_resume: req.auto_resume,
             drive_serials: preflight.drive_serials,
         })
         .await;
@@ -1178,16 +1088,15 @@ async fn replicate_onboard_record(
     library: &LibraryConfig,
     record: LibraryOnboardRecord,
 ) -> Response {
-    let op = record.operation;
     if let Err(reason) = replicate_library_scope(config, library).await {
         let structured = format!("raft_replicate_failed: {reason}");
         warn!(
-            "物理带库 {} 纳管操作 {} Raft 范围复制失败：{structured}",
-            library.changer_serial, op
+            "物理带库 {} 纳管 Raft 范围复制失败：{structured}",
+            library.changer_serial
         );
         return match config
             .catalog
-            .mark_library_onboard_blocked_if_onboarding(op, &structured)
+            .mark_library_onboard_blocked_if_onboarding(&record, &structured)
             .await
         {
             Ok(record) => onboard_receipt(&record),
@@ -3104,97 +3013,29 @@ mod tests {
     }
 
     #[test]
-    fn basic_request_validation_rejects_nil_uuids_and_bad_serials() {
-        let good_op = Uuid::new_v4();
-        let good_ns = Uuid::new_v4();
-        let req = OnboardLibraryRequest {
-            version: 1,
-            changer_serial: "CH-01".into(),
-            namespace: good_ns,
+    fn basic_request_validation_normalizes_ports_and_rejects_invalid_serials() {
+        let mut options = LibraryOnboardOptions {
             name: Some("lab".into()),
             changer_target_port: Some("500507630F001111".into()),
+            auto_resume: Some(false),
         };
         assert_eq!(
-            validate_basic_request(good_op, &req).unwrap().as_deref(),
+            validate_basic_request("CH-01", &options)
+                .unwrap()
+                .as_deref(),
             Some("0x500507630f001111")
         );
-        assert!(validate_basic_request(Uuid::nil(), &req).is_err());
-
-        let mut bad_version = req.clone();
-        bad_version.version = 2;
-        assert!(validate_basic_request(good_op, &bad_version).is_err());
-
-        let mut nil_ns = req.clone();
-        nil_ns.namespace = Uuid::nil();
-        assert!(validate_basic_request(good_op, &nil_ns).is_err());
-
-        let mut bad_serial = req.clone();
-        bad_serial.changer_serial = "bad/serial".into();
-        assert!(validate_basic_request(good_op, &bad_serial).is_err());
-
-        let mut bad_port = req;
-        bad_port.changer_target_port = Some("not-a-wwpn".into());
-        assert!(validate_basic_request(good_op, &bad_port).is_err());
-    }
-
-    #[test]
-    fn request_matches_existing_enforces_strict_changer_target_port_replay() {
-        let op = Uuid::new_v4();
-        let ns = Uuid::new_v4();
-        let base_req = OnboardLibraryRequest {
-            version: 1,
-            changer_serial: "CH-01".into(),
-            namespace: ns,
-            name: Some("lab".into()),
-            changer_target_port: Some("0x500507630f001111".into()),
-        };
-        let with_requested_port = LibraryOnboardRecord {
-            operation: op,
-            changer_serial: "CH-01".into(),
-            namespace: ns,
-            name: Some("lab".into()),
-            changer_target_port: Some("0x500507630f001111".into()),
-            requested_changer_target_port: Some("0x500507630f001111".into()),
-            drive_serials: vec!["DRV-01".into()],
-            phase: LibraryOnboardPhase::Online,
-            reason: None,
-            updated_at_millis: 1,
-        };
-        // Exact replay matches
-        assert!(request_matches_existing(
-            &base_req,
-            Some("0x500507630f001111"),
-            &with_requested_port
-        ));
-        // Omitting originally specified changer_target_port is rejected
-        let mut omitted_port_req = base_req.clone();
-        omitted_port_req.changer_target_port = None;
-        assert!(!request_matches_existing(
-            &omitted_port_req,
-            None,
-            &with_requested_port
-        ));
-
-        // When original request omitted changer_target_port (auto-selected single FC port),
-        // replay omitting it matches, while replay adding a port is rejected.
-        let mut auto_selected = with_requested_port;
-        auto_selected.requested_changer_target_port = None;
-        assert!(request_matches_existing(
-            &omitted_port_req,
-            None,
-            &auto_selected
-        ));
-        assert!(!request_matches_existing(
-            &base_req,
-            Some("0x500507630f001111"),
-            &auto_selected
-        ));
+        assert!(validate_basic_request("bad/serial", &options).is_err());
+        options.changer_target_port = Some("not-a-wwpn".into());
+        assert!(validate_basic_request("CH-01", &options).is_err());
+        assert!(
+            serde_json::from_str::<LibraryOnboardOptions>(r#"{"namespace":"caller-id"}"#).is_err()
+        );
     }
 
     #[test]
     fn onboard_receipt_returns_200_only_for_online_and_202_for_onboarding_and_blocked() {
         let mut rec = LibraryOnboardRecord {
-            operation: Uuid::new_v4(),
             changer_serial: "CH-01".into(),
             namespace: Uuid::new_v4(),
             name: None,
@@ -3202,6 +3043,7 @@ mod tests {
             requested_changer_target_port: None,
             drive_serials: vec!["DRV-01".into()],
             phase: LibraryOnboardPhase::Onboarding,
+            auto_resume: false,
             reason: None,
             updated_at_millis: 1,
         };
@@ -3296,7 +3138,6 @@ mod tests {
             changer_target_port: None,
             drive_serials: vec!["DRV-DELAY-1".into()],
             namespace: Uuid::new_v4(),
-            operation: Uuid::new_v4(),
             created_at_millis: 1,
         };
         let route = ActiveLibraryRoute {
@@ -3480,7 +3321,6 @@ mod tests {
             changer_target_port: None,
             drive_serials: vec!["DRIVE".into()],
             namespace: Uuid::new_v4(),
-            operation: Uuid::new_v4(),
             created_at_millis: 1,
         };
         let first = template.to_library_config();
@@ -3672,7 +3512,6 @@ mod tests {
             changer_target_port: None,
             drive_serials: vec!["DRV-FAIL-1".into()],
             namespace: Uuid::new_v4(),
-            operation: Uuid::new_v4(),
             created_at_millis: 1,
         };
         let route = ActiveLibraryRoute {
@@ -3861,7 +3700,6 @@ mod tests {
             changer_target_port: None,
             drive_serials: vec!["DRV-RETRY-1".into()],
             namespace: Uuid::new_v4(),
-            operation: Uuid::new_v4(),
             created_at_millis: 1,
         };
         let route = ActiveLibraryRoute {

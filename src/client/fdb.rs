@@ -13,7 +13,7 @@ pub use ie_door::{IntakeCheckpoint, PreparedIntake, ReturnCheckpoint};
 mod inventory;
 mod library_handoff;
 mod library_onboard;
-pub use library_onboard::PreparedLibraryOnboard;
+pub use library_onboard::LibraryOnboardOptions;
 mod listing;
 mod logical_libraries;
 pub mod management;

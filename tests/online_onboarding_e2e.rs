@@ -464,13 +464,13 @@ fn attach_sim_library(
     }
 }
 
-async fn wait_onboard_blocked(addr: SocketAddr, op: Uuid) -> Value {
+async fn wait_onboard_blocked(addr: SocketAddr, serial: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let (st, body) = http_request(
             addr,
             "GET",
-            &format!("/admin/libraries/onboard/{op}"),
+            &format!("/admin/libraries/{serial}/onboarding"),
             &[],
             None,
         )
@@ -490,17 +490,17 @@ async fn wait_onboard_blocked(addr: SocketAddr, op: Uuid) -> Value {
     }
 }
 
-async fn wait_onboard_online(addr: SocketAddr, op: Uuid) -> Value {
-    wait_onboard_phase_online(addr, op, false).await
+async fn wait_onboard_online(addr: SocketAddr, serial: &str) -> Value {
+    wait_onboard_phase_online(addr, serial, false).await
 }
 
-async fn wait_onboard_phase_online(addr: SocketAddr, op: Uuid, allow_blocked: bool) -> Value {
+async fn wait_onboard_phase_online(addr: SocketAddr, serial: &str, allow_blocked: bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let (st, body) = http_request(
             addr,
             "GET",
-            &format!("/admin/libraries/onboard/{op}"),
+            &format!("/admin/libraries/{serial}/onboarding"),
             &[],
             None,
         )
@@ -579,58 +579,27 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
     expected_drives.sort();
     assert_eq!(cand["drive_serials"], json!(expected_drives));
 
-    // 3. Reject missing/invalid version -> 400 Bad Request, zero FDB writes.
-    let bad_ver_op = Uuid::new_v4();
-    let ns = Uuid::new_v4();
-    let (st, bad_ver_body) = http_request(
+    let (status, _) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{bad_ver_op}"),
+        &format!("/admin/libraries/{lib_serial}/onboarding"),
         &[],
-        Some(&json!({
-            "version": 2,
-            "changer_serial": lib_serial,
-            "namespace": ns,
-            "name": "primary"
-        })),
+        Some(&json!({"namespace": Uuid::new_v4()})),
     )
     .await;
-    assert_eq!(
-        st, 400,
-        "expected 400 on unsupported version: {bad_ver_body}"
-    );
-    let (st, missing_ver_body) = http_request(
-        addr,
-        "PUT",
-        &format!("/admin/libraries/onboard/{bad_ver_op}"),
-        &[],
-        Some(&json!({
-            "changer_serial": lib_serial,
-            "namespace": ns,
-            "name": "primary"
-        })),
-    )
-    .await;
-    assert_eq!(
-        st, 400,
-        "expected 400 on missing version: {missing_ver_body}"
-    );
+    assert_eq!(status, 400);
 
     // 3b. Preflight rejection when external PR is occupied -> 409 Conflict & ZERO FDB writes.
     let ext_drive = sim_lib.drive_as(0, 99);
     let ext_key = reservation::ReservationKey(0xDEAD_BEEF_0000_0099u64);
     reservation::fence(&ext_drive, ext_key).unwrap();
 
-    let blocked_op = Uuid::new_v4();
     let (st, reject_body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{blocked_op}"),
+        &format!("/admin/libraries/{lib_serial}/onboarding"),
         &[],
         Some(&json!({
-            "version": 1,
-            "changer_serial": lib_serial,
-            "namespace": ns,
             "name": "primary"
         })),
     )
@@ -639,7 +608,7 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
     assert_eq!(reject_body["error"], "pr_occupied");
     assert!(
         catalog
-            .get_library_onboard(blocked_op)
+            .get_library_onboard_by_serial(&lib_serial)
             .await
             .unwrap()
             .is_none(),
@@ -657,18 +626,14 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
     // Clear external PR.
     reservation::release_and_unregister(&ext_drive, ext_key).unwrap();
 
-    // 4. Submit PUT /admin/libraries/onboard/{op} to a follower node -> 202 Accepted.
-    let op = Uuid::new_v4();
+    // 4. Submit PUT {lib_serial}/onboarding to a follower node -> 202 Accepted.
     let req_body = json!({
-        "version": 1,
-        "changer_serial": lib_serial,
-        "namespace": ns,
         "name": "primary"
     });
     let (st, admit_body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{lib_serial}/onboarding"),
         &[],
         Some(&req_body),
     )
@@ -678,15 +643,16 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
     assert_eq!(admit_body["changer_serial"], lib_serial);
 
     // 5. Wait for changer actor to fence & observe initial complete inventory -> online.
-    let online_body = wait_onboard_online(addr, op).await;
+    let online_body = wait_onboard_online(addr, &lib_serial).await;
     assert_eq!(online_body["phase"], "online");
+    let ns = Uuid::parse_str(online_body["namespace"].as_str().unwrap()).unwrap();
     assert_eq!(online_body["drive_serials"], json!(expected_drives));
 
     // 6. Idempotent replay -> 200 OK; mismatched payload -> 409; new op for same serial -> 409.
     let (st, replay_body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{lib_serial}/onboarding"),
         &[],
         Some(&req_body),
     )
@@ -700,12 +666,9 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
     let (st, conflict_body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{lib_serial}/onboarding"),
         &[],
         Some(&json!({
-            "version": 1,
-            "changer_serial": lib_serial,
-            "namespace": ns,
             "name": "mutated-name"
         })),
     )
@@ -715,22 +678,17 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
         "mismatched replay must return 409: {conflict_body}"
     );
 
-    let dup_op = Uuid::new_v4();
     let (st, dup_body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{dup_op}"),
+        &format!("/admin/libraries/{lib_serial}/onboarding"),
         &[],
-        Some(&json!({
-            "version": 1,
-            "changer_serial": lib_serial,
-            "namespace": Uuid::new_v4()
-        })),
+        Some(&json!({})),
     )
     .await;
     assert_eq!(
-        st, 409,
-        "duplicate serial under new op must return 409: {dup_body}"
+        st, 200,
+        "omitting original options must return the saved state: {dup_body}"
     );
 
     // 7. Discovery now excludes the onboarded library on all nodes.
@@ -892,23 +850,20 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
     let addr = cluster.follower_addr();
 
     // Onboard Library A and wait for online.
-    let op_a = Uuid::new_v4();
-    let ns_a = Uuid::new_v4();
+
     let (st, body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op_a}"),
+        &format!("/admin/libraries/{lib_a_serial}/onboarding"),
         &[],
         Some(&json!({
-            "version": 1,
-            "changer_serial": lib_a_serial,
-            "namespace": ns_a,
             "name": "lib-a"
         })),
     )
     .await;
     assert_eq!(st, 202, "{body}");
-    wait_onboard_online(addr, op_a).await;
+    let ns_a = Uuid::parse_str(body["namespace"].as_str().unwrap()).unwrap();
+    wait_onboard_online(addr, &lib_a_serial).await;
 
     // Hot-plug Library B with 2 FC multipath target ports into the live cluster!
     let lib_b_serial = format!("LIBB-{suffix}");
@@ -939,34 +894,27 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
     assert_eq!(cand_b["changer_target_ports"], json!([port1, port2]));
 
     // Onboard Library B with automatic port selection.
-    let ns_b = Uuid::new_v4();
-    let op_b = Uuid::new_v4();
+
     let (st, admit_b) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op_b}"),
+        &format!("/admin/libraries/{lib_b_serial}/onboarding"),
         &[],
-        Some(&json!({
-            "version": 1,
-            "changer_serial": lib_b_serial,
-            "namespace": ns_b
-        })),
+        Some(&json!({})),
     )
     .await;
+    let ns_b = Uuid::parse_str(admit_b["namespace"].as_str().unwrap()).unwrap();
     assert_eq!(st, 202, "{admit_b}");
-    let online_b = wait_onboard_online(addr, op_b).await;
+    let online_b = wait_onboard_online(addr, &lib_b_serial).await;
     assert_eq!(online_b["changer_target_port"], port1);
 
     // Strict replay check: specifying a port after automatic selection returns 409 Conflict.
     let (st, explicit_port_replay) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op_b}"),
+        &format!("/admin/libraries/{lib_b_serial}/onboarding"),
         &[],
         Some(&json!({
-            "version": 1,
-            "changer_serial": lib_b_serial,
-            "namespace": ns_b,
             "changer_target_port": port1
         })),
     )
@@ -1088,27 +1036,23 @@ async fn post_admission_device_lock_fault_blocks_preserves_fdb_and_recovers_in_p
         ClusterHarness::start_zero_library_with_lock(catalog.clone(), topology, lock_hook).await;
     let addr = cluster.follower_addr();
 
-    let op = Uuid::new_v4();
-    let ns = Uuid::new_v4();
     let req_body = json!({
-        "version": 1,
-        "changer_serial": lib_serial,
-        "namespace": ns,
         "name": "lock-recovery-lib"
     });
     let (st, admit_body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{lib_serial}/onboarding"),
         &[],
         Some(&req_body),
     )
     .await;
+    let ns = Uuid::parse_str(admit_body["namespace"].as_str().unwrap()).unwrap();
     assert_eq!(st, 202, "expected 202 Accepted: {admit_body}");
     assert_eq!(admit_body["phase"], "onboarding");
 
     // Post-admission device lock failure transitions to blocked with structured reason.
-    let blocked_body = wait_onboard_blocked(addr, op).await;
+    let blocked_body = wait_onboard_blocked(addr, &lib_serial).await;
     assert_eq!(blocked_body["phase"], "blocked");
     let reason = blocked_body["reason"].as_str().expect("structured reason");
     assert!(
@@ -1126,36 +1070,13 @@ async fn post_admission_device_lock_fault_blocks_preserves_fdb_and_recovers_in_p
         "FDB library record must NOT be deleted on blocked"
     );
 
-    // New operation UUID targeting same changer_serial in blocked phase -> 409 Conflict.
-    let new_op = Uuid::new_v4();
-    let (st, conflict_new) = http_request(
-        addr,
-        "PUT",
-        &format!("/admin/libraries/onboard/{new_op}"),
-        &[],
-        Some(&json!({
-            "version": 1,
-            "changer_serial": lib_serial,
-            "namespace": Uuid::new_v4()
-        })),
-    )
-    .await;
-    assert_eq!(
-        st, 409,
-        "new op on blocked serial must return 409: {conflict_new}"
-    );
-    assert_eq!(conflict_new["error"], "library_already_onboarding");
-
     // Replaying original operation with mismatched payload -> 409 Conflict.
     let (st, conflict_mismatch) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{lib_serial}/onboarding"),
         &[],
         Some(&json!({
-            "version": 1,
-            "changer_serial": lib_serial,
-            "namespace": ns,
             "name": "different-name"
         })),
     )
@@ -1170,7 +1091,7 @@ async fn post_admission_device_lock_fault_blocks_preserves_fdb_and_recovers_in_p
     let (st, resumed_body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{lib_serial}/onboarding"),
         &[],
         Some(&req_body),
     )
@@ -1180,14 +1101,14 @@ async fn post_admission_device_lock_fault_blocks_preserves_fdb_and_recovers_in_p
     assert!(resumed_body.get("reason").is_none() || resumed_body["reason"].is_null());
 
     // In-place recovery completes to online.
-    let online_body = wait_onboard_online(addr, op).await;
+    let online_body = wait_onboard_online(addr, &lib_serial).await;
     assert_eq!(online_body["phase"], "online");
 
     // Idempotent replay once online returns 200 OK.
     let (st, replay_online) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{lib_serial}/onboarding"),
         &[],
         Some(&req_body),
     )
@@ -1245,26 +1166,22 @@ async fn post_admission_changer_fence_fault_blocks_and_recovers_in_place() {
         ClusterHarness::start_zero_library_with_lock(catalog.clone(), topology, lock_hook).await;
     let addr = cluster.follower_addr();
 
-    let op = Uuid::new_v4();
-    let ns = Uuid::new_v4();
     let req_body = json!({
-        "version": 1,
-        "changer_serial": lib_serial,
-        "namespace": ns,
         "name": "fence-recovery-lib"
     });
     let (st, admit_body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{lib_serial}/onboarding"),
         &[],
         Some(&req_body),
     )
     .await;
+    let ns = Uuid::parse_str(admit_body["namespace"].as_str().unwrap()).unwrap();
     assert_eq!(st, 202, "expected 202 Accepted: {admit_body}");
 
     // Changer PR fence fails -> onboarding transitions to blocked with structured reason.
-    let blocked_body = wait_onboard_blocked(addr, op).await;
+    let blocked_body = wait_onboard_blocked(addr, &lib_serial).await;
     assert_eq!(blocked_body["phase"], "blocked");
     let reason = blocked_body["reason"].as_str().expect("structured reason");
     assert!(
@@ -1287,7 +1204,7 @@ async fn post_admission_changer_fence_fault_blocks_and_recovers_in_place() {
     let (st, resumed_body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{lib_serial}/onboarding"),
         &[],
         Some(&req_body),
     )
@@ -1295,7 +1212,7 @@ async fn post_admission_changer_fence_fault_blocks_and_recovers_in_place() {
     assert_eq!(st, 202, "resumed PUT should return 202: {resumed_body}");
     assert_eq!(resumed_body["phase"], "onboarding");
 
-    let online_body = wait_onboard_online(addr, op).await;
+    let online_body = wait_onboard_online(addr, &lib_serial).await;
     assert_eq!(online_body["phase"], "online");
 
     let ns_str = ns.to_string();
@@ -1340,35 +1257,31 @@ async fn node_restart_reloads_online_and_resumes_interrupted_onboarding_from_fdb
     let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology.clone()).await;
     let addr = cluster.follower_addr();
 
-    let op_a = Uuid::new_v4();
-    let ns_a = Uuid::new_v4();
     let (st, admit_a) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op_a}"),
+        &format!("/admin/libraries/{lib_a_serial}/onboarding"),
         &[],
         Some(&json!({
-            "version": 1,
-            "changer_serial": lib_a_serial,
-            "namespace": ns_a,
             "name": "restart-online"
         })),
     )
     .await;
+    let ns_a = Uuid::parse_str(admit_a["namespace"].as_str().unwrap()).unwrap();
     assert_eq!(st, 202, "{admit_a}");
-    wait_onboard_online(addr, op_a).await;
+    wait_onboard_online(addr, &lib_a_serial).await;
 
     // 2. Admit Library B in FDB in `onboarding` phase while its hardware is not yet attached,
     //    and verify idempotent `202` replay, mismatched-payload `409`, and new-op `409`.
-    let op_b = Uuid::new_v4();
+
     let ns_b = Uuid::new_v4();
     catalog
         .admit_library_onboard(LibraryOnboardInput {
-            operation: op_b,
             changer_serial: lib_b_serial.clone(),
             namespace: ns_b,
             name: Some("restart-pending".into()),
             changer_target_port: None,
+            auto_resume: Some(true),
             requested_changer_target_port: None,
             drive_serials: vec![drv_b],
         })
@@ -1378,12 +1291,9 @@ async fn node_restart_reloads_online_and_resumes_interrupted_onboarding_from_fdb
     let (st, replay_onboarding) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op_b}"),
+        &format!("/admin/libraries/{lib_b_serial}/onboarding"),
         &[],
         Some(&json!({
-            "version": 1,
-            "changer_serial": lib_b_serial,
-            "namespace": ns_b,
             "name": "restart-pending"
         })),
     )
@@ -1397,12 +1307,9 @@ async fn node_restart_reloads_online_and_resumes_interrupted_onboarding_from_fdb
     let (st, conflict_mismatch) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op_b}"),
+        &format!("/admin/libraries/{lib_b_serial}/onboarding"),
         &[],
         Some(&json!({
-            "version": 1,
-            "changer_serial": lib_b_serial,
-            "namespace": ns_b,
             "name": "wrong-name"
         })),
     )
@@ -1415,20 +1322,16 @@ async fn node_restart_reloads_online_and_resumes_interrupted_onboarding_from_fdb
     let (st, conflict_other) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{}", Uuid::new_v4()),
+        &format!("/admin/libraries/{lib_b_serial}/onboarding"),
         &[],
-        Some(&json!({
-            "version": 1,
-            "changer_serial": lib_b_serial,
-            "namespace": Uuid::new_v4()
-        })),
+        Some(&json!({})),
     )
     .await;
     assert_eq!(
-        st, 409,
-        "new op while onboarding must return 409: {conflict_other}"
+        st, 202,
+        "omitting original options must keep the original intent: {conflict_other}"
     );
-    assert_eq!(conflict_other["error"], "library_already_onboarding");
+    assert_eq!(conflict_other["namespace"], replay_onboarding["namespace"]);
 
     // 3. Shut down all nodes (preserving raft.db data dirs), attach Library B hardware,
     //    and restart all nodes from FDB checkpoints!
@@ -1446,7 +1349,7 @@ async fn node_restart_reloads_online_and_resumes_interrupted_onboarding_from_fdb
     let restarted_addr = restarted.follower_addr();
 
     // 5. Interrupted `onboarding` Library B automatically resumes from FDB checkpoints to `online`!
-    let online_b = wait_onboard_phase_online(restarted_addr, op_b, true).await;
+    let online_b = wait_onboard_phase_online(restarted_addr, &lib_b_serial, true).await;
     assert_eq!(online_b["phase"], "online");
 
     // 6. Both already-online Library A and resumed Library B are loaded and routable on every node.
@@ -1547,28 +1450,24 @@ async fn asymmetric_partial_node_visibility_onboarding_and_drive_ha() {
         .expect("node 3 visibility");
     assert_eq!(n3_vis["changer_visible"], false);
 
-    let op = Uuid::new_v4();
-    let ns = Uuid::new_v4();
     let (st, admit_body) = http_request(
         node3_addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{lib_serial}/onboarding"),
         &[],
         Some(&json!({
-            "version": 1,
-            "changer_serial": lib_serial,
-            "namespace": ns,
             "name": "asymmetric-lib"
         })),
     )
     .await;
+    let ns = Uuid::parse_str(admit_body["namespace"].as_str().unwrap()).unwrap();
     assert_eq!(
         st, 202,
         "expected 202 Accepted on asymmetric onboard: {admit_body}"
     );
 
     // Onboarding reaches online: changer fenced on node 1 or 2, drives HA across visible nodes.
-    let online_body = wait_onboard_online(node3_addr, op).await;
+    let online_body = wait_onboard_online(node3_addr, &lib_serial).await;
     assert_eq!(online_body["phase"], "online");
     assert_eq!(online_body["drive_serials"], json!(expected_drives));
 
@@ -1641,10 +1540,6 @@ async fn ltfsctl_onboard_and_onboard_status_cli_e2e() {
         })
     };
 
-    let req_dir = std::env::temp_dir().join(format!("ltfsctl-onboard-e2e-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&req_dir).unwrap();
-    let req_path = req_dir.join("onboard.json");
-
     // 1. Run `ltfsctl library discover --json`
     let disc_out = discover(endpoint.clone(), metadata_endpoint.clone())
         .await
@@ -1664,11 +1559,10 @@ async fn ltfsctl_onboard_and_onboard_status_cli_e2e() {
         "candidate missing: {disc_json}"
     );
 
-    // 2. Run `ltfsctl library onboard <serial> --name ... --request <path> --json`
+    // 2. Run `ltfsctl library onboard <serial> --name ... SERIAL --json`
     let onboard_out = tokio::task::spawn_blocking({
         let endpoint = endpoint.clone();
         let lib_serial = lib_serial.clone();
-        let req_path = req_path.clone();
         move || {
             std::process::Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
                 .args([
@@ -1679,8 +1573,6 @@ async fn ltfsctl_onboard_and_onboard_status_cli_e2e() {
                     &lib_serial,
                     "--name",
                     "CLI Vault",
-                    "--request",
-                    req_path.to_str().unwrap(),
                     "--json",
                 ])
                 .output()
@@ -1695,9 +1587,7 @@ async fn ltfsctl_onboard_and_onboard_status_cli_e2e() {
         String::from_utf8_lossy(&onboard_out.stderr)
     );
     let onboard_json: Value = serde_json::from_slice(&onboard_out.stdout).unwrap();
-    let saved = tape_rs::client::fdb::PreparedLibraryOnboard::load(&req_path).unwrap();
-    assert_eq!(onboard_json["operation"], saved.operation().to_string());
-    assert_eq!(onboard_json["namespace"], saved.namespace().to_string());
+    assert!(onboard_json["namespace"].as_str().is_some());
     assert_eq!(onboard_json["changer_serial"], lib_serial);
     assert_eq!(onboard_json["name"], "CLI Vault");
     assert!(
@@ -1708,21 +1598,13 @@ async fn ltfsctl_onboard_and_onboard_status_cli_e2e() {
         "unexpected phase: {onboard_json}"
     );
 
-    // 3. Idempotent retry via `--request <path>` alone
+    // 3. Idempotent retry via `SERIAL` alone
     let retry_out = tokio::task::spawn_blocking({
         let endpoint = endpoint.clone();
-        let req_path = req_path.clone();
+        let lib_serial = lib_serial.clone();
         move || {
             std::process::Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
-                .args([
-                    "-e",
-                    &endpoint,
-                    "library",
-                    "onboard",
-                    "--request",
-                    req_path.to_str().unwrap(),
-                    "--json",
-                ])
+                .args(["-e", &endpoint, "library", "onboard", &lib_serial, "--json"])
                 .output()
                 .unwrap()
         }
@@ -1735,14 +1617,14 @@ async fn ltfsctl_onboard_and_onboard_status_cli_e2e() {
         String::from_utf8_lossy(&retry_out.stderr)
     );
     let retry_json: Value = serde_json::from_slice(&retry_out.stdout).unwrap();
-    assert_eq!(retry_json["operation"], saved.operation().to_string());
+    assert_eq!(retry_json["namespace"], onboard_json["namespace"]);
 
-    // 4. Poll `ltfsctl library onboard-status --request <path> --json` until online
+    // 4. Poll `ltfsctl library onboard-status SERIAL --json` until online
     let deadline = Instant::now() + Duration::from_secs(20);
     let final_json = loop {
         let st_out = tokio::task::spawn_blocking({
             let endpoint = endpoint.clone();
-            let req_path = req_path.clone();
+            let lib_serial = lib_serial.clone();
             move || {
                 std::process::Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
                     .args([
@@ -1750,8 +1632,7 @@ async fn ltfsctl_onboard_and_onboard_status_cli_e2e() {
                         &endpoint,
                         "library",
                         "onboard-status",
-                        "--request",
-                        req_path.to_str().unwrap(),
+                        &lib_serial,
                         "--json",
                     ])
                     .output()
@@ -1798,13 +1679,13 @@ async fn ltfsctl_onboard_and_onboard_status_cli_e2e() {
     assert_eq!(empty_result["candidates"], json!([]));
     metadata_server.abort();
 
-    // 5. Readable `ltfsctl library onboard-status <operation_uuid>`
+    // 5. Readable `ltfsctl library onboard-status SERIAL`
     let readable_out = tokio::task::spawn_blocking({
         let endpoint = endpoint.clone();
-        let op = saved.operation().to_string();
+        let serial = lib_serial.clone();
         move || {
             std::process::Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
-                .args(["-e", &endpoint, "library", "onboard-status", &op])
+                .args(["-e", &endpoint, "library", "onboard-status", &serial])
                 .output()
                 .unwrap()
         }
@@ -1821,7 +1702,6 @@ async fn ltfsctl_onboard_and_onboard_status_cli_e2e() {
     assert!(stdout.contains("online"), "{stdout}");
     assert!(stdout.contains("CLI Vault"), "{stdout}");
 
-    std::fs::remove_dir_all(&req_dir).unwrap();
     cluster.shutdown();
 }
 
@@ -1853,25 +1733,20 @@ async fn node_restart_auto_resumes_blocked_onboarding_to_online_without_manual_p
             .await;
     let addr = cluster.follower_addr();
 
-    let op = Uuid::new_v4();
-    let ns = Uuid::new_v4();
     let (st, admit_body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{lib_serial}/onboarding"),
         &[],
         Some(&json!({
-            "version": 1,
-            "changer_serial": lib_serial,
-            "namespace": ns,
-            "name": "Auto-Resumed Vault"
-        })),
+            "name": "Auto-Resumed Vault", "auto_resume": true})),
     )
     .await;
+    let ns = Uuid::parse_str(admit_body["namespace"].as_str().unwrap()).unwrap();
     assert_eq!(st, 202, "expected 202 Accepted: {admit_body}");
 
     // Wait until post-admission device lock fault puts the onboarding record into `blocked`.
-    let blocked = wait_onboard_blocked(addr, op).await;
+    let blocked = wait_onboard_blocked(addr, &lib_serial).await;
     assert_eq!(blocked["phase"], "blocked");
     assert!(
         blocked["reason"]
@@ -1881,7 +1756,7 @@ async fn node_restart_auto_resumes_blocked_onboarding_to_online_without_manual_p
     );
 
     // Shut down all nodes (preserving raft.db) and restart WITHOUT the lock fault,
-    // and WITHOUT issuing any manual PUT /admin/libraries/onboard/{op}.
+    // and WITHOUT issuing any manual PUT {lib_serial}/onboarding.
     let data_root = cluster.shutdown_keep_data();
     let restarted = ClusterHarness::start_from_fdb_in_dir(
         data_root,
@@ -1893,13 +1768,13 @@ async fn node_restart_auto_resumes_blocked_onboarding_to_online_without_manual_p
     .await;
     let restarted_addr = restarted.follower_addr();
 
-    // Poll GET /admin/libraries/onboard/{op} directly until it auto-converges to `online`!
+    // Poll GET {lib_serial}/onboarding directly until it auto-converges to `online`!
     let deadline = Instant::now() + Duration::from_secs(20);
     let online_body = loop {
         let (st, body) = http_request(
             restarted_addr,
             "GET",
-            &format!("/admin/libraries/onboard/{op}"),
+            &format!("/admin/libraries/{lib_serial}/onboarding"),
             &[],
             None,
         )
@@ -2062,17 +1937,12 @@ async fn preflight_rejects_pr_unsupported_and_truncated_read_keys_with_412_zero_
     let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
     let addr = cluster.follower_addr();
 
-    let op1 = Uuid::new_v4();
     let (st1, body1) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op1}"),
+        &format!("/admin/libraries/{nopr_serial}/onboarding"),
         &[],
-        Some(&json!({
-            "version": 1,
-            "changer_serial": nopr_serial,
-            "namespace": Uuid::new_v4(),
-        })),
+        Some(&json!({})),
     )
     .await;
     assert_eq!(st1, 412, "pr_unsupported 必须返回 412: {body1}");
@@ -2084,7 +1954,13 @@ async fn preflight_rejects_pr_unsupported_and_truncated_read_keys_with_412_zero_
             .any(|r| r["code"] == "pr_unsupported"),
         "{body1}"
     );
-    assert!(catalog.get_library_onboard(op1).await.unwrap().is_none());
+    assert!(
+        catalog
+            .get_library_onboard_by_serial(&nopr_serial)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(
         catalog
             .get_managed_library(&nopr_serial)
@@ -2093,17 +1969,12 @@ async fn preflight_rejects_pr_unsupported_and_truncated_read_keys_with_412_zero_
             .is_none()
     );
 
-    let op2 = Uuid::new_v4();
     let (st2, body2) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op2}"),
+        &format!("/admin/libraries/{trunc_serial}/onboarding"),
         &[],
-        Some(&json!({
-            "version": 1,
-            "changer_serial": trunc_serial,
-            "namespace": Uuid::new_v4(),
-        })),
+        Some(&json!({})),
     )
     .await;
     assert_eq!(st2, 412, "截断 READ KEYS 描述符必须返回 412: {body2}");
@@ -2115,7 +1986,13 @@ async fn preflight_rejects_pr_unsupported_and_truncated_read_keys_with_412_zero_
             .any(|r| r["code"] == "pr_probe_error"),
         "{body2}"
     );
-    assert!(catalog.get_library_onboard(op2).await.unwrap().is_none());
+    assert!(
+        catalog
+            .get_library_onboard_by_serial(&trunc_serial)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(
         catalog
             .get_managed_library(&trunc_serial)
@@ -2180,17 +2057,12 @@ async fn preflight_rejects_cross_node_dvcid_conflict_and_duplicate_dte_with_412_
     let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
     let addr = cluster.follower_addr();
 
-    let op1 = Uuid::new_v4();
     let (st1, body1) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op1}"),
+        &format!("/admin/libraries/{conflict_serial}/onboarding"),
         &[],
-        Some(&json!({
-            "version": 1,
-            "changer_serial": conflict_serial,
-            "namespace": Uuid::new_v4(),
-        })),
+        Some(&json!({})),
     )
     .await;
     assert_eq!(st1, 412, "跨节点 DVCID 冲突必须返回 412: {body1}");
@@ -2202,7 +2074,13 @@ async fn preflight_rejects_cross_node_dvcid_conflict_and_duplicate_dte_with_412_
             .any(|r| r["code"] == "dvcid_mismatch"),
         "{body1}"
     );
-    assert!(catalog.get_library_onboard(op1).await.unwrap().is_none());
+    assert!(
+        catalog
+            .get_library_onboard_by_serial(&conflict_serial)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(
         catalog
             .get_managed_library(&conflict_serial)
@@ -2211,17 +2089,12 @@ async fn preflight_rejects_cross_node_dvcid_conflict_and_duplicate_dte_with_412_
             .is_none()
     );
 
-    let op2 = Uuid::new_v4();
     let (st2, body2) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op2}"),
+        &format!("/admin/libraries/{dup_serial}/onboarding"),
         &[],
-        Some(&json!({
-            "version": 1,
-            "changer_serial": dup_serial,
-            "namespace": Uuid::new_v4(),
-        })),
+        Some(&json!({})),
     )
     .await;
     assert_eq!(st2, 412, "单节点重复 DTE 序列号必须返回 412: {body2}");
@@ -2233,7 +2106,13 @@ async fn preflight_rejects_cross_node_dvcid_conflict_and_duplicate_dte_with_412_
             .any(|r| r["code"] == "dvcid_failed"),
         "{body2}"
     );
-    assert!(catalog.get_library_onboard(op2).await.unwrap().is_none());
+    assert!(
+        catalog
+            .get_library_onboard_by_serial(&dup_serial)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(
         catalog
             .get_managed_library(&dup_serial)
@@ -2270,16 +2149,12 @@ async fn preflight_rejects_dual_hba_same_wwpn_with_412_even_with_explicit_port_z
     let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
     let addr = cluster.follower_addr();
 
-    let op = Uuid::new_v4();
     let (st, body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{lib_serial}/onboarding"),
         &[],
         Some(&json!({
-            "version": 1,
-            "changer_serial": lib_serial,
-            "namespace": Uuid::new_v4(),
             "changer_target_port": wwpn,
         })),
     )
@@ -2296,7 +2171,13 @@ async fn preflight_rejects_dual_hba_same_wwpn_with_412_even_with_explicit_port_z
             .any(|r| r["code"] == "changer_target_port_ambiguous"),
         "{body}"
     );
-    assert!(catalog.get_library_onboard(op).await.unwrap().is_none());
+    assert!(
+        catalog
+            .get_library_onboard_by_serial(&lib_serial)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(
         catalog
             .get_managed_library(&lib_serial)
@@ -2327,11 +2208,11 @@ async fn discovery_skips_fdb_registered_devices_even_when_local_registry_is_empt
     // 先在 FDB 写入纳管意图，而集群各节点的本地 DynamicLibraryRegistry 为空
     catalog
         .admit_library_onboard(LibraryOnboardInput {
-            operation: Uuid::new_v4(),
             changer_serial: fdb_serial.clone(),
             namespace: Uuid::new_v4(),
             name: None,
             changer_target_port: None,
+            auto_resume: None,
             requested_changer_target_port: None,
             drive_serials: vec![fdb_drv.clone()],
         })
@@ -2427,22 +2308,19 @@ async fn drive_pr_fence_failure_blocks_onboarding_until_all_drives_ready() {
             .await;
     let addr = cluster.nodes.iter().find(|n| n.id == 2).unwrap().addr;
 
-    let op = Uuid::new_v4();
-    let ns = Uuid::new_v4();
     let req_body = json!({
-        "version": 1,
-        "changer_serial": lib_serial,
-        "namespace": ns,
-        "name": "drive-pr-blocked"
+        "name": "drive-pr-blocked",
+        "auto_resume": true
     });
     let (st, admit_body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{lib_serial}/onboarding"),
         &[],
         Some(&req_body),
     )
     .await;
+    let ns = Uuid::parse_str(admit_body["namespace"].as_str().unwrap()).unwrap();
     assert_eq!(st, 202, "expected 202 Accepted: {admit_body}");
 
     // Wait until changer has recorded inventory AND Drive B fence failure has blocked onboarding.
@@ -2465,7 +2343,7 @@ async fn drive_pr_fence_failure_blocks_onboarding_until_all_drives_ready() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    let blocked = wait_onboard_blocked(addr, op).await;
+    let blocked = wait_onboard_blocked(addr, &lib_serial).await;
     assert_eq!(blocked["phase"], "blocked");
     let reason = blocked["reason"].as_str().unwrap_or("");
     assert!(
@@ -2556,7 +2434,7 @@ async fn drive_pr_fence_failure_blocks_onboarding_until_all_drives_ready() {
     let (st, still_not_online) = http_request(
         addr,
         "GET",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{lib_serial}/onboarding"),
         &[],
         None,
     )
@@ -2578,7 +2456,7 @@ async fn drive_pr_fence_failure_blocks_onboarding_until_all_drives_ready() {
         let (st, body) = http_request(
             addr,
             "GET",
-            &format!("/admin/libraries/onboard/{op}"),
+            &format!("/admin/libraries/{lib_serial}/onboarding"),
             &[],
             None,
         )
@@ -2594,7 +2472,7 @@ async fn drive_pr_fence_failure_blocks_onboarding_until_all_drives_ready() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert_eq!(online["phase"], "online");
-    assert_eq!(online["operation"], op.to_string());
+    assert_eq!(online["namespace"], ns.to_string());
 
     let ready_deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -2631,11 +2509,11 @@ async fn partial_owner_uses_shared_catalog_for_notify_scope_and_tape_listing() {
     for serial in &libraries {
         catalog
             .admit_library_onboard(LibraryOnboardInput {
-                operation: Uuid::new_v4(),
                 changer_serial: serial.clone(),
                 namespace: Uuid::new_v4(),
                 name: None,
                 changer_target_port: None,
+                auto_resume: None,
                 requested_changer_target_port: None,
                 drive_serials: vec![format!("D-{serial}")],
             })
@@ -2731,11 +2609,11 @@ async fn readyz_returns_503_when_fdb_has_managed_library_but_local_registry_is_e
     let drv = format!("DRVR-{suffix}");
     catalog
         .admit_library_onboard(LibraryOnboardInput {
-            operation: Uuid::new_v4(),
             changer_serial: lib_serial.clone(),
             namespace,
             name: None,
             changer_target_port: None,
+            auto_resume: None,
             requested_changer_target_port: None,
             drive_serials: vec![drv],
         })
@@ -2870,43 +2748,36 @@ async fn restart_isolates_blocked_library_lock_conflict_while_online_library_rec
     let addr = cluster.follower_addr();
 
     // 1. Onboard Library A -> online.
-    let op_a = Uuid::new_v4();
-    let ns_a = Uuid::new_v4();
+
     let (st, body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op_a}"),
+        &format!("/admin/libraries/{lib_a_serial}/onboarding"),
         &[],
         Some(&json!({
-            "version": 1,
-            "changer_serial": lib_a_serial,
-            "namespace": ns_a,
             "name": "healthy-a"
         })),
     )
     .await;
     assert_eq!(st, 202, "{body}");
-    wait_onboard_online(addr, op_a).await;
+    let ns_a = Uuid::parse_str(body["namespace"].as_str().unwrap()).unwrap();
+    wait_onboard_online(addr, &lib_a_serial).await;
 
     // 2. Onboard Library B while its lock is held -> blocked (`device_lock_failed`).
-    let op_b = Uuid::new_v4();
-    let ns_b = Uuid::new_v4();
+
     let req_b = json!({
-        "version": 1,
-        "changer_serial": lib_b_serial,
-        "namespace": ns_b,
         "name": "blocked-b"
     });
     let (st, body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op_b}"),
+        &format!("/admin/libraries/{lib_b_serial}/onboarding"),
         &[],
         Some(&req_b),
     )
     .await;
     assert_eq!(st, 202, "{body}");
-    let blocked_b = wait_onboard_blocked(addr, op_b).await;
+    let blocked_b = wait_onboard_blocked(addr, &lib_b_serial).await;
     assert!(
         blocked_b["reason"]
             .as_str()
@@ -3009,7 +2880,7 @@ async fn restart_isolates_blocked_library_lock_conflict_while_online_library_rec
     let (st, status_b) = http_request(
         r_addr,
         "GET",
-        &format!("/admin/libraries/onboard/{op_b}"),
+        &format!("/admin/libraries/{lib_b_serial}/onboarding"),
         &[],
         None,
     )
@@ -3022,20 +2893,20 @@ async fn restart_isolates_blocked_library_lock_conflict_while_online_library_rec
     let (st, resume_b) = http_request(
         r_addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op_b}"),
+        &format!("/admin/libraries/{lib_b_serial}/onboarding"),
         &[],
         Some(&req_b),
     )
     .await;
     assert_eq!(st, 202, "{resume_b}");
-    wait_onboard_online(r_addr, op_b).await;
+    wait_onboard_online(r_addr, &lib_b_serial).await;
 
     restarted.shutdown();
 }
 
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
-async fn concurrent_same_operation_put_is_idempotent_and_payload_mismatch_conflicts() {
+async fn concurrent_serial_put_is_idempotent_and_payload_mismatch_conflicts() {
     struct BarrierDiscovery {
         inner: Arc<dyn NodeDeviceDiscovery>,
         barrier: Arc<std::sync::Barrier>,
@@ -3058,10 +2929,12 @@ async fn concurrent_same_operation_put_is_idempotent_and_payload_mismatch_confli
 
     // Helper to spin up a standalone onboard HTTP server with a 2-party discovery barrier
     // and an instant-ack Raft Admin mock so both concurrent PUTs race directly through
-    // lookup_onboard_state -> discovery -> admit_library_onboard!
+    // lookup by serial -> discovery -> admit_library_onboard!
     async fn start_barrier_onboard_server(
         catalog: Arc<ManagedCatalog>,
         topology: &SimTopology,
+        node_id: u64,
+        barrier: Arc<std::sync::Barrier>,
     ) -> (
         SocketAddr,
         tokio::task::JoinHandle<()>,
@@ -3076,11 +2949,11 @@ async fn concurrent_same_operation_put_is_idempotent_and_payload_mismatch_confli
             }
         });
         let barrier_disc: Arc<dyn NodeDeviceDiscovery> = Arc::new(BarrierDiscovery {
-            inner: Arc::new(topology.discovery_for(1)),
-            barrier: Arc::new(std::sync::Barrier::new(2)),
+            inner: Arc::new(topology.discovery_for(node_id)),
+            barrier,
         });
         let discover_cfg = DiscoverConfig::new(
-            1,
+            node_id,
             HashMap::new(),
             barrier_disc,
             Arc::new(std::collections::BTreeSet::new),
@@ -3095,26 +2968,25 @@ async fn concurrent_same_operation_put_is_idempotent_and_payload_mismatch_confli
         (addr, task, node_tx)
     }
 
-    // Case 1: Two concurrent IDENTICAL PUTs with the same operation UUID -> BOTH return 200/202!
+    // Case 1: Two concurrent IDENTICAL PUTs with the same changer serial -> BOTH return 200/202!
     let lib1_serial = format!("CONC1-{suffix}");
     let lib1 = SimLibrary::with_serials(lib1_serial.clone(), vec![format!("DRVC1-{suffix}")], 2, 1);
     lib1.enable_changer_pr();
     let topo1 = SimTopology::new();
     attach_sim_library(&topo1, &lib1, 10, &[None]);
 
-    let (addr1, task1, _tx1) = start_barrier_onboard_server(catalog.clone(), &topo1).await;
-    let op1 = Uuid::new_v4();
-    let ns1 = Uuid::new_v4();
+    let discovery_barrier = Arc::new(std::sync::Barrier::new(2));
+    let (addr1, task1, _tx1) =
+        start_barrier_onboard_server(catalog.clone(), &topo1, 1, discovery_barrier.clone()).await;
+    let (peer, peer_task, _peer_tx) =
+        start_barrier_onboard_server(catalog.clone(), &topo1, 2, discovery_barrier).await;
     let body1 = json!({
-        "version": 1,
-        "changer_serial": lib1_serial,
-        "namespace": ns1,
         "name": "same-payload"
     });
     let start_barrier = Arc::new(tokio::sync::Barrier::new(2));
     let b1 = start_barrier.clone();
     let b2 = start_barrier.clone();
-    let path1 = format!("/admin/libraries/onboard/{op1}");
+    let path1 = format!("/admin/libraries/{lib1_serial}/onboarding");
     let (r1, r2) = tokio::join!(
         async {
             b1.wait().await;
@@ -3122,7 +2994,7 @@ async fn concurrent_same_operation_put_is_idempotent_and_payload_mismatch_confli
         },
         async {
             b2.wait().await;
-            http_request(addr1, "PUT", &path1, &[], Some(&body1)).await
+            http_request(peer, "PUT", &path1, &[], Some(&body1)).await
         }
     );
     assert!(
@@ -3137,9 +3009,18 @@ async fn concurrent_same_operation_put_is_idempotent_and_payload_mismatch_confli
         r2.0,
         r2.1
     );
+    assert_eq!(r1.1["namespace"], r2.1["namespace"]);
+    assert!(r1.1["namespace"].as_str().is_some());
+    assert_eq!(r1.1["auto_resume"], false);
+    let reads_before_query = topo1.command_log().len();
+    let (status, receipt) = http_request(peer, "GET", &path1, &[], None).await;
+    assert_eq!(status, 200);
+    assert_eq!(receipt["namespace"], r1.1["namespace"]);
+    assert_eq!(topo1.command_log().len(), reads_before_query);
     task1.abort();
+    peer_task.abort();
 
-    // Case 2: Two concurrent PUTs with the SAME operation UUID and DIFFERING payloads ->
+    // Case 2: Two concurrent PUTs with the same changer serial and DIFFERING payloads ->
     //         one succeeds (200/202) and the conflicting one returns 409!
     let lib2_serial = format!("CONC2-{suffix}");
     let lib2 = SimLibrary::with_serials(lib2_serial.clone(), vec![format!("DRVC2-{suffix}")], 2, 1);
@@ -3147,25 +3028,24 @@ async fn concurrent_same_operation_put_is_idempotent_and_payload_mismatch_confli
     let topo2 = SimTopology::new();
     attach_sim_library(&topo2, &lib2, 20, &[None]);
 
-    let (addr2, task2, _tx2) = start_barrier_onboard_server(catalog.clone(), &topo2).await;
-    let op2 = Uuid::new_v4();
-    let ns2 = Uuid::new_v4();
+    let (addr2, task2, _tx2) = start_barrier_onboard_server(
+        catalog.clone(),
+        &topo2,
+        1,
+        Arc::new(std::sync::Barrier::new(2)),
+    )
+    .await;
+
     let body2_a = json!({
-        "version": 1,
-        "changer_serial": lib2_serial,
-        "namespace": ns2,
         "name": "payload-a"
     });
     let body2_b = json!({
-        "version": 1,
-        "changer_serial": lib2_serial,
-        "namespace": ns2,
         "name": "payload-b"
     });
     let start_barrier2 = Arc::new(tokio::sync::Barrier::new(2));
     let b3 = start_barrier2.clone();
     let b4 = start_barrier2.clone();
-    let path2 = format!("/admin/libraries/onboard/{op2}");
+    let path2 = format!("/admin/libraries/{lib2_serial}/onboarding");
     let (m1, m2) = tokio::join!(
         async {
             b3.wait().await;
@@ -3180,7 +3060,7 @@ async fn concurrent_same_operation_put_is_idempotent_and_payload_mismatch_confli
     statuses.sort_unstable();
     assert!(
         (statuses[0] == 200 || statuses[0] == 202) && statuses[1] == 409,
-        "expected one 200/202 and one 409 for conflicting concurrent same-op PUTs; got {m1:?} and {m2:?}"
+        "expected one 200/202 and one 409 for conflicting concurrent serial PUTs; got {m1:?} and {m2:?}"
     );
     task2.abort();
 }
@@ -3295,17 +3175,12 @@ async fn explicit_wwpn_dvcid_failure_returns_412_with_zero_fdb_writes() {
     let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
     let addr = cluster.follower_addr();
 
-    let op_b = Uuid::new_v4();
-    let ns_b = Uuid::new_v4();
     let (st, fail_body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op_b}"),
+        &format!("/admin/libraries/{lib_serial}/onboarding"),
         &[],
         Some(&json!({
-            "version": 1,
-            "changer_serial": lib_serial,
-            "namespace": ns_b,
             "changer_target_port": wwpn_b
         })),
     )
@@ -3324,7 +3199,11 @@ async fn explicit_wwpn_dvcid_failure_returns_412_with_zero_fdb_writes() {
     );
     // 确认零 FDB 写入
     assert!(
-        catalog.get_library_onboard(op_b).await.unwrap().is_none(),
+        catalog
+            .get_library_onboard_by_serial(&lib_serial)
+            .await
+            .unwrap()
+            .is_none(),
         "412 失败不得写入 onboard 操作记录"
     );
     assert!(
@@ -3375,14 +3254,14 @@ async fn metadata_only_router_refreshes_routes_after_online_onboarding() {
     assert_eq!(st, 404);
 
     let scoped_serial = format!("SCOPE-{suffix}");
-    let scoped_op = Uuid::new_v4();
+
     catalog
         .admit_library_onboard(LibraryOnboardInput {
-            operation: scoped_op,
             changer_serial: scoped_serial.clone(),
             namespace: Uuid::new_v4(),
             name: None,
             changer_target_port: None,
+            auto_resume: None,
             requested_changer_target_port: None,
             drive_serials: vec![format!("DRVSC-{suffix}")],
         })
@@ -3405,15 +3284,15 @@ async fn metadata_only_router_refreshes_routes_after_online_onboarding() {
     });
 
     // Onboard a new library in FDB without restarting the metadata-only router.
-    let op = Uuid::new_v4();
+
     let ns = Uuid::new_v4();
     catalog
         .admit_library_onboard(LibraryOnboardInput {
-            operation: op,
             changer_serial: lib_serial.clone(),
             namespace: ns,
             name: Some("meta-refreshed".into()),
             changer_target_port: None,
+            auto_resume: None,
             requested_changer_target_port: None,
             drive_serials: vec![drv_serial],
         })
@@ -3494,8 +3373,7 @@ async fn lost_raft_replication_ack_when_already_online_returns_200_ok() {
     topology.attach_drive(1, "/dev/sg11", &sim_lib, 0, 1, None);
 
     let (node_tx, node_rx) = mpsc::channel::<NodeInput>();
-    let op = Uuid::new_v4();
-    let ns = Uuid::new_v4();
+    let fixture_serial = lib_serial.clone();
 
     // Simulate Leader applying RegisterLibrary and the library reaching `online`,
     // while the Raft replication response is lost (reply channel dropped)!
@@ -3510,8 +3388,9 @@ async fn lost_raft_replication_ack_when_already_online_returns_200_ok() {
             rt.block_on(async {
                 let db = foundationdb::Database::new(Some(&fixture_cluster)).unwrap();
                 let tx = db.create_trx().unwrap();
-                let mut key = b"tape-rs/catalog/22/\x85/O/".to_vec();
-                key.extend_from_slice(op.as_bytes());
+                let mut key = b"tape-rs/catalog/22/\x85/A/".to_vec();
+                key.extend_from_slice(fixture_serial.as_bytes());
+                key.extend_from_slice(&[0, 0]);
                 let row = tx.get(&key, false).await.unwrap().unwrap();
                 let mut receipt: Value = serde_json::from_slice(&row).unwrap();
                 receipt["phase"] = json!("online");
@@ -3540,12 +3419,9 @@ async fn lost_raft_replication_ack_when_already_online_returns_200_ok() {
     let (st, body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{lib_serial}/onboarding"),
         &[],
         Some(&json!({
-            "version": 1,
-            "changer_serial": lib_serial,
-            "namespace": ns,
             "name": "lost-ack"
         })),
     )
@@ -3555,7 +3431,7 @@ async fn lost_raft_replication_ack_when_already_online_returns_200_ok() {
         "lost Raft ack after library already reached online must return 200 OK, got {st}: {body}"
     );
     assert_eq!(body["phase"], "online");
-    assert_eq!(body["operation"], op.to_string());
+    assert_eq!(body["changer_serial"], lib_serial);
 
     task.abort();
     let _ = node_thread.join();
@@ -3596,17 +3472,17 @@ async fn leader_without_local_device_lock_still_assigns_follower() {
     let leader = follower.gateway_status.lock().unwrap().leader;
     assert_ne!(leader, 0);
     failed_node.store(leader, Ordering::Release);
-    let op = Uuid::new_v4();
+
     let (status, body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{serial}/onboarding"),
         &[],
-        Some(&json!({"version": 1, "changer_serial": serial, "namespace": Uuid::new_v4()})),
+        Some(&json!({"auto_resume": true})),
     )
     .await;
     assert_eq!(status, 202, "{body}");
-    wait_onboard_phase_online(addr, op, true).await;
+    wait_onboard_phase_online(addr, &serial, true).await;
     assert_eq!(follower.gateway_status.lock().unwrap().leader, leader);
     assert_ne!(lock_failures.load(Ordering::Acquire), 0);
     cluster.shutdown();
@@ -3639,17 +3515,17 @@ async fn sole_visible_drive_recovers_after_external_pr_blocks_initial_register()
     };
     let cluster = ClusterHarness::start_zero_library_with_lock(catalog, topology, lock_hook).await;
     let addr = cluster.follower_addr();
-    let op = Uuid::new_v4();
+
     let (status, body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{serial}/onboarding"),
         &[],
-        Some(&json!({"version": 1, "changer_serial": serial, "namespace": Uuid::new_v4()})),
+        Some(&json!({"auto_resume": true})),
     )
     .await;
     assert_eq!(status, 202, "{body}");
-    let blocked = wait_onboard_blocked(addr, op).await;
+    let blocked = wait_onboard_blocked(addr, &serial).await;
     assert!(
         blocked["reason"]
             .as_str()
@@ -3663,7 +3539,7 @@ async fn sole_visible_drive_recovers_after_external_pr_blocks_initial_register()
         [foreign_key.0]
     );
     reservation::release_and_unregister(&foreign, foreign_key).unwrap();
-    wait_onboard_phase_online(addr, op, true).await;
+    wait_onboard_phase_online(addr, &serial, true).await;
     cluster.shutdown();
 }
 
@@ -3744,17 +3620,17 @@ async fn third_node_resumes_after_two_registers_succeed_and_pr_reads_fail() {
     let failed = interrupt_after_register(1, "/dev/sg11");
     let cluster = ClusterHarness::start_zero_library(catalog, topology.clone()).await;
     let addr = cluster.nodes[1].addr;
-    let op = Uuid::new_v4();
+
     let (status, body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{serial}/onboarding"),
         &[],
-        Some(&json!({"version": 1, "changer_serial": serial, "namespace": Uuid::new_v4()})),
+        Some(&json!({"auto_resume": true})),
     )
     .await;
     assert_eq!(status, 202, "{body}");
-    wait_onboard_blocked(addr, op).await;
+    wait_onboard_blocked(addr, &serial).await;
     assert!(failed.load(Ordering::Acquire));
     let old = reservation::read_status(&lib.drive_as(0, 1)).unwrap();
     assert_eq!(old.keys.len(), 1);
@@ -3772,7 +3648,7 @@ async fn third_node_resumes_after_two_registers_succeed_and_pr_reads_fail() {
     assert!(interrupted.keys.contains(&old.keys[0]));
     assert_eq!(interrupted.holder, None);
     topology.attach_drive(3, "/dev/sg13", &lib, 0, 3, None);
-    wait_onboard_phase_online(addr, op, true).await;
+    wait_onboard_phase_online(addr, &serial, true).await;
     let new = reservation::read_status(&lib.drive_as(0, 3)).unwrap();
     assert_eq!(new.keys, [new.holder.unwrap().0]);
     assert!(!interrupted.keys.contains(&new.keys[0]));
@@ -3819,17 +3695,17 @@ async fn path_disappearing_after_preflight_blocks_then_recovers() {
     };
     let cluster = ClusterHarness::start_zero_library_with_lock(catalog, topology, lock_hook).await;
     let addr = cluster.follower_addr();
-    let op = Uuid::new_v4();
+
     let (status, body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{serial}/onboarding"),
         &[],
-        Some(&json!({"version": 1, "changer_serial": serial, "namespace": Uuid::new_v4()})),
+        Some(&json!({"auto_resume": true})),
     )
     .await;
     assert_eq!(status, 202, "{body}");
-    let blocked = wait_onboard_blocked(addr, op).await;
+    let blocked = wait_onboard_blocked(addr, &serial).await;
     let expected = format!("device_not_visible({drive})");
     if !blocked["reason"].as_str().unwrap().contains(&expected) {
         assert!(
@@ -3844,7 +3720,7 @@ async fn path_disappearing_after_preflight_blocks_then_recovers() {
                 let (status, blocked) = http_request(
                     addr,
                     "GET",
-                    &format!("/admin/libraries/onboard/{op}"),
+                    &format!("/admin/libraries/{serial}/onboarding"),
                     &[],
                     None,
                 )
@@ -3861,7 +3737,7 @@ async fn path_disappearing_after_preflight_blocks_then_recovers() {
         .expect("设备不可见的具体原因应有记录");
     }
     disconnected.store(false, Ordering::Release);
-    wait_onboard_phase_online(addr, op, true).await;
+    wait_onboard_phase_online(addr, &serial, true).await;
     cluster.shutdown();
 }
 
@@ -3954,18 +3830,18 @@ async fn only_visible_node_restarts_with_the_same_device_paths() {
         },
     );
     let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology.clone()).await;
-    let op = Uuid::new_v4();
+
     let addr = cluster.nodes[0].addr;
     let (status, body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{serial}/onboarding"),
         &[],
-        Some(&json!({"version": 1, "changer_serial": serial, "namespace": Uuid::new_v4()})),
+        Some(&json!({})),
     )
     .await;
     assert_eq!(status, 202, "{body}");
-    wait_onboard_online(addr, op).await;
+    wait_onboard_online(addr, &serial).await;
     let original_drive = reservation::read_status(&lib.drive_as(0, 1))
         .unwrap()
         .holder
@@ -4040,20 +3916,20 @@ async fn concurrent_admit_without_wwpn_reuses_first_commit_scope_idempotently() 
     // Two concurrent identical PUTs omitting changer_target_port that auto-discovered
     // different FC ports (A vs B) due to partial node timeouts during discovery.
     let first = LibraryOnboardInput {
-        operation: op,
         changer_serial: lib_serial.clone(),
         namespace: ns,
         name: Some("concurrent-no-wwpn".into()),
         changer_target_port: Some(wwpn_a.into()),
+        auto_resume: None,
         requested_changer_target_port: None,
         drive_serials: vec![drv_a.clone(), drv_b.clone()],
     };
     let second = LibraryOnboardInput {
-        operation: op,
         changer_serial: lib_serial.clone(),
         namespace: ns,
         name: Some("concurrent-no-wwpn".into()),
         changer_target_port: Some(wwpn_b.into()),
+        auto_resume: None,
         requested_changer_target_port: None,
         drive_serials: vec![drv_a.clone()],
     };
@@ -4091,11 +3967,11 @@ async fn concurrent_admit_without_wwpn_reuses_first_commit_scope_idempotently() 
 
     // Specifying an explicit requested_changer_target_port differs from canonical request -> Conflict!
     let conflicting = LibraryOnboardInput {
-        operation: op,
         changer_serial: lib_serial,
         namespace: ns,
         name: Some("concurrent-no-wwpn".into()),
         changer_target_port: Some(wwpn_b.into()),
+        auto_resume: None,
         requested_changer_target_port: Some(wwpn_b.into()),
         drive_serials: vec![drv_a, drv_b],
     };
@@ -4106,7 +3982,7 @@ async fn concurrent_admit_without_wwpn_reuses_first_commit_scope_idempotently() 
 }
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
-async fn concurrent_other_operation_wins_while_preflight_is_running() {
+async fn concurrent_conflicting_options_win_while_preflight_is_running() {
     struct HoldDiscovery {
         entered: tokio::sync::mpsc::UnboundedSender<()>,
         release: Mutex<mpsc::Receiver<()>>,
@@ -4151,14 +4027,14 @@ async fn concurrent_other_operation_wins_while_preflight_is_running() {
     let server = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
-    let losing_op = Uuid::new_v4();
-    let winning_op = Uuid::new_v4();
-    let body = json!({"version": 1, "changer_serial": serial, "namespace": Uuid::new_v4()});
+
+    let body = json!({"name": "losing-choice"});
+    let request_serial = serial.clone();
     let losing_request = tokio::spawn(async move {
         http_request(
             addr,
             "PUT",
-            &format!("/admin/libraries/onboard/{losing_op}"),
+            &format!("/admin/libraries/{request_serial}/onboarding"),
             &[],
             Some(&body),
         )
@@ -4172,11 +4048,11 @@ async fn concurrent_other_operation_wins_while_preflight_is_running() {
     );
     catalog
         .admit_library_onboard(LibraryOnboardInput {
-            operation: winning_op,
             changer_serial: serial.clone(),
             namespace: Uuid::new_v4(),
             name: None,
             changer_target_port: None,
+            auto_resume: None,
             requested_changer_target_port: None,
             drive_serials: vec![format!("DRV-{serial}")],
         })
@@ -4185,13 +4061,13 @@ async fn concurrent_other_operation_wins_while_preflight_is_running() {
     release.send(()).unwrap();
     let (status, body) = losing_request.await.unwrap();
     assert_eq!(status, 409, "{body}");
-    assert_eq!(body["error"], "library_already_onboarding");
+    assert_eq!(body["error"], "onboard_conflict");
     assert!(
         catalog
-            .get_library_onboard(losing_op)
+            .get_library_onboard_by_serial(&serial)
             .await
             .unwrap()
-            .is_none()
+            .is_some()
     );
     server.abort();
 }
@@ -4273,17 +4149,17 @@ async fn invalid_inventory_is_recaptured_after_barcode_is_corrected() {
     });
     let cluster = ClusterHarness::start_zero_library(catalog, topology).await;
     let addr = cluster.follower_addr();
-    let op = Uuid::new_v4();
+
     let (status, body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{serial}/onboarding"),
         &[],
-        Some(&json!({"version":1,"changer_serial":serial,"namespace":Uuid::new_v4()})),
+        Some(&json!({"auto_resume": true})),
     )
     .await;
     assert_eq!(status, 202, "{body}");
-    let blocked = wait_onboard_blocked(addr, op).await;
+    let blocked = wait_onboard_blocked(addr, &serial).await;
     assert!(
         blocked["reason"]
             .as_str()
@@ -4296,7 +4172,7 @@ async fn invalid_inventory_is_recaptured_after_barcode_is_corrected() {
         .holder
         .unwrap();
     invalid.store(false, Ordering::Release);
-    wait_onboard_phase_online(addr, op, true).await;
+    wait_onboard_phase_online(addr, &serial, true).await;
     assert_eq!(
         reservation::read_status(&lib.changer_as(1)).unwrap().holder,
         Some(holder)
@@ -4330,15 +4206,15 @@ async fn raft_leader_reconciles_intent_without_a_put_replay_or_follower_restart(
 
     // This is the durable state left by an HTTP process that exits immediately
     // after the FDB commit, without proposing RegisterLibrary.
-    let op = Uuid::new_v4();
+
     let namespace = Uuid::new_v4();
     catalog
         .admit_library_onboard(LibraryOnboardInput {
-            operation: op,
             changer_serial: serial.clone(),
             namespace,
             name: None,
             changer_target_port: None,
+            auto_resume: None,
             requested_changer_target_port: None,
             drive_serials: vec![drive],
         })
@@ -4351,7 +4227,7 @@ async fn raft_leader_reconciles_intent_without_a_put_replay_or_follower_restart(
         .filter(|node| node.id != leader)
         .map(|node| node.addr)
         .collect();
-    wait_onboard_phase_online(surviving[0], op, true).await;
+    wait_onboard_phase_online(surviving[0], &serial, true).await;
     let path = format!("/libraries/{serial}/admin/library");
     let namespace = namespace.to_string();
     let headers = [("x-tapers-catalog-namespace", namespace.as_str())];
@@ -4412,15 +4288,15 @@ async fn onboard_refreshes_leader_hint_after_forward_connection_failure() {
         Arc::new(topology.discovery_for(1)),
         Arc::new(std::collections::BTreeSet::new),
     );
-    let op = Uuid::new_v4();
+
     let namespace = Uuid::new_v4();
     catalog
         .admit_library_onboard(LibraryOnboardInput {
-            operation: op,
             changer_serial: serial.clone(),
             namespace,
             name: None,
             changer_target_port: None,
+            auto_resume: None,
             requested_changer_target_port: None,
             drive_serials: vec![drive],
         })
@@ -4435,9 +4311,9 @@ async fn onboard_refreshes_leader_hint_after_forward_connection_failure() {
     let (status, body) = http_request(
         addr,
         "PUT",
-        &format!("/admin/libraries/onboard/{op}"),
+        &format!("/admin/libraries/{serial}/onboarding"),
         &[],
-        Some(&json!({"version":1,"changer_serial":serial,"namespace":namespace})),
+        Some(&json!({})),
     )
     .await;
     assert_eq!(status, 202, "{body}");
@@ -4470,13 +4346,13 @@ async fn onboarding_rejects_loaded_drive_but_allows_tapes_in_storage_slots() {
         let topology = SimTopology::new();
         attach_sim_library(&topology, &library, 10, &[None]);
         let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
-        let op = Uuid::new_v4();
+
         let (status, body) = http_request(
             cluster.follower_addr(),
             "PUT",
-            &format!("/admin/libraries/onboard/{op}"),
+            &format!("/admin/libraries/{serial}/onboarding"),
             &[],
-            Some(&json!({"version": 1, "changer_serial": serial, "namespace": Uuid::new_v4()})),
+            Some(&json!({})),
         )
         .await;
         if loaded {
@@ -4489,10 +4365,16 @@ async fn onboarding_rejects_loaded_drive_but_allows_tapes_in_storage_slots() {
                     .any(|r| r["code"] == "drive_loaded" && r["device_serial"] == drive),
                 "{body}"
             );
-            assert!(catalog.get_library_onboard(op).await.unwrap().is_none());
+            assert!(
+                catalog
+                    .get_library_onboard_by_serial(&serial)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         } else {
             assert_eq!(status, 202, "{body}");
-            wait_onboard_online(cluster.follower_addr(), op).await;
+            wait_onboard_online(cluster.follower_addr(), &serial).await;
         }
         cluster.shutdown();
     }
@@ -4555,20 +4437,20 @@ async fn onboarding_rejects_blank_changer_inquiry_identity_before_fdb_admission(
             }
         });
         let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
-        let operation = Uuid::new_v4();
+
         let (status, body) = http_request(
             cluster.follower_addr(),
             "PUT",
-            &format!("/admin/libraries/onboard/{operation}"),
+            &format!("/admin/libraries/{serial}/onboarding"),
             &[],
-            Some(&json!({"version": 1, "changer_serial": serial, "namespace": Uuid::new_v4()})),
+            Some(&json!({})),
         )
         .await;
         assert_eq!(status, 412, "{body}");
         assert!(body.to_string().contains("厂商及型号"), "{body}");
         assert!(
             catalog
-                .get_library_onboard(operation)
+                .get_library_onboard_by_serial(&serial)
                 .await
                 .unwrap()
                 .is_none()
@@ -4612,21 +4494,20 @@ async fn preflight_rejects_wrong_dvcid_suffix_and_unpersistable_inventory() {
             topology.attach_drive(1, "/dev/sg12", &unrelated, 0, 1, None);
         }
         let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology.clone()).await;
-        let operation = Uuid::new_v4();
-        let namespace = Uuid::new_v4();
+
         let (status, response) = http_request(
             cluster.follower_addr(),
             "PUT",
-            &format!("/admin/libraries/onboard/{operation}"),
+            &format!("/admin/libraries/{serial}/onboarding"),
             &[],
-            Some(&json!({"version": 1, "changer_serial": serial, "namespace": namespace})),
+            Some(&json!({})),
         )
         .await;
         assert_eq!(status, 412, "{kind}: {response}");
         assert!(response.to_string().contains(reason), "{kind}: {response}");
         assert!(
             catalog
-                .get_library_onboard(operation)
+                .get_library_onboard_by_serial(&serial)
                 .await
                 .unwrap()
                 .is_none()
@@ -4733,12 +4614,10 @@ async fn stale_serial_hint_blocks_unique_binding_until_another_node_can_bind() {
             .to_string()
             .contains("drive_identity_unresolved")
     );
-    let operation = Uuid::new_v4();
-    let path = format!("/admin/libraries/onboard/{operation}");
+
+    let path = format!("/admin/libraries/{serial}/onboarding");
     let body = json!({
-        "version": 1, "changer_serial": serial, "namespace": Uuid::new_v4(),
-        "changer_target_port": port,
-    });
+        "changer_target_port": port, "auto_resume": true});
     let (status, response) = http_request(addr, "PUT", &path, &[], Some(&body)).await;
     assert_eq!(status, 412, "{response}");
     assert!(
@@ -4747,7 +4626,7 @@ async fn stale_serial_hint_blocks_unique_binding_until_another_node_can_bind() {
     );
     assert!(
         catalog
-            .get_library_onboard(operation)
+            .get_library_onboard_by_serial(&serial)
             .await
             .unwrap()
             .is_none()
@@ -4770,6 +4649,6 @@ async fn stale_serial_hint_blocks_unique_binding_until_another_node_can_bind() {
     assert!(topology.provider_factory_for(2).open_scoped(&scope).is_ok());
     let (status, response) = http_request(addr, "PUT", &path, &[], Some(&body)).await;
     assert_eq!(status, 202, "{response}");
-    wait_onboard_phase_online(addr, operation, true).await;
+    wait_onboard_phase_online(addr, &serial, true).await;
     cluster.shutdown();
 }

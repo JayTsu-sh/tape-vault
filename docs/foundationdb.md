@@ -43,23 +43,21 @@ owner 模式要求 FDB 集群文件、Raft 成员配置及客户端 HTTP 地址�
 
 ```sh
 ltfsctl -e NODE:7401 library discover
-ltfsctl -e NODE:7401 library onboard SERIAL --request onboard.json
-ltfsctl -e NODE:7401 library onboard-status --request onboard.json
+ltfsctl -e NODE:7401 library onboard SERIAL
+ltfsctl -e NODE:7401 library onboard-status SERIAL
 ```
 
 发现只读取设备、驱动器装载状态和 PR。开始纳管前，须从选定机械手控制路径确认全部驱动器为空，可以保留槽位中的磁带。使用发现返回的机械手序列号，存在多条可核验的 FC 控制路径时，服务按 WWPN 字典顺序选择可唯一绑定且具备完整证据的端口。自动选择时，一台节点的机械手 DVCID 请求或首次 PR 注册键读取因传输故障或设备忙而未返回结果，可以由另一节点在同一 WWPN 上的完整证据补足。发现结果保留故障明细。身份或范围冲突、已知装载或 PR 占用，以及无法核验的部分 PR 结果仍阻塞准入。
 
-管理员也可通过 `--changer-target-port WWPN` 指定目标端口。提交前 CLI 将操作 UUID、namespace 和请求参数保存到同目录的草稿，先同步文件，再原子发布并同步父目录。结果未知或故障排除后，用 `ltfsctl -e NODE:7401 library onboard --request onboard.json` 接续原操作。重试也会在发送 PUT 前同步原请求文件和父目录。
+首次提交可通过 `--name NAME` 设置显示名，或通过 `--changer-target-port WWPN` 指定初始控制端口。`--auto-resume` 将当前纳管记录的自动续跑选项设为 true，缺省为 false。结果未知或故障排除后，按同一机械手序列号查询或重新提交。重复提交时省略的选项沿用 FDB 中的原值，显式给出不同选项返回 `409 onboard_conflict`。目录 UUID 由服务端生成，并在后续回执中保持一致。
 
-`library onboard` 和 `library onboard-status` 拒绝全局 `--library` 参数。发起纳管时指定机械手序列号，接续时使用原请求文件。查询状态可以指定操作 UUID 或原请求文件。使用 `onboard-status --request` 时，CLI 会将回执中的名称及原请求 WWPN 与请求文件核对。自动选定的有效 WWPN 可在回执中查看。遇到未挂载纳管接口的端点时，提交和查询会尝试其他已配置端点。提交无法取得回执时，使用同一请求文件接续。只有状态查询返回 `onboard_not_found` 表示该操作记录不存在。
-
-如果一次 PUT 可能已发出但未取得确定结果，后续端点返回前置校验拒绝时，客户端会查询并核对原操作回执。查询仍未获得可信回执时，提交结果保持未定，因为先前发出的 PUT 仍可能提交成功。
+`library onboard` 和 `library onboard-status` 使用位置参数指定机械手序列号。状态查询只读 FDB。遇到未挂载纳管接口的端点时，客户端会尝试其他已配置端点。提交结果未定时，可以换节点查询或按原序列号重试。只有 `onboard_not_found` 表示该序列号没有当前纳管记录。
 
 选定的控制路径须返回可核验的完整 DVCID 驱动器序列号和可持久化的库存。存储槽、I/E 槽和驱动器合计最多 4,096 项，完整库存记录编码后最多 90,000 字节。预检和正式采集均校验这些条件。
 
 纳管以一个 FDB 事务登记整库设备、空根目录和逐驱动器路由。Raft Leader 分页对账尚未确认登记的带库，并按原设备范围幂等补提。纳管回执进入 `online` 前，须取得原设备范围的 Raft 提交回执、观察时间在有效期内的机械手完整库存及同一核验轮次内的全部设备就绪证明。初次上线和逻辑带库资源分配采用同一库存有效期，上限为 90 秒。多轮未在许可内收齐证明时，回执进入 `blocked` 并记录原因。新库已启用逻辑带库能力，首次确认 `online` 后方可分配驱动器、存储槽和 I/E 槽。owner 模式的 `/readyz` 对请求范围内尚未首次上线的已挂载带库返回 503，附带带库序列号和纳管阶段。创建逻辑带库及池后，可显式接入既有 LTFS 介质或初始化空白介质。资源划分见[逻辑带库说明](reference/logical-libraries.md)。
 
-HTTP 管理入口为 `GET /admin/libraries/discover`、`PUT /admin/libraries/onboard/{operation}` 和 `GET /admin/libraries/onboard/{operation}`。
+HTTP 发现入口为 `GET /admin/libraries/discover`。纳管提交和查询使用 `PUT /admin/libraries/{changer_serial}/onboarding` 与 `GET /admin/libraries/{changer_serial}/onboarding`。PUT 的 JSON 选项为 `name`、`changer_target_port` 和 `auto_resume`。PUT 对 `onboarding` 或 `blocked` 返回 202，对 `online` 返回 200。GET 对已登记记录返回 200。Rust SDK 对应 `FdbClient::onboard_library(serial, options)` 与 `FdbClient::onboard_library_status(serial)`。
 
 发现响应在顶层 `unresolved_devices` 中按节点 ID 保存身份仍待核验的路径。候选库的 `nodes[].node_id` 对应此表。混合使用 owner 端点和未提供发现接口的元数据端点时，客户端会继续尝试其余端点。
 

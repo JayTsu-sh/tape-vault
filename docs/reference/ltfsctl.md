@@ -929,11 +929,11 @@ Options:
 
 ## ltfsctl library onboard
 
-`ltfsctl library onboard SERIAL [--name NAME] [--changer-target-port WWPN] [--request FILE]` 提交整库纳管，并先保存原请求。使用 `ltfsctl library onboard --request FILE` 重试原操作。
+`ltfsctl library onboard SERIAL [--name NAME] [--changer-target-port WWPN] [--auto-resume]` 按机械手序列号提交整库纳管。用同一序列号再次提交时，省略的选项沿用首次保存的值。
 
 ## ltfsctl library onboard-status
 
-`ltfsctl library onboard-status OPERATION` 或 `ltfsctl library onboard-status --request FILE` 查询原操作的进度、阻塞原因及终态回执。
+`ltfsctl library onboard-status SERIAL` 只读查询当前纳管阶段、阻塞原因、目录 UUID 和生效 FC 端口。
 
 ## ltfsctl library list
 

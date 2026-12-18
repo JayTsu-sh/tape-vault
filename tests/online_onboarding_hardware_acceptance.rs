@@ -55,7 +55,7 @@ use serde_json::json;
 use tape_rs::client::Client;
 use tape_rs::client::fdb::FdbClient;
 #[cfg(feature = "fdb")]
-use tape_rs::client::fdb::PreparedLibraryOnboard;
+use tape_rs::client::fdb::LibraryOnboardOptions;
 use tape_rs::daemon::discovery::{DiscoveryFilter, NodeDeviceDiscovery, SgNodeDiscovery};
 
 fn library_inventory_contains(
@@ -380,24 +380,27 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
     )
     .expect("目标带库未通过只读纳管预检");
 
-    // 3. 落盘请求文件并提交幂等在线纳管
-    let req_dir =
-        std::env::temp_dir().join(format!("tape-rs-lab-onboard-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&req_dir).unwrap();
-    let req_path: PathBuf = req_dir.join("onboard-request.json");
-    let prepared = PreparedLibraryOnboard::new(changer_serial.clone(), library_name, changer_port)
-        .expect("构造纳管请求失败");
-    prepared.save_new(&req_path).expect("保存纳管请求文件失败");
-
+    // 3. 按机械手序列号提交幂等在线纳管。
     let initial_receipt = fdb_client
-        .onboard_library(&prepared)
+        .onboard_library(
+            &changer_serial,
+            LibraryOnboardOptions {
+                name: library_name,
+                changer_target_port: changer_port,
+                auto_resume: None,
+            },
+        )
         .expect("提交在线纳管失败");
+    let namespace = initial_receipt["namespace"]
+        .as_str()
+        .expect("纳管回执缺少目录 UUID")
+        .to_owned();
 
     // 4. 轮询直到终态 online
     let deadline = Instant::now() + Duration::from_secs(180);
     let final_receipt = loop {
         let receipt = fdb_client
-            .onboard_library_status(prepared.operation())
+            .onboard_library_status(&changer_serial)
             .expect("查询纳管状态失败")
             .expect("纳管记录应已持久化");
         match receipt["phase"].as_str() {
@@ -423,7 +426,6 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
     // 6. 可选：执行实验室重启命令并验证重启后无需静态配置即可从 FDB 持久恢复
     let mut restart_verified = false;
     if let Some((restart_cmd, instance_probe, restart_endpoints)) = restart {
-        let namespace = prepared.namespace().to_string();
         let clients: Vec<_> = restart_endpoints
             .iter()
             .map(|endpoint| {
@@ -457,11 +459,10 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
                 .map(|current| all_nodes_restarted(&original_instances, current));
             let runtime_ready = clients.iter().all(|client| {
                 client
-                    .onboard_library_status(prepared.operation())
+                    .onboard_library_status(&changer_serial)
                     .is_ok_and(|receipt| {
                         receipt.is_some_and(|receipt| {
-                            receipt["operation"] == prepared.operation().to_string()
-                                && receipt["namespace"] == namespace
+                            receipt["namespace"] == namespace
                                 && receipt["changer_serial"] == changer_serial
                                 && receipt["phase"] == "online"
                         })
@@ -493,16 +494,13 @@ fn hardware_zero_library_online_onboard_and_restart_durability() {
         }
     }
 
-    let _ = std::fs::remove_dir_all(&req_dir);
-
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "lab_kind": lab_kind,
             "test": "hardware_zero_library_online_onboard_and_restart_durability",
             "changer_serial": changer_serial,
-            "operation": prepared.operation().to_string(),
-            "namespace": prepared.namespace().to_string(),
+            "namespace": namespace,
             "initial_phase": initial_receipt["phase"],
             "final_phase": final_receipt["phase"],
             "restart_verified": restart_verified,

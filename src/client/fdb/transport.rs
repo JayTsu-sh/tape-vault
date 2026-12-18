@@ -186,6 +186,7 @@ impl FdbClient {
             body,
             headers,
             accept,
+            |_| false,
             &std::cell::Cell::new(false),
         )
     }
@@ -197,6 +198,7 @@ impl FdbClient {
         body: Option<&[u8]>,
         headers: &[(&str, &str)],
         accept: impl Fn(&Response) -> bool,
+        retain_transient: impl Fn(&Response) -> bool,
         uncertain: &std::cell::Cell<bool>,
     ) -> Result<Response> {
         let mut scoped_headers;
@@ -243,13 +245,14 @@ impl FdbClient {
             };
         let mut attempt = 0;
         let mut unmatched = None;
+        let mut transient = None;
         let exhausted = || connection_error("重试预算已耗尽");
         loop {
             let mut unmatched_endpoints = 0;
             for endpoint in &self.transport.endpoints {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return unmatched.ok_or_else(exhausted);
+                    return transient.or(unmatched).ok_or_else(exhausted);
                 }
                 let sent = std::cell::Cell::new(false);
                 let result = rt.block_on(async {
@@ -267,6 +270,9 @@ impl FdbClient {
                         unmatched = Some(response);
                         unmatched_endpoints += 1;
                     }
+                    Ok(Ok(response)) if retain_transient(&response) => {
+                        transient = Some(response);
+                    }
                     Ok(Err(error)) if !matches!(error, ClientError::NoLeader(_)) => {
                         return Err(error);
                     }
@@ -282,7 +288,7 @@ impl FdbClient {
                 || remaining.is_zero()
                 || unmatched_endpoints == self.transport.endpoints.len()
             {
-                return unmatched.ok_or_else(exhausted);
+                return transient.or(unmatched).ok_or_else(exhausted);
             }
             std::thread::sleep(retry_delay(attempt).min(remaining));
             attempt = attempt.saturating_add(1);

@@ -548,11 +548,11 @@ mod tests {
         let drive = format!("HDRV-{}", &op.simple().to_string()[..8]);
         let outcome = catalog_db
             .admit_library_onboard(LibraryOnboardInput {
-                operation: op,
                 changer_serial: serial.clone(),
                 namespace: ns,
                 name: Some("hot-onboarded".into()),
                 changer_target_port: None,
+                auto_resume: None,
                 requested_changer_target_port: None,
                 drive_serials: vec![drive.clone()],
             })

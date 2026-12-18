@@ -415,21 +415,6 @@ pub(super) fn request_path(path: Option<PathBuf>) -> Result<PathBuf, Box<dyn std
     Ok(root.join(format!("{}.json", Uuid::new_v4())))
 }
 
-pub(super) fn durable_onboard_request_path(
-    path: Option<PathBuf>,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    if let Some(path) = path {
-        return Ok(path);
-    }
-    let path = std::path::absolute(request_path(None)?)?;
-    // The onboard journal syncs its containing directory after publication.
-    // Sync the ancestors here so their freshly created entries also survive.
-    for directory in path.ancestors().skip(2) {
-        std::fs::File::open(directory)?.sync_all()?;
-    }
-    Ok(path)
-}
-
 pub(super) fn library_from_client(
     control: &mut Client,
     serial: Option<&str>,
