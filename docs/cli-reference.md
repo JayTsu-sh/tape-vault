@@ -39,7 +39,7 @@
 cargo build --release -p tape-rs --bin ltfsctl
 ```
 
-普通 `ltfsctl` 通过 HTTP 使用 FDB 功能，无需 FDB C 客户端库。直连数据库的 `fdb init` 需要给 `tape-rs` 包启用 `fdb` 特性。`ltfsd` 由 `cargo build --release -p tape-rs-server` 构建，固定链接 `libfdb_c.so`。S3 服务统一通过 FDB owner 提供，启动要求 `--fdb-s3`。
+普通 `ltfsctl` 通过 HTTP 使用 FDB 功能，无需 FDB C 客户端库。`ltfsd` 由 `cargo build --release -p tape-rs-server` 构建，固定链接 `libfdb_c.so`。S3 服务统一通过 FDB owner 提供，启动要求 `--fdb-s3`。
 
 本文示例中的 `LIBRARY_SERIAL`、`POOL_UUID`、`NAMESPACE_UUID` 和条码需替换为实际查询结果；`/var/lib/tape-client` 为客户端保存原请求的位置，不是服务端目录。示例中的格式化命令会改变介质内容，应单独选择需要初始化的介质执行。
 
@@ -498,11 +498,13 @@ FDB namespace 模式默认只读；显式提供 `--fdb-journal-dir` 才启用持
 
 ### ltfsd
 
-主要参数为 `--id`、`--listen`、重复的 `--peer`、`--data-dir`、`--libraries-config`、`--client-listen`、`--fdb-cluster-file`、`--fdb-owner-writable`，需要 S3 时增加 `--fdb-s3` 和监听参数。完整默认值见 [ltfsd 参数](reference/ltfsd.md)。
+主要参数为 `--id`、`--listen`、重复的 `--peer`、`--data-dir`、`--client-listen`、`--fdb-cluster-file`、`--fdb-owner-writable`，需要 S3 时增加 `--fdb-s3` 和监听参数。已纳管物理带库清单以 FDB 为唯一权威来源，支持 0 库直接启动。完整默认值见 [ltfsd 参数](reference/ltfsd.md)。
 
 生产配置按节点固定，带库按真实设备序列号绑定。`--fdb-metadata-readonly`、`--fdb-owner-readonly` 与 `--fdb-owner-writable` 分别对应不同服务能力。正常停止使用部署单位的 `systemctl stop tape-rs-physical.service`，由服务完成提交、退带和释放预留；停机宽限不是机械 CDB 超时。
 
-`ltfsctl fdb init` 初始化新的空 namespace。启动三个节点时提供 FDB、多库和 HTTP 地址，省略 FDB 服务模式参数，即可为尚无 Active 路由的库启动无设备控制面。初始化仍需三节点冻结屏障及固定 UUID，完成后显式启动 FDB owner。部署步骤见 [FoundationDB](foundationdb.md)。
+新增物理带库时，通过 `ltfsctl library discover` 只读发现候选物理带库，再用 `ltfsctl library onboard <CHANGER_SERIAL>` 提交幂等在线纳管并通过 `ltfsctl library onboard-status` 查询进度与终态回执。部署步骤见[在线纳管物理带库](foundationdb.md#在线纳管物理带库)。
+
+脚本可使用 `ltfsctl library discover --json`。标准输出为一个 JSON 对象，包含候选库 `candidates` 和节点错误 `node_errors`。默认输出为表格。
 
 ## 常用操作流程
 

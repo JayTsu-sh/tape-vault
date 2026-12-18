@@ -906,17 +906,19 @@ mod tests {
             start: 0,
             end: input.len() as u64,
         };
+        // The real range reader receives these digests from the catalog before streaming.
+        let checksums = RangeChecksums {
+            first_offset: 0,
+            digests: input
+                .chunks(chunk_bytes)
+                .map(|chunk| Sha256::digest(chunk).into())
+                .collect(),
+        };
+        let expected_digest = Sha256::digest(&input).into();
         let permit = Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap());
         let (output, receiver) = pipe(permit.clone(), Duration::from_secs(5));
         let expected = input.clone();
         let producer = tokio::task::spawn_blocking(move || {
-            let checksums = RangeChecksums {
-                first_offset: 0,
-                digests: input
-                    .chunks(chunk_bytes)
-                    .map(|chunk| Sha256::digest(chunk).into())
-                    .collect(),
-            };
             let mut cursor = 0;
             let mut io_sizes = Vec::new();
             let mut first_address = 0;
@@ -925,7 +927,7 @@ mod tests {
                 checksums,
                 request.end,
                 &output,
-                Some(Sha256::digest(&input).into()),
+                Some(expected_digest),
                 StreamReadOptions {
                     prepared: None,
                     timing: None,

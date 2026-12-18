@@ -25,7 +25,13 @@ use libraries::{ControlOnlyMode, DriveService, LibraryMode, run_libraries};
 #[command(
     name = "ltfsd",
     about = "磁带库高可用守护进程：Raft 控制面、设备隔离与 FDB 业务服务",
-    group(clap::ArgGroup::new("s3_access_mode").multiple(true))
+    group(clap::ArgGroup::new("s3_access_mode").multiple(true)),
+    group(clap::ArgGroup::new("offline_device_identity").args([
+        "verify_library_release_offline",
+        "verify_library_acquire_offline",
+        "activate_logical_library_offline",
+        "apply_shared_ie_layout_offline",
+    ]))
 )]
 struct Args {
     /// 本节点编号（1..=255，同时写进预留键）
@@ -44,12 +50,12 @@ struct Args {
     #[arg(long, value_name = "PATH")]
     fdb_cluster_file: Option<PathBuf>,
     /// 全体执行器停机且原命令排空后，核验现有逐驱动器交还操作
-    #[arg(long, group = "verify_library_handoff_offline", value_name = "SERIAL", requires_all = ["fdb_cluster_file", "libraries_config", "handoff_namespace", "verify_release_operation"],
-        conflicts_with_all = ["fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
+    #[arg(long, group = "verify_library_handoff_offline", value_name = "SERIAL", requires_all = ["fdb_cluster_file", "handoff_namespace", "verify_release_operation"],
+        conflicts_with_all = ["fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode"])]
     verify_library_release_offline: Option<String>,
     /// 停止所有设备访问并排空命令后，核验逐驱动器原加载的空 PR 状态
-    #[arg(long, group = "verify_library_handoff_offline", value_name = "SERIAL", requires_all = ["fdb_cluster_file", "libraries_config", "handoff_namespace", "verify_acquire_operation", "confirm_acquire_commands_drained"],
-        conflicts_with_all = ["verify_library_release_offline", "activate_logical_library_offline", "fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
+    #[arg(long, group = "verify_library_handoff_offline", value_name = "SERIAL", requires_all = ["fdb_cluster_file", "handoff_namespace", "verify_acquire_operation", "confirm_acquire_commands_drained"],
+        conflicts_with_all = ["verify_library_release_offline", "activate_logical_library_offline", "fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode"])]
     verify_library_acquire_offline: Option<String>,
     /// 已发起且结果未知的原加载操作 UUID
     #[arg(long, requires = "verify_library_acquire_offline", value_name = "UUID")]
@@ -57,6 +63,20 @@ struct Args {
     /// 确认全部执行器和外部应用已停机，设备上的原命令已经排空
     #[arg(long, requires = "verify_library_acquire_offline")]
     confirm_acquire_commands_drained: bool,
+    /// 离线核验时允许实时查询这些 /dev/sgN 路径的身份，路径可重复指定
+    #[arg(
+        long = "offline-sg-path",
+        requires = "offline_device_identity",
+        value_name = "PATH"
+    )]
+    offline_sg_paths: Vec<PathBuf>,
+    /// 离线核验时授权用 INQUIRY 确认这些 /dev/sgN 路径属于范围外设备
+    #[arg(
+        long = "offline-sg-exclude-path",
+        requires = "offline_device_identity",
+        value_name = "PATH"
+    )]
+    offline_sg_exclude_paths: Vec<PathBuf>,
     /// 原交还或加载所属的 FDB namespace
     #[arg(long, requires = "verify_library_handoff_offline")]
     handoff_namespace: Option<uuid::Uuid>,
@@ -65,8 +85,8 @@ struct Args {
     verify_release_operation: Option<uuid::Uuid>,
     /// 在原整库交还完成并排空设备命令后，核验并发布原共享 I/E 布局申请
     #[arg(long, group = "verify_library_handoff_offline", value_name = "SERIAL",
-        requires_all = ["fdb_cluster_file", "libraries_config", "handoff_namespace", "shared_ie_layout_operation", "shared_ie_layout_authorization", "confirm_layout_commands_drained"],
-        conflicts_with_all = ["activate_logical_library_offline", "fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
+        requires_all = ["fdb_cluster_file", "handoff_namespace", "shared_ie_layout_operation", "shared_ie_layout_authorization", "confirm_layout_commands_drained"],
+        conflicts_with_all = ["activate_logical_library_offline", "fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode"])]
     apply_shared_ie_layout_offline: Option<String>,
     /// 可信网关受理的原共享 I/E 布局申请 UUID
     #[arg(long, requires = "apply_shared_ie_layout_offline", value_name = "UUID")]
@@ -77,9 +97,9 @@ struct Args {
     /// 确认所有设备访问已停止，原命令已排空，发布前保持离线
     #[arg(long, requires = "apply_shared_ie_layout_offline")]
     confirm_layout_commands_drained: bool,
-    /// 已完成整库交还并停止所有成员后，预览现有 pool 的离线迁移
-    #[arg(long, value_name = "SERIAL", requires_all = ["fdb_cluster_file", "libraries_config", "logical_library_namespace", "logical_library_operation", "logical_library_release"],
-        conflicts_with_all = ["verify_library_release_offline", "fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
+    /// 已登记设备范围的物理库在完成整库交还后预览逻辑库离线启用
+    #[arg(long, value_name = "SERIAL", requires_all = ["fdb_cluster_file", "logical_library_namespace", "logical_library_operation", "logical_library_release"],
+        conflicts_with_all = ["verify_library_release_offline", "fdb_control_only", "fdb_metadata_readonly", "fdb_owner_mode"])]
     activate_logical_library_offline: Option<String>,
     /// 首次启用的当前 FDB namespace
     #[arg(
@@ -110,8 +130,8 @@ struct Args {
     )]
     commit_logical_library_plan: Option<String>,
     /// 显式无业务控制副本：只观察原 Frozen 空目录，永不打开设备或暂存区
-    #[arg(long, requires_all = ["fdb_cluster_file", "libraries_config", "control_binding"],
-        conflicts_with_all = ["fdb_metadata_readonly", "fdb_owner_readonly", "fdb_owner_writable", "fdb_s3", "s3_listen", "http_vip", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
+    #[arg(long, requires_all = ["fdb_cluster_file", "control_binding"],
+        conflicts_with_all = ["fdb_metadata_readonly", "fdb_owner_readonly", "fdb_owner_writable", "fdb_s3", "s3_listen", "http_vip"])]
     fdb_control_only: bool,
     /// 该节点原链、Frozen 目录与 FDB 原路由的不可变绑定 JSON
     #[arg(long, requires = "fdb_control_only", value_name = "FILE")]
@@ -120,30 +140,20 @@ struct Args {
     #[arg(
         long,
         requires_all = ["fdb_cluster_file", "client_listen"],
-        conflicts_with_all = [
-            "http_vip",
-            "expand_libraries_offline",
-            "replace_drive_offline",
-            "remove_drive_offline"
-        ]
+        conflicts_with = "http_vip"
     )]
     fdb_metadata_readonly: bool,
     /// 逐驱动器只读文件服务及池运维，按需装卸磁带
     #[arg(
         long,
         group = "fdb_owner_mode",
-        requires_all = ["fdb_cluster_file", "client_listen", "libraries_config"],
-        conflicts_with_all = [
-            "fdb_metadata_readonly",
-            "expand_libraries_offline",
-            "replace_drive_offline",
-            "remove_drive_offline"
-        ]
+        requires_all = ["fdb_cluster_file", "client_listen"],
+        conflicts_with = "fdb_metadata_readonly"
     )]
     fdb_owner_readonly: bool,
     /// 逐驱动器读写服务，向已归属卷提交上传并恢复原批次
-    #[arg(long, group = "fdb_owner_mode", requires_all = ["fdb_cluster_file", "client_listen", "libraries_config"],
-        conflicts_with_all = ["fdb_metadata_readonly", "fdb_owner_readonly", "expand_libraries_offline", "replace_drive_offline", "remove_drive_offline"])]
+    #[arg(long, group = "fdb_owner_mode", requires_all = ["fdb_cluster_file", "client_listen"],
+        conflicts_with_all = ["fdb_metadata_readonly", "fdb_owner_readonly"])]
     fdb_owner_writable: bool,
     /// 共享 I/E 可信 Unix 网关的 JSON 配置
     #[arg(long, value_name = "FILE", requires = "fdb_owner_writable")]
@@ -163,28 +173,6 @@ struct Args {
     /// FDB owner 本地读取预留文件系统余量（MiB；默认 1024，可为 0）
     #[arg(long, requires = "fdb_owner_mode", value_parser = clap::value_parser!(u64).range(..=8796093022207))]
     fdb_read_headroom_mib: Option<u64>,
-    /// 带库 JSON 配置（default_library、libraries）；空库初始化使用同一配置
-    #[arg(long, conflicts_with = "changer_serial")]
-    libraries_config: Option<PathBuf>,
-    /// 全集群停机后逐节点执行，将新带库写入本地 Raft 配置记录后退出
-    #[arg(long, alias = "add-libraries-offline", requires_all = ["libraries_config", "fdb_cluster_file"])]
-    expand_libraries_offline: bool,
-    /// 记录原离线换驱参数，格式 OLD=NEW；活动设备变更需要 FDB 身份迁移
-    #[arg(
-        long,
-        value_name = "OLD=NEW",
-        requires_all = ["libraries_config", "fdb_cluster_file"],
-        conflicts_with_all = ["expand_libraries_offline", "remove_drive_offline"]
-    )]
-    replace_drive_offline: Option<String>,
-    /// 记录原离线退役参数，使用真实 VPD 序列号；活动设备变更需要 FDB 身份迁移
-    #[arg(
-        long,
-        value_name = "SERIAL",
-        requires_all = ["libraries_config", "fdb_cluster_file"],
-        conflicts_with = "expand_libraries_offline"
-    )]
-    remove_drive_offline: Option<String>,
     /// 仅元数据模式可用，查询单个真实带库的 FDB 路由
     #[arg(long, requires = "fdb_metadata_readonly")]
     changer_serial: Option<String>,
@@ -326,12 +314,6 @@ fn main() {
         eprintln!("--peer 必须列出包含本节点在内的至少三个成员");
         std::process::exit(2);
     }
-    if is_catalog_bootstrap_mode(&args)
-        && (peers.len() != 3 || peers.get(&me) != Some(&args.listen))
-    {
-        eprintln!("初始化要求三个 Raft 成员，且 --listen 与本节点的 --peer 地址一致");
-        std::process::exit(2);
-    }
     // 在任何目录创建、VIP/provider、网络及 spool 操作之前验证原始来源。
     let control_binding = if args.fdb_control_only {
         if peers.get(&me) != Some(&args.listen) {
@@ -340,9 +322,9 @@ fn main() {
         }
         let result = (|| -> tape_rs::error::Result<_> {
             use tape_rs::daemon::{control_only::ControlOnlyBinding, multilib::LibrariesConfig};
-            let value =
-                serde_json::from_slice(&std::fs::read(args.libraries_config.as_ref().unwrap())?)
-                    .map_err(|e| tape_rs::error::TapeError::Ltfs(format!("多库配置无效：{e}")))?;
+            let manifest = args.data_dir.join("libraries.json");
+            let value = serde_json::from_slice(&std::fs::read(&manifest)?)
+                .map_err(|e| tape_rs::error::TapeError::Ltfs(format!("多库配置无效：{e}")))?;
             let config = LibrariesConfig::parse(&value)?;
             let binding = Arc::new(ControlOnlyBinding::load(
                 args.control_binding.as_ref().unwrap(),
@@ -367,31 +349,24 @@ fn main() {
     } else {
         None
     };
-    let http_vip = args
-        .http_vip
-        .filter(|_| {
-            !args.expand_libraries_offline
-                && args.replace_drive_offline.is_none()
-                && args.remove_drive_offline.is_none()
-        })
-        .map(|address| {
-            let config = VipConfig {
-                address,
-                interface: args.http_vip_interface.clone().expect("VIP 接口"),
-            };
-            config
-                .validate(
-                    args.client_listen.as_deref().expect("HTTP 监听地址"),
-                    Duration::from_millis(args.execution_permit_ms),
-                )
-                .and_then(|()| {
-                    HttpVip::prepare(config, Duration::from_millis(args.execution_permit_ms))
-                })
-                .unwrap_or_else(|e| {
-                    eprintln!("HTTP VIP 配置失败：{e}");
-                    std::process::exit(2);
-                })
-        });
+    let http_vip = args.http_vip.map(|address| {
+        let config = VipConfig {
+            address,
+            interface: args.http_vip_interface.clone().expect("VIP 接口"),
+        };
+        config
+            .validate(
+                args.client_listen.as_deref().expect("HTTP 监听地址"),
+                Duration::from_millis(args.execution_permit_ms),
+            )
+            .and_then(|()| {
+                HttpVip::prepare(config, Duration::from_millis(args.execution_permit_ms))
+            })
+            .unwrap_or_else(|e| {
+                eprintln!("HTTP VIP 配置失败：{e}");
+                std::process::exit(2);
+            })
+    });
     let mut ids: Vec<u64> = peers.keys().copied().collect();
     ids.sort();
     let is_control_only = args.fdb_control_only;
@@ -427,19 +402,7 @@ fn main() {
         .or(args.apply_shared_ie_layout_offline.as_ref())
     {
         let result = (|| -> tape_rs::error::Result<()> {
-            use tape_rs::daemon::multilib::LibrariesConfig;
             use tape_rs::error::TapeError;
-            let value =
-                serde_json::from_slice(&std::fs::read(args.libraries_config.as_ref().unwrap())?)
-                    .map_err(|e| TapeError::Ltfs(format!("多库配置 JSON 无效：{e}")))?;
-            let config = LibrariesConfig::parse(&value)?;
-            config.check_manifest(&args.data_dir)?;
-            let config = config.load_additions(&args.data_dir)?;
-            let library = config
-                .libraries
-                .iter()
-                .find(|entry| entry.changer_serial == *serial)
-                .ok_or_else(|| TapeError::NotReady("配置中不存在目标带库".into()))?;
             let peer_check = require_handoff_peers_offline(&peers);
             let offline_blocker = if activation_preview {
                 _preview_lock_blocker.or_else(|| peer_check.err().map(|e| e.to_string()))
@@ -460,6 +423,8 @@ fn main() {
                 .enable_all()
                 .build()?;
             if args.activate_logical_library_offline.is_some() {
+                let library = runtime
+                    .block_on(executor::logical_activation_device_scope(&catalog, serial))?;
                 let namespace = args.logical_library_namespace.unwrap();
                 let operation = args.logical_library_operation.unwrap();
                 let release = args.logical_library_release.unwrap();
@@ -470,13 +435,15 @@ fn main() {
                         ))
                         .map_err(|e| TapeError::Catalog(e.to_string()))?
                 } else {
-                    let provider = tape_rs::daemon::executor::OfflineSgProvider(
+                    let provider = executor::OfflineSgProvider::new(
                         tape_rs::daemon::executor::SgProvider {
                             changer_serial: Some(library.changer_serial.clone()),
                             changer_target_port: library.changer_target_port.clone(),
                             drive_serials: library.drive_serials.clone(),
                         },
-                    );
+                        args.offline_sg_paths.clone(),
+                    )
+                    .with_identity_exclusions(args.offline_sg_exclude_paths.clone());
                     runtime.block_on(
                         tape_rs::daemon::executor::activate_logical_library_offline(
                             &catalog,
@@ -495,12 +462,21 @@ fn main() {
                 );
                 return Ok(());
             }
+            let library = runtime
+                .block_on(catalog.get_managed_library(serial))
+                .map_err(|e| TapeError::Catalog(e.to_string()))?
+                .ok_or_else(|| TapeError::NotReady(format!("FDB 中不存在已纳管带库 {serial}")))?
+                .to_library_config();
             let namespace = args.handoff_namespace.unwrap();
-            let provider = executor::OfflineSgProvider(SgProvider {
-                changer_serial: Some(library.changer_serial.clone()),
-                changer_target_port: library.changer_target_port.clone(),
-                drive_serials: library.drive_serials.clone(),
-            });
+            let provider = executor::OfflineSgProvider::new(
+                SgProvider {
+                    changer_serial: Some(library.changer_serial.clone()),
+                    changer_target_port: library.changer_target_port.clone(),
+                    drive_serials: library.drive_serials.clone(),
+                },
+                args.offline_sg_paths.clone(),
+            )
+            .with_identity_exclusions(args.offline_sg_exclude_paths.clone());
             if let Some(operation) = args.shared_ie_layout_operation {
                 let authorization = runtime.block_on(
                     tape_rs::daemon::http::shared_ie_gateway::SharedIeGatewayConfig::load_offline(
@@ -553,66 +529,9 @@ fn main() {
         }
         return;
     }
-    if args.expand_libraries_offline
-        || args.replace_drive_offline.is_some()
-        || args.remove_drive_offline.is_some()
-    {
-        let result = (|| -> tape_rs::error::Result<u64> {
-            require_handoff_peers_offline(&peers)?;
-            let value =
-                serde_json::from_slice(&std::fs::read(args.libraries_config.as_ref().unwrap())?)
-                    .map_err(|e| {
-                        tape_rs::error::TapeError::Ltfs(format!("多库配置 JSON 无效：{e}"))
-                    })?;
-            let config = tape_rs::daemon::multilib::LibrariesConfig::parse(&value)?;
-            let cluster_file = args.fdb_cluster_file.as_ref().expect("clap offline FDB");
-            let cluster = cluster_file.to_str().ok_or_else(|| {
-                tape_rs::error::TapeError::NotReady("FDB 集群文件路径需要有效 UTF-8".into())
-            })?;
-            let _network = unsafe { foundationdb::boot() };
-            let catalog = tape_rs::managed_catalog::ManagedCatalog::open(Some(cluster))
-                .map_err(|error| tape_rs::error::TapeError::Catalog(error.to_string()))?;
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            let manifest = args.data_dir.join("libraries.json");
-            let original = serde_json::from_slice(&std::fs::read(&manifest)?).map_err(|error| {
-                tape_rs::error::TapeError::Ltfs(format!("原带库配置无效：{error}"))
-            })?;
-            let original = tape_rs::daemon::multilib::LibrariesConfig::parse(&original)?
-                .load_additions(&args.data_dir)?;
-            runtime.block_on(require_offline_configuration_scope(
-                &catalog, &original, &config,
-            ))?;
-            if let Some(spec) = &args.replace_drive_offline {
-                let (old, new) = spec.split_once('=').ok_or_else(|| {
-                    tape_rs::error::TapeError::Ltfs("驱动更换格式应为 OLD=NEW".into())
-                })?;
-                if old.is_empty() || new.is_empty() || new.contains('=') {
-                    return Err(tape_rs::error::TapeError::Ltfs(
-                        "驱动更换格式应为非空的 OLD=NEW".into(),
-                    ));
-                }
-                config.replace_drive_offline(&args.data_dir, old, new)
-            } else if let Some(serial) = &args.remove_drive_offline {
-                config.remove_drive_offline(&args.data_dir, serial)
-            } else {
-                config.add_libraries_offline(&args.data_dir)
-            }
-        })();
-        match result {
-            Ok(index) => println!(
-                "已记录离线配置变更（本节点变更前 Raft 提交索引 {index}）；核对全部节点索引一致后再启动集群"
-            ),
-            Err(e) => {
-                eprintln!("离线配置变更失败：{e}");
-                std::process::exit(2);
-            }
-        }
-        return;
-    }
-    // 启动设备执行器前验证 FDB 路由；初始化屏障仅能为尚无活动路由的库创建。
+    // 启动设备执行器前验证 FDB 路由与已纳管带库清单。
     let mut fdb_routes = None;
+    let mut fdb_managed_libraries = None;
     let mut control_authority = None;
     let _fdb_network = if let Some(cluster_file) = args.fdb_cluster_file.as_ref() {
         let network = unsafe { foundationdb::boot() };
@@ -646,7 +565,10 @@ fn main() {
             control_authority = Some(reader);
         } else {
             match preflight_catalog(&args, cluster_file) {
-                Ok(routes) => fdb_routes = Some(routes),
+                Ok((routes, managed)) => {
+                    fdb_routes = Some(routes);
+                    fdb_managed_libraries = managed;
+                }
                 Err(error) => {
                     eprintln!("FDB 目录权威预检失败：{error}");
                     std::process::exit(2);
@@ -672,10 +594,11 @@ fn main() {
             .client_listen
             .as_deref()
             .expect("clap 已检查 HTTP 地址");
-        if let Err(error) = tape_rs::daemon::http::catalog::serve(
+        if let Err(error) = tape_rs::daemon::http::catalog::serve_metadata_scoped(
             listen,
             catalog,
             fdb_routes.expect("FDB 目录权威预检已经通过"),
+            args.changer_serial,
         ) {
             eprintln!("FDB 元数据 HTTP 监听失败：{error}");
             std::process::exit(2);
@@ -707,6 +630,7 @@ fn main() {
             storage,
             catalog: Arc::new(catalog),
             routes: fdb_routes.take().expect("FDB 活动路由预检已通过"),
+            managed_libraries: fdb_managed_libraries.take(),
         })
     } else {
         None
@@ -740,7 +664,7 @@ fn main() {
     let mode = match (control, drive_service) {
         (Some(control), None) => LibraryMode::ControlOnly(control),
         (None, Some(service)) => LibraryMode::DriveService(service),
-        (None, None) => LibraryMode::Bootstrap,
+        (None, None) => unreachable!("require_startup_mode 已拒绝无显式模式启动"),
         (Some(_), Some(_)) => unreachable!("clap 已检查互斥启动模式"),
     };
     if let Err(error) = run_libraries(args, peers, http_vip, mode) {
@@ -749,76 +673,19 @@ fn main() {
     }
 }
 
-/// Local Raft configuration records cannot alter an activated FDB device set.
-async fn require_offline_configuration_scope(
-    catalog: &tape_rs::managed_catalog::ManagedCatalog,
-    original: &tape_rs::daemon::multilib::LibrariesConfig,
-    config: &tape_rs::daemon::multilib::LibrariesConfig,
-) -> tape_rs::error::Result<()> {
-    use tape_rs::error::TapeError;
-
-    for library in &original.libraries {
-        let serial = &library.changer_serial;
-        let desired = config
-            .libraries
-            .iter()
-            .find(|entry| &entry.changer_serial == serial);
-        if !desired.is_some_and(|entry| entry.drive_serials == library.drive_serials) {
-            return Err(TapeError::NotReady(format!(
-                "带库 {serial} 的设备变更需要 FDB 设备身份迁移，离线 Raft 命令无法执行"
-            )));
-        }
-    }
-    for library in &config.libraries {
-        let serial = &library.changer_serial;
-        let route = catalog
-            .active_library_route(serial)
-            .await
-            .map_err(|error| TapeError::Catalog(error.to_string()))?;
-        if let Some(route) = route {
-            let devices = catalog
-                .drive_ha_devices(serial, route)
-                .await
-                .map_err(|error| TapeError::Catalog(error.to_string()))?;
-            let mut desired = library.drive_serials.clone();
-            desired.push(serial.clone());
-            desired.sort();
-            if devices.as_ref() != Some(&desired) {
-                return Err(TapeError::NotReady(format!(
-                    "带库 {serial} 已有 FDB 活动路由，离线 Raft 配置命令不能修改其活动设备集合"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn is_catalog_bootstrap_mode(args: &Args) -> bool {
-    !(args.fdb_metadata_readonly
+fn require_startup_mode(args: &Args) -> Result<(), &'static str> {
+    let explicit = args.fdb_metadata_readonly
         || args.fdb_owner_readonly
         || args.fdb_owner_writable
         || args.fdb_control_only
         || args.verify_library_release_offline.is_some()
         || args.verify_library_acquire_offline.is_some()
         || args.activate_logical_library_offline.is_some()
-        || args.apply_shared_ie_layout_offline.is_some()
-        || args.expand_libraries_offline
-        || args.replace_drive_offline.is_some()
-        || args.remove_drive_offline.is_some())
-}
-
-fn require_startup_mode(args: &Args) -> Result<(), &'static str> {
-    if !is_catalog_bootstrap_mode(args) {
-        return Ok(());
-    }
-    if args.fdb_cluster_file.is_none()
-        || args.libraries_config.is_none()
-        || args.client_listen.is_none()
-    {
-        return Err("初始化启动要求 --fdb-cluster-file、--libraries-config 和 --client-listen");
-    }
-    if args.http_vip.is_some() {
-        return Err("初始化启动只监听各节点的 HTTP 地址，不能启用 VIP");
+        || args.apply_shared_ie_layout_offline.is_some();
+    if !explicit {
+        return Err(
+            "必须显式指定服务模式（--fdb-owner-writable、--fdb-owner-readonly、--fdb-metadata-readonly、--fdb-control-only 或离线运维命令）",
+        );
     }
     Ok(())
 }
@@ -827,36 +694,18 @@ fn require_startup_mode(args: &Args) -> Result<(), &'static str> {
 fn preflight_catalog(
     args: &Args,
     cluster_file: &std::path::Path,
-) -> tape_rs::error::Result<
+) -> tape_rs::error::Result<(
     std::collections::BTreeMap<String, tape_rs::managed_catalog::ActiveLibraryRoute>,
-> {
+    Option<Vec<tape_rs::managed_catalog::ManagedPhysicalLibrary>>,
+)> {
     if args.fdb_control_only {
         return Err(tape_rs::error::TapeError::Ltfs(
             "control-only 必须复用固定 catalog 预检，禁止按原路径重连".into(),
         ));
     }
-    use tape_rs::daemon::multilib::LibrariesConfig;
     use tape_rs::error::TapeError;
     use tape_rs::managed_catalog::ManagedCatalog;
 
-    let serials = if let Some(path) = args.libraries_config.as_ref() {
-        let value = serde_json::from_slice(&std::fs::read(path)?)
-            .map_err(|error| TapeError::Ltfs(format!("多库配置 JSON 无效：{error}")))?;
-        let config = LibrariesConfig::parse(&value)?;
-        config.check_manifest(&args.data_dir)?;
-        config
-            .load_additions(&args.data_dir)?
-            .libraries
-            .into_iter()
-            .map(|library| library.changer_serial)
-            .collect::<Vec<_>>()
-    } else {
-        vec![
-            args.changer_serial
-                .clone()
-                .ok_or_else(|| TapeError::Ltfs("FDB 权威预检需要带库真实序列号".into()))?,
-        ]
-    };
     let cluster = cluster_file
         .to_str()
         .ok_or_else(|| TapeError::Ltfs("FDB 集群文件路径不是 UTF-8".into()))?;
@@ -865,27 +714,40 @@ fn preflight_catalog(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+
+    if args.fdb_owner_readonly || args.fdb_owner_writable {
+        let entries = runtime
+            .block_on(catalog.list_active_managed_libraries())
+            .map_err(|error| TapeError::Ltfs(format!("读取 FDB 受管带库清单失败：{error}")))?;
+        let mut active_routes = std::collections::BTreeMap::new();
+        let mut libraries = Vec::with_capacity(entries.len());
+        for (library, route) in entries {
+            active_routes.insert(library.changer_serial.clone(), route);
+            libraries.push(library);
+        }
+        return Ok((active_routes, Some(libraries)));
+    }
+
     let mut active_routes = std::collections::BTreeMap::new();
-    for serial in &serials {
+    if let Some(serial) = args.changer_serial.as_ref() {
         let active = runtime
             .block_on(catalog.active_library_route(serial))
             .map_err(|error| TapeError::Ltfs(format!("带库 {serial} 的 FDB 路由无效：{error}")))?;
-        if is_catalog_bootstrap_mode(args) {
-            if active.is_some() {
-                return Err(TapeError::Ltfs(format!(
-                    "带库 {serial} 已有 FDB 活动路由，禁止再启动初始化屏障"
-                )));
-            }
-        } else {
-            let route = active.ok_or_else(|| {
-                TapeError::Ltfs(format!(
-                    "带库 {serial} 尚未激活 FDB 路由，禁止启动 FDB 运行时"
-                ))
-            })?;
-            active_routes.insert(serial.clone(), route);
+        let route = active.ok_or_else(|| {
+            TapeError::Ltfs(format!(
+                "带库 {serial} 尚未激活 FDB 路由，禁止启动 FDB 运行时"
+            ))
+        })?;
+        active_routes.insert(serial.clone(), route);
+    } else {
+        let entries = runtime
+            .block_on(catalog.list_active_managed_libraries())
+            .map_err(|error| TapeError::Ltfs(format!("读取 FDB 受管带库清单失败：{error}")))?;
+        for (library, route) in entries {
+            active_routes.insert(library.changer_serial, route);
         }
     }
-    Ok(active_routes)
+    Ok((active_routes, None))
 }
 
 fn local_storage_budget(

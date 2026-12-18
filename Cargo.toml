@@ -67,3 +67,5 @@ rusqlite.workspace = true
 fdb = ["dep:foundationdb", "dep:futures-executor", "dep:crc32fast"]
 # 仅实验室故障验收；正常发行构建不包含设备提交暂停检查点。
 hardware-fault-tests = ["fdb"]
+# 为候选发现与在线纳管的集成测试启用内存设备夹具。
+onboarding-test-fixtures = []

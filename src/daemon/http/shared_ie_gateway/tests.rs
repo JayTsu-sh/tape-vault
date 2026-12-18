@@ -1,4 +1,6 @@
 use super::*;
+use crate::daemon::http::DynamicLibraryRegistry;
+use crate::daemon::multilib::LibraryConfig;
 use serde_json::Value;
 
 async fn query_gateway(
@@ -80,7 +82,9 @@ async fn local_cluster_reuses_identity_and_rejects_impersonation() {
             .await
             .is_err()
     );
-    let (serial, route, _, _) = native_route(&catalog).await;
+    let serial = format!("GW-{}", Uuid::new_v4());
+    let namespace = Uuid::new_v4();
+    let route = catalog.onboard_test_library(&serial, namespace).await.unwrap();
     let mut intent = json!({"version":1,"operation":Uuid::new_v4(),"release":Uuid::new_v4()});
     let plain = serde_json::from_value(intent.clone()).unwrap();
     config
@@ -97,10 +101,12 @@ async fn local_cluster_reuses_identity_and_rejects_impersonation() {
     );
     let second = path.with_extension("peer");
     let other = SharedIeGatewayConfig::local(second.clone(), domain, operator).unwrap();
-    let routes = BTreeMap::from([(serial.clone(), route)]);
+    let registry = DynamicLibraryRegistry::new_empty();
+    let first_registry = registry.clone();
+    let peer_registry = DynamicLibraryRegistry::from_routes(BTreeMap::from([(serial.clone(), route)]));
     tokio::task::spawn_blocking(move || {
-        serve(config, catalog.clone(), routes.clone())?;
-        serve(other, catalog, routes)
+        serve(config, catalog.clone(), first_registry)?;
+        serve(other, catalog, peer_registry)
     })
     .await
     .unwrap()
@@ -113,6 +119,17 @@ async fn local_cluster_reuses_identity_and_rejects_impersonation() {
         query_gateway(&path, "UNKNOWN", domain, &[]).await.0,
         StatusCode::NOT_FOUND
     );
+    assert_eq!(query_gateway(&path, &serial, domain, &[]).await.0, StatusCode::NOT_FOUND);
+    registry.upsert_metadata_route(
+        LibraryConfig {
+            changer_serial: serial.clone(),
+            changer_target_port: None,
+            drive_serials: vec![format!("DRV-{namespace}")],
+        },
+        route,
+        None,
+    );
+    assert_eq!(query_gateway(&path, &serial, domain, &[]).await.0, StatusCode::OK);
     let request = hyper::Request::get("/admin/shared-ie/domain")
         .header("host", "localhost")
         .body(Full::new(Bytes::new()))
@@ -157,7 +174,7 @@ async fn local_cluster_reuses_identity_and_rejects_impersonation() {
 fn serve(
     config: SharedIeGatewayConfig,
     catalog: Arc<ManagedCatalog>,
-    routes: BTreeMap<String, ActiveLibraryRoute>,
+    registry: DynamicLibraryRegistry,
 ) -> io::Result<()> {
     let file = config.listen.with_extension("json");
     let value = if config.local_root.is_some() {
@@ -168,24 +185,7 @@ fn serve(
     std::fs::write(&file, value.to_string())?;
     let prepared = Gateway::prepare(&file, &catalog);
     std::fs::remove_file(file)?;
-    prepared?.serve(catalog, routes)
-}
-
-async fn native_route(catalog: &ManagedCatalog) -> (String, ActiveLibraryRoute, Uuid, Vec<Value>) {
-    let serial = format!("GW-{}", Uuid::new_v4());
-    let challenge = Uuid::new_v4();
-    let barriers: Vec<_> = (1..=3).map(|node| json!({"version":1,"library_serial":serial,
-        "challenge":challenge,"node_id":node,"term":7,"leader":2,"role":if node==2 {"Leader"} else {"Follower"},
-        "members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,
-        "applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,
-        "catalog_empty":true,"devices":[serial,"SIMDRV0000"]})).collect();
-    let proof =
-        crate::managed_catalog::verify_native_barriers(&serial, challenge, &barriers).unwrap();
-    let route = catalog
-        .initialize_native_drive_library(Uuid::new_v4(), &proof)
-        .await
-        .unwrap();
-    (serial, route, challenge, barriers)
+    prepared?.serve(catalog, registry)
 }
 
 #[tokio::test]

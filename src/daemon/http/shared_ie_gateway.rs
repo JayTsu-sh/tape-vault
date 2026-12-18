@@ -1,7 +1,7 @@
 //! Dedicated Unix ingress for authenticated physical I/E administration.
 
 use crate::managed_catalog::{
-    ActiveLibraryRoute, CatalogError, DoorRequest, DoorScope, HistoryReview, IntakeRequest,
+    CatalogError, DoorRequest, DoorScope, HistoryReview, IntakeRequest,
     ManagedCatalog, MoveBatchScope, PrepareIntake, PrepareMoveBatch, RemovalReconciliation,
     SharedIeHandoffRequest, SharedIeLayoutIntent,
 };
@@ -229,7 +229,7 @@ impl SharedIeGatewayConfig {
 struct Context {
     config: SharedIeGatewayConfig,
     catalog: Arc<ManagedCatalog>,
-    routes: BTreeMap<String, ActiveLibraryRoute>,
+    registry: super::DynamicLibraryRegistry,
     requests: Semaphore,
 }
 
@@ -286,7 +286,7 @@ impl Gateway {
     pub fn serve(
         self,
         catalog: Arc<ManagedCatalog>,
-        routes: BTreeMap<String, ActiveLibraryRoute>,
+        registry: super::DynamicLibraryRegistry,
     ) -> io::Result<()> {
         let Self(config, Endpoint(listener, socket_path)) = self;
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -301,7 +301,7 @@ impl Gateway {
         let app = router(Arc::new(Context {
             config,
             catalog,
-            routes,
+            registry,
             requests: Semaphore::new(32),
         }));
         std::thread::Builder::new()
@@ -561,7 +561,7 @@ async fn inspect(
     {
         return error(status, code);
     }
-    let Some(&route) = ctx.routes.get(&serial) else {
+    let Some(route) = ctx.registry.route(&serial) else {
         return error(StatusCode::NOT_FOUND, "library_not_found");
     };
     match ctx
@@ -597,7 +597,7 @@ async fn prepare_layout(
     {
         return error(status, code);
     }
-    let Some(&route) = ctx.routes.get(&serial) else {
+    let Some(route) = ctx.registry.route(&serial) else {
         return error(StatusCode::NOT_FOUND, "library_not_found");
     };
     let Ok(Ok(body)) = tokio::time::timeout(
@@ -656,7 +656,7 @@ async fn review_history(
     let Ok(_permit) = ctx.requests.try_acquire() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
     };
-    let Some(&route) = ctx.routes.get(&serial) else {
+    let Some(route) = ctx.registry.route(&serial) else {
         return error(StatusCode::NOT_FOUND, "library_not_found");
     };
     if let Err((status, code)) =
@@ -709,7 +709,7 @@ async fn prepare_handoff_manifest(
     let Ok(_permit) = ctx.requests.try_acquire() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
     };
-    let Some(&route) = ctx.routes.get(&serial) else {
+    let Some(route) = ctx.registry.route(&serial) else {
         return error(StatusCode::NOT_FOUND, "library_not_found");
     };
     if let Err((status, code)) =
@@ -773,7 +773,7 @@ async fn restore_pickup(
     let Ok(_permit) = ctx.requests.try_acquire() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
     };
-    let Some(&route) = ctx.routes.get(&serial) else {
+    let Some(route) = ctx.registry.route(&serial) else {
         return error(StatusCode::NOT_FOUND, "library_not_found");
     };
     if let Err((status, code)) =
@@ -822,7 +822,7 @@ async fn reconcile_legacy_export(
     let Ok(_permit) = ctx.requests.try_acquire() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
     };
-    let Some(&route) = ctx.routes.get(&serial) else {
+    let Some(route) = ctx.registry.route(&serial) else {
         return error(StatusCode::NOT_FOUND, "library_not_found");
     };
     if let Err((status, code)) =
@@ -888,7 +888,7 @@ async fn reconcile_removal(
     let Ok(_permit) = ctx.requests.try_acquire() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
     };
-    let Some(&route) = ctx.routes.get(&serial) else {
+    let Some(route) = ctx.registry.route(&serial) else {
         return error(StatusCode::NOT_FOUND, "library_not_found");
     };
     let Ok(Ok(bytes)) = tokio::time::timeout(
@@ -1038,7 +1038,7 @@ async fn request_door(
     let Ok(_permit) = ctx.requests.try_acquire() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
     };
-    let Some(&route) = ctx.routes.get(serial) else {
+    let Some(route) = ctx.registry.route(serial) else {
         return error(StatusCode::NOT_FOUND, "library_not_found");
     };
     let Ok(Ok(bytes)) = tokio::time::timeout(
@@ -1114,7 +1114,7 @@ async fn door_status(
     let Ok(_permit) = ctx.requests.try_acquire() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
     };
-    let Some(&route) = ctx.routes.get(&serial) else {
+    let Some(route) = ctx.registry.route(&serial) else {
         return error(StatusCode::NOT_FOUND, "library_not_found");
     };
     let task = match ctx
@@ -1206,7 +1206,7 @@ async fn request_ie_inbound(
     let Ok(_permit) = ctx.requests.try_acquire() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
     };
-    let Some(&route) = ctx.routes.get(&serial) else {
+    let Some(route) = ctx.registry.route(&serial) else {
         return error(StatusCode::NOT_FOUND, "library_not_found");
     };
     let Ok(Ok(bytes)) = tokio::time::timeout(
@@ -1306,7 +1306,7 @@ async fn intake_status(
     let Ok(_permit) = ctx.requests.try_acquire() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "http_busy");
     };
-    let Some(&route) = ctx.routes.get(&serial) else {
+    let Some(route) = ctx.registry.route(&serial) else {
         return error(StatusCode::NOT_FOUND, "library_not_found");
     };
     let intake = match ctx
@@ -1409,7 +1409,8 @@ async fn prepare_inbound(
     if request.management_domain != ctx.config.management_domain {
         return error(StatusCode::BAD_REQUEST, "management_domain_mismatch");
     }
-    let scope = match ctx.catalog.intake_scope(&ctx.routes, &request).await {
+    let routes = ctx.registry.routes_snapshot();
+    let scope = match ctx.catalog.intake_scope(&routes, &request).await {
         Ok(scope) => scope,
         Err(e) => {
             return unscoped_door_error(
@@ -1437,7 +1438,7 @@ async fn prepare_inbound(
     }
     match ctx
         .catalog
-        .prepare_intake(&ctx.routes, principal, &request, &scope)
+        .prepare_intake(&routes, principal, &request, &scope)
         .await
     {
         Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
@@ -1475,9 +1476,10 @@ async fn prepare_batch(State(ctx): State<Arc<Context>>, request: Request) -> Res
     if request.normalize().is_err() {
         return error(StatusCode::BAD_REQUEST, "invalid_move_batch");
     }
+    let routes = ctx.registry.routes_snapshot();
     let preview = match ctx
         .catalog
-        .preview_move_batch(&ctx.routes, principal, &request)
+        .preview_move_batch(&routes, principal, &request)
         .await
     {
         Ok(preview) => preview,
@@ -1488,7 +1490,7 @@ async fn prepare_batch(State(ctx): State<Arc<Context>>, request: Request) -> Res
     let explicit_logical = request
         .library
         .as_ref()
-        .is_some_and(|name| !ctx.routes.contains_key(name));
+        .is_some_and(|name| !routes.contains_key(name));
     if explicit_logical && scopes.is_empty() {
         return error(StatusCode::FORBIDDEN, "shared_ie_forbidden");
     }
@@ -1514,7 +1516,7 @@ async fn prepare_batch(State(ctx): State<Arc<Context>>, request: Request) -> Res
     }
     match ctx
         .catalog
-        .prepare_move_batch(&ctx.routes, principal, &request, &preview, &denied)
+        .prepare_move_batch(&routes, principal, &request, &preview, &denied)
         .await
     {
         Ok(receipt) => super::json_reply(StatusCode::OK, receipt),
@@ -1585,7 +1587,7 @@ async fn submit_batch(State(ctx): State<Arc<Context>>, request: Request) -> Resp
     match ctx
         .catalog
         .submit_move_batch(
-            &ctx.routes,
+            &ctx.registry.routes_snapshot(),
             principal,
             &request,
             &preview,

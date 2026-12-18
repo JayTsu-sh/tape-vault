@@ -66,6 +66,234 @@ pub fn libraries(value: Value, output: ListOutput) -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+fn join_strings(value: &Value) -> String {
+    let items: Vec<&str> = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if items.is_empty() {
+        "-".into()
+    } else {
+        items.join(",")
+    }
+}
+
+fn format_nodes_summary(row: &Value) -> String {
+    let total_drives = row["drive_serials"].as_array().map(Vec::len).unwrap_or(0);
+    let parts: Vec<String> = row["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|node| {
+            let id = text(&node["node_id"]);
+            let ch = if node["changer_visible"].as_bool() == Some(true) {
+                "changer,"
+            } else {
+                ""
+            };
+            let visible = node["visible_drives"].as_array().map(Vec::len).unwrap_or(0);
+            format!("{id}({ch}{visible}/{total_drives})")
+        })
+        .collect();
+    if parts.is_empty() {
+        "-".into()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn format_pr_summary(row: &Value) -> String {
+    let items = row["pr_status"].as_array();
+    let Some(items) = items else {
+        return "-".into();
+    };
+    if items.is_empty() {
+        return "unknown".into();
+    }
+    let occupied: Vec<&str> = items
+        .iter()
+        .filter(|item| item["pr_occupied"].as_bool() == Some(true))
+        .filter_map(|item| item["serial"].as_str())
+        .collect();
+    if !occupied.is_empty() {
+        return format!("occupied({})", occupied.join(","));
+    }
+    if items
+        .iter()
+        .any(|item| item["pr_occupied"].as_bool() == Some(true))
+    {
+        return "occupied".into();
+    }
+    if items.iter().any(|item| item["error"].is_string()) {
+        return "error".into();
+    }
+    if items
+        .iter()
+        .any(|item| item["pr_unsupported"].as_bool() == Some(true))
+    {
+        return "unsupported".into();
+    }
+    if items
+        .iter()
+        .any(|item| item["visible"].as_bool() != Some(true))
+    {
+        return "unknown".into();
+    }
+    if items.iter().all(|item| {
+        item["visible"].as_bool() == Some(true)
+            && item["pr_occupied"].as_bool() == Some(false)
+            && item["pr_unsupported"].as_bool() == Some(false)
+            && item["error"].is_null()
+    }) {
+        return "clear".into();
+    }
+    "unknown".into()
+}
+
+fn format_blocking_reasons(row: &Value) -> String {
+    let parts: Vec<String> = row["blocking_reasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|reason| {
+            let code = text(&reason["code"]);
+            match reason["device_serial"].as_str() {
+                Some(serial) if !serial.is_empty() => format!("{code}({serial})"),
+                _ => code,
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        "-".into()
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn warn_node_errors(node_errors: &[Value]) {
+    if node_errors.is_empty() {
+        return;
+    }
+    eprintln!("警告：以下节点发现失败或超时，当前结果可能不完整：");
+    for err in node_errors {
+        let node_id = text(&err["node_id"]);
+        let endpoint = err["endpoint"].as_str().unwrap_or("-");
+        let code = text(&err["code"]);
+        let message = text(&err["message"]);
+        eprintln!("  - 节点 {node_id} ({endpoint}) [{code}]: {message}");
+    }
+}
+
+pub fn discover(value: Value, output: ListOutput) -> Result<(), Box<dyn std::error::Error>> {
+    let candidates = value["candidates"]
+        .as_array()
+        .ok_or("带库发现响应缺少 candidates 数组")?;
+    let node_errors = value["node_errors"]
+        .as_array()
+        .ok_or("带库发现响应缺少 node_errors 数组")?;
+
+    if json(&value, output.json, output.jsonpp) {
+        warn_node_errors(node_errors);
+        return Ok(());
+    }
+
+    let rows: Vec<[String; 8]> = candidates
+        .iter()
+        .map(|row| {
+            let vendor_product = format!(
+                "{} {}",
+                row["vendor"].as_str().unwrap_or(""),
+                row["product"].as_str().unwrap_or("")
+            )
+            .trim()
+            .to_owned();
+            let eligible = match row["eligible"].as_bool() {
+                Some(true) => "yes".into(),
+                Some(false) => "no".into(),
+                None => "-".into(),
+            };
+            [
+                text(&row["changer_serial"]),
+                if vendor_product.is_empty() {
+                    "-".into()
+                } else {
+                    vendor_product
+                },
+                join_strings(&row["drive_serials"]),
+                format_nodes_summary(row),
+                join_strings(&row["changer_target_ports"]),
+                format_pr_summary(row),
+                eligible,
+                format_blocking_reasons(row),
+            ]
+        })
+        .collect();
+
+    print!(
+        "{}",
+        super::table::render(
+            [
+                "Changer serial",
+                "Vendor/Product",
+                "Drives",
+                "Nodes",
+                "FC target ports",
+                "PR",
+                "Eligible",
+                "Blocking reasons",
+            ],
+            &rows,
+            &[],
+            !output.no_header
+        )
+    );
+    warn_node_errors(node_errors);
+    for warning in value["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        eprintln!("警告：{warning}");
+    }
+    Ok(())
+}
+
+pub fn onboard_receipt(
+    value: Value,
+    compact_json: bool,
+    pretty_json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if json(&value, compact_json, pretty_json) {
+        return Ok(());
+    }
+    let phase = match value["phase"].as_str() {
+        Some("onboarding") => "onboarding (纳管中，等待带库初始化与首次库存同步)".to_owned(),
+        Some("blocked") => "blocked (已阻塞，修复原因后可使用原请求文件重试)".to_owned(),
+        Some("online") => "online (已上线)".to_owned(),
+        _ => text(&value["phase"]),
+    };
+    let mut rows = vec![
+        ["Operation".into(), text(&value["operation"])],
+        ["Changer serial".into(), text(&value["changer_serial"])],
+        ["Name".into(), text(&value["name"])],
+        ["Namespace".into(), text(&value["namespace"])],
+        ["Phase".into(), phase],
+        ["FC target port".into(), text(&value["changer_target_port"])],
+        ["Drives".into(), join_strings(&value["drive_serials"])],
+    ];
+    if value.get("reason").is_some_and(|v| !v.is_null())
+        || value["phase"].as_str() == Some("blocked")
+    {
+        rows.push(["Reason".into(), text(&value["reason"])]);
+    }
+    rows.push(["Updated at".into(), text(&value["updated_at_millis"])]);
+    print!("{}", super::table::render(["", ""], &rows, &[], false));
+    Ok(())
+}
+
 pub fn show(value: Value, output: ShowOutput) -> Result<(), Box<dyn std::error::Error>> {
     let payload = value.get("tape").unwrap_or(&value);
     let value = if let Some(attribute) = output.attribute {
@@ -219,4 +447,56 @@ pub fn tape(
         None
     };
     show(fdb.tape_inventory_entry(&serial, pool, barcode)?, output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_pr_summary;
+    use serde_json::json;
+
+    #[test]
+    fn format_pr_summary_distinguishes_clear_occupied_error_unsupported_and_unknown() {
+        let clear = json!({
+            "pr_status": [
+                {"serial": "CH-1", "visible": true, "pr_occupied": false, "pr_unsupported": false},
+                {"serial": "DR-1", "visible": true, "pr_occupied": false, "pr_unsupported": false}
+            ]
+        });
+        assert_eq!(format_pr_summary(&clear), "clear");
+
+        let invisible = json!({
+            "pr_status": [
+                {"serial": "CH-1", "visible": true, "pr_occupied": false, "pr_unsupported": false},
+                {"serial": "DR-MISSING", "visible": false, "pr_occupied": false, "pr_unsupported": false}
+            ]
+        });
+        assert_eq!(format_pr_summary(&invisible), "unknown");
+
+        let unsupported = json!({
+            "pr_status": [
+                {"serial": "CH-1", "visible": true, "pr_occupied": false, "pr_unsupported": true},
+                {"serial": "DR-1", "visible": true, "pr_occupied": false, "pr_unsupported": false}
+            ]
+        });
+        assert_eq!(format_pr_summary(&unsupported), "unsupported");
+
+        let probe_err = json!({
+            "pr_status": [
+                {"serial": "CH-1", "visible": true, "pr_occupied": false, "pr_unsupported": false, "error": "SCSI error"},
+                {"serial": "DR-1", "visible": true, "pr_occupied": false, "pr_unsupported": true}
+            ]
+        });
+        assert_eq!(format_pr_summary(&probe_err), "error");
+
+        let occupied = json!({
+            "pr_status": [
+                {"serial": "CH-1", "visible": true, "pr_occupied": false, "pr_unsupported": true},
+                {"serial": "DR-1", "visible": true, "pr_occupied": true, "pr_unsupported": false}
+            ]
+        });
+        assert_eq!(format_pr_summary(&occupied), "occupied(DR-1)");
+
+        let empty = json!({"pr_status": []});
+        assert_eq!(format_pr_summary(&empty), "unknown");
+    }
 }

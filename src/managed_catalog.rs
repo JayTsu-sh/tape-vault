@@ -41,7 +41,6 @@ use copy_records::{
     StoredCopy, decode_copy, decode_stored_copy, encode_physical_copy, encode_reclaimed_copy,
 };
 mod control;
-pub(crate) use control::ChangerRescanSample;
 pub use control::management::handoff::{LibraryHandoff, LibraryHandoffPhase};
 pub use control::notifications::tape_inventory_state;
 pub(crate) use control::reclaim::{
@@ -56,6 +55,8 @@ pub(crate) use control::reclaim::{
 use control::tape_monitor;
 pub(crate) use control::validate_barcode;
 pub(crate) use control::validate_physical_serial;
+pub(crate) use control::{ChangerRescanSample, inventory_observation_is_fresh};
+pub(crate) use control::{MAX_INVENTORY_OWNER_EPOCH, validate_changer_inventory};
 pub use tape_monitor::{
     TapeCapacity, TapeMediaFault, TapeMonitorError, TapeMonitorRecord, TapeMonitorSample,
 };
@@ -83,7 +84,9 @@ pub(crate) use drive_ownership::recall::{
     DriveRecall, RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan, RecallRequest,
     WriteRecall,
 };
-pub(crate) use drive_ownership::{DriveReadOwner, ReadCatalogFence, RecallMount};
+pub(crate) use drive_ownership::{
+    DeviceFencePlan, DriveReadOwner, InitialRegistrationUpdate, ReadCatalogFence, RecallMount,
+};
 mod ee_internal;
 mod history;
 mod import_materialize;
@@ -111,7 +114,16 @@ pub use node_mutation::{
 pub use physical::{
     ActiveFileIntent, PreparedActiveFile, prepare_active_file, prepare_committed_active_file,
 };
+mod library_registry;
+pub(crate) use library_registry::{
+    ONBOARD_CHECK_WINDOW, ONBOARD_PROOF_TIMEOUT, OnboardCheck, validate_onboard_scope,
+    validate_onboard_serial,
+};
 mod native_init;
+pub use library_registry::{
+    LibraryOnboardInput, LibraryOnboardOutcome, LibraryOnboardPhase, LibraryOnboardRecord,
+    ManagedPhysicalLibrary, OnboardLookupState,
+};
 mod requests;
 mod reservation;
 mod retired_nodes;
@@ -123,13 +135,13 @@ mod s3_upload;
 #[cfg(test)]
 pub(crate) use native_init::archived_reclaim_fixture_rows;
 pub(crate) use native_init::{ArchivedNativeExpectation, verify_archived_native_source};
-pub use native_init::{VerifiedNativeBarrier, verify_native_barriers};
 pub use s3_rename::S3RenameInput;
 mod staged_import;
 mod staged_sources;
 pub use body_layouts::{PhysicalPlanProvenance, PlanExtents, VerifiedPhysicalPlan};
 pub use cleanup::PurgeProgress;
 pub use control::ReplicaRead;
+pub(crate) use control::S3BucketLookup;
 pub use control::{
     ActivePoolCreation, AssignExecution, AssignPhase, AssignPlan, AutomaticMediaAction,
     AutomaticMediaCommand, AutomaticMediaPlan, ControlOutcome, FilesystemNodeTask,
@@ -212,6 +224,10 @@ const FULL_HISTORY_HINT_KIND: u8 = 0x81;
 pub(super) const RECLAIM_COPY_GROUP_DOMAIN: u8 = 0x82;
 // Explicit group-only qualification; disjoint from group operation history.
 pub(super) const RECLAIM_GROUP_ONLY_DOMAIN: u8 = 0x83;
+// Authoritative physical library registry and device ownership index.
+const LIBRARY_REGISTRY_KIND: u8 = 0x84;
+// Online physical library onboarding operation receipts and active pointers.
+const LIBRARY_ONBOARD_KIND: u8 = 0x85;
 const MAX_PAGE: usize = 1000;
 const MAX_NAME: usize = 255;
 const MAX_POOL_PATH_BYTES: usize = 2048;

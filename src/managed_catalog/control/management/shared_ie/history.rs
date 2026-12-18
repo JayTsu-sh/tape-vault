@@ -15,6 +15,7 @@ impl ManagedCatalog {
         &self,
         ns: Uuid,
         serial: &str,
+        drive: &str,
         barcode: &str,
         volume: Uuid,
         bind: bool,
@@ -50,7 +51,7 @@ impl ManagedCatalog {
         }
         drive_ownership::store(
             &tr,
-            &drive_ownership::owner_key(ns, serial, "SIMDRV0000"),
+            &drive_ownership::owner_key(ns, serial, drive),
             drive_ownership::Record {
                 claim: DeviceClaim {
                     node: 1,

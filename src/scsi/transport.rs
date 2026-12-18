@@ -61,7 +61,28 @@ impl DriveMountGeneration {
     }
 }
 
+/// A transport may attest that a local guard refused a write before dispatch.
+/// Once handed to a transport, an error alone does not prove non-execution.
+pub enum ScsiWriteDispatch {
+    NotDispatched(TapeError),
+    Dispatched(Result<ScsiResult>),
+}
+
+impl ScsiWriteDispatch {
+    pub(crate) fn into_result(self) -> Result<ScsiResult> {
+        match self {
+            Self::NotDispatched(error) => Err(error),
+            Self::Dispatched(result) => result,
+        }
+    }
+}
+
 pub trait ScsiTransport {
+    /// 等待已绑定设备的路径核验。返回 true 时，调用方须重新核验执行许可。
+    fn wait_for_device_path(&self, _permit_deadline: std::time::Instant) -> Result<bool> {
+        Ok(false)
+    }
+
     /// 无数据传输的命令。
     fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult>;
 
@@ -70,6 +91,15 @@ pub trait ScsiTransport {
 
     /// 把 `buf` 写入设备。
     fn execute_write(&self, cdb: &[u8], buf: &[u8], timeout_ms: u32) -> Result<ScsiResult>;
+
+    fn execute_write_with_dispatch(
+        &self,
+        cdb: &[u8],
+        buf: &[u8],
+        timeout_ms: u32,
+    ) -> ScsiWriteDispatch {
+        ScsiWriteDispatch::Dispatched(self.execute_write(cdb, buf, timeout_ms))
+    }
 
     /// 本句柄观察到的状态变化代数；未实现的transport不允许复用可写卷会话。
     /// 必须在错误/UA被重试层消费前更新；修改或定位命令也使旧快照失效。

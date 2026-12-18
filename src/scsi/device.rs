@@ -178,7 +178,18 @@ fn configure_reserved_buffer(fd: &OwnedFd, path: &str) {
 }
 
 impl ScsiDevice {
-    /// 打开 SCSI 通用设备（/dev/sg*）
+    /// 读取已打开的 sg 文件描述符所对应的 H:C:T:L。
+    pub(crate) fn scsi_address(&self) -> Result<String> {
+        let mut id = super::sg_io::SgScsiId::default();
+        // SG_GET_SCSI_ID writes a fixed-size sg_scsi_id into this live buffer.
+        unsafe { super::sg_io::sg_get_scsi_id(self.fd.as_raw_fd(), &mut id)? };
+        Ok(format!(
+            "{}:{}:{}:{}",
+            id.host, id.channel, id.target, id.lun
+        ))
+    }
+
+    /// 打开 SCSI 通用设备（/dev/sg*）。
     pub fn open(path: &str) -> Result<Self> {
         // 非阻塞打开：别的进程以 O_EXCL 持有该 sg 节点时（IBM LTFS 对它自己的驱动器就是这样），
         // 阻塞式 open 会在内核 sg_open/open_wait 里无限等待。O_NONBLOCK 下立即得到 EBUSY。

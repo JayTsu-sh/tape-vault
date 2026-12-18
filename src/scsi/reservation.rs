@@ -125,6 +125,17 @@ pub fn read_status(dev: &dyn ScsiTransport) -> Result<PrStatus> {
     read_status_with(|action| pr_in(dev, action))
 }
 
+/// 发现阶段区分首次读失败与已取得部分 PR 证据后的失败。
+pub(crate) fn read_discovery_status(dev: &dyn ScsiTransport) -> (Result<PrStatus>, bool) {
+    let mut failed_before_keys = false;
+    let result = read_status_with(|action| {
+        let result = pr_in(dev, action);
+        failed_before_keys |= action == SA_IN_READ_KEYS && result.is_err();
+        result
+    });
+    (result, failed_before_keys)
+}
+
 fn pr_payload(raw: &[u8]) -> Result<(u32, &[u8])> {
     let header = raw.get(..8).ok_or(TapeError::InvalidResponse {
         expected: 8,
@@ -139,7 +150,7 @@ fn pr_payload(raw: &[u8]) -> Result<(u32, &[u8])> {
     Ok((generation, payload))
 }
 
-fn read_status_with(pr_in: impl Fn(u8) -> Result<Vec<u8>>) -> Result<PrStatus> {
+fn read_status_with(mut pr_in: impl FnMut(u8) -> Result<Vec<u8>>) -> Result<PrStatus> {
     let k = pr_in(SA_IN_READ_KEYS)?;
     let (generation, registrations) = pr_payload(&k)?;
     let (entries, tail) = registrations.as_chunks::<8>();
@@ -230,6 +241,117 @@ pub(crate) fn fence_expected(
     prior: Option<ReservationKey>,
 ) -> Result<FenceOutcome> {
     fence_inner(dev, key, FenceTarget::Known(prior))
+}
+
+/// Rekey only after the old local executor has durably certified a clean stop.
+#[cfg(feature = "fdb")]
+pub(crate) fn rekey_quiesced(
+    dev: &dyn ScsiTransport,
+    prior: ReservationKey,
+    next: ReservationKey,
+) -> Result<FenceOutcome> {
+    let before = read_handoff_status(dev)?;
+    if !FenceTarget::Known(Some(prior)).matches(&before, None) {
+        return Ok(FenceOutcome::Unconfirmed {
+            reason: "停机轮次原持久预留未确认".into(),
+            status: Some(before),
+        });
+    }
+    // REGISTER with the prior key is conditional on this exact I_T nexus.
+    pr_out(dev, SA_OUT_REGISTER, 0, prior.0, next.0)?;
+    let after = read_handoff_status(dev)?;
+    if FenceTarget::Known(Some(next)).matches(&after, None) && after.generation != before.generation
+    {
+        Ok(FenceOutcome::Fenced { before, after })
+    } else {
+        Ok(FenceOutcome::Unconfirmed {
+            reason: "停机设备轮次更新后的持久预留未确认".into(),
+            status: Some(after),
+        })
+    }
+}
+
+/// Settle an initial fencing attempt's exact registrations. The caller has
+/// checked the keys against the FDB intent and has not admitted media I/O.
+#[cfg(feature = "fdb")]
+pub(crate) fn fence_initial_registrations(
+    dev: &dyn ScsiTransport,
+    observed_keys: &[u64],
+    local_key: Option<ReservationKey>,
+    next: ReservationKey,
+) -> Result<FenceOutcome> {
+    let before = read_handoff_status(dev)?;
+    if before.keys.len() != observed_keys.len()
+        || before
+            .keys
+            .iter()
+            .enumerate()
+            .any(|(index, key)| before.keys[..index].contains(key) || !observed_keys.contains(key))
+        || before.holder.is_some_and(|(key, kind)| {
+            !observed_keys.contains(&key) || kind != PR_TYPE_EXCLUSIVE_ACCESS
+        })
+    {
+        return Ok(FenceOutcome::Unconfirmed {
+            reason: "首次隔离的原 PR 注册已变化".into(),
+            status: Some(before),
+        });
+    }
+    // REGISTER with the original key can proceed only on that exact I_T nexus.
+    let previous_key = local_key.map_or(0, |key| key.0);
+    pr_out(dev, SA_OUT_REGISTER, 0, previous_key, next.0)?;
+    let registered = read_handoff_status(dev)?;
+    if !registered.keys.contains(&next.0)
+        || registered.keys.contains(&previous_key)
+        || registered.keys.iter().enumerate().any(|(index, key)| {
+            registered.keys[..index].contains(key)
+                || (*key != next.0 && !observed_keys.contains(key))
+        })
+    {
+        return Ok(FenceOutcome::Unconfirmed {
+            reason: "首次隔离接续期间出现其他 PR 注册".into(),
+            status: Some(registered),
+        });
+    }
+    let settled = if registered.keys.as_slice() == [next.0] {
+        registered
+    } else {
+        for key in registered.keys.iter().copied().filter(|key| *key != next.0) {
+            pr_out(
+                dev,
+                SA_OUT_PREEMPT_ABORT,
+                PR_TYPE_EXCLUSIVE_ACCESS,
+                next.0,
+                key,
+            )?;
+        }
+        read_handoff_status(dev)?
+    };
+    if settled.keys.as_slice() != [next.0]
+        || settled
+            .holder
+            .is_some_and(|holder| holder != (next.0, PR_TYPE_EXCLUSIVE_ACCESS))
+    {
+        return Ok(FenceOutcome::Unconfirmed {
+            reason: "首次隔离的原 PR 注册尚未结清".into(),
+            status: Some(settled),
+        });
+    }
+    if settled.holder.is_none() {
+        pr_out(dev, SA_OUT_RESERVE, PR_TYPE_EXCLUSIVE_ACCESS, next.0, 0)?;
+    }
+    let after = read_handoff_status(dev)?;
+    Ok(
+        if FenceTarget::Known(Some(next)).matches(&after, None)
+            && after.generation != before.generation
+        {
+            FenceOutcome::Fenced { before, after }
+        } else {
+            FenceOutcome::Unconfirmed {
+                reason: "首次隔离接管后的持久预留未确认".into(),
+                status: Some(after),
+            }
+        },
+    )
 }
 
 enum FenceTarget {
@@ -370,6 +492,87 @@ pub fn verify_holder(dev: &dyn ScsiTransport, key: ReservationKey) -> Result<()>
     verify_reported_holder(dev, key, read_status(dev)?)
 }
 
+/// 首次上线须核验一致 PR 快照中的唯一注册与对应独占预留。
+#[cfg(feature = "fdb")]
+pub(crate) fn verify_initial_online_holder(
+    dev: &dyn ScsiTransport,
+    key: ReservationKey,
+) -> Result<()> {
+    let observed = read_strict_status(dev)?;
+    let sole_registration = observed.keys.as_slice() == [key.0];
+    verify_reported_holder(dev, key, observed)?;
+    if !sole_registration {
+        return Err(TapeError::NotReady(format!(
+            "设备 {} 的本轮预留存在额外 PR 注册",
+            dev.identity()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) mod onboard_pr_fixture {
+    use super::*;
+    use crate::scsi::{device::ScsiResult, onboarding_test_fixture::SimTransport};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum ReadFault {
+        TruncatedKeys,
+        ChangedGeneration,
+        ExtraRegistration,
+        NonLuScope,
+    }
+
+    pub(crate) struct PrRead(
+        pub(crate) SimTransport,
+        pub(crate) Arc<Mutex<Option<ReadFault>>>,
+    );
+
+    impl ScsiTransport for PrRead {
+        fn identity(&self) -> &str {
+            self.0.identity()
+        }
+
+        fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+            let mut reply = self.0.execute_read(cdb, data, timeout)?;
+            if cdb[0] != crate::scsi::cdb::opcode::PERSISTENT_RESERVE_IN {
+                return Ok(reply);
+            }
+            let mut pending = self.1.lock().unwrap();
+            match (*pending, cdb[1] & 0x1f) {
+                (Some(ReadFault::TruncatedKeys), SA_IN_READ_KEYS) => {
+                    data[4..8].copy_from_slice(&16u32.to_be_bytes());
+                    reply.transferred = 16;
+                }
+                (Some(ReadFault::ChangedGeneration), SA_IN_READ_RESERVATION) => {
+                    let generation = u32::from_be_bytes(data[..4].try_into().unwrap());
+                    data[..4].copy_from_slice(&generation.wrapping_add(1).to_be_bytes());
+                }
+                (Some(ReadFault::ExtraRegistration), SA_IN_READ_KEYS) => {
+                    data[4..8].copy_from_slice(&16u32.to_be_bytes());
+                    data[16..24].copy_from_slice(&0xf00du64.to_be_bytes());
+                    reply.transferred = 24;
+                }
+                (Some(ReadFault::NonLuScope), SA_IN_READ_RESERVATION) => {
+                    data[21] |= 0x10;
+                }
+                _ => return Ok(reply),
+            }
+            *pending = None;
+            Ok(reply)
+        }
+
+        fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
+            self.0.execute_write(cdb, data, timeout)
+        }
+
+        fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
+            self.0.execute_no_data(cdb, timeout)
+        }
+    }
+}
+
 /// Body reads can check registration and reservation in one device snapshot.
 /// Capability fallback is local to this read and only for a confirmed rejection.
 #[cfg(feature = "fdb")]
@@ -484,6 +687,9 @@ pub fn release_and_unregister(dev: &dyn ScsiTransport, key: ReservationKey) -> R
     // 同一发起方可能已注册后继轮次。让设备按原键注销，保留后继注册。
     pr_out(dev, SA_OUT_REGISTER, 0, key.0, 0)
 }
+
+/// 兼容严格只读核验调用方，普通接管共用同一解析器。
+pub use read_status as read_strict_status;
 
 /// 交还、加载与普通 HA 使用相同的完整 PR 读回检查。
 #[cfg(any(feature = "fdb", test))]

@@ -167,6 +167,38 @@ impl FdbClient {
         body: Option<&[u8]>,
         headers: &[(&str, &str)],
     ) -> Result<Response> {
+        self.retry_request_accepting(method, route, body, headers, |_| true)
+    }
+
+    /// Try other endpoints when a response does not speak the requested protocol.
+    /// Preserve such a response if no endpoint can return an accepted answer.
+    pub(super) fn retry_request_accepting(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<&[u8]>,
+        headers: &[(&str, &str)],
+        accept: impl Fn(&Response) -> bool,
+    ) -> Result<Response> {
+        self.retry_request_tracking(
+            method,
+            route,
+            body,
+            headers,
+            accept,
+            &std::cell::Cell::new(false),
+        )
+    }
+
+    pub(super) fn retry_request_tracking(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<&[u8]>,
+        headers: &[(&str, &str)],
+        accept: impl Fn(&Response) -> bool,
+        uncertain: &std::cell::Cell<bool>,
+    ) -> Result<Response> {
         let mut scoped_headers;
         let headers = if let Some(logical) = self.file_logical_scope()
             && route.starts_with("/v1/fdb/")
@@ -210,32 +242,47 @@ impl FdbClient {
                 self.transport.retry_for
             };
         let mut attempt = 0;
+        let mut unmatched = None;
+        let exhausted = || connection_error("重试预算已耗尽");
         loop {
+            let mut unmatched_endpoints = 0;
             for endpoint in &self.transport.endpoints {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(connection_error("重试预算已耗尽"));
+                    return unmatched.ok_or_else(exhausted);
                 }
+                let sent = std::cell::Cell::new(false);
                 let result = rt.block_on(async {
                     tokio::time::timeout(
                         remaining.min(self.transport.io_timeout),
-                        rpc_once(endpoint, method, route, body, headers),
+                        rpc_once(endpoint, method, route, body, headers, &sent),
                     )
                     .await
                 });
                 match result {
                     Ok(Ok(response)) if !matches!(response.status, 429 | 503 | 504) => {
-                        return Ok(response);
+                        if accept(&response) {
+                            return Ok(response);
+                        }
+                        unmatched = Some(response);
+                        unmatched_endpoints += 1;
                     }
                     Ok(Err(error)) if !matches!(error, ClientError::NoLeader(_)) => {
                         return Err(error);
                     }
-                    _ => {}
+                    _ => {
+                        if sent.get() {
+                            uncertain.set(true);
+                        }
+                    }
                 }
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if single_attempt || remaining.is_zero() {
-                return Err(connection_error("重试预算已耗尽"));
+            if single_attempt
+                || remaining.is_zero()
+                || unmatched_endpoints == self.transport.endpoints.len()
+            {
+                return unmatched.ok_or_else(exhausted);
             }
             std::thread::sleep(retry_delay(attempt).min(remaining));
             attempt = attempt.saturating_add(1);
@@ -248,6 +295,7 @@ async fn rpc_once(
     path: &str,
     body: Option<&[u8]>,
     headers: &[(&str, &str)],
+    sent: &std::cell::Cell<bool>,
 ) -> Result<Response> {
     if let Some(file) = endpoint
         .strip_prefix("unix:")
@@ -263,7 +311,7 @@ async fn rpc_once(
         if socket.peer_cred().map_err(connection_error)?.uid() != 0 {
             return Err(invalid("共享 I/E 服务端必须由 root 运行"));
         }
-        return exchange(socket, "localhost", method, path, body, headers).await;
+        return exchange(socket, "localhost", method, path, body, headers, sent).await;
     }
     let socket = tokio::time::timeout(
         Duration::from_secs(3),
@@ -272,7 +320,7 @@ async fn rpc_once(
     .await
     .map_err(connection_error)?
     .map_err(connection_error)?;
-    exchange(socket, endpoint, method, path, body, headers).await
+    exchange(socket, endpoint, method, path, body, headers, sent).await
 }
 
 async fn exchange(
@@ -282,6 +330,7 @@ async fn exchange(
     path: &str,
     body: Option<&[u8]>,
     headers: &[(&str, &str)],
+    sent: &std::cell::Cell<bool>,
 ) -> Result<Response> {
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
         .await
@@ -301,6 +350,7 @@ async fn exchange(
             body.unwrap_or_default(),
         )))
         .map_err(|_| invalid("FDB 管理请求无效"))?;
+    sent.set(true);
     let response = sender
         .send_request(request)
         .await

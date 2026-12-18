@@ -1840,13 +1840,8 @@ mod tests {
     ) -> (String, ActiveLibraryRoute, PoolRecord) {
         let ns = Uuid::new_v4();
         let serial = format!("SIM-INTAKE-{ns}");
-        let challenge = Uuid::new_v4();
-        let replies=(1..=3).map(|node|json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":node,"term":7,"leader":2,"role":if node==2 {"Leader"}else{"Follower"},"members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect::<Vec<_>>();
         let route = catalog
-            .initialize_native_library(
-                ns,
-                &verify_native_barriers(&serial, challenge, &replies).unwrap(),
-            )
+            .init_test_whole_library_route(&serial, ns)
             .await
             .unwrap();
         catalog
@@ -2931,11 +2926,25 @@ mod tests {
                 .unwrap()
         };
         let map = catalog
-            .mounted_home_fixture(ns, &serial, "READY0L8", pending.volume_id, false)
+            .mounted_home_fixture(
+                ns,
+                &serial,
+                "SIMDRV0000",
+                "READY0L8",
+                pending.volume_id,
+                false,
+            )
             .await;
         assert!(candidate(&map).await.is_none());
         catalog
-            .mounted_home_fixture(ns, &serial, "READY0L8", pending.volume_id, true)
+            .mounted_home_fixture(
+                ns,
+                &serial,
+                "SIMDRV0000",
+                "READY0L8",
+                pending.volume_id,
+                true,
+            )
             .await;
         let victim = candidate(&map).await.unwrap();
         assert_eq!(victim.home, 1001);

@@ -51,7 +51,7 @@ pub(super) async fn read(
         if !drives.iter().any(|drive| drive.library == selection.serial) {
             continue;
         }
-        let Some(&route) = ctx.routes.get(&selection.serial) else {
+        let Some(route) = ctx.route(&selection.serial) else {
             continue;
         };
         if ctx

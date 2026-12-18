@@ -48,7 +48,9 @@ type S3Result<T> = Result<T, S3Error>;
 struct FdbS3 {
     writable: bool,
     catalog: Arc<ManagedCatalog>,
-    routes: BTreeMap<String, ActiveLibraryRoute>,
+    registry: http::DynamicLibraryRegistry,
+    routes: Arc<BTreeMap<String, ActiveLibraryRoute>>,
+    dynamic_routes: bool,
     gateway: Arc<RuntimeContext>,
     peers: HashMap<u64, String>,
     requests: Arc<Semaphore>,
@@ -58,6 +60,30 @@ struct FdbS3 {
     loaded_drives: Arc<Vec<DriveHandle>>,
     recalls: Arc<std::collections::BTreeSet<String>>,
     drive_writes: bool,
+}
+
+impl FdbS3 {
+    fn refresh_devices(&mut self, serial: Option<&str>) {
+        (self.loaded_drives, self.recalls) = self.registry.s3_devices(serial);
+    }
+
+    async fn refresh_catalog_routes(&mut self) -> S3Result<()> {
+        if self.dynamic_routes {
+            self.routes = Arc::new(self.catalog_routes().await?);
+        }
+        Ok(())
+    }
+
+    async fn catalog_routes(&self) -> S3Result<BTreeMap<String, ActiveLibraryRoute>> {
+        Ok(self
+            .catalog
+            .list_active_managed_libraries()
+            .await
+            .map_err(catalog_error)?
+            .into_iter()
+            .map(|(library, route)| (library.changer_serial, route))
+            .collect())
+    }
 }
 
 pub fn loaded_drive_router(
@@ -136,6 +162,42 @@ fn build_router(
     drive_writes: bool,
     storage: crate::daemon::media_read::ReadStorageBudget,
 ) -> Router {
+    let registry = http::DynamicLibraryRegistry::from_static(
+        routes,
+        BTreeMap::new(),
+        loaded_drives,
+        recalls,
+        Vec::new(),
+        String::new(),
+    );
+    build_router_with_registry(
+        catalog,
+        registry,
+        gateway,
+        peers,
+        writable,
+        drive_writes,
+        storage,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_router_with_registry(
+    catalog: Arc<ManagedCatalog>,
+    registry: http::DynamicLibraryRegistry,
+    gateway: Arc<RuntimeContext>,
+    peers: HashMap<u64, String>,
+    writable: bool,
+    drive_writes: bool,
+    storage: crate::daemon::media_read::ReadStorageBudget,
+    dynamic_routes: bool,
+) -> Router {
+    let routes = if dynamic_routes {
+        Arc::default()
+    } else {
+        registry.s3_routes()
+    };
     let mut router = Router::new();
     if drive_writes {
         router = router.route(
@@ -146,17 +208,49 @@ fn build_router(
     router.fallback(dispatch).with_state(FdbS3 {
         writable,
         catalog,
+        registry,
         routes,
+        dynamic_routes,
         gateway,
         peers,
         requests: Arc::new(Semaphore::new(8)),
         parent_writes: Default::default(),
         storage,
         member_requests: Arc::new(Semaphore::new(32)),
-        loaded_drives: Arc::new(loaded_drives),
-        recalls: Arc::new(recalls),
+        loaded_drives: Arc::default(),
+        recalls: Arc::default(),
         drive_writes,
     })
+}
+
+/// Dynamic hot-updatable S3 router backed by a shared `DynamicLibraryRegistry`.
+#[allow(clippy::too_many_arguments)]
+pub fn drive_ha_router_with_registry(
+    catalog: Arc<ManagedCatalog>,
+    registry: http::DynamicLibraryRegistry,
+    gateway: Arc<RuntimeContext>,
+    peers: HashMap<u64, String>,
+    writable: bool,
+    storage: crate::daemon::media_read::ReadStorageBudget,
+) -> Router {
+    build_router_with_registry(
+        catalog, registry, gateway, peers, writable, writable, storage, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn serve_with_drive_ha_registry(
+    listen: &str,
+    catalog: Arc<ManagedCatalog>,
+    registry: http::DynamicLibraryRegistry,
+    gateway: Arc<RuntimeContext>,
+    peers: HashMap<u64, String>,
+    writable: bool,
+    storage: crate::daemon::media_read::ReadStorageBudget,
+) -> std::io::Result<()> {
+    let router =
+        drive_ha_router_with_registry(catalog, registry, gateway, peers, writable, storage);
+    http::serve_s3_router(listen, router)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -203,9 +297,23 @@ struct Bucket {
     created_at_millis: u64,
 }
 
-async fn buckets(s: &FdbS3) -> S3Result<BTreeMap<String, Bucket>> {
+fn insert_visible_bucket(
+    all: &mut BTreeMap<String, Bucket>,
+    name: String,
+    bucket: Bucket,
+) -> S3Result<()> {
+    if all.len() >= 4096 {
+        return Err(unavailable("S3 bucket 列表超过本入口上限"));
+    }
+    if all.insert(name, bucket).is_some() {
+        return Err(unavailable("S3 bucket 身份冲突"));
+    }
+    Ok(())
+}
+
+async fn physical_buckets(s: &FdbS3) -> S3Result<BTreeMap<String, Bucket>> {
     let mut all = BTreeMap::new();
-    for (serial, route) in &s.routes {
+    for (serial, route) in s.routes.iter() {
         let mut after = None;
         loop {
             let page = s
@@ -213,9 +321,6 @@ async fn buckets(s: &FdbS3) -> S3Result<BTreeMap<String, Bucket>> {
                 .list_active_pools_for_route(serial, *route, after.as_deref(), 100)
                 .await
                 .map_err(catalog_error)?;
-            if all.len() + page.items.len() > 4096 {
-                return Err(unavailable("S3 bucket 列表超过本入口上限"));
-            }
             let scopes = s
                 .catalog
                 .active_pool_business_scopes(serial, *route, page.items)
@@ -232,9 +337,7 @@ async fn buckets(s: &FdbS3) -> S3Result<BTreeMap<String, Bucket>> {
                     logical_library,
                     created_at_millis: pool.created_at_millis,
                 };
-                if all.insert(name, bucket).is_some() {
-                    return Err(unavailable("S3 bucket 身份冲突"));
-                }
+                insert_visible_bucket(&mut all, name, bucket)?;
             }
             after = page.next;
             if after.is_none() {
@@ -242,6 +345,11 @@ async fn buckets(s: &FdbS3) -> S3Result<BTreeMap<String, Bucket>> {
             }
         }
     }
+    Ok(all)
+}
+
+async fn buckets(s: &FdbS3) -> S3Result<BTreeMap<String, Bucket>> {
+    let mut all = physical_buckets(s).await?;
     let mut after = None;
     loop {
         let page = s
@@ -249,9 +357,6 @@ async fn buckets(s: &FdbS3) -> S3Result<BTreeMap<String, Bucket>> {
             .replicated_buckets(&s.routes, after.as_deref())
             .await
             .map_err(catalog_error)?;
-        if all.len() + page.items.len() > 4096 {
-            return Err(unavailable("S3 bucket 列表超过本入口上限"));
-        }
         for (pool, created_at_millis) in page.items {
             let bucket = Bucket {
                 serial: None,
@@ -259,9 +364,7 @@ async fn buckets(s: &FdbS3) -> S3Result<BTreeMap<String, Bucket>> {
                 logical_library: None,
                 created_at_millis,
             };
-            if all.insert(format!("replica-{pool}"), bucket).is_some() {
-                return Err(unavailable("S3 bucket 身份冲突"));
-            }
+            insert_visible_bucket(&mut all, format!("replica-{pool}"), bucket)?;
         }
         after = page.next;
         if after.is_none() {
@@ -271,8 +374,56 @@ async fn buckets(s: &FdbS3) -> S3Result<BTreeMap<String, Bucket>> {
     check_routes(s).await?;
     Ok(all)
 }
+
+async fn ordinary_bucket(s: &mut FdbS3, name: &str) -> S3Result<Bucket> {
+    if !name.strip_prefix("pool-").is_some_and(|hash| {
+        hash.len() == 56
+            && hash
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }) {
+        return Err(S3Error::new(404, "NoSuchBucket", "指定 bucket 不存在"));
+    }
+    let found = s
+        .catalog
+        .indexed_s3_bucket(name, (!s.dynamic_routes).then_some(s.routes.as_ref()))
+        .await
+        .map_err(catalog_error)?;
+    use crate::managed_catalog::S3BucketLookup;
+    let missing = || S3Error::new(404, "NoSuchBucket", "指定 bucket 不存在");
+    let (pool, logical_library) = match found {
+        S3BucketLookup::Found(pool, logical, route) => {
+            if s.dynamic_routes {
+                s.routes = Arc::new(BTreeMap::from([(pool.library_serial.clone(), route)]));
+            }
+            (pool, logical)
+        }
+        S3BucketLookup::MissingIndex => {
+            s.refresh_catalog_routes().await?;
+            s.catalog
+                .legacy_s3_bucket(name, &s.routes)
+                .await
+                .map_err(catalog_error)?
+                .ok_or_else(missing)?
+        }
+        S3BucketLookup::Ineligible => return Err(missing()),
+    };
+    Ok(Bucket {
+        serial: Some(pool.library_serial),
+        pool: pool.id,
+        logical_library,
+        created_at_millis: pool.created_at_millis,
+    })
+}
+
 async fn check_routes(s: &FdbS3) -> S3Result<()> {
-    for (serial, route) in &s.routes {
+    if s.dynamic_routes {
+        if &s.catalog_routes().await? != s.routes.as_ref() {
+            return Err(unavailable("FDB Active 路由已改变，请重试"));
+        }
+        return Ok(());
+    }
+    for (serial, route) in s.routes.iter() {
         if s.catalog
             .active_library_route(serial)
             .await
@@ -322,7 +473,6 @@ async fn dispatch(State(s): State<FdbS3>, req: Request) -> Response {
 async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
     let q = query(req.uri().query().unwrap_or(""))?;
     let is_rename = q.contains_key("renameObject");
-    let drive_put = s.drive_writes && req.method() == "PUT" && !is_rename;
     let drive_mutation = s.drive_writes && matches!(req.method().as_str(), "DELETE" | "PUT");
     if !matches!(req.method().as_str(), "GET" | "HEAD")
         && !(matches!(req.method().as_str(), "PUT" | "DELETE") && s.writable)
@@ -363,10 +513,22 @@ async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
         .clone()
         .try_acquire_owned()
         .map_err(|_| S3Error::new(503, "SlowDown", "S3 并发请求已达上限"))?;
+    dispatch_bucket_request(s, req, q, bucket, key, permit).await
+}
+
+async fn dispatch_bucket_request(
+    mut s: FdbS3,
+    req: Request,
+    q: BTreeMap<String, String>,
+    bucket: String,
+    key: String,
+    permit: OwnedSemaphorePermit,
+) -> S3Result<Response> {
     if let Some(id) = bucket.strip_prefix("replica-")
         && let Ok(pool) = Uuid::parse_str(id)
         && pool.to_string() == id
     {
+        s.refresh_catalog_routes().await?;
         if !s
             .catalog
             .replica_bucket_exists(pool, &s.routes)
@@ -375,17 +537,13 @@ async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
         {
             return Err(S3Error::new(404, "NoSuchBucket", "指定 bucket 不存在"));
         }
+        s.refresh_devices(None);
         return replica::dispatch(&s, pool, &bucket, &key, &q, req, permit).await;
     }
-    let all = buckets(&s).await?;
     let scope = if bucket.is_empty() {
         None
     } else {
-        Some(
-            all.get(&bucket)
-                .cloned()
-                .ok_or_else(|| S3Error::new(404, "NoSuchBucket", "指定 bucket 不存在"))?,
-        )
+        Some(ordinary_bucket(&mut s, &bucket).await?)
     };
     if req.headers().contains_key(replica::OPERATION) {
         return Err(S3Error::new(
@@ -397,21 +555,17 @@ async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
     if let Some(Bucket {
         serial: Some(serial),
         pool,
-        logical_library,
         ..
     }) = &scope
     {
+        let drive_mutation = s.drive_writes && matches!(req.method().as_str(), "DELETE" | "PUT");
         if !matches!(req.method().as_str(), "GET" | "HEAD") && !drive_mutation {
             return Err(S3Error::new(405, "MethodNotAllowed", "此带库当前为只读"));
         }
-        s.catalog
-            .require_logical_pool_scope(serial, s.routes[serial], *pool, *logical_library)
-            .await
-            .map_err(catalog_error)?;
         if key.is_empty() && matches!(req.method().as_str(), "GET" | "HEAD") {
             return bucket_metadata(&s, serial, *pool, &bucket, &q, req.method() == "HEAD").await;
         }
-        if is_rename {
+        if q.contains_key("renameObject") {
             let input = rename::input(&req, &bucket, serial, s.routes[serial], *pool)?;
             rename::empty_body(req, s.gateway.wait_timeout).await?;
             return rename::execute(&s, &input, s.routes[serial].initial_owner_epoch).await;
@@ -428,14 +582,15 @@ async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
             .await
             .map_err(catalog_error)?;
         let path = object_path(&key)?;
-        if drive_put {
+        if s.drive_writes && req.method() == "PUT" {
+            s.refresh_devices(Some(serial));
             return drive_write::dispatch_loaded_put(&s, serial, *pool, &path, req, permit).await;
         }
         if req.method() == "DELETE" {
             return write::delete_on_drive(&s, serial, *pool, &path, req).await;
         }
         let path = format!("/{pool}{path}");
-        return dispatch_loaded(&s, serial, *pool, &path, req, permit).await;
+        return dispatch_loaded(&mut s, serial, *pool, &path, req, permit).await;
     }
     let ctx = s.gateway.clone();
     let status = ctx.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -477,17 +632,19 @@ async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
     if req.method() != "GET" || q.keys().any(|k| k != "x-id") {
         return Err(S3Error::new(501, "NotImplemented", "仅支持 ListBuckets"));
     }
+    s.refresh_catalog_routes().await?;
+    let all = buckets(&s).await?;
     if local_round(&ctx) != Some(round) {
         return Err(unavailable("统一入口多数派许可已失效"));
     }
     let mut names = String::new();
-    for (name, bucket) in &all {
+    for (name, bucket) in all {
         let time = chrono::DateTime::from_timestamp_millis(bucket.created_at_millis as i64)
             .ok_or_else(|| unavailable("池创建时间无效"))?
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         names.push_str(&format!(
             "<Bucket><Name>{}</Name><CreationDate>{time}</CreationDate></Bucket>",
-            xml(name)
+            xml(&name)
         ));
     }
     Ok(xml_response(
@@ -896,7 +1053,7 @@ fn ready_drive_node(drive: &DriveHandle, owner: &DriveReadOwner) -> S3Result<u64
 }
 
 async fn dispatch_loaded(
-    s: &FdbS3,
+    s: &mut FdbS3,
     serial: &str,
     pool: Uuid,
     path: &str,
@@ -935,6 +1092,7 @@ async fn dispatch_loaded(
         )
         .await;
     }
+    s.refresh_devices(Some(serial));
     let cold = s.recalls.contains(serial)
         && request.method() == axum::http::Method::GET
         && !request.headers().contains_key("x-tapers-forwarded");
@@ -1511,6 +1669,315 @@ fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；不访问设备"]
+    async fn ordinary_s3_bucket_survives_unrelated_route_admission() {
+        use crate::logical_library::{CreateLogicalLibrary, LogicalLibraryResources};
+        use crate::managed_catalog::{
+            DeviceClaim, InitialRegistrationUpdate, LogicalLibraryCreation, PoolPolicy, PoolRecord,
+        };
+        use crate::scsi::reservation::PrStatus;
+
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+        let ns = Uuid::new_v4();
+        let serial = format!("S3-A-{ns}");
+        let drive = format!("S3-D-{ns}");
+        let route = catalog
+            .onboard_test_library_with_drives(&serial, ns, &[&drive])
+            .await
+            .unwrap();
+        let claim = DeviceClaim { node: 1, round: 1 };
+        catalog
+            .begin_recall_changer(
+                &serial,
+                route,
+                claim,
+                &PrStatus {
+                    generation: 0,
+                    keys: vec![],
+                    holder: None,
+                },
+            )
+            .await
+            .unwrap();
+        let issue = Uuid::new_v4();
+        for update in [
+            InitialRegistrationUpdate::Issue,
+            InitialRegistrationUpdate::Confirm,
+        ] {
+            catalog
+                .update_initial_registration(&serial, route, &serial, claim, issue, update)
+                .await
+                .unwrap();
+        }
+        catalog
+            .confirm_recall_changer(&serial, route, claim)
+            .await
+            .unwrap();
+        catalog.record_changer_inventory(&serial, route, claim, &serde_json::json!({
+            "library_serial":serial, "owner":1, "round":1,
+            "observed_at":crate::ltfs::label::ltfs_time_now(),
+            "volumes":[], "drives":[{"serial":drive,"address":1,"barcode":null}],
+            "num_of_slots":1, "num_of_ieslots":0, "slot_layout":{"storage_start":1001,"ie_start":0},
+            "scsi_vendor_id":"IBM", "scsi_product_id":"TEST", "scsi_firmware_revision":"1",
+        })).await.unwrap();
+        let logical = Uuid::new_v4();
+        assert!(matches!(
+            catalog
+                .create_logical_library(
+                    &serial,
+                    route,
+                    None,
+                    CreateLogicalLibrary {
+                        version: 1,
+                        id: logical,
+                        name: "logical-a".into(),
+                        resources: LogicalLibraryResources {
+                            drives: vec![drive],
+                            storage_slots: vec![1001],
+                            ie_slots: vec![]
+                        },
+                    }
+                )
+                .await
+                .unwrap(),
+            LogicalLibraryCreation::Created(_)
+        ));
+        let pool = PoolRecord {
+            id: Uuid::new_v4(),
+            library_serial: serial.clone(),
+            name: "pool-a".into(),
+            created_at_millis: 1,
+            file_limit: 100,
+            policy: PoolPolicy::default(),
+            revision: 1,
+        };
+        catalog
+            .create_drive_admin_pool(&serial, route, Some(logical), &pool)
+            .await
+            .unwrap();
+
+        let spool = std::env::temp_dir().join(format!("tape-s3-race-{ns}"));
+        let gateway = Arc::new(RuntimeContext {
+            status: Default::default(),
+            files: crate::daemon::file_service::FileService::new(spool.clone()).unwrap(),
+            exec: std::sync::Mutex::new(std::sync::mpsc::channel().0),
+            node: std::sync::Mutex::new(std::sync::mpsc::channel().0),
+            client_addrs: Default::default(),
+            wait_timeout: std::time::Duration::from_secs(1),
+        });
+        let mut s = FdbS3 {
+            catalog: catalog.clone(),
+            registry: http::DynamicLibraryRegistry::new_empty(),
+            routes: Default::default(),
+            dynamic_routes: true,
+            gateway,
+            peers: Default::default(),
+            writable: false,
+            drive_writes: false,
+            requests: Arc::new(Semaphore::new(1)),
+            parent_writes: Default::default(),
+            storage: Default::default(),
+            member_requests: Arc::new(Semaphore::new(1)),
+            loaded_drives: Default::default(),
+            recalls: Default::default(),
+        };
+        s.refresh_catalog_routes().await.unwrap();
+        check_routes(&s).await.unwrap();
+        let b_ns = Uuid::new_v4();
+        let b_serial = format!("S3-B-{b_ns}");
+        catalog.onboard_test_library(&b_serial, b_ns).await.unwrap();
+        assert_eq!(check_routes(&s).await.unwrap_err().status, 503);
+        let bucket = logical_bucket_name(&serial, logical, pool.id);
+        // A full registry scan would fail on B. Indexed requests only use A,
+        // including when the local registry has not attached any route yet.
+        let b_active = catalog
+            .replace_s3_test_active_row(&b_serial, None)
+            .await
+            .unwrap();
+        assert!(s.clone().refresh_catalog_routes().await.is_err());
+        for count in [0, 6400] {
+            use crate::daemon::http::registry::S3_DEVICE_SNAPSHOTS;
+
+            let mut unattached = s.clone();
+            unattached.routes = Arc::default();
+            let unrelated = (0..count)
+                .map(|i| DriveHandle {
+                    library: format!("UNRELATED-{}", i / 64),
+                    drive: format!("DRIVE-{i}"),
+                    context: s.gateway.clone(),
+                })
+                .collect();
+            unattached.registry = http::DynamicLibraryRegistry::from_static(
+                BTreeMap::new(),
+                BTreeMap::new(),
+                unrelated,
+                Default::default(),
+                Vec::new(),
+                String::new(),
+            );
+            let head = || {
+                Request::builder()
+                    .method("HEAD")
+                    .uri(format!("/{bucket}"))
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            S3_DEVICE_SNAPSHOTS.with(|count| count.set(0));
+            assert_eq!(
+                dispatch(State(unattached.clone()), head()).await.status(),
+                200
+            );
+            let permit = unattached.requests.clone().try_acquire_owned().unwrap();
+            assert_eq!(dispatch(State(unattached), head()).await.status(), 503);
+            drop(permit);
+            S3_DEVICE_SNAPSHOTS.with(|count| assert_eq!(count.get(), 0));
+        }
+        catalog
+            .replace_s3_test_active_row(&b_serial, Some(b_active))
+            .await;
+        let send = async |state: FdbS3, method: &str, q| {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/{bucket}"))
+                .body(Body::empty())
+                .unwrap();
+            let permit = state.requests.clone().try_acquire_owned().unwrap();
+            dispatch_bucket_request(state, request, q, bucket.clone(), String::new(), permit).await
+        };
+        for (method, query) in [("HEAD", ""), ("GET", "location")] {
+            assert_eq!(
+                send(s.clone(), method, super::query(query).unwrap())
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+        }
+        Arc::make_mut(&mut s.routes).retain(|library, _| library == &serial);
+        // A missing name in a fully indexed namespace never falls back to scanning its pools.
+        assert!(
+            catalog
+                .legacy_s3_bucket(&bucket, s.routes.as_ref())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Reopen a pool created before the bucket index existed.
+        catalog.forget_s3_bucket_index_for_test(&bucket, ns).await;
+        assert_eq!(
+            ordinary_bucket(&mut s, &bucket).await.unwrap().pool,
+            pool.id
+        );
+        assert!(matches!(
+            catalog
+                .indexed_s3_bucket(&bucket, Some(s.routes.as_ref()))
+                .await
+                .unwrap(),
+            crate::managed_catalog::S3BucketLookup::Found(_, _, _)
+        ));
+        Arc::make_mut(&mut s.routes).retain(|library, _| library == &serial);
+        let create = async |n| {
+            let new_pool = PoolRecord {
+                id: Uuid::new_v4(),
+                name: format!("other-{n}"),
+                ..pool.clone()
+            };
+            assert!(matches!(
+                catalog
+                    .create_drive_admin_pool(&serial, route, Some(logical), &new_pool)
+                    .await
+                    .unwrap(),
+                crate::managed_catalog::ActivePoolCreation::Created(_)
+            ));
+        };
+        let id_prefix = ns.as_u128() & !0xffff;
+        for start in (0..4094).step_by(32) {
+            let mut batch = tokio::task::JoinSet::new();
+            for n in start..(start + 32).min(4094) {
+                let catalog = catalog.clone();
+                let serial = serial.clone();
+                let new_pool = PoolRecord {
+                    id: Uuid::from_u128(id_prefix + n),
+                    name: format!("other-{n}"),
+                    ..pool.clone()
+                };
+                batch.spawn(async move {
+                    assert!(matches!(
+                        catalog
+                            .create_drive_admin_pool(&serial, route, Some(logical), &new_pool)
+                            .await
+                            .unwrap(),
+                        crate::managed_catalog::ActivePoolCreation::Created(_)
+                    ));
+                });
+            }
+            while let Some(result) = batch.join_next().await {
+                result.unwrap();
+            }
+        }
+        let parent = Uuid::new_v4();
+        catalog
+            .admit_replicated_pool(
+                &crate::replicated_pool::CreateReplicatedPool {
+                    version: 1,
+                    id: parent,
+                    name: format!("replica-{parent}"),
+                    created_at_millis: 1,
+                    members: (4094..4096)
+                        .map(|n| crate::replicated_pool::ReplicatedPoolMember {
+                            library_serial: serial.clone(),
+                            namespace: ns,
+                            logical_library: Some(logical),
+                            pool_id: Uuid::from_u128(id_prefix + n),
+                            name: format!("hidden-{n}"),
+                            tapes: Vec::new(),
+                            confirm_format: false,
+                        })
+                        .collect(),
+                },
+                &s.routes,
+            )
+            .await
+            .unwrap();
+        catalog.publish_test_replicated_pool(parent).await;
+        s.refresh_catalog_routes().await.unwrap();
+        let listed = buckets(&s).await.unwrap();
+        assert_eq!(listed.len(), 4096);
+        assert!(listed.contains_key(&format!("replica-{parent}")));
+        create(4094).await;
+        assert_eq!(buckets(&s).await.err().unwrap().status, 503);
+        for (method, query) in [("HEAD", ""), ("GET", "location")] {
+            assert_eq!(
+                send(s.clone(), method, super::query(query).unwrap())
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+        }
+        assert_eq!(
+            send(s.clone(), "PUT", BTreeMap::new())
+                .await
+                .unwrap_err()
+                .status,
+            405
+        );
+        s.dynamic_routes = false;
+        Arc::make_mut(&mut s.routes)
+            .get_mut(&serial)
+            .unwrap()
+            .route
+            .revision += 1;
+        assert_eq!(
+            send(s, "HEAD", BTreeMap::new()).await.unwrap_err().status,
+            503
+        );
+        std::fs::remove_dir_all(spool).unwrap();
+    }
 
     #[test]
     fn keys_and_queries_are_decoded_once_without_path_aliases() {

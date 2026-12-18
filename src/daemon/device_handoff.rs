@@ -1,8 +1,436 @@
 use super::drive::catalog;
 use super::executor::{DeviceCatalog, require_handoff_released};
-use crate::error::Result;
-use crate::managed_catalog::{DeviceClaim, DeviceReleaseWork};
-use crate::scsi::{reservation, transport::ScsiTransport};
+use crate::error::{Result, TapeError};
+use crate::managed_catalog::{
+    DeviceClaim, DeviceFencePlan, DeviceReleaseWork, InitialRegistrationUpdate,
+};
+use crate::scsi::{
+    reservation,
+    transport::{ScsiTransport, ScsiWriteDispatch},
+};
+use std::cell::Cell;
+
+struct FenceTransport<'a> {
+    io: &'a dyn ScsiTransport,
+    control: &'a DeviceCatalog,
+    serial: &'a str,
+    claim: DeviceClaim,
+    issue: uuid::Uuid,
+    issued: Cell<bool>,
+    retrying_register: Cell<bool>,
+    mode: FenceMode,
+}
+
+#[derive(Clone, Copy)]
+enum FenceMode {
+    Initial,
+    Ordinary,
+    Quiesced(DeviceClaim),
+}
+
+impl FenceTransport<'_> {
+    fn update(&self, update: InitialRegistrationUpdate) -> Result<()> {
+        let dispatch = matches!(update, InitialRegistrationUpdate::Issue);
+        let catalog_ref = &self.control.catalog;
+        let serial = &self.control.serial;
+        let route = self.control.route;
+        match self.mode {
+            FenceMode::Initial => {
+                futures_executor::block_on(catalog_ref.update_initial_registration(
+                    serial,
+                    route,
+                    self.serial,
+                    self.claim,
+                    self.issue,
+                    update,
+                ))
+            }
+            FenceMode::Ordinary => {
+                futures_executor::block_on(catalog_ref.update_ordinary_device_fence(
+                    serial,
+                    route,
+                    self.serial,
+                    self.claim,
+                    self.issue,
+                    dispatch,
+                ))
+            }
+            FenceMode::Quiesced(prior) => {
+                futures_executor::block_on(catalog_ref.update_quiesced_rekey_target(
+                    serial,
+                    route,
+                    self.serial,
+                    prior,
+                    self.claim,
+                    self.issue,
+                    dispatch,
+                ))
+            }
+        }
+        .map_err(catalog)
+    }
+
+    fn finish<T>(&self, result: Result<T>) -> Result<T> {
+        // The retry loop returned directly from REGISTER and every dispatched
+        // attempt was rejected with UNIT ATTENTION. A successful REGISTER or
+        // any other ambiguous dispatch already cleared this local flag.
+        if self.retrying_register.get()
+            && matches!(
+                &result,
+                Err(TapeError::ScsiCommand {
+                    sense_key: 0x06,
+                    ..
+                })
+            )
+        {
+            self.update(InitialRegistrationUpdate::Reject)?;
+        }
+        result
+    }
+}
+
+impl ScsiTransport for FenceTransport<'_> {
+    fn identity(&self) -> &str {
+        self.io.identity()
+    }
+
+    fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<crate::scsi::device::ScsiResult> {
+        self.io.execute_no_data(cdb, timeout)
+    }
+
+    fn execute_read(
+        &self,
+        cdb: &[u8],
+        data: &mut [u8],
+        timeout: u32,
+    ) -> Result<crate::scsi::device::ScsiResult> {
+        self.io.execute_read(cdb, data, timeout)
+    }
+
+    fn execute_write(
+        &self,
+        cdb: &[u8],
+        data: &[u8],
+        timeout: u32,
+    ) -> Result<crate::scsi::device::ScsiResult> {
+        let pr_out = cdb.first() == Some(&crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT);
+        let registering = pr_out
+            && cdb.get(1).is_some_and(|action| action & 0x1f == 0)
+            && data.get(8..16) == Some(self.claim.reservation().0.to_be_bytes().as_slice());
+        let track = match self.mode {
+            FenceMode::Ordinary => {
+                pr_out && (!self.issued.get() || registering && self.retrying_register.get())
+            }
+            FenceMode::Initial | FenceMode::Quiesced(_) => registering,
+        };
+        if !track {
+            return self.io.execute_write(cdb, data, timeout);
+        }
+        if !self.issued.get() {
+            // UNIT ATTENTION retries belong to this same logical dispatch.
+            self.update(InitialRegistrationUpdate::Issue)?;
+            self.issued.set(true);
+        }
+        self.retrying_register.set(false);
+        let result = match self.io.execute_write_with_dispatch(cdb, data, timeout) {
+            ScsiWriteDispatch::NotDispatched(error) => {
+                self.update(InitialRegistrationUpdate::Reject)?;
+                return Err(error);
+            }
+            ScsiWriteDispatch::Dispatched(result) => result,
+        };
+        self.retrying_register.set(
+            registering
+                && matches!(
+                    &result,
+                    Err(TapeError::ScsiCommand {
+                        sense_key: 0x06,
+                        ..
+                    }),
+                ),
+        );
+        match (&result, self.mode) {
+            (Ok(_), FenceMode::Initial) => self.update(InitialRegistrationUpdate::Confirm)?,
+            (Err(TapeError::ReservationConflict { .. }), _) if registering => {
+                self.update(InitialRegistrationUpdate::Reject)?;
+            }
+            _ => {}
+        }
+        result
+    }
+}
+
+pub(super) fn fence_after_intent(
+    control: &DeviceCatalog,
+    serial: &str,
+    device: &dyn ScsiTransport,
+    claim: DeviceClaim,
+    plan: DeviceFencePlan,
+    observed: &reservation::PrStatus,
+) -> Result<reservation::FenceOutcome> {
+    let next = claim.reservation();
+    let mode = match plan {
+        DeviceFencePlan::Initial { .. } => FenceMode::Initial,
+        DeviceFencePlan::Existing(Some(prior)) if prior.node == claim.node => {
+            FenceMode::Quiesced(prior)
+        }
+        DeviceFencePlan::Existing(_) => FenceMode::Ordinary,
+    };
+    let transport = FenceTransport {
+        io: device,
+        control,
+        serial,
+        claim,
+        issue: uuid::Uuid::new_v4(),
+        issued: Cell::new(false),
+        retrying_register: Cell::new(false),
+        mode,
+    };
+    let result = match (plan, mode) {
+        (DeviceFencePlan::Initial { local, .. }, _) => {
+            reservation::fence_initial_registrations(&transport, &observed.keys, local, next)
+        }
+        (_, FenceMode::Quiesced(prior)) => {
+            reservation::rekey_quiesced(&transport, prior.reservation(), next)
+        }
+        (DeviceFencePlan::Existing(prior), _) => {
+            reservation::fence_expected(&transport, next, prior.map(DeviceClaim::reservation))
+        }
+    };
+    transport.finish(result)
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
+async fn initial_fence_admits_round_65_after_64_failures_before_register() {
+    use crate::managed_catalog::ManagedCatalog;
+    use crate::scsi::{
+        cdb::opcode,
+        onboarding_test_fixture::{Fault, FaultAction, SimLibrary},
+    };
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+    let namespace = Uuid::new_v4();
+    let serial = format!("EMPTY-FENCE-{namespace}");
+    let drive = format!("DRV-{namespace}");
+    let route = catalog
+        .onboard_test_library_with_drives(&serial, namespace, &[&drive])
+        .await
+        .unwrap();
+    let control = DeviceCatalog {
+        catalog,
+        serial,
+        route,
+        storage: Default::default(),
+    };
+    let library = SimLibrary::new(1, 1, 1);
+    let device = library.drive_as(0, 1);
+    for round in 1..=65 {
+        let claim = DeviceClaim { node: 1, round };
+        let before = reservation::read_handoff_status(&device).unwrap();
+        assert!(before.keys.is_empty() && before.holder.is_none());
+        let plan = control
+            .catalog
+            .begin_drive_read_fence(&control.serial, control.route, &drive, claim, &before)
+            .await
+            .unwrap();
+        if round <= 64 {
+            device.inject(Fault {
+                opcode: opcode::PERSISTENT_RESERVE_IN,
+                action: FaultAction::HostError(3),
+                after: 0,
+                remaining: 1,
+            });
+            assert!(matches!(
+                fence_after_intent(&control, &drive, &device, claim, plan, &before),
+                Err(TapeError::ScsiHost(3))
+            ));
+        } else {
+            assert!(
+                !device
+                    .command_log()
+                    .contains(&opcode::PERSISTENT_RESERVE_OUT)
+            );
+            assert!(matches!(
+                fence_after_intent(&control, &drive, &device, claim, plan, &before).unwrap(),
+                reservation::FenceOutcome::Fenced { .. }
+            ));
+        }
+    }
+    let last = DeviceClaim { node: 1, round: 65 };
+    control
+        .catalog
+        .begin_drive_read_recovery(&control.serial, control.route, &drive, last)
+        .await
+        .unwrap();
+    let held = reservation::read_handoff_status(&device).unwrap();
+    assert!(
+        control
+            .catalog
+            .begin_drive_read_fence(
+                &control.serial,
+                control.route,
+                &drive,
+                DeviceClaim { node: 1, round: 66 },
+                &held,
+            )
+            .await
+            .is_err(),
+        "可能已发出恢复命令时，同节点接管不得复用首次隔离证明"
+    );
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
+fn existing_fence_does_not_consult_an_initial_registration_journal() {
+    use crate::managed_catalog::{ActiveLibraryRoute, ManagedCatalog, PreparedLibraryRoute};
+    use crate::scsi::onboarding_test_fixture::SimLibrary;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let namespace = Uuid::new_v4();
+    let control = DeviceCatalog {
+        catalog: Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap()),
+        serial: format!("UNROUTED-{namespace}"),
+        route: ActiveLibraryRoute {
+            route: PreparedLibraryRoute {
+                namespace,
+                revision: 1,
+            },
+            frozen_index: 0,
+            certificate_sha256: [0; 32],
+            initial_owner_epoch: 1,
+        },
+        storage: Default::default(),
+    };
+    let prior = DeviceClaim { node: 1, round: 10 };
+    let claim = DeviceClaim { node: 2, round: 20 };
+    let library = SimLibrary::new(1, 1, 1);
+    assert!(matches!(
+        reservation::fence(&library.drive_as(0, 1), prior.reservation()).unwrap(),
+        reservation::FenceOutcome::Fenced { .. }
+    ));
+    let successor = library.drive_as(0, 2);
+    let before = reservation::read_handoff_status(&successor).unwrap();
+    let outcome = fence_after_intent(
+        &control,
+        "DRV-1",
+        &successor,
+        claim,
+        DeviceFencePlan::Existing(Some(prior)),
+        &before,
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        reservation::FenceOutcome::Fenced { after, .. }
+            if after.keys == [claim.reservation().0]
+    ));
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟机械手和驱动器"]
+async fn ordinary_takeover_rejects_a_registration_without_original_holder() {
+    use crate::managed_catalog::ManagedCatalog;
+    use crate::scsi::{
+        cdb::{opcode, persistent_reserve_out},
+        onboarding_test_fixture::SimLibrary,
+    };
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+    let namespace = Uuid::new_v4();
+    let serial = format!("RELEASED-HOLDER-{namespace}");
+    let drive = format!("DRV-{namespace}");
+    let route = catalog
+        .onboard_test_library_with_drives(&serial, namespace, &[&drive])
+        .await
+        .unwrap();
+    let control = DeviceCatalog {
+        catalog,
+        serial: serial.clone(),
+        route,
+        storage: Default::default(),
+    };
+    let catalog = &control.catalog;
+    let library = SimLibrary::new(1, 1, 1);
+    library.enable_changer_pr();
+    let prior = DeviceClaim { node: 1, round: 10 };
+    let next = DeviceClaim { node: 2, round: 20 };
+
+    for (device, original, successor) in [
+        (&drive, library.drive_as(0, 1), library.drive_as(0, 2)),
+        (&serial, library.changer_as(1), library.changer_as(2)),
+    ] {
+        let begin = async |claim, observed: reservation::PrStatus| {
+            if device == &serial {
+                catalog
+                    .begin_recall_changer(&serial, route, claim, &observed)
+                    .await
+            } else {
+                catalog
+                    .begin_drive_read_fence(&serial, route, device, claim, &observed)
+                    .await
+            }
+        };
+        let empty = reservation::read_handoff_status(&original).unwrap();
+        let plan = begin(prior, empty.clone()).await.unwrap();
+        assert!(matches!(plan, DeviceFencePlan::Initial { .. }));
+        assert!(matches!(
+            fence_after_intent(&control, device, &original, prior, plan, &empty).unwrap(),
+            reservation::FenceOutcome::Fenced { .. }
+        ));
+        if device == &serial {
+            catalog
+                .confirm_recall_changer(&serial, route, prior)
+                .await
+                .unwrap();
+        } else {
+            catalog
+                .begin_drive_read_recovery(&serial, route, &drive, prior)
+                .await
+                .unwrap();
+            catalog
+                .confirm_idle_read_drive(&serial, route, &drive, prior, (0, 0))
+                .await
+                .unwrap();
+        }
+
+        // Simulate RELEASE without the subsequent unregister on the old nexus.
+        let mut params = [0u8; 24];
+        params[..8].copy_from_slice(&prior.reservation().0.to_be_bytes());
+        let release = persistent_reserve_out(2, reservation::PR_TYPE_EXCLUSIVE_ACCESS, 24);
+        original.execute_write(&release, &params, 1_000).unwrap();
+        let released = reservation::read_handoff_status(&successor).unwrap();
+        assert_eq!(released.keys, [prior.reservation().0]);
+        assert_eq!(released.holder, None);
+
+        let plan = begin(next, released.clone()).await.unwrap();
+        assert!(matches!(plan, DeviceFencePlan::Existing(Some(saved)) if saved == prior));
+        assert!(matches!(
+            fence_after_intent(&control, device, &successor, next, plan, &released).unwrap(),
+            reservation::FenceOutcome::Unconfirmed { .. }
+        ));
+        assert!(
+            !successor
+                .command_log()
+                .contains(&opcode::PERSISTENT_RESERVE_OUT)
+        );
+        assert_eq!(
+            reservation::read_handoff_status(&successor).unwrap(),
+            released
+        );
+    }
+}
 
 /// Run from the device actor, between commands. Recovery of an issued
 /// release only probes PR and publishes evidence; it never resends PR OUT.
@@ -53,7 +481,6 @@ pub(super) async fn fence_acquire(
     device: &dyn ScsiTransport,
     claim: DeviceClaim,
 ) -> Result<Option<uuid::Uuid>> {
-    use crate::error::TapeError;
     use crate::managed_catalog::DeviceAcquireWork;
     let catalog = &control.catalog;
     let Some(work) = catalog
@@ -185,3 +612,693 @@ pub(super) async fn fence_acquire(
     require()?;
     Ok(Some(operation))
 }
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
+async fn initial_register_distinguishes_pre_dispatch_and_post_dispatch_permission_loss() {
+    use crate::daemon::permission::{GuardedTransport, Permission, Phase};
+    use crate::managed_catalog::ManagedCatalog;
+    use crate::scsi::{cdb::opcode, device::ScsiResult, onboarding_test_fixture::SimLibrary};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use uuid::Uuid;
+
+    struct CutPermit<T> {
+        io: T,
+        permit: Arc<Permission>,
+        round: u64,
+        before_dispatch: bool,
+        close_after_dispatch: bool,
+        after_unit_attention: bool,
+        writes: Arc<AtomicUsize>,
+    }
+
+    impl<T: ScsiTransport> ScsiTransport for CutPermit<T> {
+        fn identity(&self) -> &str {
+            self.io.identity()
+        }
+
+        fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
+            self.io.execute_no_data(cdb, timeout)
+        }
+
+        fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+            self.io.execute_read(cdb, data, timeout)
+        }
+
+        fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
+            let result = self.io.execute_write(cdb, data, timeout);
+            assert!(!self.before_dispatch);
+            assert_eq!(cdb[0], opcode::PERSISTENT_RESERVE_OUT);
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            if self.close_after_dispatch {
+                self.permit.close(self.round);
+            }
+            result
+        }
+
+        fn execute_write_with_dispatch(
+            &self,
+            cdb: &[u8],
+            data: &[u8],
+            timeout: u32,
+        ) -> ScsiWriteDispatch {
+            assert!(self.before_dispatch);
+            if !self.after_unit_attention || self.writes.load(Ordering::Relaxed) != 0 {
+                self.permit.close(self.round);
+            }
+            self.io.execute_write_with_dispatch(cdb, data, timeout)
+        }
+    }
+
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+    for (denied_before_dispatch, ordinary_takeover, after_unit_attention) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let ns = Uuid::new_v4();
+        let serial = format!("PR-PERMIT-{ns}");
+        let drive = format!("DRV-{ns}");
+        let route = catalog
+            .onboard_test_library_with_drives(&serial, ns, &[&drive])
+            .await
+            .unwrap();
+        let control = DeviceCatalog {
+            catalog: catalog.clone(),
+            serial,
+            route,
+            storage: Default::default(),
+        };
+        let lib = SimLibrary::new(1, 1, 1);
+        let claim = DeviceClaim { node: 1, round: 10 };
+        let successor = DeviceClaim {
+            node: if ordinary_takeover { 1 } else { 2 },
+            round: 20,
+        };
+        let permit = Arc::new(Permission::default());
+        assert!(permit.renew(
+            claim.round,
+            Phase::Fencing,
+            Instant::now() + Duration::from_secs(15)
+        ));
+        let examiner = lib.drive_as(0, 2);
+        if ordinary_takeover {
+            let prior = DeviceClaim { node: 2, round: 5 };
+            let before = reservation::read_handoff_status(&examiner).unwrap();
+            let plan = catalog
+                .begin_drive_read_fence(&control.serial, route, &drive, prior, &before)
+                .await
+                .unwrap();
+            assert!(matches!(
+                fence_after_intent(&control, &drive, &examiner, prior, plan, &before).unwrap(),
+                reservation::FenceOutcome::Fenced { .. }
+            ));
+            catalog
+                .begin_drive_read_recovery(&control.serial, route, &drive, prior)
+                .await
+                .unwrap();
+            catalog
+                .confirm_idle_read_drive(&control.serial, route, &drive, prior, (0, 0))
+                .await
+                .unwrap();
+        }
+        let before = reservation::read_handoff_status(&examiner).unwrap();
+        let plan = catalog
+            .begin_drive_read_fence(&control.serial, route, &drive, claim, &before)
+            .await
+            .unwrap();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let simulated_drive = lib.drive_as(0, 1);
+        if after_unit_attention {
+            use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+            simulated_drive.inject(Fault {
+                opcode: opcode::PERSISTENT_RESERVE_OUT,
+                action: FaultAction::CheckCondition {
+                    sense_key: 0x06,
+                    asc: 0x29,
+                    ascq: 0x00,
+                },
+                after: 0,
+                remaining: 1,
+            });
+        }
+        let guarded = GuardedTransport::new(
+            Box::new(CutPermit {
+                io: simulated_drive,
+                permit: permit.clone(),
+                round: claim.round,
+                before_dispatch: false,
+                close_after_dispatch: !denied_before_dispatch,
+                after_unit_attention,
+                writes: writes.clone(),
+            }),
+            permit.clone(),
+            claim.round,
+        );
+        let transport: Box<dyn ScsiTransport> = if denied_before_dispatch {
+            Box::new(CutPermit {
+                io: guarded,
+                permit,
+                round: claim.round,
+                before_dispatch: true,
+                close_after_dispatch: false,
+                after_unit_attention,
+                writes: writes.clone(),
+            })
+        } else {
+            Box::new(guarded)
+        };
+        assert!(matches!(
+            fence_after_intent(&control, &drive, transport.as_ref(), claim, plan, &before),
+            Err(TapeError::OwnershipLost { .. })
+        ));
+        assert_eq!(
+            writes.load(Ordering::Relaxed),
+            usize::from(!denied_before_dispatch || after_unit_attention)
+        );
+        let observed = reservation::read_handoff_status(&examiner).unwrap();
+        let resumed = catalog
+            .begin_drive_read_fence(&control.serial, route, &drive, successor, &observed)
+            .await;
+        if denied_before_dispatch {
+            assert_eq!(observed, before);
+            let next = lib.drive_as(0, u32::from(successor.node));
+            assert!(matches!(
+                fence_after_intent(
+                    &control,
+                    &drive,
+                    &next,
+                    successor,
+                    resumed.unwrap(),
+                    &observed
+                )
+                .unwrap(),
+                reservation::FenceOutcome::Fenced { .. }
+            ));
+        } else {
+            assert_eq!(observed.keys, [claim.reservation().0]);
+            assert!(matches!(
+                resumed.err().unwrap().domain(),
+                crate::managed_catalog::CatalogError::OwnerFenced
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
+async fn ordinary_fence_failure_before_register_allows_either_visible_node_to_resume() {
+    use crate::managed_catalog::{CatalogError, ManagedCatalog};
+    use crate::scsi::{
+        cdb::{opcode, persistent_reserve_out},
+        onboarding_test_fixture::{Fault, FaultAction, SimLibrary},
+    };
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+    for (next_node, fault_op, additional_key) in [
+        (1, opcode::PERSISTENT_RESERVE_IN, false),
+        (2, opcode::PERSISTENT_RESERVE_IN, false),
+        (1, opcode::PERSISTENT_RESERVE_OUT, false),
+        (2, opcode::PERSISTENT_RESERVE_OUT, false),
+        (2, opcode::PERSISTENT_RESERVE_IN, true),
+    ] {
+        let ns = Uuid::new_v4();
+        let serial = format!("PR-BEFORE-{ns}");
+        let drive = format!("DRV-{ns}");
+        let route = catalog
+            .onboard_test_library_with_drives(&serial, ns, &[&drive])
+            .await
+            .unwrap();
+        let control = DeviceCatalog {
+            catalog: catalog.clone(),
+            serial,
+            route,
+            storage: Default::default(),
+        };
+        let lib = SimLibrary::new(1, 1, 1);
+        let old_device = lib.drive_as(0, 1);
+        let next_device = lib.drive_as(0, 2);
+        let old = DeviceClaim { node: 1, round: 10 };
+        let b = DeviceClaim { node: 2, round: 20 };
+        let successor = DeviceClaim {
+            node: next_node,
+            round: 30,
+        };
+        let before = reservation::read_handoff_status(&old_device).unwrap();
+        let plan = catalog
+            .begin_drive_read_fence(&control.serial, route, &drive, old, &before)
+            .await
+            .unwrap();
+        assert!(matches!(
+            fence_after_intent(&control, &drive, &old_device, old, plan, &before).unwrap(),
+            reservation::FenceOutcome::Fenced { .. }
+        ));
+        catalog
+            .begin_drive_read_recovery(&control.serial, route, &drive, old)
+            .await
+            .unwrap();
+        catalog
+            .confirm_idle_read_drive(&control.serial, route, &drive, old, (0, 0))
+            .await
+            .unwrap();
+        catalog
+            .record_quiesced_device(&control.serial, route, &drive, old)
+            .await
+            .unwrap();
+
+        let before = reservation::read_handoff_status(&next_device).unwrap();
+        let plan = catalog
+            .begin_drive_read_fence(&control.serial, route, &drive, b, &before)
+            .await
+            .unwrap();
+        next_device.inject(Fault {
+            opcode: fault_op,
+            action: FaultAction::HostError(3),
+            after: 0,
+            remaining: 1,
+        });
+        assert!(matches!(
+            fence_after_intent(&control, &drive, &next_device, b, plan, &before),
+            Err(TapeError::ScsiHost(3))
+        ));
+        assert_eq!(
+            next_device
+                .command_log()
+                .contains(&opcode::PERSISTENT_RESERVE_OUT),
+            fault_op == opcode::PERSISTENT_RESERVE_OUT
+        );
+        assert_eq!(
+            reservation::read_handoff_status(&next_device).unwrap(),
+            before
+        );
+        if additional_key {
+            let mut params = [0u8; 24];
+            params[8..16].copy_from_slice(&42u64.to_be_bytes());
+            next_device
+                .execute_write(&persistent_reserve_out(0, 0, 24), &params, 1_000)
+                .unwrap();
+        }
+        let resumed_device = lib.drive_as(0, u32::from(next_node));
+        let observed = reservation::read_handoff_status(&resumed_device).unwrap();
+        let resumed = catalog
+            .begin_drive_read_fence(&control.serial, route, &drive, successor, &observed)
+            .await;
+        if fault_op == opcode::PERSISTENT_RESERVE_OUT || additional_key {
+            assert!(matches!(
+                resumed.err().unwrap().domain(),
+                CatalogError::OwnerFenced
+            ));
+            assert!(
+                !resumed_device
+                    .command_log()
+                    .contains(&opcode::PERSISTENT_RESERVE_OUT)
+            );
+        } else {
+            let plan = resumed.unwrap();
+            assert!(matches!(plan, DeviceFencePlan::Existing(Some(saved)) if saved == old));
+            assert!(matches!(
+                fence_after_intent(
+                    &control,
+                    &drive,
+                    &resumed_device,
+                    successor,
+                    plan,
+                    &observed
+                )
+                .unwrap(),
+                reservation::FenceOutcome::Fenced { .. }
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
+async fn rejected_register_and_lost_rekey_receipt_allow_takeover_recovery() {
+    use crate::managed_catalog::ManagedCatalog;
+    use crate::scsi::onboarding_test_fixture::SimLibrary;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+    for (lost_rekey_receipt, rekey_delayed, next_node) in [
+        (false, false, 2),
+        (true, false, 1),
+        (true, true, 1),
+        (true, true, 2),
+    ] {
+        let ns = Uuid::new_v4();
+        let serial = format!("TAKEOVER-{ns}");
+        let drive = format!("DRV-{ns}");
+        let route = catalog
+            .onboard_test_library_with_drives(&serial, ns, &[&drive])
+            .await
+            .unwrap();
+        let control = DeviceCatalog {
+            serial,
+            route,
+            catalog: catalog.clone(),
+            storage: Default::default(),
+        };
+        let lib = SimLibrary::new(1, 1, 1);
+        let first = DeviceClaim { node: 1, round: 1 };
+        let rekey = DeviceClaim { node: 1, round: 2 };
+        let cross = DeviceClaim { node: 2, round: 3 };
+        let a_nexus = lib.drive_as(0, 7);
+        let b_nexus = lib.drive_as(0, 8);
+        let begin = async |claim, observed: &reservation::PrStatus| {
+            catalog
+                .begin_drive_read_fence(&control.serial, route, &drive, claim, observed)
+                .await
+                .unwrap()
+        };
+        let before = reservation::read_handoff_status(&a_nexus).unwrap();
+        let plan = begin(first, &before).await;
+        assert!(matches!(
+            fence_after_intent(&control, &drive, &a_nexus, first, plan, &before).unwrap(),
+            reservation::FenceOutcome::Fenced { .. }
+        ));
+        catalog
+            .begin_drive_read_recovery(&control.serial, route, &drive, first)
+            .await
+            .unwrap();
+        catalog
+            .confirm_idle_read_drive(&control.serial, route, &drive, first, (0, 0))
+            .await
+            .unwrap();
+        catalog
+            .record_quiesced_device(&control.serial, route, &drive, first)
+            .await
+            .unwrap();
+
+        if lost_rekey_receipt {
+            let before = reservation::read_handoff_status(&a_nexus).unwrap();
+            let plan = begin(rekey, &before).await;
+            if rekey_delayed {
+                assert!(matches!(plan, DeviceFencePlan::Existing(Some(saved)) if saved == first));
+                catalog
+                    .update_quiesced_rekey_target(
+                        &control.serial,
+                        route,
+                        &drive,
+                        first,
+                        rekey,
+                        Uuid::new_v4(),
+                        true,
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                assert!(matches!(
+                    fence_after_intent(&control, &drive, &a_nexus, rekey, plan, &before).unwrap(),
+                    reservation::FenceOutcome::Fenced { .. }
+                ));
+            }
+        }
+        let cross_prior = if lost_rekey_receipt && !rekey_delayed {
+            rekey
+        } else {
+            first
+        };
+        let before = reservation::read_handoff_status(&b_nexus).unwrap();
+        let plan = begin(cross, &before).await;
+        assert!(matches!(plan, DeviceFencePlan::Existing(Some(saved)) if saved == cross_prior));
+        if !lost_rekey_receipt {
+            // B uses A's I_T nexus. The conditional REGISTER must be rejected.
+            assert!(matches!(
+                fence_after_intent(&control, &drive, &a_nexus, cross, plan, &before),
+                Err(TapeError::ReservationConflict { .. })
+            ));
+        }
+        assert_eq!(reservation::read_handoff_status(&b_nexus).unwrap(), before);
+
+        if rekey_delayed {
+            // Complete the already journaled REGISTER after B admits its
+            // intent and stops before issuing any device command.
+            let cdb = crate::scsi::cdb::persistent_reserve_out(0, 0, 24);
+            let mut params = [0; 24];
+            params[..8].copy_from_slice(&first.reservation().0.to_be_bytes());
+            params[8..16].copy_from_slice(&rekey.reservation().0.to_be_bytes());
+            a_nexus.execute_write(&cdb, &params, 1_000).unwrap();
+        }
+        let prior = if lost_rekey_receipt { rekey } else { first };
+        let before = reservation::read_handoff_status(&b_nexus).unwrap();
+        let next = DeviceClaim {
+            round: 4,
+            node: next_node,
+        };
+        let nexus = if next_node == 1 { &a_nexus } else { &b_nexus };
+        let plan = begin(next, &before).await;
+        assert!(matches!(plan, DeviceFencePlan::Existing(Some(saved)) if saved == prior));
+        let reservation::FenceOutcome::Fenced { after, .. } =
+            fence_after_intent(&control, &drive, nexus, next, plan, &before).unwrap()
+        else {
+            panic!("验证原尝试后应能继续隔离");
+        };
+        assert_eq!(after.keys, [next.reservation().0]);
+        assert_eq!(
+            after.holder,
+            Some((next.reservation().0, reservation::PR_TYPE_EXCLUSIVE_ACCESS))
+        );
+        catalog
+            .begin_drive_read_recovery(&control.serial, route, &drive, next)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
+async fn initial_fence_does_not_reserve_after_inconsistent_pr_readback() {
+    use crate::managed_catalog::ManagedCatalog;
+    use crate::scsi::{cdb::opcode, device::ScsiResult, onboarding_test_fixture::SimLibrary};
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    struct BadRegistrationRead<T> {
+        io: T,
+        truncate: bool,
+        register_seen: Cell<bool>,
+    }
+
+    impl<T: ScsiTransport> ScsiTransport for BadRegistrationRead<T> {
+        fn identity(&self) -> &str {
+            self.io.identity()
+        }
+
+        fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
+            self.io.execute_no_data(cdb, timeout)
+        }
+
+        fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+            let mut result = self.io.execute_read(cdb, data, timeout)?;
+            if self.register_seen.get() && cdb[0] == opcode::PERSISTENT_RESERVE_IN {
+                if self.truncate && cdb[1] & 0x1f == 0 {
+                    // Report a second key but transfer only the real first key.
+                    data[4..8].copy_from_slice(&16u32.to_be_bytes());
+                    result.transferred = 16;
+                } else if !self.truncate && cdb[1] & 0x1f == 1 {
+                    let generation = u32::from_be_bytes(data[..4].try_into().unwrap());
+                    data[..4].copy_from_slice(&generation.wrapping_add(1).to_be_bytes());
+                }
+            }
+            Ok(result)
+        }
+
+        fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
+            assert_eq!(cdb[0], opcode::PERSISTENT_RESERVE_OUT);
+            assert_eq!(cdb[1] & 0x1f, 0, "只允许发送条件 REGISTER");
+            assert!(!self.register_seen.replace(true));
+            self.io.execute_write(cdb, data, timeout)
+        }
+    }
+
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+    for truncate in [false, true] {
+        let namespace = Uuid::new_v4();
+        let serial = format!("PR-READBACK-{namespace}");
+        let drive = format!("DRV-{namespace}");
+        let route = catalog
+            .onboard_test_library_with_drives(&serial, namespace, &[&drive])
+            .await
+            .unwrap();
+        let control = DeviceCatalog {
+            catalog: catalog.clone(),
+            serial,
+            route,
+            storage: Default::default(),
+        };
+        let lib = SimLibrary::new(1, 1, 1);
+        let examine = lib.drive_as(0, 2);
+        let device = BadRegistrationRead {
+            io: lib.drive_as(0, 1),
+            truncate,
+            register_seen: Cell::new(false),
+        };
+        let claim = DeviceClaim { node: 1, round: 10 };
+        let empty = reservation::read_handoff_status(&examine).unwrap();
+        let plan = catalog
+            .begin_drive_read_fence(&control.serial, route, &drive, claim, &empty)
+            .await
+            .unwrap();
+        let failure = fence_after_intent(&control, &drive, &device, claim, plan, &empty);
+        if truncate {
+            assert!(matches!(failure, Err(TapeError::InvalidResponse { .. })));
+        } else {
+            assert!(matches!(failure, Err(TapeError::NotReady(_))));
+        }
+        let saved = reservation::read_handoff_status(&examine).unwrap();
+        assert_eq!(saved.keys, [claim.reservation().0]);
+        assert_eq!(saved.holder, None);
+
+        let next = DeviceClaim { node: 2, round: 20 };
+        let retry = catalog
+            .begin_drive_read_fence(&control.serial, route, &drive, next, &saved)
+            .await
+            .unwrap();
+        assert!(matches!(
+            fence_after_intent(&control, &drive, &examine, next, retry, &saved).unwrap(),
+            reservation::FenceOutcome::Fenced { .. }
+        ));
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
+async fn unit_attention_exhaustion_and_unissued_quiesced_fences_can_resume() {
+    use crate::managed_catalog::ManagedCatalog;
+    use crate::scsi::{
+        cdb::opcode,
+        onboarding_test_fixture::{Fault, FaultAction, SimLibrary},
+    };
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+    for (served, same_node) in [(false, false), (true, false), (true, true)] {
+        let ns = Uuid::new_v4();
+        let serial = format!("REG-RETRY-{ns}");
+        let drive = format!("DRV-{ns}");
+        let route = catalog
+            .onboard_test_library_with_drives(&serial, ns, &[&drive])
+            .await
+            .unwrap();
+        let control = DeviceCatalog {
+            serial,
+            route,
+            catalog: catalog.clone(),
+            storage: Default::default(),
+        };
+        let lib = SimLibrary::new(1, 1, 1);
+        if served {
+            let claim = DeviceClaim { node: 1, round: 1 };
+            let device = lib.drive_as(0, 1);
+            let before = reservation::read_handoff_status(&device).unwrap();
+            let plan = catalog
+                .begin_drive_read_fence(&control.serial, route, &drive, claim, &before)
+                .await
+                .unwrap();
+            assert!(matches!(
+                fence_after_intent(&control, &drive, &device, claim, plan, &before).unwrap(),
+                reservation::FenceOutcome::Fenced { .. }
+            ));
+            catalog
+                .begin_drive_read_recovery(&control.serial, route, &drive, claim)
+                .await
+                .unwrap();
+            catalog
+                .confirm_idle_read_drive(&control.serial, route, &drive, claim, (0, 0))
+                .await
+                .unwrap();
+            catalog
+                .record_quiesced_device(&control.serial, route, &drive, claim)
+                .await
+                .unwrap();
+        }
+        let node = if same_node { 1 } else { 2 };
+        let rounds = if same_node { 64 } else { 1 };
+        for round in 2..2 + rounds {
+            let claim = DeviceClaim { node, round };
+            let device = lib.drive_as(0, u32::from(node));
+            let before = reservation::read_handoff_status(&device).unwrap();
+            let plan = catalog
+                .begin_drive_read_fence(&control.serial, route, &drive, claim, &before)
+                .await
+                .unwrap();
+            let (fault_op, action, remaining, writes) = if same_node {
+                (
+                    opcode::PERSISTENT_RESERVE_IN,
+                    FaultAction::HostError(3),
+                    1,
+                    0,
+                )
+            } else {
+                (
+                    opcode::PERSISTENT_RESERVE_OUT,
+                    FaultAction::CheckCondition {
+                        sense_key: 6,
+                        asc: 0x29,
+                        ascq: 0,
+                    },
+                    9,
+                    9,
+                )
+            };
+            device.inject(Fault {
+                opcode: fault_op,
+                action,
+                after: 0,
+                remaining,
+            });
+            let error =
+                fence_after_intent(&control, &drive, &device, claim, plan, &before).unwrap_err();
+            assert!(if same_node {
+                matches!(error, TapeError::ScsiHost(3))
+            } else {
+                matches!(error, TapeError::ScsiCommand { sense_key: 6, .. })
+            });
+            assert_eq!(
+                device
+                    .command_log()
+                    .iter()
+                    .filter(|&&op| op == opcode::PERSISTENT_RESERVE_OUT)
+                    .count(),
+                writes
+            );
+            assert_eq!(reservation::read_handoff_status(&device).unwrap(), before);
+        }
+
+        let claim = DeviceClaim {
+            node,
+            round: 2 + rounds,
+        };
+        let device = lib.drive_as(0, u32::from(node));
+        let before = reservation::read_handoff_status(&device).unwrap();
+        let plan = catalog
+            .begin_drive_read_fence(&control.serial, route, &drive, claim, &before)
+            .await
+            .unwrap();
+        assert!(matches!(
+            fence_after_intent(&control, &drive, &device, claim, plan, &before).unwrap(),
+            reservation::FenceOutcome::Fenced { .. }
+        ));
+    }
+}
+
+#[cfg(test)]
+mod actor_regressions;

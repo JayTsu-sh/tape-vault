@@ -235,11 +235,19 @@ pub(super) fn terminal_value(fingerprint: &[u8], version: Option<u64>) -> Vec<u8
     out
 }
 
-pub(super) async fn prefix_has_rows(tr: &Transaction, prefix: &[u8]) -> Result<bool> {
-    Ok(!read_page(tr, prefix, None, 1, false)
-        .await?
-        .items
-        .is_empty())
+pub(super) fn prefix_has_rows(
+    tr: &Transaction,
+    prefix: &[u8],
+) -> impl Future<Output = Result<bool>> + use<> {
+    let range = RangeOption {
+        begin: KeySelector::first_greater_or_equal(prefix.to_vec()),
+        end: KeySelector::first_greater_or_equal(prefix_end(prefix)),
+        limit: Some(1),
+        mode: foundationdb::options::StreamingMode::Exact,
+        ..RangeOption::default()
+    };
+    let first = tr.get_range(&range, 1, false);
+    async move { Ok(!first.await?.is_empty()) }
 }
 
 pub(super) async fn has_file_holds(tr: &Transaction, namespace: Uuid) -> Result<bool> {

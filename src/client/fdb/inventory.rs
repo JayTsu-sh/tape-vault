@@ -1,7 +1,57 @@
 //! Library and pool scoped operational inventory reads.
 use super::*;
 
+#[cfg(test)]
+#[test]
+fn discovery_reports_unavailable_when_no_endpoint_exposes_the_route() {
+    let (metadata, first) = super::tests::server(super::tests::response(404, "{}"), Duration::ZERO);
+    let (other, second) = super::tests::server(super::tests::response(404, "{}"), Duration::ZERO);
+    let error = FdbClient::new([metadata, other])
+        .unwrap()
+        .with_timeouts(Duration::ZERO, Duration::from_secs(3))
+        .discover_libraries()
+        .unwrap_err();
+    assert!(
+        matches!(error, ClientError::NoLeader(detail) if detail.contains("未提供带库发现接口"))
+    );
+    assert!(
+        first
+            .join()
+            .unwrap()
+            .starts_with(b"GET /admin/libraries/discover ")
+    );
+    assert!(
+        second
+            .join()
+            .unwrap()
+            .starts_with(b"GET /admin/libraries/discover ")
+    );
+}
+
 impl FdbClient {
+    /// 核验指定物理带库在 owner 入口至少有一台可服务的驱动器。
+    pub fn require_library_owner_ready(&self, library: &str) -> Result<()> {
+        super::library_onboard::validate_changer_serial(library)?;
+        let response =
+            self.retry_request("GET", &format!("/readyz?library={library}"), None, &[])?;
+        if response.status != 200 {
+            return Err(rejected(response));
+        }
+        let value = response.json();
+        if value["ready"] == true
+            && matches!(
+                value["mode"].as_str(),
+                Some("fdb-owner-readonly" | "fdb-owner-writable")
+            )
+        {
+            Ok(())
+        } else {
+            Err(ClientError::Verification(
+                "目标带库 owner 就绪状态未确认".into(),
+            ))
+        }
+    }
+
     fn inventory_get(&self, library: &str, resource: &str) -> Result<Value> {
         Client::new(Vec::<String>::new()).with_library(library)?;
         let context = self.management_context(library)?;
@@ -27,6 +77,29 @@ impl FdbClient {
     }
     pub fn library_inventory(&self, library: &str) -> Result<Value> {
         self.inventory_get(library, "/library")
+    }
+    /// 跨节点只读发现尚未纳管的候选物理带库。
+    pub fn discover_libraries(&self) -> Result<Value> {
+        let response = self.retry_request_accepting(
+            "GET",
+            "/admin/libraries/discover",
+            None,
+            &[],
+            |response| response.status != 404,
+        )?;
+        if response.status == 404 {
+            return Err(ClientError::NoLeader("已配置节点未提供带库发现接口".into()));
+        }
+        if response.status != 200 {
+            return Err(rejected(response));
+        }
+        let value = response.json();
+        if !value["candidates"].is_array() || !value["node_errors"].is_array() {
+            return Err(ClientError::Verification(
+                "带库发现响应缺少 candidates 或 node_errors 数组".into(),
+            ));
+        }
+        Ok(value)
     }
     /// 当前库的驱动器或参与节点；与 HTTP 管理查询共用 namespace 核验。
     pub fn operational_inventory(

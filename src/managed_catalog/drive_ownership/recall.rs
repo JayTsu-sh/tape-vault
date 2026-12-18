@@ -556,12 +556,23 @@ async fn changer_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<C
         changer.claim.validate()?;
         if let Some(old) = changer.previous {
             old.validate()?;
-            if old.node == changer.claim.node || old.round >= changer.claim.round {
+            if old.round >= changer.claim.round {
                 return Err(invalid());
             }
         }
     }
     Ok(value)
+}
+
+pub(super) async fn changer_fencing_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<DeviceClaim>> {
+    Ok(changer_at(tr, ns, serial)
+        .await?
+        .filter(|changer| !changer.ready)
+        .map(|changer| changer.claim))
 }
 
 pub(in crate::managed_catalog) async fn store_acquired_changer_at(
@@ -1098,7 +1109,7 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         claim: DeviceClaim,
         observed: &PrStatus,
-    ) -> Result<Option<DeviceClaim>> {
+    ) -> Result<super::DeviceFencePlan> {
         claim.validate()?;
         self.db
             .run(|tr, _| async move {
@@ -1113,38 +1124,60 @@ impl ManagedCatalog {
                         }
                         control::management::handoff::drive::require_unsealed(&tr, ns, serial)
                             .await?;
-                        let previous = match changer_at(&tr, ns, serial).await? {
+                        let plan = match changer_at(&tr, ns, serial).await? {
                             Some(old) if old.claim == claim && !old.ready => {
-                                return Ok(old.previous);
+                                return super::existing_fence_plan(
+                                    &tr,
+                                    ns,
+                                    serial,
+                                    serial,
+                                    claim,
+                                    old.previous,
+                                    observed,
+                                )
+                                .await;
                             }
-                            Some(old)
-                                if old.ready
-                                    && old.claim.node != claim.node
-                                    && old.claim.round < claim.round =>
-                            {
-                                Some(old.claim)
+                            Some(old) if old.ready && old.claim.round < claim.round => {
+                                let prior = if old.claim.node == claim.node {
+                                    super::admit_quiesced_rekey(
+                                        &tr, ns, serial, serial, old.claim, claim, observed,
+                                    )
+                                    .await?
+                                } else {
+                                    old.claim
+                                };
+                                super::DeviceFencePlan::Existing(Some(prior))
                             }
                             Some(old) if !old.ready && old.claim.round < claim.round => {
-                                confirmed_fence_predecessor(
+                                super::resume_interrupted_fence(
+                                    &tr,
+                                    ns,
+                                    serial,
+                                    serial,
                                     claim,
                                     old.claim,
                                     old.previous,
                                     observed,
-                                )?
+                                )
+                                .await?
                             }
                             Some(_) => return Err(CatalogError::OwnerFenced),
-                            None => None,
+                            None => {
+                                super::admit_initial_fence(&tr, ns, serial, serial, claim, observed)
+                                    .await?
+                            }
                         };
                         write(
                             &tr,
                             &changer_key(ns, serial),
                             &Changer {
                                 claim,
-                                previous,
+                                previous: plan.prior(),
                                 ready: false,
                             },
                         )?;
-                        Ok(previous)
+                        super::track_ordinary_fence(&tr, ns, serial, serial, claim, &plan);
+                        Ok(plan)
                     }
                     .await,
                 )
@@ -1173,6 +1206,10 @@ impl ManagedCatalog {
                             .await?
                             .filter(|c| c.claim == claim)
                             .ok_or(CatalogError::OwnerFenced)?;
+                        super::finish_device_fence(&tr, ns, serial, serial, claim).await?;
+                        if saved.previous.is_some_and(|prior| prior.node == claim.node) {
+                            tr.clear(&super::quiesced_device_key(ns, serial, serial));
+                        }
                         write(
                             &tr,
                             &changer_key(ns, serial),
@@ -1233,7 +1270,8 @@ impl ManagedCatalog {
                                 write_densities: densities.1,
                                 ..record
                             },
-                        )
+                        )?;
+                        Ok(())
                     }
                     .await,
                 )

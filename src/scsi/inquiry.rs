@@ -34,6 +34,14 @@ fn fc_target_port_in(root: &std::path::Path, path: &std::path::Path) -> Result<O
         .join(path.file_name().unwrap())
         .join("device");
     let device = std::fs::canonicalize(device)?;
+    fc_target_port_for_device(root, &device)
+}
+
+/// 按已解析的 sysfs 设备路径找到 FC 目标端口。
+pub(crate) fn fc_target_port_for_device(
+    root: &std::path::Path,
+    device: &std::path::Path,
+) -> Result<Option<String>> {
     let Some(remote) = device
         .ancestors()
         .filter_map(|p| p.file_name())
@@ -56,6 +64,17 @@ pub struct InquiryStandard {
     pub vendor: String,
     pub product: String,
     pub revision: String,
+}
+
+impl InquiryStandard {
+    pub(crate) fn require_changer_inventory(&self) -> Result<()> {
+        if self.peripheral_type != 0x08 || self.vendor.is_empty() || self.product.is_empty() {
+            return Err(crate::error::TapeError::Refused {
+                reason: "机械手库存需要有效的标准 INQUIRY 外设类型、厂商及型号".into(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// 跑标准 INQUIRY (96 字节)，解析 peripheral type + vendor/product/revision。
@@ -91,12 +110,13 @@ pub fn standard_inquiry(dev: &dyn ScsiTransport) -> Result<InquiryStandard> {
 
 /// 枚举 `/dev/sg*` 节点，按 sgN 的数字 N 升序排（避免 sg10 排在 sg2 前面的字典序问题）。
 pub fn enumerate_sg_nodes() -> Result<Vec<PathBuf>> {
-    let dir = std::fs::read_dir("/dev")?;
-    let mut nodes: Vec<PathBuf> = dir
-        .filter_map(|r| r.ok())
-        .map(|e| e.path())
-        .filter(|p| is_sg_node(p))
-        .collect();
+    let mut nodes = Vec::new();
+    for entry in std::fs::read_dir("/dev")? {
+        let path = entry?.path();
+        if is_sg_node(&path) {
+            nodes.push(path);
+        }
+    }
     nodes.sort_by_key(|p| sg_index(p).unwrap_or(u32::MAX));
     Ok(nodes)
 }
@@ -115,61 +135,52 @@ fn sg_index(p: &std::path::Path) -> Option<u32> {
 }
 
 /// Linux's cached VPD page 0x80, read without opening the device node.
-#[cfg(feature = "fdb")]
-pub(crate) fn sysfs_unit_serial(path: &std::path::Path) -> Option<String> {
-    let bytes = std::fs::read(
-        std::path::Path::new("/sys/class/scsi_generic")
-            .join(path.file_name()?)
-            .join("device/vpd_pg80"),
-    )
-    .ok()?;
-    parse_cached_unit_serial(&bytes)
+pub(crate) fn sysfs_device_unit_serial(device: &std::path::Path) -> Option<String> {
+    let bytes = std::fs::read(device.join("vpd_pg80")).ok()?;
+    parse_unit_serial(&bytes)
 }
 
-#[cfg(feature = "fdb")]
-fn parse_cached_unit_serial(bytes: &[u8]) -> Option<String> {
+fn parse_unit_serial(bytes: &[u8]) -> Option<String> {
     let [_, 0x80, hi, lo] = bytes.get(..4)? else {
         return None;
     };
     let len = usize::from(u16::from_be_bytes([*hi, *lo]));
     let value = std::str::from_utf8(bytes.get(4..4 + len)?)
         .ok()?
-        .trim_matches(|c: char| c == '\0' || c.is_whitespace());
-    (!value.is_empty()).then(|| value.to_owned())
+        .trim_matches(['\0', ' ']);
+    (!value.is_empty() && value.bytes().all(|byte| (0x20..=0x7e).contains(&byte)))
+        .then(|| value.to_owned())
 }
 
 /// 读 VPD page 0x80 (Unit Serial Number)，返回 trim 后的非空字符串；失败或为空返回 None。
 pub fn read_unit_serial(dev: &dyn ScsiTransport) -> Option<String> {
+    read_unit_serial_checked(dev).ok()
+}
+
+pub(crate) fn read_unit_serial_checked(dev: &dyn ScsiTransport) -> Result<String> {
     let cdb_bytes = cdb::inquiry_vpd(0x80, 252);
     let mut buf = [0u8; 252];
-    let result = dev.execute_read(&cdb_bytes, &mut buf, 10_000).ok()?;
-    if result.transferred < 4 || buf[1] != 0x80 {
-        return None;
-    }
-    let page_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
-    let end = (4 + page_len).min(result.transferred);
-    if end <= 4 {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&buf[4..end])
-        .trim_matches(|c: char| c == '\0' || c.is_whitespace())
-        .to_string();
-    if s.is_empty() { None } else { Some(s) }
+    let result = dev.execute_read(&cdb_bytes, &mut buf, 10_000)?;
+    buf.get(..result.transferred)
+        .and_then(parse_unit_serial)
+        .ok_or_else(|| crate::error::TapeError::Refused {
+            reason: "缺少有效 VPD 0x80 序列号".into(),
+        })
 }
 
 #[cfg(test)]
 mod fc_port_tests {
     use super::*;
 
-    #[cfg(feature = "fdb")]
     #[test]
     fn cached_vpd_requires_the_complete_serial_page() {
         assert_eq!(
-            parse_cached_unit_serial(b"\x01\x80\0\x06DRIVE ").as_deref(),
+            parse_unit_serial(b"\x01\x80\0\x06DRIVE ").as_deref(),
             Some("DRIVE")
         );
-        assert_eq!(parse_cached_unit_serial(b"\x01\x80\0\x06DRIVE"), None);
-        assert_eq!(parse_cached_unit_serial(b"\x01\x83\0\x05DRIVE"), None);
+        assert_eq!(parse_unit_serial(b"\x01\x80\0\x06DRIVE"), None);
+        assert_eq!(parse_unit_serial(b"\x01\x83\0\x05DRIVE"), None);
+        assert_eq!(parse_unit_serial(b"\x01\x80\0\x07DRIVE\xc2\xa0"), None);
     }
 
     #[test]

@@ -240,7 +240,7 @@ impl Worker {
             .reclaim_actor_mount(parent, epoch, &self.drive, claim)
             .await
             .map_err(|error| ReadError::Busy(error.to_string()))?;
-        let device = GuardedTransport::new(open().map_err(busy)?, permit.clone(), claim.round);
+        let device = active.device.for_same_device(open().map_err(busy)?);
         reservation::verify_holder(&device, claim.reservation()).map_err(busy)?;
         verify_identity(&device, mount).map_err(busy)?;
         active.session = None;
