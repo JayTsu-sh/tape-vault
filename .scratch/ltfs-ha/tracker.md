@@ -1,5 +1,7 @@
 # 本地 Markdown Tracker
 
+> 此页记录早期 Wayfinder 研究轮次。现行任务见 [GitHub Issues 工作约定](../../docs/agents/issue-tracker.md)。
+
 本仓库本轮 Wayfinder 使用本地 Markdown tracker。map.md 为唯一地图，issues/ 下每个文件为一张子票据。
 
 ## Wayfinding operations
