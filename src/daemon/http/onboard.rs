@@ -1138,6 +1138,21 @@ async fn handle_internal_replicate(
         changer_target_port: req.changer_target_port,
         drive_serials: req.drive_serials,
     };
+    match state
+        .config
+        .catalog
+        .may_advance_library_onboard(&lib.changer_serial)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return reply(
+                StatusCode::CONFLICT,
+                json!({"error": "onboard_paused", "detail": "带库正在等待纳管续跑"}),
+            );
+        }
+        Err(error) => return catalog_error_response(error),
+    }
     match propose_local_register_library(
         &state.config.node_tx,
         &lib,
@@ -1395,6 +1410,18 @@ pub fn attach_startup_libraries(
 
     for (managed, route) in entries {
         let serial = &managed.changer_serial;
+        match rt.block_on(config.catalog.may_advance_library_onboard(serial)) {
+            Ok(true) => {}
+            Ok(false) => {
+                skipped_libraries.push(serial.clone());
+                continue;
+            }
+            Err(error) => {
+                warn!("读取带库 {serial} 启动纳管策略失败：{error}");
+                skipped_libraries.push(serial.clone());
+                continue;
+            }
+        }
         let lib_cfg = managed.to_library_config();
         if let Err(reason) = validate_attachment_scope(rt, &config.catalog, managed, *route) {
             warn!(
@@ -1617,6 +1644,9 @@ trait AttachBackend {
             .take(limit)
             .collect())
     }
+    fn may_attach(&self, _serial: &str) -> std::result::Result<bool, String> {
+        Ok(true)
+    }
     fn start_reclaim(
         &self,
         owner: DeviceCatalog,
@@ -1713,6 +1743,12 @@ impl AttachBackend for ProductionAttachBackend {
                     .catalog
                     .managed_library_serials_page(after, limit),
             )
+            .map_err(|err| err.to_string())
+    }
+
+    fn may_attach(&self, serial: &str) -> std::result::Result<bool, String> {
+        self.rt
+            .block_on(self.config.catalog.may_advance_library_onboard(serial))
             .map_err(|err| err.to_string())
     }
 
@@ -2120,6 +2156,17 @@ fn start_or_queue_attachment(
     }
     if pending.len() >= MAX_RETRY_QUEUE_LEN {
         return AttachAttemptOutcome::Failed;
+    }
+    match backend.may_attach(&serial) {
+        Ok(true) => {}
+        Ok(false) => return AttachAttemptOutcome::Failed,
+        Err(err) => {
+            warn!(
+                "节点 {} 读取带库 {serial} 纳管续跑策略失败：{err}",
+                backend.node_id()
+            );
+            return AttachAttemptOutcome::Failed;
+        }
     }
     match backend.prepare_attachment(managed, route) {
         Ok(att) => {

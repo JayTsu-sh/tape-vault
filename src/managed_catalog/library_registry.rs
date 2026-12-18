@@ -148,7 +148,7 @@ pub(crate) struct OnboardCheck {
 pub(crate) enum OnboardCheckStart {
     Started,
     AlreadyOnline,
-    WaitingForSubmit,
+    WaitingToResume,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +193,68 @@ fn onboard_record_key(changer_serial: &str) -> Vec<u8> {
     out.extend_from_slice(b"A/");
     append_component(&mut out, changer_serial.as_bytes());
     out
+}
+
+fn onboard_retry_key(serial: &str) -> Vec<u8> {
+    let mut out = key(LIBRARY_ONBOARD_KIND);
+    out.extend_from_slice(b"T/");
+    append_component(&mut out, serial.as_bytes());
+    out
+}
+
+#[derive(Serialize, Deserialize)]
+struct OnboardRetry {
+    delay_millis: u64,
+    not_before_millis: u64,
+}
+
+const ONBOARD_RETRY_BASE_MILLIS: u64 = 500;
+const ONBOARD_RETRY_MAX_MILLIS: u64 = 8_000;
+
+async fn may_advance_onboard_at(tr: &Transaction, record: &LibraryOnboardRecord) -> Result<bool> {
+    if record.phase != LibraryOnboardPhase::Blocked {
+        return Ok(true);
+    }
+    if !record.auto_resume {
+        return Ok(false);
+    }
+    let retry: Option<OnboardRetry> =
+        read_onboard_proof(tr, &onboard_retry_key(&record.changer_serial)).await?;
+    // Previously created current records have no retry row. The next failure
+    // establishes a durable delay for those records too.
+    Ok(retry.is_none_or(|retry| retry.not_before_millis <= now_millis()))
+}
+
+pub(super) async fn require_onboard_advance_at(tr: &Transaction, serial: &str) -> Result<()> {
+    if let Some(record) = pending_onboard_at(tr, serial).await?
+        && !may_advance_onboard_at(tr, &record).await?
+    {
+        return Err(CatalogError::OnboardPaused);
+    }
+    Ok(())
+}
+
+async fn defer_onboard_retry_at(tr: &Transaction, serial: &str, now: u64) -> Result<()> {
+    let key = onboard_retry_key(serial);
+    let previous: Option<OnboardRetry> = read_onboard_proof(tr, &key).await?;
+    if previous
+        .as_ref()
+        .is_some_and(|retry| retry.not_before_millis > now)
+    {
+        return Ok(());
+    }
+    let delay_millis = previous.map_or(ONBOARD_RETRY_BASE_MILLIS, |retry| {
+        retry
+            .delay_millis
+            .saturating_mul(2)
+            .min(ONBOARD_RETRY_MAX_MILLIS)
+    });
+    let retry = OnboardRetry {
+        delay_millis,
+        not_before_millis: now.saturating_add(delay_millis),
+    };
+    tr.set(&key, &serde_json::to_vec(&retry).unwrap());
+    Ok(())
 }
 
 fn onboard_check_key(serial: &str) -> Vec<u8> {
@@ -566,7 +628,7 @@ async fn try_complete_onboarding_at(
     let Some(current) = pending_onboard_at(tr, serial).await? else {
         return Ok(true);
     };
-    if current.phase == LibraryOnboardPhase::Blocked && !current.auto_resume {
+    if !may_advance_onboard_at(tr, &current).await? {
         return Ok(false);
     }
     if tr
@@ -651,6 +713,7 @@ async fn try_complete_onboarding_at(
         &encode_onboard_record(&updated),
     );
     tr.clear(&onboard_check_key(serial));
+    tr.clear(&onboard_retry_key(serial));
     for drive in &updated.drive_serials {
         tr.clear(&onboard_drive_proof_key(serial, drive));
     }
@@ -787,7 +850,11 @@ impl ManagedCatalog {
         let mut pending = Vec::new();
         for (library, receipt) in libraries.into_iter().zip(reads) {
             if receipt.await?.as_deref() != Some(library.namespace.as_bytes().as_slice()) {
-                pending.push(library.to_library_config());
+                match require_onboard_advance_at(&tr, &library.changer_serial).await {
+                    Ok(()) => pending.push(library.to_library_config()),
+                    Err(CatalogError::OnboardPaused) => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok((next, pending))
@@ -994,6 +1061,15 @@ impl ManagedCatalog {
             .map_err(CatalogError::from)?
     }
 
+    pub(crate) async fn may_advance_library_onboard(&self, serial: &str) -> Result<bool> {
+        let tr = self.db.create_trx()?;
+        match require_onboard_advance_at(&tr, serial).await {
+            Ok(()) => Ok(true),
+            Err(CatalogError::OnboardPaused) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     pub async fn get_library_onboard_by_serial(
         &self,
         changer_serial: &str,
@@ -1063,6 +1139,7 @@ impl ManagedCatalog {
                                         ts,
                                     )?;
                                     tr.clear(&onboard_check_key(serial));
+                                    tr.clear(&onboard_retry_key(serial));
                                     tr.set(
                                         &onboard_record_key(serial),
                                         &encode_onboard_record(&resumed),
@@ -1235,6 +1312,10 @@ impl ManagedCatalog {
                                         Some(reason.clone()),
                                         ts,
                                     )?;
+                                    if updated.auto_resume {
+                                        defer_onboard_retry_at(&tr, serial, ts).await?;
+                                    }
+                                    tr.clear(&onboard_check_key(serial));
                                     tr.set(
                                         &onboard_record_key(serial),
                                         &encode_onboard_record(&updated),
@@ -1263,8 +1344,8 @@ impl ManagedCatalog {
                         let Some(record) = pending_onboard_at(&tr, serial).await? else {
                             return Ok(OnboardCheckStart::AlreadyOnline);
                         };
-                        if record.phase == LibraryOnboardPhase::Blocked && !record.auto_resume {
-                            return Ok(OnboardCheckStart::WaitingForSubmit);
+                        if !may_advance_onboard_at(&tr, &record).await? {
+                            return Ok(OnboardCheckStart::WaitingToResume);
                         }
                         if tr
                             .get(&onboard_raft_registration_key(record.namespace), false)
@@ -1305,7 +1386,7 @@ impl ManagedCatalog {
         let Some(record) = pending_onboard_at(&tr, serial).await? else {
             return Ok((false, None));
         };
-        let check = if record.phase == LibraryOnboardPhase::Blocked && !record.auto_resume {
+        let check = if !may_advance_onboard_at(&tr, &record).await? {
             None
         } else {
             read_onboard_proof(&tr, &onboard_check_key(serial)).await?
@@ -1327,7 +1408,7 @@ impl ManagedCatalog {
                         let Some(record) = pending_onboard_at(&tr, serial).await? else {
                             return Ok(false);
                         };
-                        if record.phase == LibraryOnboardPhase::Blocked && !record.auto_resume {
+                        if !may_advance_onboard_at(&tr, &record).await? {
                             return Ok(false);
                         }
                         if read_onboard_proof::<OnboardCheck>(&tr, &onboard_check_key(serial))
@@ -1489,6 +1570,10 @@ impl ManagedCatalog {
                                     return Ok(None);
                                 }
                             }
+                            if current.auto_resume && current.phase != LibraryOnboardPhase::Online {
+                                defer_onboard_retry_at(&tr, changer_serial, ts).await?;
+                                tr.clear(&onboard_check_key(changer_serial));
+                            }
                             match current.phase {
                                 LibraryOnboardPhase::Online => Ok(None),
                                 LibraryOnboardPhase::Blocked
@@ -1504,6 +1589,7 @@ impl ManagedCatalog {
                                         Some(reason.clone()),
                                         ts,
                                     )?;
+                                    tr.clear(&onboard_check_key(changer_serial));
                                     tr.set(
                                         &onboard_record_key(changer_serial),
                                         &encode_onboard_record(&updated),
@@ -2540,7 +2626,7 @@ mod tests {
                 )
                 .await
                 .unwrap(),
-            OnboardCheckStart::WaitingForSubmit
+            OnboardCheckStart::WaitingToResume
         );
 
         // Second block call while already blocked preserves original reason.

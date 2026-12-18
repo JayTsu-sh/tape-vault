@@ -1145,6 +1145,10 @@ impl ManagedCatalog {
                 requests::retry_result(
                     async {
                         let ns = inflight_namespace(&tr, serial, route).await?;
+                        crate::managed_catalog::library_registry::require_onboard_advance_at(
+                            &tr, serial,
+                        )
+                        .await?;
                         if !control::reclaim::drive_pair::has_layout_at(&tr, ns, serial).await? {
                             control::management::moves::require_changer_recovery_at(
                                 &tr, ns, serial,

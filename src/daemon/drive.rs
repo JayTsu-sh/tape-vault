@@ -229,6 +229,12 @@ struct ActiveDrive {
 }
 
 pub(super) fn catalog(error: crate::managed_catalog::CatalogError) -> TapeError {
+    if matches!(
+        error.domain(),
+        crate::managed_catalog::CatalogError::OnboardPaused
+    ) {
+        return TapeError::OnboardPaused;
+    }
     TapeError::Catalog(error.to_string())
 }
 
@@ -404,6 +410,7 @@ impl Worker {
         if !permission.allows(round, Phase::Fencing) {
             return Err(unavailable("驱动器缺少本轮隔离许可"));
         }
+        super::device_handoff::require_onboarding_progress(&self.control).await?;
         let device = GuardedTransport::new(open()?, permission.clone(), round);
         let control = &self.control;
         let reload =
@@ -511,6 +518,7 @@ impl Worker {
         if !permission.allows(active.claim.round, Phase::Execution) {
             return Err(unavailable("驱动器缺少本轮恢复许可"));
         }
+        super::device_handoff::require_onboarding_progress(&self.control).await?;
         if let Some(operation) = active.reload {
             let claim = active.claim;
             let checked = super::executor::operation_guard::Guard::new(&active.device, || {
@@ -1390,6 +1398,7 @@ impl Worker {
                                 round
                             );
                             if !is_superseded_round_error(&error)
+                                && !matches!(error, crate::error::TapeError::OnboardPaused)
                                 && let Err(fdb_err) = runtime.block_on(
                                     self.control.catalog.mark_library_onboard_blocked_by_serial(
                                         &self.control.serial,
@@ -1440,6 +1449,7 @@ impl Worker {
                                 round
                             );
                             if !is_superseded_round_error(&error)
+                                && !matches!(error, crate::error::TapeError::OnboardPaused)
                                 && let Err(fdb_err) = runtime.block_on(
                                     self.control.catalog.mark_library_onboard_blocked_by_serial(
                                         &self.control.serial,

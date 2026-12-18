@@ -3498,6 +3498,16 @@ async fn leader_without_local_device_lock_still_assigns_follower() {
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn sole_visible_drive_recovers_after_external_pr_blocks_initial_register() {
+    exercise_fixed_port_resume(true).await;
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn manual_resume_after_restart_waits_for_sdk_put_without_new_pr_out() {
+    exercise_fixed_port_resume(false).await;
+}
+
+async fn exercise_fixed_port_resume(auto_resume: bool) {
     let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
     boot_fdb();
     let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
@@ -3507,7 +3517,8 @@ async fn sole_visible_drive_recovers_after_external_pr_blocks_initial_register()
     let lib = SimLibrary::with_serials(serial.clone(), vec![drive.clone()], 2, 1);
     lib.enable_changer_pr();
     let topology = SimTopology::new();
-    topology.attach_changer(1, "/dev/sg10", &lib, 1, None);
+    let wwpn = "0x500507630f004321";
+    topology.attach_changer(1, "/dev/sg10", &lib, 1, Some(wwpn));
     topology.attach_drive(1, "/dev/sg11", &lib, 0, 1, None);
     let foreign_key = reservation::ReservationKey(999);
     let inject = Arc::new(AtomicBool::new(true));
@@ -3520,7 +3531,9 @@ async fn sole_visible_drive_recovers_after_external_pr_blocks_initial_register()
             Ok(Vec::new())
         })
     };
-    let cluster = ClusterHarness::start_zero_library_with_lock(catalog, topology, lock_hook).await;
+    let cluster =
+        ClusterHarness::start_zero_library_with_lock(catalog.clone(), topology.clone(), lock_hook)
+            .await;
     let addr = cluster.follower_addr();
 
     let (status, body) = http_request(
@@ -3528,7 +3541,7 @@ async fn sole_visible_drive_recovers_after_external_pr_blocks_initial_register()
         "PUT",
         &format!("/admin/libraries/{serial}/onboarding"),
         &[],
-        Some(&json!({"auto_resume": true})),
+        Some(&json!({"auto_resume": auto_resume})),
     )
     .await;
     assert_eq!(status, 202, "{body}");
@@ -3546,13 +3559,67 @@ async fn sole_visible_drive_recovers_after_external_pr_blocks_initial_register()
         [foreign_key.0]
     );
     reservation::release_and_unregister(&foreign, foreign_key).unwrap();
-    wait_onboard_phase_online(addr, &serial, true).await;
-    cluster.shutdown();
+    if auto_resume {
+        let online = wait_onboard_phase_online(addr, &serial, true).await;
+        assert_eq!(online["changer_target_port"], wwpn);
+        cluster.shutdown();
+        return;
+    }
+
+    use tape_rs::client::fdb::{FdbClient, LibraryOnboardOptions};
+    let write_count = || {
+        topology
+            .command_log()
+            .into_iter()
+            .filter(|(_, _, opcode)| *opcode == tape_rs::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT)
+            .count()
+    };
+    let before = write_count();
+    let data_root = cluster.shutdown_keep_data();
+    let restarted = ClusterHarness::start_from_fdb_in_dir(
+        data_root,
+        catalog,
+        topology.clone(),
+        Arc::new(|_| Ok(Vec::new())),
+        Some(&suffix),
+    )
+    .await;
+    let reader = restarted.nodes[0].addr;
+    let submitter = restarted.nodes[1].addr;
+    let serial_for_sdk = serial.clone();
+    let namespace = blocked["namespace"].clone();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let receipt = tokio::task::spawn_blocking(move || {
+        FdbClient::new([reader.to_string()])
+            .unwrap()
+            .onboard_library_status(&serial_for_sdk)
+            .unwrap()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(receipt["phase"], "blocked", "{receipt}");
+    assert_eq!(receipt["namespace"], namespace);
+    assert_eq!(write_count(), before, "默认阻塞期间和重启后不得发出 PR OUT");
+    let serial_for_sdk = serial.clone();
+    let accepted = tokio::task::spawn_blocking(move || {
+        FdbClient::new([submitter.to_string()])
+            .unwrap()
+            .onboard_library(&serial_for_sdk, LibraryOnboardOptions::default())
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(accepted["namespace"], namespace);
+    let online = wait_onboard_online(reader, &serial).await;
+    assert_eq!(online["namespace"], namespace);
+    assert_eq!(online["changer_target_port"], wwpn);
+    restarted.shutdown();
 }
 
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
-async fn third_node_resumes_after_two_registers_succeed_and_pr_reads_fail() {
+async fn third_node_resumes_after_register_ack_loss_and_pr_reads_fail() {
     use tape_rs::scsi::cdb::opcode;
     use tape_rs::scsi::device::ScsiResult;
     use tape_rs::scsi::transport::ScsiTransport;
@@ -3560,6 +3627,7 @@ async fn third_node_resumes_after_two_registers_succeed_and_pr_reads_fail() {
     struct RegisterThenFailRead {
         drive: Box<dyn ScsiTransport + Send>,
         registered: Arc<AtomicBool>,
+        lose_ack: bool,
         failed: Arc<AtomicBool>,
     }
     impl ScsiTransport for RegisterThenFailRead {
@@ -3590,6 +3658,10 @@ async fn third_node_resumes_after_two_registers_succeed_and_pr_reads_fail() {
             let result = self.drive.execute_write(cdb, data, timeout)?;
             if cdb[0] == opcode::PERSISTENT_RESERVE_OUT && cdb[1] & 0x1f == 0 {
                 self.registered.store(true, Ordering::Release);
+                if self.lose_ack {
+                    self.failed.store(true, Ordering::Release);
+                    return Err(tape_rs::error::TapeError::ScsiHost(3));
+                }
             }
             Ok(result)
         }
@@ -3605,7 +3677,7 @@ async fn third_node_resumes_after_two_registers_succeed_and_pr_reads_fail() {
     lib.enable_changer_pr();
     let topology = SimTopology::new();
     topology.attach_changer(2, "/dev/sg10", &lib, 2, None);
-    let interrupt_after_register = |node, path| {
+    let interrupt_after_register = |node, path, lose_ack| {
         let lib = lib.clone();
         let failed = Arc::new(AtomicBool::new(false));
         let registered = Arc::new(AtomicBool::new(false));
@@ -3620,11 +3692,12 @@ async fn third_node_resumes_after_two_registers_succeed_and_pr_reads_fail() {
                 drive: Box::new(lib.drive_as(0, node as u32)),
                 registered: registered.clone(),
                 failed: failed.clone(),
+                lose_ack,
             }))
         });
         failure_observed
     };
-    let failed = interrupt_after_register(1, "/dev/sg11");
+    let failed = interrupt_after_register(1, "/dev/sg11", true);
     let cluster = ClusterHarness::start_zero_library(catalog, topology.clone()).await;
     let addr = cluster.nodes[1].addr;
 
@@ -3642,7 +3715,7 @@ async fn third_node_resumes_after_two_registers_succeed_and_pr_reads_fail() {
     let old = reservation::read_status(&lib.drive_as(0, 1)).unwrap();
     assert_eq!(old.keys.len(), 1);
     assert_eq!(old.holder, None);
-    let failed_again = interrupt_after_register(2, "/dev/sg12");
+    let failed_again = interrupt_after_register(2, "/dev/sg12", false);
     tokio::time::timeout(Duration::from_secs(30), async {
         while !failed_again.load(Ordering::Acquire) {
             tokio::time::sleep(Duration::from_millis(50)).await;

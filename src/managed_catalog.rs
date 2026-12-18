@@ -85,7 +85,8 @@ pub(crate) use drive_ownership::recall::{
     WriteRecall,
 };
 pub(crate) use drive_ownership::{
-    DeviceFencePlan, DriveReadOwner, InitialRegistrationUpdate, ReadCatalogFence, RecallMount,
+    DeviceFencePlan, DriveReadOwner, InitialPrMutation, InitialRegistrationUpdate,
+    ReadCatalogFence, RecallMount,
 };
 mod ee_internal;
 mod history;
@@ -278,6 +279,10 @@ pub enum CatalogError {
     MaintenanceFenced,
     #[error("带库 owner 已由新的执行轮次接管")]
     OwnerFenced,
+    #[error("带库纳管正在等待续跑")]
+    OnboardPaused,
+    #[error("原纳管设备隔离命令结果尚未确认")]
+    OnboardFenceUnconfirmed,
 }
 
 impl CatalogError {

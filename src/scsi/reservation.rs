@@ -24,11 +24,11 @@ const SA_IN_READ_KEYS: u8 = 0x00;
 const SA_IN_READ_RESERVATION: u8 = 0x01;
 #[cfg(feature = "fdb")]
 pub(crate) const SA_IN_READ_FULL_STATUS: u8 = 0x03;
-const SA_OUT_REGISTER: u8 = 0x00;
-const SA_OUT_RESERVE: u8 = 0x01;
+pub(crate) const SA_OUT_REGISTER: u8 = 0x00;
+pub(crate) const SA_OUT_RESERVE: u8 = 0x01;
 const SA_OUT_RELEASE: u8 = 0x02;
 const SA_OUT_PREEMPT: u8 = 0x04;
-const SA_OUT_PREEMPT_ABORT: u8 = 0x05;
+pub(crate) const SA_OUT_PREEMPT_ABORT: u8 = 0x05;
 const SA_OUT_REGISTER_IGNORE: u8 = 0x06;
 
 const PR_TIMEOUT_MS: u32 = 30_000;
