@@ -1410,7 +1410,7 @@ pub fn attach_startup_libraries(
 
     for (managed, route) in entries {
         let serial = &managed.changer_serial;
-        match rt.block_on(config.catalog.may_advance_library_onboard(serial)) {
+        match rt.block_on(config.catalog.may_attach_library_onboard(serial)) {
             Ok(true) => {}
             Ok(false) => {
                 skipped_libraries.push(serial.clone());
@@ -1748,7 +1748,7 @@ impl AttachBackend for ProductionAttachBackend {
 
     fn may_attach(&self, serial: &str) -> std::result::Result<bool, String> {
         self.rt
-            .block_on(self.config.catalog.may_advance_library_onboard(serial))
+            .block_on(self.config.catalog.may_attach_library_onboard(serial))
             .map_err(|err| err.to_string())
     }
 

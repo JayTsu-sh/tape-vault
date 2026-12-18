@@ -195,11 +195,19 @@ fn onboard_record_key(changer_serial: &str) -> Vec<u8> {
     out
 }
 
-fn onboard_retry_key(serial: &str) -> Vec<u8> {
+fn onboard_retry_key(serial: &str, device: Option<&str>) -> Vec<u8> {
     let mut out = key(LIBRARY_ONBOARD_KIND);
     out.extend_from_slice(b"T/");
     append_component(&mut out, serial.as_bytes());
+    if let Some(device) = device {
+        append_component(&mut out, device.as_bytes());
+    }
     out
+}
+
+fn clear_onboard_retries(tr: &Transaction, serial: &str) {
+    let prefix = onboard_retry_key(serial, None);
+    tr.clear_range(&prefix, &prefix_end(&prefix));
 }
 
 #[derive(Serialize, Deserialize)]
@@ -219,7 +227,7 @@ async fn may_advance_onboard_at(tr: &Transaction, record: &LibraryOnboardRecord)
         return Ok(false);
     }
     let retry: Option<OnboardRetry> =
-        read_onboard_proof(tr, &onboard_retry_key(&record.changer_serial)).await?;
+        read_onboard_proof(tr, &onboard_retry_key(&record.changer_serial, None)).await?;
     // Previously created current records have no retry row. The next failure
     // establishes a durable delay for those records too.
     Ok(retry.is_none_or(|retry| retry.not_before_millis <= now_millis()))
@@ -234,8 +242,32 @@ pub(super) async fn require_onboard_advance_at(tr: &Transaction, serial: &str) -
     Ok(())
 }
 
-async fn defer_onboard_retry_at(tr: &Transaction, serial: &str, now: u64) -> Result<()> {
-    let key = onboard_retry_key(serial);
+pub(super) async fn require_device_onboard_advance_at(
+    tr: &Transaction,
+    serial: &str,
+    device: &str,
+) -> Result<()> {
+    let Some(record) = pending_onboard_at(tr, serial).await? else {
+        return Ok(());
+    };
+    if !may_advance_onboard_at(tr, &record).await? {
+        return Err(CatalogError::OnboardPaused);
+    }
+    let retry: Option<OnboardRetry> =
+        read_onboard_proof(tr, &onboard_retry_key(serial, Some(device))).await?;
+    if retry.is_some_and(|retry| retry.not_before_millis > now_millis()) {
+        return Err(CatalogError::OnboardPaused);
+    }
+    Ok(())
+}
+
+async fn defer_onboard_retry_at(
+    tr: &Transaction,
+    serial: &str,
+    device: Option<&str>,
+    now: u64,
+) -> Result<()> {
+    let key = onboard_retry_key(serial, device);
     let previous: Option<OnboardRetry> = read_onboard_proof(tr, &key).await?;
     if previous
         .as_ref()
@@ -713,7 +745,7 @@ async fn try_complete_onboarding_at(
         &encode_onboard_record(&updated),
     );
     tr.clear(&onboard_check_key(serial));
-    tr.clear(&onboard_retry_key(serial));
+    clear_onboard_retries(tr, serial);
     for drive in &updated.drive_serials {
         tr.clear(&onboard_drive_proof_key(serial, drive));
     }
@@ -1061,9 +1093,35 @@ impl ManagedCatalog {
             .map_err(CatalogError::from)?
     }
 
+    /// Attach an execution context for known unresolved PR attempts, even
+    /// when the current policy allows only read-back of those attempts.
+    pub(crate) async fn may_attach_library_onboard(&self, serial: &str) -> Result<bool> {
+        let tr = self.db.create_trx()?;
+        let Some(record) = pending_onboard_at(&tr, serial).await? else {
+            return Ok(true);
+        };
+        if may_advance_onboard_at(&tr, &record).await? {
+            return Ok(true);
+        }
+        drive_ownership::library_has_unresolved_initial_pr_at(&tr, record.namespace, serial).await
+    }
+
     pub(crate) async fn may_advance_library_onboard(&self, serial: &str) -> Result<bool> {
         let tr = self.db.create_trx()?;
         match require_onboard_advance_at(&tr, serial).await {
+            Ok(()) => Ok(true),
+            Err(CatalogError::OnboardPaused) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn may_advance_onboard_device(
+        &self,
+        serial: &str,
+        device: &str,
+    ) -> Result<bool> {
+        let tr = self.db.create_trx()?;
+        match require_device_onboard_advance_at(&tr, serial, device).await {
             Ok(()) => Ok(true),
             Err(CatalogError::OnboardPaused) => Ok(false),
             Err(error) => Err(error),
@@ -1139,7 +1197,7 @@ impl ManagedCatalog {
                                         ts,
                                     )?;
                                     tr.clear(&onboard_check_key(serial));
-                                    tr.clear(&onboard_retry_key(serial));
+                                    clear_onboard_retries(&tr, serial);
                                     tr.set(
                                         &onboard_record_key(serial),
                                         &encode_onboard_record(&resumed),
@@ -1313,7 +1371,7 @@ impl ManagedCatalog {
                                         ts,
                                     )?;
                                     if updated.auto_resume {
-                                        defer_onboard_retry_at(&tr, serial, ts).await?;
+                                        defer_onboard_retry_at(&tr, serial, None, ts).await?;
                                     }
                                     tr.clear(&onboard_check_key(serial));
                                     tr.set(
@@ -1408,8 +1466,10 @@ impl ManagedCatalog {
                         let Some(record) = pending_onboard_at(&tr, serial).await? else {
                             return Ok(false);
                         };
-                        if !may_advance_onboard_at(&tr, &record).await? {
-                            return Ok(false);
+                        match require_device_onboard_advance_at(&tr, serial, drive).await {
+                            Ok(()) => {}
+                            Err(CatalogError::OnboardPaused) => return Ok(false),
+                            Err(error) => return Err(error),
                         }
                         if read_onboard_proof::<OnboardCheck>(&tr, &onboard_check_key(serial))
                             .await?
@@ -1521,6 +1581,22 @@ impl ManagedCatalog {
             .await
     }
 
+    pub(crate) async fn mark_device_onboard_blocked(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        device: &str,
+        claim: DeviceClaim,
+        reason: &str,
+    ) -> Result<Option<LibraryOnboardRecord>> {
+        self.update_library_onboard_blocked_by_serial(
+            serial,
+            reason,
+            Some((route, device, claim, false)),
+        )
+        .await
+    }
+
     pub(crate) async fn mark_changer_onboard_blocked(
         &self,
         changer_serial: &str,
@@ -1528,15 +1604,19 @@ impl ManagedCatalog {
         claim: DeviceClaim,
         reason: &str,
     ) -> Result<Option<LibraryOnboardRecord>> {
-        self.update_library_onboard_blocked_by_serial(changer_serial, reason, Some((route, claim)))
-            .await
+        self.update_library_onboard_blocked_by_serial(
+            changer_serial,
+            reason,
+            Some((route, changer_serial, claim, true)),
+        )
+        .await
     }
 
     async fn update_library_onboard_blocked_by_serial(
         &self,
         changer_serial: &str,
         reason: &str,
-        changer: Option<(ActiveLibraryRoute, DeviceClaim)>,
+        authority: Option<(ActiveLibraryRoute, &str, DeviceClaim, bool)>,
     ) -> Result<Option<LibraryOnboardRecord>> {
         control::validate_physical_serial(changer_serial)?;
         let reason = reason.to_owned();
@@ -1551,27 +1631,48 @@ impl ManagedCatalog {
                             else {
                                 return Ok(None);
                             };
-                            if let Some((route, claim)) = changer {
+                            if let Some((route, device, claim, serving_changer)) = authority {
                                 let ns = routing::require_expected_active_namespace(
                                     &tr,
                                     changer_serial,
                                     Some(route),
                                 )
                                 .await?;
-                                if ns != current.namespace
-                                    || drive_ownership::recall::inventory_changer_at(
+                                if ns != current.namespace {
+                                    return Ok(None);
+                                }
+                                let owns_failure = if serving_changer {
+                                    drive_ownership::recall::inventory_changer_at(
                                         &tr,
                                         ns,
                                         changer_serial,
                                     )
                                     .await?
-                                        != Some(claim)
-                                {
+                                        == Some(claim)
+                                } else {
+                                    drive_ownership::latest_fence_claim_at(
+                                        &tr,
+                                        ns,
+                                        changer_serial,
+                                        device,
+                                    )
+                                    .await?
+                                    .is_none_or(|latest| {
+                                        latest == claim || latest.round < claim.round
+                                    })
+                                };
+                                if !owns_failure {
                                     return Ok(None);
                                 }
                             }
                             if current.auto_resume && current.phase != LibraryOnboardPhase::Online {
-                                defer_onboard_retry_at(&tr, changer_serial, ts).await?;
+                                defer_onboard_retry_at(
+                                    &tr,
+                                    changer_serial,
+                                    authority.map(|(_, device, _, _)| device),
+                                    ts,
+                                )
+                                .await?;
                                 tr.clear(&onboard_check_key(changer_serial));
                             }
                             match current.phase {

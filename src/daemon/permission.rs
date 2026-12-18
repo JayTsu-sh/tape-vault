@@ -219,6 +219,10 @@ impl GuardedTransport {
 }
 
 impl ScsiTransport for GuardedTransport {
+    fn pr_initiator_port(&self) -> Option<u64> {
+        self.inner.pr_initiator_port()
+    }
+
     fn wait_for_device_path(&self, permit_deadline: Instant) -> Result<bool> {
         let deadline = self.check(&[])?.min(permit_deadline);
         let rechecked = self.inner.wait_for_device_path(deadline)?;

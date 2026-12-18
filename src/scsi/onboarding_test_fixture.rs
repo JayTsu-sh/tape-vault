@@ -684,6 +684,10 @@ impl SimTransport {
 }
 
 impl ScsiTransport for SimTransport {
+    fn pr_initiator_port(&self) -> Option<u64> {
+        Some(sim_initiator_port(self.initiator))
+    }
+
     fn medium_change_token(&self) -> Option<[u8; 32]> {
         let st = lock(&self.lib);
         let Target::Drive(drive) = self.target else {
@@ -1089,6 +1093,10 @@ fn read_element_status(st: &LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
 
 // ---------- 持久预留 ----------
 
+fn sim_initiator_port(initiator: u32) -> u64 {
+    0x5000_0000_0000_0000 | u64::from(initiator)
+}
+
 fn pr_in(pr: &PrState, cdb: &[u8], out: Option<&mut [u8]>) -> Result<Completion> {
     let alloc = u16::from_be_bytes([cdb[7], cdb[8]]) as usize;
     let mut d = pr.generation.to_be_bytes().to_vec();
@@ -1107,6 +1115,20 @@ fn pr_in(pr: &PrState, cdb: &[u8], out: Option<&mut [u8]>) -> Result<Completion>
             }
             None => d.extend_from_slice(&0u32.to_be_bytes()),
         },
+        0x03 => {
+            d.extend_from_slice(&((pr.registrations.len() * 48) as u32).to_be_bytes());
+            for (&initiator, &key) in &pr.registrations {
+                let mut row = [0u8; 48];
+                row[..8].copy_from_slice(&key.to_be_bytes());
+                if let Some((_, kind)) = pr.holder.filter(|(holder, _)| *holder == initiator) {
+                    row[12] = 1;
+                    row[13] = kind;
+                }
+                row[20..24].copy_from_slice(&24u32.to_be_bytes());
+                row[32..40].copy_from_slice(&sim_initiator_port(initiator).to_be_bytes());
+                d.extend_from_slice(&row);
+            }
+        }
         _ => return illegal_request(),
     }
     let n = copy_out(out, &d, alloc);

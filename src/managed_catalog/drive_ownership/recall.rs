@@ -564,6 +564,16 @@ async fn changer_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<C
     Ok(value)
 }
 
+pub(super) async fn latest_changer_claim_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<DeviceClaim>> {
+    Ok(changer_at(tr, ns, serial)
+        .await?
+        .map(|changer| changer.claim))
+}
+
 pub(super) async fn changer_fencing_at(
     tr: &Transaction,
     ns: Uuid,

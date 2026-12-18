@@ -10,10 +10,15 @@ use crate::scsi::{
 };
 use std::cell::Cell;
 
-pub(super) async fn require_onboarding_progress(control: &DeviceCatalog) -> Result<()> {
+pub(super) async fn require_onboarding_progress(
+    control: &DeviceCatalog,
+    device: &str,
+) -> Result<()> {
     let allowed = tokio::time::timeout(
         std::time::Duration::from_millis(500),
-        control.catalog.may_advance_library_onboard(&control.serial),
+        control
+            .catalog
+            .may_advance_onboard_device(&control.serial, device),
     )
     .await
     .map_err(|_| TapeError::NotReady("读取带库纳管续跑策略超时".into()))?
@@ -24,6 +29,49 @@ pub(super) async fn require_onboarding_progress(control: &DeviceCatalog) -> Resu
     Ok(())
 }
 
+pub(super) async fn require_onboarding_probe(control: &DeviceCatalog, device: &str) -> Result<()> {
+    match require_onboarding_progress(control, device).await {
+        Err(TapeError::OnboardPaused)
+            if control
+                .catalog
+                .initial_pr_needs_reconciliation(&control.serial, control.route, device)
+                .await
+                .map_err(catalog)? =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+pub(super) async fn reconcile_onboarding_pr(
+    control: &DeviceCatalog,
+    device_serial: &str,
+    device: &dyn ScsiTransport,
+    claim: DeviceClaim,
+) -> Result<()> {
+    if !control
+        .catalog
+        .initial_pr_needs_reconciliation(&control.serial, control.route, device_serial)
+        .await
+        .map_err(catalog)?
+    {
+        return Ok(());
+    }
+    let observed = reservation::read_fc_registration_evidence(device)?;
+    control
+        .catalog
+        .reconcile_initial_pr(
+            &control.serial,
+            control.route,
+            device_serial,
+            claim,
+            &observed,
+        )
+        .await
+        .map_err(catalog)
+}
+
 struct FenceTransport<'a> {
     io: &'a dyn ScsiTransport,
     control: &'a DeviceCatalog,
@@ -32,6 +80,7 @@ struct FenceTransport<'a> {
     issue: uuid::Uuid,
     issued: Cell<bool>,
     retrying_register: Cell<bool>,
+    initial_initiator: Cell<Option<u64>>,
     mode: FenceMode,
 }
 
@@ -44,7 +93,10 @@ enum FenceMode {
 
 impl FenceTransport<'_> {
     fn update(&self, update: InitialRegistrationUpdate) -> Result<()> {
-        let dispatch = matches!(update, InitialRegistrationUpdate::Issue);
+        let dispatch = matches!(
+            update,
+            InitialRegistrationUpdate::Issue | InitialRegistrationUpdate::IssueFrom(_)
+        );
         let catalog_ref = &self.control.catalog;
         let serial = &self.control.serial;
         let route = self.control.route;
@@ -125,6 +177,19 @@ impl FenceTransport<'_> {
             }
             _ => return Err(TapeError::NotReady("首次隔离的原预留状态已变化".into())),
         };
+        let evidence = if matches!(mutation, InitialPrMutation::Preempt { .. }) {
+            let proof = reservation::read_fc_registration_evidence(self.io).ok();
+            let mut compared = before.clone();
+            compared.keys.sort_unstable();
+            if proof.as_ref().is_some_and(|proof| proof.status != compared) {
+                return Err(TapeError::NotReady(
+                    "首次隔离的原注册表在发令前已变化".into(),
+                ));
+            }
+            proof
+        } else {
+            None
+        };
         let issue = uuid::Uuid::new_v4();
         let update = |mutation| {
             futures_executor::block_on(self.control.catalog.update_initial_pr_mutation(
@@ -134,10 +199,21 @@ impl FenceTransport<'_> {
                 self.claim,
                 issue,
                 mutation,
+                Some(&before),
             ))
             .map_err(catalog)
         };
-        update(Some(mutation))?;
+        update(Some((mutation, evidence.as_ref())))?;
+        if self
+            .initial_initiator
+            .get()
+            .is_some_and(|port| self.io.pr_initiator_port() != Some(port))
+        {
+            update(None)?;
+            return Err(TapeError::NotReady(
+                "首次隔离的 FC initiator 在发令前已变化".into(),
+            ));
+        }
         let result = match self.io.execute_write_with_dispatch(cdb, data, timeout) {
             ScsiWriteDispatch::NotDispatched(error) => {
                 update(None)?;
@@ -225,8 +301,25 @@ impl ScsiTransport for FenceTransport<'_> {
         }
         if !self.issued.get() {
             // UNIT ATTENTION retries belong to this same logical dispatch.
-            self.update(InitialRegistrationUpdate::Issue)?;
+            let initiator = self.io.pr_initiator_port();
+            let update = initiator.map_or(
+                InitialRegistrationUpdate::Issue,
+                InitialRegistrationUpdate::IssueFrom,
+            );
+            self.initial_initiator.set(initiator);
+            self.update(update)?;
             self.issued.set(true);
+        }
+        if matches!(self.mode, FenceMode::Initial)
+            && self
+                .initial_initiator
+                .get()
+                .is_some_and(|port| self.io.pr_initiator_port() != Some(port))
+        {
+            self.update(InitialRegistrationUpdate::Reject)?;
+            return Err(TapeError::NotReady(
+                "首次 REGISTER 的 FC initiator 在发令前已变化".into(),
+            ));
         }
         self.retrying_register.set(false);
         let result = match self.io.execute_write_with_dispatch(cdb, data, timeout) {
@@ -281,6 +374,7 @@ pub(super) fn fence_after_intent(
         issue: uuid::Uuid::new_v4(),
         issued: Cell::new(false),
         retrying_register: Cell::new(false),
+        initial_initiator: Cell::new(None),
         mode,
     };
     let result = match (plan, mode) {
@@ -732,6 +826,9 @@ async fn initial_register_distinguishes_pre_dispatch_and_post_dispatch_permissio
     }
 
     impl<T: ScsiTransport> ScsiTransport for CutPermit<T> {
+        fn pr_initiator_port(&self) -> Option<u64> {
+            self.io.pr_initiator_port()
+        }
         fn identity(&self) -> &str {
             self.io.identity()
         }
@@ -879,6 +976,9 @@ async fn initial_register_distinguishes_pre_dispatch_and_post_dispatch_permissio
             usize::from(!denied_before_dispatch || after_unit_attention)
         );
         let observed = reservation::read_handoff_status(&examiner).unwrap();
+        reconcile_onboarding_pr(&control, &drive, &examiner, successor)
+            .await
+            .unwrap();
         let resumed = catalog
             .begin_drive_read_fence(&control.serial, route, &drive, successor, &observed)
             .await;
@@ -1419,17 +1519,21 @@ mod actor_regressions;
 
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
-async fn initial_reserve_without_ack_requires_affirmative_readback_before_successor() {
+async fn initial_pr_mutations_without_ack_require_affirmative_readback_before_successor() {
     use crate::managed_catalog::{CatalogError, ManagedCatalog};
     use crate::scsi::{cdb::opcode, device::ScsiResult, onboarding_test_fixture::SimLibrary};
     use std::sync::Arc;
 
-    struct LoseReserve<T> {
+    struct LoseMutation<T> {
         device: T,
         applied: bool,
+        action: u8,
     }
 
-    impl<T: ScsiTransport> ScsiTransport for LoseReserve<T> {
+    impl<T: ScsiTransport> ScsiTransport for LoseMutation<T> {
+        fn pr_initiator_port(&self) -> Option<u64> {
+            self.device.pr_initiator_port()
+        }
         fn identity(&self) -> &str {
             self.device.identity()
         }
@@ -1440,9 +1544,7 @@ async fn initial_reserve_without_ack_requires_affirmative_readback_before_succes
             self.device.execute_read(cdb, data, timeout)
         }
         fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
-            if cdb[0] == opcode::PERSISTENT_RESERVE_OUT
-                && cdb[1] & 0x1f == reservation::SA_OUT_RESERVE
-            {
+            if cdb[0] == opcode::PERSISTENT_RESERVE_OUT && cdb[1] & 0x1f == self.action {
                 if self.applied {
                     self.device.execute_write(cdb, data, timeout)?;
                 }
@@ -1455,47 +1557,143 @@ async fn initial_reserve_without_ack_requires_affirmative_readback_before_succes
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let _network = unsafe { foundationdb::boot() };
     let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
-    for applied in [false, true] {
-        let ns = uuid::Uuid::new_v4();
-        let serial = format!("LOST-RESERVE-{ns}");
-        let drive = format!("DRV-{ns}");
-        let route = catalog
-            .onboard_test_library_with_drives(&serial, ns, &[&drive])
-            .await
-            .unwrap();
-        let control = DeviceCatalog {
-            catalog: catalog.clone(),
-            serial,
-            route,
-            storage: Default::default(),
-        };
-        let simulator = SimLibrary::new(1, 1, 1);
-        let original = DeviceClaim { node: 1, round: 10 };
-        let successor = DeviceClaim { node: 2, round: 20 };
-        let io = LoseReserve {
-            device: simulator.drive_as(0, 1),
-            applied,
-        };
-        let examiner = simulator.drive_as(0, 2);
-        let empty = reservation::read_handoff_status(&io).unwrap();
-        let plan = catalog
-            .begin_drive_read_fence(&control.serial, route, &drive, original, &empty)
-            .await
-            .unwrap();
-        assert!(matches!(
-            fence_after_intent(&control, &drive, &io, original, plan, &empty),
-            Err(TapeError::ScsiHost(3))
-        ));
-
-        let observed = reservation::read_handoff_status(&examiner).unwrap();
-        assert_eq!(observed.keys, [original.reservation().0]);
-        let plan = catalog
-            .begin_drive_read_fence(&control.serial, route, &drive, successor, &observed)
-            .await;
-        if !applied {
+    for action in [
+        reservation::SA_OUT_RESERVE,
+        reservation::SA_OUT_PREEMPT_ABORT,
+    ] {
+        for applied in [false, true] {
+            let ns = uuid::Uuid::new_v4();
+            let serial = format!("LOST-RESERVE-{ns}");
+            let drive = format!("DRV-{ns}");
+            let outcome = catalog
+                .admit_library_onboard(crate::managed_catalog::LibraryOnboardInput {
+                    changer_serial: serial.clone(),
+                    namespace: ns,
+                    name: None,
+                    changer_target_port: None,
+                    auto_resume: None,
+                    requested_changer_target_port: None,
+                    drive_serials: vec![drive.clone()],
+                })
+                .await
+                .unwrap();
+            let crate::managed_catalog::LibraryOnboardOutcome::Admitted { route, .. } = outcome
+            else {
+                panic!("初始纳管应成功登记");
+            };
+            let control = DeviceCatalog {
+                catalog: catalog.clone(),
+                serial,
+                route,
+                storage: Default::default(),
+            };
+            let simulator = SimLibrary::new(1, 1, 1);
+            let original = DeviceClaim { node: 1, round: 10 };
+            let successor = DeviceClaim { node: 2, round: 20 };
+            if action == reservation::SA_OUT_PREEMPT_ABORT {
+                let prior = DeviceClaim { node: 3, round: 5 };
+                let prior_io = simulator.drive_as(0, 3);
+                let empty = reservation::read_handoff_status(&prior_io).unwrap();
+                catalog
+                    .begin_drive_read_fence(&control.serial, route, &drive, prior, &empty)
+                    .await
+                    .unwrap();
+                let issue = uuid::Uuid::new_v4();
+                catalog
+                    .update_initial_registration(
+                        &control.serial,
+                        route,
+                        &drive,
+                        prior,
+                        issue,
+                        InitialRegistrationUpdate::IssueFrom(prior_io.pr_initiator_port().unwrap()),
+                    )
+                    .await
+                    .unwrap();
+                let mut param = [0u8; 24];
+                param[8..16].copy_from_slice(&prior.reservation().0.to_be_bytes());
+                prior_io
+                    .execute_write(
+                        &crate::scsi::cdb::persistent_reserve_out(
+                            reservation::SA_OUT_REGISTER,
+                            0,
+                            24,
+                        ),
+                        &param,
+                        1_000,
+                    )
+                    .unwrap();
+                catalog
+                    .update_initial_registration(
+                        &control.serial,
+                        route,
+                        &drive,
+                        prior,
+                        issue,
+                        InitialRegistrationUpdate::Confirm,
+                    )
+                    .await
+                    .unwrap();
+            }
+            let io = LoseMutation {
+                device: simulator.drive_as(0, 1),
+                applied,
+                action,
+            };
+            let examiner = simulator.drive_as(0, 2);
+            let empty = reservation::read_handoff_status(&io).unwrap();
+            let plan = catalog
+                .begin_drive_read_fence(&control.serial, route, &drive, original, &empty)
+                .await
+                .unwrap();
             assert!(matches!(
-                plan.err().unwrap().domain(),
-                CatalogError::OnboardFenceUnconfirmed
+                fence_after_intent(&control, &drive, &io, original, plan, &empty),
+                Err(TapeError::ScsiHost(3))
+            ));
+
+            let observed = reservation::read_handoff_status(&examiner).unwrap();
+            assert!(observed.keys.contains(&original.reservation().0));
+            reconcile_onboarding_pr(&control, &drive, &examiner, successor)
+                .await
+                .unwrap();
+            let plan = catalog
+                .begin_drive_read_fence(&control.serial, route, &drive, successor, &observed)
+                .await;
+            if !applied {
+                assert!(matches!(
+                    plan.err().unwrap().domain(),
+                    CatalogError::OnboardFenceUnconfirmed
+                ));
+                assert!(
+                    catalog
+                        .begin_drive_read_recovery(&control.serial, route, &drive, original)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    reservation::read_handoff_status(&examiner).unwrap(),
+                    observed
+                );
+                continue;
+            }
+            let plan = plan.unwrap();
+            assert!(
+                catalog
+                    .mark_device_onboard_blocked(
+                        &control.serial,
+                        route,
+                        &drive,
+                        original,
+                        "late failure from original claim",
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(matches!(
+                fence_after_intent(&control, &drive, &examiner, successor, plan, &observed)
+                    .unwrap(),
+                reservation::FenceOutcome::Fenced { .. }
             ));
             assert!(
                 catalog
@@ -1504,32 +1702,70 @@ async fn initial_reserve_without_ack_requires_affirmative_readback_before_succes
                     .is_err()
             );
             assert_eq!(
-                reservation::read_handoff_status(&examiner).unwrap(),
-                observed
+                reservation::read_handoff_status(&examiner).unwrap().keys,
+                [successor.reservation().0]
             );
-            continue;
         }
-        assert!(matches!(
-            fence_after_intent(
-                &control,
-                &drive,
-                &examiner,
-                successor,
-                plan.unwrap(),
-                &observed
-            )
-            .unwrap(),
-            reservation::FenceOutcome::Fenced { .. }
-        ));
-        assert!(
-            catalog
-                .begin_drive_read_recovery(&control.serial, route, &drive, original)
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            reservation::read_handoff_status(&examiner).unwrap().keys,
-            [successor.reservation().0]
-        );
     }
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
+async fn colliding_registration_on_another_initiator_does_not_settle_original_dispatch() {
+    use crate::managed_catalog::{CatalogError, ManagedCatalog};
+    use crate::scsi::onboarding_test_fixture::SimLibrary;
+    use std::sync::Arc;
+
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+    let ns = uuid::Uuid::new_v4();
+    let serial = format!("COLLISION-{ns}");
+    let drive = format!("DRV-{ns}");
+    let route = catalog
+        .onboard_test_library_with_drives(&serial, ns, &[&drive])
+        .await
+        .unwrap();
+    let control = DeviceCatalog {
+        catalog: catalog.clone(),
+        serial,
+        route,
+        storage: Default::default(),
+    };
+    let lib = SimLibrary::new(1, 1, 1);
+    let original = DeviceClaim { node: 1, round: 10 };
+    let successor = DeviceClaim { node: 2, round: 20 };
+    let original_io = lib.drive_as(0, 1);
+    let foreign_io = lib.drive_as(0, 99);
+    let examiner = lib.drive_as(0, 2);
+    let empty = reservation::read_handoff_status(&original_io).unwrap();
+    catalog
+        .begin_drive_read_fence(&control.serial, route, &drive, original, &empty)
+        .await
+        .unwrap();
+    catalog
+        .update_initial_registration(
+            &control.serial,
+            route,
+            &drive,
+            original,
+            uuid::Uuid::new_v4(),
+            InitialRegistrationUpdate::IssueFrom(original_io.pr_initiator_port().unwrap()),
+        )
+        .await
+        .unwrap();
+    reservation::fence(&foreign_io, original.reservation()).unwrap();
+
+    reconcile_onboarding_pr(&control, &drive, &examiner, successor)
+        .await
+        .unwrap();
+    let before = reservation::read_handoff_status(&examiner).unwrap();
+    let result = catalog
+        .begin_drive_read_fence(&control.serial, route, &drive, successor, &before)
+        .await;
+    assert!(matches!(
+        result.err().unwrap().domain(),
+        CatalogError::OnboardFenceUnconfirmed
+    ));
+    assert_eq!(reservation::read_handoff_status(&examiner).unwrap(), before);
 }

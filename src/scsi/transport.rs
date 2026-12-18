@@ -83,6 +83,11 @@ pub trait ScsiTransport {
         Ok(false)
     }
 
+    /// FC initiator port of this specific device path, if known.
+    fn pr_initiator_port(&self) -> Option<u64> {
+        None
+    }
+
     /// 无数据传输的命令。
     fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult>;
 
@@ -244,6 +249,19 @@ pub(crate) fn changes_session(cdb: &[u8]) -> bool {
 }
 
 impl ScsiTransport for ScsiDevice {
+    fn pr_initiator_port(&self) -> Option<u64> {
+        // Read the SCSI host from the open fd, rather than trusting an sg number.
+        let address = self.scsi_address().ok()?;
+        let (host, _) = address.split_once(':')?;
+        let host: u32 = host.parse().ok()?;
+        let port =
+            std::fs::read_to_string(format!("/sys/class/fc_host/host{host}/port_name")).ok()?;
+        let port = super::inquiry::normalize_fc_target_port(port.trim()).ok()?;
+        u64::from_str_radix(port.strip_prefix("0x")?, 16)
+            .ok()
+            .filter(|port| *port != 0)
+    }
+
     fn session_epoch(&self) -> Option<u64> {
         Some(self.session_epoch_value())
     }

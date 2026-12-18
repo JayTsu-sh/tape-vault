@@ -2,7 +2,9 @@
 //! until that exact attempt has a confirmed device result.
 
 use super::*;
-use crate::scsi::reservation::{PR_TYPE_EXCLUSIVE_ACCESS, PrStatus, ReservationKey};
+use crate::scsi::reservation::{
+    PR_TYPE_EXCLUSIVE_ACCESS, PrRegistrationEvidence, PrStatus, ReservationKey,
+};
 
 pub(super) mod recall;
 
@@ -115,11 +117,16 @@ async fn advance_quiesced_holder(
     Ok(None)
 }
 
-fn initial_fence_key(ns: Uuid, serial: &str, device: &str) -> Vec<u8> {
+fn initial_fence_prefix(ns: Uuid, serial: &str) -> Vec<u8> {
     let mut out = key(LIBRARY_ONBOARD_KIND);
     out.extend_from_slice(b"I/");
     out.extend_from_slice(ns.as_bytes());
     append_component(&mut out, serial.as_bytes());
+    out
+}
+
+fn initial_fence_key(ns: Uuid, serial: &str, device: &str) -> Vec<u8> {
+    let mut out = initial_fence_prefix(ns, serial);
     append_component(&mut out, device.as_bytes());
     out
 }
@@ -214,6 +221,7 @@ struct InitialFenceAttempt {
     issue: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mutation: Option<(Uuid, InitialPrMutation)>,
+    initiator: Option<u64>,
 }
 
 impl InitialFenceAttempt {
@@ -224,6 +232,7 @@ impl InitialFenceAttempt {
             not_issued: true,
             issue: None,
             mutation: None,
+            initiator: None,
         }
     }
 
@@ -243,6 +252,7 @@ pub(crate) enum DeviceFencePlan {
 #[derive(Clone, Copy)]
 pub(crate) enum InitialRegistrationUpdate {
     Issue,
+    IssueFrom(u64),
     Confirm,
     Reject,
 }
@@ -278,8 +288,79 @@ impl DeviceFencePlan {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct InitialFenceJournal {
+    version: u8,
+    attempts: Vec<InitialFenceAttempt>,
+}
+
+fn encode_initial_attempts(attempts: Vec<InitialFenceAttempt>) -> Vec<u8> {
+    serde_json::to_vec(&InitialFenceJournal {
+        version: 2,
+        attempts,
+    })
+    .unwrap()
+}
+
 fn decode_initial_attempts(raw: &[u8]) -> Result<Vec<InitialFenceAttempt>> {
-    serde_json::from_slice(raw).map_err(|_| CatalogError::Corrupt("首次设备隔离意图损坏"))
+    let journal: InitialFenceJournal = serde_json::from_slice(raw)
+        .map_err(|_| CatalogError::Corrupt("首次设备隔离意图格式不支持"))?;
+    if journal.version != 2 || journal.attempts.is_empty() {
+        return Err(CatalogError::Corrupt("首次设备隔离意图版本或范围无效"));
+    }
+    Ok(journal.attempts)
+}
+
+pub(super) async fn latest_fence_claim_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    device: &str,
+) -> Result<Option<DeviceClaim>> {
+    if serial == device {
+        return recall::latest_changer_claim_at(tr, ns, serial).await;
+    }
+    Ok(current(tr, &owner_key(ns, serial, device))
+        .await?
+        .map(|record| record.claim))
+}
+
+pub(super) async fn library_has_unresolved_initial_pr_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<bool> {
+    let prefix = initial_fence_prefix(ns, serial);
+    let page = read_page(tr, &prefix, None, 65, false).await?;
+    if page.next.is_some() {
+        return Err(CatalogError::Corrupt("首次设备隔离意图超出登记范围"));
+    }
+    for (_, raw) in page.items {
+        if decode_initial_attempts(&raw)?
+            .iter()
+            .any(InitialFenceAttempt::unresolved)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) async fn initial_pr_needs_reconciliation_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    device: &str,
+) -> Result<bool> {
+    let Some(raw) = tr
+        .get(&initial_fence_key(ns, serial, device), false)
+        .await?
+    else {
+        return Ok(false);
+    };
+    Ok(decode_initial_attempts(&raw)?
+        .iter()
+        .any(InitialFenceAttempt::unresolved))
 }
 
 async fn admit_initial_fence(
@@ -299,7 +380,7 @@ async fn admit_initial_fence(
     }
     tr.set(
         &key,
-        &serde_json::to_vec(&[InitialFenceAttempt::new(claim)]).unwrap(),
+        &encode_initial_attempts(vec![InitialFenceAttempt::new(claim)]),
     );
     Ok(DeviceFencePlan::Initial {
         local: None,
@@ -397,23 +478,6 @@ async fn resume_interrupted_fence(
         if attempts.last().map(|attempt| attempt.claim) != Some(interrupted) {
             return Err(CatalogError::OwnerFenced);
         }
-        // Only affirmative evidence can close an issued command. An empty
-        // read cannot exclude a REGISTER that may still arrive at the device.
-        for attempt in &mut attempts {
-            let key = attempt.claim.reservation().0;
-            if !attempt.registered
-                && !attempt.not_issued
-                && attempt.issue.is_some()
-                && observed.keys.contains(&key)
-            {
-                attempt.registered = true;
-            }
-            if let Some((_, mutation)) = attempt.mutation
-                && mutation.confirmed(key, observed)
-            {
-                attempt.mutation = None;
-            }
-        }
         if attempts.iter().any(InitialFenceAttempt::unresolved) {
             return Err(CatalogError::OnboardFenceUnconfirmed);
         }
@@ -426,7 +490,7 @@ async fn resume_interrupted_fence(
             return Err(CatalogError::OwnerFenced);
         }
         attempts.push(InitialFenceAttempt::new(successor));
-        tr.set(&initial_key, &serde_json::to_vec(&attempts).unwrap());
+        tr.set(&initial_key, &encode_initial_attempts(attempts));
         return Ok(plan);
     }
     if let Some(saved) = ordinary_fence_at(tr, &ordinary_fence_key(ns, serial, device)).await? {
@@ -1067,7 +1131,7 @@ impl ManagedCatalog {
                             .filter(|saved| saved.prior == prior && prior.node == claim.node)
                             .ok_or(CatalogError::OwnerFenced)?;
                         if dispatch {
-                            library_registry::require_onboard_advance_at(&tr, serial).await?;
+                            library_registry::require_device_onboard_advance_at(&tr, serial, device).await?;
                             let allowed = if serial == device {
                                 recall::changer_fencing_at(&tr, ns, serial).await? == Some(claim)
                             } else {
@@ -1131,7 +1195,10 @@ impl ManagedCatalog {
                             .filter(|attempt| attempt.claim == claim)
                             .ok_or(CatalogError::OwnerFenced)?;
                         if dispatch {
-                            library_registry::require_onboard_advance_at(&tr, serial).await?;
+                            library_registry::require_device_onboard_advance_at(
+                                &tr, serial, device,
+                            )
+                            .await?;
                             let fencing = if device == serial {
                                 recall::changer_fencing_at(&tr, ns, serial).await? == Some(claim)
                             } else {
@@ -1186,17 +1253,30 @@ impl ManagedCatalog {
                             .last_mut()
                             .filter(|attempt| attempt.claim == claim)
                             .ok_or(CatalogError::OwnerFenced)?;
-                        if matches!(update, InitialRegistrationUpdate::Issue) {
-                            library_registry::require_onboard_advance_at(&tr, serial).await?;
+                        if matches!(
+                            update,
+                            InitialRegistrationUpdate::Issue
+                                | InitialRegistrationUpdate::IssueFrom(_)
+                        ) {
+                            library_registry::require_device_onboard_advance_at(
+                                &tr, serial, device,
+                            )
+                            .await?;
                         }
                         match update {
                             InitialRegistrationUpdate::Issue
+                            | InitialRegistrationUpdate::IssueFrom(_)
                                 if attempt.not_issued && attempt.issue != Some(issue) =>
                             {
                                 attempt.not_issued = false;
                                 attempt.issue = Some(issue);
+                                attempt.initiator = match update {
+                                    InitialRegistrationUpdate::IssueFrom(port) => Some(port),
+                                    _ => None,
+                                };
                             }
                             InitialRegistrationUpdate::Issue
+                            | InitialRegistrationUpdate::IssueFrom(_)
                                 if attempt.issue == Some(issue) && attempt.unresolved() =>
                             {
                                 // The same call may have committed before losing its FDB reply.
@@ -1214,7 +1294,68 @@ impl ManagedCatalog {
                             }
                             _ => return Err(CatalogError::OwnerFenced),
                         }
-                        tr.set(&key, &serde_json::to_vec(&attempts).unwrap());
+                        tr.set(&key, &encode_initial_attempts(attempts));
+                        Ok(())
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn initial_pr_needs_reconciliation(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        device: &str,
+    ) -> Result<bool> {
+        let tr = self.db.create_trx()?;
+        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+        initial_pr_needs_reconciliation_at(&tr, ns, serial, device).await
+    }
+
+    /// Record positive read-back only. In particular, a paused library may
+    /// settle this journal, but the transaction cannot acquire a new claim.
+    pub(crate) async fn reconcile_initial_pr(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        device: &str,
+        reader: DeviceClaim,
+        observed: &PrRegistrationEvidence,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        let key = initial_fence_key(ns, serial, device);
+                        let Some(raw) = tr.get(&key, false).await? else {
+                            return Ok(());
+                        };
+                        let mut attempts = decode_initial_attempts(&raw)?;
+                        let attempt = attempts
+                            .last_mut()
+                            .filter(|attempt| attempt.claim.round <= reader.round)
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        if !attempt.unresolved()
+                            || !observed.confirms(attempt.claim.reservation().0, attempt.initiator)
+                        {
+                            return Ok(());
+                        }
+                        if let Some((_, mutation)) = attempt.mutation {
+                            if !mutation.confirmed(attempt.claim.reservation().0, &observed.status)
+                            {
+                                return Ok(());
+                            }
+                            attempt.mutation = None;
+                        } else if attempt.issue.is_some() {
+                            attempt.registered = true;
+                        } else {
+                            return Ok(());
+                        }
+                        initial_fence_predecessor(&attempts, &observed.status)?;
+                        tr.set(&key, &encode_initial_attempts(attempts));
                         Ok(())
                     }
                     .await,
@@ -1230,7 +1371,8 @@ impl ManagedCatalog {
         device: &str,
         claim: DeviceClaim,
         issue: Uuid,
-        mutation: Option<InitialPrMutation>,
+        mutation: Option<(InitialPrMutation, Option<&PrRegistrationEvidence>)>,
+        observed: Option<&PrStatus>,
     ) -> Result<()> {
         self.db
             .run(|tr, _| async move {
@@ -1243,23 +1385,42 @@ impl ManagedCatalog {
                             .await?
                             .ok_or(CatalogError::OwnerFenced)?;
                         let mut attempts = decode_initial_attempts(&raw)?;
+                        if let Some((step, evidence)) = mutation {
+                            let observed = observed.ok_or(CatalogError::Incomplete)?;
+                            initial_fence_predecessor(&attempts, observed)?;
+                            if matches!(step, InitialPrMutation::Preempt { .. }) {
+                                for old in &attempts {
+                                    let key = old.claim.reservation().0;
+                                    if old.initiator.is_some()
+                                        && observed.keys.contains(&key)
+                                        && !evidence
+                                            .is_some_and(|proof| proof.confirms(key, old.initiator))
+                                    {
+                                        return Err(CatalogError::OnboardFenceUnconfirmed);
+                                    }
+                                }
+                            }
+                        }
                         let attempt = attempts
                             .last_mut()
                             .filter(|attempt| attempt.claim == claim && attempt.registered)
                             .ok_or(CatalogError::OwnerFenced)?;
                         match (mutation, attempt.mutation) {
-                            (Some(mutation), None) => {
-                                library_registry::require_onboard_advance_at(&tr, serial).await?;
+                            (Some((mutation, _)), None) => {
+                                library_registry::require_device_onboard_advance_at(
+                                    &tr, serial, device,
+                                )
+                                .await?;
                                 attempt.mutation = Some((issue, mutation));
                             }
-                            (Some(mutation), Some(saved)) if saved == (issue, mutation) => {
+                            (Some((mutation, _)), Some(saved)) if saved == (issue, mutation) => {
                                 return Ok(());
                             }
                             (None, Some((saved, _))) if saved == issue => attempt.mutation = None,
                             (None, None) => return Ok(()),
                             _ => return Err(CatalogError::OwnerFenced),
                         }
-                        tr.set(&key, &serde_json::to_vec(&attempts).unwrap());
+                        tr.set(&key, &encode_initial_attempts(attempts));
                         Ok(())
                     }
                     .await,
@@ -1391,7 +1552,7 @@ impl ManagedCatalog {
                         control::management::handoff::drive::require_unsealed(&tr, ns, serial)
                             .await?;
                         require_read_role(&tr, ns, drive).await?;
-                        library_registry::require_onboard_advance_at(&tr, serial).await?;
+                        library_registry::require_device_onboard_advance_at(&tr, serial, drive).await?;
                         let key = owner_key(ns, serial, drive);
                         let previous = current(&tr, &key).await?;
                         if let Some(Record { claim: saved, phase: Phase::Fencing { prior, .. }, .. }) = previous

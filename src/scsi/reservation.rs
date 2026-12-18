@@ -650,6 +650,60 @@ fn parse_full_status(raw: &[u8]) -> Result<PrStatus> {
     })
 }
 
+#[cfg(feature = "fdb")]
+pub(crate) struct PrRegistrationEvidence {
+    pub(crate) status: PrStatus,
+    initiators: std::collections::BTreeMap<u64, u64>,
+}
+
+#[cfg(feature = "fdb")]
+impl PrRegistrationEvidence {
+    pub(crate) fn confirms(&self, key: u64, initiator: Option<u64>) -> bool {
+        initiator.is_some() && self.initiators.get(&key).copied() == initiator
+    }
+}
+
+/// Match the complete READ FULL STATUS to the separately read keys and holder.
+#[cfg(feature = "fdb")]
+pub(crate) fn read_fc_registration_evidence(
+    dev: &dyn ScsiTransport,
+) -> Result<PrRegistrationEvidence> {
+    let mut status = read_status(dev)?;
+    let raw = through_unit_attention("READ FULL STATUS", dev, || {
+        let mut raw = vec![0u8; 4096];
+        let cdb = cdb::persistent_reserve_in(SA_IN_READ_FULL_STATUS, raw.len() as u16);
+        let response = dev.execute_read(&cdb, &mut raw, PR_TIMEOUT_MS)?;
+        raw.truncate(response.good_transfer(raw.len())?);
+        Ok(raw)
+    })?;
+    let inconsistent = || TapeError::NotReady("PR 完整状态与原 FC 注册不能共同核实".into());
+    let mut reported = parse_full_status(&raw)?;
+    reported.keys.sort_unstable();
+    status.keys.sort_unstable();
+    if reported != status {
+        return Err(inconsistent());
+    }
+    let (_, mut payload) = pr_payload(&raw)?;
+    let mut initiators = std::collections::BTreeMap::new();
+    while !payload.is_empty() {
+        // A single-port FCP TransportID follows each 24-byte descriptor.
+        let row = payload.get(..48).ok_or_else(inconsistent)?;
+        let key = u64::from_be_bytes(row[..8].try_into().unwrap());
+        let initiator = u64::from_be_bytes(row[32..40].try_into().unwrap());
+        if row[12] & !1 != 0
+            || row[20..24] != 24u32.to_be_bytes()
+            || row[24..32] != [0; 8]
+            || row[40..48] != [0; 8]
+            || initiator == 0
+            || initiators.insert(key, initiator).is_some()
+        {
+            return Err(inconsistent());
+        }
+        payload = &payload[48..];
+    }
+    Ok(PrRegistrationEvidence { status, initiators })
+}
+
 /// For a bracketed read, Unit Attention invalidates the previous observation
 /// even if the current PR holder would still match after a retry.
 #[cfg(any(feature = "fdb", test))]

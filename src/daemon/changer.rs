@@ -404,9 +404,18 @@ impl Worker {
         if !permit.allows(round, Phase::Fencing) {
             return Err(unavailable("机械手缺少本轮隔离许可"));
         }
-        super::device_handoff::require_onboarding_progress(&self.control).await?;
+        super::device_handoff::require_onboarding_probe(&self.control, &self.control.serial)
+            .await?;
         let device = GuardedTransport::new(open()?, permit.clone(), round);
         let control = &self.control;
+        super::device_handoff::reconcile_onboarding_pr(
+            control,
+            &self.control.serial,
+            &device,
+            claim,
+        )
+        .await?;
+        super::device_handoff::require_onboarding_progress(control, &self.control.serial).await?;
         let reload =
             super::device_handoff::fence_acquire(control, &control.serial, &device, claim).await?;
         if reload.is_none() {
@@ -434,7 +443,8 @@ impl Worker {
     }
 
     async fn recover(&self, active: &mut Active, permit: &Permission) -> Result<()> {
-        super::device_handoff::require_onboarding_progress(&self.control).await?;
+        super::device_handoff::require_onboarding_progress(&self.control, &self.control.serial)
+            .await?;
         reservation::verify_holder(&active.device, active.claim.reservation())?;
         if let Some(operation) = active.reload {
             let claim = active.claim;
@@ -1342,8 +1352,14 @@ impl Worker {
                             if !is_superseded_round_error(&error)
                                 && !matches!(error, crate::error::TapeError::OnboardPaused)
                                 && let Err(fdb_err) = runtime.block_on(
-                                    self.control.catalog.mark_library_onboard_blocked_by_serial(
+                                    self.control.catalog.mark_device_onboard_blocked(
                                         &self.control.serial,
+                                        self.control.route,
+                                        &self.control.serial,
+                                        DeviceClaim {
+                                            node: self.node,
+                                            round,
+                                        },
                                         &format!("changer_fence_failed: {error}"),
                                     ),
                                 )
@@ -1375,12 +1391,16 @@ impl Worker {
                                 if !is_superseded_round_error(&error)
                                     && !matches!(error, crate::error::TapeError::OnboardPaused)
                                     && let Err(fdb_err) = runtime.block_on(
-                                        self.control
-                                            .catalog
-                                            .mark_library_onboard_blocked_by_serial(
-                                                &self.control.serial,
-                                                &format!("changer_recover_failed: {error}"),
-                                            ),
+                                        self.control.catalog.mark_device_onboard_blocked(
+                                            &self.control.serial,
+                                            self.control.route,
+                                            &self.control.serial,
+                                            DeviceClaim {
+                                                node: self.node,
+                                                round,
+                                            },
+                                            &format!("changer_recover_failed: {error}"),
+                                        ),
                                     )
                                 {
                                     log::warn!(

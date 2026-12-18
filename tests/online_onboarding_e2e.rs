@@ -3631,6 +3631,9 @@ async fn third_node_resumes_after_register_ack_loss_and_pr_reads_fail() {
         failed: Arc<AtomicBool>,
     }
     impl ScsiTransport for RegisterThenFailRead {
+        fn pr_initiator_port(&self) -> Option<u64> {
+            self.drive.pr_initiator_port()
+        }
         fn identity(&self) -> &str {
             self.drive.identity()
         }

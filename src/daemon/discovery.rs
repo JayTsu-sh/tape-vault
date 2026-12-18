@@ -1457,6 +1457,10 @@ struct ScopedSgTransport {
 }
 
 impl ScsiTransport for ScopedSgTransport {
+    fn pr_initiator_port(&self) -> Option<u64> {
+        self.inner.pr_initiator_port()
+    }
+
     fn wait_for_device_path(&self, permit_deadline: Instant) -> Result<bool> {
         if self.revision.load(Ordering::Acquire) == SG_SCOPE_REVISION.load(Ordering::Acquire) {
             return Ok(false);
@@ -1864,6 +1868,10 @@ struct RecordingTransport {
 
 #[cfg(any(test, feature = "onboarding-test-fixtures"))]
 impl ScsiTransport for RecordingTransport {
+    fn pr_initiator_port(&self) -> Option<u64> {
+        self.inner.pr_initiator_port()
+    }
+
     fn identity(&self) -> &str {
         self.inner.identity()
     }
