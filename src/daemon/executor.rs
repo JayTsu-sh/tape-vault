@@ -543,13 +543,62 @@ fn inventory_for_drives<'a>(
 }
 
 #[cfg(test)]
+use crate::changer::element::{ElementAddressMap, ElementStatus};
+#[cfg(test)]
+pub(in crate::daemon) fn test_inventory() -> (ElementAddressMap, Vec<ElementStatus>) {
+    use ElementType::*;
+    let map = ElementAddressMap {
+        transport_start: 0,
+        transport_count: 1,
+        storage_start: 1001,
+        storage_count: 2,
+        ie_start: 101,
+        ie_count: 2,
+        dt_start: 1,
+        dt_count: 2,
+    };
+    let rows = [
+        (Transport, 0),
+        (Storage, 1001),
+        (Storage, 1002),
+        (ImportExport, 101),
+        (ImportExport, 102),
+        (DataTransfer, 1),
+        (DataTransfer, 2),
+    ]
+    .into_iter()
+    .map(|(element_type, address)| {
+        let full = address == map.storage_start;
+        ElementStatus {
+            address,
+            element_type,
+            full,
+            accessible: Some(true),
+            import_enabled: Some(true),
+            export_enabled: Some(true),
+            operator_inserted: Some(false),
+            exception: false,
+            asc: 0,
+            ascq: 0,
+            disabled: false,
+            medium_type: Some(1),
+            volume_tag: full.then(|| "TEST01L8".into()),
+            source_address: None,
+            drive_id: (element_type == DataTransfer)
+                .then(|| format!("SIMDRV{:04}", address - map.dt_start)),
+        }
+    })
+    .collect();
+    (map, rows)
+}
+
+#[cfg(test)]
 mod read_error_tests {
     use super::*;
 
     #[test]
     fn strict_inventory_reports_every_missing_drive_barcode() {
-        let (map, mut rows) =
-            crate::daemon::executor::management::changer_snapshot::test_inventory();
+        let (map, mut rows) = test_inventory();
         let first = map.dt_start;
         for row in rows
             .iter_mut()

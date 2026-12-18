@@ -1206,7 +1206,7 @@ fn matches_eviction(
 fn accepted_recall_rechecks_the_evicted_cartridge_before_loading() {
     use super::drive::offline_return::Response;
     use uuid::Uuid;
-    let (map, mut rows) = super::executor::management::changer_snapshot::test_inventory();
+    let (map, mut rows) = super::executor::test_inventory();
     let id = Uuid::new_v4();
     let home = map.storage_start;
     let plan: RecallPlan = serde_json::from_value(serde_json::json!({

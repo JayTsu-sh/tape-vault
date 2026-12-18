@@ -70,7 +70,7 @@ fn station_conflicts(rows: &[ElementStatus]) -> Vec<u16> {
 
 #[test]
 fn door_conflicts_are_isolated_without_changing_inventory_rules() {
-    let (map, mut rows) = crate::daemon::executor::management::changer_snapshot::test_inventory();
+    let (map, mut rows) = crate::daemon::executor::test_inventory();
     assert!(station_conflicts(&rows).is_empty());
     let index = rows
         .iter()

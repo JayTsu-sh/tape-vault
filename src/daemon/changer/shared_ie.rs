@@ -715,7 +715,7 @@ impl Worker {
 
 #[test]
 fn wait_reason_tracks_export_slot_evidence() {
-    let (_, rows) = crate::daemon::executor::management::changer_snapshot::test_inventory();
+    let (_, rows) = crate::daemon::executor::test_inventory();
     let mut row = rows
         .into_iter()
         .find(|row| row.element_type == ElementType::ImportExport)
