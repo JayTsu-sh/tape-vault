@@ -563,15 +563,17 @@ pub fn validate_preflight(
             (Some(port.to_owned()), drives)
         }
         None => {
+            let fc_evidence = discover::ChangerFcEvidence::collect(
+                changer_serial,
+                &candidate.drive_serials,
+                &candidate.changer_target_ports,
+                &candidate.nodes,
+                &discovery.unresolved_devices,
+            );
             let effective = if has_multipath {
-                discover::automatic_fc_port(
-                    changer_serial,
-                    &candidate.drive_serials,
-                    &candidate.changer_target_ports,
-                    &candidate.nodes,
-                    &discovery.unresolved_devices,
-                )
-                .map(str::to_owned)
+                fc_evidence
+                    .automatic_port(&candidate.drive_serials, &candidate.nodes)
+                    .map(str::to_owned)
             } else {
                 candidate.changer_target_ports.first().cloned()
             };
@@ -656,6 +658,7 @@ pub fn validate_preflight(
                     .iter()
                     .filter(|n| n.changer_visible)
                     .flat_map(|n| n.changer_path_details.iter().map(move |p| (n.node_id, p)))
+                    .filter(|(node, path)| !fc_evidence.covers_dvcid_error(*node, path))
                     .collect();
                 derive_dvcid_for_paths(changer_serial, &all_paths)?
             } else {
@@ -2528,6 +2531,8 @@ mod tests {
                 fc_port_path_counts: std::collections::BTreeMap::new(),
                 fc_port_error_paths: 0,
                 changer_path_details: vec![CandidateChangerPath {
+                    dvcid_unavailable: false,
+                    pr_unavailable: false,
                     device_path: "/dev/sg1".into(),
                     fc_target_port: None,
                     fc_target_port_error: None,
@@ -2823,6 +2828,8 @@ mod tests {
                 revision: "1.0".into(),
                 identity_conflict: false,
                 paths: vec![DiscoveredDevicePath {
+                    dvcid_unavailable: false,
+                    pr_unavailable: false,
                     device_path: "/dev/sg1".into(),
                     fc_target_port: None,
                     fc_target_port_error: None,
@@ -2845,6 +2852,8 @@ mod tests {
                 revision: "1.0".into(),
                 paths: vec![
                     DiscoveredDevicePath {
+                        dvcid_unavailable: false,
+                        pr_unavailable: false,
                         device_path: "/dev/sg2".into(),
                         fc_target_port: None,
                         fc_target_port_error: None,
@@ -2854,6 +2863,8 @@ mod tests {
                         dvcid_error: None,
                     },
                     DiscoveredDevicePath {
+                        dvcid_unavailable: false,
+                        pr_unavailable: false,
                         device_path: "/dev/sg3".into(),
                         fc_target_port: None,
                         fc_target_port_error: None,
@@ -2889,6 +2900,8 @@ mod tests {
                 revision: "1.0".into(),
                 identity_conflict: false,
                 paths: vec![DiscoveredDevicePath {
+                    dvcid_unavailable: false,
+                    pr_unavailable: false,
                     device_path: "/dev/sg1".into(),
                     fc_target_port: None,
                     fc_target_port_error: Some("port_name I/O error".into()),
@@ -2910,6 +2923,8 @@ mod tests {
                 product: "ULT3580-TD8".into(),
                 revision: "1.0".into(),
                 paths: vec![DiscoveredDevicePath {
+                    dvcid_unavailable: false,
+                    pr_unavailable: false,
                     device_path: "/dev/sg2".into(),
                     fc_target_port: None,
                     fc_target_port_error: None,
@@ -2969,6 +2984,8 @@ mod tests {
                 identity_conflict: false,
                 paths: vec![
                     DiscoveredDevicePath {
+                        dvcid_unavailable: false,
+                        pr_unavailable: false,
                         device_path: "/dev/sg1".into(),
                         fc_target_port: Some(wwpn_a.into()),
                         fc_target_port_error: None,
@@ -2978,6 +2995,8 @@ mod tests {
                         dvcid_error: None,
                     },
                     DiscoveredDevicePath {
+                        dvcid_unavailable: false,
+                        pr_unavailable: false,
                         device_path: "/dev/sg2".into(),
                         fc_target_port: Some(wwpn_b.into()),
                         fc_target_port_error: None,
@@ -3000,6 +3019,8 @@ mod tests {
                 product: "ULT3580-TD8".into(),
                 revision: "1.0".into(),
                 paths: vec![DiscoveredDevicePath {
+                    dvcid_unavailable: false,
+                    pr_unavailable: false,
                     device_path: "/dev/sg3".into(),
                     fc_target_port: None,
                     fc_target_port_error: None,

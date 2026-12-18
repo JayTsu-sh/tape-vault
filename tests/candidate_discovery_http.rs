@@ -13,7 +13,8 @@ use tape_rs::daemon::discovery::{
 };
 use tape_rs::daemon::http::discover::{ClusterDiscoveryResponse, DiscoverConfig, serve_discover};
 use tape_rs::error::Result;
-use tape_rs::scsi::onboarding_test_fixture::SimLibrary;
+use tape_rs::scsi::cdb::opcode;
+use tape_rs::scsi::onboarding_test_fixture::{Fault, FaultAction, SimLibrary};
 use tape_rs::scsi::reservation::{self, ReservationKey};
 
 fn alloc_addr() -> String {
@@ -212,6 +213,85 @@ fn degrades_to_200_with_node_errors_when_peer_is_down_or_times_out() {
     assert_eq!(res.node_errors[0].code, "connect_failed");
     assert_eq!(res.node_errors[1].node_id, 3);
     assert_eq!(res.node_errors[1].code, "timeout");
+}
+
+#[test]
+fn discovery_requires_equivalent_fc_evidence_before_disregarding_peer_read_failures() {
+    let port = "0x500507630f001111";
+    for (other_port, pr_commands_before_failure, eligible, expected_blocker) in [
+        (port, 0, true, None),
+        ("0x500507630f002222", 0, false, Some("dvcid_failed")),
+        (port, 1, false, Some("pr_probe_error")),
+    ] {
+        let library = SimLibrary::with_serials("CH-READ-FAIL", vec!["DR-READ-FAIL".into()], 2, 1);
+        library.enable_changer_pr();
+        let topology = SimTopology::new();
+        topology.attach_changer(1, "/dev/sg1", &library, 1, Some(port));
+        topology.attach_drive(1, "/dev/sg2", &library, 0, 1, None);
+        topology.attach_custom(2, "/dev/sg3", None, Some(other_port), move || {
+            let changer = library.changer_as(2);
+            for (opcode, after) in [
+                (opcode::READ_ELEMENT_STATUS, 0),
+                (opcode::PERSISTENT_RESERVE_IN, pr_commands_before_failure),
+            ] {
+                changer.inject(Fault {
+                    opcode,
+                    action: FaultAction::HostError(3),
+                    after,
+                    remaining: 0,
+                });
+            }
+            Ok(Box::new(changer))
+        });
+        let peers = HashMap::from([(1, alloc_addr()), (2, alloc_addr())]);
+        for (&node, addr) in &peers {
+            serve_discover(
+                addr,
+                DiscoverConfig::new(
+                    node,
+                    peers.clone(),
+                    Arc::new(topology.discovery_for(node)),
+                    Arc::new(BTreeSet::new),
+                ),
+            )
+            .unwrap();
+        }
+
+        let result = fetch_discover(&peers[&1]);
+        let candidate = &result.candidates[0];
+        assert_eq!(candidate.changer_serial, "CH-READ-FAIL");
+        assert_eq!(candidate.drive_serials, ["DR-READ-FAIL"]);
+        assert_eq!(
+            candidate.eligible, eligible,
+            "{:?}",
+            candidate.blocking_reasons
+        );
+        let failed_path = &candidate.nodes[1].changer_path_details[0];
+        assert!(failed_path.dvcid_error.is_some());
+        assert!(failed_path.pr.as_ref().unwrap().error.is_some());
+        if let Some(code) = expected_blocker {
+            assert!(
+                candidate
+                    .blocking_reasons
+                    .iter()
+                    .any(|reason| reason.code == code)
+            );
+        }
+
+        #[cfg(feature = "fdb")]
+        {
+            use tape_rs::daemon::http::onboard::validate_preflight;
+            let preflight = validate_preflight(&result, &candidate.changer_serial, None);
+            if eligible {
+                assert_eq!(
+                    preflight.unwrap().changer_target_port.as_deref(),
+                    Some(port)
+                );
+            } else {
+                assert!(preflight.is_err());
+            }
+        }
+    }
 }
 
 #[test]

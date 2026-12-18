@@ -113,6 +113,11 @@ impl PrObservation {
 /// 单个设备在节点上的可见路径及对应 FC 目标端口、PR 与逐路径 DVCID 观测。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredDevicePath {
+    /// 读取无结果的传输故障或设备忙；无效或矛盾的响应保持为 false。
+    #[serde(default)]
+    pub dvcid_unavailable: bool,
+    #[serde(default)]
+    pub pr_unavailable: bool,
     pub device_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fc_target_port: Option<String>,
@@ -1966,11 +1971,19 @@ fn is_pr_unsupported(err: &TapeError) -> bool {
     )
 }
 
-fn probe_pr(dev: &dyn ScsiTransport) -> PrObservation {
-    match reservation::read_strict_status(dev) {
-        Ok(status) => PrObservation::from_status(&status),
-        Err(ref e) if is_pr_unsupported(e) => PrObservation::unsupported(),
-        Err(e) => PrObservation::probe_error(e.to_string()),
+fn probe_unavailable(error: &TapeError) -> bool {
+    matches!(error, TapeError::Busy { .. } | TapeError::ScsiHost(_))
+}
+
+fn probe_pr(dev: &dyn ScsiTransport) -> (PrObservation, bool) {
+    let (status, failed_before_keys) = reservation::read_discovery_status(dev);
+    match status {
+        Ok(status) => (PrObservation::from_status(&status), false),
+        Err(ref e) if is_pr_unsupported(e) => (PrObservation::unsupported(), false),
+        Err(e) => (
+            PrObservation::probe_error(e.to_string()),
+            failed_before_keys && probe_unavailable(&e),
+        ),
     }
 }
 
@@ -2338,6 +2351,8 @@ fn discover_with_budget(
                         .entry(serial)
                         .or_default()
                         .push(DiscoveredDevicePath {
+                            dvcid_unavailable: false,
+                            pr_unavailable: false,
                             device_path: target.device_path,
                             fc_target_port: target.fc_target_port.as_ref().ok().cloned().flatten(),
                             fc_target_port_error: target
@@ -2400,11 +2415,13 @@ fn discover_with_budget(
         } else {
             None
         };
-        let pr_obs = inventory_error.as_ref().map_or_else(
+        let (pr_obs, pr_unavailable) = inventory_error.as_ref().map_or_else(
             || probe_pr(dev.as_ref()),
-            |error| PrObservation::probe_error(error.clone()),
+            |error| (PrObservation::probe_error(error.clone()), false),
         );
         let mut path_entry = DiscoveredDevicePath {
+            dvcid_unavailable: false,
+            pr_unavailable,
             device_path: target.device_path,
             fc_target_port: fc_port,
             fc_target_port_error: fc_port_error,
@@ -2429,6 +2446,7 @@ fn discover_with_budget(
                         path_entry.loaded_drive_serials = Some(loaded);
                     }
                     Err(e) => {
+                        path_entry.dvcid_unavailable = probe_unavailable(&e);
                         path_entry.dvcid_error = Some(e.to_string());
                     }
                 }

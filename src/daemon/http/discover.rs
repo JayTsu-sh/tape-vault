@@ -46,6 +46,10 @@ pub(super) fn loaded_drive_blocker(serial: &str) -> BlockingReason {
 /// 单节点单条换带器路径的详细观测（含 FC 目标端口、端口读取错误及逐路径 DVCID 结果）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateChangerPath {
+    #[serde(default)]
+    pub dvcid_unavailable: bool,
+    #[serde(default)]
+    pub pr_unavailable: bool,
     pub device_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fc_target_port: Option<String>,
@@ -149,57 +153,109 @@ pub struct CandidateLibrary {
     pub blocking_reasons: Vec<BlockingReason>,
 }
 
-pub(super) fn automatic_fc_port<'a>(
-    changer_serial: &str,
-    drive_serials: &[String],
-    ports: &'a [String],
-    nodes: &[CandidateNodeVisibility],
-    unresolved_devices: &BTreeMap<u64, Vec<UnresolvedDevicePath>>,
-) -> Option<&'a str> {
-    let expected: BTreeSet<_> = drive_serials.iter().collect();
-    let visible_nodes = nodes.iter().filter(|node| node.changer_visible);
-    if expected.is_empty()
-        || visible_nodes
-            .clone()
-            .flat_map(|node| &node.changer_path_details)
-            .any(|path| {
-                path.dvcid_error.is_some()
-                    || path.dvcid_drive_serials.as_ref().is_none_or(|serials| {
-                        serials.len() != expected.len()
-                            || serials.iter().collect::<BTreeSet<_>>() != expected
+/// 已核实同一机械手、完整 DVCID、空驱动器和 PR 的节点，按 FC 端口归组。
+pub(super) struct ChangerFcEvidence<'a> {
+    nodes_by_port: BTreeMap<&'a str, BTreeSet<u64>>,
+}
+
+impl<'a> ChangerFcEvidence<'a> {
+    pub(super) fn collect(
+        changer_serial: &str,
+        drive_serials: &[String],
+        ports: &'a [String],
+        nodes: &[CandidateNodeVisibility],
+        unresolved_devices: &BTreeMap<u64, Vec<UnresolvedDevicePath>>,
+    ) -> Self {
+        let expected: BTreeSet<_> = drive_serials.iter().collect();
+        let mut nodes_by_port = BTreeMap::new();
+        if !expected.is_empty() {
+            for port in ports {
+                let scope = DynamicDeviceSpec::changer(changer_serial, Some(port.clone()));
+                let verified: BTreeSet<_> = nodes
+                    .iter()
+                    .filter(|node| {
+                        node.changer_visible
+                            && node.unresolved_path(unresolved_devices, &scope).is_none()
+                            && matches!(
+                                evaluate_changer_port_counts_with_errors(
+                                    node.changer_paths.len(),
+                                    &node.fc_port_path_counts,
+                                    node.fc_port_error_paths,
+                                    Some(port),
+                                ),
+                                ChangerPathBinding::Unique(_)
+                            )
+                            && node.changer_path_details.iter().any(|path| {
+                                path.fc_target_port.as_deref() == Some(port)
+                                    && path.dvcid_error.is_none()
+                                    && path.dvcid_drive_serials.as_ref().is_some_and(|serials| {
+                                        serials.len() == expected.len()
+                                            && serials.iter().collect::<BTreeSet<_>>() == expected
+                                    })
+                                    && path
+                                        .loaded_drive_serials
+                                        .as_ref()
+                                        .is_some_and(Vec::is_empty)
+                                    && path.pr.as_ref().is_some_and(PrObservation::is_clear)
+                            })
                     })
-            })
-    {
-        return None;
+                    .map(|node| node.node_id)
+                    .collect();
+                if !verified.is_empty() {
+                    nodes_by_port.insert(port.as_str(), verified);
+                }
+            }
+        }
+        Self { nodes_by_port }
     }
 
-    ports
-        .iter()
-        .map(String::as_str)
-        .filter(|port| {
-            let scope = DynamicDeviceSpec::changer(changer_serial, Some((*port).to_owned()));
-            visible_nodes.clone().any(|node| {
-                node.unresolved_path(unresolved_devices, &scope).is_none()
-                    && matches!(
-                        evaluate_changer_port_counts_with_errors(
-                            node.changer_paths.len(),
-                            &node.fc_port_path_counts,
-                            node.fc_port_error_paths,
-                            Some(port),
-                        ),
-                        ChangerPathBinding::Unique(_)
-                    )
-                    && node.changer_path_details.iter().any(|path| {
-                        path.fc_target_port.as_deref() == Some(port)
-                            && path
-                                .loaded_drive_serials
-                                .as_ref()
-                                .is_some_and(Vec::is_empty)
-                            && path.pr.as_ref().is_some_and(PrObservation::is_clear)
-                    })
-            })
-        })
-        .min()
+    fn has_other_node(&self, node: u64, path: &CandidateChangerPath) -> bool {
+        path.fc_target_port_error.is_none()
+            && path
+                .fc_target_port
+                .as_deref()
+                .and_then(|port| self.nodes_by_port.get(port))
+                .is_some_and(|nodes| nodes.iter().any(|&verified| verified != node))
+    }
+
+    pub(super) fn covers_dvcid_error(&self, node: u64, path: &CandidateChangerPath) -> bool {
+        path.dvcid_unavailable
+            && path.dvcid_error.is_some()
+            && path.dvcid_drive_serials.is_none()
+            && path.loaded_drive_serials.is_none()
+            && self.has_other_node(node, path)
+    }
+
+    fn covers_pr_error(&self, node: u64, path: &CandidateChangerPath) -> bool {
+        path.pr_unavailable
+            && path
+                .pr
+                .as_ref()
+                .is_some_and(|pr| pr.error.is_some() && !pr.pr_unsupported && !pr.pr_occupied)
+            && self.has_other_node(node, path)
+    }
+
+    pub(super) fn automatic_port(
+        &self,
+        drive_serials: &[String],
+        nodes: &[CandidateNodeVisibility],
+    ) -> Option<&'a str> {
+        let expected: BTreeSet<_> = drive_serials.iter().collect();
+        for node in nodes.iter().filter(|node| node.changer_visible) {
+            for path in &node.changer_path_details {
+                if !self.covers_dvcid_error(node.node_id, path)
+                    && (path.dvcid_error.is_some()
+                        || path.dvcid_drive_serials.as_ref().is_none_or(|serials| {
+                            serials.len() != expected.len()
+                                || serials.iter().collect::<BTreeSet<_>>() != expected
+                        }))
+                {
+                    return None;
+                }
+            }
+        }
+        self.nodes_by_port.keys().next().copied()
+    }
 }
 
 /// 集群聚合发现时的单节点失败或超时明细。
@@ -776,7 +832,6 @@ pub fn aggregate_cluster_discovery(
         let mut fc_ports = BTreeSet::new();
         let mut any_multipath_ambiguous = false;
         let mut identity_conflict = false;
-        let mut first_dvcid_error: Option<String> = None;
         let mut dvcid_sets_by_obs: Vec<(u64, BTreeSet<String>)> = Vec::new();
         let mut single_node_dvcid_duplicates: Vec<(u64, Vec<String>)> = Vec::new();
         let mut changer_by_node: BTreeMap<u64, &DiscoveredChanger> = BTreeMap::new();
@@ -800,11 +855,6 @@ pub fn aggregate_cluster_discovery(
                 .any(|p| p.dvcid_drive_serials.is_some() || p.dvcid_error.is_some());
             if has_per_path_dvcid {
                 for p in &ch.paths {
-                    if let Some(err) = &p.dvcid_error
-                        && first_dvcid_error.is_none()
-                    {
-                        first_dvcid_error = Some(err.clone());
-                    }
                     if let Some(serials) = &p.dvcid_drive_serials {
                         let mut seen = BTreeSet::new();
                         let mut dups = BTreeSet::new();
@@ -840,9 +890,6 @@ pub fn aggregate_cluster_discovery(
             }
             if ch.multipath_ambiguous {
                 any_multipath_ambiguous = true;
-            }
-            if first_dvcid_error.is_none() && ch.dvcid_error.is_some() {
-                first_dvcid_error = ch.dvcid_error.clone();
             }
             changer_by_node.insert(*node_id, *ch);
         }
@@ -908,6 +955,8 @@ pub fn aggregate_cluster_discovery(
                         .paths
                         .iter()
                         .map(|p| CandidateChangerPath {
+                            dvcid_unavailable: p.dvcid_unavailable,
+                            pr_unavailable: p.pr_unavailable,
                             device_path: p.device_path.clone(),
                             fc_target_port: p.fc_target_port.clone(),
                             fc_target_port_error: p.fc_target_port_error.clone(),
@@ -955,10 +1004,58 @@ pub fn aggregate_cluster_discovery(
             });
         }
 
+        let fc_evidence = ChangerFcEvidence::collect(
+            &changer_serial,
+            &drive_serials,
+            &changer_target_ports,
+            &nodes,
+            &unresolved_devices,
+        );
+        let first_dvcid_error = nodes.iter().find_map(|node| {
+            let faults: Vec<_> = node
+                .changer_path_details
+                .iter()
+                .filter(|path| path.dvcid_error.is_some())
+                .collect();
+            if faults.is_empty() {
+                node.dvcid_error.as_ref()
+            } else {
+                faults
+                    .into_iter()
+                    .find(|path| !fc_evidence.covers_dvcid_error(node.node_id, path))
+                    .and_then(|path| path.dvcid_error.as_ref())
+            }
+        });
+
         let mut pr_status = Vec::new();
         let changer_pr_obs: Vec<&PrObservation> =
             observations.iter().map(|(_, ch)| &ch.pr).collect();
-        pr_status.push(merge_device_pr(&changer_serial, "changer", &changer_pr_obs));
+        let mut changer_pr = merge_device_pr(&changer_serial, "changer", &changer_pr_obs);
+        if changer_pr.error.is_some()
+            && observations.iter().all(|(id, changer)| {
+                changer.pr.error.is_none()
+                    || nodes
+                        .iter()
+                        .find(|node| node.node_id == *id)
+                        .is_some_and(|node| {
+                            node.changer_path_details
+                                .iter()
+                                .any(|path| fc_evidence.covers_pr_error(*id, path))
+                                && node.changer_path_details.iter().all(|path| {
+                                    path.pr.as_ref().is_some_and(|pr| pr.error.is_none())
+                                        || fc_evidence.covers_pr_error(*id, path)
+                                })
+                        })
+            })
+        {
+            changer_pr.error = None;
+            changer_pr.pr_unsupported |= !changer_pr.pr_occupied
+                && nodes
+                    .iter()
+                    .flat_map(|node| &node.changer_path_details)
+                    .any(|path| path.pr.as_ref().is_some_and(|pr| pr.pr_unsupported));
+        }
+        pr_status.push(changer_pr);
 
         for ds in &drive_serials {
             let obs: Vec<&PrObservation> = drives_by_serial
@@ -1055,13 +1152,7 @@ pub fn aggregate_cluster_discovery(
 
         let has_multipath = changer_target_ports.len() > 1 || any_multipath_ambiguous;
         let selected_port = if has_multipath {
-            automatic_fc_port(
-                &changer_serial,
-                &drive_serials,
-                &changer_target_ports,
-                &nodes,
-                &unresolved_devices,
-            )
+            fc_evidence.automatic_port(&drive_serials, &nodes)
         } else {
             changer_target_ports.first().map(String::as_str)
         };
@@ -1251,6 +1342,8 @@ mod tests {
         let dev_paths: Vec<DiscoveredDevicePath> = paths
             .iter()
             .map(|(p, port)| DiscoveredDevicePath {
+                dvcid_unavailable: false,
+                pr_unavailable: false,
                 device_path: (*p).to_owned(),
                 fc_target_port: port.map(str::to_owned),
                 fc_target_port_error: None,
@@ -1296,6 +1389,8 @@ mod tests {
             product: "ULTRIUM-HH8".to_owned(),
             revision: "N9M0".to_owned(),
             paths: vec![DiscoveredDevicePath {
+                dvcid_unavailable: false,
+                pr_unavailable: false,
                 device_path: path.to_owned(),
                 fc_target_port: None,
                 fc_target_port_error: None,

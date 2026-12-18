@@ -125,6 +125,17 @@ pub fn read_status(dev: &dyn ScsiTransport) -> Result<PrStatus> {
     read_status_with(|action| pr_in(dev, action))
 }
 
+/// 发现阶段区分首次读失败与已取得部分 PR 证据后的失败。
+pub(crate) fn read_discovery_status(dev: &dyn ScsiTransport) -> (Result<PrStatus>, bool) {
+    let mut failed_before_keys = false;
+    let result = read_status_with(|action| {
+        let result = pr_in(dev, action);
+        failed_before_keys |= action == SA_IN_READ_KEYS && result.is_err();
+        result
+    });
+    (result, failed_before_keys)
+}
+
 fn pr_payload(raw: &[u8]) -> Result<(u32, &[u8])> {
     let header = raw.get(..8).ok_or(TapeError::InvalidResponse {
         expected: 8,
@@ -139,7 +150,7 @@ fn pr_payload(raw: &[u8]) -> Result<(u32, &[u8])> {
     Ok((generation, payload))
 }
 
-fn read_status_with(pr_in: impl Fn(u8) -> Result<Vec<u8>>) -> Result<PrStatus> {
+fn read_status_with(mut pr_in: impl FnMut(u8) -> Result<Vec<u8>>) -> Result<PrStatus> {
     let k = pr_in(SA_IN_READ_KEYS)?;
     let (generation, registrations) = pr_payload(&k)?;
     let (entries, tail) = registrations.as_chunks::<8>();
