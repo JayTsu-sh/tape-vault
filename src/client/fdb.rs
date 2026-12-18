@@ -8,6 +8,8 @@ use uuid::Uuid;
 
 mod conditions;
 pub use conditions::UploadCondition;
+mod ie_door;
+pub use ie_door::{IntakeCheckpoint, PreparedIntake, ReturnCheckpoint};
 mod inventory;
 mod library_handoff;
 mod listing;
@@ -15,6 +17,8 @@ mod logical_libraries;
 pub mod management;
 mod notifications;
 pub use management::PreparedManagementRequest;
+mod move_batches;
+pub use move_batches::{MoveBatchRequest, PreparedMoveBatch};
 mod nodes;
 mod receipts;
 pub use nodes::{NodeCondition, NodeJournal, PreparedNodeMutation};
@@ -30,6 +34,55 @@ mod upload_intent;
 pub(crate) mod upload_state;
 pub use listing::ListObjectsOptions;
 pub use upload_state::UploadJournal;
+
+/// Publish a small shared I/E request without replacing an existing checkpoint.
+pub fn save_new_ie_checkpoint(path: &Path, request: &impl serde::Serialize) -> Result<()> {
+    let mut body = [0u8; 4096];
+    let mut output = body.as_mut_slice();
+    serde_json::to_writer(&mut output, request).map_err(|error| {
+        if error.is_io() {
+            invalid("共享 I/E 请求文件过大")
+        } else {
+            invalid("共享 I/E 请求无法编码")
+        }
+    })?;
+    let remaining = output.len();
+    publish_checkpoint(path, &body[..body.len() - remaining])
+}
+
+#[test]
+fn sdk_checkpoint_bounds_encoded_bytes_before_publication() {
+    let path = std::env::temp_dir().join(Uuid::new_v4().to_string());
+    assert!(save_new_ie_checkpoint(&path, &"a".repeat(4095)).is_err());
+    assert!(!path.exists());
+    save_new_ie_checkpoint(&path, &"a".repeat(4094)).unwrap();
+    assert!(save_new_ie_checkpoint(&path, &"b").is_err());
+    assert_eq!(fs::read(&path).unwrap().len(), 4096);
+    fs::remove_file(path).unwrap();
+}
+
+fn publish_checkpoint(path: &Path, body: &[u8]) -> Result<()> {
+    let temp = path.with_file_name(format!(".ie-{}.tmp", Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(&temp)?;
+    let published = file
+        .write_all(body)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::hard_link(&temp, path));
+    let _ = std::fs::remove_file(&temp);
+    published?;
+    File::open(
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?
+    .sync_all()?;
+    Ok(())
+}
 
 fn valid_management_barcode(barcode: &str) -> bool {
     !barcode.is_empty()
@@ -252,6 +305,7 @@ impl Drop for ScratchCopy {
     }
 }
 
+#[derive(Clone)]
 pub struct FdbClient {
     transport: Client,
     logical_library: Option<String>,
