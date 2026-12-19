@@ -678,18 +678,9 @@ impl SimTransport {
             };
         }
         let mut st = lock(&self.lib);
-        let outcome = if matches!(cdb, [opcode::INQUIRY, 1, 0x88, ..]) {
-            match self.target {
-                Target::Changer => scsi_ports_page(0x08, st.changer_pr.as_ref(), cdb, data_out),
-                Target::Drive(i) => scsi_ports_page(0x01, Some(&st.drives[i].pr), cdb, data_out),
-            }
-        } else {
-            match self.target {
-                Target::Changer => changer_with_pr(&mut st, self.initiator, cdb, data_in, data_out),
-                Target::Drive(i) => {
-                    drive_command(&mut st, i, self.initiator, cdb, data_in, data_out)
-                }
-            }
+        let outcome = match self.target {
+            Target::Changer => changer_with_pr(&mut st, self.initiator, cdb, data_in, data_out),
+            Target::Drive(i) => drive_command(&mut st, i, self.initiator, cdb, data_in, data_out),
         };
         // One shared conservative revision covers this entire Sim library.
         // Target writes therefore invalidate a source proof too. Increment
@@ -1150,28 +1141,6 @@ impl PrState {
 
 fn sim_target_wwpn(relative_id: u16) -> u64 {
     0x5000_a000_0000_0000 | u64::from(relative_id)
-}
-
-fn scsi_ports_page(
-    peripheral_type: u8,
-    pr: Option<&PrState>,
-    cdb: &[u8],
-    out: Option<&mut [u8]>,
-) -> Result<Completion> {
-    let mut ports = std::collections::BTreeSet::from([1]);
-    if let Some(pr) = pr {
-        ports.extend(pr.fc_nexuses.values().map(|(_, relative)| *relative));
-    }
-    let mut page = vec![peripheral_type, 0x88];
-    page.extend((ports.len() as u16 * 24).to_be_bytes());
-    for relative in ports {
-        page.extend([0, 0]);
-        page.extend(relative.to_be_bytes());
-        page.extend([0, 0, 0, 0, 0, 0, 0, 12, 0x01, 0x93, 0, 8]);
-        page.extend(sim_target_wwpn(relative).to_be_bytes());
-    }
-    let allocation = usize::from(u16::from_be_bytes([cdb[3], cdb[4]]));
-    good(copy_out(out, &page, allocation))
 }
 
 fn pr_in(pr: &PrState, cdb: &[u8], out: Option<&mut [u8]>) -> Result<Completion> {

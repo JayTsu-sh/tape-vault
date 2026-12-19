@@ -1142,12 +1142,25 @@ impl ManagedCatalog {
         self.confirm_recall_changer(serial, route, claim).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn begin_recall_changer(
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
         claim: DeviceClaim,
         observed: &PrStatus,
+    ) -> Result<super::DeviceFencePlan> {
+        self.begin_recall_changer_on_target(serial, route, claim, observed, None)
+            .await
+    }
+
+    pub(crate) async fn begin_recall_changer_on_target(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        observed: &PrStatus,
+        scope: Option<super::FcPrNexus>,
     ) -> Result<super::DeviceFencePlan> {
         claim.validate()?;
         self.db
@@ -1177,6 +1190,7 @@ impl ManagedCatalog {
                                     claim,
                                     old.previous,
                                     observed,
+                                    scope,
                                 )
                                 .await;
                             }
@@ -1201,6 +1215,7 @@ impl ManagedCatalog {
                                     old.claim,
                                     old.previous,
                                     observed,
+                                    scope,
                                 )
                                 .await?
                             }

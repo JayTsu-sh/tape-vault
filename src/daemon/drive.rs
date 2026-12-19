@@ -413,8 +413,9 @@ impl Worker {
         super::device_handoff::require_onboarding_probe(&self.control, &self.drive).await?;
         let device = GuardedTransport::new(open()?, permission.clone(), round);
         let control = &self.control;
-        super::device_handoff::reconcile_onboarding_pr(control, &self.drive, &device, claim)
-            .await?;
+        let scope =
+            super::device_handoff::reconcile_onboarding_pr(control, &self.drive, &device, claim)
+                .await?;
         super::device_handoff::require_onboarding_progress(control, &self.drive).await?;
         let reload =
             super::device_handoff::fence_acquire(control, &self.drive, &device, claim).await?;
@@ -424,12 +425,13 @@ impl Worker {
             let observed = reservation::read_handoff_status(&device)?;
             let plan = control
                 .catalog
-                .begin_drive_read_fence(
+                .begin_drive_read_fence_on_target(
                     &control.serial,
                     control.route,
                     &self.drive,
                     claim,
                     &observed,
+                    scope.filter(|scope| scope.is_bound_to(&device)),
                 )
                 .await
                 .map_err(catalog)?;

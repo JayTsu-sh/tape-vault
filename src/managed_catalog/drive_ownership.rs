@@ -246,6 +246,7 @@ pub(crate) enum DeviceFencePlan {
     Initial {
         local: Option<(ReservationKey, FcPrNexus)>,
         prior: Option<DeviceClaim>,
+        required_scope: Option<FcPrNexus>,
     },
     Existing(Option<DeviceClaim>),
 }
@@ -354,23 +355,6 @@ pub(super) async fn library_has_unresolved_initial_pr_at(
     Ok(false)
 }
 
-pub(super) async fn initial_pr_needs_reconciliation_at(
-    tr: &Transaction,
-    ns: Uuid,
-    serial: &str,
-    device: &str,
-) -> Result<bool> {
-    let Some(raw) = tr
-        .get(&initial_fence_key(ns, serial, device), false)
-        .await?
-    else {
-        return Ok(false);
-    };
-    Ok(decode_initial_attempts(&raw)?
-        .iter()
-        .any(InitialFenceAttempt::unresolved))
-}
-
 async fn admit_initial_fence(
     tr: &Transaction,
     ns: Uuid,
@@ -393,6 +377,7 @@ async fn admit_initial_fence(
     Ok(DeviceFencePlan::Initial {
         local: None,
         prior: None,
+        required_scope: None,
     })
 }
 
@@ -423,11 +408,28 @@ fn initial_fence_predecessor(
     Ok(known.first().copied())
 }
 
+fn require_initial_target_scope(
+    attempts: &[InitialFenceAttempt],
+    scope: Option<FcPrNexus>,
+) -> Result<()> {
+    if attempts.iter().any(|attempt| {
+        attempt.registered
+            && !attempt
+                .nexus
+                .is_some_and(|nexus| scope.is_some_and(|scope| scope.same_target(nexus)))
+    }) {
+        return Err(CatalogError::OnboardFenceUnconfirmed);
+    }
+    Ok(())
+}
+
 fn initial_fence_plan(
     attempts: &[InitialFenceAttempt],
     claim: DeviceClaim,
     observed: &PrStatus,
+    scope: Option<FcPrNexus>,
 ) -> Result<DeviceFencePlan> {
+    require_initial_target_scope(attempts, scope)?;
     let prior = initial_fence_predecessor(attempts, observed)?;
     let mut local = attempts.iter().filter(|attempt| {
         attempt.registered
@@ -449,6 +451,7 @@ fn initial_fence_plan(
     Ok(DeviceFencePlan::Initial {
         local: local_key,
         prior,
+        required_scope: scope,
     })
 }
 
@@ -460,6 +463,7 @@ async fn existing_fence_plan(
     claim: DeviceClaim,
     prior: Option<DeviceClaim>,
     observed: &PrStatus,
+    scope: Option<FcPrNexus>,
 ) -> Result<DeviceFencePlan> {
     let Some(raw) = tr
         .get(&initial_fence_key(ns, serial, device), false)
@@ -475,7 +479,7 @@ async fn existing_fence_plan(
     {
         return Err(CatalogError::OwnerFenced);
     }
-    initial_fence_plan(&attempts, claim, observed)
+    initial_fence_plan(&attempts, claim, observed, scope)
 }
 
 async fn resume_interrupted_fence(
@@ -487,6 +491,7 @@ async fn resume_interrupted_fence(
     interrupted: DeviceClaim,
     prior: Option<DeviceClaim>,
     observed: &PrStatus,
+    scope: Option<FcPrNexus>,
 ) -> Result<DeviceFencePlan> {
     let initial_key = initial_fence_key(ns, serial, device);
     if let Some(raw) = tr.get(&initial_key, false).await? {
@@ -497,7 +502,7 @@ async fn resume_interrupted_fence(
         if attempts.iter().any(InitialFenceAttempt::unresolved) {
             return Err(CatalogError::OnboardFenceUnconfirmed);
         }
-        let plan = initial_fence_plan(&attempts, successor, observed)?;
+        let plan = initial_fence_plan(&attempts, successor, observed, scope)?;
         // Confirmed registrations cannot execute again. Keep only live keys.
         attempts.retain(|attempt| {
             attempt.registered && observed.keys.contains(&attempt.claim.reservation().0)
@@ -1325,9 +1330,33 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         device: &str,
     ) -> Result<bool> {
+        Ok(self
+            .initial_pr_journal_state(serial, route, device)
+            .await?
+            .unwrap_or(false))
+    }
+
+    /// None for ordinary fencing with no initial journal. Otherwise reports
+    /// whether the original dispatch must be reconciled before admitting a fence.
+    pub(crate) async fn initial_pr_journal_state(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        device: &str,
+    ) -> Result<Option<bool>> {
         let tr = self.db.create_trx()?;
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
-        initial_pr_needs_reconciliation_at(&tr, ns, serial, device).await
+        let Some(raw) = tr
+            .get(&initial_fence_key(ns, serial, device), false)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            decode_initial_attempts(&raw)?
+                .iter()
+                .any(InitialFenceAttempt::unresolved),
+        ))
     }
 
     /// Record positive read-back only. In particular, a paused library may
@@ -1549,6 +1578,7 @@ impl ManagedCatalog {
             .await?
     }
 
+    #[cfg(test)]
     pub(crate) async fn begin_drive_read_fence(
         &self,
         serial: &str,
@@ -1556,6 +1586,19 @@ impl ManagedCatalog {
         drive: &str,
         claim: DeviceClaim,
         observed: &PrStatus,
+    ) -> Result<DeviceFencePlan> {
+        self.begin_drive_read_fence_on_target(serial, route, drive, claim, observed, None)
+            .await
+    }
+
+    pub(crate) async fn begin_drive_read_fence_on_target(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        drive: &str,
+        claim: DeviceClaim,
+        observed: &PrStatus,
+        scope: Option<FcPrNexus>,
     ) -> Result<DeviceFencePlan> {
         control::validate_physical_serial(drive)?;
         claim.validate()?;
@@ -1574,7 +1617,7 @@ impl ManagedCatalog {
                             && saved == claim
                         {
                             return existing_fence_plan(
-                                &tr, ns, serial, drive, claim, prior, observed,
+                                &tr, ns, serial, drive, claim, prior, observed, scope,
                             ).await;
                         }
                         let rejected = recall::require_drive_fence_available(&tr, ns, serial, drive).await?;
@@ -1587,7 +1630,7 @@ impl ManagedCatalog {
                                 phase: Phase::Fencing { prior, .. },
                                 ..
                             }) => resume_interrupted_fence(
-                                &tr, ns, serial, drive, claim, interrupted, prior, observed,
+                                &tr, ns, serial, drive, claim, interrupted, prior, observed, scope,
                             ).await?,
                             Some(Record {
                                 claim: saved,

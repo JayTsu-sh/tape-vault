@@ -49,27 +49,31 @@ pub(super) async fn reconcile_onboarding_pr(
     device_serial: &str,
     device: &dyn ScsiTransport,
     claim: DeviceClaim,
-) -> Result<()> {
-    if !control
+) -> Result<Option<FcPrNexus>> {
+    match control
         .catalog
-        .initial_pr_needs_reconciliation(&control.serial, control.route, device_serial)
+        .initial_pr_journal_state(&control.serial, control.route, device_serial)
         .await
         .map_err(catalog)?
     {
-        return Ok(());
+        None => Ok(None),
+        Some(false) => Ok(FcPrNexus::read(device)),
+        Some(true) => {
+            let observed = reservation::read_fc_registration_evidence(device)?;
+            control
+                .catalog
+                .reconcile_initial_pr(
+                    &control.serial,
+                    control.route,
+                    device_serial,
+                    claim,
+                    &observed,
+                )
+                .await
+                .map_err(catalog)?;
+            Ok(observed.scope)
+        }
     }
-    let observed = reservation::read_fc_registration_evidence(device)?;
-    control
-        .catalog
-        .reconcile_initial_pr(
-            &control.serial,
-            control.route,
-            device_serial,
-            claim,
-            &observed,
-        )
-        .await
-        .map_err(catalog)
 }
 
 struct FenceTransport<'a> {
@@ -82,6 +86,7 @@ struct FenceTransport<'a> {
     retrying_register: Cell<bool>,
     initial_nexus: Cell<Option<FcPrNexus>>,
     local_registration: Option<(reservation::ReservationKey, FcPrNexus)>,
+    required_scope: Option<FcPrNexus>,
     mode: FenceMode,
 }
 
@@ -303,6 +308,13 @@ impl ScsiTransport for FenceTransport<'_> {
             let nexus = matches!(self.mode, FenceMode::Initial)
                 .then(|| FcPrNexus::read(self.io))
                 .flatten();
+            if self.required_scope.is_some_and(|required| {
+                !nexus.is_some_and(|observed| observed.same_target(required))
+            }) {
+                return Err(TapeError::NotReady(
+                    "首次 REGISTER 的目标端口已离开原 PR 范围".into(),
+                ));
+            }
             if let Some((key, prior)) = self.local_registration
                 && (nexus != Some(prior)
                     || !reservation::read_fc_registration_evidence(self.io)?
@@ -387,6 +399,10 @@ pub(super) fn fence_after_intent(
         initial_nexus: Cell::new(None),
         local_registration: match &plan {
             DeviceFencePlan::Initial { local, .. } => *local,
+            _ => None,
+        },
+        required_scope: match &plan {
+            DeviceFencePlan::Initial { required_scope, .. } => *required_scope,
             _ => None,
         },
         mode,
@@ -1007,11 +1023,18 @@ async fn initial_register_distinguishes_pre_dispatch_and_post_dispatch_permissio
             usize::from(!denied_before_dispatch || after_unit_attention)
         );
         let observed = reservation::read_handoff_status(&examiner).unwrap();
-        reconcile_onboarding_pr(&control, &drive, &examiner, successor)
+        let scope = reconcile_onboarding_pr(&control, &drive, &examiner, successor)
             .await
             .unwrap();
         let resumed = catalog
-            .begin_drive_read_fence(&control.serial, route, &drive, successor, &observed)
+            .begin_drive_read_fence_on_target(
+                &control.serial,
+                route,
+                &drive,
+                successor,
+                &observed,
+                scope,
+            )
             .await;
         if denied_before_dispatch {
             assert_eq!(observed, before);
@@ -1419,7 +1442,14 @@ async fn initial_fence_does_not_reserve_after_inconsistent_pr_readback() {
 
         let next = DeviceClaim { node: 2, round: 20 };
         let retry = catalog
-            .begin_drive_read_fence(&control.serial, route, &drive, next, &saved)
+            .begin_drive_read_fence_on_target(
+                &control.serial,
+                route,
+                &drive,
+                next,
+                &saved,
+                FcPrNexus::read(&examine),
+            )
             .await
             .unwrap();
         assert!(matches!(
@@ -1686,7 +1716,14 @@ async fn initial_pr_mutations_without_ack_require_affirmative_readback_before_su
             let examiner = simulator.drive_as(0, 2);
             let empty = reservation::read_handoff_status(&io).unwrap();
             let plan = catalog
-                .begin_drive_read_fence(&control.serial, route, &drive, original, &empty)
+                .begin_drive_read_fence_on_target(
+                    &control.serial,
+                    route,
+                    &drive,
+                    original,
+                    &empty,
+                    FcPrNexus::read(&io),
+                )
                 .await
                 .unwrap();
             assert!(matches!(
@@ -1696,11 +1733,18 @@ async fn initial_pr_mutations_without_ack_require_affirmative_readback_before_su
 
             let observed = reservation::read_handoff_status(&examiner).unwrap();
             assert!(observed.keys.contains(&original.reservation().0));
-            reconcile_onboarding_pr(&control, &drive, &examiner, successor)
+            let scope = reconcile_onboarding_pr(&control, &drive, &examiner, successor)
                 .await
                 .unwrap();
             let plan = catalog
-                .begin_drive_read_fence(&control.serial, route, &drive, successor, &observed)
+                .begin_drive_read_fence_on_target(
+                    &control.serial,
+                    route,
+                    &drive,
+                    successor,
+                    &observed,
+                    scope,
+                )
                 .await;
             if !applied {
                 assert!(matches!(
@@ -1845,12 +1889,12 @@ async fn check_colliding_registration(same_initiator: bool, acknowledged: bool) 
     }
     reservation::fence(&foreign_io, original.reservation()).unwrap();
 
-    reconcile_onboarding_pr(&control, &drive, &examiner, successor)
+    let scope = reconcile_onboarding_pr(&control, &drive, &examiner, successor)
         .await
         .unwrap();
     let before = reservation::read_handoff_status(&examiner).unwrap();
     let result = catalog
-        .begin_drive_read_fence(&control.serial, route, &drive, successor, &before)
+        .begin_drive_read_fence_on_target(&control.serial, route, &drive, successor, &before, scope)
         .await;
     let after = if acknowledged {
         let failure = fence_after_intent(
@@ -1875,6 +1919,119 @@ async fn check_colliding_registration(same_initiator: bool, acknowledged: bool) 
         after
     };
     assert_eq!(after.holder, before.holder);
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
+async fn alternate_target_neither_settles_a_dispatch_nor_discards_a_known_registration() {
+    use crate::managed_catalog::{CatalogError, ManagedCatalog};
+    use crate::scsi::onboarding_test_fixture::SimLibrary;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+    let namespace = Uuid::new_v4();
+    let serial = format!("NEXUS-{namespace}");
+    let drive = format!("DRV-{namespace}");
+    let route = catalog
+        .onboard_test_library_with_drives(&serial, namespace, &[&drive])
+        .await
+        .unwrap();
+    let control = DeviceCatalog {
+        catalog: catalog.clone(),
+        serial,
+        route,
+        storage: Default::default(),
+    };
+    let original = DeviceClaim { node: 1, round: 10 };
+    let successor = DeviceClaim { node: 2, round: 20 };
+    let original_library = SimLibrary::new(1, 1, 1);
+    let original_io = original_library.drive_as(0, 1);
+    let alternate_shared = original_library.drive_as(0, 2);
+    original_library.set_drive_pr_nexus(0, 2, alternate_shared.pr_initiator_port().unwrap(), 2);
+    let alternate_library = SimLibrary::new(1, 1, 1);
+    let alternate_empty = alternate_library.drive_as(0, 2);
+    alternate_library.set_drive_pr_nexus(0, 2, alternate_empty.pr_initiator_port().unwrap(), 2);
+
+    let empty = reservation::read_handoff_status(&original_io).unwrap();
+    catalog
+        .begin_drive_read_fence(&control.serial, route, &drive, original, &empty)
+        .await
+        .unwrap();
+    catalog
+        .update_initial_registration(
+            &control.serial,
+            route,
+            &drive,
+            original,
+            Uuid::new_v4(),
+            InitialRegistrationUpdate::IssueFrom(FcPrNexus::read(&original_io).unwrap()),
+        )
+        .await
+        .unwrap();
+    reservation::fence(&original_io, original.reservation()).unwrap();
+
+    // Even an alternate port that sees the right key cannot settle the original dispatch.
+    let alternate = reconcile_onboarding_pr(&control, &drive, &alternate_shared, successor)
+        .await
+        .unwrap();
+    assert!(
+        catalog
+            .initial_pr_needs_reconciliation(&control.serial, route, &drive)
+            .await
+            .unwrap()
+    );
+    assert!(alternate.is_some());
+
+    let original_scope = reconcile_onboarding_pr(&control, &drive, &original_io, successor)
+        .await
+        .unwrap();
+    assert!(
+        !catalog
+            .initial_pr_needs_reconciliation(&control.serial, route, &drive)
+            .await
+            .unwrap()
+    );
+    let empty = reservation::read_handoff_status(&alternate_empty).unwrap();
+    let alternate = FcPrNexus::read(&alternate_empty).unwrap();
+    let denied = catalog
+        .begin_drive_read_fence_on_target(
+            &control.serial,
+            route,
+            &drive,
+            successor,
+            &empty,
+            Some(alternate),
+        )
+        .await;
+    assert!(matches!(
+        denied.err().unwrap().domain(),
+        CatalogError::OnboardFenceUnconfirmed
+    ));
+
+    let before = reservation::read_handoff_status(&original_io).unwrap();
+    assert_eq!(
+        before.holder,
+        Some((
+            original.reservation().0,
+            reservation::PR_TYPE_EXCLUSIVE_ACCESS
+        ))
+    );
+    assert!(
+        catalog
+            .begin_drive_read_fence_on_target(
+                &control.serial,
+                route,
+                &drive,
+                successor,
+                &before,
+                original_scope
+            )
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -1935,11 +2092,22 @@ async fn initial_preempt_preserves_a_registration_without_a_verified_initiator()
         .unwrap();
     reservation::fence(&foreign, previous.reservation()).unwrap();
     let observed = reservation::read_handoff_status(&device).unwrap();
-    let plan = catalog
-        .begin_drive_read_fence(&control.serial, route, &drive, successor, &observed)
-        .await
-        .unwrap();
-    assert!(fence_after_intent(&control, &drive, &device, successor, plan, &observed).is_err());
+    assert!(matches!(
+        catalog
+            .begin_drive_read_fence_on_target(
+                &control.serial,
+                route,
+                &drive,
+                successor,
+                &observed,
+                FcPrNexus::read(&device)
+            )
+            .await
+            .err()
+            .unwrap()
+            .domain(),
+        crate::managed_catalog::CatalogError::OnboardFenceUnconfirmed
+    ));
     let after = reservation::read_handoff_status(&foreign).unwrap();
     assert_eq!(after.holder, observed.holder);
     assert!(after.keys.contains(&previous.reservation().0));

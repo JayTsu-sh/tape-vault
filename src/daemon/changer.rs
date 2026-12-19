@@ -408,7 +408,7 @@ impl Worker {
             .await?;
         let device = GuardedTransport::new(open()?, permit.clone(), round);
         let control = &self.control;
-        super::device_handoff::reconcile_onboarding_pr(
+        let scope = super::device_handoff::reconcile_onboarding_pr(
             control,
             &self.control.serial,
             &device,
@@ -422,7 +422,13 @@ impl Worker {
             let observed = reservation::read_handoff_status(&device)?;
             let plan = control
                 .catalog
-                .begin_recall_changer(&control.serial, control.route, claim, &observed)
+                .begin_recall_changer_on_target(
+                    &control.serial,
+                    control.route,
+                    claim,
+                    &observed,
+                    scope.filter(|scope| scope.is_bound_to(&device)),
+                )
                 .await
                 .map_err(catalog)?;
             let outcome = super::device_handoff::fence_after_intent(

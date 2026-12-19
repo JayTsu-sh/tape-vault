@@ -686,6 +686,10 @@ impl FcPrNexus {
         self.initiator != 0 && self.target != 0 && self.relative_target != 0
     }
 
+    pub(crate) fn same_target(self, other: Self) -> bool {
+        self.target == other.target && self.relative_target == other.relative_target
+    }
+
     pub(crate) fn is_bound_to(self, dev: &dyn ScsiTransport) -> bool {
         dev.pr_initiator_port() == Some(self.initiator)
             && dev.pr_target_port().is_some_and(|target| {
@@ -701,7 +705,7 @@ impl FcPrNexus {
 pub(crate) struct PrRegistrationEvidence {
     pub(crate) status: PrStatus,
     registrations: std::collections::BTreeMap<u64, (u64, u16)>,
-    targets: std::collections::BTreeMap<u64, u16>,
+    pub(crate) scope: Option<FcPrNexus>,
 }
 
 #[cfg(feature = "fdb")]
@@ -709,7 +713,7 @@ impl PrRegistrationEvidence {
     pub(crate) fn confirms(&self, key: u64, nexus: Option<FcPrNexus>) -> bool {
         nexus.is_some_and(|nexus| {
             self.registrations.get(&key) == Some(&(nexus.initiator, nexus.relative_target))
-                && self.targets.get(&nexus.target) == Some(&nexus.relative_target)
+                && self.scope.is_some_and(|scope| scope.same_target(nexus))
         })
     }
 }
@@ -736,6 +740,7 @@ pub(crate) fn read_fc_registration_evidence(
     }
     let (_, mut payload) = pr_payload(&raw)?;
     let mut registrations = std::collections::BTreeMap::new();
+    let mut nexuses = std::collections::BTreeSet::new();
     while !payload.is_empty() {
         // A single-port FCP TransportID follows each 24-byte descriptor.
         let row = payload.get(..48).ok_or_else(inconsistent)?;
@@ -748,38 +753,22 @@ pub(crate) fn read_fc_registration_evidence(
             || row[40..48] != [0; 8]
             || initiator == 0
             || target == 0
+            || !nexuses.insert((initiator, target))
             || registrations.insert(key, (initiator, target)).is_some()
         {
             return Err(inconsistent());
         }
         payload = &payload[48..];
     }
-    let current = (!registrations.is_empty())
-        .then(|| FcPrNexus::read(dev))
-        .flatten();
-    let mut targets = if registrations
-        .values()
-        .any(|(_, relative)| current.is_none_or(|path| path.relative_target != *relative))
-    {
-        super::inquiry::read_fc_target_port_map(dev).unwrap_or_default()
+    let scope = if registrations.is_empty() {
+        None
     } else {
-        Default::default()
+        Some(FcPrNexus::read(dev).ok_or_else(inconsistent)?)
     };
-    if let Some(path) = current {
-        if targets
-            .iter()
-            .any(|(&wwpn, &relative)| wwpn != path.target && relative == path.relative_target)
-            || targets
-                .insert(path.target, path.relative_target)
-                .is_some_and(|relative| relative != path.relative_target)
-        {
-            return Err(inconsistent());
-        }
-    }
     Ok(PrRegistrationEvidence {
         status,
         registrations,
-        targets,
+        scope,
     })
 }
 
@@ -898,6 +887,27 @@ pub fn ownership_lost(e: &TapeError) -> bool {
 #[cfg(test)]
 mod bracketed_read_tests {
     use super::*;
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn initial_readback_rejects_two_keys_claiming_one_fc_nexus() {
+        use crate::scsi::onboarding_test_fixture::SimLibrary;
+
+        let simulator = SimLibrary::new(1, 1, 1);
+        let first = simulator.drive_as(0, 1);
+        let duplicate = simulator.drive_as(0, 2);
+        simulator.set_drive_pr_nexus(0, 2, first.pr_initiator_port().unwrap(), 1);
+        pr_out(&first, SA_OUT_REGISTER, 0, 0, ReservationKey::new(1, 1).0).unwrap();
+        pr_out(
+            &duplicate,
+            SA_OUT_REGISTER,
+            0,
+            0,
+            ReservationKey::new(2, 1).0,
+        )
+        .unwrap();
+        assert!(read_fc_registration_evidence(&first).is_err());
+    }
 
     #[cfg(feature = "fdb")]
     #[test]
