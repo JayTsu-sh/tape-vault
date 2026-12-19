@@ -2,7 +2,6 @@
 use super::*;
 
 pub(super) enum LibraryMode {
-    Bootstrap,
     ControlOnly(ControlOnlyMode),
     DriveService(DriveService),
 }
@@ -18,39 +17,26 @@ pub(super) struct DriveService {
     pub(super) catalog: Arc<tape_rs::managed_catalog::ManagedCatalog>,
     pub(super) routes:
         std::collections::BTreeMap<String, tape_rs::managed_catalog::ActiveLibraryRoute>,
+    pub(super) managed_libraries: Option<Vec<tape_rs::managed_catalog::ManagedPhysicalLibrary>>,
 }
 
 fn lock_library_devices(
     library: &tape_rs::daemon::multilib::LibraryConfig,
 ) -> tape_rs::error::Result<Vec<nix::fcntl::Flock<std::fs::File>>> {
     let lock_dir = std::path::Path::new("/run/lock/tape-rs");
-    std::fs::create_dir_all(lock_dir)?;
     std::iter::once(&library.changer_serial)
         .chain(&library.drive_serials)
         .map(|serial| {
-            let path = lock_dir.join(format!(
-                "ltfsd-{:x}.lock",
-                Sha256::digest(serial.as_bytes())
-            ));
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(path)?;
-            nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock).map_err(
-                |(_, e)| {
-                    tape_rs::error::TapeError::Ltfs(format!("本机已有实例管理设备 {serial}：{e}"))
-                },
+            tape_rs::daemon::discovery::lock_local_device(
+                lock_dir,
+                serial,
+                nix::fcntl::FlockArg::LockExclusiveNonblock,
             )
+            .map_err(|err| {
+                tape_rs::error::TapeError::Ltfs(format!("无法独占本机设备 {serial}：{err}"))
+            })
         })
         .collect()
-}
-
-fn open_device(
-    provider: &executor::OfflineSgProvider,
-) -> tape_rs::error::Result<Box<dyn tape_rs::scsi::transport::ScsiTransport + Send>> {
-    provider.open_scoped()
 }
 
 /// 每节点共用 Raft 存储和网络。各带库分别运行机械手与驱动器执行器。
@@ -63,86 +49,21 @@ pub(super) fn run_libraries(
     let (control, drive_service) = match &mode {
         LibraryMode::ControlOnly(control) => (Some(control), None),
         LibraryMode::DriveService(service) => (None, Some(service)),
-        LibraryMode::Bootstrap => (None, None),
     };
     use std::collections::BTreeMap;
     use tape_rs::daemon::{
         http::{control, shared_ie_gateway},
         multilib::{self, GATEWAY, LibrariesConfig, LibraryRuntime},
     };
-    let value = serde_json::from_slice(&std::fs::read(args.libraries_config.as_ref().unwrap())?)
-        .map_err(|e| tape_rs::error::TapeError::Ltfs(format!("多库配置 JSON 无效：{e}")))?;
-    let config = LibrariesConfig::parse(&value)?;
-    if let Some(mode) = control {
-        if mode.audits.len() != config.libraries.len() {
-            return Err(tape_rs::error::TapeError::Ltfs(
-                "control-only 库绑定集合不符".into(),
-            ));
-        }
-        for library in &config.libraries {
-            mode.audits
-                .get(&library.changer_serial)
-                .ok_or_else(|| {
-                    tape_rs::error::TapeError::Ltfs("control-only 缺少库来源绑定".into())
-                })?
-                .verify_startup(&args.data_dir, args.id as u64, &peers, &config)?;
-        }
-    } else {
-        config.check_manifest(&args.data_dir)?;
-    }
-    let config = config.load_additions(&args.data_dir)?;
-    let (config, split) = {
-        let mut config = config;
-        let mut split = std::collections::BTreeSet::new();
-        if let Some(mode) = drive_service {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            for library in &config.libraries {
-                let serial = &library.changer_serial;
-                let route = mode.routes[serial];
-                let devices = rt
-                    .block_on(mode.catalog.drive_ha_devices(serial, route))
-                    .map_err(|error| tape_rs::error::TapeError::Catalog(error.to_string()))?
-                    .ok_or_else(|| {
-                        tape_rs::error::TapeError::NotReady(format!(
-                            "带库 {serial} 缺少逐驱动器 FDB 活动路由"
-                        ))
-                    })?;
-                let mut expected = library.drive_serials.clone();
-                expected.push(serial.clone());
-                expected.sort();
-                if devices != expected {
-                    return Err(tape_rs::error::TapeError::NotReady(format!(
-                        "带库 {serial} 的实际配置与逐驱动器 FDB 路由不符"
-                    )));
-                }
-                split.insert(serial.clone());
-            }
-        }
-        for serial in &split {
-            config = config.with_drive_recalls(serial)?;
-        }
-        (config, split)
-    };
-    let bootstrap = is_catalog_bootstrap_mode(&args);
-    let mut locks = Vec::new();
-    for l in config.libraries.iter().filter(|_| drive_service.is_some()) {
-        locks.extend(lock_library_devices(l)?);
-    }
+    let mut ids: Vec<_> = peers.keys().copied().collect();
+    ids.sort();
     let (tx, rx) = channel();
     let others = peers
         .iter()
         .filter(|(id, _)| **id != args.id as u64)
         .map(|(id, a)| (*id, a.clone()))
         .collect();
-    let bundle = args.data_dir.join("cluster-directory.db");
-    let net = TcpNet::start(
-        &args.listen,
-        &others,
-        tx.clone(),
-        bootstrap.then(|| tape_rs::daemon::directory::Directory::snapshot_path(&bundle)),
-    )?;
+    let net = TcpNet::start(&args.listen, &others, tx.clone(), None)?;
     let ie_gateway = match (&args.shared_ie_gateway_config, drive_service) {
         (Some(path), Some(service)) => {
             Some(shared_ie_gateway::Gateway::prepare(path, &service.catalog)?)
@@ -157,14 +78,10 @@ pub(super) fn run_libraries(
     let shared_ie = ie_gateway.as_ref().map(shared_ie_gateway::Gateway::config);
     let fetcher = net.fetcher();
     let validity = Duration::from_millis(args.execution_permit_ms);
-    let group = format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&config.value()).unwrap())
-    );
+    let registry = tape_rs::daemon::http::DynamicLibraryRegistry::new_empty();
     let mut contexts = BTreeMap::new();
     let mut runtimes = Vec::new();
-    let mut loaded_drives = Vec::new();
-    let mut changer_statuses = BTreeMap::new();
+    let mut locks: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
     let client_addrs: HashMap<u64, String> = peers
         .iter()
         .map(|(id, addr)| {
@@ -194,118 +111,138 @@ pub(super) fn run_libraries(
         idle: Duration::from_millis(args.batch_idle_ms),
         max_wait: Duration::from_millis(args.batch_max_wait_ms),
     };
-    for library in &config.libraries {
-        let dir = config.library_dir(&args.data_dir, &library.changer_serial);
-        if control.is_none() {
-            std::fs::create_dir_all(&dir)?;
+    let discover_cfg = drive_service.map(|mode| {
+        let discover_registry = registry.clone();
+        tape_rs::daemon::http::discover::DiscoverConfig::new(
+            args.id as u64,
+            client_addrs.clone(),
+            Arc::new(tape_rs::daemon::discovery::SgNodeDiscovery::new()),
+            Arc::new(move || {
+                let (_, libraries, _) = discover_registry.control_snapshot();
+                libraries
+                    .into_iter()
+                    .flat_map(|lib| {
+                        std::iter::once(lib.changer_serial).chain(lib.drive_serials.into_iter())
+                    })
+                    .collect()
+            }),
+        )
+        .with_catalog(mode.catalog.clone())
+    });
+    let (config, group, attach_tx, attach_handle) = if let Some(mode) = control {
+        let value =
+            serde_json::from_slice(&std::fs::read(args.data_dir.join("libraries.json"))?)
+                .map_err(|e| tape_rs::error::TapeError::Ltfs(format!("多库配置 JSON 无效：{e}")))?;
+        let config = LibrariesConfig::parse(&value)?;
+        if mode.audits.len() != config.libraries.len() {
+            return Err(tape_rs::error::TapeError::Ltfs(
+                "control-only 库绑定集合不符".into(),
+            ));
         }
-        if split.contains(&library.changer_serial) {
-            use tape_rs::daemon::{changer, drive};
-            let mode = drive_service.expect("驱动器级 HA 需 FDB writer");
-            let serial = &library.changer_serial;
-            let owner = executor::DeviceCatalog {
-                serial: serial.clone(),
-                route: mode.routes[serial],
-                catalog: mode.catalog.clone(),
-                storage: mode.storage,
-            };
-            let first_drive = loaded_drives.len();
-            for drive in &library.drive_serials {
-                let provider = executor::OfflineSgProvider(SgProvider {
-                    changer_serial: None,
-                    changer_target_port: None,
-                    drive_serials: vec![drive.clone()],
-                });
-                let (runtime, reader) = drive::spawn_drive_actor_with_shared_ie(
-                    owner.clone(),
-                    drive.clone(),
-                    args.id,
-                    FileService::with_options(
-                        dir.join(format!("fdb-drive-{drive}")),
-                        policy,
-                        None,
-                    )?,
-                    tx.clone(),
-                    drive::DriveActorOptions {
-                        writable: mode.writable,
-                        shared_ie: shared_ie.clone(),
-                    },
-                    move || open_device(&provider),
-                )?;
-                runtimes.push(runtime);
-                loaded_drives.push(reader);
-            }
-            if mode.writable {
-                drive::spawn_local_reclaim(
-                    owner.clone(),
-                    args.id,
-                    loaded_drives[first_drive..].to_vec(),
-                )?;
-            }
-            let provider = executor::OfflineSgProvider(SgProvider {
-                changer_serial: Some(serial.clone()),
-                changer_target_port: library.changer_target_port.clone(),
-                drive_serials: Vec::new(),
-            });
-            let changer = changer::spawn_changer_actor_with_shared_ie(
-                owner,
-                library.drive_serials.clone(),
-                args.id,
-                tx.clone(),
-                mode.writable,
-                shared_ie.clone(),
-                move || open_device(&provider),
-            )?;
-            changer_statuses.insert(serial.clone(), changer.status.clone());
-            runtimes.push(changer);
-            continue;
+        for library in &config.libraries {
+            mode.audits
+                .get(&library.changer_serial)
+                .ok_or_else(|| {
+                    tape_rs::error::TapeError::Ltfs("control-only 缺少库来源绑定".into())
+                })?
+                .verify_startup(&args.data_dir, args.id as u64, &peers, &config)?;
         }
-        let directory_file = bootstrap.then(|| dir.join("directory.db"));
-        if let Some(path) = directory_file.as_ref() {
-            // 初始化屏障的审计可在协调线程之前打开目录。
-            drop(tape_rs::daemon::directory::Directory::open(path)?);
-        }
-        let files = if let Some(mode) = control {
-            FileService::control_only(Some(mode.audits[&library.changer_serial].clone()))
-        } else {
-            FileService::catalog_bootstrap(directory_file.clone().expect("空库初始化控制目录"))
-        };
-        let status = Arc::new(Mutex::new(RaftNodeStatus::default()));
-        let (exec, requests) = channel();
-        let (events, event_rx) = channel();
-        thread::Builder::new()
-            .name(format!("ltfsd-{}", library.changer_serial))
-            .spawn(move || tape_rs::daemon::control_only::run_deny(requests, events))?;
-        let scoped = multilib::scoped_sender(library.changer_serial.clone(), tx.clone());
-        let forward = scoped.clone();
-        thread::spawn(move || {
-            for event in event_rx {
-                if forward.send(NodeInput::Exec(event)).is_err() {
-                    break;
+        let group = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&config.value()).unwrap())
+        );
+        for library in &config.libraries {
+            let files =
+                FileService::control_only(Some(mode.audits[&library.changer_serial].clone()));
+            let status = Arc::new(Mutex::new(RaftNodeStatus::default()));
+            let (exec, requests) = channel();
+            let (events, event_rx) = channel();
+            thread::Builder::new()
+                .name(format!("ltfsd-{}", library.changer_serial))
+                .spawn(move || tape_rs::daemon::control_only::run_deny(requests, events))?;
+            let scoped = multilib::scoped_sender(library.changer_serial.clone(), tx.clone())?;
+            let forward = scoped.clone();
+            thread::spawn(move || {
+                for event in event_rx {
+                    if forward.send(NodeInput::Exec(event)).is_err() {
+                        break;
+                    }
                 }
-            }
-        });
-        let ctx = Arc::new(RuntimeContext {
-            files,
-            status: status.clone(),
-            exec: Mutex::new(exec.clone()),
-            node: Mutex::new(scoped),
-            client_addrs: client_addrs
-                .iter()
-                .map(|(id, a)| (*id, format!("{a}{}", library.http_prefix())))
-                .collect(),
-            wait_timeout: Duration::from_secs(600),
-        });
-        contexts.insert(library.changer_serial.clone(), ctx.clone());
-        runtimes.push(LibraryRuntime {
-            id: library.changer_serial.clone(),
-            group: format!("{group}:{}", library.changer_serial),
-            drives: library.drive_serials.len(),
-            directory_file,
-            exec,
-            status,
-        });
-    }
+            });
+            let ctx = Arc::new(RuntimeContext {
+                files,
+                status: status.clone(),
+                exec: Mutex::new(exec.clone()),
+                node: Mutex::new(scoped),
+                client_addrs: client_addrs
+                    .iter()
+                    .map(|(id, a)| (*id, format!("{a}{}", library.http_prefix())))
+                    .collect(),
+                wait_timeout: Duration::from_secs(600),
+            });
+            contexts.insert(library.changer_serial.clone(), ctx.clone());
+            runtimes.push(LibraryRuntime {
+                id: library.changer_serial.clone(),
+                group: format!("{group}:{}", library.changer_serial),
+                drives: library.drive_serials.len(),
+                directory_file: None,
+                exec,
+                status,
+            });
+        }
+        (config, group, None, None)
+    } else {
+        let mode = drive_service.expect("驱动器级 HA 需 FDB mode");
+        let managed = mode
+            .managed_libraries
+            .as_ref()
+            .ok_or_else(|| tape_rs::error::TapeError::Ltfs("缺少 FDB 受管带库权威清单".into()))?;
+        let attach_cfg = tape_rs::daemon::http::onboard::LibraryAttachConfig {
+            discovery: discover_cfg.clone(),
+            shared_ie,
+            node_id: args.id,
+            data_dir: args.data_dir.clone(),
+            policy,
+            writable: mode.writable,
+            storage: mode.storage,
+            catalog: mode.catalog.clone(),
+            registry: registry.clone(),
+            node_tx: tx.clone(),
+            provider_factory: Arc::new(tape_rs::daemon::discovery::SgDeviceProviderFactory::new()),
+            lock_devices: Arc::new(|lib| {
+                lock_library_devices(lib).map(|guards| {
+                    guards
+                        .into_iter()
+                        .map(|g| Box::new(g) as Box<dyn std::any::Any + Send>)
+                        .collect()
+                })
+            }),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let entries: Vec<_> = managed
+            .iter()
+            .filter_map(|lib| {
+                mode.routes
+                    .get(&lib.changer_serial)
+                    .copied()
+                    .map(|route| (lib.clone(), route))
+            })
+            .collect();
+        let startup =
+            tape_rs::daemon::http::onboard::attach_startup_libraries(&rt, &attach_cfg, &entries);
+        runtimes.extend(startup.runtimes);
+        locks.extend(startup.locks);
+        let config = LibrariesConfig::from_managed(startup.attached_configs)?;
+        let group = multilib::fdb_cluster_group(&ids);
+        let (tx_attach, handle) =
+            tape_rs::daemon::http::onboard::spawn_library_attacher_with_retries(
+                attach_cfg,
+                startup.skipped_libraries,
+            )?;
+        (config, group, Some(tx_attach), Some(handle))
+    };
     let gateway_files = if drive_service.is_some() {
         FileService::with_options(args.data_dir.join("fdb-gateway-spool"), policy, None)?
     } else {
@@ -357,16 +294,14 @@ pub(super) fn run_libraries(
             let mode = drive_service.ok_or_else(|| {
                 tape_rs::error::TapeError::NotReady("S3 入口要求 FDB owner".into())
             })?;
-            tape_rs::daemon::http::s3::serve_with_drive_ha(
+            tape_rs::daemon::http::s3::serve_with_drive_ha_registry(
                 listen,
                 mode.catalog.clone(),
-                mode.routes.clone(),
+                registry.clone(),
                 gateway.clone(),
                 s3_peer_addrs(&args, &peers),
                 mode.writable,
                 mode.storage,
-                loaded_drives.clone(),
-                split.clone(),
             )?;
         }
     }
@@ -381,48 +316,38 @@ pub(super) fn run_libraries(
             )?;
         } else if let Some(mode) = drive_service {
             if let Some(gateway) = ie_gateway {
-                gateway.serve(mode.catalog.clone(), mode.routes.clone())?;
+                gateway.serve(mode.catalog.clone(), registry.clone())?;
             }
-            let cluster = args
-                .fdb_cluster_file
-                .as_ref()
-                .and_then(|path| path.to_str())
-                .expect("clap 已检查 FDB 集群文件路径");
-            let catalog = tape_rs::managed_catalog::ManagedCatalog::open(Some(cluster))
-                .map_err(|error| tape_rs::error::TapeError::Catalog(error.to_string()))?;
-            let control = control::control_router(
-                config.clone(),
-                runtimes
-                    .iter()
-                    .map(|runtime| (runtime.id.clone(), runtime.status.clone()))
-                    .collect(),
-                gateway.status.clone(),
+            let catalog = mode.catalog.clone();
+            let discover_cfg = discover_cfg.expect("设备服务已配置本机发现");
+            let discover = tape_rs::daemon::http::discover::discover_router(discover_cfg.clone());
+            let onboard = tape_rs::daemon::http::onboard::onboard_router(
+                tape_rs::daemon::http::onboard::OnboardConfig::new(
+                    catalog.clone(),
+                    discover_cfg,
+                    tx.clone(),
+                )
+                .with_fc_switch_probe(
+                    registry.clone(),
+                    Arc::new(tape_rs::daemon::discovery::SgDeviceProviderFactory::new()),
+                ),
             );
-            tape_rs::daemon::http::catalog::serve_drive_ha(
+            let control = control::dynamic_control_router(registry.clone(), gateway.status.clone())
+                .merge(discover)
+                .merge(onboard);
+            tape_rs::daemon::http::catalog::serve_drive_ha_with_registry(
                 listen,
-                Arc::new(catalog),
-                mode.routes.clone(),
+                catalog,
+                registry.clone(),
                 client_addrs,
                 mode.writable.then_some(mode.storage),
                 control,
-                loaded_drives,
-                changer_statuses,
-            )?;
-        } else {
-            control::serve_catalog_bootstrap(
-                listen,
-                config.clone(),
-                contexts,
-                gateway,
-                client_addrs,
             )?;
         }
         if let Some(vip) = vip.as_mut() {
             vip.start(gateway_status, gateway_files, tx.clone())?;
         }
     }
-    let mut ids: Vec<_> = peers.keys().copied().collect();
-    ids.sort();
     let store = RaftStore::open(&args.data_dir.join("raft.db"), &ids)?;
     let cfg = NodeConfig {
         id: args.id as u64,
@@ -431,7 +356,7 @@ pub(super) fn run_libraries(
         election_ticks: 10,
         heartbeat_ticks: 1,
         status_file: Some(args.data_dir.join("status.json")),
-        directory_file: bootstrap.then_some(bundle),
+        directory_file: None,
         cooldown: Duration::from_secs(20),
         snapshot: tape_rs::daemon::raft_store::SnapshotPolicy {
             entries: args.snapshot_entries,
@@ -442,7 +367,7 @@ pub(super) fn run_libraries(
         coordination: Some(CoordinationConfig { group, validity }),
     };
     install_signal_handler(tx.clone());
-    let result = multilib::run(
+    let result = multilib::run_with_library_hook(
         cfg,
         config,
         store,
@@ -451,8 +376,12 @@ pub(super) fn run_libraries(
         tx,
         rx,
         runtimes,
+        attach_tx,
     );
     drop(vip);
+    if let Some(handle) = attach_handle {
+        let _ = handle.join();
+    }
     drop(locks);
     result
 }

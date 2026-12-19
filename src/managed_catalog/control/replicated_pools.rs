@@ -177,6 +177,31 @@ fn require_configured(
     Ok(())
 }
 
+async fn require_query_members(
+    tr: &Transaction,
+    input: &CreateReplicatedPool,
+    configured: Option<&BTreeMap<String, ActiveLibraryRoute>>,
+) -> Result<()> {
+    if let Some(configured) = configured {
+        return require_configured(input, configured);
+    }
+    for member in &input.members {
+        let serial = &member.library_serial;
+        let raw = tr
+            .get(&library_registry::library_key(serial), false)
+            .await?
+            .ok_or(CatalogError::Invalid("底层池物理带库未配置"))?;
+        let library = library_registry::decode_library(&raw)?;
+        if library.changer_serial != *serial || library.namespace != member.namespace {
+            return Err(CatalogError::Invalid("底层池与受管物理带库清单不符"));
+        }
+        if routing::require_active_namespace(tr, serial).await? != member.namespace {
+            return Err(CatalogError::Invalid("底层池目录命名空间与物理带库不符"));
+        }
+    }
+    Ok(())
+}
+
 async fn owner_at(tr: &Transaction, serial: &str) -> Result<u64> {
     let raw = tr
         .get(&owner_key(serial), false)
@@ -354,6 +379,13 @@ async fn view_at(tr: &Transaction, creation: &Creation, current_scope: bool) -> 
 }
 
 impl ManagedCatalog {
+    #[cfg(test)]
+    pub(crate) async fn publish_test_replicated_pool(&self, id: Uuid) {
+        let tr = self.db.create_trx().unwrap();
+        assert!(try_publish_at(&tr, id).await.unwrap());
+        tr.commit().await.unwrap();
+    }
+
     pub(crate) async fn require_independent_file_pool(&self, ns: Uuid, pool: Uuid) -> Result<()> {
         let tr = self.db.create_trx()?;
         require_independent_at(&tr, ns, pool).await
@@ -365,7 +397,6 @@ impl ManagedCatalog {
         routes: &BTreeMap<String, ActiveLibraryRoute>,
     ) -> Result<Value> {
         validate(input)?;
-        require_configured(input, routes)?;
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
@@ -374,8 +405,10 @@ impl ManagedCatalog {
                             if saved.input != *input {
                                 return Err(CatalogError::IdempotencyMismatch);
                             }
+                            require_query_members(&tr, &saved.input, None).await?;
                             return view_at(&tr, &saved, false).await;
                         }
+                        require_configured(input, routes)?;
                         let name = name_key(&input.name);
                         if tr.get(&name, false).await?.is_some() {
                             return Err(CatalogError::Invalid("多副本池名称已存在"));
@@ -427,13 +460,13 @@ impl ManagedCatalog {
     pub(crate) async fn replicated_pool_status(
         &self,
         id: Uuid,
-        routes: &BTreeMap<String, ActiveLibraryRoute>,
+        routes: Option<&BTreeMap<String, ActiveLibraryRoute>>,
     ) -> Result<Option<Value>> {
         let tr = self.db.create_trx()?;
         let Some(creation) = read_at(&tr, id).await? else {
             return Ok(None);
         };
-        require_configured(&creation.input, routes)?;
+        require_query_members(&tr, &creation.input, routes).await?;
         view_at(&tr, &creation, true).await.map(Some)
     }
 
@@ -442,13 +475,13 @@ impl ManagedCatalog {
         id: Uuid,
         after: Option<&str>,
         limit: usize,
-        routes: &BTreeMap<String, ActiveLibraryRoute>,
+        routes: Option<&BTreeMap<String, ActiveLibraryRoute>>,
     ) -> Result<Option<Value>> {
         let tr = self.db.create_trx()?;
         let Some(creation) = read_at(&tr, id).await? else {
             return Ok(None);
         };
-        require_configured(&creation.input, routes)?;
+        require_query_members(&tr, &creation.input, routes).await?;
         if !creation.published {
             return Err(CatalogError::PoolImporting);
         }
@@ -532,5 +565,227 @@ impl ManagedCatalog {
             items,
             next: page.next,
         })
+    }
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+    use crate::client::fdb::FdbClient;
+    use crate::daemon::http::catalog::{metadata_only_router, metadata_only_scoped_router};
+    use std::sync::Arc;
+
+    async fn onboard_member_library(
+        catalog: &ManagedCatalog,
+        serial: &str,
+        ns: Uuid,
+    ) -> (ActiveLibraryRoute, Uuid) {
+        use crate::logical_library::{CreateLogicalLibrary, LogicalLibraryResources};
+        use crate::managed_catalog::{DeviceClaim, InitialRegistrationUpdate};
+        use crate::scsi::reservation::PrStatus;
+
+        let drive = format!("META-D-{ns}");
+        let route = catalog
+            .onboard_test_library_with_drives(serial, ns, &[&drive])
+            .await
+            .unwrap();
+        let claim = DeviceClaim { node: 1, round: 1 };
+        catalog
+            .begin_recall_changer(
+                serial,
+                route,
+                claim,
+                &PrStatus {
+                    generation: 0,
+                    keys: vec![],
+                    holder: None,
+                },
+            )
+            .await
+            .unwrap();
+        let issue = Uuid::new_v4();
+        for update in [
+            InitialRegistrationUpdate::Issue,
+            InitialRegistrationUpdate::Confirm,
+        ] {
+            catalog
+                .update_initial_registration(serial, route, serial, claim, issue, update)
+                .await
+                .unwrap();
+        }
+        catalog
+            .confirm_recall_changer(serial, route, claim)
+            .await
+            .unwrap();
+        catalog.record_changer_inventory(serial, route, claim, &serde_json::json!({
+            "library_serial":serial, "owner":1, "round":1,
+            "observed_at":crate::ltfs::label::ltfs_time_now(),
+            "volumes":[], "drives":[{"serial":drive,"address":1,"barcode":null}],
+            "num_of_slots":1, "num_of_ieslots":0, "slot_layout":{"storage_start":1001,"ie_start":0},
+            "scsi_vendor_id":"IBM", "scsi_product_id":"TEST", "scsi_firmware_revision":"1",
+        })).await.unwrap();
+        let logical = Uuid::new_v4();
+        assert!(matches!(
+            catalog
+                .create_logical_library(
+                    serial,
+                    route,
+                    None,
+                    CreateLogicalLibrary {
+                        version: 1,
+                        id: logical,
+                        name: "logical".into(),
+                        resources: LogicalLibraryResources {
+                            drives: vec![drive],
+                            storage_slots: vec![1001],
+                            ie_slots: vec![]
+                        },
+                    }
+                )
+                .await
+                .unwrap(),
+            LogicalLibraryCreation::Created(_)
+        ));
+        (route, logical)
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；仅访问回环 HTTP"]
+    async fn metadata_replica_queries_resolve_new_members_without_a_list_request() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+        let unscoped = metadata_only_router(catalog.clone(), BTreeMap::new());
+        let id = Uuid::new_v4();
+        let mut members = Vec::new();
+        let mut routes = BTreeMap::new();
+        for side in ["A", "B"] {
+            let namespace = Uuid::new_v4();
+            let serial = format!("META-REPLICA-{side}-{namespace}");
+            let (route, logical) = onboard_member_library(&catalog, &serial, namespace).await;
+            members.push(ReplicatedPoolMember {
+                library_serial: serial.clone(),
+                namespace,
+                logical_library: Some(logical),
+                pool_id: Uuid::new_v4(),
+                name: format!("member-{side}"),
+                tapes: vec![],
+                confirm_format: false,
+            });
+            routes.insert(serial, route);
+        }
+        let scoped = metadata_only_scoped_router(
+            catalog.clone(),
+            routes.clone(),
+            Some(members[0].library_serial.clone()),
+        );
+        let input = CreateReplicatedPool {
+            version: 1,
+            id,
+            name: format!("metadata-{id}"),
+            created_at_millis: 1,
+            members,
+        };
+        catalog
+            .admit_replicated_pool(&input, &routes)
+            .await
+            .unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        assert!(try_publish_at(&tr, id).await.unwrap());
+        tr.commit().await.unwrap();
+
+        // Create publishes the ordinary index row with the pool. Its presence
+        // must never authorize ordinary access to the released replica members.
+        let tr = catalog.db.create_trx().unwrap();
+        for member in &input.members {
+            let bucket = crate::daemon::http::s3::logical_bucket_name(
+                &member.library_serial,
+                member.logical_library.unwrap(),
+                member.pool_id,
+            );
+            assert!(
+                s3_buckets::matching_key(
+                    &tr,
+                    &member.library_serial,
+                    member.namespace,
+                    member.pool_id,
+                    member.logical_library
+                )
+                .await
+                .unwrap()
+                .is_some()
+            );
+            assert!(matches!(
+                catalog
+                    .indexed_s3_bucket(&bucket, Some(&routes))
+                    .await
+                    .unwrap(),
+                S3BucketLookup::Ineligible
+            ));
+        }
+
+        // Simulate a missing registry entry without changing the published fixture.
+        {
+            let tr = catalog.db.create_trx().unwrap();
+            let member = &input.members[1];
+            tr.clear(&library_registry::library_key(&member.library_serial));
+            assert_eq!(
+                routing::require_active_namespace(&tr, &member.library_serial)
+                    .await
+                    .unwrap(),
+                member.namespace
+            );
+            assert!(matches!(
+                require_query_members(&tr, &input, None).await,
+                Err(CatalogError::Invalid("底层池物理带库未配置"))
+            ));
+        }
+
+        let first_member = &input.members[0].library_serial;
+        let partial = crate::daemon::http::catalog::drive_ha_router_with_registry(
+            catalog.clone(),
+            crate::daemon::http::DynamicLibraryRegistry::from_routes(BTreeMap::from([(
+                first_member.clone(),
+                routes[first_member],
+            )])),
+            Default::default(),
+            Some(Default::default()),
+        )
+        .unwrap();
+        for (router, allowed, replay) in [
+            (unscoped, true, None),
+            (scoped, false, None),
+            (partial, true, Some(input.clone())),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            tokio::task::spawn_blocking(move || {
+                let client = FdbClient::new([address]).unwrap();
+                if let Some(mut request) = replay {
+                    assert_eq!(
+                        client.create_replicated_pool(&request).unwrap()["status"],
+                        "succeeded"
+                    );
+                    request.name.push_str("-conflict");
+                    assert!(matches!(
+                        client.create_replicated_pool(&request),
+                        Err(crate::client::ClientError::Rejected { status: 409, .. })
+                    ));
+                }
+                let files = client.replicated_pool_files(id, None, 10);
+                let status = client.replicated_pool_status(id);
+                if allowed {
+                    assert_eq!(files.unwrap()["items"], json!([]));
+                    assert_eq!(status.unwrap()["status"], "succeeded");
+                } else {
+                    assert!(files.is_err());
+                    assert!(status.is_err());
+                }
+            })
+            .await
+            .unwrap();
+            server.abort();
+        }
     }
 }

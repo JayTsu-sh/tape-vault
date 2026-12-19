@@ -606,6 +606,7 @@ mod tests {
             volume_tag: tag.map(String::from),
             source_address: None,
             drive_id: None,
+            drive_identifier: None,
         }
     }
 

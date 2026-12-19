@@ -341,6 +341,34 @@ pub async fn apply_shared_ie_layout_offline(
         .map_err(catalog_error)
 }
 
+/// Resolve the FDB device scope before the offline activation CLI opens devices.
+pub async fn logical_activation_device_scope(
+    catalog: &crate::managed_catalog::ManagedCatalog,
+    serial: &str,
+) -> Result<crate::daemon::multilib::LibraryConfig> {
+    let catalog_error = |error: CatalogError| TapeError::Catalog(error.to_string());
+    if let Some(library) = catalog
+        .get_managed_library(serial)
+        .await
+        .map_err(catalog_error)?
+    {
+        return Ok(library.to_library_config());
+    }
+    let reason = if catalog
+        .active_library_route(serial)
+        .await
+        .map_err(catalog_error)?
+        .is_some()
+    {
+        format!(
+            "带库 {serial} 只有旧 FDB Active 路由，缺少权威设备清单。本版本无法离线启用逻辑带库，请使用支持该旧路由的版本完成维护"
+        )
+    } else {
+        format!("FDB 中不存在已纳管带库 {serial}")
+    };
+    Err(TapeError::NotReady(reason))
+}
+
 /// 在原设备组已交还且所有执行器离线时，预览或提交一次性迁移。
 pub async fn activate_logical_library_offline(
     catalog: &crate::managed_catalog::ManagedCatalog,

@@ -12,7 +12,7 @@ async fn mounted_home_requires_matching_pool_even_for_the_same_volume() {
     let pool = Uuid::new_v4();
     let barcode = "T001L8";
     let map = catalog
-        .mounted_home_fixture(ns, &serial, barcode, volume, true)
+        .mounted_home_fixture(ns, &serial, &format!("DRV-{serial}"), barcode, volume, true)
         .await;
     catalog
         .pooled_drive_fixture(ns, &serial, None, pool, volume, true)
@@ -98,9 +98,9 @@ async fn recall_eviction_requires_original_home_through_admission() {
     let (serial, _, ns, route, claim) = new_physical_library(&catalog).await;
     let old = Uuid::new_v4();
     let pool = Uuid::new_v4();
-    let drive = "SIMDRV0000";
+    let drive = &format!("DRV-{serial}");
     let map = catalog
-        .mounted_home_fixture(ns, &serial, "T001L8", old, true)
+        .mounted_home_fixture(ns, &serial, drive, "T001L8", old, true)
         .await;
     catalog
         .pooled_drive_fixture(ns, &serial, None, pool, old, true)
@@ -206,17 +206,10 @@ pub(super) async fn new_physical_library(
 ) -> (String, Uuid, Uuid, ActiveLibraryRoute, DeviceClaim) {
     let serial = format!("DIRECT-{}", Uuid::new_v4());
     let domain = Uuid::new_v4();
-    let challenge = Uuid::new_v4();
-    let barriers:Vec<_>=(1..=3).map(|node|json!({"version":1,"library_serial":serial,
-            "challenge":challenge,"node_id":node,"term":7,"leader":2,"role":if node==2 {"Leader"} else {"Follower"},
-            "members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,
-            "applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,
-            "catalog_empty":true,"devices":[serial,"SIMDRV0000"]})).collect();
-    let proof =
-        crate::managed_catalog::verify_native_barriers(&serial, challenge, &barriers).unwrap();
     let ns = Uuid::new_v4();
+    let drive = format!("DRV-{serial}");
     let route = catalog
-        .initialize_native_drive_library(ns, &proof)
+        .init_test_physical_drive_route(&serial, ns, &drive)
         .await
         .unwrap();
     catalog
@@ -228,20 +221,7 @@ pub(super) async fn new_physical_library(
         round: 100,
     };
     catalog
-        .begin_recall_changer(
-            &serial,
-            route,
-            claim,
-            &crate::scsi::reservation::PrStatus {
-                generation: 0,
-                keys: vec![],
-                holder: None,
-            },
-        )
-        .await
-        .unwrap();
-    catalog
-        .confirm_recall_changer(&serial, route, claim)
+        .fence_test_changer(&serial, route, claim)
         .await
         .unwrap();
     (serial, domain, ns, route, claim)
@@ -292,7 +272,7 @@ impl ManagedCatalog {
         };
         let member = namespace_assignment_key(ns, pool, serial, barcode);
         let tr = self.db.create_trx().unwrap();
-        let key = drive_ownership::owner_key(ns, serial, "SIMDRV0000");
+        let key = drive_ownership::owner_key(ns, serial, &format!("DRV-{serial}"));
         let mut owner = drive_ownership::current(&tr, &key).await.unwrap().unwrap();
         if mounted {
             assert!(matches!(
@@ -372,7 +352,7 @@ impl ManagedCatalog {
         use crate::managed_catalog::{RecallRequest, drive_ownership};
         let catalog = self;
         let ns = route.route.namespace;
-        let drive = "SIMDRV0000";
+        let drive = &format!("DRV-{serial}");
         let tr = catalog.db.create_trx().unwrap();
         let key = drive_ownership::owner_key(ns, serial, drive);
         let mut owner = drive_ownership::current(&tr, &key).await.unwrap().unwrap();

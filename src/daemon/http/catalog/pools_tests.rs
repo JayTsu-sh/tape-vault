@@ -78,12 +78,15 @@ fn native_pool_discovery_uses_physical_scope_before_logical_activation() {
         let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
         let ns = Uuid::new_v4();
         let serial = format!("PREACT-{ns}");
-        let challenge = Uuid::new_v4();
-        let replies = (1..=3).map(|id| json!({"version":1,"library_serial":serial,"challenge":challenge.to_string(),"node_id":id,"term":7,"leader":2,"role":if id==2{"Leader"}else{"Follower"},"members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,"applied_index":92,"executor_absent":true,"catalog_pending":false,"shutting_down":false,"catalog_empty":true})).collect::<Vec<_>>();
-        let proof = crate::managed_catalog::verify_native_barriers(&serial, challenge, &replies).unwrap();
-        let route = catalog.initialize_native_library(ns, &proof).await.unwrap();
+        let route = catalog.init_test_whole_library_route(&serial, ns).await.unwrap();
         let ctx = Arc::new(Context {
-            catalog: catalog.clone(), routes: BTreeMap::from([(serial.clone(), route)]), owner: None,
+            catalog: catalog.clone(),
+            registry: http::DynamicLibraryRegistry::from_routes(BTreeMap::from([(
+                serial.clone(),
+                route,
+            )])),
+            discover_replica_member_routes: false,
+            owner: None,
             upload_budget: None, notify_streams: Arc::new(Semaphore::new(1)),
             notify_requests: Arc::new(Semaphore::new(1)), admin_requests: Arc::new(Semaphore::new(32)),
         });
@@ -259,30 +262,16 @@ async fn replicated_pool_publishes_two_physical_members_together_and_replays() {
     for index in 0..2 {
         let ns = Uuid::new_v4();
         let serial = format!("REPLICA-{ns}");
-        let challenge = Uuid::new_v4();
-        let replies = (1..=3)
-            .map(|id| {
-                json!({
-                    "version":1,"library_serial":serial,"challenge":challenge,"node_id":id,
-                    "term":7,"leader":2,"role":if id==2{"Leader"}else{"Follower"},
-                    "members":{"1":"a:1","2":"b:2","3":"c:3"},"quiesce_index":89,"frozen_index":90,
-                    "applied_index":92,"executor_absent":true,"catalog_pending":false,
-                    "shutting_down":false,"catalog_empty":true,
-                })
-            })
-            .collect::<Vec<_>>();
-        let proof =
-            crate::managed_catalog::verify_native_barriers(&serial, challenge, &replies).unwrap();
-        let route = catalog.initialize_native_library(ns, &proof).await.unwrap();
+        let route = catalog.onboard_test_library(&serial, ns).await.unwrap();
         members.push(json!({"library_serial":serial,"namespace":ns,
             "pool_id":Uuid::new_v4(),"name":format!("member-{index}")}));
         routes.insert(serial, route);
     }
     let ctx = Arc::new(Context {
         catalog: catalog.clone(),
-        routes: routes.clone(),
+        registry: http::DynamicLibraryRegistry::from_routes(routes.clone()),
+        discover_replica_member_routes: false,
         owner: Some(DeviceRuntime {
-            changers: Default::default(),
             peers: HashMap::new(),
             requests: Arc::new(Semaphore::new(1)),
         }),

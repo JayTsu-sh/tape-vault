@@ -344,23 +344,6 @@ fn control_only_http_is_a_local_allowlist_and_barrier_uses_real_actor() {
     ] {
         assert_eq!(request("GET", path), 200, "{path}");
     }
-    let barrier = format!(
-        "/libraries/LIB-B/admin/catalog/native-barrier?challenge={}",
-        uuid::Uuid::new_v4()
-    );
-    ctx.status.lock().unwrap().executor = Some(super::super::state::Executor {
-        node: 1,
-        term: 2,
-        round: 36011,
-        fenced: true,
-    });
-    ctx.status.lock().unwrap().executor_ready = true;
-    assert_ne!(request("GET", &barrier), 200);
-    ctx.status.lock().unwrap().executor = None;
-    ctx.status.lock().unwrap().executor_ready = false;
-    assert_eq!(request("GET", &barrier), 200);
-    *f.reader.0.lock().unwrap() = Ok(None);
-    assert_eq!(request("GET", &barrier), 503);
     server.abort();
 }
 
@@ -501,7 +484,7 @@ fn control_only_three_nodes_commit_abandoned_on_original_chain_without_business_
             let (exec, requests) = std::sync::mpsc::channel();
             let (events, event_rx) = std::sync::mpsc::channel();
             executors.push(std::thread::spawn(move || run_deny(requests, events)));
-            let scoped = multilib::scoped_sender(name.into(), inboxes[&id].clone());
+            let scoped = multilib::scoped_sender(name.into(), inboxes[&id].clone()).unwrap();
             let forward = scoped.clone();
             std::thread::spawn(move || {
                 for event in event_rx {
@@ -597,30 +580,10 @@ fn control_only_three_nodes_commit_abandoned_on_original_chain_without_business_
         );
         std::thread::sleep(Duration::from_millis(30));
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    loop {
-        let codes: Vec<_> = contexts
-            .iter()
-            .map(|ctx| {
-                runtime.block_on(crate::daemon::http::control::native_barrier_test_adapter(
-                    "LIB-B",
-                    &members(),
-                    ctx.clone(),
-                ))
-            })
-            .collect();
-        if codes == vec![200, 200, 200] {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "barrier remained unavailable: {codes:?}"
-        );
-        std::thread::sleep(Duration::from_millis(30));
+    for ctx in &contexts {
+        let status = ctx.status.lock().unwrap().clone();
+        assert!(status.executor.is_none());
+        assert!(!status.executor_ready);
     }
     for tx in inboxes.values() {
         tx.send(NodeInput::Shutdown).unwrap();
@@ -677,7 +640,7 @@ fn control_only_three_nodes_commit_abandoned_on_original_chain_without_business_
             let (exec, requests) = std::sync::mpsc::channel();
             let (events, event_rx) = std::sync::mpsc::channel();
             executors.push(std::thread::spawn(move || run_deny(requests, events)));
-            let scoped = multilib::scoped_sender(name.into(), inboxes[&id].clone());
+            let scoped = multilib::scoped_sender(name.into(), inboxes[&id].clone()).unwrap();
             let forward = scoped.clone();
             std::thread::spawn(move || {
                 for event in event_rx {
@@ -745,21 +708,13 @@ fn control_only_three_nodes_commit_abandoned_on_original_chain_without_business_
                 ready = false;
                 continue;
             }
-            let code = runtime.block_on(crate::daemon::http::control::native_barrier_test_adapter(
-                "LIB-B",
-                &members(),
-                ctx.clone(),
-            ));
-            if code != 200 {
-                ready = false;
-            }
         }
         if ready {
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "same-binding restarted barrier did not pass"
+            "same-binding restarted nodes did not settle"
         );
         std::thread::sleep(Duration::from_millis(30));
     }

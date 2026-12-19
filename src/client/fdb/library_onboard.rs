@@ -1,0 +1,306 @@
+//! 物理带库在线纳管客户端。
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::*;
+
+/// 首次纳管可选参数。后续提交省略的字段沿用 FDB 已保存的原值。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryOnboardOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changer_target_port: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_resume: Option<bool>,
+}
+
+pub(super) fn validate_changer_serial(serial: &str) -> Result<()> {
+    crate::library::validate_physical_serial(serial).map_err(invalid)
+}
+
+fn onboard_path(serial: &str) -> Result<String> {
+    validate_changer_serial(serial)?;
+    Ok(format!("/admin/libraries/{serial}/onboarding"))
+}
+
+fn verify_onboard_receipt(
+    value: &Value,
+    serial: &str,
+    options: &LibraryOnboardOptions,
+) -> Result<()> {
+    let namespace = value["namespace"]
+        .as_str()
+        .and_then(|raw| Uuid::parse_str(raw).ok().filter(|id| id.to_string() == raw))
+        .filter(|id| !id.is_nil());
+    if value["changer_serial"].as_str() != Some(serial) || namespace.is_none() {
+        return Err(ClientError::Verification(
+            "纳管回执机械手序列号或目录 UUID 无效".into(),
+        ));
+    }
+    if !matches!(
+        value["phase"].as_str(),
+        Some("onboarding" | "blocked" | "online")
+    ) || value["auto_resume"].as_bool().is_none()
+        || value["updated_at_millis"].as_u64().is_none()
+    {
+        return Err(ClientError::Verification(
+            "纳管回执状态、续跑选项或驱动器范围无效".into(),
+        ));
+    }
+    let drives = serde_json::from_value::<Vec<String>>(value["drive_serials"].clone())
+        .map_err(|_| ClientError::Verification("纳管回执驱动器范围无效".into()))?;
+    crate::library::validate_onboard_scope(serial, &drives)
+        .map_err(|reason| ClientError::Verification(reason.into()))?;
+    if options
+        .name
+        .as_deref()
+        .is_some_and(|name| value["name"].as_str() != Some(name))
+        || options
+            .changer_target_port
+            .as_deref()
+            .is_some_and(|port| value["requested_changer_target_port"].as_str() != Some(port))
+        || options
+            .auto_resume
+            .is_some_and(|auto| value["auto_resume"].as_bool() != Some(auto))
+    {
+        return Err(ClientError::Verification(
+            "纳管回执的已保存选项与显式请求不符".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn onboard_unavailable(response: &Response) -> bool {
+    response.status == 503
+        && matches!(
+            response.json()["error"].as_str(),
+            Some("catalog_unavailable" | "discovery_busy" | "onboard_indeterminate")
+        )
+}
+
+fn onboard_result_unknown(response: &Response) -> bool {
+    response.status == 503 && response.json()["error"] == "onboard_indeterminate"
+}
+
+impl FdbClient {
+    /// 按机械手序列号首次提交或幂等接续。成功时返回当前纳管状态。
+    pub fn onboard_library(
+        &self,
+        changer_serial: &str,
+        mut options: LibraryOnboardOptions,
+    ) -> Result<Value> {
+        let path = onboard_path(changer_serial)?;
+        if let Some(port) = &mut options.changer_target_port {
+            *port = crate::scsi::inquiry::normalize_fc_target_port(port)
+                .map_err(|_| invalid("changer_target_port 必须是有效的 FC WWPN"))?;
+        }
+        let body = serde_json::to_vec(&options).expect("纳管选项可序列化");
+        let indeterminate = || {
+            ClientError::Indeterminate(format!(
+                "机械手 {changer_serial} 的纳管结果未定，可按原序列号查询或重试"
+            ))
+        };
+        let uncertain = std::cell::Cell::new(false);
+        let response = self
+            .retry_request_tracking(
+                "PUT",
+                &path,
+                Some(&body),
+                &[("Content-Type", "application/json")],
+                |response| response.status != 404,
+                |response| {
+                    if onboard_result_unknown(response) {
+                        uncertain.set(true);
+                    }
+                    onboard_unavailable(response)
+                },
+                &uncertain,
+            )
+            .map_err(|err| match err {
+                ClientError::NoLeader(_) | ClientError::Io(_) => indeterminate(),
+                other => other,
+            })?;
+        let authoritative_conflict =
+            response.status == 409 && response.json()["error"] == "onboard_conflict";
+        if response.status == 404
+            || onboard_result_unknown(&response)
+            || uncertain.get() && !matches!(response.status, 200 | 202) && !authoritative_conflict
+        {
+            return Err(indeterminate());
+        }
+        if !matches!(response.status, 200 | 202) {
+            return Err(if (200..300).contains(&response.status) {
+                ClientError::Verification("纳管提交响应码与协议不符".into())
+            } else {
+                rejected(response)
+            });
+        }
+        let value = response.json();
+        verify_onboard_receipt(&value, changer_serial, &options)?;
+        if (response.status == 200) != (value["phase"] == "online") {
+            return Err(ClientError::Verification("纳管提交响应码与状态不符".into()));
+        }
+        Ok(value)
+    }
+
+    /// 只读查询。仅明确的 onboard_not_found 回执表示查无记录。
+    pub fn onboard_library_status(&self, changer_serial: &str) -> Result<Option<Value>> {
+        let path = onboard_path(changer_serial)?;
+        let missing = |response: &Response| {
+            response.status == 404 && response.json()["error"] == "onboard_not_found"
+        };
+        let response = self.retry_request_tracking(
+            "GET",
+            &path,
+            None,
+            &[],
+            |response| response.status != 404 || missing(response),
+            onboard_unavailable,
+            &std::cell::Cell::new(false),
+        )?;
+        if missing(&response) {
+            return Ok(None);
+        }
+        if response.status == 404 {
+            return Err(ClientError::NoLeader(
+                "端点未提供物理带库纳管状态接口".into(),
+            ));
+        }
+        if response.status != 200 {
+            return Err(if (200..300).contains(&response.status) {
+                ClientError::Verification("纳管状态查询响应码与协议不符".into())
+            } else {
+                rejected(response)
+            });
+        }
+        let value = response.json();
+        verify_onboard_receipt(&value, changer_serial, &LibraryOnboardOptions::default())?;
+        Ok(Some(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::fdb::tests::{response, server};
+
+    fn receipt(serial: &str, phase: &str) -> String {
+        serde_json::json!({
+            "changer_serial": serial,
+            "namespace": "953d5c7e-5685-44de-bafe-1ae538c6d9c2",
+            "phase": phase,
+            "auto_resume": false,
+            "drive_serials": ["DRV-1"],
+            "updated_at_millis": 5,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn retry_after_timeout_keeps_serial_and_explicit_false_across_endpoints() {
+        let (first, first_task) = server(
+            response(202, &receipt("IBM-01", "onboarding")),
+            Duration::from_millis(300),
+        );
+        let (peer, peer_task) = server(
+            response(202, &receipt("IBM-01", "onboarding")),
+            Duration::ZERO,
+        );
+        let receipt = FdbClient::new([first, peer])
+            .unwrap()
+            .with_timeouts(Duration::from_secs(2), Duration::from_millis(150))
+            .onboard_library(
+                "IBM-01",
+                LibraryOnboardOptions {
+                    auto_resume: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(receipt["phase"], "onboarding");
+        let first = String::from_utf8(first_task.join().unwrap()).unwrap();
+        let peer = String::from_utf8(peer_task.join().unwrap()).unwrap();
+        for request in [first, peer] {
+            assert!(request.starts_with("PUT /admin/libraries/IBM-01/onboarding HTTP/1.1"));
+            assert!(request.ends_with(r#"{"auto_resume":false}"#));
+        }
+    }
+
+    #[test]
+    fn status_rejects_a_receipt_for_a_different_library() {
+        let (endpoint, task) = server(response(200, &receipt("OTHER", "online")), Duration::ZERO);
+        let client = FdbClient::new([endpoint]).unwrap();
+        assert!(matches!(
+            client.onboard_library_status("IBM-01"),
+            Err(ClientError::Verification(_))
+        ));
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn onboard_preserves_discovery_busy_and_omits_unspecified_options() {
+        let (endpoint, task) = server(
+            response(503, r#"{"error":"discovery_busy"}"#),
+            Duration::ZERO,
+        );
+        let client = FdbClient::new([endpoint])
+            .unwrap()
+            .with_timeouts(Duration::ZERO, Duration::from_secs(1));
+        assert!(matches!(
+            client.onboard_library("IBM-01", LibraryOnboardOptions::default()),
+            Err(ClientError::Rejected { status: 503, body }) if body.contains("discovery_busy")
+        ));
+        assert!(task.join().unwrap().ends_with(b"{}"));
+    }
+
+    #[test]
+    fn preflight_conflict_on_peer_does_not_resolve_sent_request_after_timeout() {
+        let (first, first_task) = server(
+            response(202, &receipt("IBM-01", "onboarding")),
+            Duration::from_millis(300),
+        );
+        let (peer, peer_task) = server(response(409, r#"{"error":"pr_occupied"}"#), Duration::ZERO);
+        let client = FdbClient::new([first, peer])
+            .unwrap()
+            .with_timeouts(Duration::from_secs(2), Duration::from_millis(150));
+        assert!(matches!(
+            client.onboard_library("IBM-01", LibraryOnboardOptions::default()),
+            Err(ClientError::Indeterminate(_))
+        ));
+        first_task.join().unwrap();
+        peer_task.join().unwrap();
+    }
+
+    #[test]
+    fn preflight_conflict_on_peer_cannot_override_indeterminate_admission() {
+        let (first, first_task) = server(
+            response(503, r#"{"error":"onboard_indeterminate"}"#),
+            Duration::ZERO,
+        );
+        let (peer, peer_task) = server(response(409, r#"{"error":"pr_occupied"}"#), Duration::ZERO);
+        let client = FdbClient::new([first, peer])
+            .unwrap()
+            .with_timeouts(Duration::from_secs(2), Duration::from_secs(1));
+        assert!(matches!(
+            client.onboard_library("IBM-01", LibraryOnboardOptions::default()),
+            Err(ClientError::Indeterminate(_))
+        ));
+        first_task.join().unwrap();
+        peer_task.join().unwrap();
+    }
+
+    #[test]
+    fn onboard_without_ack_reports_indeterminate() {
+        let (endpoint, task) = server(Vec::new(), Duration::ZERO);
+        let client = FdbClient::new([endpoint])
+            .unwrap()
+            .with_timeouts(Duration::ZERO, Duration::from_secs(1));
+        assert!(matches!(
+            client.onboard_library("IBM-01", LibraryOnboardOptions::default()),
+            Err(ClientError::Indeterminate(_))
+        ));
+        task.join().unwrap();
+    }
+}

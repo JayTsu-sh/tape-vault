@@ -17,7 +17,7 @@ fn busy(reason: &str) -> Box<Response> {
     Box::new(unavailable(reason))
 }
 pub(super) fn route(ctx: &Context, serial: &str) -> Result<ActiveLibraryRoute, Box<Response>> {
-    ctx.routes.get(serial).copied().ok_or_else(|| {
+    ctx.route(serial).ok_or_else(|| {
         boxed_reply(
             StatusCode::NOT_FOUND,
             json!({"error":"library_not_found","detail":"带库未配置"}),
@@ -127,9 +127,10 @@ pub(super) async fn context(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let expected = match route(&ctx, &serial) {
-        Ok(v) => v,
-        Err(r) => return *r,
+    let expected = match super::queries::read_library_route(&ctx, &serial).await {
+        Ok(Some(route)) => route,
+        Ok(None) => return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"})),
+        Err(error) => return failure(error),
     };
     match ctx
         .catalog

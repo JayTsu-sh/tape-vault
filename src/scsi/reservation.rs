@@ -24,11 +24,11 @@ const SA_IN_READ_KEYS: u8 = 0x00;
 const SA_IN_READ_RESERVATION: u8 = 0x01;
 #[cfg(feature = "fdb")]
 pub(crate) const SA_IN_READ_FULL_STATUS: u8 = 0x03;
-const SA_OUT_REGISTER: u8 = 0x00;
-const SA_OUT_RESERVE: u8 = 0x01;
+pub(crate) const SA_OUT_REGISTER: u8 = 0x00;
+pub(crate) const SA_OUT_RESERVE: u8 = 0x01;
 const SA_OUT_RELEASE: u8 = 0x02;
 const SA_OUT_PREEMPT: u8 = 0x04;
-const SA_OUT_PREEMPT_ABORT: u8 = 0x05;
+pub(crate) const SA_OUT_PREEMPT_ABORT: u8 = 0x05;
 const SA_OUT_REGISTER_IGNORE: u8 = 0x06;
 
 const PR_TIMEOUT_MS: u32 = 30_000;
@@ -125,6 +125,17 @@ pub fn read_status(dev: &dyn ScsiTransport) -> Result<PrStatus> {
     read_status_with(|action| pr_in(dev, action))
 }
 
+/// 发现阶段区分首次读失败与已取得部分 PR 证据后的失败。
+pub(crate) fn read_discovery_status(dev: &dyn ScsiTransport) -> (Result<PrStatus>, bool) {
+    let mut failed_before_keys = false;
+    let result = read_status_with(|action| {
+        let result = pr_in(dev, action);
+        failed_before_keys |= action == SA_IN_READ_KEYS && result.is_err();
+        result
+    });
+    (result, failed_before_keys)
+}
+
 fn pr_payload(raw: &[u8]) -> Result<(u32, &[u8])> {
     let header = raw.get(..8).ok_or(TapeError::InvalidResponse {
         expected: 8,
@@ -139,7 +150,7 @@ fn pr_payload(raw: &[u8]) -> Result<(u32, &[u8])> {
     Ok((generation, payload))
 }
 
-fn read_status_with(pr_in: impl Fn(u8) -> Result<Vec<u8>>) -> Result<PrStatus> {
+fn read_status_with(mut pr_in: impl FnMut(u8) -> Result<Vec<u8>>) -> Result<PrStatus> {
     let k = pr_in(SA_IN_READ_KEYS)?;
     let (generation, registrations) = pr_payload(&k)?;
     let (entries, tail) = registrations.as_chunks::<8>();
@@ -230,6 +241,117 @@ pub(crate) fn fence_expected(
     prior: Option<ReservationKey>,
 ) -> Result<FenceOutcome> {
     fence_inner(dev, key, FenceTarget::Known(prior))
+}
+
+/// Rekey only after the old local executor has durably certified a clean stop.
+#[cfg(feature = "fdb")]
+pub(crate) fn rekey_quiesced(
+    dev: &dyn ScsiTransport,
+    prior: ReservationKey,
+    next: ReservationKey,
+) -> Result<FenceOutcome> {
+    let before = read_handoff_status(dev)?;
+    if !FenceTarget::Known(Some(prior)).matches(&before, None) {
+        return Ok(FenceOutcome::Unconfirmed {
+            reason: "停机轮次原持久预留未确认".into(),
+            status: Some(before),
+        });
+    }
+    // REGISTER with the prior key is conditional on this exact I_T nexus.
+    pr_out(dev, SA_OUT_REGISTER, 0, prior.0, next.0)?;
+    let after = read_handoff_status(dev)?;
+    if FenceTarget::Known(Some(next)).matches(&after, None) && after.generation != before.generation
+    {
+        Ok(FenceOutcome::Fenced { before, after })
+    } else {
+        Ok(FenceOutcome::Unconfirmed {
+            reason: "停机设备轮次更新后的持久预留未确认".into(),
+            status: Some(after),
+        })
+    }
+}
+
+/// Settle an initial fencing attempt's exact registrations. The caller has
+/// checked the keys against the FDB intent and has not admitted media I/O.
+#[cfg(feature = "fdb")]
+pub(crate) fn fence_initial_registrations(
+    dev: &dyn ScsiTransport,
+    observed_keys: &[u64],
+    local_key: Option<ReservationKey>,
+    next: ReservationKey,
+) -> Result<FenceOutcome> {
+    let before = read_handoff_status(dev)?;
+    if before.keys.len() != observed_keys.len()
+        || before
+            .keys
+            .iter()
+            .enumerate()
+            .any(|(index, key)| before.keys[..index].contains(key) || !observed_keys.contains(key))
+        || before.holder.is_some_and(|(key, kind)| {
+            !observed_keys.contains(&key) || kind != PR_TYPE_EXCLUSIVE_ACCESS
+        })
+    {
+        return Ok(FenceOutcome::Unconfirmed {
+            reason: "首次隔离的原 PR 注册已变化".into(),
+            status: Some(before),
+        });
+    }
+    // REGISTER with the original key can proceed only on that exact I_T nexus.
+    let previous_key = local_key.map_or(0, |key| key.0);
+    pr_out(dev, SA_OUT_REGISTER, 0, previous_key, next.0)?;
+    let registered = read_handoff_status(dev)?;
+    if !registered.keys.contains(&next.0)
+        || registered.keys.contains(&previous_key)
+        || registered.keys.iter().enumerate().any(|(index, key)| {
+            registered.keys[..index].contains(key)
+                || (*key != next.0 && !observed_keys.contains(key))
+        })
+    {
+        return Ok(FenceOutcome::Unconfirmed {
+            reason: "首次隔离接续期间出现其他 PR 注册".into(),
+            status: Some(registered),
+        });
+    }
+    let settled = if registered.keys.as_slice() == [next.0] {
+        registered
+    } else {
+        for key in registered.keys.iter().copied().filter(|key| *key != next.0) {
+            pr_out(
+                dev,
+                SA_OUT_PREEMPT_ABORT,
+                PR_TYPE_EXCLUSIVE_ACCESS,
+                next.0,
+                key,
+            )?;
+        }
+        read_handoff_status(dev)?
+    };
+    if settled.keys.as_slice() != [next.0]
+        || settled
+            .holder
+            .is_some_and(|holder| holder != (next.0, PR_TYPE_EXCLUSIVE_ACCESS))
+    {
+        return Ok(FenceOutcome::Unconfirmed {
+            reason: "首次隔离的原 PR 注册尚未结清".into(),
+            status: Some(settled),
+        });
+    }
+    if settled.holder.is_none() {
+        pr_out(dev, SA_OUT_RESERVE, PR_TYPE_EXCLUSIVE_ACCESS, next.0, 0)?;
+    }
+    let after = read_handoff_status(dev)?;
+    Ok(
+        if FenceTarget::Known(Some(next)).matches(&after, None)
+            && after.generation != before.generation
+        {
+            FenceOutcome::Fenced { before, after }
+        } else {
+            FenceOutcome::Unconfirmed {
+                reason: "首次隔离接管后的持久预留未确认".into(),
+                status: Some(after),
+            }
+        },
+    )
 }
 
 enum FenceTarget {
@@ -370,6 +492,95 @@ pub fn verify_holder(dev: &dyn ScsiTransport, key: ReservationKey) -> Result<()>
     verify_reported_holder(dev, key, read_status(dev)?)
 }
 
+/// 首次上线须核验一致 PR 快照中的唯一注册与对应独占预留。
+#[cfg(feature = "fdb")]
+pub(crate) fn verify_initial_online_holder(
+    dev: &dyn ScsiTransport,
+    key: ReservationKey,
+) -> Result<()> {
+    let observed = read_strict_status(dev)?;
+    let sole_registration = observed.keys.as_slice() == [key.0];
+    verify_reported_holder(dev, key, observed)?;
+    if !sole_registration {
+        return Err(TapeError::NotReady(format!(
+            "设备 {} 的本轮预留存在额外 PR 注册",
+            dev.identity()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) mod onboard_pr_fixture {
+    use super::*;
+    use crate::scsi::{device::ScsiResult, onboarding_test_fixture::SimTransport};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum ReadFault {
+        TruncatedKeys,
+        ChangedGeneration,
+        ExtraRegistration,
+        NonLuScope,
+    }
+
+    pub(crate) struct PrRead(
+        pub(crate) SimTransport,
+        pub(crate) Arc<Mutex<Option<ReadFault>>>,
+    );
+
+    impl ScsiTransport for PrRead {
+        fn pr_initiator_port(&self) -> Option<u64> {
+            self.0.pr_initiator_port()
+        }
+
+        fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
+            self.0.pr_target_port()
+        }
+
+        fn identity(&self) -> &str {
+            self.0.identity()
+        }
+
+        fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+            let mut reply = self.0.execute_read(cdb, data, timeout)?;
+            if cdb[0] != crate::scsi::cdb::opcode::PERSISTENT_RESERVE_IN {
+                return Ok(reply);
+            }
+            let mut pending = self.1.lock().unwrap();
+            match (*pending, cdb[1] & 0x1f) {
+                (Some(ReadFault::TruncatedKeys), SA_IN_READ_KEYS) => {
+                    data[4..8].copy_from_slice(&16u32.to_be_bytes());
+                    reply.transferred = 16;
+                }
+                (Some(ReadFault::ChangedGeneration), SA_IN_READ_RESERVATION) => {
+                    let generation = u32::from_be_bytes(data[..4].try_into().unwrap());
+                    data[..4].copy_from_slice(&generation.wrapping_add(1).to_be_bytes());
+                }
+                (Some(ReadFault::ExtraRegistration), SA_IN_READ_KEYS) => {
+                    data[4..8].copy_from_slice(&16u32.to_be_bytes());
+                    data[16..24].copy_from_slice(&0xf00du64.to_be_bytes());
+                    reply.transferred = 24;
+                }
+                (Some(ReadFault::NonLuScope), SA_IN_READ_RESERVATION) => {
+                    data[21] |= 0x10;
+                }
+                _ => return Ok(reply),
+            }
+            *pending = None;
+            Ok(reply)
+        }
+
+        fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> Result<ScsiResult> {
+            self.0.execute_write(cdb, data, timeout)
+        }
+
+        fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
+            self.0.execute_no_data(cdb, timeout)
+        }
+    }
+}
+
 /// Body reads can check registration and reservation in one device snapshot.
 /// Capability fallback is local to this read and only for a confirmed rejection.
 #[cfg(feature = "fdb")]
@@ -447,6 +658,164 @@ fn parse_full_status(raw: &[u8]) -> Result<PrStatus> {
     })
 }
 
+#[cfg(feature = "fdb")]
+#[derive(Clone, Copy, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FcPrNexus {
+    pub(crate) initiator: u64,
+    pub(crate) target: u64,
+    pub(crate) relative_target: u16,
+}
+
+#[cfg(feature = "fdb")]
+impl FcPrNexus {
+    pub(crate) fn read(dev: &dyn ScsiTransport) -> Option<Self> {
+        let initiator = dev.pr_initiator_port()?;
+        let target = dev.pr_target_port()?;
+        let relative_target = target
+            .relative_id
+            .or_else(|| super::inquiry::read_fc_relative_target_port(dev, target.wwpn))?;
+        let nexus = Self {
+            initiator,
+            target: target.wwpn,
+            relative_target,
+        };
+        (nexus.valid() && nexus.matches_path_metadata(dev)).then_some(nexus)
+    }
+
+    pub(crate) fn valid(self) -> bool {
+        self.initiator != 0 && self.target != 0 && self.relative_target != 0
+    }
+
+    pub(crate) fn same_target(self, other: Self) -> bool {
+        self.target == other.target && self.relative_target == other.relative_target
+    }
+
+    pub(crate) fn is_bound_to(self, dev: &dyn ScsiTransport) -> bool {
+        Self::read(dev) == Some(self)
+    }
+
+    fn matches_path_metadata(self, dev: &dyn ScsiTransport) -> bool {
+        dev.pr_initiator_port() == Some(self.initiator)
+            && dev.pr_target_port().is_some_and(|target| {
+                target.wwpn == self.target
+                    && target
+                        .relative_id
+                        .is_none_or(|relative| relative == self.relative_target)
+            })
+    }
+}
+
+#[cfg(feature = "fdb")]
+pub(crate) struct PrRegistrationEvidence {
+    pub(crate) status: PrStatus,
+    registrations: std::collections::BTreeMap<u64, (u64, u16)>,
+    pub(crate) scope: Option<FcPrNexus>,
+    target_ports: std::collections::BTreeMap<u64, u16>,
+}
+
+#[cfg(feature = "fdb")]
+impl PrRegistrationEvidence {
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        Self {
+            status: PrStatus {
+                generation: 0,
+                keys: Vec::new(),
+                holder: None,
+            },
+            registrations: Default::default(),
+            scope: None,
+            target_ports: Default::default(),
+        }
+    }
+
+    pub(crate) fn confirms(&self, key: u64, nexus: Option<FcPrNexus>) -> bool {
+        nexus.is_some_and(|nexus| {
+            self.registrations.get(&key) == Some(&(nexus.initiator, nexus.relative_target))
+                && self.scope.is_some_and(|scope| scope.same_target(nexus))
+        })
+    }
+
+    /// A switch may see a registration from another port of the same PR
+    /// domain. This observes it without settling an unknown original dispatch.
+    pub(crate) fn observes_registration(&self, key: u64, nexus: Option<FcPrNexus>) -> bool {
+        self.confirms(key, nexus)
+            || nexus.is_some_and(|nexus| {
+                self.registrations.get(&key) == Some(&(nexus.initiator, nexus.relative_target))
+                    && self.target_ports.get(&nexus.target) == Some(&nexus.relative_target)
+            })
+    }
+}
+
+/// Match the complete READ FULL STATUS to the separately read keys and holder.
+#[cfg(feature = "fdb")]
+pub(crate) fn read_fc_registration_evidence(
+    dev: &dyn ScsiTransport,
+) -> Result<PrRegistrationEvidence> {
+    let mut status = read_status(dev)?;
+    let raw = through_unit_attention("READ FULL STATUS", dev, || {
+        let mut raw = vec![0u8; 4096];
+        let cdb = cdb::persistent_reserve_in(SA_IN_READ_FULL_STATUS, raw.len() as u16);
+        let response = dev.execute_read(&cdb, &mut raw, PR_TIMEOUT_MS)?;
+        raw.truncate(response.good_transfer(raw.len())?);
+        Ok(raw)
+    })?;
+    let inconsistent = || TapeError::NotReady("PR 完整状态与原 FC 注册不能共同核实".into());
+    let mut reported = parse_full_status(&raw)?;
+    reported.keys.sort_unstable();
+    status.keys.sort_unstable();
+    if reported != status {
+        return Err(inconsistent());
+    }
+    let (_, mut payload) = pr_payload(&raw)?;
+    let mut registrations = std::collections::BTreeMap::new();
+    let mut nexuses = std::collections::BTreeSet::new();
+    while !payload.is_empty() {
+        // A single-port FCP TransportID follows each 24-byte descriptor.
+        let row = payload.get(..48).ok_or_else(inconsistent)?;
+        let key = u64::from_be_bytes(row[..8].try_into().unwrap());
+        let initiator = u64::from_be_bytes(row[32..40].try_into().unwrap());
+        let target = u16::from_be_bytes(row[18..20].try_into().unwrap());
+        if row[12] & !1 != 0
+            || row[20..24] != 24u32.to_be_bytes()
+            || row[24..32] != [0; 8]
+            || row[40..48] != [0; 8]
+            || initiator == 0
+            || target == 0
+            || !nexuses.insert((initiator, target))
+            || registrations.insert(key, (initiator, target)).is_some()
+        {
+            return Err(inconsistent());
+        }
+        payload = &payload[48..];
+    }
+    let scope = if registrations.is_empty() {
+        None
+    } else {
+        Some(FcPrNexus::read(dev).ok_or_else(inconsistent)?)
+    };
+    let target_ports = if scope.is_some_and(|path| {
+        registrations
+            .values()
+            .any(|(_, relative)| *relative != path.relative_target)
+    }) {
+        let ports = super::inquiry::read_fc_target_port_map(dev).unwrap_or_default();
+        if scope.is_some_and(|path| ports.get(&path.target) == Some(&path.relative_target)) {
+            ports
+        } else {
+            Default::default()
+        }
+    } else {
+        Default::default()
+    };
+    Ok(PrRegistrationEvidence {
+        status,
+        registrations,
+        scope,
+        target_ports,
+    })
+}
+
 /// For a bracketed read, Unit Attention invalidates the previous observation
 /// even if the current PR holder would still match after a retry.
 #[cfg(any(feature = "fdb", test))]
@@ -484,6 +853,9 @@ pub fn release_and_unregister(dev: &dyn ScsiTransport, key: ReservationKey) -> R
     // 同一发起方可能已注册后继轮次。让设备按原键注销，保留后继注册。
     pr_out(dev, SA_OUT_REGISTER, 0, key.0, 0)
 }
+
+/// 兼容严格只读核验调用方，普通接管共用同一解析器。
+pub use read_status as read_strict_status;
 
 /// 交还、加载与普通 HA 使用相同的完整 PR 读回检查。
 #[cfg(any(feature = "fdb", test))]
@@ -559,6 +931,83 @@ pub fn ownership_lost(e: &TapeError) -> bool {
 #[cfg(test)]
 mod bracketed_read_tests {
     use super::*;
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn fc_nexus_binding_rechecks_the_rtpi_when_only_wwpn_is_in_path_metadata() {
+        use crate::scsi::{device::ScsiResult, sense::SenseInfo, transport::FcTargetPort};
+
+        const TARGET: u64 = 0x5000_e111_7018_605d;
+        struct FcPath(std::cell::Cell<u16>);
+
+        impl ScsiTransport for FcPath {
+            fn identity(&self) -> &str {
+                "bound FC target"
+            }
+
+            fn pr_initiator_port(&self) -> Option<u64> {
+                Some(0x5000_0000_0000_0001)
+            }
+
+            fn pr_target_port(&self) -> Option<FcTargetPort> {
+                Some(FcTargetPort {
+                    wwpn: TARGET,
+                    relative_id: None,
+                })
+            }
+
+            fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+                unreachable!()
+            }
+
+            fn execute_read(&self, cdb: &[u8], buf: &mut [u8], _: u32) -> Result<ScsiResult> {
+                assert!(matches!(cdb, [0x12, 1, 0x83, ..]));
+                let mut page = vec![0x08, 0x83, 0, 20, 0x01, 0x93, 0, 8];
+                page.extend(TARGET.to_be_bytes());
+                page.extend([0x01, 0x94, 0, 4, 0, 0]);
+                page.extend(self.0.get().to_be_bytes());
+                buf[..page.len()].copy_from_slice(&page);
+                Ok(ScsiResult {
+                    status: 0,
+                    sense: SenseInfo::from_bytes(&[]),
+                    transferred: page.len(),
+                    duration_ms: 0,
+                })
+            }
+
+            fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+                unreachable!()
+            }
+        }
+
+        let path = FcPath(std::cell::Cell::new(2));
+        let original = FcPrNexus::read(&path).unwrap();
+        assert!(original.is_bound_to(&path));
+        path.0.set(1);
+        assert!(!original.is_bound_to(&path));
+        assert_eq!(FcPrNexus::read(&path).unwrap().relative_target, 1);
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn initial_readback_rejects_two_keys_claiming_one_fc_nexus() {
+        use crate::scsi::onboarding_test_fixture::SimLibrary;
+
+        let simulator = SimLibrary::new(1, 1, 1);
+        let first = simulator.drive_as(0, 1);
+        let duplicate = simulator.drive_as(0, 2);
+        simulator.set_drive_pr_nexus(0, 2, first.pr_initiator_port().unwrap(), 1);
+        pr_out(&first, SA_OUT_REGISTER, 0, 0, ReservationKey::new(1, 1).0).unwrap();
+        pr_out(
+            &duplicate,
+            SA_OUT_REGISTER,
+            0,
+            0,
+            ReservationKey::new(2, 1).0,
+        )
+        .unwrap();
+        assert!(read_fc_registration_evidence(&first).is_err());
+    }
 
     #[cfg(feature = "fdb")]
     #[test]

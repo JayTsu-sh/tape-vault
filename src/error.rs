@@ -111,6 +111,9 @@ pub enum TapeError {
     #[error("Catalog error: {0}")]
     Catalog(String),
 
+    #[error("带库纳管正在等待续跑")]
+    OnboardPaused,
+
     /// A clean, same-UUID medium changed outside the catalog, without owned
     /// work that could explain it. Keep management reachable; do not adopt it.
     #[error(

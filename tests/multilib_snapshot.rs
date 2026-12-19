@@ -70,7 +70,7 @@ fn control_only_snapshot_catchup_restores_owner_permission_without_sqlite_bundle
             statuses.insert((id, name.into()), status.clone());
             let (exec, requests) = mpsc::channel();
             let (events, event_rx) = mpsc::channel();
-            let forward = multilib::scoped_sender(name.into(), peers[&id].clone());
+            let forward = multilib::scoped_sender(name.into(), peers[&id].clone()).unwrap();
             std::thread::spawn(move || {
                 for event in event_rx {
                     if forward.send(NodeInput::Exec(event)).is_err() {

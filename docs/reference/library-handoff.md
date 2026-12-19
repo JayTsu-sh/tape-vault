@@ -49,7 +49,7 @@ ltfsctl -e "$ENDPOINT" -l "$LIBRARY" library handoff-status \
 ```sh
 ltfsd --id "$NODE" --listen "$RAFT_LISTEN" \
   --peer "$PEER1" --peer "$PEER2" --peer "$PEER3" \
-  --data-dir "$DATA_DIR" --libraries-config "$LIBRARIES" --fdb-cluster-file "$FDB" \
+  --data-dir "$DATA_DIR" --fdb-cluster-file "$FDB" \
   --verify-library-release-offline "$LIBRARY" \
   --handoff-namespace "$NAMESPACE" --verify-release-operation "$RELEASE"
 ```
@@ -59,10 +59,17 @@ ltfsd --id "$NODE" --listen "$RAFT_LISTEN" \
 ```sh
 ltfsd --id "$NODE" --listen "$RAFT_LISTEN" \
   --peer "$PEER1" --peer "$PEER2" --peer "$PEER3" \
-  --data-dir "$DATA_DIR" --libraries-config "$LIBRARIES" --fdb-cluster-file "$FDB" \
+  --data-dir "$DATA_DIR" --fdb-cluster-file "$FDB" \
   --verify-library-acquire-offline "$LIBRARY" --handoff-namespace "$NAMESPACE" \
   --verify-acquire-operation "$RELOAD" --confirm-acquire-commands-drained
 ```
+
+如果原设备的 sysfs VPD 序列号缺失，可在上述核验命令中为每条已确认属于目标范围的候选路径添加 `--offline-sg-path /dev/sgN`。离线核验会在发出 PR IN 前确认实时序列号、设备类型、路径唯一性及机械手目标端口。显式候选路径仍须读取实时身份，若缓存和实时返回的序列号冲突则拒绝核验并报告路径。
+
+同机其他带库的可能匹配路径缺少缓存时，可用 `--offline-sg-exclude-path /dev/sgN` 授权只读 INQUIRY 身份核验。只有实时身份确认在原设备范围之外才可以排除。身份不明、与缓存冲突、或实际属于原设备范围时，离线核验会拒绝继续。排除路径不会收到 PR IN。
+
+对类型和端口仍可能匹配原设备范围的路径，未实时核验的范围外 sysfs 序列号仅作提示。离线命令也要求为这些路径显式授权身份核验。
+这两种路径参数同样可用于 `--activate-logical-library-offline`。
 
 ## 逐驱动器设备管理
 

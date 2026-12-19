@@ -421,6 +421,26 @@ fn invalid() -> CatalogError {
     CatalogError::Corrupt("驱动器冷读检查点无效")
 }
 
+pub(super) async fn fence_changer_for_fc_switch_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    claim: DeviceClaim,
+) -> Result<()> {
+    let saved = changer_at(tr, ns, serial)
+        .await?
+        .filter(|record| record.ready && record.claim == claim)
+        .ok_or(CatalogError::OwnerFenced)?;
+    write(
+        tr,
+        &changer_key(ns, serial),
+        &Changer {
+            ready: false,
+            ..saved
+        },
+    )
+}
+
 pub(in crate::managed_catalog) async fn release_claim(
     tr: &Transaction,
     ns: Uuid,
@@ -556,12 +576,33 @@ async fn changer_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Option<C
         changer.claim.validate()?;
         if let Some(old) = changer.previous {
             old.validate()?;
-            if old.node == changer.claim.node || old.round >= changer.claim.round {
+            if old.round >= changer.claim.round {
                 return Err(invalid());
             }
         }
     }
     Ok(value)
+}
+
+pub(super) async fn latest_changer_claim_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<DeviceClaim>> {
+    Ok(changer_at(tr, ns, serial)
+        .await?
+        .map(|changer| changer.claim))
+}
+
+pub(super) async fn changer_fencing_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<DeviceClaim>> {
+    Ok(changer_at(tr, ns, serial)
+        .await?
+        .filter(|changer| !changer.ready)
+        .map(|changer| changer.claim))
 }
 
 pub(in crate::managed_catalog) async fn store_acquired_changer_at(
@@ -1092,19 +1133,69 @@ impl ManagedCatalog {
             .await?
     }
 
+    #[cfg(test)]
+    pub(crate) async fn fence_test_changer(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+    ) -> Result<()> {
+        self.begin_recall_changer(
+            serial,
+            route,
+            claim,
+            &PrStatus {
+                generation: 0,
+                keys: Vec::new(),
+                holder: None,
+            },
+        )
+        .await?;
+        let issue = Uuid::new_v4();
+        for update in [
+            super::InitialRegistrationUpdate::Issue,
+            super::InitialRegistrationUpdate::Confirm,
+        ] {
+            self.update_initial_registration(serial, route, serial, claim, issue, update)
+                .await?;
+        }
+        self.confirm_recall_changer(serial, route, claim).await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn begin_recall_changer(
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
         claim: DeviceClaim,
         observed: &PrStatus,
-    ) -> Result<Option<DeviceClaim>> {
+    ) -> Result<super::DeviceFencePlan> {
+        self.begin_recall_changer_on_target(serial, route, claim, observed, None)
+            .await
+    }
+
+    pub(crate) async fn begin_recall_changer_on_target(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        observed: &PrStatus,
+        scope: Option<super::FcPrNexus>,
+    ) -> Result<super::DeviceFencePlan> {
         claim.validate()?;
         self.db
             .run(|tr, _| async move {
                 requests::retry_result(
                     async {
                         let ns = inflight_namespace(&tr, serial, route).await?;
+                        crate::managed_catalog::library_registry::require_onboard_changer_round_at(
+                            &tr, serial, claim,
+                        )
+                        .await?;
+                        crate::managed_catalog::library_registry::require_onboard_advance_at(
+                            &tr, serial,
+                        )
+                        .await?;
                         if !control::reclaim::drive_pair::has_layout_at(&tr, ns, serial).await? {
                             control::management::moves::require_changer_recovery_at(
                                 &tr, ns, serial,
@@ -1113,38 +1204,62 @@ impl ManagedCatalog {
                         }
                         control::management::handoff::drive::require_unsealed(&tr, ns, serial)
                             .await?;
-                        let previous = match changer_at(&tr, ns, serial).await? {
+                        let plan = match changer_at(&tr, ns, serial).await? {
                             Some(old) if old.claim == claim && !old.ready => {
-                                return Ok(old.previous);
+                                return super::existing_fence_plan(
+                                    &tr,
+                                    ns,
+                                    serial,
+                                    serial,
+                                    claim,
+                                    old.previous,
+                                    observed,
+                                    scope,
+                                )
+                                .await;
                             }
-                            Some(old)
-                                if old.ready
-                                    && old.claim.node != claim.node
-                                    && old.claim.round < claim.round =>
-                            {
-                                Some(old.claim)
+                            Some(old) if old.ready && old.claim.round < claim.round => {
+                                let prior = if old.claim.node == claim.node {
+                                    super::admit_quiesced_rekey(
+                                        &tr, ns, serial, serial, old.claim, claim, observed,
+                                    )
+                                    .await?
+                                } else {
+                                    old.claim
+                                };
+                                super::DeviceFencePlan::Existing(Some(prior))
                             }
                             Some(old) if !old.ready && old.claim.round < claim.round => {
-                                confirmed_fence_predecessor(
+                                super::resume_interrupted_fence(
+                                    &tr,
+                                    ns,
+                                    serial,
+                                    serial,
                                     claim,
                                     old.claim,
                                     old.previous,
                                     observed,
-                                )?
+                                    scope,
+                                )
+                                .await?
                             }
                             Some(_) => return Err(CatalogError::OwnerFenced),
-                            None => None,
+                            None => {
+                                super::admit_initial_fence(&tr, ns, serial, serial, claim, observed)
+                                    .await?
+                            }
                         };
                         write(
                             &tr,
                             &changer_key(ns, serial),
                             &Changer {
                                 claim,
-                                previous,
+                                previous: plan.prior(),
                                 ready: false,
                             },
                         )?;
-                        Ok(previous)
+                        super::track_ordinary_fence(&tr, ns, serial, serial, claim, &plan);
+                        Ok(plan)
                     }
                     .await,
                 )
@@ -1163,6 +1278,10 @@ impl ManagedCatalog {
                 requests::retry_result(
                     async {
                         let ns = inflight_namespace(&tr, serial, route).await?;
+                        crate::managed_catalog::library_registry::require_onboard_changer_round_at(
+                            &tr, serial, claim,
+                        )
+                        .await?;
                         if !control::reclaim::drive_pair::has_layout_at(&tr, ns, serial).await? {
                             control::management::moves::require_changer_recovery_at(
                                 &tr, ns, serial,
@@ -1173,6 +1292,10 @@ impl ManagedCatalog {
                             .await?
                             .filter(|c| c.claim == claim)
                             .ok_or(CatalogError::OwnerFenced)?;
+                        super::finish_device_fence(&tr, ns, serial, serial, claim).await?;
+                        if saved.previous.is_some_and(|prior| prior.node == claim.node) {
+                            tr.clear(&super::quiesced_device_key(ns, serial, serial));
+                        }
                         write(
                             &tr,
                             &changer_key(ns, serial),
@@ -1233,7 +1356,8 @@ impl ManagedCatalog {
                                 write_densities: densities.1,
                                 ..record
                             },
-                        )
+                        )?;
+                        Ok(())
                     }
                     .await,
                 )

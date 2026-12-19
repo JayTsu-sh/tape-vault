@@ -38,6 +38,19 @@ fn age(time: &Value) -> Value {
         .map(|t| json!((chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds()))
         .unwrap_or(Value::Null)
 }
+
+pub(super) async fn read_library_route(
+    ctx: &Context,
+    serial: &str,
+) -> crate::managed_catalog::Result<Option<ActiveLibraryRoute>> {
+    if ctx.owner.is_some()
+        && let Some((_, route)) = ctx.catalog.get_active_managed_library(serial).await?
+    {
+        return Ok(Some(route));
+    }
+    Ok(ctx.route(serial))
+}
+
 pub(super) async fn library_view(
     ctx: &Context,
     serial: &str,
@@ -78,10 +91,7 @@ pub(super) async fn library_view(
         .unwrap_or(Value::Null);
     let mut nodes = Vec::new();
     let mut active = Value::Null;
-    if let Some(owner) = &ctx.owner
-        && let Some(changer) = owner.changers.get(serial)
-    {
-        let status = changer.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(owner) = &ctx.owner {
         let peers = owner.peers.iter().collect::<BTreeMap<_, _>>();
         for (id, address) in peers {
             let reported = status.candidates.get(id);
@@ -90,7 +100,8 @@ pub(super) async fn library_view(
         if !status.shutting_down
             && !status.catalog_pending
             && status.executor_ready
-            && status.catalog_frozen_index == Some(route.frozen_index)
+            && (view["drive_level_ha"] == true
+                || status.catalog_frozen_index == Some(route.frozen_index))
             && let Some(e) = status.executor.as_ref().filter(|e| {
                 e.fenced
                     && e.node > 0
@@ -103,7 +114,13 @@ pub(super) async fn library_view(
     }
     view["nodes"] = json!(nodes);
     view["active_node"] = active;
-    view["execution_readiness"] = json!("unknown");
+    let local_attached = ctx.owner.as_ref().map(|_| ctx.contains_route(serial));
+    view["local_attached"] = json!(local_attached);
+    view["execution_readiness"] = if local_attached == Some(false) {
+        json!("unattached")
+    } else {
+        json!("unknown")
+    };
     if !details && !view["inventory"].is_null() {
         view["inventory"] = json!({"owner":view["inventory"]["owner"],"round":view["inventory"]["round"],"observed_at":view["inventory"]["observed_at"]});
     }
@@ -121,12 +138,22 @@ pub(super) async fn libraries(State(ctx): State<Arc<Context>>, request: Request)
         Ok(v) => v,
         Err(e) => return invalid(e),
     };
-    if filter.is_some_and(|v| !ctx.routes.contains_key(v)) {
+    let routes = match filter {
+        Some(serial) => match read_library_route(&ctx, serial).await {
+            Ok(Some(route)) => BTreeMap::from([(serial.to_owned(), route)]),
+            Ok(None) => BTreeMap::new(),
+            Err(error) => return pools::failure(error),
+        },
+        None => match ctx.catalog_routes().await {
+            Ok(routes) => routes,
+            Err(error) => return pools::failure(error),
+        },
+    };
+    if filter.is_some_and(|v| !routes.contains_key(v)) {
         return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
     }
     let mut items = Vec::new();
-    for (serial, route) in ctx
-        .routes
+    for (serial, route) in routes
         .iter()
         .filter(|(s, _)| filter.is_none_or(|f| f == s.as_str()))
     {
@@ -142,10 +169,20 @@ pub(super) async fn library(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let (_permit, route) = match scoped(&ctx, &serial, &request, &[]) {
-        Ok(v) => v,
+    let _permit = match pools::budget(&ctx) {
+        Ok(permit) => permit,
         Err(e) => return *e,
     };
+    let route = match read_library_route(&ctx, &serial).await {
+        Ok(Some(route)) => route,
+        Ok(None) => return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"})),
+        Err(error) => return pools::failure(error),
+    };
+    if let Err(e) =
+        pools::namespace(request.headers(), route).and_then(|()| known_query(&request, &[]))
+    {
+        return *e;
+    }
     match library_view(&ctx, &serial, route, true).await {
         Ok(v) => reply(
             StatusCode::OK,
@@ -225,12 +262,10 @@ async fn resources(
 pub(super) async fn drives(
     State(ctx): State<Arc<Context>>,
     Path(serial): Path<String>,
-    loaded: Option<axum::Extension<Arc<Vec<crate::daemon::drive::DriveHandle>>>>,
     request: Request,
 ) -> Response {
-    if let Some(axum::Extension(loaded)) = loaded
-        && loaded.iter().any(|drive| drive.library == serial)
-    {
+    let loaded = ctx.drives_for_library(&serial);
+    if !loaded.is_empty() {
         return loaded_drives(&ctx, &serial, None, request, &loaded).await;
     }
     resources(ctx, serial, request, true, None).await
@@ -238,12 +273,10 @@ pub(super) async fn drives(
 pub(super) async fn drive(
     State(ctx): State<Arc<Context>>,
     Path((serial, target)): Path<(String, String)>,
-    loaded: Option<axum::Extension<Arc<Vec<crate::daemon::drive::DriveHandle>>>>,
     request: Request,
 ) -> Response {
-    if let Some(axum::Extension(loaded)) = loaded
-        && loaded.iter().any(|drive| drive.library == serial)
-    {
+    let loaded = ctx.drives_for_library(&serial);
+    if !loaded.is_empty() {
         return loaded_drives(&ctx, &serial, Some(&target), request, &loaded).await;
     }
     resources(ctx, serial, request, true, Some(target)).await
@@ -461,12 +494,13 @@ pub(super) async fn tapes(
         .await
     {
         Ok(mut v) => {
-            let status = match inventory::snapshot(&ctx, &serial).await {
+            let status = match inventory::snapshot(&ctx, &serial, route).await {
                 Ok(value) => value,
                 Err(error) => return pools::failure(error),
             };
             for row in v["items"].as_array_mut().expect("catalog tape page") {
-                if let Err(error) = inventory::enrich_tape(&ctx, &serial, &status, row).await {
+                if let Err(error) = inventory::enrich_tape(&ctx, &serial, route, &status, row).await
+                {
                     return pools::failure(error);
                 }
             }
@@ -503,11 +537,13 @@ pub(super) async fn tape(
         Ok(Some(mut value))
             if pool.is_none_or(|p| value["assignment"]["pool"] == p.to_string()) =>
         {
-            let status = match inventory::snapshot(&ctx, &serial).await {
+            let status = match inventory::snapshot(&ctx, &serial, route).await {
                 Ok(value) => value,
                 Err(error) => return pools::failure(error),
             };
-            if let Err(error) = inventory::enrich_tape(&ctx, &serial, &status, &mut value).await {
+            if let Err(error) =
+                inventory::enrich_tape(&ctx, &serial, route, &status, &mut value).await
+            {
                 return pools::failure(error);
             }
             reply(

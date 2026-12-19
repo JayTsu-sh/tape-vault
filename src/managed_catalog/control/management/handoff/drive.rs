@@ -126,7 +126,16 @@ async fn activation_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result<Activ
             .get(&routing::certificate_key(serial), false)
             .await?
             .ok_or(CatalogError::Corrupt("原生逐驱激活证明缺失"))?;
-        native_init::native_device_certificate(&certificate, ns, serial, &active.devices)?;
+        if certificate.first() == Some(&b'O') {
+            library_registry::onboard_device_certificate(
+                &certificate,
+                ns,
+                serial,
+                &active.devices,
+            )?;
+        } else {
+            native_init::native_device_certificate(&certificate, ns, serial, &active.devices)?;
+        }
     }
     Ok(active)
 }
@@ -216,6 +225,9 @@ impl ManagedCatalog {
                             } else {
                                 Err(CatalogError::Invalid("操作 ID 已用于加载"))
                             };
+                        }
+                        if library_registry::pending_onboard_at(&tr, serial).await?.is_some_and(|record| record.changer_target_port.is_some()) {
+                            return Err(CatalogError::OnboardPaused);
                         }
                         require_admitting(&tr, ns, serial).await?;
                         let gate = if let Some(task) = shared_ie::shared_export_gate_at(&tr, ns, serial).await? {

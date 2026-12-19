@@ -312,7 +312,7 @@ mod tests {
         }
         snapshot.rows[slot].disabled = false;
         assert!(snapshot.reconcile(&plan).unwrap());
-        snapshot.rows[slot].drive_id = Some("OTHERDRV01".into());
+        snapshot.rows[slot].drive_identifier.as_mut().unwrap().raw = b"OTHERDRV01".to_vec();
         assert!(snapshot.reconcile(&plan).is_err());
     }
 

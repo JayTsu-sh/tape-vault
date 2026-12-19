@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::error::{Result, TapeError};
 use crate::ltfs::volume::{VolumeSession, read_label_only};
 use crate::managed_catalog::{
-    DeviceClaim, DriveMoveRecovery, DriveReadOwner, RecallMount, RecallPhase,
+    DeviceClaim, DriveMoveRecovery, DriveReadOwner, ONBOARD_CHECK_WINDOW, RecallMount, RecallPhase,
 };
 use crate::scsi::reservation::{self, FenceOutcome};
 use crate::scsi::transport::{ScsiTransport, retry_unit_attention};
@@ -104,8 +104,23 @@ pub fn spawn_drive_actor_with_shared_ie(
     options: DriveActorOptions,
     open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
 ) -> Result<(LibraryRuntime, DriveHandle)> {
+    let (runtime, reader, _) =
+        spawn_drive_actor_with_handle(control, drive, node, files, events, options, open)?;
+    Ok((runtime, reader))
+}
+
+/// 同 [`spawn_drive_actor`]，额外返回执行器线程句柄，供失败回滚时先停机并 `join` 再释放设备锁。
+pub fn spawn_drive_actor_with_handle(
+    control: DeviceCatalog,
+    drive: String,
+    node: u8,
+    files: Arc<FileService>,
+    events: mpsc::Sender<NodeInput>,
+    options: DriveActorOptions,
+    open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
+) -> Result<(LibraryRuntime, DriveHandle, std::thread::JoinHandle<()>)> {
     let scope = scope(&control.serial, &drive)?;
-    let scoped = scoped_sender(scope.clone(), events);
+    let scoped = scoped_sender(scope.clone(), events)?;
     let (exec, requests) = mpsc::channel();
     let context = Arc::new(RuntimeContext {
         status: Arc::new(Mutex::new(RaftNodeStatus::default())),
@@ -128,7 +143,8 @@ pub fn spawn_drive_actor_with_shared_ie(
         exec,
         status: context.status.clone(),
     };
-    std::thread::Builder::new()
+    let (ready, initialized) = mpsc::channel();
+    let handle = std::thread::Builder::new()
         .name(format!("ltfsd-drive-{drive}"))
         .spawn(move || {
             Worker {
@@ -140,9 +156,9 @@ pub fn spawn_drive_actor_with_shared_ie(
                 writable: options.writable,
                 shared_ie: options.shared_ie,
             }
-            .run(Arc::new(open), requests)
+            .run(Arc::new(open), requests, ready)
         })?;
-    Ok((runtime, reader))
+    super::multilib::wait_actor_ready(initialized, handle).map(|handle| (runtime, reader, handle))
 }
 
 struct Worker {
@@ -208,9 +224,17 @@ struct ActiveDrive {
     reclaim_due: Instant,
     reclaim_loan: Option<Arc<AtomicBool>>,
     tape_poll: monitor::TapePoll,
+    onboarding_confirmed: bool,
+    onboard_proof: Option<uuid::Uuid>,
 }
 
 pub(super) fn catalog(error: crate::managed_catalog::CatalogError) -> TapeError {
+    if matches!(
+        error.domain(),
+        crate::managed_catalog::CatalogError::OnboardPaused
+    ) {
+        return TapeError::OnboardPaused;
+    }
     TapeError::Catalog(error.to_string())
 }
 
@@ -218,9 +242,129 @@ pub(super) fn unavailable(reason: impl Into<String>) -> TapeError {
     TapeError::NotReady(reason.into())
 }
 
+pub(super) async fn stop_with_quiescence(
+    control: &DeviceCatalog,
+    serial: &str,
+    claim: DeviceClaim,
+    device: &GuardedTransport,
+    permit: &Permission,
+    clean_stop: bool,
+) {
+    let key = claim.reservation();
+    let stopped = clean_stop
+        && !permit.device_busy(claim.round)
+        && device.commands_confirmed()
+        && permit.allows(claim.round, Phase::Serving)
+        && reservation::read_handoff_status(device).is_ok_and(|status| {
+            status.keys == [key.0]
+                && status.holder == Some((key.0, reservation::PR_TYPE_EXCLUSIVE_ACCESS))
+        })
+        && device.commands_confirmed()
+        && permit.allows(claim.round, Phase::Serving);
+    permit.close(claim.round);
+    if stopped
+        && let Ok(Err(error)) = tokio::time::timeout(
+            Duration::from_millis(500),
+            control
+                .catalog
+                .record_quiesced_device(&control.serial, control.route, serial, claim),
+        )
+        .await
+    {
+        log::debug!("设备 {serial} 停机证明未写入：{error}");
+    }
+}
+
+fn is_superseded_round_error(error: &TapeError) -> bool {
+    match error {
+        TapeError::OwnershipLost { .. } => true,
+        TapeError::Catalog(msg) => {
+            msg.contains("已由新的执行轮次接管") || msg.contains("OwnerFenced")
+        }
+        _ => false,
+    }
+}
+
+fn verify_onboard_holder(
+    device: &dyn ScsiTransport,
+    claim: DeviceClaim,
+    permit: &Permission,
+) -> Result<bool> {
+    let has_window = || {
+        permit
+            .deadline(claim.round, Phase::Serving)
+            .is_some_and(|deadline| {
+                deadline.saturating_duration_since(Instant::now()) >= ONBOARD_CHECK_WINDOW
+            })
+    };
+    if !permit.allows(claim.round, Phase::Serving) {
+        return Ok(false);
+    }
+    reservation::verify_initial_online_holder(device, claim.reservation())?;
+    // PR verification may span a renewal of this same continuously valid round.
+    Ok(has_window())
+}
+
 impl Worker {
     fn event(&self, event: ExecEvent) {
         let _ = self.events.send(NodeInput::Exec(event));
+    }
+
+    async fn check_onboard_device(
+        &self,
+        active: &mut ActiveDrive,
+        permit: &Permission,
+    ) -> Result<()> {
+        if active.onboarding_confirmed {
+            return Ok(());
+        }
+        let serial = &self.control.serial;
+        let catalog = &self.control.catalog;
+        let Ok(Ok((pending, check))) = tokio::time::timeout(
+            Duration::from_millis(250),
+            catalog.current_onboard_check(serial),
+        )
+        .await
+        else {
+            return Ok(());
+        };
+        active.onboarding_confirmed = !pending;
+        let Some(check) = check else {
+            return Ok(());
+        };
+        match verify_onboard_holder(&active.device, active.claim, permit) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(error) => {
+                self.clear_onboard_proof(active).await;
+                active.onboard_proof = None;
+                return Err(error);
+            }
+        }
+        if active.onboard_proof != Some(check.id)
+            && let Ok(Ok(true)) = tokio::time::timeout(
+                Duration::from_millis(250),
+                catalog.publish_onboard_drive_proof(serial, &self.drive, active.claim, check),
+            )
+            .await
+        {
+            active.onboard_proof = Some(check.id);
+        }
+        Ok(())
+    }
+
+    async fn clear_onboard_proof(&self, drive: &ActiveDrive) {
+        if !drive.onboarding_confirmed {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                self.control.catalog.clear_onboard_proof(
+                    &self.control.serial,
+                    &self.drive,
+                    drive.claim,
+                ),
+            )
+            .await;
+        }
     }
 
     async fn read_drive<'a>(
@@ -266,30 +410,40 @@ impl Worker {
         if !permission.allows(round, Phase::Fencing) {
             return Err(unavailable("驱动器缺少本轮隔离许可"));
         }
+        super::device_handoff::require_onboarding_probe(&self.control, &self.drive).await?;
         let device = GuardedTransport::new(open()?, permission.clone(), round);
         let control = &self.control;
+        let scope =
+            super::device_handoff::reconcile_onboarding_pr(control, &self.drive, &device, claim)
+                .await?;
+        super::device_handoff::require_onboarding_progress(control, &self.drive).await?;
         let reload =
             super::device_handoff::fence_acquire(control, &self.drive, &device, claim).await?;
         if reload.is_none() {
             // A predecessor may have fenced the LUN and lost its FDB receipt.
             // Verify the exact holder before accepting a successor intent.
             let observed = reservation::read_handoff_status(&device)?;
-            let prior = control
+            let plan = control
                 .catalog
-                .begin_drive_read_fence(
+                .begin_drive_read_fence_on_target(
                     &control.serial,
                     control.route,
                     &self.drive,
                     claim,
                     &observed,
+                    scope.filter(|scope| scope.is_bound_to(&device)),
                 )
                 .await
                 .map_err(catalog)?;
-            match reservation::fence_expected(
+            let outcome = super::device_handoff::fence_after_intent(
+                control,
+                &self.drive,
                 &device,
-                claim.reservation(),
-                prior.map(|p| p.reservation()),
-            )? {
+                claim,
+                plan,
+                &observed,
+            )?;
+            match outcome {
                 FenceOutcome::Fenced { .. } => {}
                 FenceOutcome::Unconfirmed { reason, .. } => return Err(unavailable(reason)),
                 _ => return Err(unavailable("驱动器持久预留未确认")),
@@ -329,6 +483,8 @@ impl Worker {
             validation_proof: None,
             unassign_command: None,
             tape_poll: monitor::TapePoll::new(),
+            onboarding_confirmed: false,
+            onboard_proof: None,
         }
     }
 
@@ -367,6 +523,7 @@ impl Worker {
         if !permission.allows(active.claim.round, Phase::Execution) {
             return Err(unavailable("驱动器缺少本轮恢复许可"));
         }
+        super::device_handoff::require_onboarding_progress(&self.control, &self.drive).await?;
         if let Some(operation) = active.reload {
             let claim = active.claim;
             let checked = super::executor::operation_guard::Guard::new(&active.device, || {
@@ -423,9 +580,12 @@ impl Worker {
                 None => DriveRecovery::LoadedWithoutOwner,
             });
         }
+        // PR IN is read-only. Keep the initial isolation evidence until it
+        // succeeds so a failed read can be retried in a new fencing round.
+        reservation::verify_holder(&active.device, active.claim.reservation())?;
         let fence = control
             .catalog
-            .require_drive_read_fence(&control.serial, control.route, &self.drive, active.claim)
+            .begin_drive_read_recovery(&control.serial, control.route, &self.drive, active.claim)
             .await
             .map_err(catalog)?;
         let checked = super::executor::operation_guard::Guard::new(&active.device, || {
@@ -1007,34 +1167,50 @@ impl Worker {
         Ok(())
     }
 
-    fn run(self, open: Arc<OpenDrive>, requests: mpsc::Receiver<ExecRequest>) {
-        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+    fn run(
+        self,
+        open: Arc<OpenDrive>,
+        requests: mpsc::Receiver<ExecRequest>,
+        ready: mpsc::Sender<std::io::Result<()>>,
+    ) {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-        else {
-            return;
-        };
-        let stop_probe = Arc::new(AtomicBool::new(false));
-        let probe = std::thread::spawn({
-            let stop = stop_probe.clone();
-            let open = open.clone();
-            let events = self.events.clone();
-            move || {
-                while !stop.load(Ordering::Acquire) {
-                    let eligible = open().is_ok();
-                    if events
-                        .send(NodeInput::Exec(ExecEvent::Capability {
-                            drives: usize::from(eligible),
-                            eligible,
-                        }))
-                        .is_err()
-                    {
-                        break;
-                    }
-                    std::thread::park_timeout(Duration::from_millis(100));
-                }
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
             }
-        });
+        };
+        let probe =
+            super::multilib::DeviceProbe::spawn(format!("ltfsd-drive-probe-{}", self.drive), {
+                let open = open.clone();
+                let events = self.events.clone();
+                move |stop| {
+                    while !stop.load(Ordering::Acquire) {
+                        let eligible = open().is_ok();
+                        if events
+                            .send(NodeInput::Exec(ExecEvent::Capability {
+                                drives: usize::from(eligible),
+                                eligible,
+                            }))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        std::thread::park_timeout(Duration::from_millis(100));
+                    }
+                }
+            });
+        let probe = match probe {
+            Ok(probe) => probe,
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        };
+        let _ = ready.send(Ok(()));
         let mut permission: Option<Arc<Permission>> = None;
         let mut active: Option<ActiveDrive> = None;
         let mut shutdown = None;
@@ -1075,6 +1251,7 @@ impl Worker {
                     Ok(Ok(true)) => {
                         if let Some((a, permit)) = active.take().zip(permission.as_deref()) {
                             permit.close(a.claim.round);
+                            runtime.block_on(self.clear_onboard_proof(&a));
                             self.event(ExecEvent::Lost {
                                 round: a.claim.round,
                                 reason: "驱动器已确认交还".into(),
@@ -1096,11 +1273,34 @@ impl Worker {
                     if let (Some(drive), Some(permit)) = (active.as_mut(), permission.as_deref())
                         && !drive.reclaim_borrowed()
                         && permit.allows(drive.claim.round, Phase::Serving)
+                        && let Err(error) =
+                            runtime.block_on(self.check_onboard_device(drive, permit))
+                        && reservation::ownership_lost(&error)
+                    {
+                        let round = drive.claim.round;
+                        permit.close(round);
+                        runtime.block_on(self.clear_onboard_proof(drive));
+                        active = None;
+                        self.event(ExecEvent::Lost {
+                            round,
+                            reason: error.to_string(),
+                        });
+                    }
+                    if active
+                        .as_ref()
+                        .is_some_and(|drive| !drive.onboarding_confirmed)
+                    {
+                        continue;
+                    }
+                    if let (Some(drive), Some(permit)) = (active.as_mut(), permission.as_deref())
+                        && !drive.reclaim_borrowed()
+                        && permit.allows(drive.claim.round, Phase::Serving)
                         && let Err(error) = runtime.block_on(self.recall(drive, permit))
                     {
                         if reservation::ownership_lost(&error) {
                             let round = drive.claim.round;
                             permit.close(round);
+                            runtime.block_on(self.clear_onboard_proof(drive));
                             active = None;
                             self.event(ExecEvent::Lost {
                                 round,
@@ -1134,8 +1334,9 @@ impl Worker {
                             match runtime.block_on(self.resume_deferred(drive, permit, queued)) {
                                 Ok(()) => {}
                                 Err(ReadError::Lost(reason)) => {
-                                    active = None;
                                     permit.close(round);
+                                    runtime.block_on(self.clear_onboard_proof(drive));
+                                    active = None;
                                     self.event(ExecEvent::Lost { round, reason });
                                 }
                                 Err(error) => {
@@ -1154,8 +1355,9 @@ impl Worker {
                                 &mut node_cursor,
                             )) {
                                 Err(ReadError::Lost(reason)) => {
-                                    active = None;
                                     permit.close(round);
+                                    runtime.block_on(self.clear_onboard_proof(drive));
+                                    active = None;
                                     self.event(ExecEvent::Lost { round, reason });
                                 }
                                 Err(error) => {
@@ -1184,7 +1386,9 @@ impl Worker {
                     if active.as_ref().is_some_and(|a| a.claim.round >= round) {
                         continue;
                     }
-                    active = None;
+                    if let Some(old) = active.take() {
+                        runtime.block_on(self.clear_onboard_proof(&old));
+                    }
                     node_cursor = None;
                     let result = permission
                         .as_ref()
@@ -1198,6 +1402,33 @@ impl Worker {
                             self.event(ExecEvent::Fenced { round });
                         }
                         Err(error) => {
+                            log::warn!(
+                                "带库 {} 驱动器 {} 第 {} 轮隔离失败：{error}",
+                                self.control.serial,
+                                self.drive,
+                                round
+                            );
+                            if !is_superseded_round_error(&error)
+                                && !matches!(error, crate::error::TapeError::OnboardPaused)
+                                && let Err(fdb_err) = runtime.block_on(
+                                    self.control.catalog.mark_device_onboard_blocked(
+                                        &self.control.serial,
+                                        self.control.route,
+                                        &self.drive,
+                                        DeviceClaim {
+                                            node: self.node,
+                                            round,
+                                        },
+                                        &format!("drive_fence_failed({}): {error}", self.drive),
+                                    ),
+                                )
+                            {
+                                log::warn!(
+                                    "带库 {} 驱动器 {} 在阶段 drive_fence 写入 blocked 状态失败（原错误：{error}；FDB 错误：{fdb_err}）",
+                                    self.control.serial,
+                                    self.drive
+                                );
+                            }
                             if let Some(permit) = permission.as_ref() {
                                 permit.close(round);
                             }
@@ -1228,7 +1459,36 @@ impl Worker {
                             });
                         }
                         Err(error) => {
-                            active = None;
+                            log::warn!(
+                                "带库 {} 驱动器 {} 第 {} 轮恢复失败：{error}",
+                                self.control.serial,
+                                self.drive,
+                                round
+                            );
+                            if !is_superseded_round_error(&error)
+                                && !matches!(error, crate::error::TapeError::OnboardPaused)
+                                && let Err(fdb_err) = runtime.block_on(
+                                    self.control.catalog.mark_device_onboard_blocked(
+                                        &self.control.serial,
+                                        self.control.route,
+                                        &self.drive,
+                                        DeviceClaim {
+                                            node: self.node,
+                                            round,
+                                        },
+                                        &format!("drive_recover_failed({}): {error}", self.drive),
+                                    ),
+                                )
+                            {
+                                log::warn!(
+                                    "带库 {} 驱动器 {} 在阶段 drive_recover 写入 blocked 状态失败（原错误：{error}；FDB 错误：{fdb_err}）",
+                                    self.control.serial,
+                                    self.drive
+                                );
+                            }
+                            if let Some(old) = active.take() {
+                                runtime.block_on(self.clear_onboard_proof(&old));
+                            }
                             permit.close(round);
                             self.event(ExecEvent::Lost {
                                 round,
@@ -1259,7 +1519,9 @@ impl Worker {
                     if let Err(ReadError::Lost(reason)) = &result
                         && let Some(permit) = &permission
                     {
-                        active = None;
+                        if let Some(old) = active.take() {
+                            runtime.block_on(self.clear_onboard_proof(&old));
+                        }
                         permit.close(round);
                         self.event(ExecEvent::Lost {
                             round,
@@ -1357,7 +1619,9 @@ impl Worker {
                     {
                         stopped_writer = binding;
                         permit.close(round);
-                        active = None;
+                        if let Some(old) = active.take() {
+                            runtime.block_on(self.clear_onboard_proof(&old));
+                        }
                         self.event(ExecEvent::Lost { round, reason });
                     }
                 }
@@ -1427,6 +1691,7 @@ impl Worker {
                         if let Some(permit) = permission.as_ref() {
                             permit.close(round);
                         }
+                        runtime.block_on(self.clear_onboard_proof(&drive));
                         self.event(ExecEvent::Lost {
                             round,
                             reason: reason.clone(),
@@ -1500,7 +1765,9 @@ impl Worker {
                             .ok_or_else(|| ReadError::Failed("FDB 文件在读带前消失".into()))
                     })();
                     if let Err(ReadError::Lost(reason)) = &result {
-                        active = None;
+                        if let Some(old) = active.take() {
+                            runtime.block_on(self.clear_onboard_proof(&old));
+                        }
                         if let Some(permit) = permission.as_ref() {
                             permit.close(round);
                         }
@@ -1519,12 +1786,23 @@ impl Worker {
                     {
                         if let Some((epoch, volume)) = drive
                             .writer
-                            .zip(drive.owner.map(|o| o.volume))
+                            .zip(drive.owner.as_ref().map(|o| o.volume))
                             .or(drive.yielded)
                         {
                             stopped_writer = Some((drive.claim.round, epoch, volume));
                         }
-                        permit.close(drive.claim.round);
+                        runtime.block_on(stop_with_quiescence(
+                            &self.control,
+                            &self.drive,
+                            drive.claim,
+                            &drive.device,
+                            permit,
+                            round.is_none()
+                                && (!drive.reclaim_borrowed()
+                                    && drive.writer.is_none()
+                                    && drive.yielded.is_none()),
+                        ));
+                        runtime.block_on(self.clear_onboard_proof(&drive));
                     }
                 }
                 ExecRequest::Shutdown { done } => {
@@ -1535,11 +1813,20 @@ impl Worker {
             }
         }
         if let (Some(permit), Some(drive)) = (&permission, active.take()) {
-            permit.close(drive.claim.round);
+            runtime.block_on(stop_with_quiescence(
+                &self.control,
+                &self.drive,
+                drive.claim,
+                &drive.device,
+                permit,
+                shutdown.is_some()
+                    && (!drive.reclaim_borrowed()
+                        && drive.writer.is_none()
+                        && drive.yielded.is_none()),
+            ));
+            runtime.block_on(self.clear_onboard_proof(&drive));
         }
-        stop_probe.store(true, Ordering::Release);
-        probe.thread().unpark();
-        let _ = probe.join();
+        drop(probe);
         if let Some(done) = shutdown {
             let _ = done.send(());
         }
@@ -1615,5 +1902,135 @@ fn observed_media_unthreaded(tape: &TapeDrive<'_>) -> Result<bool> {
         }) => Ok(true),
         Err(TapeError::ScsiCommand { sense_key: 2, .. }) | Ok(()) => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod onboard_proof_tests {
+    use super::*;
+    use crate::scsi::{
+        cdb::opcode,
+        device::ScsiResult,
+        onboarding_test_fixture::{SimLibrary, SimTransport},
+    };
+
+    #[test]
+    fn drive_onboard_proof_requires_a_complete_exclusive_pr_snapshot() {
+        use crate::scsi::reservation::onboard_pr_fixture::{PrRead, ReadFault};
+
+        let claim = DeviceClaim { node: 1, round: 10 };
+        let simulated = SimLibrary::new(1, 1, 1).drive_as(0, 1);
+        reservation::reserve_for_reload(&simulated, claim.reservation()).unwrap();
+        let permit = Arc::new(Permission::default());
+        assert!(permit.renew(
+            claim.round,
+            Phase::Serving,
+            Instant::now() + Duration::from_secs(5)
+        ));
+        let pending = Arc::new(Mutex::new(None));
+        let device = GuardedTransport::new(
+            Box::new(PrRead(simulated, pending.clone())),
+            permit.clone(),
+            claim.round,
+        );
+        for fault in [
+            ReadFault::TruncatedKeys,
+            ReadFault::ChangedGeneration,
+            ReadFault::ExtraRegistration,
+            ReadFault::NonLuScope,
+        ] {
+            *pending.lock().unwrap() = Some(fault);
+            assert!(
+                verify_onboard_holder(&device, claim, &permit).is_err(),
+                "{fault:?}"
+            );
+        }
+        assert!(verify_onboard_holder(&device, claim, &permit).unwrap());
+    }
+
+    #[derive(Clone, Copy)]
+    enum DuringRead {
+        Renew,
+        NoRenewal,
+        Close,
+        Replace,
+    }
+
+    struct DelayedStatus {
+        simulated: SimTransport,
+        permit: Arc<Permission>,
+        round: u64,
+        action: DuringRead,
+    }
+
+    impl ScsiTransport for DelayedStatus {
+        fn identity(&self) -> &str {
+            self.simulated.identity()
+        }
+
+        fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+            unreachable!("纳管就绪核验只读")
+        }
+
+        fn execute_read(&self, cdb: &[u8], output: &mut [u8], timeout: u32) -> Result<ScsiResult> {
+            assert_eq!(cdb[0], opcode::PERSISTENT_RESERVE_IN);
+            if cdb[1] & 0x1f == 0 {
+                std::thread::sleep(Duration::from_millis(120));
+                let renewal = Instant::now() + Duration::from_secs(1);
+                match self.action {
+                    DuringRead::Renew => {
+                        assert!(self.permit.renew(self.round, Phase::Serving, renewal))
+                    }
+                    DuringRead::NoRenewal => {}
+                    DuringRead::Close => self.permit.close(self.round),
+                    DuringRead::Replace => {
+                        assert!(self.permit.renew(self.round + 1, Phase::Serving, renewal))
+                    }
+                }
+            }
+            self.simulated.execute_read(cdb, output, timeout)
+        }
+
+        fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+            unreachable!("纳管就绪核验只读")
+        }
+    }
+
+    #[test]
+    fn onboard_drive_proof_uses_renewed_deadline_only_for_the_same_serving_round() {
+        let claim = DeviceClaim { node: 1, round: 10 };
+        for action in [
+            DuringRead::Renew,
+            DuringRead::NoRenewal,
+            DuringRead::Close,
+            DuringRead::Replace,
+        ] {
+            let drive = SimLibrary::new(1, 1, 1).drive_as(0, 1);
+            reservation::reserve_for_reload(&drive, claim.reservation()).unwrap();
+            let permit = Arc::new(Permission::default());
+            let original_deadline = Instant::now() + Duration::from_millis(700);
+            assert!(permit.renew(claim.round, Phase::Serving, original_deadline));
+            let guard = GuardedTransport::new(
+                Box::new(DelayedStatus {
+                    simulated: drive,
+                    permit: permit.clone(),
+                    round: claim.round,
+                    action,
+                }),
+                permit.clone(),
+                claim.round,
+            );
+            let proof = verify_onboard_holder(&guard, claim, &permit);
+            assert!(
+                original_deadline.saturating_duration_since(Instant::now()) < ONBOARD_CHECK_WINDOW
+            );
+            match action {
+                DuringRead::Renew => assert!(proof.unwrap()),
+                DuringRead::NoRenewal => assert!(!proof.unwrap()),
+                DuringRead::Close | DuringRead::Replace => {
+                    assert!(matches!(proof, Err(TapeError::OwnershipLost { .. })));
+                }
+            }
+        }
     }
 }

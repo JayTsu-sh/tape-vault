@@ -22,7 +22,9 @@ pub(super) async fn read(
 ) -> Response {
     const DESTINATION: &str = "x-tapers-native-drive-read";
     const FORWARDED: &str = "x-tapers-forwarded";
-    let route = ctx.routes[serial];
+    let Some(route) = ctx.route(serial) else {
+        return reply(StatusCode::NOT_FOUND, json!({"error":"library_not_found"}));
+    };
     let pool_id = Uuid::parse_str(&pool).expect("validated pool");
     let Some(runtime) = &ctx.owner else {
         return unavailable("未启用 owner 内容读取");

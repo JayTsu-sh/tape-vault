@@ -48,7 +48,11 @@ pub(super) async fn create(State(ctx): State<Arc<Context>>, request: Request) ->
         Ok(input) => input,
         Err(response) => return *response,
     };
-    match ctx.catalog.admit_replicated_pool(&input, &ctx.routes).await {
+    match ctx
+        .catalog
+        .admit_replicated_pool(&input, &ctx.routes_snapshot())
+        .await
+    {
         Ok(value) => reply(
             if matches!(
                 value["status"].as_str(),
@@ -69,10 +73,17 @@ pub(super) async fn status(State(ctx): State<Arc<Context>>, Path(id): Path<Strin
         Ok(permit) => permit,
         Err(response) => return *response,
     };
-    match operation(&id) {
-        Ok(id) => value_response(ctx.catalog.replicated_pool_status(id, &ctx.routes).await),
-        Err(error) => invalid(error),
-    }
+    let id = match operation(&id) {
+        Ok(id) => id,
+        Err(error) => return invalid(error),
+    };
+    let routes =
+        (ctx.owner.is_none() && !ctx.discover_replica_member_routes).then(|| ctx.routes_snapshot());
+    value_response(
+        ctx.catalog
+            .replicated_pool_status(id, routes.as_ref())
+            .await,
+    )
 }
 
 pub(super) async fn files(
@@ -105,9 +116,11 @@ pub(super) async fn files(
         Ok(None) => None,
         _ => return invalid("导入文件游标无效"),
     };
+    let routes =
+        (ctx.owner.is_none() && !ctx.discover_replica_member_routes).then(|| ctx.routes_snapshot());
     value_response(
         ctx.catalog
-            .replicated_pool_files(id, after.as_deref(), limit, &ctx.routes)
+            .replicated_pool_files(id, after.as_deref(), limit, routes.as_ref())
             .await,
     )
 }
@@ -135,7 +148,7 @@ pub(super) async fn resolve(
         };
     value_response(
         ctx.catalog
-            .resolve_replicated_pool_conflict(id, &input, &ctx.routes)
+            .resolve_replicated_pool_conflict(id, &input, &ctx.routes_snapshot())
             .await,
     )
 }

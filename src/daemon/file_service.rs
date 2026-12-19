@@ -99,10 +99,6 @@ impl FileService {
         Self::without_storage(audit, None)
     }
 
-    pub fn catalog_bootstrap(directory_path: PathBuf) -> Arc<Self> {
-        Self::without_storage(None, Some(directory_path))
-    }
-
     fn without_storage(
         audit_source: Option<super::control_only::BoundDirectoryAudit>,
         directory_path: Option<PathBuf>,

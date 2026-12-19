@@ -106,6 +106,10 @@ impl<'a> Tracked<'a> {
     }
 }
 impl ScsiTransport for Tracked<'_> {
+    fn wait_for_device_path(&self, deadline: Instant) -> Result<bool> {
+        self.device.wait_for_device_path(deadline)
+    }
+
     fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<crate::scsi::device::ScsiResult> {
         let result = self.device.execute_no_data(cdb, timeout);
         if cdb.first() == Some(&0x92)
