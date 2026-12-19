@@ -4849,6 +4849,7 @@ async fn fc_onboard_switch_preserves_requested_port_and_reconciles_lost_register
                 Ok(Box::new(DisconnectAfterRegister {
                     inner: Box::new(fixture.changer_as(node as u32)),
                     disconnected: disconnected.clone(),
+                    lose_preempt_ack: None,
                 }))
             },
         );

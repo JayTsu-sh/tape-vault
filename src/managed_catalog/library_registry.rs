@@ -2305,6 +2305,132 @@ impl ManagedCatalog {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟机械手"]
+    async fn fc_rebind_can_return_to_the_original_nexus_before_alternate_dispatch() {
+        use crate::scsi::{onboarding_test_fixture::SimLibrary, reservation};
+
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let namespace = Uuid::new_v4();
+        let serial = format!("FC-BACK-{namespace}");
+        let drive = format!("D-{namespace}");
+        let original = "0x5000a00000000001";
+        let alternate = "0x5000a00000000002";
+        let LibraryOnboardOutcome::Admitted {
+            library,
+            route,
+            record,
+        } = catalog
+            .admit_library_onboard(LibraryOnboardInput {
+                changer_serial: serial.clone(),
+                namespace,
+                name: None,
+                changer_target_port: Some(original.into()),
+                requested_changer_target_port: Some(original.into()),
+                auto_resume: Some(false),
+                drive_serials: vec![drive.clone()],
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("首次纳管未受理")
+        };
+        catalog
+            .confirm_onboard_raft_registration(&library.to_library_config())
+            .await
+            .unwrap();
+        let device = SimLibrary::with_serials(serial.clone(), vec![drive.clone()], 2, 1);
+        device.enable_changer_pr();
+        device.set_changer_pr_nexus(2, 0x5000000000000001, 2);
+        let a = device.changer_as(1);
+        let b = device.changer_as(2);
+        let original_claim = DeviceClaim { node: 1, round: 10 };
+        let original_nexus = reservation::FcPrNexus::read(&a).unwrap();
+        let empty = reservation::read_handoff_status(&a).unwrap();
+        catalog
+            .begin_recall_changer_on_target(
+                &serial,
+                route,
+                original_claim,
+                &empty,
+                Some(original_nexus),
+            )
+            .await
+            .unwrap();
+        let issue = Uuid::new_v4();
+        catalog
+            .update_initial_registration(
+                &serial,
+                route,
+                &serial,
+                original_claim,
+                issue,
+                InitialRegistrationUpdate::IssueFrom(original_nexus),
+            )
+            .await
+            .unwrap();
+        reservation::fence(&a, original_claim.reservation()).unwrap();
+        catalog
+            .update_initial_registration(
+                &serial,
+                route,
+                &serial,
+                original_claim,
+                issue,
+                InitialRegistrationUpdate::Confirm,
+            )
+            .await
+            .unwrap();
+        catalog
+            .confirm_recall_changer(&serial, route, original_claim)
+            .await
+            .unwrap();
+        let proof = |transport: &dyn crate::scsi::transport::ScsiTransport| {
+            BTreeMap::from([
+                (
+                    serial.clone(),
+                    reservation::read_fc_registration_evidence(transport).unwrap(),
+                ),
+                (
+                    drive.clone(),
+                    reservation::PrRegistrationEvidence::empty_for_test(),
+                ),
+            ])
+        };
+        let token = catalog.start_onboard_fc_switch(&record).await.unwrap();
+        let rebound = catalog
+            .commit_onboard_fc_switch(&record, token, alternate, &proof(&b), None)
+            .await
+            .unwrap();
+        let authority = catalog
+            .get_active_managed_library(&serial)
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        catalog
+            .confirm_onboard_raft_registration_at(&authority.to_library_config(), 1, 20)
+            .await
+            .unwrap();
+        let token = catalog.start_onboard_fc_switch(&rebound).await.unwrap();
+        catalog
+            .commit_onboard_fc_switch(&rebound, token, original, &proof(&a), None)
+            .await
+            .unwrap();
+        catalog
+            .confirm_onboard_raft_registration_at(&library.to_library_config(), 2, 30)
+            .await
+            .unwrap();
+        let claim = DeviceClaim { node: 1, round: 31 };
+        let observed = reservation::read_handoff_status(&a).unwrap();
+        assert!(matches!(
+            catalog.begin_recall_changer_on_target(&serial, route, claim, &observed, Some(original_nexus)).await.unwrap(),
+            DeviceFencePlan::Initial { local: Some((key, _)), .. } if key == original_claim.reservation()
+        ));
+    }
+
+    #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；不访问设备"]
     async fn fc_rebind_revokes_old_round_and_waits_for_raft() {
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
