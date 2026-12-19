@@ -421,6 +421,26 @@ fn invalid() -> CatalogError {
     CatalogError::Corrupt("驱动器冷读检查点无效")
 }
 
+pub(super) async fn fence_changer_for_fc_switch_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    claim: DeviceClaim,
+) -> Result<()> {
+    let saved = changer_at(tr, ns, serial)
+        .await?
+        .filter(|record| record.ready && record.claim == claim)
+        .ok_or(CatalogError::OwnerFenced)?;
+    write(
+        tr,
+        &changer_key(ns, serial),
+        &Changer {
+            ready: false,
+            ..saved
+        },
+    )
+}
+
 pub(in crate::managed_catalog) async fn release_claim(
     tr: &Transaction,
     ns: Uuid,
@@ -1168,6 +1188,10 @@ impl ManagedCatalog {
                 requests::retry_result(
                     async {
                         let ns = inflight_namespace(&tr, serial, route).await?;
+                        crate::managed_catalog::library_registry::require_onboard_changer_round_at(
+                            &tr, serial, claim,
+                        )
+                        .await?;
                         crate::managed_catalog::library_registry::require_onboard_advance_at(
                             &tr, serial,
                         )
@@ -1254,6 +1278,10 @@ impl ManagedCatalog {
                 requests::retry_result(
                     async {
                         let ns = inflight_namespace(&tr, serial, route).await?;
+                        crate::managed_catalog::library_registry::require_onboard_changer_round_at(
+                            &tr, serial, claim,
+                        )
+                        .await?;
                         if !control::reclaim::drive_pair::has_layout_at(&tr, ns, serial).await? {
                             control::management::moves::require_changer_recovery_at(
                                 &tr, ns, serial,

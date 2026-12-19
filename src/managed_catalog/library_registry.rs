@@ -1,6 +1,7 @@
 //! Authoritative FDB registry for managed physical libraries and online
 //! current onboarding records.
 
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -195,6 +196,43 @@ fn onboard_record_key(changer_serial: &str) -> Vec<u8> {
     out
 }
 
+fn onboard_fc_switch_key(serial: &str) -> Vec<u8> {
+    let mut out = key(LIBRARY_ONBOARD_KIND);
+    out.extend_from_slice(b"FCP/");
+    append_component(&mut out, serial.as_bytes());
+    out
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+enum OnboardFcSwitch {
+    Preparing {
+        token: Uuid,
+        revision: u64,
+        previous_index: Option<u64>,
+    },
+    AwaitingRaft(u64),
+    Active {
+        revision: u64,
+        index: u64,
+    },
+}
+
+async fn onboard_fc_switch_at(tr: &Transaction, serial: &str) -> Result<Option<OnboardFcSwitch>> {
+    read_onboard_proof(tr, &onboard_fc_switch_key(serial)).await
+}
+
+pub(super) async fn require_onboard_changer_round_at(
+    tr: &Transaction,
+    serial: &str,
+    claim: DeviceClaim,
+) -> Result<()> {
+    match onboard_fc_switch_at(tr, serial).await? {
+        None => Ok(()),
+        Some(OnboardFcSwitch::Active { index, .. }) if claim.round > index => Ok(()),
+        _ => Err(CatalogError::OwnerFenced),
+    }
+}
+
 fn onboard_retry_key(serial: &str, device: Option<&str>) -> Vec<u8> {
     let mut out = key(LIBRARY_ONBOARD_KIND);
     out.extend_from_slice(b"T/");
@@ -261,7 +299,12 @@ async fn may_advance_onboard_device_at(
     record: &LibraryOnboardRecord,
     device: &str,
 ) -> Result<bool> {
-    if !may_advance_onboard_at(tr, record).await? {
+    if !may_advance_onboard_at(tr, record).await?
+        || matches!(
+            onboard_fc_switch_at(tr, &record.changer_serial).await?,
+            Some(OnboardFcSwitch::Preparing { .. } | OnboardFcSwitch::AwaitingRaft(_))
+        )
+    {
         return Ok(false);
     }
     let retry: Option<OnboardRetry> =
@@ -671,6 +714,7 @@ async fn try_complete_onboarding_at(
     if !may_advance_onboard_at(tr, &current).await? {
         return Ok(false);
     }
+    require_onboard_changer_round_at(tr, serial, check.changer).await?;
     if tr
         .get(&onboard_raft_registration_key(current.namespace), false)
         .await?
@@ -748,6 +792,7 @@ async fn try_complete_onboarding_at(
     }
     let updated =
         transition_onboard_record(current, LibraryOnboardPhase::Online, None, now_millis())?;
+    tr.clear(&drive_ownership::onboard_changer_pr_receipt_key(ns, serial));
     tr.set(
         &onboard_record_key(serial),
         &encode_onboard_record(&updated),
@@ -863,13 +908,271 @@ fn transition_onboard_record(
 }
 
 impl ManagedCatalog {
-    /// The immutable managed-library rows are the durable Raft registration
+    /// Freeze the original onboarding dispatch transactions before collecting
+    /// PR read-back. All already authorized PR OUTs retain their journal rows.
+    pub(crate) async fn start_onboard_fc_switch(
+        &self,
+        basis: &LibraryOnboardRecord,
+    ) -> Result<Uuid> {
+        let serial = &basis.changer_serial;
+        let token = Uuid::new_v4();
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let current = pending_onboard_at(&tr, serial)
+                            .await?
+                            .ok_or(CatalogError::Incomplete)?;
+                        if current.namespace != basis.namespace
+                            || current.changer_target_port != basis.changer_target_port
+                            || current.changer_target_port.is_none()
+                            || !may_advance_onboard_at(&tr, &current).await?
+                        {
+                            return Err(CatalogError::OnboardPaused);
+                        }
+                        if control::management::handoff::read_at(
+                            &tr,
+                            current.namespace,
+                            serial,
+                            None,
+                        )
+                        .await?
+                        .is_some()
+                        {
+                            return Err(CatalogError::PoolBusy);
+                        }
+                        let key = onboard_fc_switch_key(serial);
+                        let (revision, previous_index) =
+                            match onboard_fc_switch_at(&tr, serial).await? {
+                                Some(OnboardFcSwitch::Preparing { token, .. }) => return Ok(token),
+                                Some(OnboardFcSwitch::AwaitingRaft(_)) => {
+                                    return Err(CatalogError::OnboardPaused);
+                                }
+                                Some(OnboardFcSwitch::Active { revision, index }) => (
+                                    revision
+                                        .checked_add(1)
+                                        .ok_or(CatalogError::Corrupt("FC 切换代次溢出"))?,
+                                    Some(index),
+                                ),
+                                None => (1, None),
+                            };
+                        tr.set(
+                            &key,
+                            &serde_json::to_vec(&OnboardFcSwitch::Preparing {
+                                token,
+                                revision,
+                                previous_index,
+                            })
+                            .unwrap(),
+                        );
+                        tr.clear(&onboard_check_key(serial));
+                        Ok(token)
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn onboard_fc_switch_record(
+        &self,
+        serial: &str,
+        token: Uuid,
+    ) -> Result<Option<LibraryOnboardRecord>> {
+        control::validate_physical_serial(serial)?;
+        let tr = self.db.create_trx()?;
+        let Some(record) = pending_onboard_at(&tr, serial).await? else {
+            return Ok(None);
+        };
+        if matches!(
+            onboard_fc_switch_at(&tr, serial).await?,
+            Some(OnboardFcSwitch::Preparing { token: saved, .. }) if saved == token
+        ) && may_advance_onboard_at(&tr, &record).await?
+        {
+            Ok(Some(record))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) async fn cancel_onboard_fc_switch(
+        &self,
+        basis: &LibraryOnboardRecord,
+        token: Uuid,
+    ) -> Result<()> {
+        let serial = &basis.changer_serial;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let Some(current) = pending_onboard_at(&tr, serial).await? else {
+                            return Ok(());
+                        };
+                        if current.namespace != basis.namespace
+                            || current.changer_target_port != basis.changer_target_port
+                        {
+                            return Ok(());
+                        }
+                        let Some(OnboardFcSwitch::Preparing {
+                            token: saved,
+                            revision,
+                            previous_index,
+                        }) = onboard_fc_switch_at(&tr, serial).await?
+                        else {
+                            return Ok(());
+                        };
+                        if saved != token {
+                            return Ok(());
+                        }
+                        let key = onboard_fc_switch_key(serial);
+                        if let Some(index) = previous_index {
+                            tr.set(
+                                &key,
+                                &serde_json::to_vec(&OnboardFcSwitch::Active {
+                                    revision: revision - 1,
+                                    index,
+                                })
+                                .unwrap(),
+                            );
+                        } else {
+                            tr.clear(&key);
+                        }
+                        Ok(())
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn commit_onboard_fc_switch(
+        &self,
+        basis: &LibraryOnboardRecord,
+        token: Uuid,
+        port: &str,
+        pr: &BTreeMap<String, crate::scsi::reservation::PrRegistrationEvidence>,
+        original_pr: Option<&crate::scsi::reservation::PrRegistrationEvidence>,
+    ) -> Result<LibraryOnboardRecord> {
+        let serial = &basis.changer_serial;
+        if basis.changer_target_port.as_deref() == Some(port)
+            || crate::scsi::inquiry::normalize_fc_target_port(port)
+                .ok()
+                .as_deref()
+                != Some(port)
+        {
+            return Err(CatalogError::Invalid("替代控制端口 WWPN 无效"));
+        }
+        let alternate_target = port
+            .strip_prefix("0x")
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+            .ok_or(CatalogError::Invalid("替代控制端口 WWPN 无效"))?;
+        let ts = now_millis();
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let mut current = pending_onboard_at(&tr, serial)
+                            .await?
+                            .ok_or(CatalogError::Incomplete)?;
+                        let switch = onboard_fc_switch_key(serial);
+                        let stage = onboard_fc_switch_at(&tr, serial).await?;
+                        if current.namespace == basis.namespace
+                            && current.changer_target_port.as_deref() == Some(port)
+                            && matches!(stage, Some(OnboardFcSwitch::AwaitingRaft(_)))
+                        {
+                            return Ok(current);
+                        }
+                        let Some(OnboardFcSwitch::Preparing {
+                            token: saved,
+                            revision,
+                            ..
+                        }) = stage
+                        else {
+                            return Err(CatalogError::OwnerFenced);
+                        };
+                        if saved != token
+                            || current.namespace != basis.namespace
+                            || current.changer_target_port != basis.changer_target_port
+                            || current.drive_serials != basis.drive_serials
+                            || !may_advance_onboard_at(&tr, &current).await?
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        let library_key = library_key(serial);
+                        let raw = tr
+                            .get(&library_key, false)
+                            .await?
+                            .ok_or(CatalogError::Incomplete)?;
+                        let mut library = decode_library(&raw)?;
+                        let devices = library.device_serials();
+                        if pr.keys().ne(devices.iter()) {
+                            return Err(CatalogError::Incomplete);
+                        }
+                        for (device, observed) in pr {
+                            drive_ownership::settle_onboard_fc_switch_at(
+                                &tr,
+                                current.namespace,
+                                serial,
+                                device,
+                                observed,
+                                original_pr,
+                                alternate_target,
+                            )
+                            .await?;
+                        }
+                        library.changer_target_port = Some(port.to_owned());
+                        current.changer_target_port = Some(port.to_owned());
+                        current.phase = LibraryOnboardPhase::Onboarding;
+                        current.reason = None;
+                        current.updated_at_millis = ts;
+                        tr.set(&library_key, &encode_library(&library));
+                        tr.set(
+                            &onboard_record_key(serial),
+                            &encode_onboard_record(&current),
+                        );
+                        tr.set(
+                            &switch,
+                            &serde_json::to_vec(&OnboardFcSwitch::AwaitingRaft(revision)).unwrap(),
+                        );
+                        tr.clear(&onboard_raft_registration_key(current.namespace));
+                        tr.clear(&onboard_check_key(serial));
+                        clear_onboard_retries(&tr, serial);
+                        for drive in &current.drive_serials {
+                            tr.clear(&onboard_drive_proof_key(serial, drive));
+                        }
+                        Ok(current)
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    pub(crate) async fn onboard_changer_port(&self, serial: &str) -> Result<Option<String>> {
+        let tr = self.db.create_trx()?;
+        match onboard_fc_switch_at(&tr, serial).await? {
+            Some(OnboardFcSwitch::Preparing { .. } | OnboardFcSwitch::AwaitingRaft(_)) => {
+                return Err(CatalogError::OnboardPaused);
+            }
+            _ => {}
+        }
+        let raw = tr
+            .get(&library_key(serial), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        Ok(decode_library(&raw)?.changer_target_port)
+    }
+
+    /// The authoritative managed-library rows are the durable Raft registration
     /// intents. A separate receipt permits recovery of older intents too.
     pub(crate) async fn pending_raft_registrations_page(
         &self,
         after: Option<&str>,
         limit: usize,
-    ) -> Result<(Option<String>, Vec<crate::daemon::multilib::LibraryConfig>)> {
+    ) -> Result<(
+        Option<String>,
+        Vec<(crate::daemon::multilib::LibraryConfig, u64)>,
+    )> {
         let tr = self.db.create_trx()?;
         let after = after.map(library_key);
         let page = read_page(&tr, &library_prefix(), after.as_deref(), limit, false).await?;
@@ -890,21 +1193,37 @@ impl ManagedCatalog {
         let mut pending = Vec::new();
         for (library, receipt) in libraries.into_iter().zip(reads) {
             if receipt.await?.as_deref() != Some(library.namespace.as_bytes().as_slice()) {
-                match require_onboard_advance_at(&tr, &library.changer_serial).await {
-                    Ok(()) => pending.push(library.to_library_config()),
-                    Err(CatalogError::OnboardPaused) => {}
-                    Err(error) => return Err(error),
+                match onboard_fc_switch_at(&tr, &library.changer_serial).await? {
+                    Some(OnboardFcSwitch::AwaitingRaft(revision)) => {
+                        pending.push((library.to_library_config(), revision));
+                    }
+                    None => match require_onboard_advance_at(&tr, &library.changer_serial).await {
+                        Ok(()) => pending.push((library.to_library_config(), 0)),
+                        Err(CatalogError::OnboardPaused) => {}
+                        Err(error) => return Err(error),
+                    },
+                    _ => {}
                 }
             }
         }
         Ok((next, pending))
     }
 
-    /// Called only for a committed RegisterLibrary entry. Match the immutable
-    /// managed scope before publishing its namespace registration receipt.
+    #[cfg(test)]
     pub(crate) async fn confirm_onboard_raft_registration(
         &self,
         config: &crate::daemon::multilib::LibraryConfig,
+    ) -> Result<()> {
+        self.confirm_onboard_raft_registration_at(config, 0, 0)
+            .await
+    }
+
+    /// Called for the committed registration, with the applied Raft index.
+    pub(crate) async fn confirm_onboard_raft_registration_at(
+        &self,
+        config: &crate::daemon::multilib::LibraryConfig,
+        revision: u64,
+        index: u64,
     ) -> Result<()> {
         self.db
             .run(|tr, _| async move {
@@ -919,6 +1238,26 @@ impl ManagedCatalog {
                             return Err(CatalogError::Invalid(
                                 "Raft 已登记设备范围与 FDB 纳管意图不同",
                             ));
+                        }
+                        let key = onboard_fc_switch_key(&config.changer_serial);
+                        match onboard_fc_switch_at(&tr, &config.changer_serial).await? {
+                            Some(OnboardFcSwitch::AwaitingRaft(saved))
+                                if revision == saved && index != 0 =>
+                            {
+                                tr.set(
+                                    &key,
+                                    &serde_json::to_vec(&OnboardFcSwitch::Active {
+                                        revision,
+                                        index,
+                                    })
+                                    .unwrap(),
+                                );
+                            }
+                            Some(OnboardFcSwitch::Active {
+                                revision: saved, ..
+                            }) if revision == saved => {}
+                            None if revision == 0 => {}
+                            _ => return Err(CatalogError::OwnerFenced),
                         }
                         let receipt = onboard_raft_registration_key(library.namespace);
                         if tr.get(&receipt, false).await?.as_deref()
@@ -1421,6 +1760,7 @@ impl ManagedCatalog {
                         {
                             return Err(CatalogError::Incomplete);
                         }
+                        require_onboard_changer_round_at(&tr, serial, check.changer).await?;
                         if drive_ownership::recall::inventory_changer_at(
                             &tr,
                             record.namespace,
@@ -1648,6 +1988,27 @@ impl ManagedCatalog {
                                 .await?;
                                 if ns != current.namespace {
                                     return Ok(None);
+                                }
+                                if device == changer_serial {
+                                    match require_onboard_changer_round_at(
+                                        &tr,
+                                        changer_serial,
+                                        claim,
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => {}
+                                        Err(CatalogError::OwnerFenced) => return Ok(Some(current)),
+                                        Err(error) => return Err(error),
+                                    }
+                                } else if matches!(
+                                    onboard_fc_switch_at(&tr, changer_serial).await?,
+                                    Some(
+                                        OnboardFcSwitch::Preparing { .. }
+                                            | OnboardFcSwitch::AwaitingRaft(_)
+                                    )
+                                ) {
+                                    return Ok(Some(current));
                                 }
                                 let owns_failure = if serving_changer {
                                     drive_ownership::recall::inventory_changer_at(
@@ -1943,6 +2304,223 @@ impl ManagedCatalog {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟机械手"]
+    async fn fc_rebind_can_return_to_the_original_nexus_before_alternate_dispatch() {
+        use crate::scsi::{onboarding_test_fixture::SimLibrary, reservation};
+
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let namespace = Uuid::new_v4();
+        let serial = format!("FC-BACK-{namespace}");
+        let drive = format!("D-{namespace}");
+        let original = "0x5000a00000000001";
+        let alternate = "0x5000a00000000002";
+        let LibraryOnboardOutcome::Admitted {
+            library,
+            route,
+            record,
+        } = catalog
+            .admit_library_onboard(LibraryOnboardInput {
+                changer_serial: serial.clone(),
+                namespace,
+                name: None,
+                changer_target_port: Some(original.into()),
+                requested_changer_target_port: Some(original.into()),
+                auto_resume: Some(false),
+                drive_serials: vec![drive.clone()],
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("首次纳管未受理")
+        };
+        catalog
+            .confirm_onboard_raft_registration(&library.to_library_config())
+            .await
+            .unwrap();
+        let device = SimLibrary::with_serials(serial.clone(), vec![drive.clone()], 2, 1);
+        device.enable_changer_pr();
+        device.set_changer_pr_nexus(2, 0x5000000000000001, 2);
+        let a = device.changer_as(1);
+        let b = device.changer_as(2);
+        let original_claim = DeviceClaim { node: 1, round: 10 };
+        let original_nexus = reservation::FcPrNexus::read(&a).unwrap();
+        let empty = reservation::read_handoff_status(&a).unwrap();
+        catalog
+            .begin_recall_changer_on_target(
+                &serial,
+                route,
+                original_claim,
+                &empty,
+                Some(original_nexus),
+            )
+            .await
+            .unwrap();
+        let issue = Uuid::new_v4();
+        catalog
+            .update_initial_registration(
+                &serial,
+                route,
+                &serial,
+                original_claim,
+                issue,
+                InitialRegistrationUpdate::IssueFrom(original_nexus),
+            )
+            .await
+            .unwrap();
+        reservation::fence(&a, original_claim.reservation()).unwrap();
+        catalog
+            .update_initial_registration(
+                &serial,
+                route,
+                &serial,
+                original_claim,
+                issue,
+                InitialRegistrationUpdate::Confirm,
+            )
+            .await
+            .unwrap();
+        catalog
+            .confirm_recall_changer(&serial, route, original_claim)
+            .await
+            .unwrap();
+        let proof = |transport: &dyn crate::scsi::transport::ScsiTransport| {
+            BTreeMap::from([
+                (
+                    serial.clone(),
+                    reservation::read_fc_registration_evidence(transport).unwrap(),
+                ),
+                (
+                    drive.clone(),
+                    reservation::PrRegistrationEvidence::empty_for_test(),
+                ),
+            ])
+        };
+        let token = catalog.start_onboard_fc_switch(&record).await.unwrap();
+        let rebound = catalog
+            .commit_onboard_fc_switch(&record, token, alternate, &proof(&b), None)
+            .await
+            .unwrap();
+        let authority = catalog
+            .get_active_managed_library(&serial)
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        catalog
+            .confirm_onboard_raft_registration_at(&authority.to_library_config(), 1, 20)
+            .await
+            .unwrap();
+        let token = catalog.start_onboard_fc_switch(&rebound).await.unwrap();
+        catalog
+            .commit_onboard_fc_switch(&rebound, token, original, &proof(&a), None)
+            .await
+            .unwrap();
+        catalog
+            .confirm_onboard_raft_registration_at(&library.to_library_config(), 2, 30)
+            .await
+            .unwrap();
+        let claim = DeviceClaim { node: 1, round: 31 };
+        let observed = reservation::read_handoff_status(&a).unwrap();
+        assert!(matches!(
+            catalog.begin_recall_changer_on_target(&serial, route, claim, &observed, Some(original_nexus)).await.unwrap(),
+            DeviceFencePlan::Initial { local: Some((key, _)), .. } if key == original_claim.reservation()
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；不访问设备"]
+    async fn fc_rebind_revokes_old_round_and_waits_for_raft() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let namespace = Uuid::new_v4();
+        let serial = format!("FC-{namespace}");
+        let drive = format!("D-{namespace}");
+        let original = "0x500507630f001111";
+        let alternate = "0x500507630f002222";
+        let input = LibraryOnboardInput {
+            changer_serial: serial.clone(),
+            namespace,
+            name: Some("FC 库".into()),
+            changer_target_port: Some(original.into()),
+            requested_changer_target_port: Some(original.into()),
+            auto_resume: Some(false),
+            drive_serials: vec![drive.clone()],
+        };
+        let LibraryOnboardOutcome::Admitted {
+            library,
+            route,
+            record,
+        } = catalog.admit_library_onboard(input.clone()).await.unwrap()
+        else {
+            panic!("首次纳管未受理")
+        };
+        catalog
+            .confirm_onboard_raft_registration(&library.to_library_config())
+            .await
+            .unwrap();
+        let empty = || crate::scsi::reservation::PrRegistrationEvidence::empty_for_test();
+        let token = catalog.start_onboard_fc_switch(&record).await.unwrap();
+        assert!(
+            !catalog
+                .may_advance_onboard_device(&serial, &serial)
+                .await
+                .unwrap()
+        );
+        let proof = BTreeMap::from([(serial.clone(), empty()), (drive, empty())]);
+        let updated = catalog
+            .commit_onboard_fc_switch(&record, token, alternate, &proof, None)
+            .await
+            .unwrap();
+        assert_eq!(updated.namespace, namespace);
+        assert_eq!(
+            updated.requested_changer_target_port.as_deref(),
+            Some(original)
+        );
+        assert_eq!(updated.changer_target_port.as_deref(), Some(alternate));
+        assert!(matches!(
+            catalog.admit_library_onboard(input).await.unwrap(),
+            LibraryOnboardOutcome::Existing { .. }
+        ));
+        assert!(
+            catalog
+                .confirm_onboard_raft_registration(&library.to_library_config())
+                .await
+                .is_err()
+        );
+        let rebound = catalog
+            .get_active_managed_library(&serial)
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        let claim = DeviceClaim { node: 1, round: 12 };
+        assert!(
+            catalog
+                .begin_recall_changer(&serial, route, claim, &proof[&serial].status)
+                .await
+                .is_err()
+        );
+        catalog
+            .confirm_onboard_raft_registration_at(&rebound.to_library_config(), 1, 20)
+            .await
+            .unwrap();
+        assert!(
+            catalog
+                .begin_recall_changer(&serial, route, claim, &proof[&serial].status)
+                .await
+                .is_err()
+        );
+        let fresh = DeviceClaim { node: 1, round: 21 };
+        catalog
+            .begin_recall_changer(&serial, route, fresh, &proof[&serial].status)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；不访问设备"]
     async fn max_drive_onboard_batches_latency_and_preserves_conflict_reads() {

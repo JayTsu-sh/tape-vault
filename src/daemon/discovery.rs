@@ -253,6 +253,17 @@ pub trait NodeDeviceDiscovery: Send + Sync {
     ) -> Result<NodeDiscoveryReport> {
         self.discover(filter)
     }
+
+    #[cfg(feature = "fdb")]
+    fn discover_attached_scope(
+        &self,
+        filter: &DiscoveryFilter,
+        serials: &[String],
+        deadline: Instant,
+    ) -> Result<NodeDiscoveryReport> {
+        let _ = serials;
+        self.discover_until(filter, deadline)
+    }
 }
 
 /// 动态构造 `DeviceProvider` 所需的目标设备范围。
@@ -1737,6 +1748,12 @@ fn sim_probe_targets(topology: &SimTopology, node_id: u64, scoped: bool) -> Vec<
                 .as_deref()
                 .map(normalize_fc_target_port)
                 .transpose();
+            let target_wwpn = fc_target_port
+                .as_ref()
+                .ok()
+                .and_then(Option::as_deref)
+                .and_then(|port| port.strip_prefix("0x"))
+                .and_then(|port| u64::from_str_radix(port, 16).ok());
             let device_path = ep.device_path.clone();
             let log = Arc::clone(&topology.state);
             let opener = Arc::clone(&ep.opener);
@@ -1756,6 +1773,7 @@ fn sim_probe_targets(topology: &SimTopology, node_id: u64, scoped: bool) -> Vec<
                         inner,
                         node_id,
                         device_path,
+                        target_wwpn,
                         log,
                     }))
                 }),
@@ -1860,6 +1878,24 @@ impl NodeDeviceDiscovery for SgNodeDiscovery {
         remaining_discovery_timeout(Some(deadline), u32::MAX)?;
         Ok(report)
     }
+
+    #[cfg(feature = "fdb")]
+    fn discover_attached_scope(
+        &self,
+        filter: &DiscoveryFilter,
+        serials: &[String],
+        deadline: Instant,
+    ) -> Result<NodeDiscoveryReport> {
+        let report = discover_with_scope(
+            sg_probe_targets()?,
+            filter,
+            Some(&self.lock_dir),
+            Some(deadline),
+            Some(serials),
+        );
+        remaining_discovery_timeout(Some(deadline), u32::MAX)?;
+        Ok(report)
+    }
 }
 
 #[cfg(any(test, feature = "onboarding-test-fixtures"))]
@@ -1867,6 +1903,7 @@ struct RecordingTransport {
     inner: Box<dyn ScsiTransport + Send>,
     node_id: u64,
     device_path: String,
+    target_wwpn: Option<u64>,
     log: Arc<Mutex<SimTopologyState>>,
 }
 
@@ -1877,7 +1914,12 @@ impl ScsiTransport for RecordingTransport {
     }
 
     fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
-        self.inner.pr_target_port()
+        self.inner.pr_target_port().map(|mut port| {
+            if let Some(wwpn) = self.target_wwpn {
+                port.wwpn = wwpn;
+            }
+            port
+        })
     }
 
     fn identity(&self) -> &str {
@@ -2005,7 +2047,7 @@ fn probe_pr(dev: &dyn ScsiTransport) -> (PrObservation, bool) {
     }
 }
 
-fn probe_changer_dvcid(
+pub(super) fn probe_changer_dvcid(
     dev: &dyn ScsiTransport,
     #[cfg(feature = "fdb")] changer_serial: &str,
     #[cfg(feature = "fdb")] descriptor: &InquiryStandard,
@@ -2274,6 +2316,20 @@ fn discover_with_budget(
     lock_dir: Option<&Path>,
     deadline: Option<Instant>,
 ) -> NodeDiscoveryReport {
+    discover_with_scope(targets, filter, lock_dir, deadline, None)
+}
+
+fn discover_with_scope(
+    targets: Vec<ProbeTarget>,
+    filter: &DiscoveryFilter,
+    lock_dir: Option<&Path>,
+    deadline: Option<Instant>,
+    attached: Option<&[String]>,
+) -> NodeDiscoveryReport {
+    let owns_lock =
+        |serial: &str| attached.is_some_and(|serials| serials.iter().any(|s| s == serial));
+    let lock =
+        |serial: &str| lock_for_discovery(if owns_lock(serial) { None } else { lock_dir }, serial);
     struct ChangerAccum {
         vendor: String,
         product: String,
@@ -2312,14 +2368,16 @@ fn discover_with_budget(
                 .map_err(ToString::to_string),
         };
         let cached_guard = if let Some(serial) = target.cached_serial.as_deref() {
-            if filter.managed_serials.contains(serial) {
+            if filter.managed_serials.contains(serial)
+                || attached.is_some() && target.serial_confirmed && !owns_lock(serial)
+            {
                 if !target.serial_confirmed {
                     unresolved_devices.push(unresolved_device());
                 }
                 skipped.insert(serial.to_owned());
                 continue;
             }
-            match lock_for_discovery(lock_dir, serial) {
+            match lock(serial) {
                 Ok(guard) => guard,
                 Err(error) => {
                     if !target.serial_confirmed {
@@ -2398,7 +2456,7 @@ fn discover_with_budget(
             );
         }
 
-        if filter.managed_serials.contains(&serial) {
+        if filter.managed_serials.contains(&serial) || attached.is_some() && !owns_lock(&serial) {
             skipped.insert(serial);
             continue;
         }
@@ -2406,7 +2464,7 @@ fn discover_with_budget(
             cached_guard
         } else {
             drop(cached_guard);
-            match lock_for_discovery(lock_dir, &serial) {
+            match lock(&serial) {
                 Ok(guard) => guard,
                 Err(error) => {
                     warnings.push(format!("跳过设备 {serial}，无法取得共享探测锁：{error}"));

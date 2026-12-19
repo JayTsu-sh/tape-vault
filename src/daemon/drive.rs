@@ -1286,6 +1286,12 @@ impl Worker {
                             reason: error.to_string(),
                         });
                     }
+                    if active
+                        .as_ref()
+                        .is_some_and(|drive| !drive.onboarding_confirmed)
+                    {
+                        continue;
+                    }
                     if let (Some(drive), Some(permit)) = (active.as_mut(), permission.as_deref())
                         && !drive.reclaim_borrowed()
                         && permit.allows(drive.claim.round, Phase::Serving)

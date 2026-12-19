@@ -85,6 +85,7 @@ struct FenceTransport<'a> {
     issued: Cell<bool>,
     retrying_register: Cell<bool>,
     initial_nexus: Cell<Option<FcPrNexus>>,
+    onboard_changer_nexus: Option<FcPrNexus>,
     local_registration: Option<(reservation::ReservationKey, FcPrNexus)>,
     required_scope: Option<FcPrNexus>,
     mode: FenceMode,
@@ -197,7 +198,7 @@ impl FenceTransport<'_> {
             None
         };
         let issue = uuid::Uuid::new_v4();
-        let update = |mutation| {
+        let update = |mutation, observed| {
             futures_executor::block_on(self.control.catalog.update_initial_pr_mutation(
                 &self.control.serial,
                 self.control.route,
@@ -205,32 +206,34 @@ impl FenceTransport<'_> {
                 self.claim,
                 issue,
                 mutation,
-                Some(&before),
+                observed,
             ))
             .map_err(catalog)
         };
-        update(Some((mutation, evidence.as_ref())))?;
+        update(Some((mutation, evidence.as_ref())), Some(&before))?;
         if self
             .initial_nexus
             .get()
             .is_some_and(|nexus| !nexus.is_bound_to(self.io))
         {
-            update(None)?;
+            update(None, None)?;
             return Err(TapeError::NotReady("首次隔离的 FC 发令路径已变化".into()));
         }
         let result = match self.io.execute_write_with_dispatch(cdb, data, timeout) {
             ScsiWriteDispatch::NotDispatched(error) => {
-                update(None)?;
+                update(None, None)?;
                 return Err(error);
             }
             ScsiWriteDispatch::Dispatched(result) => result,
         };
-        if result.is_ok()
-            || matches!(result, Err(TapeError::ReservationConflict { .. }))
+        if result.is_ok() {
+            let after = reservation::read_handoff_status(self.io)?;
+            update(None, Some(&after))?;
+        } else if matches!(result, Err(TapeError::ReservationConflict { .. }))
             || matches!(&result, Err(TapeError::ScsiCommand {sense: Some(sense), ..})
                 if sense.current_condition().is_some_and(|(key, _, _)| key == 6))
         {
-            update(None)?;
+            update(None, None)?;
         }
         result
     }
@@ -279,6 +282,16 @@ impl ScsiTransport for FenceTransport<'_> {
         timeout: u32,
     ) -> Result<crate::scsi::device::ScsiResult> {
         let pr_out = cdb.first() == Some(&crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT);
+        if pr_out
+            && self
+                .onboard_changer_nexus
+                .is_some_and(|path| !path.is_bound_to(self.io))
+        {
+            return Err(TapeError::NotReady(
+                "纳管机械手的原 FC 发令路径已变化".into(),
+            ));
+        }
+
         if pr_out
             && matches!(self.mode, FenceMode::Initial)
             && let Some(action) = cdb.get(1).map(|byte| byte & 0x1f)
@@ -331,6 +344,13 @@ impl ScsiTransport for FenceTransport<'_> {
             self.initial_nexus.set(nexus);
             self.update(update)?;
             self.issued.set(true);
+        } else if matches!(self.mode, FenceMode::Initial) {
+            // A retry must still be admitted after a durable onboarding freeze.
+            let update = self.initial_nexus.get().map_or(
+                InitialRegistrationUpdate::Issue,
+                InitialRegistrationUpdate::IssueFrom,
+            );
+            self.update(update)?;
         }
         if matches!(self.mode, FenceMode::Initial)
             && self
@@ -388,6 +408,22 @@ pub(super) fn fence_after_intent(
         }
         DeviceFencePlan::Existing(_) => FenceMode::Ordinary,
     };
+    let onboard_changer_nexus = if serial == control.serial {
+        let record =
+            futures_executor::block_on(control.catalog.get_library_onboard_by_serial(serial))
+                .map_err(catalog)?;
+        let port = record
+            .filter(|record| record.phase != crate::managed_catalog::LibraryOnboardPhase::Online)
+            .and_then(|record| record.changer_target_port);
+        port.map(|port| {
+            FcPrNexus::read(device)
+                .filter(|nexus| port == format!("0x{:016x}", nexus.target))
+                .ok_or_else(|| TapeError::NotReady("无法在发令前核验纳管机械手的 FC 路径".into()))
+        })
+        .transpose()?
+    } else {
+        None
+    };
     let transport = FenceTransport {
         io: device,
         control,
@@ -397,6 +433,7 @@ pub(super) fn fence_after_intent(
         issued: Cell::new(false),
         retrying_register: Cell::new(false),
         initial_nexus: Cell::new(None),
+        onboard_changer_nexus,
         local_registration: match &plan {
             DeviceFencePlan::Initial { local, .. } => *local,
             _ => None,
@@ -421,7 +458,80 @@ pub(super) fn fence_after_intent(
             reservation::fence_expected(&transport, next, prior.map(DeviceClaim::reservation))
         }
     };
-    transport.finish(result)
+
+    let result = transport.finish(result)?;
+    if let Some(nexus) = onboard_changer_nexus
+        && !matches!(mode, FenceMode::Initial)
+        && matches!(result, reservation::FenceOutcome::Fenced { .. })
+    {
+        let proof = reservation::read_fc_registration_evidence(device)?;
+        if !nexus.is_bound_to(device) || !proof.confirms(next.0, Some(nexus)) {
+            return Err(TapeError::NotReady(
+                "无法确认纳管机械手原 FC 发令路径的 PR 回执".into(),
+            ));
+        }
+        futures_executor::block_on(control.catalog.remember_onboard_changer_pr(
+            serial,
+            control.route,
+            claim,
+            nexus,
+        ))
+        .map_err(catalog)?;
+    }
+    Ok(result)
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟机械手"]
+async fn pending_fc_changer_never_dispatches_through_a_different_target() {
+    use crate::managed_catalog::{LibraryOnboardInput, LibraryOnboardOutcome, ManagedCatalog};
+    use crate::scsi::{cdb::opcode, onboarding_test_fixture::SimLibrary};
+    use std::sync::Arc;
+
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+    let namespace = uuid::Uuid::new_v4();
+    let serial = format!("FC-WRONG-{namespace}");
+    let drive = format!("D-{namespace}");
+    let LibraryOnboardOutcome::Admitted { route, .. } = catalog
+        .admit_library_onboard(LibraryOnboardInput {
+            changer_serial: serial.clone(),
+            namespace,
+            name: None,
+            changer_target_port: Some("0x5000a00000000001".into()),
+            requested_changer_target_port: Some("0x5000a00000000001".into()),
+            auto_resume: Some(false),
+            drive_serials: vec![drive.clone()],
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("首次纳管未受理")
+    };
+    let library = SimLibrary::with_serials(serial.clone(), vec![drive], 1, 1);
+    library.enable_changer_pr();
+    library.set_changer_pr_nexus(2, 0x5000000000000001, 2);
+    let wrong = library.changer_as(2);
+    let claim = DeviceClaim { node: 1, round: 10 };
+    let observed = reservation::read_handoff_status(&wrong).unwrap();
+    let plan = catalog
+        .begin_recall_changer_on_target(&serial, route, claim, &observed, FcPrNexus::read(&wrong))
+        .await
+        .unwrap();
+    let control = DeviceCatalog {
+        serial: serial.clone(),
+        route,
+        catalog,
+        storage: Default::default(),
+    };
+    assert!(fence_after_intent(&control, &serial, &wrong, claim, plan, &observed).is_err());
+    assert!(
+        !wrong
+            .command_log()
+            .iter()
+            .any(|&cdb| cdb == opcode::PERSISTENT_RESERVE_OUT)
+    );
 }
 
 #[tokio::test]
@@ -1827,6 +1937,7 @@ async fn initial_preempt_preserves_same_key_from_another_target() {
     check_colliding_registration(true, true).await;
 }
 
+#[cfg(test)]
 async fn check_colliding_registration(same_initiator: bool, acknowledged: bool) {
     use crate::managed_catalog::{CatalogError, ManagedCatalog};
     use crate::scsi::onboarding_test_fixture::SimLibrary;

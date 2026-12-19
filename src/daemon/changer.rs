@@ -752,7 +752,7 @@ impl Worker {
                 self.refresh_inventory(active, permit).await?;
             }
             self.check_onboard_devices(active, permit).await?;
-            if onboard_check_wait(active, Instant::now()).is_some() {
+            if !active.onboarding_confirmed {
                 return Ok(());
             }
         }

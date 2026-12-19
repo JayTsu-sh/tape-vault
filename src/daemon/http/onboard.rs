@@ -51,6 +51,7 @@ use crate::managed_catalog::{
 pub const ONBOARD_PATH: &str = "/admin/libraries/{changer_serial}/onboarding";
 /// 节点内部 Raft 范围复制转发路径（仅用于将 `RegisterLibrary` 提案转发至当前 Raft Leader）。
 pub const INTERNAL_REPLICATE_PATH: &str = "/internal/libraries/replicate";
+const INTERNAL_FC_SWITCH_PATH: &str = "/internal/libraries/onboard-fc-switch";
 
 const MAX_ONBOARD_BODY_BYTES: usize = 16 * 1024;
 const DEFAULT_REPLICATE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -89,6 +90,7 @@ pub struct OnboardConfig {
     pub discover: DiscoverConfig,
     pub node_tx: Sender<NodeInput>,
     pub replicate_timeout: Duration,
+    switch_probe: Option<FcSwitchProbe>,
 }
 
 impl OnboardConfig {
@@ -105,7 +107,20 @@ impl OnboardConfig {
             discover,
             node_tx,
             replicate_timeout: DEFAULT_REPLICATE_TIMEOUT,
+            switch_probe: None,
         }
+    }
+
+    pub fn with_fc_switch_probe(
+        mut self,
+        registry: DynamicLibraryRegistry,
+        provider_factory: Arc<dyn DeviceProviderFactory>,
+    ) -> Self {
+        self.switch_probe = Some(FcSwitchProbe {
+            registry,
+            provider_factory,
+        });
+        self
     }
 }
 
@@ -124,6 +139,7 @@ pub fn onboard_router(config: OnboardConfig) -> Router {
             get(handle_onboard_status).put(handle_onboard_submit),
         )
         .route(INTERNAL_REPLICATE_PATH, post(handle_internal_replicate))
+        .route(INTERNAL_FC_SWITCH_PATH, post(handle_internal_fc_switch))
         .with_state(state)
 }
 
@@ -319,6 +335,15 @@ pub fn validate_preflight(
     changer_serial: &str,
     requested_port: Option<&str>,
 ) -> std::result::Result<ValidatedPreflight, PreflightFailure> {
+    validate_preflight_scope(discovery, changer_serial, requested_port, false)
+}
+
+fn validate_preflight_scope(
+    discovery: &ClusterDiscoveryResponse,
+    changer_serial: &str,
+    requested_port: Option<&str>,
+    switching: bool,
+) -> std::result::Result<ValidatedPreflight, PreflightFailure> {
     let Some(candidate) = discovery
         .candidates
         .iter()
@@ -394,7 +419,9 @@ pub fn validate_preflight(
         .blocking_reasons
         .iter()
         .filter(|r| {
-            r.code != "changer_multipath_ambiguous" && !reevaluated_for_explicit_port(&r.code)
+            r.code != "changer_multipath_ambiguous"
+                && !(switching && r.code == "pr_occupied")
+                && !reevaluated_for_explicit_port(&r.code)
         })
         .cloned()
         .collect();
@@ -766,7 +793,7 @@ pub fn validate_preflight(
                 message: format!("设备 {} 在全集群在线节点均不可见", pr.serial),
                 device_serial: Some(pr.serial.clone()),
             });
-        } else if pr.pr_occupied {
+        } else if pr.pr_occupied && !switching {
             pr_blockers.push(BlockingReason {
                 code: "pr_occupied".into(),
                 message: format!("设备 {} 存在外部持久预留（PR）占用", pr.serial),
@@ -1219,6 +1246,15 @@ async fn forward_replicate_to_peer(
         drive_serials: library.drive_serials.clone(),
     })
     .expect("ReplicateLibraryRequest encodes");
+    forward_internal_onboard(endpoint, INTERNAL_REPLICATE_PATH, body, timeout).await
+}
+
+async fn forward_internal_onboard(
+    endpoint: &str,
+    path: &'static str,
+    body: Vec<u8>,
+    timeout: Duration,
+) -> std::result::Result<(), LocalProposeError> {
     let endpoint_owned = endpoint.to_owned();
     let fut = async move {
         let stream = tokio::net::TcpStream::connect(&endpoint_owned)
@@ -1236,7 +1272,7 @@ async fn forward_replicate_to_peer(
         });
         let req = axum::http::Request::builder()
             .method("POST")
-            .uri(INTERNAL_REPLICATE_PATH)
+            .uri(path)
             .header(axum::http::header::HOST, &endpoint_owned)
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(body))
@@ -1338,6 +1374,7 @@ async fn replicate_library_scope(
 
 /// 动态物理带库挂载器配置（每节点一份，驱动在线热拉起执行器、设备锁与路由注册）。
 pub struct LibraryAttachConfig {
+    pub discovery: Option<DiscoverConfig>,
     pub shared_ie: Option<super::shared_ie_gateway::SharedIeGatewayConfig>,
     pub node_id: u8,
     pub data_dir: PathBuf,
@@ -1624,6 +1661,17 @@ trait AttachBackend {
     ) -> std::result::Result<(), String> {
         Ok(())
     }
+    fn try_fc_switch(&self, _serial: &str) -> std::result::Result<bool, String> {
+        Ok(false)
+    }
+    fn record_fc_binding(
+        &self,
+        _library: &LibraryConfig,
+        _revision: u64,
+        _index: u64,
+    ) -> std::result::Result<(), String> {
+        Ok(())
+    }
     fn load_managed(
         &self,
         serial: &str,
@@ -1707,11 +1755,64 @@ impl AttachBackend for ProductionAttachBackend {
                 Duration::from_millis(500),
                 self.config
                     .catalog
-                    .confirm_onboard_raft_registration(library),
+                    .confirm_onboard_raft_registration_at(library, 0, 0),
             )
             .await
             .map_err(|_| "记录 Raft 带库登记回执超时".to_owned())?
             .map_err(|error| error.to_string())
+        })
+    }
+
+    fn try_fc_switch(&self, serial: &str) -> std::result::Result<bool, String> {
+        let Some(discover) = &self.config.discovery else {
+            return Ok(false);
+        };
+        self.rt.block_on(try_switch_fc_binding(
+            &self.config.catalog,
+            discover,
+            &FcSwitchProbe {
+                registry: self.config.registry.clone(),
+                provider_factory: self.config.provider_factory.clone(),
+            },
+            serial,
+        ))
+    }
+
+    fn record_fc_binding(
+        &self,
+        library: &LibraryConfig,
+        revision: u64,
+        index: u64,
+    ) -> std::result::Result<(), String> {
+        self.rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                self.config
+                    .catalog
+                    .confirm_onboard_raft_registration_at(library, revision, index),
+            )
+            .await
+            .map_err(|_| "记录 Raft FC 切换回执超时".to_owned())?
+            .map_err(|error| error.to_string())?;
+            if self
+                .config
+                .registry
+                .changer(&library.changer_serial)
+                .is_some()
+                && let Some((managed, route)) = self
+                    .config
+                    .catalog
+                    .get_active_managed_library(&library.changer_serial)
+                    .await
+                    .map_err(|error| error.to_string())?
+            {
+                self.config.registry.upsert_metadata_route(
+                    managed.to_library_config(),
+                    route,
+                    managed.name,
+                );
+            }
+            Ok(())
         })
     }
 
@@ -1814,6 +1915,257 @@ impl AttachBackend for ProductionAttachBackend {
     }
 }
 
+#[derive(Clone)]
+struct FcSwitchProbe {
+    registry: DynamicLibraryRegistry,
+    provider_factory: Arc<dyn DeviceProviderFactory>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FcSwitchRequest {
+    serial: String,
+    token: Uuid,
+}
+
+async fn handle_internal_fc_switch(
+    State(state): State<Arc<OnboardState>>,
+    request: Request,
+) -> Response {
+    let Some(probe) = &state.config.switch_probe else {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "fc_switch_probe_unavailable"}),
+        );
+    };
+    let Ok(bytes) = axum::body::to_bytes(request.into_body(), MAX_ONBOARD_BODY_BYTES).await else {
+        return reply(StatusCode::BAD_REQUEST, json!({"error": "invalid_request"}));
+    };
+    let Ok(request) = serde_json::from_slice::<FcSwitchRequest>(&bytes) else {
+        return reply(StatusCode::BAD_REQUEST, json!({"error": "invalid_request"}));
+    };
+    match scan_fc_switch(
+        &state.config.catalog,
+        &state.config.discover,
+        probe,
+        &request,
+    )
+    .await
+    {
+        Ok(()) => reply(StatusCode::OK, json!({"status": "verified"})),
+        Err(detail) => reply(
+            StatusCode::PRECONDITION_FAILED,
+            json!({"error": "fc_switch_blocked", "detail": detail}),
+        ),
+    }
+}
+
+/// Only the leader's no-candidate notice can initiate a probe. A peer may
+/// service the same durable freeze token using its own locally locked devices.
+async fn try_switch_fc_binding(
+    catalog: &ManagedCatalog,
+    discover: &DiscoverConfig,
+    probe: &FcSwitchProbe,
+    serial: &str,
+) -> std::result::Result<bool, String> {
+    let Some(record) = catalog
+        .get_library_onboard_by_serial(serial)
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(false);
+    };
+    if record.changer_target_port.is_none()
+        || record.phase == LibraryOnboardPhase::Online
+        || !catalog
+            .may_advance_library_onboard(serial)
+            .await
+            .map_err(|error| error.to_string())?
+    {
+        return Ok(false);
+    }
+    let token = match catalog.start_onboard_fc_switch(&record).await {
+        Ok(token) => token,
+        Err(error) if matches!(error.domain(), CatalogError::OnboardPaused) => return Ok(true),
+        Err(error) => return Err(error.to_string()),
+    };
+    let request = FcSwitchRequest {
+        serial: serial.to_owned(),
+        token,
+    };
+    let mut scans = tokio::task::JoinSet::new();
+    for (&node, endpoint) in &discover.peers {
+        if node == discover.local_node_id {
+            continue;
+        }
+        let endpoint = endpoint.clone();
+        let body = serde_json::to_vec(&request).expect("FC 切换请求可编码");
+        let timeout = discover.node_timeout * 2 + Duration::from_secs(1);
+        scans.spawn(async move {
+            forward_internal_onboard(&endpoint, INTERNAL_FC_SWITCH_PATH, body, timeout)
+                .await
+                .map_err(|error| match error {
+                    LocalProposeError::Failed(detail) => detail,
+                    LocalProposeError::NotLeader(_) => "FC 切换节点拒绝回读".into(),
+                })
+        });
+    }
+    let mut detail = match scan_fc_switch(catalog, discover, probe, &request).await {
+        Ok(()) => return Ok(true),
+        Err(detail) => detail,
+    };
+    while let Some(result) = scans.join_next().await {
+        match result {
+            Ok(Ok(())) => return Ok(true),
+            Ok(Err(error)) => detail = format!("{detail}；{error}"),
+            Err(error) => detail = format!("{detail}；{error}"),
+        }
+    }
+    // A peer can commit and lose its reply. Verify the token before deciding
+    // to mark the original request blocked.
+    if catalog
+        .onboard_fc_switch_record(serial, token)
+        .await
+        .map_err(|error| error.to_string())?
+        .is_none()
+    {
+        return Ok(true);
+    }
+    Err(detail)
+}
+
+async fn scan_fc_switch(
+    catalog: &ManagedCatalog,
+    discover: &DiscoverConfig,
+    probe: &FcSwitchProbe,
+    request: &FcSwitchRequest,
+) -> std::result::Result<(), String> {
+    let serial = request.serial.as_str();
+    if probe.registry.changer(serial).is_none() {
+        return Err("本节点未持有该库设备锁".to_owned());
+    }
+    let record = catalog
+        .onboard_fc_switch_record(serial, request.token)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("FC 切换探测令牌已失效")?;
+    let original = record
+        .changer_target_port
+        .as_deref()
+        .ok_or("当前机械手无 FC 控制端口")?;
+    let scope: Vec<_> = std::iter::once(serial.to_owned())
+        .chain(record.drive_serials.iter().cloned())
+        .collect();
+    let scan = discover::collect_local_onboard_scope(discover, &scope).await?;
+    if validate_preflight_scope(&scan, serial, Some(original), true).is_ok() {
+        catalog
+            .cancel_onboard_fc_switch(&record, request.token)
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+    let candidate = scan
+        .candidates
+        .iter()
+        .find(|library| library.changer_serial == serial)
+        .ok_or("本节点缺少可核验的机械手替代控制路径")?;
+    let alternate = candidate
+        .changer_target_ports
+        .iter()
+        .filter(|port| port.as_str() != original)
+        .find(|port| {
+            validate_preflight_scope(&scan, serial, Some(port), true)
+                .is_ok_and(|proof| proof.drive_serials == record.drive_serials)
+        })
+        .ok_or("替代控制端口缺少完整的身份、DVCID、装载或 PR 证据")?
+        .clone();
+    let factory = probe.provider_factory.clone();
+    let changer = DynamicDeviceSpec::changer(serial, Some(alternate.clone()));
+    let original = DynamicDeviceSpec::changer(serial, Some(original.to_owned()));
+    let drives = record.drive_serials.clone();
+    let permit = discover
+        .local_scans
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| "本节点设备发现并发已满".to_owned())?;
+    let proof = tokio::time::timeout(
+        discover.node_timeout,
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let proof = read_fc_switch_proof(factory.as_ref(), &changer, &drives)?;
+            let original = factory.open_scoped(&original).ok().and_then(|device| {
+                crate::scsi::reservation::read_fc_registration_evidence(device.as_ref()).ok()
+            });
+            Ok::<_, String>((proof, original))
+        }),
+    )
+    .await
+    .map_err(|_| "替代端口 PR 回读超时".to_owned())?
+    .map_err(|error| error.to_string())??;
+    catalog
+        .commit_onboard_fc_switch(
+            &record,
+            request.token,
+            &alternate,
+            &proof.0,
+            proof.1.as_ref(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    info!("带库 {serial} 的 FC 控制绑定已更新为 {alternate}，等待 Raft 应用");
+    Ok(())
+}
+
+fn read_fc_switch_proof(
+    factory: &dyn DeviceProviderFactory,
+    changer: &DynamicDeviceSpec,
+    drives: &[String],
+) -> std::result::Result<BTreeMap<String, crate::scsi::reservation::PrRegistrationEvidence>, String>
+{
+    use crate::scsi::{inquiry, reservation};
+    let device = factory
+        .open_scoped(changer)
+        .map_err(|error| error.to_string())?;
+    let serial = changer
+        .changer_serial
+        .as_deref()
+        .ok_or("替代路径缺少机械手序列号")?;
+    let port = changer
+        .changer_target_port
+        .as_deref()
+        .and_then(|port| port.strip_prefix("0x"))
+        .and_then(|port| u64::from_str_radix(port, 16).ok());
+    if device.pr_target_port().map(|actual| actual.wwpn) != port || port.is_none() {
+        return Err("替代路径的实际 FC 目标端口已变化".to_owned());
+    }
+    let mut count = None;
+    let (observed, loaded) = crate::daemon::discovery::probe_changer_dvcid(
+        device.as_ref(),
+        serial,
+        &inquiry::standard_inquiry(device.as_ref()).map_err(|error| error.to_string())?,
+        &mut count,
+    )
+    .map_err(|error| error.to_string())?;
+    if observed != drives || !loaded.is_empty() {
+        return Err("替代端口的驱动器登记范围或装载状态已变化".to_owned());
+    }
+    let mut pr = BTreeMap::new();
+    pr.insert(
+        serial.to_owned(),
+        reservation::read_fc_registration_evidence(device.as_ref())
+            .map_err(|error| error.to_string())?,
+    );
+    for drive in drives {
+        let device = factory
+            .open_scoped(&DynamicDeviceSpec::drive(drive))
+            .map_err(|error| error.to_string())?;
+        let proof = reservation::read_fc_registration_evidence(device.as_ref())
+            .map_err(|error| error.to_string())?;
+        pr.insert(drive.clone(), proof);
+    }
+    Ok(pr)
+}
+
 fn spawn_library_actors(
     config: &LibraryAttachConfig,
     authoritative: &LibraryConfig,
@@ -1883,8 +2235,8 @@ fn spawn_library_actors(
 
     let factory = Arc::clone(&config.provider_factory);
     let actor_locks = Arc::clone(locks);
-    let changer_spec =
-        DynamicDeviceSpec::changer(serial.clone(), authoritative.changer_target_port.clone());
+    let changer_catalog = owner.catalog.clone();
+    let changer_serial = serial.clone();
     let (changer_rt, changer_join) = match changer::spawn_changer_actor_with_placement(
         owner,
         authoritative.drive_serials.clone(),
@@ -1895,7 +2247,10 @@ fn spawn_library_actors(
         config.shared_ie.clone(),
         move || {
             let _device_locks = &actor_locks;
-            factory.open_scoped(&changer_spec)
+            let port =
+                futures_executor::block_on(changer_catalog.onboard_changer_port(&changer_serial))
+                    .map_err(crate::daemon::drive::catalog)?;
+            factory.open_scoped(&DynamicDeviceSpec::changer(changer_serial.clone(), port))
         },
     ) {
         Ok(spawned) => spawned,
@@ -2370,6 +2725,11 @@ fn run_library_attacher_loop(
                 match backend.load_managed(&serial) {
                     Ok(Some((managed, route))) => {
                         if managed.to_library_config() != lib {
+                            // A follower may commit the original log entry after
+                            // FDB has staged an alternate control port.
+                            if managed.drive_serials == lib.drive_serials {
+                                continue;
+                            }
                             let reason = format!(
                                 "catalog_mismatch: Raft 复制的带库 {serial} 设备范围与 FDB 权威记录不一致"
                             );
@@ -2415,11 +2775,36 @@ fn run_library_attacher_loop(
                     }
                 }
             }
+            LibraryHookEvent::FcBinding {
+                library,
+                revision,
+                index,
+            } => {
+                if let Err(reason) = backend.record_fc_binding(&library, revision, index) {
+                    warn!(
+                        "保存带库 {} 的 Raft FC 切换回执失败：{reason}",
+                        library.changer_serial
+                    );
+                }
+            }
             LibraryHookEvent::NoDeviceCandidate {
                 serial,
                 device,
                 completion: _completion,
             } => {
+                if device == serial {
+                    match backend.try_fc_switch(&serial) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(reason) => {
+                            backend.mark_blocked(
+                                &serial,
+                                &format!("changer_fc_switch_blocked: {reason}"),
+                            );
+                            continue;
+                        }
+                    }
+                }
                 backend.mark_blocked(
                     &serial,
                     &format!("device_not_visible({device}): 暂无可唯一绑定设备的在线执行节点"),
@@ -3915,6 +4300,7 @@ mod tests {
         let backend = ProductionAttachBackend {
             rt,
             config: LibraryAttachConfig {
+                discovery: None,
                 shared_ie: None,
                 node_id: 1,
                 data_dir: data_dir.clone(),
