@@ -205,9 +205,16 @@ fn onboard_fc_switch_key(serial: &str) -> Vec<u8> {
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 enum OnboardFcSwitch {
-    Preparing { token: Uuid, revision: u64, previous_index: Option<u64> },
+    Preparing {
+        token: Uuid,
+        revision: u64,
+        previous_index: Option<u64>,
+    },
     AwaitingRaft(u64),
-    Active { revision: u64, index: u64 },
+    Active {
+        revision: u64,
+        index: u64,
+    },
 }
 
 async fn onboard_fc_switch_at(tr: &Transaction, serial: &str) -> Result<Option<OnboardFcSwitch>> {
@@ -908,77 +915,133 @@ impl ManagedCatalog {
     ) -> Result<Uuid> {
         let serial = &basis.changer_serial;
         let token = Uuid::new_v4();
-        self.db.run(|tr, _| async move {
-            requests::retry_result(async {
-                let current = pending_onboard_at(&tr, serial).await?.ok_or(CatalogError::Incomplete)?;
-                if current.namespace != basis.namespace
-                    || current.changer_target_port != basis.changer_target_port
-                    || current.changer_target_port.is_none()
-                    || !may_advance_onboard_at(&tr, &current).await?
-                {
-                    return Err(CatalogError::OnboardPaused);
-                }
-                if control::management::handoff::read_at(&tr, current.namespace, serial, None)
-                    .await?.is_some()
-                {
-                    return Err(CatalogError::PoolBusy);
-                }
-                let key = onboard_fc_switch_key(serial);
-                let (revision, previous_index) = match onboard_fc_switch_at(&tr, serial).await? {
-                    Some(OnboardFcSwitch::Preparing { token, .. }) => return Ok(token),
-                    Some(OnboardFcSwitch::AwaitingRaft(_)) => return Err(CatalogError::OnboardPaused),
-                    Some(OnboardFcSwitch::Active { revision, index }) => (
-                        revision.checked_add(1).ok_or(CatalogError::Corrupt("FC 切换代次溢出"))?,
-                        Some(index),
-                    ),
-                    None => (1, None),
-                };
-                tr.set(&key, &serde_json::to_vec(&OnboardFcSwitch::Preparing { token, revision, previous_index }).unwrap());
-                tr.clear(&onboard_check_key(serial));
-                Ok(token)
-            }.await)
-        }).await?
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let current = pending_onboard_at(&tr, serial)
+                            .await?
+                            .ok_or(CatalogError::Incomplete)?;
+                        if current.namespace != basis.namespace
+                            || current.changer_target_port != basis.changer_target_port
+                            || current.changer_target_port.is_none()
+                            || !may_advance_onboard_at(&tr, &current).await?
+                        {
+                            return Err(CatalogError::OnboardPaused);
+                        }
+                        if control::management::handoff::read_at(
+                            &tr,
+                            current.namespace,
+                            serial,
+                            None,
+                        )
+                        .await?
+                        .is_some()
+                        {
+                            return Err(CatalogError::PoolBusy);
+                        }
+                        let key = onboard_fc_switch_key(serial);
+                        let (revision, previous_index) =
+                            match onboard_fc_switch_at(&tr, serial).await? {
+                                Some(OnboardFcSwitch::Preparing { token, .. }) => return Ok(token),
+                                Some(OnboardFcSwitch::AwaitingRaft(_)) => {
+                                    return Err(CatalogError::OnboardPaused);
+                                }
+                                Some(OnboardFcSwitch::Active { revision, index }) => (
+                                    revision
+                                        .checked_add(1)
+                                        .ok_or(CatalogError::Corrupt("FC 切换代次溢出"))?,
+                                    Some(index),
+                                ),
+                                None => (1, None),
+                            };
+                        tr.set(
+                            &key,
+                            &serde_json::to_vec(&OnboardFcSwitch::Preparing {
+                                token,
+                                revision,
+                                previous_index,
+                            })
+                            .unwrap(),
+                        );
+                        tr.clear(&onboard_check_key(serial));
+                        Ok(token)
+                    }
+                    .await,
+                )
+            })
+            .await?
     }
 
     pub(crate) async fn onboard_fc_switch_record(
-        &self, serial: &str, token: Uuid,
+        &self,
+        serial: &str,
+        token: Uuid,
     ) -> Result<Option<LibraryOnboardRecord>> {
         control::validate_physical_serial(serial)?;
         let tr = self.db.create_trx()?;
-        let Some(record) = pending_onboard_at(&tr, serial).await? else { return Ok(None) };
+        let Some(record) = pending_onboard_at(&tr, serial).await? else {
+            return Ok(None);
+        };
         if matches!(
             onboard_fc_switch_at(&tr, serial).await?,
             Some(OnboardFcSwitch::Preparing { token: saved, .. }) if saved == token
-        ) && may_advance_onboard_at(&tr, &record).await? {
+        ) && may_advance_onboard_at(&tr, &record).await?
+        {
             Ok(Some(record))
         } else {
             Ok(None)
         }
     }
 
-    pub(crate) async fn cancel_onboard_fc_switch(&self, basis: &LibraryOnboardRecord, token: Uuid) -> Result<()> {
+    pub(crate) async fn cancel_onboard_fc_switch(
+        &self,
+        basis: &LibraryOnboardRecord,
+        token: Uuid,
+    ) -> Result<()> {
         let serial = &basis.changer_serial;
-        self.db.run(|tr, _| async move {
-            requests::retry_result(async {
-                let Some(current) = pending_onboard_at(&tr, serial).await? else { return Ok(()) };
-                if current.namespace != basis.namespace || current.changer_target_port != basis.changer_target_port {
-                    return Ok(());
-                }
-                let Some(OnboardFcSwitch::Preparing { token: saved, revision, previous_index }) =
-                    onboard_fc_switch_at(&tr, serial).await?
-                else { return Ok(()) };
-                if saved != token {
-                    return Ok(());
-                }
-                let key = onboard_fc_switch_key(serial);
-                if let Some(index) = previous_index {
-                    tr.set(&key, &serde_json::to_vec(&OnboardFcSwitch::Active { revision: revision - 1, index }).unwrap());
-                } else {
-                    tr.clear(&key);
-                }
-                Ok(())
-            }.await)
-        }).await?
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let Some(current) = pending_onboard_at(&tr, serial).await? else {
+                            return Ok(());
+                        };
+                        if current.namespace != basis.namespace
+                            || current.changer_target_port != basis.changer_target_port
+                        {
+                            return Ok(());
+                        }
+                        let Some(OnboardFcSwitch::Preparing {
+                            token: saved,
+                            revision,
+                            previous_index,
+                        }) = onboard_fc_switch_at(&tr, serial).await?
+                        else {
+                            return Ok(());
+                        };
+                        if saved != token {
+                            return Ok(());
+                        }
+                        let key = onboard_fc_switch_key(serial);
+                        if let Some(index) = previous_index {
+                            tr.set(
+                                &key,
+                                &serde_json::to_vec(&OnboardFcSwitch::Active {
+                                    revision: revision - 1,
+                                    index,
+                                })
+                                .unwrap(),
+                            );
+                        } else {
+                            tr.clear(&key);
+                        }
+                        Ok(())
+                    }
+                    .await,
+                )
+            })
+            .await?
     }
 
     pub(crate) async fn commit_onboard_fc_switch(
@@ -987,74 +1050,110 @@ impl ManagedCatalog {
         token: Uuid,
         port: &str,
         pr: &BTreeMap<String, crate::scsi::reservation::PrRegistrationEvidence>,
+        original_pr: Option<&crate::scsi::reservation::PrRegistrationEvidence>,
     ) -> Result<LibraryOnboardRecord> {
         let serial = &basis.changer_serial;
         if basis.changer_target_port.as_deref() == Some(port)
-            || crate::scsi::inquiry::normalize_fc_target_port(port).ok().as_deref() != Some(port)
+            || crate::scsi::inquiry::normalize_fc_target_port(port)
+                .ok()
+                .as_deref()
+                != Some(port)
         {
             return Err(CatalogError::Invalid("替代控制端口 WWPN 无效"));
         }
         let ts = now_millis();
-        self.db.run(|tr, _| async move {
-            requests::retry_result(async {
-                let mut current = pending_onboard_at(&tr, serial).await?.ok_or(CatalogError::Incomplete)?;
-                let switch = onboard_fc_switch_key(serial);
-                let stage = onboard_fc_switch_at(&tr, serial).await?;
-                if current.namespace == basis.namespace
-                    && current.changer_target_port.as_deref() == Some(port)
-                    && matches!(stage, Some(OnboardFcSwitch::AwaitingRaft(_)))
-                {
-                    return Ok(current);
-                }
-                let Some(OnboardFcSwitch::Preparing { token: saved, revision, .. }) = stage else {
-                    return Err(CatalogError::OwnerFenced);
-                };
-                if saved != token || current.namespace != basis.namespace
-                    || current.changer_target_port != basis.changer_target_port
-                    || current.drive_serials != basis.drive_serials
-                    || !may_advance_onboard_at(&tr, &current).await?
-                {
-                    return Err(CatalogError::OwnerFenced);
-                }
-                let library_key = library_key(serial);
-                let raw = tr.get(&library_key, false).await?.ok_or(CatalogError::Incomplete)?;
-                let mut library = decode_library(&raw)?;
-                let devices = library.device_serials();
-                if pr.keys().ne(devices.iter()) {
-                    return Err(CatalogError::Incomplete);
-                }
-                for (device, observed) in pr {
-                    drive_ownership::settle_onboard_fc_switch_at(
-                        &tr, current.namespace, serial, device, observed,
-                    ).await?;
-                }
-                library.changer_target_port = Some(port.to_owned());
-                current.changer_target_port = Some(port.to_owned());
-                current.phase = LibraryOnboardPhase::Onboarding;
-                current.reason = None;
-                current.updated_at_millis = ts;
-                tr.set(&library_key, &encode_library(&library));
-                tr.set(&onboard_record_key(serial), &encode_onboard_record(&current));
-                tr.set(&switch, &serde_json::to_vec(&OnboardFcSwitch::AwaitingRaft(revision)).unwrap());
-                tr.clear(&onboard_raft_registration_key(current.namespace));
-                tr.clear(&onboard_check_key(serial));
-                clear_onboard_retries(&tr, serial);
-                for drive in &current.drive_serials {
-                    tr.clear(&onboard_drive_proof_key(serial, drive));
-                }
-                Ok(current)
-            }.await)
-        }).await?
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let mut current = pending_onboard_at(&tr, serial)
+                            .await?
+                            .ok_or(CatalogError::Incomplete)?;
+                        let switch = onboard_fc_switch_key(serial);
+                        let stage = onboard_fc_switch_at(&tr, serial).await?;
+                        if current.namespace == basis.namespace
+                            && current.changer_target_port.as_deref() == Some(port)
+                            && matches!(stage, Some(OnboardFcSwitch::AwaitingRaft(_)))
+                        {
+                            return Ok(current);
+                        }
+                        let Some(OnboardFcSwitch::Preparing {
+                            token: saved,
+                            revision,
+                            ..
+                        }) = stage
+                        else {
+                            return Err(CatalogError::OwnerFenced);
+                        };
+                        if saved != token
+                            || current.namespace != basis.namespace
+                            || current.changer_target_port != basis.changer_target_port
+                            || current.drive_serials != basis.drive_serials
+                            || !may_advance_onboard_at(&tr, &current).await?
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        let library_key = library_key(serial);
+                        let raw = tr
+                            .get(&library_key, false)
+                            .await?
+                            .ok_or(CatalogError::Incomplete)?;
+                        let mut library = decode_library(&raw)?;
+                        let devices = library.device_serials();
+                        if pr.keys().ne(devices.iter()) {
+                            return Err(CatalogError::Incomplete);
+                        }
+                        for (device, observed) in pr {
+                            drive_ownership::settle_onboard_fc_switch_at(
+                                &tr,
+                                current.namespace,
+                                serial,
+                                device,
+                                observed,
+                                original_pr,
+                            )
+                            .await?;
+                        }
+                        library.changer_target_port = Some(port.to_owned());
+                        current.changer_target_port = Some(port.to_owned());
+                        current.phase = LibraryOnboardPhase::Onboarding;
+                        current.reason = None;
+                        current.updated_at_millis = ts;
+                        tr.set(&library_key, &encode_library(&library));
+                        tr.set(
+                            &onboard_record_key(serial),
+                            &encode_onboard_record(&current),
+                        );
+                        tr.set(
+                            &switch,
+                            &serde_json::to_vec(&OnboardFcSwitch::AwaitingRaft(revision)).unwrap(),
+                        );
+                        tr.clear(&onboard_raft_registration_key(current.namespace));
+                        tr.clear(&onboard_check_key(serial));
+                        clear_onboard_retries(&tr, serial);
+                        for drive in &current.drive_serials {
+                            tr.clear(&onboard_drive_proof_key(serial, drive));
+                        }
+                        Ok(current)
+                    }
+                    .await,
+                )
+            })
+            .await?
     }
 
     pub(crate) async fn onboard_changer_port(&self, serial: &str) -> Result<Option<String>> {
         let tr = self.db.create_trx()?;
         match onboard_fc_switch_at(&tr, serial).await? {
-            Some(OnboardFcSwitch::Preparing { .. } | OnboardFcSwitch::AwaitingRaft(_)) =>
-                return Err(CatalogError::OnboardPaused),
+            Some(OnboardFcSwitch::Preparing { .. } | OnboardFcSwitch::AwaitingRaft(_)) => {
+                return Err(CatalogError::OnboardPaused);
+            }
             _ => {}
         }
-        let raw = tr.get(&library_key(serial), false).await?.ok_or(CatalogError::Incomplete)?;
+        let raw = tr
+            .get(&library_key(serial), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
         Ok(decode_library(&raw)?.changer_target_port)
     }
 
@@ -1064,7 +1163,10 @@ impl ManagedCatalog {
         &self,
         after: Option<&str>,
         limit: usize,
-    ) -> Result<(Option<String>, Vec<(crate::daemon::multilib::LibraryConfig, u64)>)> {
+    ) -> Result<(
+        Option<String>,
+        Vec<(crate::daemon::multilib::LibraryConfig, u64)>,
+    )> {
         let tr = self.db.create_trx()?;
         let after = after.map(library_key);
         let page = read_page(&tr, &library_prefix(), after.as_deref(), limit, false).await?;
@@ -1087,7 +1189,9 @@ impl ManagedCatalog {
             if receipt.await?.as_deref() != Some(library.namespace.as_bytes().as_slice()) {
                 match require_onboard_advance_at(&tr, &library.changer_serial).await {
                     Ok(()) => match onboard_fc_switch_at(&tr, &library.changer_serial).await? {
-                        Some(OnboardFcSwitch::AwaitingRaft(revision)) => pending.push((library.to_library_config(), revision)),
+                        Some(OnboardFcSwitch::AwaitingRaft(revision)) => {
+                            pending.push((library.to_library_config(), revision))
+                        }
                         None => pending.push((library.to_library_config(), 0)),
                         _ => {}
                     },
@@ -1104,7 +1208,8 @@ impl ManagedCatalog {
         &self,
         config: &crate::daemon::multilib::LibraryConfig,
     ) -> Result<()> {
-        self.confirm_onboard_raft_registration_at(config, 0, 0).await
+        self.confirm_onboard_raft_registration_at(config, 0, 0)
+            .await
     }
 
     /// Called for the committed registration, with the applied Raft index.
@@ -1130,10 +1235,21 @@ impl ManagedCatalog {
                         }
                         let key = onboard_fc_switch_key(&config.changer_serial);
                         match onboard_fc_switch_at(&tr, &config.changer_serial).await? {
-                            Some(OnboardFcSwitch::AwaitingRaft(saved)) if revision == saved && index != 0 => {
-                                tr.set(&key, &serde_json::to_vec(&OnboardFcSwitch::Active { revision, index }).unwrap());
+                            Some(OnboardFcSwitch::AwaitingRaft(saved))
+                                if revision == saved && index != 0 =>
+                            {
+                                tr.set(
+                                    &key,
+                                    &serde_json::to_vec(&OnboardFcSwitch::Active {
+                                        revision,
+                                        index,
+                                    })
+                                    .unwrap(),
+                                );
                             }
-                            Some(OnboardFcSwitch::Active { revision: saved, .. }) if revision == saved => {}
+                            Some(OnboardFcSwitch::Active {
+                                revision: saved, ..
+                            }) if revision == saved => {}
                             None if revision == 0 => {}
                             _ => return Err(CatalogError::OwnerFenced),
                         }
@@ -2181,27 +2297,75 @@ mod tests {
             auto_resume: Some(false),
             drive_serials: vec![drive.clone()],
         };
-        let LibraryOnboardOutcome::Admitted { library, route, record } =
-            catalog.admit_library_onboard(input.clone()).await.unwrap()
-        else { panic!("首次纳管未受理") };
-        catalog.confirm_onboard_raft_registration(&library.to_library_config()).await.unwrap();
+        let LibraryOnboardOutcome::Admitted {
+            library,
+            route,
+            record,
+        } = catalog.admit_library_onboard(input.clone()).await.unwrap()
+        else {
+            panic!("首次纳管未受理")
+        };
+        catalog
+            .confirm_onboard_raft_registration(&library.to_library_config())
+            .await
+            .unwrap();
         let empty = || crate::scsi::reservation::PrRegistrationEvidence::empty_for_test();
         let token = catalog.start_onboard_fc_switch(&record).await.unwrap();
-        assert!(!catalog.may_advance_onboard_device(&serial, &serial).await.unwrap());
+        assert!(
+            !catalog
+                .may_advance_onboard_device(&serial, &serial)
+                .await
+                .unwrap()
+        );
         let proof = BTreeMap::from([(serial.clone(), empty()), (drive, empty())]);
-        let updated = catalog.commit_onboard_fc_switch(&record, token, alternate, &proof).await.unwrap();
+        let updated = catalog
+            .commit_onboard_fc_switch(&record, token, alternate, &proof, None)
+            .await
+            .unwrap();
         assert_eq!(updated.namespace, namespace);
-        assert_eq!(updated.requested_changer_target_port.as_deref(), Some(original));
+        assert_eq!(
+            updated.requested_changer_target_port.as_deref(),
+            Some(original)
+        );
         assert_eq!(updated.changer_target_port.as_deref(), Some(alternate));
-        assert!(matches!(catalog.admit_library_onboard(input).await.unwrap(), LibraryOnboardOutcome::Existing { .. }));
-        assert!(catalog.confirm_onboard_raft_registration(&library.to_library_config()).await.is_err());
-        let rebound = catalog.get_active_managed_library(&serial).await.unwrap().unwrap().0;
+        assert!(matches!(
+            catalog.admit_library_onboard(input).await.unwrap(),
+            LibraryOnboardOutcome::Existing { .. }
+        ));
+        assert!(
+            catalog
+                .confirm_onboard_raft_registration(&library.to_library_config())
+                .await
+                .is_err()
+        );
+        let rebound = catalog
+            .get_active_managed_library(&serial)
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
         let claim = DeviceClaim { node: 1, round: 12 };
-        assert!(catalog.begin_recall_changer(&serial, route, claim, &proof[&serial].status).await.is_err());
-        catalog.confirm_onboard_raft_registration_at(&rebound.to_library_config(), 1, 20).await.unwrap();
-        assert!(catalog.begin_recall_changer(&serial, route, claim, &proof[&serial].status).await.is_err());
+        assert!(
+            catalog
+                .begin_recall_changer(&serial, route, claim, &proof[&serial].status)
+                .await
+                .is_err()
+        );
+        catalog
+            .confirm_onboard_raft_registration_at(&rebound.to_library_config(), 1, 20)
+            .await
+            .unwrap();
+        assert!(
+            catalog
+                .begin_recall_changer(&serial, route, claim, &proof[&serial].status)
+                .await
+                .is_err()
+        );
         let fresh = DeviceClaim { node: 1, round: 21 };
-        catalog.begin_recall_changer(&serial, route, fresh, &proof[&serial].status).await.unwrap();
+        catalog
+            .begin_recall_changer(&serial, route, fresh, &proof[&serial].status)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

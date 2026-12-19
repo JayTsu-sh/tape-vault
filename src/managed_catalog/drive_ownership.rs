@@ -288,7 +288,8 @@ async fn finish_device_fence(
             return Err(CatalogError::OwnerFenced);
         }
         if serial == device
-            && library_registry::pending_onboard_at(tr, serial).await?
+            && library_registry::pending_onboard_at(tr, serial)
+                .await?
                 .is_some_and(|record| record.changer_target_port.is_some())
         {
             let receipt = onboard_changer_pr_receipt_key(ns, serial);
@@ -384,6 +385,7 @@ pub(super) async fn settle_onboard_fc_switch_at(
     serial: &str,
     device: &str,
     observed: &PrRegistrationEvidence,
+    original_pr: Option<&PrRegistrationEvidence>,
 ) -> Result<()> {
     let ordinary = ordinary_fence_key(ns, serial, device);
     if ordinary_fence_at(tr, &ordinary).await?.is_some() {
@@ -403,7 +405,15 @@ pub(super) async fn settle_onboard_fc_switch_at(
         for attempt in &mut attempts {
             let own = attempt.claim.reservation().0;
             if attempt.unresolved() {
-                if !observed.confirms(own, attempt.nexus) {
+                // A different port can expose another PR domain for the
+                // same serial and LU. Settle an unknown changer dispatch
+                // only with positive read-back from the original binding.
+                if device != serial
+                    || !original_pr.is_some_and(|original| {
+                        original.status == observed.status && original.confirms(own, attempt.nexus)
+                    })
+                    || !observed.confirms(own, attempt.nexus)
+                {
                     return Err(CatalogError::OnboardFenceUnconfirmed);
                 }
                 if let Some((_, mutation)) = attempt.mutation {
@@ -459,7 +469,10 @@ pub(super) async fn settle_onboard_fc_switch_at(
             }
             if device == serial {
                 let receipt = onboard_changer_pr_receipt_key(ns, serial);
-                let raw = tr.get(&receipt, false).await?.ok_or(CatalogError::OnboardFenceUnconfirmed)?;
+                let raw = tr
+                    .get(&receipt, false)
+                    .await?
+                    .ok_or(CatalogError::OnboardFenceUnconfirmed)?;
                 let (prior, nexus): (DeviceClaim, FcPrNexus) = serde_json::from_slice(&raw)
                     .map_err(|_| CatalogError::Corrupt("机械手原 FC 预留回执损坏"))?;
                 if prior != claim || !observed.confirms(own, Some(nexus)) {
@@ -467,13 +480,16 @@ pub(super) async fn settle_onboard_fc_switch_at(
                 }
                 recall::fence_changer_for_fc_switch_at(tr, ns, serial, claim).await?;
                 tr.clear(&receipt);
-                tr.set(&key, &encode_initial_attempts(vec![InitialFenceAttempt {
-                    registered: true,
-                    not_issued: false,
-                    nexus: Some(nexus),
-                    previous_target: true,
-                    ..InitialFenceAttempt::new(claim)
-                }]));
+                tr.set(
+                    &key,
+                    &encode_initial_attempts(vec![InitialFenceAttempt {
+                        registered: true,
+                        not_issued: false,
+                        nexus: Some(nexus),
+                        previous_target: true,
+                        ..InitialFenceAttempt::new(claim)
+                    }]),
+                );
                 tr.clear(&quiesced);
             }
             Ok(())
@@ -1348,7 +1364,10 @@ impl ManagedCatalog {
                             .ok_or(CatalogError::OwnerFenced)?;
                         if dispatch {
                             if device == serial {
-                                library_registry::require_onboard_changer_round_at(&tr, serial, claim).await?;
+                                library_registry::require_onboard_changer_round_at(
+                                    &tr, serial, claim,
+                                )
+                                .await?;
                             }
                             library_registry::require_device_onboard_advance_at(
                                 &tr, serial, device,
@@ -1414,7 +1433,10 @@ impl ManagedCatalog {
                                 | InitialRegistrationUpdate::IssueFrom(_)
                         ) {
                             if device == serial {
-                                library_registry::require_onboard_changer_round_at(&tr, serial, claim).await?;
+                                library_registry::require_onboard_changer_round_at(
+                                    &tr, serial, claim,
+                                )
+                                .await?;
                             }
                             library_registry::require_device_onboard_advance_at(
                                 &tr, serial, device,
@@ -1589,7 +1611,10 @@ impl ManagedCatalog {
                         match (mutation, attempt.mutation) {
                             (Some((mutation, _)), None) => {
                                 if device == serial {
-                                    library_registry::require_onboard_changer_round_at(&tr, serial, claim).await?;
+                                    library_registry::require_onboard_changer_round_at(
+                                        &tr, serial, claim,
+                                    )
+                                    .await?;
                                 }
                                 library_registry::require_device_onboard_advance_at(
                                     &tr, serial, device,

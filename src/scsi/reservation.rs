@@ -717,7 +717,11 @@ impl PrRegistrationEvidence {
     #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self {
         Self {
-            status: PrStatus { generation: 0, keys: Vec::new(), holder: None },
+            status: PrStatus {
+                generation: 0,
+                keys: Vec::new(),
+                holder: None,
+            },
             registrations: Default::default(),
             scope: None,
         }

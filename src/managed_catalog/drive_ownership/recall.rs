@@ -427,10 +427,18 @@ pub(super) async fn fence_changer_for_fc_switch_at(
     serial: &str,
     claim: DeviceClaim,
 ) -> Result<()> {
-    let saved = changer_at(tr, ns, serial).await?
+    let saved = changer_at(tr, ns, serial)
+        .await?
         .filter(|record| record.ready && record.claim == claim)
         .ok_or(CatalogError::OwnerFenced)?;
-    write(tr, &changer_key(ns, serial), &Changer { ready: false, ..saved })
+    write(
+        tr,
+        &changer_key(ns, serial),
+        &Changer {
+            ready: false,
+            ..saved
+        },
+    )
 }
 
 pub(in crate::managed_catalog) async fn release_claim(
@@ -1182,7 +1190,8 @@ impl ManagedCatalog {
                         let ns = inflight_namespace(&tr, serial, route).await?;
                         crate::managed_catalog::library_registry::require_onboard_changer_round_at(
                             &tr, serial, claim,
-                        ).await?;
+                        )
+                        .await?;
                         crate::managed_catalog::library_registry::require_onboard_advance_at(
                             &tr, serial,
                         )
@@ -1271,7 +1280,8 @@ impl ManagedCatalog {
                         let ns = inflight_namespace(&tr, serial, route).await?;
                         crate::managed_catalog::library_registry::require_onboard_changer_round_at(
                             &tr, serial, claim,
-                        ).await?;
+                        )
+                        .await?;
                         if !control::reclaim::drive_pair::has_layout_at(&tr, ns, serial).await? {
                             control::management::moves::require_changer_recovery_at(
                                 &tr, ns, serial,

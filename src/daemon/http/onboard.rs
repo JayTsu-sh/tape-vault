@@ -116,10 +116,12 @@ impl OnboardConfig {
         registry: DynamicLibraryRegistry,
         provider_factory: Arc<dyn DeviceProviderFactory>,
     ) -> Self {
-        self.switch_probe = Some(FcSwitchProbe { registry, provider_factory });
+        self.switch_probe = Some(FcSwitchProbe {
+            registry,
+            provider_factory,
+        });
         self
     }
-
 }
 
 #[derive(Clone)]
@@ -1762,9 +1764,12 @@ impl AttachBackend for ProductionAttachBackend {
     }
 
     fn try_fc_switch(&self, serial: &str) -> std::result::Result<bool, String> {
-        let Some(discover) = &self.config.discovery else { return Ok(false) };
+        let Some(discover) = &self.config.discovery else {
+            return Ok(false);
+        };
         self.rt.block_on(try_switch_fc_binding(
-            &self.config.catalog, discover,
+            &self.config.catalog,
+            discover,
             &FcSwitchProbe {
                 registry: self.config.registry.clone(),
                 provider_factory: self.config.provider_factory.clone(),
@@ -1782,14 +1787,30 @@ impl AttachBackend for ProductionAttachBackend {
         self.rt.block_on(async {
             tokio::time::timeout(
                 Duration::from_millis(500),
-                self.config.catalog.confirm_onboard_raft_registration_at(library, revision, index),
-            ).await.map_err(|_| "记录 Raft FC 切换回执超时".to_owned())?
-                .map_err(|error| error.to_string())?;
-            if self.config.registry.changer(&library.changer_serial).is_some()
-                && let Some((managed, route)) = self.config.catalog.get_active_managed_library(&library.changer_serial)
-                    .await.map_err(|error| error.to_string())?
+                self.config
+                    .catalog
+                    .confirm_onboard_raft_registration_at(library, revision, index),
+            )
+            .await
+            .map_err(|_| "记录 Raft FC 切换回执超时".to_owned())?
+            .map_err(|error| error.to_string())?;
+            if self
+                .config
+                .registry
+                .changer(&library.changer_serial)
+                .is_some()
+                && let Some((managed, route)) = self
+                    .config
+                    .catalog
+                    .get_active_managed_library(&library.changer_serial)
+                    .await
+                    .map_err(|error| error.to_string())?
             {
-                self.config.registry.upsert_metadata_route(managed.to_library_config(), route, managed.name);
+                self.config.registry.upsert_metadata_route(
+                    managed.to_library_config(),
+                    route,
+                    managed.name,
+                );
             }
             Ok(())
         })
@@ -1912,7 +1933,10 @@ async fn handle_internal_fc_switch(
     request: Request,
 ) -> Response {
     let Some(probe) = &state.config.switch_probe else {
-        return reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "fc_switch_probe_unavailable"}));
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "fc_switch_probe_unavailable"}),
+        );
     };
     let Ok(bytes) = axum::body::to_bytes(request.into_body(), MAX_ONBOARD_BODY_BYTES).await else {
         return reply(StatusCode::BAD_REQUEST, json!({"error": "invalid_request"}));
@@ -1920,9 +1944,19 @@ async fn handle_internal_fc_switch(
     let Ok(request) = serde_json::from_slice::<FcSwitchRequest>(&bytes) else {
         return reply(StatusCode::BAD_REQUEST, json!({"error": "invalid_request"}));
     };
-    match scan_fc_switch(&state.config.catalog, &state.config.discover, probe, &request).await {
+    match scan_fc_switch(
+        &state.config.catalog,
+        &state.config.discover,
+        probe,
+        &request,
+    )
+    .await
+    {
         Ok(()) => reply(StatusCode::OK, json!({"status": "verified"})),
-        Err(detail) => reply(StatusCode::PRECONDITION_FAILED, json!({"error": "fc_switch_blocked", "detail": detail})),
+        Err(detail) => reply(
+            StatusCode::PRECONDITION_FAILED,
+            json!({"error": "fc_switch_blocked", "detail": detail}),
+        ),
     }
 }
 
@@ -1934,11 +1968,19 @@ async fn try_switch_fc_binding(
     probe: &FcSwitchProbe,
     serial: &str,
 ) -> std::result::Result<bool, String> {
-    let Some(record) = catalog.get_library_onboard_by_serial(serial)
-        .await.map_err(|error| error.to_string())?
-    else { return Ok(false) };
-    if record.changer_target_port.is_none() || record.phase == LibraryOnboardPhase::Online
-        || !catalog.may_advance_library_onboard(serial).await.map_err(|error| error.to_string())?
+    let Some(record) = catalog
+        .get_library_onboard_by_serial(serial)
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(false);
+    };
+    if record.changer_target_port.is_none()
+        || record.phase == LibraryOnboardPhase::Online
+        || !catalog
+            .may_advance_library_onboard(serial)
+            .await
+            .map_err(|error| error.to_string())?
     {
         return Ok(false);
     }
@@ -1947,7 +1989,10 @@ async fn try_switch_fc_binding(
         Err(error) if matches!(error.domain(), CatalogError::OnboardPaused) => return Ok(true),
         Err(error) => return Err(error.to_string()),
     };
-    let request = FcSwitchRequest { serial: serial.to_owned(), token };
+    let request = FcSwitchRequest {
+        serial: serial.to_owned(),
+        token,
+    };
     let mut scans = tokio::task::JoinSet::new();
     for (&node, endpoint) in &discover.peers {
         if node == discover.local_node_id {
@@ -1958,7 +2003,8 @@ async fn try_switch_fc_binding(
         let timeout = discover.node_timeout * 2 + Duration::from_secs(1);
         scans.spawn(async move {
             forward_internal_onboard(&endpoint, INTERNAL_FC_SWITCH_PATH, body, timeout)
-                .await.map_err(|error| match error {
+                .await
+                .map_err(|error| match error {
                     LocalProposeError::Failed(detail) => detail,
                     LocalProposeError::NotLeader(_) => "FC 切换节点拒绝回读".into(),
                 })
@@ -1977,7 +2023,12 @@ async fn try_switch_fc_binding(
     }
     // A peer can commit and lose its reply. Verify the token before deciding
     // to mark the original request blocked.
-    if catalog.onboard_fc_switch_record(serial, token).await.map_err(|error| error.to_string())?.is_none() {
+    if catalog
+        .onboard_fc_switch_record(serial, token)
+        .await
+        .map_err(|error| error.to_string())?
+        .is_none()
+    {
         return Ok(true);
     }
     Err(detail)
@@ -1993,19 +2044,34 @@ async fn scan_fc_switch(
     if probe.registry.changer(serial).is_none() {
         return Err("本节点未持有该库设备锁".to_owned());
     }
-    let record = catalog.onboard_fc_switch_record(serial, request.token).await
-        .map_err(|error| error.to_string())?.ok_or("FC 切换探测令牌已失效")?;
-    let original = record.changer_target_port.as_deref().ok_or("当前机械手无 FC 控制端口")?;
+    let record = catalog
+        .onboard_fc_switch_record(serial, request.token)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("FC 切换探测令牌已失效")?;
+    let original = record
+        .changer_target_port
+        .as_deref()
+        .ok_or("当前机械手无 FC 控制端口")?;
     let scope: Vec<_> = std::iter::once(serial.to_owned())
-        .chain(record.drive_serials.iter().cloned()).collect();
+        .chain(record.drive_serials.iter().cloned())
+        .collect();
     let scan = discover::collect_local_onboard_scope(discover, &scope).await?;
     if validate_preflight_scope(&scan, serial, Some(original), true).is_ok() {
-        catalog.cancel_onboard_fc_switch(&record, request.token).await.map_err(|error| error.to_string())?;
+        catalog
+            .cancel_onboard_fc_switch(&record, request.token)
+            .await
+            .map_err(|error| error.to_string())?;
         return Ok(());
     }
-    let candidate = scan.candidates.iter().find(|library| library.changer_serial == serial)
+    let candidate = scan
+        .candidates
+        .iter()
+        .find(|library| library.changer_serial == serial)
         .ok_or("本节点缺少可核验的机械手替代控制路径")?;
-    let alternate = candidate.changer_target_ports.iter()
+    let alternate = candidate
+        .changer_target_ports
+        .iter()
         .filter(|port| port.as_str() != original)
         .find(|port| {
             validate_preflight_scope(&scan, serial, Some(port), true)
@@ -2015,16 +2081,37 @@ async fn scan_fc_switch(
         .clone();
     let factory = probe.provider_factory.clone();
     let changer = DynamicDeviceSpec::changer(serial, Some(alternate.clone()));
+    let original = DynamicDeviceSpec::changer(serial, Some(original.to_owned()));
     let drives = record.drive_serials.clone();
-    let permit = discover.local_scans.clone().try_acquire_owned()
+    let permit = discover
+        .local_scans
+        .clone()
+        .try_acquire_owned()
         .map_err(|_| "本节点设备发现并发已满".to_owned())?;
-    let proof = tokio::time::timeout(discover.node_timeout, tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        read_fc_switch_proof(factory.as_ref(), &changer, &drives)
-    })).await.map_err(|_| "替代端口 PR 回读超时".to_owned())?
-        .map_err(|error| error.to_string())??;
-    catalog.commit_onboard_fc_switch(&record, request.token, &alternate, &proof)
-        .await.map_err(|error| error.to_string())?;
+    let proof = tokio::time::timeout(
+        discover.node_timeout,
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let proof = read_fc_switch_proof(factory.as_ref(), &changer, &drives)?;
+            let original = factory.open_scoped(&original).ok().and_then(|device| {
+                crate::scsi::reservation::read_fc_registration_evidence(device.as_ref()).ok()
+            });
+            Ok::<_, String>((proof, original))
+        }),
+    )
+    .await
+    .map_err(|_| "替代端口 PR 回读超时".to_owned())?
+    .map_err(|error| error.to_string())??;
+    catalog
+        .commit_onboard_fc_switch(
+            &record,
+            request.token,
+            &alternate,
+            &proof.0,
+            proof.1.as_ref(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
     info!("带库 {serial} 的 FC 控制绑定已更新为 {alternate}，等待 Raft 应用");
     Ok(())
 }
@@ -2033,23 +2120,44 @@ fn read_fc_switch_proof(
     factory: &dyn DeviceProviderFactory,
     changer: &DynamicDeviceSpec,
     drives: &[String],
-) -> std::result::Result<BTreeMap<String, crate::scsi::reservation::PrRegistrationEvidence>, String> {
+) -> std::result::Result<BTreeMap<String, crate::scsi::reservation::PrRegistrationEvidence>, String>
+{
     use crate::scsi::{inquiry, reservation};
-    let device = factory.open_scoped(changer).map_err(|error| error.to_string())?;
+    let device = factory
+        .open_scoped(changer)
+        .map_err(|error| error.to_string())?;
+    let serial = changer
+        .changer_serial
+        .as_deref()
+        .ok_or("替代路径缺少机械手序列号")?;
+    let port = changer
+        .changer_target_port
+        .as_deref()
+        .and_then(|port| port.strip_prefix("0x"))
+        .and_then(|port| u64::from_str_radix(port, 16).ok());
+    if device.pr_target_port().map(|actual| actual.wwpn) != port || port.is_none() {
+        return Err("替代路径的实际 FC 目标端口已变化".to_owned());
+    }
     let mut count = None;
     let (observed, loaded) = crate::daemon::discovery::probe_changer_dvcid(
-        device.as_ref(), &changer.changer_serial.as_deref().ok_or("替代路径缺少机械手序列号")?,
+        device.as_ref(),
+        serial,
         &inquiry::standard_inquiry(device.as_ref()).map_err(|error| error.to_string())?,
         &mut count,
-    ).map_err(|error| error.to_string())?;
+    )
+    .map_err(|error| error.to_string())?;
     if observed != drives || !loaded.is_empty() {
         return Err("替代端口的驱动器登记范围或装载状态已变化".to_owned());
     }
     let mut pr = BTreeMap::new();
-    pr.insert(changer.changer_serial.as_deref().ok_or("替代路径缺少机械手序列号")?.to_owned(), reservation::read_fc_registration_evidence(device.as_ref())
-        .map_err(|error| error.to_string())?);
+    pr.insert(
+        serial.to_owned(),
+        reservation::read_fc_registration_evidence(device.as_ref())
+            .map_err(|error| error.to_string())?,
+    );
     for drive in drives {
-        let device = factory.open_scoped(&DynamicDeviceSpec::drive(drive))
+        let device = factory
+            .open_scoped(&DynamicDeviceSpec::drive(drive))
             .map_err(|error| error.to_string())?;
         let proof = reservation::read_fc_registration_evidence(device.as_ref())
             .map_err(|error| error.to_string())?;
@@ -2139,8 +2247,9 @@ fn spawn_library_actors(
         config.shared_ie.clone(),
         move || {
             let _device_locks = &actor_locks;
-            let port = futures_executor::block_on(changer_catalog.onboard_changer_port(&changer_serial))
-                .map_err(crate::daemon::drive::catalog)?;
+            let port =
+                futures_executor::block_on(changer_catalog.onboard_changer_port(&changer_serial))
+                    .map_err(crate::daemon::drive::catalog)?;
             factory.open_scoped(&DynamicDeviceSpec::changer(changer_serial.clone(), port))
         },
     ) {
@@ -2661,9 +2770,16 @@ fn run_library_attacher_loop(
                     }
                 }
             }
-            LibraryHookEvent::FcBinding { library, revision, index } => {
+            LibraryHookEvent::FcBinding {
+                library,
+                revision,
+                index,
+            } => {
                 if let Err(reason) = backend.record_fc_binding(&library, revision, index) {
-                    warn!("保存带库 {} 的 Raft FC 切换回执失败：{reason}", library.changer_serial);
+                    warn!(
+                        "保存带库 {} 的 Raft FC 切换回执失败：{reason}",
+                        library.changer_serial
+                    );
                 }
             }
             LibraryHookEvent::NoDeviceCandidate {
@@ -2676,7 +2792,10 @@ fn run_library_attacher_loop(
                         Ok(true) => continue,
                         Ok(false) => {}
                         Err(reason) => {
-                            backend.mark_blocked(&serial, &format!("changer_fc_switch_blocked: {reason}"));
+                            backend.mark_blocked(
+                                &serial,
+                                &format!("changer_fc_switch_blocked: {reason}"),
+                            );
                             continue;
                         }
                     }

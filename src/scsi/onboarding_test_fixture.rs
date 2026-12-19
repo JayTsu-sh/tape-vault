@@ -469,8 +469,12 @@ impl SimLibrary {
     }
 
     pub fn set_changer_pr_nexus(&self, issuer: u32, initiator: u64, target: u16) {
-        lock(&self.state).changer_pr.as_mut().expect("启用模拟机械手 PR")
-            .fc_nexuses.insert(issuer, (initiator, target));
+        lock(&self.state)
+            .changer_pr
+            .as_mut()
+            .expect("启用模拟机械手 PR")
+            .fc_nexuses
+            .insert(issuer, (initiator, target));
     }
 
     /// 给模拟发令方指定 FC 端口标识，允许同一 initiator 使用不同目标端口。

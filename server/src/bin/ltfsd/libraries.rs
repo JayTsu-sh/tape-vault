@@ -114,20 +114,20 @@ pub(super) fn run_libraries(
     let discover_cfg = drive_service.map(|mode| {
         let discover_registry = registry.clone();
         tape_rs::daemon::http::discover::DiscoverConfig::new(
-                args.id as u64,
-                client_addrs.clone(),
-                Arc::new(tape_rs::daemon::discovery::SgNodeDiscovery::new()),
-                Arc::new(move || {
-                    let (_, libraries, _) = discover_registry.control_snapshot();
-                    libraries
-                        .into_iter()
-                        .flat_map(|lib| {
-                            std::iter::once(lib.changer_serial).chain(lib.drive_serials.into_iter())
-                        })
-                        .collect()
-                }),
-            )
-            .with_catalog(mode.catalog.clone())
+            args.id as u64,
+            client_addrs.clone(),
+            Arc::new(tape_rs::daemon::discovery::SgNodeDiscovery::new()),
+            Arc::new(move || {
+                let (_, libraries, _) = discover_registry.control_snapshot();
+                libraries
+                    .into_iter()
+                    .flat_map(|lib| {
+                        std::iter::once(lib.changer_serial).chain(lib.drive_serials.into_iter())
+                    })
+                    .collect()
+            }),
+        )
+        .with_catalog(mode.catalog.clone())
     });
     let (config, group, attach_tx, attach_handle) = if let Some(mode) = control {
         let value =
@@ -326,7 +326,8 @@ pub(super) fn run_libraries(
                     catalog.clone(),
                     discover_cfg,
                     tx.clone(),
-                ).with_fc_switch_probe(
+                )
+                .with_fc_switch_probe(
                     registry.clone(),
                     Arc::new(tape_rs::daemon::discovery::SgDeviceProviderFactory::new()),
                 ),

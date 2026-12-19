@@ -55,7 +55,11 @@ pub struct LibraryConfig {
 pub enum LibraryHookEvent {
     /// 新物理带库的 `Command::RegisterLibrary` 日志条目已提交并应用。
     Register(LibraryConfig),
-    FcBinding { library: LibraryConfig, revision: u64, index: u64 },
+    FcBinding {
+        library: LibraryConfig,
+        revision: u64,
+        index: u64,
+    },
     /// 共享 Raft Leader 等待候选刷新后，设备仍无健康的执行节点。
     NoDeviceCandidate {
         serial: String,
@@ -1695,7 +1699,9 @@ pub fn run_with_library_hook(
                         drive_serials: library.drive_serials,
                     }
                 } else {
-                    let Some(port) = library.changer_target_port else { continue };
+                    let Some(port) = library.changer_target_port else {
+                        continue;
+                    };
                     Command::OnboardFcBinding {
                         changer_serial: library.changer_serial,
                         changer_target_port: port,
@@ -1816,9 +1822,15 @@ pub fn run_with_library_hook(
             }
             if let Some(hook) = on_register_library.as_ref()
                 && !matches!(outcome, Applied::CatalogRejected)
-                && let Ok((_, Command::OnboardFcBinding {
-                    changer_serial, changer_target_port, drive_serials, revision,
-                })) = decode_command(&entry.data, &state.default_library)
+                && let Ok((
+                    _,
+                    Command::OnboardFcBinding {
+                        changer_serial,
+                        changer_target_port,
+                        drive_serials,
+                        revision,
+                    },
+                )) = decode_command(&entry.data, &state.default_library)
             {
                 let _ = hook.send(LibraryHookEvent::FcBinding {
                     library: LibraryConfig {
@@ -1951,13 +1963,23 @@ fn apply_entry(
     write: bool,
 ) -> Result<Applied> {
     let (scope, command) = decode_command(data, &state.default_library)?;
-    if let Command::OnboardFcBinding { changer_serial, revision, .. } = &command {
-        let Some(control) = state.controls.get_mut(changer_serial)
+    if let Command::OnboardFcBinding {
+        changer_serial,
+        revision,
+        ..
+    } = &command
+    {
+        let Some(control) = state
+            .controls
+            .get_mut(changer_serial)
             .filter(|_| state.dynamic && scope == GATEWAY && *revision != 0)
         else {
             return Ok(Applied::CatalogRejected);
         };
-        let applied = state.onboard_fc_revisions.entry(changer_serial.clone()).or_default();
+        let applied = state
+            .onboard_fc_revisions
+            .entry(changer_serial.clone())
+            .or_default();
         if *revision < *applied {
             return Ok(Applied::CatalogRejected);
         }

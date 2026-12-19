@@ -264,7 +264,6 @@ pub trait NodeDeviceDiscovery: Send + Sync {
         let _ = serials;
         self.discover_until(filter, deadline)
     }
-
 }
 
 /// 动态构造 `DeviceProvider` 所需的目标设备范围。
@@ -1881,12 +1880,15 @@ impl NodeDeviceDiscovery for SgNodeDiscovery {
         deadline: Instant,
     ) -> Result<NodeDiscoveryReport> {
         let report = discover_with_scope(
-            sg_probe_targets()?, filter, Some(&self.lock_dir), Some(deadline), Some(serials),
+            sg_probe_targets()?,
+            filter,
+            Some(&self.lock_dir),
+            Some(deadline),
+            Some(serials),
         );
         remaining_discovery_timeout(Some(deadline), u32::MAX)?;
         Ok(report)
     }
-
 }
 
 #[cfg(any(test, feature = "onboarding-test-fixtures"))]
@@ -2311,8 +2313,10 @@ fn discover_with_scope(
     deadline: Option<Instant>,
     attached: Option<&[String]>,
 ) -> NodeDiscoveryReport {
-    let owns_lock = |serial: &str| attached.is_some_and(|serials| serials.iter().any(|s| s == serial));
-    let lock = |serial: &str| lock_for_discovery(if owns_lock(serial) { None } else { lock_dir }, serial);
+    let owns_lock =
+        |serial: &str| attached.is_some_and(|serials| serials.iter().any(|s| s == serial));
+    let lock =
+        |serial: &str| lock_for_discovery(if owns_lock(serial) { None } else { lock_dir }, serial);
     struct ChangerAccum {
         vendor: String,
         product: String,

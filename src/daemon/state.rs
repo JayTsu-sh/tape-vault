@@ -249,7 +249,12 @@ impl Command {
                     "drive_serials": drive_serials,
                 })
             }
-            Command::OnboardFcBinding { changer_serial, changer_target_port, drive_serials, revision } => json!({
+            Command::OnboardFcBinding {
+                changer_serial,
+                changer_target_port,
+                drive_serials,
+                revision,
+            } => json!({
                 "op": "onboard_fc_binding",
                 "changer_serial": changer_serial,
                 "changer_target_port": changer_target_port,
@@ -426,7 +431,10 @@ impl Command {
                 return Some(Command::OnboardFcBinding {
                     changer_serial: text("changer_serial")?,
                     changer_target_port: text("changer_target_port")?,
-                    drive_serials: v.get("drive_serials")?.as_array()?.iter()
+                    drive_serials: v
+                        .get("drive_serials")?
+                        .as_array()?
+                        .iter()
                         .map(|item| item.as_str().map(str::to_owned))
                         .collect::<Option<Vec<_>>>()?,
                     revision: v.get("revision")?.as_u64()?,

@@ -271,11 +271,10 @@ impl ClusterHarness {
             .unwrap()
             .merge(dynamic_control_router(registry.clone(), gw_status.clone()))
             .merge(discover_router(discover_cfg.clone()))
-            .merge(onboard_router(OnboardConfig::new(
-                catalog.clone(),
-                discover_cfg,
-                tx.clone(),
-            ).with_fc_switch_probe(registry.clone(), provider_factory)));
+            .merge(onboard_router(
+                OnboardConfig::new(catalog.clone(), discover_cfg, tx.clone())
+                    .with_fc_switch_probe(registry.clone(), provider_factory),
+            ));
 
             let (listener, addr) = listeners.remove(&id).unwrap();
             let http_task = tokio::spawn(async move {
@@ -4743,11 +4742,11 @@ async fn stale_serial_hint_blocks_unique_binding_until_another_node_can_bind() {
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn fc_onboard_switch_preserves_requested_port_and_reconciles_lost_register_reply() {
-    use tape_rs::scsi::cdb::opcode;
     use std::sync::atomic::AtomicU64;
-    use tape_rs::scsi::transport::ScsiTransport;
     use tape_rs::client::fdb::{FdbClient, LibraryOnboardOptions};
+    use tape_rs::scsi::cdb::opcode;
     use tape_rs::scsi::device::ScsiResult;
+    use tape_rs::scsi::transport::ScsiTransport;
 
     struct DisconnectAfterRegister {
         inner: Box<dyn ScsiTransport + Send>,
@@ -4771,11 +4770,30 @@ async fn fc_onboard_switch_preserves_requested_port_and_reconciles_lost_register
             self.inner.execute_no_data(cdb, timeout)
         }
 
-        fn execute_read(&self, cdb: &[u8], data: &mut [u8], timeout: u32) -> tape_rs::error::Result<ScsiResult> {
+        fn execute_read(
+            &self,
+            cdb: &[u8],
+            data: &mut [u8],
+            timeout: u32,
+        ) -> tape_rs::error::Result<ScsiResult> {
+            if self.disconnected.load(Ordering::Acquire)
+                && !matches!(cdb[0], opcode::INQUIRY | opcode::PERSISTENT_RESERVE_IN)
+            {
+                return Err(tape_rs::error::TapeError::ScsiHost(3));
+            }
             self.inner.execute_read(cdb, data, timeout)
         }
 
-        fn execute_write(&self, cdb: &[u8], data: &[u8], timeout: u32) -> tape_rs::error::Result<ScsiResult> {
+        fn execute_write(
+            &self,
+            cdb: &[u8],
+            data: &[u8],
+            timeout: u32,
+        ) -> tape_rs::error::Result<ScsiResult> {
+            assert!(
+                !self.disconnected.load(Ordering::Acquire),
+                "旧控制路径继续发令"
+            );
             let result = self.inner.execute_write(cdb, data, timeout)?;
             if cdb[0] == opcode::PERSISTENT_RESERVE_OUT && cdb[1] & 0x1f == 0 {
                 self.disconnected.store(true, Ordering::Release);
@@ -4798,6 +4816,7 @@ async fn fc_onboard_switch_preserves_requested_port_and_reconciles_lost_register
     let disconnected = Arc::new(AtomicBool::new(false));
     let alternate_node = Arc::new(AtomicU64::new(0));
     let same_pr_domain = Arc::new(AtomicBool::new(false));
+    let original_readable = Arc::new(AtomicBool::new(false));
     let topology = SimTopology::new();
     let original = "0x5000a00000000001";
     let alternate = "0x5000a00000000002";
@@ -4806,36 +4825,60 @@ async fn fc_onboard_switch_preserves_requested_port_and_reconciles_lost_register
         other_domain.set_changer_pr_nexus(node as u32 + 100, 0x5000_0000_0000_0000 | node, 2);
         let fixture = lib.clone();
         let disconnected = disconnected.clone();
-        topology.attach_custom(node, "/dev/sg10", Some(serial.clone()), Some(original), move || {
-            if disconnected.load(Ordering::Acquire) {
-                return Err(tape_rs::error::TapeError::ScsiHost(3));
-            }
-            Ok(Box::new(DisconnectAfterRegister {
-                inner: Box::new(fixture.changer_as(node as u32)),
-                disconnected: disconnected.clone(),
-            }))
-        });
+        let original_readable = original_readable.clone();
+        topology.attach_custom(
+            node,
+            "/dev/sg10",
+            Some(serial.clone()),
+            Some(original),
+            move || {
+                if disconnected.load(Ordering::Acquire)
+                    && !original_readable.load(Ordering::Acquire)
+                {
+                    return Err(tape_rs::error::TapeError::ScsiHost(3));
+                }
+                Ok(Box::new(DisconnectAfterRegister {
+                    inner: Box::new(fixture.changer_as(node as u32)),
+                    disconnected: disconnected.clone(),
+                }))
+            },
+        );
         topology.attach_drive(node, "/dev/sg11", &lib, 0, node as u32, None);
         let fixture = lib.clone();
         let alternate_node = alternate_node.clone();
         let same_pr_domain = same_pr_domain.clone();
         let other_domain = other_domain.clone();
-        topology.attach_custom(node, "/dev/sg12", Some(serial.clone()), Some(alternate), move || {
-            if node != alternate_node.load(Ordering::Acquire) {
-                return Err(tape_rs::error::TapeError::ScsiHost(3));
-            }
-            let observed = if same_pr_domain.load(Ordering::Acquire) { &fixture } else { &other_domain };
-            Ok(Box::new(observed.changer_as(node as u32 + 100)))
-        });
+        topology.attach_custom(
+            node,
+            "/dev/sg12",
+            Some(serial.clone()),
+            Some(alternate),
+            move || {
+                if node != alternate_node.load(Ordering::Acquire) {
+                    return Err(tape_rs::error::TapeError::ScsiHost(3));
+                }
+                let observed = if same_pr_domain.load(Ordering::Acquire) {
+                    &fixture
+                } else {
+                    &other_domain
+                };
+                Ok(Box::new(observed.changer_as(node as u32 + 100)))
+            },
+        );
     }
     let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology.clone()).await;
     let addr = cluster.follower_addr();
     let options = LibraryOnboardOptions {
-        name: Some("FC 切换测试".into()), changer_target_port: Some(original.into()), auto_resume: Some(false),
+        name: Some("FC 切换测试".into()),
+        changer_target_port: Some(original.into()),
+        auto_resume: Some(false),
     };
     let submit = |addr: SocketAddr, serial: String, options: LibraryOnboardOptions| {
         tokio::task::spawn_blocking(move || {
-            FdbClient::new([addr.to_string()]).unwrap().onboard_library(&serial, options).unwrap()
+            FdbClient::new([addr.to_string()])
+                .unwrap()
+                .onboard_library(&serial, options)
+                .unwrap()
         })
     };
     let admitted = submit(addr, serial.clone(), options.clone()).await.unwrap();
@@ -4846,16 +4889,41 @@ async fn fc_onboard_switch_preserves_requested_port_and_reconciles_lost_register
 
     // Only a follower can see the alternate. Its first response presents the
     // same device identity and DVCID but a different, empty PR domain.
-    alternate_node.store(cluster.nodes.iter().find(|node| node.addr == addr).unwrap().id, Ordering::Release);
+    alternate_node.store(
+        cluster
+            .nodes
+            .iter()
+            .find(|node| node.addr == addr)
+            .unwrap()
+            .id,
+        Ordering::Release,
+    );
     tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(catalog.get_library_onboard_by_serial(&serial).await.unwrap().unwrap()
-        .changer_target_port.as_deref(), Some(original));
-    let alternate_writes = || topology.command_log().iter().filter(|(_, path, cdb)| {
-        path == "/dev/sg12" && *cdb == opcode::PERSISTENT_RESERVE_OUT
-    }).count();
+    assert_eq!(
+        catalog
+            .get_library_onboard_by_serial(&serial)
+            .await
+            .unwrap()
+            .unwrap()
+            .changer_target_port
+            .as_deref(),
+        Some(original)
+    );
+    let alternate_writes = || {
+        topology
+            .command_log()
+            .iter()
+            .filter(|(_, path, cdb)| path == "/dev/sg12" && *cdb == opcode::PERSISTENT_RESERVE_OUT)
+            .count()
+    };
     assert_eq!(alternate_writes(), 0);
 
-    let peer = cluster.nodes.iter().find(|node| node.addr != addr).unwrap().addr;
+    let peer = cluster
+        .nodes
+        .iter()
+        .find(|node| node.addr != addr)
+        .unwrap()
+        .addr;
     let replay = submit(peer, serial.clone(), options.clone()).await.unwrap();
     assert_eq!(replay["namespace"], admitted["namespace"]);
     let still_blocked = wait_onboard_blocked(peer, &serial).await;
@@ -4863,6 +4931,7 @@ async fn fc_onboard_switch_preserves_requested_port_and_reconciles_lost_register
     assert_eq!(alternate_writes(), 0);
 
     same_pr_domain.store(true, Ordering::Release);
+    original_readable.store(true, Ordering::Release);
     let replay = submit(peer, serial.clone(), options.clone()).await.unwrap();
     assert_eq!(replay["namespace"], admitted["namespace"]);
     let online = wait_onboard_phase_online(peer, &serial, true).await;
@@ -4870,17 +4939,38 @@ async fn fc_onboard_switch_preserves_requested_port_and_reconciles_lost_register
     assert_eq!(online["namespace"], admitted["namespace"]);
     assert_eq!(online["name"], "FC 切换测试");
     assert!(alternate_writes() > 0);
-    assert_eq!(topology.command_log().iter().filter(|(_, path, cdb)| {
-        path == "/dev/sg10" && *cdb == opcode::PERSISTENT_RESERVE_OUT
-    }).count(), 1);
+    assert_eq!(
+        topology
+            .command_log()
+            .iter()
+            .filter(|(_, path, cdb)| {
+                path == "/dev/sg10" && *cdb == opcode::PERSISTENT_RESERVE_OUT
+            })
+            .count(),
+        1
+    );
     let duplicate = submit(addr, serial.clone(), options).await.unwrap();
     assert_eq!(duplicate["changer_target_port"], alternate);
     let cli = tokio::task::spawn_blocking(move || {
         std::process::Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
-            .args(["-e", &addr.to_string(), "library", "onboard-status", &serial, "--json"])
-            .output().unwrap()
-    }).await.unwrap();
-    assert!(cli.status.success(), "{}", String::from_utf8_lossy(&cli.stderr));
+            .args([
+                "-e",
+                &addr.to_string(),
+                "library",
+                "onboard-status",
+                &serial,
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
     let cli: Value = serde_json::from_slice(&cli.stdout).unwrap();
     assert_eq!(cli["changer_target_port"], alternate);
     assert_eq!(cli["namespace"], admitted["namespace"]);
