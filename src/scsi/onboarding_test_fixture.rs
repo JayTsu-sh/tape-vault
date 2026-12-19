@@ -938,6 +938,22 @@ fn changer_command(st: &mut LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
         | opcode::INITIALIZE_ELEMENT_STATUS
         | opcode::PREVENT_ALLOW_MEDIUM_REMOVAL
         | opcode::POSITION_TO_ELEMENT => good(0),
+        opcode::INQUIRY if cdb[1] & 1 != 0 && cdb[2] == 0x88 => {
+            let mut ports = std::collections::BTreeSet::from([1]);
+            if let Some(pr) = &st.changer_pr {
+                ports.extend(pr.fc_nexuses.values().map(|(_, relative)| *relative));
+            }
+            let mut page = vec![0x08, 0x88];
+            page.extend_from_slice(&(ports.len() as u16 * 24).to_be_bytes());
+            for port in ports {
+                page.extend_from_slice(&[0, 0]);
+                page.extend_from_slice(&port.to_be_bytes());
+                page.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 12, 0x01, 0x93, 0, 8]);
+                page.extend_from_slice(&sim_target_wwpn(port).to_be_bytes());
+            }
+            let allocation = u16::from_be_bytes([cdb[3], cdb[4]]) as usize;
+            good(copy_out(out, &page, allocation))
+        }
         opcode::INQUIRY => {
             let serial = st.serial.clone();
             inquiry_response(0x08, "TAPE-RS CHANGER", &serial, cdb, out)

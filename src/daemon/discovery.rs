@@ -1785,11 +1785,19 @@ fn sim_probe_targets(topology: &SimTopology, node_id: u64, scoped: bool) -> Vec<
 #[cfg(any(test, feature = "onboarding-test-fixtures"))]
 impl DeviceProvider for SimDynamicProvider {
     fn open_all(&self) -> Result<Vec<ManagedDevice>> {
-        open_targets(
-            sim_probe_targets(&self.topology, self.node_id, true),
-            &self.spec,
-            Some(self.node_id),
-        )
+        let mut targets = sim_probe_targets(&self.topology, self.node_id, true);
+        if self.spec.drive_serials.is_empty() && self.spec.changer_target_port.is_some() {
+            // Match the production scoped census. An unreachable path to a
+            // known different target port cannot exclude the selected path.
+            targets.retain(|target| {
+                target
+                    .fc_target_port
+                    .as_ref()
+                    .is_ok_and(|port| *port == self.spec.changer_target_port)
+                    || target.fc_target_port.is_err()
+            });
+        }
+        open_targets(targets, &self.spec, Some(self.node_id))
     }
 }
 
