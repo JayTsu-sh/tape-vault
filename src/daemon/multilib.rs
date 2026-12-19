@@ -55,6 +55,7 @@ pub struct LibraryConfig {
 pub enum LibraryHookEvent {
     /// 新物理带库的 `Command::RegisterLibrary` 日志条目已提交并应用。
     Register(LibraryConfig),
+    FcBinding { library: LibraryConfig, revision: u64, index: u64 },
     /// 共享 Raft Leader 等待候选刷新后，设备仍无健康的执行节点。
     NoDeviceCandidate {
         serial: String,
@@ -85,7 +86,7 @@ pub type ReclaimPlacementReply = std::result::Result<Option<(String, String)>, S
 
 #[cfg(feature = "fdb")]
 pub type PendingRegistrationsReply =
-    std::result::Result<(Option<String>, Vec<LibraryConfig>), String>;
+    std::result::Result<(Option<String>, Vec<(LibraryConfig, u64)>), String>;
 
 #[cfg(feature = "fdb")]
 struct OnboardRegistrationPoll {
@@ -113,7 +114,7 @@ impl OnboardRegistrationPoll {
         term: Option<u64>,
         applied: u64,
         hook: &Sender<LibraryHookEvent>,
-    ) -> Vec<LibraryConfig> {
+    ) -> Vec<(LibraryConfig, u64)> {
         let now = Instant::now();
         if self.term != term {
             self.term = term;
@@ -576,6 +577,7 @@ struct ClusterState {
     default_library: String,
     dynamic: bool,
     controls: BTreeMap<String, ControlState>,
+    onboard_fc_revisions: BTreeMap<String, u64>,
     drive_replacements: Vec<DriveReplacement>,
     drive_removals: Vec<DriveRemoval>,
 }
@@ -608,6 +610,7 @@ impl ClusterState {
             default_library: config.default_library.clone(),
             dynamic: config.dynamic,
             controls,
+            onboard_fc_revisions: BTreeMap::new(),
             drive_replacements: config.drive_replacements.clone(),
             drive_removals: config.drive_removals.clone(),
         }
@@ -707,7 +710,7 @@ impl ClusterState {
                 )
             })
             .collect();
-        serde_json::to_vec(&json!({"cluster_version":2,"default_library":self.default_library,"source":source,"directory_index":index,"controls":controls})).unwrap()
+        serde_json::to_vec(&json!({"cluster_version":2,"default_library":self.default_library,"source":source,"directory_index":index,"controls":controls,"onboard_fc_revisions":self.onboard_fc_revisions})).unwrap()
     }
     fn restore(config: &LibrariesConfig, data: &[u8]) -> Result<(Self, u64, u64)> {
         let value: Value =
@@ -745,6 +748,10 @@ impl ClusterState {
             .as_u64()
             .ok_or_else(|| invalid("快照缺少目录索引"))?;
         let mut state = Self::new(config);
+        if let Some(revisions) = value.get("onboard_fc_revisions") {
+            state.onboard_fc_revisions = serde_json::from_value(revisions.clone())
+                .map_err(|_| invalid("控制快照中的 FC 切换代次无效"))?;
+        }
         let expected: BTreeSet<_> = state.controls.keys().cloned().collect();
         let actual: BTreeSet<_> = rows.keys().cloned().collect();
         let missing: BTreeSet<_> = expected.difference(&actual).cloned().collect();
@@ -1680,11 +1687,21 @@ pub fn run_with_library_hook(
         {
             let term = (node.raft.state == StateRole::Leader && shutdown.is_none())
                 .then_some(node.raft.term);
-            for library in onboard_registration_poll.poll(term, applied, hook) {
-                let cmd = Command::RegisterLibrary {
-                    changer_serial: library.changer_serial,
-                    changer_target_port: library.changer_target_port,
-                    drive_serials: library.drive_serials,
+            for (library, revision) in onboard_registration_poll.poll(term, applied, hook) {
+                let cmd = if revision == 0 {
+                    Command::RegisterLibrary {
+                        changer_serial: library.changer_serial,
+                        changer_target_port: library.changer_target_port,
+                        drive_serials: library.drive_serials,
+                    }
+                } else {
+                    let Some(port) = library.changer_target_port else { continue };
+                    Command::OnboardFcBinding {
+                        changer_serial: library.changer_serial,
+                        changer_target_port: port,
+                        drive_serials: library.drive_serials,
+                        revision,
+                    }
                 };
                 if node.propose(vec![], encode_command(GATEWAY, &cmd)).is_ok() {
                     onboard_registration_poll.proposed_through = node.raft.raft_log.last_index();
@@ -1796,6 +1813,22 @@ pub fn run_with_library_hook(
                     changer_target_port,
                     drive_serials,
                 }));
+            }
+            if let Some(hook) = on_register_library.as_ref()
+                && !matches!(outcome, Applied::CatalogRejected)
+                && let Ok((_, Command::OnboardFcBinding {
+                    changer_serial, changer_target_port, drive_serials, revision,
+                })) = decode_command(&entry.data, &state.default_library)
+            {
+                let _ = hook.send(LibraryHookEvent::FcBinding {
+                    library: LibraryConfig {
+                        changer_serial,
+                        changer_target_port: Some(changer_target_port),
+                        drive_serials,
+                    },
+                    revision,
+                    index: entry.index,
+                });
             }
             applied = applied.max(entry.index);
             if let Ok(bytes) = <[u8; 8]>::try_from(entry.context.as_ref())
@@ -1918,6 +1951,29 @@ fn apply_entry(
     write: bool,
 ) -> Result<Applied> {
     let (scope, command) = decode_command(data, &state.default_library)?;
+    if let Command::OnboardFcBinding { changer_serial, revision, .. } = &command {
+        let Some(control) = state.controls.get_mut(changer_serial)
+            .filter(|_| state.dynamic && scope == GATEWAY && *revision != 0)
+        else {
+            return Ok(Applied::CatalogRejected);
+        };
+        let applied = state.onboard_fc_revisions.entry(changer_serial.clone()).or_default();
+        if *revision < *applied {
+            return Ok(Applied::CatalogRejected);
+        }
+        if *revision > *applied {
+            *applied = *revision;
+            if let Some(old) = control.executor.take()
+                && let Some(runtime) = running.get(changer_serial)
+            {
+                let _ = runtime.runtime.exec.send(ExecRequest::Stop {
+                    round: Some(old.round),
+                    reason: "已应用带库 FC 控制端口切换".into(),
+                });
+            }
+        }
+        return Ok(Applied::Nothing);
+    }
     let control = if state.dynamic {
         state.controls.entry(scope.clone()).or_default()
     } else {

@@ -645,6 +645,35 @@ pub(super) async fn try_collect_cluster_discovery(
     collect_bounded(config, &config.local_scans, &CLUSTER_DISCOVERY_SCANS).await
 }
 
+#[cfg(feature = "fdb")]
+pub(super) async fn collect_local_onboard_scope(
+    config: &DiscoverConfig,
+    scope: &[String],
+) -> std::result::Result<ClusterDiscoveryResponse, String> {
+    let permit = config.local_scans.clone().try_acquire_owned()
+        .map_err(|_| "本节点设备发现并发已满".to_owned())?;
+    let mut managed_serials = config.resolve_managed_serials().await?;
+    for device in scope {
+        managed_serials.remove(device);
+    }
+    let discovery = Arc::clone(&config.discovery);
+    let filter = DiscoveryFilter { managed_serials: managed_serials.clone() };
+    let scope = scope.to_owned();
+    let deadline = std::time::Instant::now() + config.node_timeout;
+    let report = tokio::time::timeout_at(deadline.into(), tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        discovery.discover_attached_scope(&filter, &scope, deadline)
+    })).await.map_err(|_| "复核原带库范围超时".to_owned())?
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    let node = config.local_node_id;
+    Ok(aggregate_cluster_discovery(
+        vec![(node, config.peers.get(&node).cloned(), report)],
+        Vec::new(),
+        &managed_serials,
+    ))
+}
+
 async fn collect_bounded(
     config: &DiscoverConfig,
     local_scans: &Arc<Semaphore>,

@@ -253,6 +253,18 @@ pub trait NodeDeviceDiscovery: Send + Sync {
     ) -> Result<NodeDiscoveryReport> {
         self.discover(filter)
     }
+
+    #[cfg(feature = "fdb")]
+    fn discover_attached_scope(
+        &self,
+        filter: &DiscoveryFilter,
+        serials: &[String],
+        deadline: Instant,
+    ) -> Result<NodeDiscoveryReport> {
+        let _ = serials;
+        self.discover_until(filter, deadline)
+    }
+
 }
 
 /// 动态构造 `DeviceProvider` 所需的目标设备范围。
@@ -1860,6 +1872,21 @@ impl NodeDeviceDiscovery for SgNodeDiscovery {
         remaining_discovery_timeout(Some(deadline), u32::MAX)?;
         Ok(report)
     }
+
+    #[cfg(feature = "fdb")]
+    fn discover_attached_scope(
+        &self,
+        filter: &DiscoveryFilter,
+        serials: &[String],
+        deadline: Instant,
+    ) -> Result<NodeDiscoveryReport> {
+        let report = discover_with_scope(
+            sg_probe_targets()?, filter, Some(&self.lock_dir), Some(deadline), Some(serials),
+        );
+        remaining_discovery_timeout(Some(deadline), u32::MAX)?;
+        Ok(report)
+    }
+
 }
 
 #[cfg(any(test, feature = "onboarding-test-fixtures"))]
@@ -2005,7 +2032,7 @@ fn probe_pr(dev: &dyn ScsiTransport) -> (PrObservation, bool) {
     }
 }
 
-fn probe_changer_dvcid(
+pub(super) fn probe_changer_dvcid(
     dev: &dyn ScsiTransport,
     #[cfg(feature = "fdb")] changer_serial: &str,
     #[cfg(feature = "fdb")] descriptor: &InquiryStandard,
@@ -2274,6 +2301,18 @@ fn discover_with_budget(
     lock_dir: Option<&Path>,
     deadline: Option<Instant>,
 ) -> NodeDiscoveryReport {
+    discover_with_scope(targets, filter, lock_dir, deadline, None)
+}
+
+fn discover_with_scope(
+    targets: Vec<ProbeTarget>,
+    filter: &DiscoveryFilter,
+    lock_dir: Option<&Path>,
+    deadline: Option<Instant>,
+    attached: Option<&[String]>,
+) -> NodeDiscoveryReport {
+    let owns_lock = |serial: &str| attached.is_some_and(|serials| serials.iter().any(|s| s == serial));
+    let lock = |serial: &str| lock_for_discovery(if owns_lock(serial) { None } else { lock_dir }, serial);
     struct ChangerAccum {
         vendor: String,
         product: String,
@@ -2312,14 +2351,16 @@ fn discover_with_budget(
                 .map_err(ToString::to_string),
         };
         let cached_guard = if let Some(serial) = target.cached_serial.as_deref() {
-            if filter.managed_serials.contains(serial) {
+            if filter.managed_serials.contains(serial)
+                || attached.is_some() && target.serial_confirmed && !owns_lock(serial)
+            {
                 if !target.serial_confirmed {
                     unresolved_devices.push(unresolved_device());
                 }
                 skipped.insert(serial.to_owned());
                 continue;
             }
-            match lock_for_discovery(lock_dir, serial) {
+            match lock(serial) {
                 Ok(guard) => guard,
                 Err(error) => {
                     if !target.serial_confirmed {
@@ -2398,7 +2439,7 @@ fn discover_with_budget(
             );
         }
 
-        if filter.managed_serials.contains(&serial) {
+        if filter.managed_serials.contains(&serial) || attached.is_some() && !owns_lock(&serial) {
             skipped.insert(serial);
             continue;
         }
@@ -2406,7 +2447,7 @@ fn discover_with_budget(
             cached_guard
         } else {
             drop(cached_guard);
-            match lock_for_discovery(lock_dir, &serial) {
+            match lock(&serial) {
                 Ok(guard) => guard,
                 Err(error) => {
                     warnings.push(format!("跳过设备 {serial}，无法取得共享探测锁：{error}"));

@@ -332,6 +332,14 @@ impl ScsiTransport for FenceTransport<'_> {
             self.update(update)?;
             self.issued.set(true);
         }
+        else if matches!(self.mode, FenceMode::Initial) {
+            // A retry must still be admitted after a durable onboarding freeze.
+            let update = self.initial_nexus.get().map_or(
+                InitialRegistrationUpdate::Issue,
+                InitialRegistrationUpdate::IssueFrom,
+            );
+            self.update(update)?;
+        }
         if matches!(self.mode, FenceMode::Initial)
             && self
                 .initial_nexus

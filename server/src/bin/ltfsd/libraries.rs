@@ -111,6 +111,24 @@ pub(super) fn run_libraries(
         idle: Duration::from_millis(args.batch_idle_ms),
         max_wait: Duration::from_millis(args.batch_max_wait_ms),
     };
+    let discover_cfg = drive_service.map(|mode| {
+        let discover_registry = registry.clone();
+        tape_rs::daemon::http::discover::DiscoverConfig::new(
+                args.id as u64,
+                client_addrs.clone(),
+                Arc::new(tape_rs::daemon::discovery::SgNodeDiscovery::new()),
+                Arc::new(move || {
+                    let (_, libraries, _) = discover_registry.control_snapshot();
+                    libraries
+                        .into_iter()
+                        .flat_map(|lib| {
+                            std::iter::once(lib.changer_serial).chain(lib.drive_serials.into_iter())
+                        })
+                        .collect()
+                }),
+            )
+            .with_catalog(mode.catalog.clone())
+    });
     let (config, group, attach_tx, attach_handle) = if let Some(mode) = control {
         let value =
             serde_json::from_slice(&std::fs::read(args.data_dir.join("libraries.json"))?)
@@ -180,6 +198,7 @@ pub(super) fn run_libraries(
             .as_ref()
             .ok_or_else(|| tape_rs::error::TapeError::Ltfs("缺少 FDB 受管带库权威清单".into()))?;
         let attach_cfg = tape_rs::daemon::http::onboard::LibraryAttachConfig {
+            discovery: discover_cfg.clone(),
             shared_ie,
             node_id: args.id,
             data_dir: args.data_dir.clone(),
@@ -300,28 +319,16 @@ pub(super) fn run_libraries(
                 gateway.serve(mode.catalog.clone(), registry.clone())?;
             }
             let catalog = mode.catalog.clone();
-            let discover_registry = registry.clone();
-            let discover_cfg = tape_rs::daemon::http::discover::DiscoverConfig::new(
-                args.id as u64,
-                client_addrs.clone(),
-                Arc::new(tape_rs::daemon::discovery::SgNodeDiscovery::new()),
-                Arc::new(move || {
-                    let (_, libraries, _) = discover_registry.control_snapshot();
-                    libraries
-                        .into_iter()
-                        .flat_map(|lib| {
-                            std::iter::once(lib.changer_serial).chain(lib.drive_serials.into_iter())
-                        })
-                        .collect()
-                }),
-            )
-            .with_catalog(catalog.clone());
+            let discover_cfg = discover_cfg.expect("设备服务已配置本机发现");
             let discover = tape_rs::daemon::http::discover::discover_router(discover_cfg.clone());
             let onboard = tape_rs::daemon::http::onboard::onboard_router(
                 tape_rs::daemon::http::onboard::OnboardConfig::new(
                     catalog.clone(),
                     discover_cfg,
                     tx.clone(),
+                ).with_fc_switch_probe(
+                    registry.clone(),
+                    Arc::new(tape_rs::daemon::discovery::SgDeviceProviderFactory::new()),
                 ),
             );
             let control = control::dynamic_control_router(registry.clone(), gateway.status.clone())

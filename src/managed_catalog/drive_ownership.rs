@@ -223,6 +223,8 @@ struct InitialFenceAttempt {
     mutation: Option<(Uuid, InitialPrMutation)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     nexus: Option<FcPrNexus>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    previous_target: bool,
 }
 
 impl InitialFenceAttempt {
@@ -234,6 +236,7 @@ impl InitialFenceAttempt {
             issue: None,
             mutation: None,
             nexus: None,
+            previous_target: false,
         }
     }
 
@@ -259,6 +262,14 @@ pub(crate) enum InitialRegistrationUpdate {
     Reject,
 }
 
+fn onboard_changer_pr_receipt_key(ns: Uuid, serial: &str) -> Vec<u8> {
+    let mut key = key(LIBRARY_ONBOARD_KIND);
+    key.extend_from_slice(b"P/");
+    key.extend_from_slice(ns.as_bytes());
+    append_component(&mut key, serial.as_bytes());
+    key
+}
+
 async fn finish_device_fence(
     tr: &Transaction,
     ns: Uuid,
@@ -275,6 +286,15 @@ async fn finish_device_fence(
             || attempts.iter().any(InitialFenceAttempt::unresolved)
         {
             return Err(CatalogError::OwnerFenced);
+        }
+        if serial == device
+            && library_registry::pending_onboard_at(tr, serial).await?
+                .is_some_and(|record| record.changer_target_port.is_some())
+        {
+            let receipt = onboard_changer_pr_receipt_key(ns, serial);
+            if let Some(nexus) = attempts.last().and_then(|attempt| attempt.nexus) {
+                tr.set(&receipt, &serde_json::to_vec(&(claim, nexus)).unwrap());
+            }
         }
         tr.clear(&key);
     }
@@ -355,6 +375,113 @@ pub(super) async fn library_has_unresolved_initial_pr_at(
     Ok(false)
 }
 
+/// The frozen dispatch gate and the conflict-tracked reads below exclude new
+/// writes racing this transaction. A missing key never settles a possibly
+/// dispatched command. Every accepted key has a corresponding original owner.
+pub(super) async fn settle_onboard_fc_switch_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    device: &str,
+    observed: &PrRegistrationEvidence,
+) -> Result<()> {
+    let ordinary = ordinary_fence_key(ns, serial, device);
+    if ordinary_fence_at(tr, &ordinary).await?.is_some() {
+        return Err(CatalogError::OnboardFenceUnconfirmed);
+    }
+    let quiesced = quiesced_device_key(ns, serial, device);
+    if load_quiesced_device(tr, &quiesced)
+        .await?
+        .is_some_and(|saved| !saved.targets.is_empty())
+    {
+        return Err(CatalogError::OnboardFenceUnconfirmed);
+    }
+
+    let key = initial_fence_key(ns, serial, device);
+    if let Some(raw) = tr.get(&key, false).await? {
+        let mut attempts = decode_initial_attempts(&raw)?;
+        for attempt in &mut attempts {
+            let own = attempt.claim.reservation().0;
+            if attempt.unresolved() {
+                if !observed.confirms(own, attempt.nexus) {
+                    return Err(CatalogError::OnboardFenceUnconfirmed);
+                }
+                if let Some((_, mutation)) = attempt.mutation {
+                    if !mutation.confirmed(own, &observed.status) {
+                        return Err(CatalogError::OnboardFenceUnconfirmed);
+                    }
+                    attempt.mutation = None;
+                } else if attempt.issue.is_some() {
+                    attempt.registered = true;
+                } else {
+                    return Err(CatalogError::OnboardFenceUnconfirmed);
+                }
+            }
+            if device == serial {
+                attempt.previous_target = true;
+            }
+        }
+        let mut confirmed = false;
+        for attempt in &attempts {
+            let own = attempt.claim.reservation().0;
+            if observed.status.keys.contains(&own) {
+                if !attempt.registered || !observed.confirms(own, attempt.nexus) {
+                    return Err(CatalogError::OnboardFenceUnconfirmed);
+                }
+                confirmed = true;
+            }
+        }
+        if !confirmed && attempts.iter().any(|attempt| attempt.registered) {
+            return Err(CatalogError::OnboardFenceUnconfirmed);
+        }
+        initial_fence_predecessor(&attempts, &observed.status)?;
+        tr.set(&key, &encode_initial_attempts(attempts));
+        return Ok(());
+    }
+
+    let claim = if device == serial {
+        recall::settled_release_claim(tr, ns, serial).await?
+    } else {
+        match current(tr, &owner_key(ns, serial, device)).await? {
+            None => None,
+            Some(record) if matches!(record.phase, Phase::Idle) => Some(record.claim),
+            Some(_) => return Err(CatalogError::OnboardFenceUnconfirmed),
+        }
+    };
+    match claim {
+        None if observed.status.keys.is_empty() && observed.status.holder.is_none() => Ok(()),
+        Some(claim) => {
+            let own = claim.reservation().0;
+            if observed.status.keys != [own]
+                || observed.status.holder != Some((own, PR_TYPE_EXCLUSIVE_ACCESS))
+            {
+                return Err(CatalogError::OnboardFenceUnconfirmed);
+            }
+            if device == serial {
+                let receipt = onboard_changer_pr_receipt_key(ns, serial);
+                let raw = tr.get(&receipt, false).await?.ok_or(CatalogError::OnboardFenceUnconfirmed)?;
+                let (prior, nexus): (DeviceClaim, FcPrNexus) = serde_json::from_slice(&raw)
+                    .map_err(|_| CatalogError::Corrupt("机械手原 FC 预留回执损坏"))?;
+                if prior != claim || !observed.confirms(own, Some(nexus)) {
+                    return Err(CatalogError::OnboardFenceUnconfirmed);
+                }
+                recall::fence_changer_for_fc_switch_at(tr, ns, serial, claim).await?;
+                tr.clear(&receipt);
+                tr.set(&key, &encode_initial_attempts(vec![InitialFenceAttempt {
+                    registered: true,
+                    not_issued: false,
+                    nexus: Some(nexus),
+                    previous_target: true,
+                    ..InitialFenceAttempt::new(claim)
+                }]));
+                tr.clear(&quiesced);
+            }
+            Ok(())
+        }
+        _ => Err(CatalogError::OnboardFenceUnconfirmed),
+    }
+}
+
 async fn admit_initial_fence(
     tr: &Transaction,
     ns: Uuid,
@@ -433,6 +560,7 @@ fn initial_fence_plan(
     let prior = initial_fence_predecessor(attempts, observed)?;
     let mut local = attempts.iter().filter(|attempt| {
         attempt.registered
+            && !attempt.previous_target
             && attempt.claim.node == claim.node
             && observed.keys.contains(&attempt.claim.reservation().0)
     });
@@ -1152,6 +1280,9 @@ impl ManagedCatalog {
                             .filter(|saved| saved.prior == prior && prior.node == claim.node)
                             .ok_or(CatalogError::OwnerFenced)?;
                         if dispatch {
+                            if device == serial {
+                                library_registry::require_onboard_changer_round_at(&tr, serial, claim).await?;
+                            }
                             library_registry::require_device_onboard_advance_at(&tr, serial, device).await?;
                             let allowed = if serial == device {
                                 recall::changer_fencing_at(&tr, ns, serial).await? == Some(claim)
@@ -1216,6 +1347,9 @@ impl ManagedCatalog {
                             .filter(|attempt| attempt.claim == claim)
                             .ok_or(CatalogError::OwnerFenced)?;
                         if dispatch {
+                            if device == serial {
+                                library_registry::require_onboard_changer_round_at(&tr, serial, claim).await?;
+                            }
                             library_registry::require_device_onboard_advance_at(
                                 &tr, serial, device,
                             )
@@ -1279,6 +1413,9 @@ impl ManagedCatalog {
                             InitialRegistrationUpdate::Issue
                                 | InitialRegistrationUpdate::IssueFrom(_)
                         ) {
+                            if device == serial {
+                                library_registry::require_onboard_changer_round_at(&tr, serial, claim).await?;
+                            }
                             library_registry::require_device_onboard_advance_at(
                                 &tr, serial, device,
                             )
@@ -1451,6 +1588,9 @@ impl ManagedCatalog {
                             .ok_or(CatalogError::OwnerFenced)?;
                         match (mutation, attempt.mutation) {
                             (Some((mutation, _)), None) => {
+                                if device == serial {
+                                    library_registry::require_onboard_changer_round_at(&tr, serial, claim).await?;
+                                }
                                 library_registry::require_device_onboard_advance_at(
                                     &tr, serial, device,
                                 )

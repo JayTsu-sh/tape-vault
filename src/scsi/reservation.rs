@@ -714,6 +714,15 @@ pub(crate) struct PrRegistrationEvidence {
 
 #[cfg(feature = "fdb")]
 impl PrRegistrationEvidence {
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        Self {
+            status: PrStatus { generation: 0, keys: Vec::new(), holder: None },
+            registrations: Default::default(),
+            scope: None,
+        }
+    }
+
     pub(crate) fn confirms(&self, key: u64, nexus: Option<FcPrNexus>) -> bool {
         nexus.is_some_and(|nexus| {
             self.registrations.get(&key) == Some(&(nexus.initiator, nexus.relative_target))
