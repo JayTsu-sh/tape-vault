@@ -318,9 +318,12 @@ impl ScsiTransport for FenceTransport<'_> {
         }
         if !self.issued.get() {
             // UNIT ATTENTION retries belong to this same logical dispatch.
-            let nexus = matches!(self.mode, FenceMode::Initial)
-                .then(|| FcPrNexus::read(self.io))
-                .flatten();
+            let nexus = if matches!(self.mode, FenceMode::Initial) {
+                self.onboard_changer_nexus
+                    .or_else(|| FcPrNexus::read(self.io))
+            } else {
+                None
+            };
             if self.required_scope.is_some_and(|required| {
                 !nexus.is_some_and(|observed| observed.same_target(required))
             }) {
