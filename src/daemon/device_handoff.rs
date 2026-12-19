@@ -280,8 +280,14 @@ impl ScsiTransport for FenceTransport<'_> {
         timeout: u32,
     ) -> Result<crate::scsi::device::ScsiResult> {
         let pr_out = cdb.first() == Some(&crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT);
-        if pr_out && self.onboard_changer_nexus.is_some_and(|path| !path.is_bound_to(self.io)) {
-            return Err(TapeError::NotReady("纳管机械手的原 FC 发令路径已变化".into()));
+        if pr_out
+            && self
+                .onboard_changer_nexus
+                .is_some_and(|path| !path.is_bound_to(self.io))
+        {
+            return Err(TapeError::NotReady(
+                "纳管机械手的原 FC 发令路径已变化".into(),
+            ));
         }
 
         if pr_out
@@ -400,16 +406,16 @@ pub(super) fn fence_after_intent(
         }
         DeviceFencePlan::Existing(_) => FenceMode::Ordinary,
     };
-    let onboard_changer_nexus = if serial == control.serial
-        && !matches!(mode, FenceMode::Initial)
-        && futures_executor::block_on(control.catalog.get_library_onboard_by_serial(serial))
-            .map_err(catalog)?
-            .is_some_and(|record| {
-                record.phase != crate::managed_catalog::LibraryOnboardPhase::Online
-                    && record.changer_target_port.is_some()
+    let onboard_changer_nexus = if serial == control.serial && !matches!(mode, FenceMode::Initial) {
+        let record =
+            futures_executor::block_on(control.catalog.get_library_onboard_by_serial(serial))
+                .map_err(catalog)?;
+        record
+            .filter(|record| record.phase != crate::managed_catalog::LibraryOnboardPhase::Online)
+            .and_then(|record| {
+                let port = record.changer_target_port?;
+                FcPrNexus::read(device).filter(|nexus| port == format!("0x{:016x}", nexus.target))
             })
-    {
-        FcPrNexus::read(device)
     } else {
         None
     };
@@ -456,8 +462,12 @@ pub(super) fn fence_after_intent(
         && proof.confirms(next.0, Some(nexus))
     {
         futures_executor::block_on(control.catalog.remember_onboard_changer_pr(
-            serial, control.route, claim, nexus,
-        )).map_err(catalog)?;
+            serial,
+            control.route,
+            claim,
+            nexus,
+        ))
+        .map_err(catalog)?;
     }
     Ok(result)
 }

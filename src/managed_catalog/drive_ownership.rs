@@ -429,7 +429,9 @@ pub(super) async fn settle_onboard_fc_switch_at(
                 }
             }
             if device == serial {
-                attempt.previous_target = attempt.nexus.is_none_or(|nexus| nexus.target != alternate_target);
+                attempt.previous_target = attempt
+                    .nexus
+                    .is_none_or(|nexus| nexus.target != alternate_target);
             }
         }
         let mut confirmed = false;
@@ -562,7 +564,9 @@ fn require_initial_target_scope(
             && if attempt.previous_target {
                 scope.is_none() || !observed.keys.contains(&attempt.claim.reservation().0)
             } else {
-                !attempt.nexus.is_some_and(|nexus| scope.is_some_and(|scope| scope.same_target(nexus)))
+                !attempt
+                    .nexus
+                    .is_some_and(|nexus| scope.is_some_and(|scope| scope.same_target(nexus)))
             }
     }) {
         return Err(CatalogError::OnboardFenceUnconfirmed);
@@ -1288,22 +1292,32 @@ impl ManagedCatalog {
         claim: DeviceClaim,
         nexus: FcPrNexus,
     ) -> Result<()> {
-        self.db.run(|tr, _| async move {
-            requests::retry_result(async {
-                let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
-                let record = library_registry::pending_onboard_at(&tr, serial).await?
-                    .ok_or(CatalogError::OwnerFenced)?;
-                let port = format!("0x{:016x}", nexus.target);
-                if record.changer_target_port.as_deref() != Some(port.as_str())
-                    || recall::changer_fencing_at(&tr, ns, serial).await? != Some(claim)
-                {
-                    return Err(CatalogError::OwnerFenced);
-                }
-                library_registry::require_onboard_changer_round_at(&tr, serial, claim).await?;
-                tr.set(&onboard_changer_pr_receipt_key(ns, serial), &serde_json::to_vec(&(claim, nexus)).unwrap());
-                Ok(())
-            }.await)
-        }).await?
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        let record = library_registry::pending_onboard_at(&tr, serial)
+                            .await?
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        let port = format!("0x{:016x}", nexus.target);
+                        if record.changer_target_port.as_deref() != Some(port.as_str())
+                            || recall::changer_fencing_at(&tr, ns, serial).await? != Some(claim)
+                        {
+                            return Err(CatalogError::OwnerFenced);
+                        }
+                        library_registry::require_onboard_changer_round_at(&tr, serial, claim)
+                            .await?;
+                        tr.set(
+                            &onboard_changer_pr_receipt_key(ns, serial),
+                            &serde_json::to_vec(&(claim, nexus)).unwrap(),
+                        );
+                        Ok(())
+                    }
+                    .await,
+                )
+            })
+            .await?
     }
 
     pub(crate) async fn update_quiesced_rekey_target(
@@ -1627,14 +1641,13 @@ impl ManagedCatalog {
                                 for old in &attempts {
                                     let key = old.claim.reservation().0;
                                     if observed.keys.contains(&key)
-                                        && !evidence
-                                            .is_some_and(|proof| {
-                                                if old.previous_target {
-                                                    proof.observes_registration(key, old.nexus)
-                                                } else {
-                                                    proof.confirms(key, old.nexus)
-                                                }
-                                            })
+                                        && !evidence.is_some_and(|proof| {
+                                            if old.previous_target {
+                                                proof.observes_registration(key, old.nexus)
+                                            } else {
+                                                proof.confirms(key, old.nexus)
+                                            }
+                                        })
                                     {
                                         return Err(CatalogError::OnboardFenceUnconfirmed);
                                     }

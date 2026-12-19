@@ -1062,7 +1062,8 @@ impl ManagedCatalog {
         {
             return Err(CatalogError::Invalid("替代控制端口 WWPN 无效"));
         }
-        let alternate_target = port.strip_prefix("0x")
+        let alternate_target = port
+            .strip_prefix("0x")
             .and_then(|hex| u64::from_str_radix(hex, 16).ok())
             .ok_or(CatalogError::Invalid("替代控制端口 WWPN 无效"))?;
         let ts = now_millis();
@@ -1203,7 +1204,6 @@ impl ManagedCatalog {
                     },
                     _ => {}
                 }
-
             }
         }
         Ok((next, pending))
@@ -1990,14 +1990,24 @@ impl ManagedCatalog {
                                     return Ok(None);
                                 }
                                 if device == changer_serial {
-                                    match require_onboard_changer_round_at(&tr, changer_serial, claim).await {
+                                    match require_onboard_changer_round_at(
+                                        &tr,
+                                        changer_serial,
+                                        claim,
+                                    )
+                                    .await
+                                    {
                                         Ok(()) => {}
                                         Err(CatalogError::OwnerFenced) => return Ok(Some(current)),
                                         Err(error) => return Err(error),
                                     }
-                                } else if matches!(onboard_fc_switch_at(&tr, changer_serial).await?,
-                                    Some(OnboardFcSwitch::Preparing { .. } | OnboardFcSwitch::AwaitingRaft(_)))
-                                {
+                                } else if matches!(
+                                    onboard_fc_switch_at(&tr, changer_serial).await?,
+                                    Some(
+                                        OnboardFcSwitch::Preparing { .. }
+                                            | OnboardFcSwitch::AwaitingRaft(_)
+                                    )
+                                ) {
                                     return Ok(Some(current));
                                 }
                                 let owns_failure = if serving_changer {
