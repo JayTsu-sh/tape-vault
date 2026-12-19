@@ -85,6 +85,7 @@ struct FenceTransport<'a> {
     issued: Cell<bool>,
     retrying_register: Cell<bool>,
     initial_nexus: Cell<Option<FcPrNexus>>,
+    onboard_changer_nexus: Option<FcPrNexus>,
     local_registration: Option<(reservation::ReservationKey, FcPrNexus)>,
     required_scope: Option<FcPrNexus>,
     mode: FenceMode,
@@ -279,6 +280,10 @@ impl ScsiTransport for FenceTransport<'_> {
         timeout: u32,
     ) -> Result<crate::scsi::device::ScsiResult> {
         let pr_out = cdb.first() == Some(&crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT);
+        if pr_out && self.onboard_changer_nexus.is_some_and(|path| !path.is_bound_to(self.io)) {
+            return Err(TapeError::NotReady("纳管机械手的原 FC 发令路径已变化".into()));
+        }
+
         if pr_out
             && matches!(self.mode, FenceMode::Initial)
             && let Some(action) = cdb.get(1).map(|byte| byte & 0x1f)
@@ -395,6 +400,19 @@ pub(super) fn fence_after_intent(
         }
         DeviceFencePlan::Existing(_) => FenceMode::Ordinary,
     };
+    let onboard_changer_nexus = if serial == control.serial
+        && !matches!(mode, FenceMode::Initial)
+        && futures_executor::block_on(control.catalog.get_library_onboard_by_serial(serial))
+            .map_err(catalog)?
+            .is_some_and(|record| {
+                record.phase != crate::managed_catalog::LibraryOnboardPhase::Online
+                    && record.changer_target_port.is_some()
+            })
+    {
+        FcPrNexus::read(device)
+    } else {
+        None
+    };
     let transport = FenceTransport {
         io: device,
         control,
@@ -404,6 +422,7 @@ pub(super) fn fence_after_intent(
         issued: Cell::new(false),
         retrying_register: Cell::new(false),
         initial_nexus: Cell::new(None),
+        onboard_changer_nexus,
         local_registration: match &plan {
             DeviceFencePlan::Initial { local, .. } => *local,
             _ => None,
@@ -428,7 +447,19 @@ pub(super) fn fence_after_intent(
             reservation::fence_expected(&transport, next, prior.map(DeviceClaim::reservation))
         }
     };
-    transport.finish(result)
+
+    let result = transport.finish(result)?;
+    if let Some(nexus) = onboard_changer_nexus
+        && matches!(result, reservation::FenceOutcome::Fenced { .. })
+        && nexus.is_bound_to(device)
+        && let Ok(proof) = reservation::read_fc_registration_evidence(device)
+        && proof.confirms(next.0, Some(nexus))
+    {
+        futures_executor::block_on(control.catalog.remember_onboard_changer_pr(
+            serial, control.route, claim, nexus,
+        )).map_err(catalog)?;
+    }
+    Ok(result)
 }
 
 #[tokio::test]

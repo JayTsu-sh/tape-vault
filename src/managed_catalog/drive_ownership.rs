@@ -413,7 +413,7 @@ pub(super) async fn settle_onboard_fc_switch_at(
                     || !original_pr.is_some_and(|original| {
                         original.status == observed.status && original.confirms(own, attempt.nexus)
                     })
-                    || !observed.confirms(own, attempt.nexus)
+                    || !observed.observes_registration(own, attempt.nexus)
                 {
                     return Err(CatalogError::OnboardFenceUnconfirmed);
                 }
@@ -436,7 +436,7 @@ pub(super) async fn settle_onboard_fc_switch_at(
         for attempt in &attempts {
             let own = attempt.claim.reservation().0;
             if observed.status.keys.contains(&own) {
-                if !attempt.registered || !observed.confirms(own, attempt.nexus) {
+                if !attempt.registered || !observed.observes_registration(own, attempt.nexus) {
                     return Err(CatalogError::OnboardFenceUnconfirmed);
                 }
                 confirmed = true;
@@ -476,7 +476,7 @@ pub(super) async fn settle_onboard_fc_switch_at(
                     .ok_or(CatalogError::OnboardFenceUnconfirmed)?;
                 let (prior, nexus): (DeviceClaim, FcPrNexus) = serde_json::from_slice(&raw)
                     .map_err(|_| CatalogError::Corrupt("机械手原 FC 预留回执损坏"))?;
-                if prior != claim || !observed.confirms(own, Some(nexus)) {
+                if prior != claim || !observed.observes_registration(own, Some(nexus)) {
                     return Err(CatalogError::OnboardFenceUnconfirmed);
                 }
                 recall::fence_changer_for_fc_switch_at(tr, ns, serial, claim).await?;
@@ -555,12 +555,15 @@ fn initial_fence_predecessor(
 fn require_initial_target_scope(
     attempts: &[InitialFenceAttempt],
     scope: Option<FcPrNexus>,
+    observed: &PrStatus,
 ) -> Result<()> {
     if attempts.iter().any(|attempt| {
         attempt.registered
-            && !attempt
-                .nexus
-                .is_some_and(|nexus| scope.is_some_and(|scope| scope.same_target(nexus)))
+            && if attempt.previous_target {
+                scope.is_none() || !observed.keys.contains(&attempt.claim.reservation().0)
+            } else {
+                !attempt.nexus.is_some_and(|nexus| scope.is_some_and(|scope| scope.same_target(nexus)))
+            }
     }) {
         return Err(CatalogError::OnboardFenceUnconfirmed);
     }
@@ -573,7 +576,7 @@ fn initial_fence_plan(
     observed: &PrStatus,
     scope: Option<FcPrNexus>,
 ) -> Result<DeviceFencePlan> {
-    require_initial_target_scope(attempts, scope)?;
+    require_initial_target_scope(attempts, scope, observed)?;
     let prior = initial_fence_predecessor(attempts, observed)?;
     let mut local = attempts.iter().filter(|attempt| {
         attempt.registered
@@ -1276,6 +1279,33 @@ pub(in crate::managed_catalog) async fn require_at(
 }
 
 impl ManagedCatalog {
+    /// Retain positive read-back of the FC nexus that performed an ordinary
+    /// or quiesced fencing sequence before the pending changer becomes ready.
+    pub(crate) async fn remember_onboard_changer_pr(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        nexus: FcPrNexus,
+    ) -> Result<()> {
+        self.db.run(|tr, _| async move {
+            requests::retry_result(async {
+                let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                let record = library_registry::pending_onboard_at(&tr, serial).await?
+                    .ok_or(CatalogError::OwnerFenced)?;
+                let port = format!("0x{:016x}", nexus.target);
+                if record.changer_target_port.as_deref() != Some(port.as_str())
+                    || recall::changer_fencing_at(&tr, ns, serial).await? != Some(claim)
+                {
+                    return Err(CatalogError::OwnerFenced);
+                }
+                library_registry::require_onboard_changer_round_at(&tr, serial, claim).await?;
+                tr.set(&onboard_changer_pr_receipt_key(ns, serial), &serde_json::to_vec(&(claim, nexus)).unwrap());
+                Ok(())
+            }.await)
+        }).await?
+    }
+
     pub(crate) async fn update_quiesced_rekey_target(
         &self,
         serial: &str,
@@ -1598,7 +1628,13 @@ impl ManagedCatalog {
                                     let key = old.claim.reservation().0;
                                     if observed.keys.contains(&key)
                                         && !evidence
-                                            .is_some_and(|proof| proof.confirms(key, old.nexus))
+                                            .is_some_and(|proof| {
+                                                if old.previous_target {
+                                                    proof.observes_registration(key, old.nexus)
+                                                } else {
+                                                    proof.confirms(key, old.nexus)
+                                                }
+                                            })
                                     {
                                         return Err(CatalogError::OnboardFenceUnconfirmed);
                                     }

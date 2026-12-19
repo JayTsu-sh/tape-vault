@@ -710,6 +710,7 @@ pub(crate) struct PrRegistrationEvidence {
     pub(crate) status: PrStatus,
     registrations: std::collections::BTreeMap<u64, (u64, u16)>,
     pub(crate) scope: Option<FcPrNexus>,
+    target_ports: std::collections::BTreeMap<u64, u16>,
 }
 
 #[cfg(feature = "fdb")]
@@ -724,6 +725,7 @@ impl PrRegistrationEvidence {
             },
             registrations: Default::default(),
             scope: None,
+            target_ports: Default::default(),
         }
     }
 
@@ -733,6 +735,16 @@ impl PrRegistrationEvidence {
                 && self.scope.is_some_and(|scope| scope.same_target(nexus))
         })
     }
+
+    /// A switch may see a registration from another port of the same PR
+    /// domain. This observes it without settling an unknown original dispatch.
+    pub(crate) fn observes_registration(&self, key: u64, nexus: Option<FcPrNexus>) -> bool {
+        self.confirms(key, nexus) || nexus.is_some_and(|nexus| {
+            self.registrations.get(&key) == Some(&(nexus.initiator, nexus.relative_target))
+                && self.target_ports.get(&nexus.target) == Some(&nexus.relative_target)
+        })
+    }
+
 }
 
 /// Match the complete READ FULL STATUS to the separately read keys and holder.
@@ -782,10 +794,23 @@ pub(crate) fn read_fc_registration_evidence(
     } else {
         Some(FcPrNexus::read(dev).ok_or_else(inconsistent)?)
     };
+    let target_ports = if scope.is_some_and(|path| {
+        registrations.values().any(|(_, relative)| *relative != path.relative_target)
+    }) {
+        let ports = super::inquiry::read_fc_target_port_map(dev).unwrap_or_default();
+        if scope.is_some_and(|path| ports.get(&path.target) == Some(&path.relative_target)) {
+            ports
+        } else {
+            Default::default()
+        }
+    } else {
+        Default::default()
+    };
     Ok(PrRegistrationEvidence {
         status,
         registrations,
         scope,
+        target_ports,
     })
 }
 
