@@ -749,15 +749,27 @@ async fn initial_fence_retains_an_issued_registration_until_its_receipt() {
     let issued = DeviceClaim { node: 2, round: 20 };
     let successor = DeviceClaim { node: 3, round: 30 };
     let after_rejection = DeviceClaim { node: 1, round: 40 };
+    let nexus = FcPrNexus {
+        initiator: 0x5000_0000_0000_0002,
+        target: 0x5000_0000_0000_005d,
+        relative_target: 2,
+    };
     for device in [&serial, &drive] {
         let begin = async |claim, observed: &PrStatus| {
             if device == &serial {
                 catalog
-                    .begin_recall_changer(&serial, route, claim, observed)
+                    .begin_recall_changer_on_target(&serial, route, claim, observed, Some(nexus))
                     .await
             } else {
                 catalog
-                    .begin_drive_read_fence(&serial, route, device, claim, observed)
+                    .begin_drive_read_fence_on_target(
+                        &serial,
+                        route,
+                        device,
+                        claim,
+                        observed,
+                        Some(nexus),
+                    )
                     .await
             }
         };
@@ -781,10 +793,10 @@ async fn initial_fence_retains_an_issued_registration_until_its_receipt() {
                 .is_err()
         );
         let issue = Uuid::new_v4();
-        update(issued, issue, InitialRegistrationUpdate::Issue)
+        update(issued, issue, InitialRegistrationUpdate::IssueFrom(nexus))
             .await
             .unwrap();
-        update(issued, issue, InitialRegistrationUpdate::Issue)
+        update(issued, issue, InitialRegistrationUpdate::IssueFrom(nexus))
             .await
             .unwrap();
         assert!(
