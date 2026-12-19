@@ -408,7 +408,7 @@ pub(super) fn fence_after_intent(
         }
         DeviceFencePlan::Existing(_) => FenceMode::Ordinary,
     };
-    let onboard_changer_nexus = if serial == control.serial && !matches!(mode, FenceMode::Initial) {
+    let onboard_changer_nexus = if serial == control.serial {
         let record =
             futures_executor::block_on(control.catalog.get_library_onboard_by_serial(serial))
                 .map_err(catalog)?;
@@ -461,6 +461,7 @@ pub(super) fn fence_after_intent(
 
     let result = transport.finish(result)?;
     if let Some(nexus) = onboard_changer_nexus
+        && !matches!(mode, FenceMode::Initial)
         && matches!(result, reservation::FenceOutcome::Fenced { .. })
     {
         let proof = reservation::read_fc_registration_evidence(device)?;
@@ -478,6 +479,59 @@ pub(super) fn fence_after_intent(
         .map_err(catalog)?;
     }
     Ok(result)
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟机械手"]
+async fn pending_fc_changer_never_dispatches_through_a_different_target() {
+    use crate::managed_catalog::{LibraryOnboardInput, LibraryOnboardOutcome, ManagedCatalog};
+    use crate::scsi::{cdb::opcode, onboarding_test_fixture::SimLibrary};
+    use std::sync::Arc;
+
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+    let namespace = uuid::Uuid::new_v4();
+    let serial = format!("FC-WRONG-{namespace}");
+    let drive = format!("D-{namespace}");
+    let LibraryOnboardOutcome::Admitted { route, .. } = catalog
+        .admit_library_onboard(LibraryOnboardInput {
+            changer_serial: serial.clone(),
+            namespace,
+            name: None,
+            changer_target_port: Some("0x5000a00000000001".into()),
+            requested_changer_target_port: Some("0x5000a00000000001".into()),
+            auto_resume: Some(false),
+            drive_serials: vec![drive.clone()],
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("首次纳管未受理")
+    };
+    let library = SimLibrary::with_serials(serial.clone(), vec![drive], 1, 1);
+    library.enable_changer_pr();
+    library.set_changer_pr_nexus(2, 0x5000000000000001, 2);
+    let wrong = library.changer_as(2);
+    let claim = DeviceClaim { node: 1, round: 10 };
+    let observed = reservation::read_handoff_status(&wrong).unwrap();
+    let plan = catalog
+        .begin_recall_changer_on_target(&serial, route, claim, &observed, FcPrNexus::read(&wrong))
+        .await
+        .unwrap();
+    let control = DeviceCatalog {
+        serial: serial.clone(),
+        route,
+        catalog,
+        storage: Default::default(),
+    };
+    assert!(fence_after_intent(&control, &serial, &wrong, claim, plan, &observed).is_err());
+    assert!(
+        !wrong
+            .command_log()
+            .iter()
+            .any(|&cdb| cdb == opcode::PERSISTENT_RESERVE_OUT)
+    );
 }
 
 #[tokio::test]
