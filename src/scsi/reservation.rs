@@ -679,7 +679,7 @@ impl FcPrNexus {
             target: target.wwpn,
             relative_target,
         };
-        (nexus.valid() && nexus.is_bound_to(dev)).then_some(nexus)
+        (nexus.valid() && nexus.matches_path_metadata(dev)).then_some(nexus)
     }
 
     pub(crate) fn valid(self) -> bool {
@@ -691,6 +691,10 @@ impl FcPrNexus {
     }
 
     pub(crate) fn is_bound_to(self, dev: &dyn ScsiTransport) -> bool {
+        Self::read(dev) == Some(self)
+    }
+
+    fn matches_path_metadata(self, dev: &dyn ScsiTransport) -> bool {
         dev.pr_initiator_port() == Some(self.initiator)
             && dev.pr_target_port().is_some_and(|target| {
                 target.wwpn == self.target
@@ -887,6 +891,62 @@ pub fn ownership_lost(e: &TapeError) -> bool {
 #[cfg(test)]
 mod bracketed_read_tests {
     use super::*;
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn fc_nexus_binding_rechecks_the_rtpi_when_only_wwpn_is_in_path_metadata() {
+        use crate::scsi::{device::ScsiResult, sense::SenseInfo, transport::FcTargetPort};
+
+        const TARGET: u64 = 0x5000_e111_7018_605d;
+        struct FcPath(std::cell::Cell<u16>);
+
+        impl ScsiTransport for FcPath {
+            fn identity(&self) -> &str {
+                "bound FC target"
+            }
+
+            fn pr_initiator_port(&self) -> Option<u64> {
+                Some(0x5000_0000_0000_0001)
+            }
+
+            fn pr_target_port(&self) -> Option<FcTargetPort> {
+                Some(FcTargetPort {
+                    wwpn: TARGET,
+                    relative_id: None,
+                })
+            }
+
+            fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+                unreachable!()
+            }
+
+            fn execute_read(&self, cdb: &[u8], buf: &mut [u8], _: u32) -> Result<ScsiResult> {
+                assert!(matches!(cdb, [0x12, 1, 0x83, ..]));
+                let mut page = vec![0x08, 0x83, 0, 20, 0x01, 0x93, 0, 8];
+                page.extend(TARGET.to_be_bytes());
+                page.extend([0x01, 0x94, 0, 4, 0, 0]);
+                page.extend(self.0.get().to_be_bytes());
+                buf[..page.len()].copy_from_slice(&page);
+                Ok(ScsiResult {
+                    status: 0,
+                    sense: SenseInfo::from_bytes(&[]),
+                    transferred: page.len(),
+                    duration_ms: 0,
+                })
+            }
+
+            fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+                unreachable!()
+            }
+        }
+
+        let path = FcPath(std::cell::Cell::new(2));
+        let original = FcPrNexus::read(&path).unwrap();
+        assert!(original.is_bound_to(&path));
+        path.0.set(1);
+        assert!(!original.is_bound_to(&path));
+        assert_eq!(FcPrNexus::read(&path).unwrap().relative_target, 1);
+    }
 
     #[cfg(feature = "fdb")]
     #[test]
