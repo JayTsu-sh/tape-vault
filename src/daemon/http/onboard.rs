@@ -2725,6 +2725,11 @@ fn run_library_attacher_loop(
                 match backend.load_managed(&serial) {
                     Ok(Some((managed, route))) => {
                         if managed.to_library_config() != lib {
+                            // A follower may commit the original log entry after
+                            // FDB has staged an alternate control port.
+                            if managed.drive_serials == lib.drive_serials {
+                                continue;
+                            }
                             let reason = format!(
                                 "catalog_mismatch: Raft 复制的带库 {serial} 设备范围与 FDB 权威记录不一致"
                             );

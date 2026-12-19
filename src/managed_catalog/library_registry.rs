@@ -792,6 +792,7 @@ async fn try_complete_onboarding_at(
     }
     let updated =
         transition_onboard_record(current, LibraryOnboardPhase::Online, None, now_millis())?;
+    tr.clear(&drive_ownership::onboard_changer_pr_receipt_key(ns, serial));
     tr.set(
         &onboard_record_key(serial),
         &encode_onboard_record(&updated),
@@ -1061,6 +1062,9 @@ impl ManagedCatalog {
         {
             return Err(CatalogError::Invalid("替代控制端口 WWPN 无效"));
         }
+        let alternate_target = port.strip_prefix("0x")
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+            .ok_or(CatalogError::Invalid("替代控制端口 WWPN 无效"))?;
         let ts = now_millis();
         self.db
             .run(|tr, _| async move {
@@ -1111,6 +1115,7 @@ impl ManagedCatalog {
                                 device,
                                 observed,
                                 original_pr,
+                                alternate_target,
                             )
                             .await?;
                         }
@@ -1187,17 +1192,18 @@ impl ManagedCatalog {
         let mut pending = Vec::new();
         for (library, receipt) in libraries.into_iter().zip(reads) {
             if receipt.await?.as_deref() != Some(library.namespace.as_bytes().as_slice()) {
-                match require_onboard_advance_at(&tr, &library.changer_serial).await {
-                    Ok(()) => match onboard_fc_switch_at(&tr, &library.changer_serial).await? {
-                        Some(OnboardFcSwitch::AwaitingRaft(revision)) => {
-                            pending.push((library.to_library_config(), revision))
-                        }
-                        None => pending.push((library.to_library_config(), 0)),
-                        _ => {}
+                match onboard_fc_switch_at(&tr, &library.changer_serial).await? {
+                    Some(OnboardFcSwitch::AwaitingRaft(revision)) => {
+                        pending.push((library.to_library_config(), revision));
+                    }
+                    None => match require_onboard_advance_at(&tr, &library.changer_serial).await {
+                        Ok(()) => pending.push((library.to_library_config(), 0)),
+                        Err(CatalogError::OnboardPaused) => {}
+                        Err(error) => return Err(error),
                     },
-                    Err(CatalogError::OnboardPaused) => {}
-                    Err(error) => return Err(error),
+                    _ => {}
                 }
+
             }
         }
         Ok((next, pending))
@@ -1982,6 +1988,17 @@ impl ManagedCatalog {
                                 .await?;
                                 if ns != current.namespace {
                                     return Ok(None);
+                                }
+                                if device == changer_serial {
+                                    match require_onboard_changer_round_at(&tr, changer_serial, claim).await {
+                                        Ok(()) => {}
+                                        Err(CatalogError::OwnerFenced) => return Ok(Some(current)),
+                                        Err(error) => return Err(error),
+                                    }
+                                } else if matches!(onboard_fc_switch_at(&tr, changer_serial).await?,
+                                    Some(OnboardFcSwitch::Preparing { .. } | OnboardFcSwitch::AwaitingRaft(_)))
+                                {
+                                    return Ok(Some(current));
                                 }
                                 let owns_failure = if serving_changer {
                                     drive_ownership::recall::inventory_changer_at(

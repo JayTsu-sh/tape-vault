@@ -262,7 +262,7 @@ pub(crate) enum InitialRegistrationUpdate {
     Reject,
 }
 
-fn onboard_changer_pr_receipt_key(ns: Uuid, serial: &str) -> Vec<u8> {
+pub(super) fn onboard_changer_pr_receipt_key(ns: Uuid, serial: &str) -> Vec<u8> {
     let mut key = key(LIBRARY_ONBOARD_KIND);
     key.extend_from_slice(b"P/");
     key.extend_from_slice(ns.as_bytes());
@@ -386,6 +386,7 @@ pub(super) async fn settle_onboard_fc_switch_at(
     device: &str,
     observed: &PrRegistrationEvidence,
     original_pr: Option<&PrRegistrationEvidence>,
+    alternate_target: u64,
 ) -> Result<()> {
     let ordinary = ordinary_fence_key(ns, serial, device);
     if ordinary_fence_at(tr, &ordinary).await?.is_some() {
@@ -428,7 +429,7 @@ pub(super) async fn settle_onboard_fc_switch_at(
                 }
             }
             if device == serial {
-                attempt.previous_target = true;
+                attempt.previous_target = attempt.nexus.is_none_or(|nexus| nexus.target != alternate_target);
             }
         }
         let mut confirmed = false;
@@ -486,7 +487,7 @@ pub(super) async fn settle_onboard_fc_switch_at(
                         registered: true,
                         not_issued: false,
                         nexus: Some(nexus),
-                        previous_target: true,
+                        previous_target: nexus.target != alternate_target,
                         ..InitialFenceAttempt::new(claim)
                     }]),
                 );
