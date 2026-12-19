@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::scsi::reservation::{
-    PR_TYPE_EXCLUSIVE_ACCESS, PrRegistrationEvidence, PrStatus, ReservationKey,
+    FcPrNexus, PR_TYPE_EXCLUSIVE_ACCESS, PrRegistrationEvidence, PrStatus, ReservationKey,
 };
 
 pub(super) mod recall;
@@ -221,7 +221,8 @@ struct InitialFenceAttempt {
     issue: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mutation: Option<(Uuid, InitialPrMutation)>,
-    initiator: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nexus: Option<FcPrNexus>,
 }
 
 impl InitialFenceAttempt {
@@ -232,7 +233,7 @@ impl InitialFenceAttempt {
             not_issued: true,
             issue: None,
             mutation: None,
-            initiator: None,
+            nexus: None,
         }
     }
 
@@ -243,7 +244,7 @@ impl InitialFenceAttempt {
 
 pub(crate) enum DeviceFencePlan {
     Initial {
-        local: Option<ReservationKey>,
+        local: Option<(ReservationKey, FcPrNexus)>,
         prior: Option<DeviceClaim>,
     },
     Existing(Option<DeviceClaim>),
@@ -252,7 +253,7 @@ pub(crate) enum DeviceFencePlan {
 #[derive(Clone, Copy)]
 pub(crate) enum InitialRegistrationUpdate {
     Issue,
-    IssueFrom(u64),
+    IssueFrom(FcPrNexus),
     Confirm,
     Reject,
 }
@@ -296,7 +297,7 @@ struct InitialFenceJournal {
 
 fn encode_initial_attempts(attempts: Vec<InitialFenceAttempt>) -> Vec<u8> {
     serde_json::to_vec(&InitialFenceJournal {
-        version: 2,
+        version: 3,
         attempts,
     })
     .unwrap()
@@ -305,7 +306,14 @@ fn encode_initial_attempts(attempts: Vec<InitialFenceAttempt>) -> Vec<u8> {
 fn decode_initial_attempts(raw: &[u8]) -> Result<Vec<InitialFenceAttempt>> {
     let journal: InitialFenceJournal = serde_json::from_slice(raw)
         .map_err(|_| CatalogError::Corrupt("首次设备隔离意图格式不支持"))?;
-    if journal.version != 2 || journal.attempts.is_empty() {
+    if !matches!(journal.version, 2 | 3)
+        || journal.attempts.is_empty()
+        || journal.attempts.iter().any(|attempt| {
+            attempt
+                .nexus
+                .is_some_and(|nexus| journal.version != 3 || !nexus.valid())
+        })
+    {
         return Err(CatalogError::Corrupt("首次设备隔离意图版本或范围无效"));
     }
     Ok(journal.attempts)
@@ -421,12 +429,20 @@ fn initial_fence_plan(
     observed: &PrStatus,
 ) -> Result<DeviceFencePlan> {
     let prior = initial_fence_predecessor(attempts, observed)?;
-    let mut local = attempts
-        .iter()
-        .filter(|attempt| attempt.registered)
-        .map(|attempt| attempt.claim)
-        .filter(|old| old.node == claim.node && observed.keys.contains(&old.reservation().0));
-    let local_key = local.next().map(DeviceClaim::reservation);
+    let mut local = attempts.iter().filter(|attempt| {
+        attempt.registered
+            && attempt.claim.node == claim.node
+            && observed.keys.contains(&attempt.claim.reservation().0)
+    });
+    let local_key = local
+        .next()
+        .map(|attempt| {
+            attempt
+                .nexus
+                .map(|nexus| (attempt.claim.reservation(), nexus))
+                .ok_or(CatalogError::OnboardFenceUnconfirmed)
+        })
+        .transpose()?;
     if local.next().is_some() {
         return Err(CatalogError::OwnerFenced);
     }
@@ -1270,8 +1286,8 @@ impl ManagedCatalog {
                             {
                                 attempt.not_issued = false;
                                 attempt.issue = Some(issue);
-                                attempt.initiator = match update {
-                                    InitialRegistrationUpdate::IssueFrom(port) => Some(port),
+                                attempt.nexus = match update {
+                                    InitialRegistrationUpdate::IssueFrom(nexus) => Some(nexus),
                                     _ => None,
                                 };
                             }
@@ -1339,7 +1355,7 @@ impl ManagedCatalog {
                             .filter(|attempt| attempt.claim.round <= reader.round)
                             .ok_or(CatalogError::OwnerFenced)?;
                         if !attempt.unresolved()
-                            || !observed.confirms(attempt.claim.reservation().0, attempt.initiator)
+                            || !observed.confirms(attempt.claim.reservation().0, attempt.nexus)
                         {
                             return Ok(());
                         }
@@ -1393,7 +1409,7 @@ impl ManagedCatalog {
                                     let key = old.claim.reservation().0;
                                     if observed.keys.contains(&key)
                                         && !evidence
-                                            .is_some_and(|proof| proof.confirms(key, old.initiator))
+                                            .is_some_and(|proof| proof.confirms(key, old.nexus))
                                     {
                                         return Err(CatalogError::OnboardFenceUnconfirmed);
                                     }

@@ -57,6 +57,184 @@ pub(crate) fn fc_target_port_for_device(
     normalize_fc_target_port(value.trim()).map(Some)
 }
 
+/// Binary, FC, target-port NAA designator used to bind the relative port.
+pub(super) fn fc_target_naa(header: &[u8; 4], body: &[u8]) -> Option<u64> {
+    let naa: [u8; 8] = body.try_into().ok()?;
+    (header[..3] == [0x01, 0x93, 0] && naa[0] >> 4 == 5).then(|| u64::from_be_bytes(naa))
+}
+
+#[cfg(feature = "fdb")]
+fn read_fc_port_vpd(dev: &dyn ScsiTransport, page: u8) -> Option<Vec<u8>> {
+    const ALLOCATION: u16 = 4096;
+    let mut data = vec![0; usize::from(ALLOCATION)];
+    let reply = dev
+        .execute_read(&cdb::inquiry_vpd(page, ALLOCATION), &mut data, 10_000)
+        .ok()?;
+    data.truncate(reply.good_transfer(data.len()).ok()?);
+    let (header, payload) = data.split_first_chunk::<4>()?;
+    (matches!(header[0], 0x01 | 0x08)
+        && header[1] == page
+        && usize::from(u16::from_be_bytes([header[2], header[3]])) == payload.len())
+    .then_some(data)
+}
+
+#[cfg(feature = "fdb")]
+fn fc_port_designators(mut data: &[u8]) -> Option<(Option<u64>, Option<u16>)> {
+    let mut target = None;
+    let mut relative = None;
+    while !data.is_empty() {
+        let (header, body) = data.split_first_chunk::<4>()?;
+        let (value, rest) = body.split_at_checked(usize::from(header[3]))?;
+        data = rest;
+        if let Some(port) = fc_target_naa(header, value)
+            && target.replace(port).is_some()
+        {
+            return None;
+        }
+        if header[..3] == [0x01, 0x94, 0] {
+            let [0, 0, hi, lo] = value else { return None };
+            let relative_id = u16::from_be_bytes([*hi, *lo]);
+            if relative_id == 0 || relative.replace(relative_id).is_some() {
+                return None;
+            }
+        }
+    }
+    Some((target, relative))
+}
+
+#[cfg(feature = "fdb")]
+pub(super) fn read_fc_relative_target_port(dev: &dyn ScsiTransport, wwpn: u64) -> Option<u16> {
+    let mut addressed_relative = None;
+    if let Some(vpd) = read_fc_port_vpd(dev, 0x83) {
+        let (port, relative) = fc_port_designators(&vpd[4..])?;
+        if let Some(port) = port {
+            if port != wwpn {
+                return None;
+            }
+            if relative.is_some() {
+                return relative;
+            }
+        }
+        addressed_relative = relative;
+    }
+    // IBM changers can expose the WWPN-to-RTPI mapping only on the SCSI Ports page.
+    let mapping = read_fc_target_port_map(dev)?;
+    let relative = mapping.get(&wwpn).copied()?;
+    addressed_relative
+        .is_none_or(|value| value == relative)
+        .then_some(relative)
+}
+
+#[cfg(feature = "fdb")]
+pub(super) fn read_fc_target_port_map(
+    dev: &dyn ScsiTransport,
+) -> Option<std::collections::BTreeMap<u64, u16>> {
+    let vpd = read_fc_port_vpd(dev, 0x88)?;
+    let mut ports = &vpd[4..];
+    let mut mapping = std::collections::BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
+    while !ports.is_empty() {
+        let (descriptor, body) = ports.split_first_chunk::<8>()?;
+        let relative = u16::from_be_bytes([descriptor[2], descriptor[3]]);
+        if relative == 0 || !seen.insert(relative) {
+            return None;
+        }
+        let transport_length = usize::from(u16::from_be_bytes([descriptor[6], descriptor[7]]));
+        let (target_header, target_body) =
+            body.get(transport_length..)?.split_first_chunk::<4>()?;
+        let target_length = usize::from(u16::from_be_bytes([target_header[2], target_header[3]]));
+        let (target, remaining) = target_body.split_at_checked(target_length)?;
+        ports = remaining;
+        let (port, named_relative) = fc_port_designators(target)?;
+        if named_relative.is_some_and(|value| value != relative) {
+            return None;
+        }
+        if let Some(port) = port
+            && mapping.insert(port, relative).is_some()
+        {
+            return None;
+        }
+    }
+    Some(mapping)
+}
+
+#[cfg(all(test, feature = "fdb"))]
+#[test]
+fn fc_relative_target_port_requires_a_unique_well_formed_wwpn_mapping() {
+    use crate::scsi::device::ScsiResult;
+    use crate::scsi::sense::SenseInfo;
+
+    struct InquiryPages(Vec<u8>, Vec<u8>);
+    impl ScsiTransport for InquiryPages {
+        fn identity(&self) -> &str {
+            "sim:FC INQUIRY"
+        }
+
+        fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+            unreachable!()
+        }
+
+        fn execute_read(&self, cdb: &[u8], buf: &mut [u8], _: u32) -> Result<ScsiResult> {
+            let page = match cdb {
+                [0x12, 1, 0x83, ..] => &self.0,
+                [0x12, 1, 0x88, ..] => &self.1,
+                _ => unreachable!(),
+            };
+            buf[..page.len()].copy_from_slice(page);
+            Ok(ScsiResult {
+                status: 0,
+                sense: SenseInfo::from_bytes(&[]),
+                transferred: page.len(),
+                duration_ms: 0,
+            })
+        }
+
+        fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+            unreachable!()
+        }
+    }
+
+    const PORT_1: u64 = 0x5000_e111_7018_605c;
+    const PORT_2: u64 = 0x5000_e111_7018_605d;
+    fn page(page_code: u8, payload: &[u8]) -> Vec<u8> {
+        let mut data = vec![8, page_code];
+        data.extend((payload.len() as u16).to_be_bytes());
+        data.extend(payload);
+        data
+    }
+    fn descriptor(relative: u16, wwpn: u64) -> Vec<u8> {
+        let mut row = vec![0, 0];
+        row.extend(relative.to_be_bytes());
+        row.extend([0, 0, 0, 0, 0, 0, 0, 12, 0x01, 0x93, 0, 8]);
+        row.extend(wwpn.to_be_bytes());
+        row
+    }
+    let vpd83 = page(0x83, &[]);
+    let ports = [descriptor(1, PORT_1), descriptor(2, PORT_2)].concat();
+    assert_eq!(
+        read_fc_relative_target_port(&InquiryPages(vpd83.clone(), page(0x88, &ports)), PORT_2),
+        Some(2)
+    );
+    let duplicate = [ports.clone(), descriptor(3, PORT_2)].concat();
+    assert_eq!(
+        read_fc_relative_target_port(&InquiryPages(vpd83.clone(), page(0x88, &duplicate)), PORT_2),
+        None
+    );
+    let mut truncated = page(0x88, &ports);
+    truncated.pop();
+    assert_eq!(
+        read_fc_relative_target_port(&InquiryPages(vpd83, truncated), PORT_2),
+        None
+    );
+
+    let mut addressed = vec![0x01, 0x93, 0, 8];
+    addressed.extend(PORT_1.to_be_bytes());
+    addressed.extend([0x01, 0x94, 0, 4, 0, 0, 0, 1]);
+    let device = InquiryPages(page(0x83, &addressed), page(0x88, &ports));
+    assert_eq!(read_fc_relative_target_port(&device, PORT_1), Some(1));
+    assert_eq!(read_fc_relative_target_port(&device, PORT_2), None);
+}
+
 /// 标准 INQUIRY 返回的基础字段。
 #[derive(Debug, Clone)]
 pub struct InquiryStandard {

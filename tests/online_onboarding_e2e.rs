@@ -3634,6 +3634,9 @@ async fn third_node_resumes_after_register_ack_loss_and_pr_reads_fail() {
         fn pr_initiator_port(&self) -> Option<u64> {
             self.drive.pr_initiator_port()
         }
+        fn pr_target_port(&self) -> Option<tape_rs::scsi::transport::FcTargetPort> {
+            self.drive.pr_target_port()
+        }
         fn identity(&self) -> &str {
             self.drive.identity()
         }

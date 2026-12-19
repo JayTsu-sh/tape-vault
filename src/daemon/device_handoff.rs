@@ -5,7 +5,7 @@ use crate::managed_catalog::{
     DeviceClaim, DeviceFencePlan, DeviceReleaseWork, InitialPrMutation, InitialRegistrationUpdate,
 };
 use crate::scsi::{
-    reservation,
+    reservation::{self, FcPrNexus},
     transport::{ScsiTransport, ScsiWriteDispatch},
 };
 use std::cell::Cell;
@@ -80,7 +80,8 @@ struct FenceTransport<'a> {
     issue: uuid::Uuid,
     issued: Cell<bool>,
     retrying_register: Cell<bool>,
-    initial_initiator: Cell<Option<u64>>,
+    initial_nexus: Cell<Option<FcPrNexus>>,
+    local_registration: Option<(reservation::ReservationKey, FcPrNexus)>,
     mode: FenceMode,
 }
 
@@ -205,14 +206,12 @@ impl FenceTransport<'_> {
         };
         update(Some((mutation, evidence.as_ref())))?;
         if self
-            .initial_initiator
+            .initial_nexus
             .get()
-            .is_some_and(|port| self.io.pr_initiator_port() != Some(port))
+            .is_some_and(|nexus| !nexus.is_bound_to(self.io))
         {
             update(None)?;
-            return Err(TapeError::NotReady(
-                "首次隔离的 FC initiator 在发令前已变化".into(),
-            ));
+            return Err(TapeError::NotReady("首次隔离的 FC 发令路径已变化".into()));
         }
         let result = match self.io.execute_write_with_dispatch(cdb, data, timeout) {
             ScsiWriteDispatch::NotDispatched(error) => {
@@ -301,24 +300,35 @@ impl ScsiTransport for FenceTransport<'_> {
         }
         if !self.issued.get() {
             // UNIT ATTENTION retries belong to this same logical dispatch.
-            let initiator = self.io.pr_initiator_port();
-            let update = initiator.map_or(
+            let nexus = matches!(self.mode, FenceMode::Initial)
+                .then(|| FcPrNexus::read(self.io))
+                .flatten();
+            if let Some((key, prior)) = self.local_registration
+                && (nexus != Some(prior)
+                    || !reservation::read_fc_registration_evidence(self.io)?
+                        .confirms(key.0, Some(prior)))
+            {
+                return Err(TapeError::NotReady(
+                    "首次 REGISTER 无法确认原 FC 发令路径和注册".into(),
+                ));
+            }
+            let update = nexus.map_or(
                 InitialRegistrationUpdate::Issue,
                 InitialRegistrationUpdate::IssueFrom,
             );
-            self.initial_initiator.set(initiator);
+            self.initial_nexus.set(nexus);
             self.update(update)?;
             self.issued.set(true);
         }
         if matches!(self.mode, FenceMode::Initial)
             && self
-                .initial_initiator
+                .initial_nexus
                 .get()
-                .is_some_and(|port| self.io.pr_initiator_port() != Some(port))
+                .is_some_and(|nexus| !nexus.is_bound_to(self.io))
         {
             self.update(InitialRegistrationUpdate::Reject)?;
             return Err(TapeError::NotReady(
-                "首次 REGISTER 的 FC initiator 在发令前已变化".into(),
+                "首次 REGISTER 的 FC 发令路径已变化".into(),
             ));
         }
         self.retrying_register.set(false);
@@ -374,13 +384,20 @@ pub(super) fn fence_after_intent(
         issue: uuid::Uuid::new_v4(),
         issued: Cell::new(false),
         retrying_register: Cell::new(false),
-        initial_initiator: Cell::new(None),
+        initial_nexus: Cell::new(None),
+        local_registration: match &plan {
+            DeviceFencePlan::Initial { local, .. } => *local,
+            _ => None,
+        },
         mode,
     };
     let result = match (plan, mode) {
-        (DeviceFencePlan::Initial { local, .. }, _) => {
-            reservation::fence_initial_registrations(&transport, &observed.keys, local, next)
-        }
+        (DeviceFencePlan::Initial { local, .. }, _) => reservation::fence_initial_registrations(
+            &transport,
+            &observed.keys,
+            local.map(|(key, _)| key),
+            next,
+        ),
         (_, FenceMode::Quiesced(prior)) => {
             reservation::rekey_quiesced(&transport, prior.reservation(), next)
         }
@@ -838,6 +855,10 @@ async fn initial_register_distinguishes_pre_dispatch_and_post_dispatch_permissio
     impl<T: ScsiTransport> ScsiTransport for CutPermit<T> {
         fn pr_initiator_port(&self) -> Option<u64> {
             self.io.pr_initiator_port()
+        }
+
+        fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
+            self.io.pr_target_port()
         }
         fn identity(&self) -> &str {
             self.io.identity()
@@ -1321,6 +1342,10 @@ async fn initial_fence_does_not_reserve_after_inconsistent_pr_readback() {
             self.io.pr_initiator_port()
         }
 
+        fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
+            self.io.pr_target_port()
+        }
+
         fn identity(&self) -> &str {
             self.io.identity()
         }
@@ -1548,6 +1573,10 @@ async fn initial_pr_mutations_without_ack_require_affirmative_readback_before_su
         fn pr_initiator_port(&self) -> Option<u64> {
             self.device.pr_initiator_port()
         }
+
+        fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
+            self.device.pr_target_port()
+        }
         fn identity(&self) -> &str {
             self.device.identity()
         }
@@ -1620,7 +1649,7 @@ async fn initial_pr_mutations_without_ack_require_affirmative_readback_before_su
                         &drive,
                         prior,
                         issue,
-                        InitialRegistrationUpdate::IssueFrom(prior_io.pr_initiator_port().unwrap()),
+                        InitialRegistrationUpdate::IssueFrom(FcPrNexus::read(&prior_io).unwrap()),
                     )
                     .await
                     .unwrap();
@@ -1739,6 +1768,22 @@ async fn initial_pr_mutations_without_ack_require_affirmative_readback_before_su
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
 async fn colliding_registration_on_another_initiator_does_not_settle_original_dispatch() {
+    check_colliding_registration(false, false).await;
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
+async fn colliding_registration_on_another_target_does_not_settle_original_dispatch() {
+    check_colliding_registration(true, false).await;
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟驱动器"]
+async fn initial_preempt_preserves_same_key_from_another_target() {
+    check_colliding_registration(true, true).await;
+}
+
+async fn check_colliding_registration(same_initiator: bool, acknowledged: bool) {
     use crate::managed_catalog::{CatalogError, ManagedCatalog};
     use crate::scsi::onboarding_test_fixture::SimLibrary;
     use std::sync::Arc;
@@ -1764,23 +1809,40 @@ async fn colliding_registration_on_another_initiator_does_not_settle_original_di
     let successor = DeviceClaim { node: 2, round: 20 };
     let original_io = lib.drive_as(0, 1);
     let foreign_io = lib.drive_as(0, 99);
+    if same_initiator {
+        lib.set_drive_pr_nexus(0, 99, original_io.pr_initiator_port().unwrap(), 2);
+    }
     let examiner = lib.drive_as(0, 2);
     let empty = reservation::read_handoff_status(&original_io).unwrap();
     catalog
         .begin_drive_read_fence(&control.serial, route, &drive, original, &empty)
         .await
         .unwrap();
+    let issue = uuid::Uuid::new_v4();
     catalog
         .update_initial_registration(
             &control.serial,
             route,
             &drive,
             original,
-            uuid::Uuid::new_v4(),
-            InitialRegistrationUpdate::IssueFrom(original_io.pr_initiator_port().unwrap()),
+            issue,
+            InitialRegistrationUpdate::IssueFrom(FcPrNexus::read(&original_io).unwrap()),
         )
         .await
         .unwrap();
+    if acknowledged {
+        catalog
+            .update_initial_registration(
+                &control.serial,
+                route,
+                &drive,
+                original,
+                issue,
+                InitialRegistrationUpdate::Confirm,
+            )
+            .await
+            .unwrap();
+    }
     reservation::fence(&foreign_io, original.reservation()).unwrap();
 
     reconcile_onboarding_pr(&control, &drive, &examiner, successor)
@@ -1790,11 +1852,29 @@ async fn colliding_registration_on_another_initiator_does_not_settle_original_di
     let result = catalog
         .begin_drive_read_fence(&control.serial, route, &drive, successor, &before)
         .await;
-    assert!(matches!(
-        result.err().unwrap().domain(),
-        CatalogError::OnboardFenceUnconfirmed
-    ));
-    assert_eq!(reservation::read_handoff_status(&examiner).unwrap(), before);
+    let after = if acknowledged {
+        let failure = fence_after_intent(
+            &control,
+            &drive,
+            &examiner,
+            successor,
+            result.unwrap(),
+            &before,
+        );
+        assert!(failure.is_err());
+        let after = reservation::read_handoff_status(&examiner).unwrap();
+        assert!(after.keys.contains(&original.reservation().0));
+        after
+    } else {
+        assert!(matches!(
+            result.err().unwrap().domain(),
+            CatalogError::OnboardFenceUnconfirmed
+        ));
+        let after = reservation::read_handoff_status(&examiner).unwrap();
+        assert_eq!(after, before);
+        after
+    };
+    assert_eq!(after.holder, before.holder);
 }
 
 #[tokio::test]

@@ -77,6 +77,13 @@ impl ScsiWriteDispatch {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct FcTargetPort {
+    pub wwpn: u64,
+    /// Set when the transport can supply the relative identifier of this path.
+    pub relative_id: Option<u16>,
+}
+
 pub trait ScsiTransport {
     /// 等待已绑定设备的路径核验。返回 true 时，调用方须重新核验执行许可。
     fn wait_for_device_path(&self, _permit_deadline: std::time::Instant) -> Result<bool> {
@@ -85,6 +92,11 @@ pub trait ScsiTransport {
 
     /// FC initiator port of this specific device path, if known.
     fn pr_initiator_port(&self) -> Option<u64> {
+        None
+    }
+
+    /// FC target port of this specific device path, if known.
+    fn pr_target_port(&self) -> Option<FcTargetPort> {
         None
     }
 
@@ -260,6 +272,20 @@ impl ScsiTransport for ScsiDevice {
         u64::from_str_radix(port.strip_prefix("0x")?, 16)
             .ok()
             .filter(|port| *port != 0)
+    }
+
+    fn pr_target_port(&self) -> Option<FcTargetPort> {
+        let address = self.scsi_address().ok()?;
+        let root = std::path::Path::new("/sys");
+        let device =
+            std::fs::canonicalize(root.join("class/scsi_device").join(address).join("device"))
+                .ok()?;
+        let port = super::inquiry::fc_target_port_for_device(root, &device).ok()??;
+        let wwpn = u64::from_str_radix(port.strip_prefix("0x")?, 16).ok()?;
+        Some(FcTargetPort {
+            wwpn,
+            relative_id: None,
+        })
     }
 
     fn session_epoch(&self) -> Option<u64> {

@@ -140,6 +140,7 @@ struct DriveState {
 /// 持久预留的最小模型：LU 作用域、Exclusive Access 语义，不跨断电保持。
 #[derive(Debug, Clone, Default)]
 struct PrState {
+    fc_nexuses: BTreeMap<u32, (u64, u16)>,
     generation: u32,
     /// 发起方 → 注册的键
     registrations: std::collections::BTreeMap<u32, u64>,
@@ -467,6 +468,14 @@ impl SimLibrary {
         }
     }
 
+    /// 给模拟发令方指定 FC 端口标识，允许同一 initiator 使用不同目标端口。
+    pub fn set_drive_pr_nexus(&self, drive: usize, issuer: u32, initiator: u64, target: u16) {
+        lock(&self.state).drives[drive]
+            .pr
+            .fc_nexuses
+            .insert(issuer, (initiator, target));
+    }
+
     /// 驱动器复位：预留与注册全部丢失（未启用跨断电保持），未刷缓冲丢弃，
     /// 位置回到 (0, 0)，所有发起方的下一条命令先收到 29/00。
     pub fn reset_drive(&self, idx: usize) {
@@ -563,6 +572,18 @@ pub struct SimTransport {
 }
 
 impl SimTransport {
+    fn fc_nexus(&self) -> (u64, u16) {
+        let state = lock(&self.lib);
+        let pr = match self.target {
+            Target::Changer => state.changer_pr.as_ref(),
+            Target::Drive(drive) => Some(&state.drives[drive].pr),
+        };
+        pr.map_or_else(
+            || sim_fc_nexus(self.initiator),
+            |pr| pr.fc_nexus(self.initiator),
+        )
+    }
+
     pub fn inject(&self, fault: Fault) {
         self.faults
             .lock()
@@ -657,9 +678,18 @@ impl SimTransport {
             };
         }
         let mut st = lock(&self.lib);
-        let outcome = match self.target {
-            Target::Changer => changer_with_pr(&mut st, self.initiator, cdb, data_in, data_out),
-            Target::Drive(i) => drive_command(&mut st, i, self.initiator, cdb, data_in, data_out),
+        let outcome = if matches!(cdb, [opcode::INQUIRY, 1, 0x88, ..]) {
+            match self.target {
+                Target::Changer => scsi_ports_page(0x08, st.changer_pr.as_ref(), cdb, data_out),
+                Target::Drive(i) => scsi_ports_page(0x01, Some(&st.drives[i].pr), cdb, data_out),
+            }
+        } else {
+            match self.target {
+                Target::Changer => changer_with_pr(&mut st, self.initiator, cdb, data_in, data_out),
+                Target::Drive(i) => {
+                    drive_command(&mut st, i, self.initiator, cdb, data_in, data_out)
+                }
+            }
         };
         // One shared conservative revision covers this entire Sim library.
         // Target writes therefore invalidate a source proof too. Increment
@@ -685,7 +715,15 @@ impl SimTransport {
 
 impl ScsiTransport for SimTransport {
     fn pr_initiator_port(&self) -> Option<u64> {
-        Some(sim_initiator_port(self.initiator))
+        Some(self.fc_nexus().0)
+    }
+
+    fn pr_target_port(&self) -> Option<super::transport::FcTargetPort> {
+        let relative_id = self.fc_nexus().1;
+        Some(super::transport::FcTargetPort {
+            wwpn: sim_target_wwpn(relative_id),
+            relative_id: Some(relative_id),
+        })
     }
 
     fn medium_change_token(&self) -> Option<[u8; 32]> {
@@ -1097,6 +1135,45 @@ fn sim_initiator_port(initiator: u32) -> u64 {
     0x5000_0000_0000_0000 | u64::from(initiator)
 }
 
+fn sim_fc_nexus(initiator: u32) -> (u64, u16) {
+    (sim_initiator_port(initiator), 1)
+}
+
+impl PrState {
+    fn fc_nexus(&self, initiator: u32) -> (u64, u16) {
+        self.fc_nexuses
+            .get(&initiator)
+            .copied()
+            .unwrap_or_else(|| sim_fc_nexus(initiator))
+    }
+}
+
+fn sim_target_wwpn(relative_id: u16) -> u64 {
+    0x5000_a000_0000_0000 | u64::from(relative_id)
+}
+
+fn scsi_ports_page(
+    peripheral_type: u8,
+    pr: Option<&PrState>,
+    cdb: &[u8],
+    out: Option<&mut [u8]>,
+) -> Result<Completion> {
+    let mut ports = std::collections::BTreeSet::from([1]);
+    if let Some(pr) = pr {
+        ports.extend(pr.fc_nexuses.values().map(|(_, relative)| *relative));
+    }
+    let mut page = vec![peripheral_type, 0x88];
+    page.extend((ports.len() as u16 * 24).to_be_bytes());
+    for relative in ports {
+        page.extend([0, 0]);
+        page.extend(relative.to_be_bytes());
+        page.extend([0, 0, 0, 0, 0, 0, 0, 12, 0x01, 0x93, 0, 8]);
+        page.extend(sim_target_wwpn(relative).to_be_bytes());
+    }
+    let allocation = usize::from(u16::from_be_bytes([cdb[3], cdb[4]]));
+    good(copy_out(out, &page, allocation))
+}
+
 fn pr_in(pr: &PrState, cdb: &[u8], out: Option<&mut [u8]>) -> Result<Completion> {
     let alloc = u16::from_be_bytes([cdb[7], cdb[8]]) as usize;
     let mut d = pr.generation.to_be_bytes().to_vec();
@@ -1125,7 +1202,9 @@ fn pr_in(pr: &PrState, cdb: &[u8], out: Option<&mut [u8]>) -> Result<Completion>
                     row[13] = kind;
                 }
                 row[20..24].copy_from_slice(&24u32.to_be_bytes());
-                row[32..40].copy_from_slice(&sim_initiator_port(initiator).to_be_bytes());
+                let (initiator, target) = pr.fc_nexus(initiator);
+                row[18..20].copy_from_slice(&target.to_be_bytes());
+                row[32..40].copy_from_slice(&initiator.to_be_bytes());
                 d.extend_from_slice(&row);
             }
         }

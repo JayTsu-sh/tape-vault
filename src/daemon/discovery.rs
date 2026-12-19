@@ -1461,6 +1461,10 @@ impl ScsiTransport for ScopedSgTransport {
         self.inner.pr_initiator_port()
     }
 
+    fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
+        self.inner.pr_target_port()
+    }
+
     fn wait_for_device_path(&self, permit_deadline: Instant) -> Result<bool> {
         if self.revision.load(Ordering::Acquire) == SG_SCOPE_REVISION.load(Ordering::Acquire) {
             return Ok(false);
@@ -1870,6 +1874,10 @@ struct RecordingTransport {
 impl ScsiTransport for RecordingTransport {
     fn pr_initiator_port(&self) -> Option<u64> {
         self.inner.pr_initiator_port()
+    }
+
+    fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
+        self.inner.pr_target_port()
     }
 
     fn identity(&self) -> &str {

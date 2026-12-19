@@ -223,6 +223,10 @@ impl ScsiTransport for GuardedTransport {
         self.inner.pr_initiator_port()
     }
 
+    fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
+        self.inner.pr_target_port()
+    }
+
     fn wait_for_device_path(&self, permit_deadline: Instant) -> Result<bool> {
         let deadline = self.check(&[])?.min(permit_deadline);
         let rechecked = self.inner.wait_for_device_path(deadline)?;

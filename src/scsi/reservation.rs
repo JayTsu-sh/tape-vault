@@ -530,6 +530,14 @@ pub(crate) mod onboard_pr_fixture {
     );
 
     impl ScsiTransport for PrRead {
+        fn pr_initiator_port(&self) -> Option<u64> {
+            self.0.pr_initiator_port()
+        }
+
+        fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
+            self.0.pr_target_port()
+        }
+
         fn identity(&self) -> &str {
             self.0.identity()
         }
@@ -651,15 +659,58 @@ fn parse_full_status(raw: &[u8]) -> Result<PrStatus> {
 }
 
 #[cfg(feature = "fdb")]
+#[derive(Clone, Copy, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FcPrNexus {
+    pub(crate) initiator: u64,
+    pub(crate) target: u64,
+    pub(crate) relative_target: u16,
+}
+
+#[cfg(feature = "fdb")]
+impl FcPrNexus {
+    pub(crate) fn read(dev: &dyn ScsiTransport) -> Option<Self> {
+        let initiator = dev.pr_initiator_port()?;
+        let target = dev.pr_target_port()?;
+        let relative_target = target
+            .relative_id
+            .or_else(|| super::inquiry::read_fc_relative_target_port(dev, target.wwpn))?;
+        let nexus = Self {
+            initiator,
+            target: target.wwpn,
+            relative_target,
+        };
+        (nexus.valid() && nexus.is_bound_to(dev)).then_some(nexus)
+    }
+
+    pub(crate) fn valid(self) -> bool {
+        self.initiator != 0 && self.target != 0 && self.relative_target != 0
+    }
+
+    pub(crate) fn is_bound_to(self, dev: &dyn ScsiTransport) -> bool {
+        dev.pr_initiator_port() == Some(self.initiator)
+            && dev.pr_target_port().is_some_and(|target| {
+                target.wwpn == self.target
+                    && target
+                        .relative_id
+                        .is_none_or(|relative| relative == self.relative_target)
+            })
+    }
+}
+
+#[cfg(feature = "fdb")]
 pub(crate) struct PrRegistrationEvidence {
     pub(crate) status: PrStatus,
-    initiators: std::collections::BTreeMap<u64, u64>,
+    registrations: std::collections::BTreeMap<u64, (u64, u16)>,
+    targets: std::collections::BTreeMap<u64, u16>,
 }
 
 #[cfg(feature = "fdb")]
 impl PrRegistrationEvidence {
-    pub(crate) fn confirms(&self, key: u64, initiator: Option<u64>) -> bool {
-        initiator.is_some() && self.initiators.get(&key).copied() == initiator
+    pub(crate) fn confirms(&self, key: u64, nexus: Option<FcPrNexus>) -> bool {
+        nexus.is_some_and(|nexus| {
+            self.registrations.get(&key) == Some(&(nexus.initiator, nexus.relative_target))
+                && self.targets.get(&nexus.target) == Some(&nexus.relative_target)
+        })
     }
 }
 
@@ -684,24 +735,52 @@ pub(crate) fn read_fc_registration_evidence(
         return Err(inconsistent());
     }
     let (_, mut payload) = pr_payload(&raw)?;
-    let mut initiators = std::collections::BTreeMap::new();
+    let mut registrations = std::collections::BTreeMap::new();
     while !payload.is_empty() {
         // A single-port FCP TransportID follows each 24-byte descriptor.
         let row = payload.get(..48).ok_or_else(inconsistent)?;
         let key = u64::from_be_bytes(row[..8].try_into().unwrap());
         let initiator = u64::from_be_bytes(row[32..40].try_into().unwrap());
+        let target = u16::from_be_bytes(row[18..20].try_into().unwrap());
         if row[12] & !1 != 0
             || row[20..24] != 24u32.to_be_bytes()
             || row[24..32] != [0; 8]
             || row[40..48] != [0; 8]
             || initiator == 0
-            || initiators.insert(key, initiator).is_some()
+            || target == 0
+            || registrations.insert(key, (initiator, target)).is_some()
         {
             return Err(inconsistent());
         }
         payload = &payload[48..];
     }
-    Ok(PrRegistrationEvidence { status, initiators })
+    let current = (!registrations.is_empty())
+        .then(|| FcPrNexus::read(dev))
+        .flatten();
+    let mut targets = if registrations
+        .values()
+        .any(|(_, relative)| current.is_none_or(|path| path.relative_target != *relative))
+    {
+        super::inquiry::read_fc_target_port_map(dev).unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    if let Some(path) = current {
+        if targets
+            .iter()
+            .any(|(&wwpn, &relative)| wwpn != path.target && relative == path.relative_target)
+            || targets
+                .insert(path.target, path.relative_target)
+                .is_some_and(|relative| relative != path.relative_target)
+        {
+            return Err(inconsistent());
+        }
+    }
+    Ok(PrRegistrationEvidence {
+        status,
+        registrations,
+        targets,
+    })
 }
 
 /// For a bracketed read, Unit Attention invalidates the previous observation
