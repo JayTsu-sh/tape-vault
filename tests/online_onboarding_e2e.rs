@@ -4751,6 +4751,7 @@ async fn fc_onboard_switch_preserves_requested_port_and_reconciles_lost_register
     struct DisconnectAfterRegister {
         inner: Box<dyn ScsiTransport + Send>,
         disconnected: Arc<AtomicBool>,
+        lose_preempt_ack: Option<Arc<AtomicBool>>,
     }
 
     impl ScsiTransport for DisconnectAfterRegister {
@@ -4795,9 +4796,16 @@ async fn fc_onboard_switch_preserves_requested_port_and_reconciles_lost_register
                 "旧控制路径继续发令"
             );
             let result = self.inner.execute_write(cdb, data, timeout)?;
-            if cdb[0] == opcode::PERSISTENT_RESERVE_OUT && cdb[1] & 0x1f == 0 {
-                self.disconnected.store(true, Ordering::Release);
-                return Err(tape_rs::error::TapeError::ScsiHost(3));
+            if cdb[0] == opcode::PERSISTENT_RESERVE_OUT {
+                let action = cdb[1] & 0x1f;
+                if let Some(lose_ack) = &self.lose_preempt_ack {
+                    if action == 5 && lose_ack.swap(false, Ordering::AcqRel) {
+                        return Err(tape_rs::error::TapeError::ScsiHost(3));
+                    }
+                } else if action == 0 {
+                    self.disconnected.store(true, Ordering::Release);
+                    return Err(tape_rs::error::TapeError::ScsiHost(3));
+                }
             }
             Ok(result)
         }
@@ -4817,6 +4825,7 @@ async fn fc_onboard_switch_preserves_requested_port_and_reconciles_lost_register
     let alternate_node = Arc::new(AtomicU64::new(0));
     let same_pr_domain = Arc::new(AtomicBool::new(false));
     let original_readable = Arc::new(AtomicBool::new(false));
+    let lose_preempt_ack = Arc::new(AtomicBool::new(true));
     let topology = SimTopology::new();
     let original = "0x5000a00000000001";
     let alternate = "0x5000a00000000002";
@@ -4848,6 +4857,7 @@ async fn fc_onboard_switch_preserves_requested_port_and_reconciles_lost_register
         let alternate_node = alternate_node.clone();
         let same_pr_domain = same_pr_domain.clone();
         let other_domain = other_domain.clone();
+        let lose_preempt_ack = lose_preempt_ack.clone();
         topology.attach_custom(
             node,
             "/dev/sg12",
@@ -4862,7 +4872,11 @@ async fn fc_onboard_switch_preserves_requested_port_and_reconciles_lost_register
                 } else {
                     &other_domain
                 };
-                Ok(Box::new(observed.changer_as(node as u32 + 100)))
+                Ok(Box::new(DisconnectAfterRegister {
+                    inner: Box::new(observed.changer_as(node as u32 + 100)),
+                    disconnected: Arc::new(AtomicBool::new(false)),
+                    lose_preempt_ack: Some(lose_preempt_ack.clone()),
+                }))
             },
         );
     }
@@ -4932,6 +4946,14 @@ async fn fc_onboard_switch_preserves_requested_port_and_reconciles_lost_register
 
     same_pr_domain.store(true, Ordering::Release);
     original_readable.store(true, Ordering::Release);
+    let replay = submit(peer, serial.clone(), options.clone()).await.unwrap();
+    assert_eq!(replay["namespace"], admitted["namespace"]);
+    let preempt_blocked = wait_onboard_blocked(peer, &serial).await;
+    assert_eq!(
+        preempt_blocked["changer_target_port"], alternate,
+        "{preempt_blocked}"
+    );
+    assert!(!lose_preempt_ack.load(Ordering::Acquire));
     let replay = submit(peer, serial.clone(), options.clone()).await.unwrap();
     assert_eq!(replay["namespace"], admitted["namespace"]);
     let online = wait_onboard_phase_online(peer, &serial, true).await;

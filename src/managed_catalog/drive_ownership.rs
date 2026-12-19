@@ -225,6 +225,8 @@ struct InitialFenceAttempt {
     nexus: Option<FcPrNexus>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     previous_target: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retired: bool,
 }
 
 impl InitialFenceAttempt {
@@ -237,11 +239,26 @@ impl InitialFenceAttempt {
             mutation: None,
             nexus: None,
             previous_target: false,
+            retired: false,
         }
     }
 
     fn unresolved(&self) -> bool {
-        self.mutation.is_some() || !self.registered && !self.not_issued
+        !self.retired && (self.mutation.is_some() || !self.registered && !self.not_issued)
+    }
+}
+
+fn retire_preempted_registration(
+    attempts: &mut [InitialFenceAttempt],
+    mutation: InitialPrMutation,
+) {
+    if let InitialPrMutation::Preempt { victim, .. } = mutation
+        && let Some(preempted) = attempts
+            .iter_mut()
+            .find(|attempt| attempt.claim.reservation().0 == victim)
+    {
+        preempted.registered = false;
+        preempted.retired = true;
     }
 }
 
@@ -403,6 +420,7 @@ pub(super) async fn settle_onboard_fc_switch_at(
     let key = initial_fence_key(ns, serial, device);
     if let Some(raw) = tr.get(&key, false).await? {
         let mut attempts = decode_initial_attempts(&raw)?;
+        let mut settled_mutation = None;
         for attempt in &mut attempts {
             let own = attempt.claim.reservation().0;
             if attempt.unresolved() {
@@ -422,6 +440,7 @@ pub(super) async fn settle_onboard_fc_switch_at(
                         return Err(CatalogError::OnboardFenceUnconfirmed);
                     }
                     attempt.mutation = None;
+                    settled_mutation = Some(mutation);
                 } else if attempt.issue.is_some() {
                     attempt.registered = true;
                 } else {
@@ -433,6 +452,9 @@ pub(super) async fn settle_onboard_fc_switch_at(
                     .nexus
                     .is_none_or(|nexus| nexus.target != alternate_target);
             }
+        }
+        if let Some(mutation) = settled_mutation {
+            retire_preempted_registration(&mut attempts, mutation);
         }
         let mut confirmed = false;
         for attempt in &attempts {
@@ -1610,6 +1632,7 @@ impl ManagedCatalog {
                                 return Ok(());
                             }
                             attempt.mutation = None;
+                            retire_preempted_registration(&mut attempts, mutation);
                         } else if attempt.issue.is_some() {
                             attempt.registered = true;
                         } else {
@@ -1687,7 +1710,16 @@ impl ManagedCatalog {
                             (Some((mutation, _)), Some(saved)) if saved == (issue, mutation) => {
                                 return Ok(());
                             }
-                            (None, Some((saved, _))) if saved == issue => attempt.mutation = None,
+                            (None, Some((saved, completed))) if saved == issue => {
+                                attempt.mutation = None;
+                                if let Some(observed) = observed {
+                                    if !completed.confirmed(claim.reservation().0, observed) {
+                                        return Err(CatalogError::OnboardFenceUnconfirmed);
+                                    }
+                                    retire_preempted_registration(&mut attempts, completed);
+                                    initial_fence_predecessor(&attempts, observed)?;
+                                }
+                            }
                             (None, None) => return Ok(()),
                             _ => return Err(CatalogError::OwnerFenced),
                         }

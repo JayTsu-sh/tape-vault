@@ -198,7 +198,7 @@ impl FenceTransport<'_> {
             None
         };
         let issue = uuid::Uuid::new_v4();
-        let update = |mutation| {
+        let update = |mutation, observed| {
             futures_executor::block_on(self.control.catalog.update_initial_pr_mutation(
                 &self.control.serial,
                 self.control.route,
@@ -206,32 +206,34 @@ impl FenceTransport<'_> {
                 self.claim,
                 issue,
                 mutation,
-                Some(&before),
+                observed,
             ))
             .map_err(catalog)
         };
-        update(Some((mutation, evidence.as_ref())))?;
+        update(Some((mutation, evidence.as_ref())), Some(&before))?;
         if self
             .initial_nexus
             .get()
             .is_some_and(|nexus| !nexus.is_bound_to(self.io))
         {
-            update(None)?;
+            update(None, None)?;
             return Err(TapeError::NotReady("首次隔离的 FC 发令路径已变化".into()));
         }
         let result = match self.io.execute_write_with_dispatch(cdb, data, timeout) {
             ScsiWriteDispatch::NotDispatched(error) => {
-                update(None)?;
+                update(None, None)?;
                 return Err(error);
             }
             ScsiWriteDispatch::Dispatched(result) => result,
         };
-        if result.is_ok()
-            || matches!(result, Err(TapeError::ReservationConflict { .. }))
+        if result.is_ok() {
+            let after = reservation::read_handoff_status(self.io)?;
+            update(None, Some(&after))?;
+        } else if matches!(result, Err(TapeError::ReservationConflict { .. }))
             || matches!(&result, Err(TapeError::ScsiCommand {sense: Some(sense), ..})
                 if sense.current_condition().is_some_and(|(key, _, _)| key == 6))
         {
-            update(None)?;
+            update(None, None)?;
         }
         result
     }
@@ -410,12 +412,15 @@ pub(super) fn fence_after_intent(
         let record =
             futures_executor::block_on(control.catalog.get_library_onboard_by_serial(serial))
                 .map_err(catalog)?;
-        record
+        let port = record
             .filter(|record| record.phase != crate::managed_catalog::LibraryOnboardPhase::Online)
-            .and_then(|record| {
-                let port = record.changer_target_port?;
-                FcPrNexus::read(device).filter(|nexus| port == format!("0x{:016x}", nexus.target))
-            })
+            .and_then(|record| record.changer_target_port);
+        port.map(|port| {
+            FcPrNexus::read(device)
+                .filter(|nexus| port == format!("0x{:016x}", nexus.target))
+                .ok_or_else(|| TapeError::NotReady("无法在发令前核验纳管机械手的 FC 路径".into()))
+        })
+        .transpose()?
     } else {
         None
     };
@@ -457,10 +462,13 @@ pub(super) fn fence_after_intent(
     let result = transport.finish(result)?;
     if let Some(nexus) = onboard_changer_nexus
         && matches!(result, reservation::FenceOutcome::Fenced { .. })
-        && nexus.is_bound_to(device)
-        && let Ok(proof) = reservation::read_fc_registration_evidence(device)
-        && proof.confirms(next.0, Some(nexus))
     {
+        let proof = reservation::read_fc_registration_evidence(device)?;
+        if !nexus.is_bound_to(device) || !proof.confirms(next.0, Some(nexus)) {
+            return Err(TapeError::NotReady(
+                "无法确认纳管机械手原 FC 发令路径的 PR 回执".into(),
+            ));
+        }
         futures_executor::block_on(control.catalog.remember_onboard_changer_pr(
             serial,
             control.route,
@@ -1875,6 +1883,7 @@ async fn initial_preempt_preserves_same_key_from_another_target() {
     check_colliding_registration(true, true).await;
 }
 
+#[cfg(test)]
 async fn check_colliding_registration(same_initiator: bool, acknowledged: bool) {
     use crate::managed_catalog::{CatalogError, ManagedCatalog};
     use crate::scsi::onboarding_test_fixture::SimLibrary;

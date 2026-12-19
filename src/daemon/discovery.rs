@@ -1748,6 +1748,12 @@ fn sim_probe_targets(topology: &SimTopology, node_id: u64, scoped: bool) -> Vec<
                 .as_deref()
                 .map(normalize_fc_target_port)
                 .transpose();
+            let target_wwpn = fc_target_port
+                .as_ref()
+                .ok()
+                .and_then(Option::as_deref)
+                .and_then(|port| port.strip_prefix("0x"))
+                .and_then(|port| u64::from_str_radix(port, 16).ok());
             let device_path = ep.device_path.clone();
             let log = Arc::clone(&topology.state);
             let opener = Arc::clone(&ep.opener);
@@ -1767,6 +1773,7 @@ fn sim_probe_targets(topology: &SimTopology, node_id: u64, scoped: bool) -> Vec<
                         inner,
                         node_id,
                         device_path,
+                        target_wwpn,
                         log,
                     }))
                 }),
@@ -1896,6 +1903,7 @@ struct RecordingTransport {
     inner: Box<dyn ScsiTransport + Send>,
     node_id: u64,
     device_path: String,
+    target_wwpn: Option<u64>,
     log: Arc<Mutex<SimTopologyState>>,
 }
 
@@ -1906,7 +1914,12 @@ impl ScsiTransport for RecordingTransport {
     }
 
     fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
-        self.inner.pr_target_port()
+        self.inner.pr_target_port().map(|mut port| {
+            if let Some(wwpn) = self.target_wwpn {
+                port.wwpn = wwpn;
+            }
+            port
+        })
     }
 
     fn identity(&self) -> &str {
