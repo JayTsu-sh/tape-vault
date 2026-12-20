@@ -1357,6 +1357,7 @@ pub fn run_with_library_hook(
     let mut next_fetch = Instant::now();
     let mut next_tick = Instant::now() + cfg.tick;
     let mut waiters: HashMap<u64, Sender<AdminReply>> = HashMap::new();
+    let mut placement_plan = placement::Plan::default();
     #[cfg(feature = "fdb")]
     let mut reclaim_placements = BTreeMap::new();
     #[cfg(feature = "fdb")]
@@ -1719,10 +1720,10 @@ pub fn run_with_library_hook(
             );
         }
         #[cfg(feature = "fdb")]
-        let plan =
-            placement::with_reclaim_pairs(placement_input, reclaim_placements.values().cloned());
+        let pairs = reclaim_placements.values().cloned().collect();
         #[cfg(not(feature = "fdb"))]
-        let plan = placement::spread(&placement_input);
+        let pairs = Vec::new();
+        let plan = placement_plan.resolve(placement_input, pairs);
         for (id, r) in &mut running {
             if id != GATEWAY {
                 r.coordinator.set_placement(

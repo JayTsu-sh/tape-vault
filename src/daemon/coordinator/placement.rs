@@ -1,14 +1,42 @@
 //! 设备 owner 的软放置；实际接管仍经 Coordinator/Raft/PR。
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Library {
     pub candidates: BTreeSet<u64>,
     pub owner: Option<u64>,
 }
 
+/// 同一 Raft 循环只保留最近一组放置输入。每轮仍重新核对候选资格，
+/// 计划只缓存节点编号，调用方按当前实例及原有协议核验执行权。
+#[derive(Default)]
+pub(crate) struct Plan {
+    libraries: BTreeMap<String, Library>,
+    pairs: Vec<(String, String)>,
+    targets: BTreeMap<String, u64>,
+}
+
+impl Plan {
+    pub(crate) fn resolve(
+        &mut self,
+        libraries: BTreeMap<String, Library>,
+        pairs: Vec<(String, String)>,
+    ) -> &BTreeMap<String, u64> {
+        if self.libraries != libraries || self.pairs != pairs {
+            self.targets = if pairs.is_empty() {
+                spread(&libraries)
+            } else {
+                with_reclaim_pairs(libraries.clone(), pairs.iter().cloned())
+            };
+            self.libraries = libraries;
+            self.pairs = pairs;
+        }
+        &self.targets
+    }
+}
+
 /// Reclaim can use a common node only when both independent drive scopes
 /// advertise a live candidate there. Preserve an already co-located pair.
-#[cfg(feature = "fdb")]
 pub(crate) fn with_reclaim_pairs(
     mut libraries: BTreeMap<String, Library>,
     pairs: impl IntoIterator<Item = (String, String)>,
@@ -372,6 +400,49 @@ mod tests {
             ordinary["@drive/A/destination"]
         );
         assert_eq!(ordinary["@drive/A/other"], 3);
+    }
+
+    #[test]
+    fn unchanged_inputs_reuse_the_plan_and_candidate_owner_and_pair_changes_recompute() {
+        let mut cache = Plan::default();
+        let rows = [
+            ("@drive/A/source", &[1, 2][..], Some(1)),
+            ("@drive/A/destination", &[1, 2][..], Some(2)),
+        ];
+        let mut input = libraries(&rows);
+        let source = "@drive/A/source";
+        let destination = "@drive/A/destination";
+        let plan = cache.resolve(input.clone(), vec![]);
+        let same_plan_address = std::ptr::from_ref(&plan[source]);
+        assert_eq!(plan[source], 1);
+        assert_eq!(plan[destination], 2);
+        assert_eq!(
+            std::ptr::from_ref(&cache.resolve(input.clone(), vec![])[source]),
+            same_plan_address
+        );
+
+        input.get_mut(source).unwrap().candidates.remove(&1);
+        let plan = cache.resolve(input.clone(), vec![]);
+        assert_eq!(plan[source], 2);
+        assert_eq!(plan[destination], 1);
+
+        input.get_mut(source).unwrap().candidates.insert(1);
+        input.get_mut(source).unwrap().owner = Some(2);
+        input.get_mut(destination).unwrap().owner = Some(1);
+        let plan = cache.resolve(input.clone(), vec![]);
+        assert_eq!(plan[source], 2);
+        assert_eq!(plan[destination], 1);
+        input.get_mut(source).unwrap().owner = Some(1);
+        input.get_mut(destination).unwrap().owner = Some(2);
+        let plan = cache.resolve(input.clone(), vec![]);
+        assert_eq!(plan[source], 1);
+        assert_eq!(plan[destination], 2);
+
+        let plan = cache.resolve(input.clone(), vec![(source.into(), destination.into())]);
+        assert_eq!(plan[source], plan[destination]);
+        let plan = cache.resolve(input, vec![]);
+        assert_eq!(plan[source], 1);
+        assert_eq!(plan[destination], 2);
     }
 
     #[test]
