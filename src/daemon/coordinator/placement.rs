@@ -281,7 +281,45 @@ mod tests {
     }
 
     #[test]
-    fn drive_path_recovery_spreads_on_eligible_nodes_without_moving_other_libraries() {
+    fn two_and_four_drives_spread_when_all_three_nodes_regain_paths() {
+        let drives = [
+            "@drive/A/first",
+            "@drive/A/second",
+            "@drive/A/third",
+            "@drive/A/fourth",
+        ];
+        for (count, expected) in [(2, [0, 1, 1]), (4, [1, 1, 2])] {
+            let rows: Vec<_> = drives[..count]
+                .iter()
+                .map(|scope| (*scope, &[1][..], Some(1)))
+                .collect();
+            let mut input = libraries(&rows);
+            assert_eq!(
+                spread(&input).values().copied().collect::<Vec<_>>(),
+                vec![1; count]
+            );
+
+            for drive in input.values_mut() {
+                drive.candidates.extend([2, 3]);
+            }
+            let plan = spread(&input);
+            let mut loads =
+                [1, 2, 3].map(|node| plan.values().filter(|owner| **owner == node).count());
+            loads.sort();
+            assert_eq!(loads, expected);
+            assert_eq!(
+                plan.values().filter(|owner| **owner == 1).count(),
+                expected[2]
+            );
+            for (id, drive) in &mut input {
+                drive.owner = Some(plan[id]);
+            }
+            assert_eq!(spread(&input), plan);
+        }
+    }
+
+    #[test]
+    fn asymmetric_drive_paths_preserve_equally_spread_healthy_owners() {
         let mut input = libraries(&[
             ("@drive/A/first", &[1], Some(1)),
             ("@drive/A/second", &[1], Some(1)),
