@@ -1,4 +1,4 @@
-//! 设备库的软反亲和；这里只计算目标，实际接管仍经 Coordinator/Raft/PR。
+//! 设备 owner 的软放置；实际接管仍经 Coordinator/Raft/PR。
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(crate) struct Library {
@@ -49,54 +49,95 @@ pub(crate) fn with_reclaim_pairs(
     spread(&libraries)
 }
 
-/// 优先降低节点负载平方和，其次保留健康 owner；输入按库/节点排序以稳定决策。
+pub(crate) fn drive_scope_parts(scope: &str) -> Option<(&str, &str)> {
+    scope.strip_prefix("@drive/")?.split_once('/')
+}
+
+/// 驱动器按物理库分散，再保留健康 owner，最后考虑驱动器全局负载。
+/// 机械手和其他作用域独立沿用全局负载优先的策略。
 pub(crate) fn spread(libraries: &BTreeMap<String, Library>) -> BTreeMap<String, u64> {
-    let libraries: Vec<_> = libraries
+    let (drives, others): (Vec<_>, Vec<_>) = libraries
         .iter()
-        .filter(|(_, l)| !l.candidates.is_empty())
-        .collect();
-    let nodes: Vec<_> = libraries
-        .iter()
-        .flat_map(|(_, l)| l.candidates.iter().copied())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let count = libraries.len();
-    let first_node = 1 + count;
-    let sink = first_node + nodes.len();
+        .filter(|(_, input)| !input.candidates.is_empty())
+        .map(|(scope, input)| {
+            let physical_library = drive_scope_parts(scope).map(|(library, _)| library);
+            (scope, input, physical_library)
+        })
+        .partition(|(_, _, physical_library)| physical_library.is_some());
+    let mut plan = match_scopes(&drives, true);
+    plan.extend(match_scopes(&others, false));
+    plan
+}
+
+// 字典序成本直接表达各级优先级，无须根据配置规模计算权重。
+type Cost = [i64; 3];
+
+fn match_scopes(
+    scopes: &[(&String, &Library, Option<&str>)],
+    drives: bool,
+) -> BTreeMap<String, u64> {
+    let mut node_slots = BTreeMap::<u64, usize>::new();
+    let mut library_slots = BTreeMap::<(&str, u64), usize>::new();
+    for (_, input, physical_library) in scopes {
+        for &node in &input.candidates {
+            *node_slots.entry(node).or_default() += 1;
+            if let Some(serial) = physical_library {
+                *library_slots.entry((serial, node)).or_default() += 1;
+            }
+        }
+    }
+    let first_node = 1 + scopes.len();
+    let first_library_node = first_node + node_slots.len();
+    let sink = first_library_node + library_slots.len();
     let mut graph = vec![Vec::new(); sink + 1];
-    // 一次移动最多节约 count；负载成本权重大于它，保证先分散、再少移动。
-    let weight = count as i64 + 1;
-    for (i, (_, library)) in libraries.iter().enumerate() {
-        connect(&mut graph, 0, 1 + i, 0);
-        for (j, node) in nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| library.candidates.contains(n))
-        {
+    let nodes: Vec<_> = node_slots.keys().copied().collect();
+    let library_nodes: Vec<_> = library_slots.keys().copied().collect();
+    for (i, (_, input, physical_library)) in scopes.iter().enumerate() {
+        connect(&mut graph, 0, 1 + i, [0; 3]);
+        for &node in &input.candidates {
+            let target = if let Some(serial) = physical_library {
+                first_library_node + library_nodes.binary_search(&(serial, node)).unwrap()
+            } else {
+                first_node + nodes.binary_search(&node).unwrap()
+            };
+            let moved = i64::from(input.owner != Some(node));
+            let cost = if drives { [0, moved, 0] } else { [0, 0, moved] };
+            connect(&mut graph, 1 + i, target, cost);
+        }
+    }
+    for (i, ((_, node), slots)) in library_slots.into_iter().enumerate() {
+        let target = first_node + nodes.binary_search(&node).unwrap();
+        for slot in 0..slots {
+            // 0, 2, 4, … 累加为 load*(load-1)，与负载平方只差固定的设备总数。
             connect(
                 &mut graph,
-                1 + i,
-                first_node + j,
-                i64::from(library.owner != Some(*node)),
+                first_library_node + i,
+                target,
+                [2 * slot as i64, 0, 0],
             );
         }
     }
-    for j in 0..nodes.len() {
-        for slot in 0..count {
-            // 0,2,4,... 累加为 load*(load-1)，与负载平方只差固定总库数。
-            connect(&mut graph, first_node + j, sink, 2 * slot as i64 * weight);
+    for (i, slots) in node_slots.into_values().enumerate() {
+        for slot in 0..slots {
+            let load = 2 * slot as i64;
+            let cost = if drives { [0, 0, load] } else { [0, load, 0] };
+            connect(&mut graph, first_node + i, sink, cost);
         }
     }
     while augment(&mut graph, sink) {}
-    libraries
+    scopes
         .iter()
         .enumerate()
-        .filter_map(|(i, (id, _))| {
-            graph[1 + i]
+        .filter_map(|(i, (scope, _, _))| {
+            let edge = graph[1 + i]
                 .iter()
-                .find(|e| !e.available && (first_node..sink).contains(&e.to))
-                .map(|e| ((*id).clone(), nodes[e.to - first_node]))
+                .find(|e| !e.available && (first_node..sink).contains(&e.to))?;
+            let node = if drives {
+                library_nodes[edge.to - first_library_node].1
+            } else {
+                nodes[edge.to - first_node]
+            };
+            Some(((*scope).clone(), node))
         })
         .collect()
 }
@@ -105,11 +146,11 @@ pub(crate) fn spread(libraries: &BTreeMap<String, Library>) -> BTreeMap<String, 
 struct Edge {
     to: usize,
     reverse: usize,
-    cost: i64,
+    cost: Cost,
     available: bool,
 }
 
-fn connect(graph: &mut [Vec<Edge>], from: usize, to: usize, cost: i64) {
+fn connect(graph: &mut [Vec<Edge>], from: usize, to: usize, cost: Cost) {
     let reverse = graph[to].len();
     let forward = graph[from].len();
     graph[from].push(Edge {
@@ -121,24 +162,28 @@ fn connect(graph: &mut [Vec<Edge>], from: usize, to: usize, cost: i64) {
     graph[to].push(Edge {
         to: from,
         reverse: forward,
-        cost: -cost,
+        cost: cost.map(|part| -part),
         available: false,
     });
 }
 
 // 最短增广路允许重新安排受限库，避免逐库贪心把唯一可用节点占满。
 fn augment(graph: &mut [Vec<Edge>], sink: usize) -> bool {
-    let mut distance = vec![i64::MAX; graph.len()];
+    let mut distance = vec![[i64::MAX; 3]; graph.len()];
     let mut previous = vec![None; graph.len()];
     let mut queued = vec![false; graph.len()];
     let mut queue = VecDeque::from([0]);
-    distance[0] = 0;
+    distance[0] = [0; 3];
     queued[0] = true;
     while let Some(from) = queue.pop_front() {
         queued[from] = false;
         for (index, edge) in graph[from].iter().enumerate() {
-            if edge.available && distance[edge.to] > distance[from] + edge.cost {
-                distance[edge.to] = distance[from] + edge.cost;
+            if !edge.available {
+                continue;
+            }
+            let cost = std::array::from_fn(|i| distance[from][i] + edge.cost[i]);
+            if cost < distance[edge.to] {
+                distance[edge.to] = cost;
                 previous[edge.to] = Some((from, index));
                 if !queued[edge.to] {
                     queue.push_back(edge.to);
@@ -210,6 +255,85 @@ mod tests {
         );
         assert_eq!(plan["source"], 1);
         assert_eq!(plan["destination"], 3);
+    }
+
+    #[test]
+    fn drives_spread_within_each_library_even_when_cluster_load_is_balanced() {
+        let mut input = libraries(&[
+            ("@drive/A/first", &[1, 2], Some(1)),
+            ("@drive/A/second", &[1, 2], Some(1)),
+            ("@drive/B/first", &[1, 2], Some(2)),
+            ("@drive/B/second", &[1, 2], Some(2)),
+        ]);
+        let plan = spread(&input);
+        assert_ne!(plan["@drive/A/first"], plan["@drive/A/second"]);
+        assert_ne!(plan["@drive/B/first"], plan["@drive/B/second"]);
+        assert_eq!(
+            plan.iter()
+                .filter(|(id, node)| input[*id].owner == Some(**node))
+                .count(),
+            2
+        );
+        for (id, library) in &mut input {
+            library.owner = Some(plan[id]);
+        }
+        assert_eq!(spread(&input), plan);
+    }
+
+    #[test]
+    fn drive_path_recovery_spreads_on_eligible_nodes_without_moving_other_libraries() {
+        let mut input = libraries(&[
+            ("@drive/A/first", &[1], Some(1)),
+            ("@drive/A/second", &[1], Some(1)),
+            ("@drive/A/third", &[1, 2], Some(2)),
+            ("@drive/A/fourth", &[1, 2, 3], Some(1)),
+            ("@drive/B/first", &[1, 2, 3], Some(1)),
+            ("@drive/B/second", &[1, 2, 3], Some(2)),
+            ("A", &[1, 2, 3], Some(3)),
+        ]);
+        let plan = spread(&input);
+        assert_eq!(plan["@drive/A/first"], 1);
+        assert_eq!(plan["@drive/A/second"], 1);
+        assert_eq!(plan["@drive/A/third"], 2);
+        assert_eq!(plan["@drive/A/fourth"], 3);
+        input.get_mut("@drive/A/fourth").unwrap().owner = Some(3);
+        input
+            .get_mut("@drive/A/second")
+            .unwrap()
+            .candidates
+            .insert(2);
+
+        // Better global totals are possible by moving a drive in B, but its owners are healthy.
+        assert_eq!(spread(&input), plan);
+        assert_eq!(plan["@drive/B/first"], 1);
+        assert_eq!(plan["@drive/B/second"], 2);
+        assert_eq!(plan["A"], 3);
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn ordinary_drive_spread_resumes_after_reclaim_pair_is_removed() {
+        let rows = [
+            ("@drive/A/source", &[1, 2, 3][..], Some(1)),
+            ("@drive/A/destination", &[1, 2, 3][..], Some(2)),
+            ("@drive/A/other", &[1, 2, 3][..], Some(3)),
+        ];
+        let mut input = libraries(&rows);
+        let active = with_reclaim_pairs(
+            libraries(&rows),
+            [("@drive/A/source".into(), "@drive/A/destination".into())],
+        );
+        assert_eq!(active["@drive/A/source"], active["@drive/A/destination"]);
+        assert_eq!(active["@drive/A/other"], 3);
+        for (id, scope) in &mut input {
+            scope.owner = Some(active[id]);
+        }
+        let ordinary = with_reclaim_pairs(input, []);
+        assert_ne!(
+            ordinary["@drive/A/source"],
+            ordinary["@drive/A/destination"]
+        );
+        assert_eq!(ordinary["@drive/A/other"], 3);
     }
 
     #[test]

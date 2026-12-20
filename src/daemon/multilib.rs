@@ -1668,10 +1668,7 @@ pub fn run_with_library_hook(
                         .min_by_key(|(_, since)| **since)
                     && now.duration_since(*since) >= validity * 2
                 {
-                    let (serial, device) = id
-                        .strip_prefix("@drive/")
-                        .and_then(|scope| scope.split_once('/'))
-                        .unwrap_or((id, id));
+                    let (serial, device) = placement::drive_scope_parts(id).unwrap_or((id, id));
                     let (completion, done) = mpsc::channel();
                     let _ = hook.send(LibraryHookEvent::NoDeviceCandidate {
                         serial: serial.to_owned(),

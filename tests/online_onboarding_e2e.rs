@@ -1471,6 +1471,35 @@ async fn asymmetric_partial_node_visibility_onboarding_and_drive_ha() {
     assert_eq!(online_body["phase"], "online");
     assert_eq!(online_body["drive_serials"], json!(expected_drives));
 
+    let status_node = cluster.nodes.iter().find(|n| n.id == 3).unwrap();
+    let scopes = [
+        format!("@drive/{lib_serial}/{drv1}"),
+        format!("@drive/{lib_serial}/{drv2}"),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let owners = {
+            let statuses = status_node.attached_statuses.lock().unwrap();
+            scopes.each_ref().map(|scope| {
+                let status = statuses.get(scope)?.lock().unwrap();
+                let owner = status.executor.as_ref()?;
+                (status.executor_ready && owner.fenced).then_some(owner.node)
+            })
+        };
+        if let [Some(first), Some(second)] = owners
+            && first != second
+        {
+            assert!([1, 3].contains(&first), "drive 1 owner has no path");
+            assert!([2, 3].contains(&second), "drive 2 owner has no path");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "drive owners did not spread: {owners:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
     // Verify library show and logical-libraries work even when queried via node 3!
     let ns_str = ns.to_string();
     let (st, show_body) = http_request(
