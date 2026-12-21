@@ -91,6 +91,9 @@ pub(super) struct Coordinator {
     drives: usize,
     up: u8,
     capability_sequence: u64,
+    // A replacement assignment may race the first ineligible report after
+    // local loss. Require Raft to apply a new eligible probe before PR OUT.
+    invalid_through: Option<u64>,
     round: Option<u64>,
     started_at: Instant,
     started: bool,
@@ -167,6 +170,7 @@ impl Coordinator {
             drives: 0,
             up: 0,
             capability_sequence: 0,
+            invalid_through: None,
             round: None,
             started_at: now,
             started: false,
@@ -478,7 +482,7 @@ impl Coordinator {
                     self.cooldown_until = self
                         .cooldown_until
                         .max(Instant::now() + self.fence_cooldown(true));
-                    self.up = 0;
+                    self.invalidate_capability();
                     return;
                 }
                 if self.round == Some(round) {
@@ -487,7 +491,7 @@ impl Coordinator {
                     self.cooldown_until = self
                         .cooldown_until
                         .max(Instant::now() + self.fence_cooldown(auto_fc_resume));
-                    self.up = 0;
+                    self.invalidate_capability();
                     *local = format!("轮次 {round} 已停止：{reason}");
                     self.report(
                         round,
@@ -500,6 +504,24 @@ impl Coordinator {
                 }
             }
         }
+    }
+
+    fn invalidate_capability(&mut self) {
+        self.up = 0;
+        if self.scope.is_some() {
+            self.invalid_through = Some(self.capability_sequence);
+        }
+    }
+
+    fn capability_refreshed(&self, ctl: &ControlState, now: Instant) -> bool {
+        self.invalid_through.is_none_or(|sequence| {
+            self.up >= 2
+                && self.fresh(ctl, self.id, now)
+                && ctl
+                    .candidates
+                    .get(&self.id)
+                    .is_some_and(|c| c.instance == self.instance && c.sequence > sequence)
+        })
     }
 
     pub(super) fn observe(&mut self, ctl: &ControlState, directory_idle: bool) {
@@ -660,7 +682,10 @@ impl Coordinator {
                 node.read_index(context);
                 self.next_check = now + self.cfg.validity / OWNER_CHECKS_PER_VALIDITY;
             }
-            if !self.started && self.catalog_ready && self.permission.allows(round, Phase::Fencing)
+            if !self.started
+                && self.catalog_ready
+                && self.capability_refreshed(ctl, now)
+                && self.permission.allows(round, Phase::Fencing)
             {
                 self.started = true;
                 *local = format!("轮次 {round}：正在隔离设备");
@@ -851,6 +876,66 @@ impl Coordinator {
 
 #[cfg(test)]
 mod placement_tests {
+    #[test]
+    fn reassigned_before_capability_refresh_cannot_start_reload() {
+        let mut case = Case::new();
+        case.coordinator.set_scope("@drive/ACQ/D".into());
+        case.coordinator.capability_sequence = 1;
+        case.control.executor.as_mut().unwrap().node = 2;
+        case.coordinator.set_placement(Some((2, 1)));
+        case.tick();
+        case.coordinator.event(
+            ExecEvent::Lost {
+                round: 42,
+                reason: "release".into(),
+            },
+            &mut case.node,
+            &case.control,
+            &mut String::new(),
+        );
+        // The next assignment overtakes the first post-release capability
+        // report. It refers to the same instance but the old eligible probe.
+        case.control
+            .apply(43, &Command::Takeover { node: 2, term: 1 });
+        case.control.executor_instance = 1;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(
+            case.coordinator
+                .permission
+                .renew(43, Phase::Fencing, deadline)
+        );
+        case.tick();
+        assert!(
+            !case
+                .requests
+                .try_iter()
+                .any(|r| matches!(r, ExecRequest::Takeover { round: 43 })),
+            "stale eligibility started reload before the cooldown report"
+        );
+        for sequence in 2..=3 {
+            case.coordinator.event(
+                ExecEvent::Capability {
+                    drives: 1,
+                    eligible: true,
+                },
+                &mut case.node,
+                &case.control,
+                &mut String::new(),
+            );
+            case.tick();
+            assert!(!case.coordinator.started);
+            let c = case.control.candidates.get_mut(&2).unwrap();
+            c.sequence = sequence;
+            c.eligible = sequence == 3;
+            case.coordinator.observe(&case.control, true);
+        }
+        case.tick();
+        assert!(
+            case.requests
+                .try_iter()
+                .any(|r| matches!(r, ExecRequest::Takeover { round: 43 }))
+        );
+    }
     use super::super::raft_store::RaftStore;
     use super::super::state::Candidate;
     use super::*;
