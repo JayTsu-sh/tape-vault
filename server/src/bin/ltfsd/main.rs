@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use sha2::{Digest, Sha256};
-use tape_rs::daemon::executor::{self, SgProvider};
+use tape_rs::daemon::executor;
 use tape_rs::daemon::file_service::{BatchPolicy, FileService};
 use tape_rs::daemon::net::{NodeInput, TcpNet};
 use tape_rs::daemon::node::{CoordinationConfig, NodeConfig, RaftNodeStatus};
@@ -435,12 +435,8 @@ fn main() {
                         ))
                         .map_err(|e| TapeError::Catalog(e.to_string()))?
                 } else {
-                    let provider = executor::OfflineSgProvider::new(
-                        tape_rs::daemon::executor::SgProvider {
-                            changer_serial: Some(library.changer_serial.clone()),
-                            changer_target_port: library.changer_target_port.clone(),
-                            drive_serials: library.drive_serials.clone(),
-                        },
+                    let provider = executor::OfflineSgProvider::from_registration(
+                        &library,
                         args.offline_sg_paths.clone(),
                     )
                     .with_identity_exclusions(args.offline_sg_exclude_paths.clone());
@@ -465,15 +461,10 @@ fn main() {
             let library = runtime
                 .block_on(catalog.get_managed_library(serial))
                 .map_err(|e| TapeError::Catalog(e.to_string()))?
-                .ok_or_else(|| TapeError::NotReady(format!("FDB 中不存在已纳管带库 {serial}")))?
-                .to_library_config();
+                .ok_or_else(|| TapeError::NotReady(format!("FDB 中不存在已纳管带库 {serial}")))?;
             let namespace = args.handoff_namespace.unwrap();
-            let provider = executor::OfflineSgProvider::new(
-                SgProvider {
-                    changer_serial: Some(library.changer_serial.clone()),
-                    changer_target_port: library.changer_target_port.clone(),
-                    drive_serials: library.drive_serials.clone(),
-                },
+            let provider = executor::OfflineSgProvider::from_registration(
+                &library,
                 args.offline_sg_paths.clone(),
             )
             .with_identity_exclusions(args.offline_sg_exclude_paths.clone());

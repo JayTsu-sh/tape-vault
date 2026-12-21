@@ -288,6 +288,8 @@ pub trait NodeDeviceDiscovery: Send + Sync {
 /// 动态构造 `DeviceProvider` 所需的目标设备范围。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DynamicDeviceSpec {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub registered_models: BTreeMap<String, (String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_model: Option<(String, String)>,
     pub changer_serial: Option<String>,
@@ -302,6 +304,7 @@ impl DynamicDeviceSpec {
         drive_serials: Vec<String>,
     ) -> Self {
         Self {
+            registered_models: Default::default(),
             expected_model: None,
             changer_serial: Some(changer_serial.into()),
             changer_target_port,
@@ -311,6 +314,7 @@ impl DynamicDeviceSpec {
 
     pub fn changer(changer_serial: impl Into<String>, changer_target_port: Option<String>) -> Self {
         Self {
+            registered_models: Default::default(),
             expected_model: None,
             changer_serial: Some(changer_serial.into()),
             changer_target_port,
@@ -320,6 +324,7 @@ impl DynamicDeviceSpec {
 
     pub fn drive(drive_serial: impl Into<String>) -> Self {
         Self {
+            registered_models: Default::default(),
             expected_model: None,
             changer_serial: None,
             changer_target_port: None,
@@ -632,10 +637,15 @@ fn open_targets_with_explicit_paths(
             continue;
         }
         if (spec.changer_serial.as_ref() == Some(&serial) || spec.drive_serials.contains(&serial))
-            && spec
+            && (spec
                 .expected_model
                 .as_ref()
                 .is_some_and(|(v, p)| v != &inq.vendor || p != &inq.product)
+                || (!spec.registered_models.is_empty()
+                    && !spec
+                        .registered_models
+                        .get(&serial)
+                        .is_some_and(|(v, p)| v == &inq.vendor && p == &inq.product)))
         {
             return Err(TapeError::NotReady(format!(
                 "设备 {serial} 与纳管时确认的厂商或型号不一致"
@@ -1658,6 +1668,7 @@ impl SgDeviceProviderFactory {
             .transpose()?;
         Ok(DynamicSgProvider {
             spec: DynamicDeviceSpec {
+                registered_models: spec.registered_models.clone(),
                 expected_model: spec.expected_model.clone(),
                 changer_serial: spec.changer_serial.clone(),
                 changer_target_port: normalized_port,
@@ -1964,6 +1975,7 @@ impl SimDeviceProviderFactory {
             topology: self.topology.clone(),
             node_id: self.node_id,
             spec: DynamicDeviceSpec {
+                registered_models: spec.registered_models.clone(),
                 expected_model: spec.expected_model.clone(),
                 changer_serial: spec.changer_serial.clone(),
                 changer_target_port: normalized_port,
@@ -4735,6 +4747,67 @@ mod tests {
 
     #[cfg(feature = "fdb")]
     #[test]
+    fn offline_rejects_substituted_model() {
+        for explicit in [false, true] {
+            for wrong in [false, true] {
+                let lib = SimLibrary::with_serials("CH", vec!["D".into()], 1, 1);
+                let path = PathBuf::from("/dev/sg18");
+                let changer = lib.clone();
+                let target = ProbeTarget {
+                    device_path: path.display().to_string(),
+                    cached_serial: Some("D".into()),
+                    serial_confirmed: true,
+                    fc_target_port: Ok(None),
+                    sg_identity: Some(test_tape_identity(&path)),
+                    open: Box::new(move || Ok(Box::new(lib.drive_as(0, 1)))),
+                };
+                let registration = crate::managed_catalog::ManagedPhysicalLibrary {
+                    device_models: BTreeMap::from([
+                        (
+                            "D".to_owned(),
+                            if wrong {
+                                ("IBM".to_owned(), "ULT3580-TD8".to_owned())
+                            } else {
+                                ("SIM".into(), "TAPE-RS DRIVE".into())
+                            },
+                        ),
+                        ("CH".into(), ("SIM".into(), "TAPE-RS CHANGER".into())),
+                    ]),
+                    changer_serial: "CH".into(),
+                    drive_serials: vec!["D".into()],
+                    namespace: uuid::Uuid::new_v4(),
+                    name: None,
+                    changer_target_port: None,
+                    created_at_millis: 1,
+                };
+                let spec = crate::daemon::executor::OfflineSgProvider::from_registration(
+                    &registration,
+                    vec![],
+                )
+                .spec;
+                let mut identity = test_tape_identity(Path::new("/dev/sg17"));
+                identity.peripheral_type = Some(PERIPHERAL_TYPE_CHANGER);
+                let robot = ProbeTarget {
+                    device_path: "/dev/sg17".into(),
+                    cached_serial: Some("CH".into()),
+                    serial_confirmed: true,
+                    fc_target_port: Ok(None),
+                    sg_identity: Some(identity),
+                    open: Box::new(move || Ok(Box::new(changer.changer_as(1)))),
+                };
+                let candidates = if explicit { vec![path] } else { vec![] };
+                let result = open_offline_targets(vec![robot, target], &spec, &candidates, &[]);
+                assert_eq!(
+                    result.is_err(),
+                    wrong,
+                    "explicit={explicit} {:?}",
+                    result.err()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn offline_requested_path_with_stale_serial_cannot_hide_a_duplicate() {
         let library = SimLibrary::with_serials("CH-OFFLINE", vec!["DRV-OFFLINE".into()], 1, 1);
         let targets = |confirmed| {
@@ -4778,6 +4851,7 @@ mod tests {
         mixed[1].fc_target_port = Ok(alternate.clone());
         mixed[1].sg_identity.as_mut().unwrap().wwpn = Ok(alternate);
         let spec = DynamicDeviceSpec {
+            registered_models: Default::default(),
             expected_model: None,
             changer_serial: Some("CH-OFFLINE".into()),
             changer_target_port: Some("5000000000000001".into()),

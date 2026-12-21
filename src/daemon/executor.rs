@@ -151,21 +151,25 @@ impl SgProvider {
 /// 离线核验只探测 sysfs 身份匹配的路径与显式授权的候选路径。
 #[cfg(feature = "fdb")]
 pub struct OfflineSgProvider {
-    spec: super::discovery::DynamicDeviceSpec,
+    pub(super) spec: super::discovery::DynamicDeviceSpec,
     candidates: Vec<std::path::PathBuf>,
     exclusions: Vec<std::path::PathBuf>,
 }
 
 #[cfg(feature = "fdb")]
 impl OfflineSgProvider {
-    pub fn new(provider: SgProvider, candidates: Vec<std::path::PathBuf>) -> Self {
+    pub fn from_registration(
+        provider: &crate::managed_catalog::ManagedPhysicalLibrary,
+        candidates: Vec<std::path::PathBuf>,
+    ) -> Self {
+        let mut spec = super::discovery::DynamicDeviceSpec::library(
+            &provider.changer_serial,
+            provider.changer_target_port.clone(),
+            provider.drive_serials.clone(),
+        );
+        spec.registered_models = provider.device_models.clone();
         Self {
-            spec: super::discovery::DynamicDeviceSpec {
-                expected_model: None,
-                changer_serial: provider.changer_serial,
-                changer_target_port: provider.changer_target_port,
-                drive_serials: provider.drive_serials,
-            },
+            spec,
             candidates,
             exclusions: Vec::new(),
         }

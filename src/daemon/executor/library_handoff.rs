@@ -345,14 +345,14 @@ pub async fn apply_shared_ie_layout_offline(
 pub async fn logical_activation_device_scope(
     catalog: &crate::managed_catalog::ManagedCatalog,
     serial: &str,
-) -> Result<crate::daemon::multilib::LibraryConfig> {
+) -> Result<crate::managed_catalog::ManagedPhysicalLibrary> {
     let catalog_error = |error: CatalogError| TapeError::Catalog(error.to_string());
     if let Some(library) = catalog
         .get_managed_library(serial)
         .await
         .map_err(catalog_error)?
     {
-        return Ok(library.to_library_config());
+        return Ok(library);
     }
     let reason = if catalog
         .active_library_route(serial)
