@@ -37,39 +37,48 @@ fn provisional(
     pairs: &[(String, String)],
 ) -> BTreeMap<String, u64> {
     let mut result = BTreeMap::new();
+    let mut counts = BTreeMap::<(&str, u64), usize>::new();
+    for (scope, row) in rows {
+        if let Some(node) = row.owner.filter(|n| row.candidates.contains(n)) {
+            *counts
+                .entry((drive_scope_parts(scope).map_or("", |v| v.0), node))
+                .or_default() += 1;
+            result.insert(scope.clone(), node);
+        }
+    }
+    // A busy worker or unrelated changes must not starve a reclaim pair.
+    let mut paired = BTreeSet::new();
     for (source, dest) in pairs {
         let (Some(a), Some(b)) = (rows.get(source), rows.get(dest)) else {
             continue;
         };
-        if result.contains_key(source) || result.contains_key(dest) || source == dest {
+        if paired.contains(source) || paired.contains(dest) || source == dest {
             continue;
         }
+        let left = drive_scope_parts(source).map_or("", |p| p.0);
+        let right = drive_scope_parts(dest).map_or("", |p| p.0);
         let common = a
             .candidates
             .intersection(&b.candidates)
             .copied()
-            .min_by_key(|id| (a.owner != Some(*id) && b.owner != Some(*id), *id));
+            .min_by_key(|&id| {
+                let held = usize::from(a.owner == Some(id)) + usize::from(b.owner == Some(id));
+                let load = counts.get(&(left, id)).copied().unwrap_or_default()
+                    + if left == right {
+                        0
+                    } else {
+                        counts.get(&(right, id)).copied().unwrap_or_default()
+                    };
+                (held != 2, load - held, 2 - held, id)
+            });
         if let Some(node) = common {
-            for (scope, row) in [(source, a), (dest, b)] {
-                result.insert(
-                    scope.clone(),
-                    row.owner
-                        .filter(|id| row.candidates.contains(id))
-                        .unwrap_or(node),
-                );
+            for (scope, library) in [(source, left), (dest, right)] {
+                paired.insert(scope);
+                if let Some(old) = result.insert(scope.clone(), node) {
+                    *counts.get_mut(&(library, old)).unwrap() -= 1;
+                }
+                *counts.entry((library, node)).or_default() += 1;
             }
-        }
-    }
-    let mut counts = BTreeMap::<(&str, u64), usize>::new();
-    for (scope, row) in rows {
-        let library = drive_scope_parts(scope).map_or("", |v| v.0);
-        if let Some(node) = result
-            .get(scope)
-            .copied()
-            .or_else(|| row.owner.filter(|n| row.candidates.contains(n)))
-        {
-            *counts.entry((library, node)).or_default() += 1;
-            result.insert(scope.clone(), node);
         }
     }
     for (scope, row) in rows {
@@ -384,6 +393,41 @@ fn augment(graph: &mut [Vec<Edge>], sink: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reclaim_survives_unrelated_churn_and_counts_pinned_drives() {
+        let mut input: BTreeMap<_, _> = (0..40)
+            .map(|i| {
+                (
+                    format!("@drive/B/{i}"),
+                    Library {
+                        candidates: [1, 2].into(),
+                        owner: Some(1),
+                    },
+                )
+            })
+            .collect();
+        let mut plan = Plan::default();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        plan.worker = Some(rx);
+        for i in 0..4 {
+            input.insert(
+                format!("@drive/A/{i}"),
+                Library {
+                    candidates: if i < 2 { [1, 2].into() } else { [1].into() },
+                    owner: (i >= 2).then_some(1),
+                },
+            );
+        }
+        let a = "@drive/A/0";
+        let b = "@drive/A/1";
+        for i in 0..4 {
+            input.get_mut("@drive/B/0").unwrap().owner = Some(i % 2 + 1);
+            let targets = plan.resolve(input.clone(), vec![(a.into(), b.into())]);
+            assert_eq!((targets[a], targets[b]), (2, 2));
+            input.get_mut(a).unwrap().owner = Some(1);
+            input.get_mut(b).unwrap().owner = Some(2);
+        }
+    }
     use super::*;
 
     #[test]
