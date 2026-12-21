@@ -2470,4 +2470,44 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
         assert!(item.reason.is_none(), "{:?}", item.reason);
         assert!(item.source.is_some());
     }
+    let prepared = catalog
+        .prepare_move_batch(&routes, principal, &request, &preview, &BTreeSet::new())
+        .await
+        .unwrap();
+    let proofs = serde_json::from_value(prepared["source_proofs"].clone()).unwrap();
+    // A previously matching history changes after prepare. Submit must
+    // revalidate it, while an independent cartridge can still queue.
+    let tr = catalog.db.create_trx().unwrap();
+    history::record(
+        &tr,
+        &serial,
+        &SharedExport {
+            namespace: ns,
+            operation: Uuid::new_v4(),
+            principal,
+            logical_library: None,
+            layout,
+            plan: plan("MATCHL8", 1003),
+        },
+    )
+    .await
+    .unwrap();
+    tr.commit().await.unwrap();
+    let preview = catalog
+        .preview_prepared_move_batch(principal, &request)
+        .await
+        .unwrap();
+    let (accepted, replay) = catalog
+        .submit_move_batch(&routes, principal, &request, &preview, &proofs)
+        .await
+        .unwrap();
+    assert!(!replay);
+    for item in &accepted["items"].as_array().unwrap()[..3] {
+        assert_eq!(item["state"], "rejected", "{accepted}");
+        assert_eq!(item["reason"], "home_conflict", "{accepted}");
+    }
+    assert_eq!(
+        accepted["items"][3]["state"], "waiting_resource",
+        "{accepted}"
+    );
 }
