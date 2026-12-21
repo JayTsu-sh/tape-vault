@@ -422,12 +422,12 @@ fn invalid() -> CatalogError {
 }
 
 /// Resolve a frozen changer to the physical holder, never to an unissued
-/// successor. The caller has excluded ordinary issues and pending rekeys.
+/// successor. The caller verifies its final receipt and excludes pending rekeys.
 pub(super) async fn fc_switch_changer_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
-    ordinary: Option<DeviceClaim>,
+    ordinary: Option<&super::OrdinaryFence>,
     quiesced: Option<DeviceClaim>,
 ) -> Result<Option<Changer>> {
     let Some(saved) = changer_at(tr, ns, serial).await? else {
@@ -444,10 +444,24 @@ pub(super) async fn fc_switch_changer_at(
         .previous
         .filter(|prior| !saved.ready && prior.round < saved.claim.round)
         .ok_or(CatalogError::OnboardFenceUnconfirmed)?;
+    if let Some(intent) = ordinary
+        && intent.issue.is_some()
+    {
+        // Never fall back to the previous holder after dispatch. The caller
+        // must verify this exact claim's final receipt, nexus and sole PR
+        // before it can retire the ordinary fence in the same transaction.
+        if prior.node == saved.claim.node || intent.claim != saved.claim {
+            return Err(CatalogError::OnboardFenceUnconfirmed);
+        }
+        return Ok(Some(Changer {
+            previous: None,
+            ..saved
+        }));
+    }
     let unissued = if prior.node == saved.claim.node {
         ordinary.is_none() && quiesced == Some(prior)
     } else {
-        ordinary == Some(saved.claim)
+        ordinary.is_some_and(|intent| intent.claim == saved.claim)
     };
     if !unissued {
         return Err(CatalogError::OnboardFenceUnconfirmed);

@@ -3042,17 +3042,27 @@ mod tests {
         let _network = unsafe { foundationdb::boot() };
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
         for takeover_issued in [None, Some(true), Some(false)] {
-            check_changer_rebind(&catalog, takeover_issued, false).await;
+            check_changer_rebind(&catalog, takeover_issued, false, false).await;
         }
         for issued in [true, false] {
-            check_changer_rebind(&catalog, Some(issued), true).await;
+            check_changer_rebind(&catalog, Some(issued), true, false).await;
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "隔离 FDB 和模拟 FC"]
+    async fn fc_rebind_after_takeover_receipt_before_ready() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        check_changer_rebind(&catalog, Some(true), false, true).await;
     }
 
     async fn check_changer_rebind(
         catalog: &ManagedCatalog,
         takeover_issued: Option<bool>,
         same_node: bool,
+        after_receipt: bool,
     ) {
         use crate::scsi::{onboarding_test_fixture::SimLibrary, reservation};
         let namespace = Uuid::new_v4();
@@ -3175,6 +3185,29 @@ mod tests {
                 dispatch().await.unwrap();
             }
         }
+        let stale = reservation::read_fc_registration_evidence(&b).unwrap();
+        if after_receipt {
+            device.set_changer_pr_nexus(3, 0x5000000000000003, 1);
+            let next = device.changer_as(3);
+            assert!(matches!(
+                reservation::fence_expected(
+                    &next,
+                    candidate.reservation(),
+                    Some(original_claim.reservation())
+                )
+                .unwrap(),
+                reservation::FenceOutcome::Fenced { .. }
+            ));
+            catalog
+                .remember_onboard_changer_pr(
+                    &serial,
+                    route,
+                    candidate,
+                    reservation::FcPrNexus::read(&next).unwrap(),
+                )
+                .await
+                .unwrap();
+        }
         let proof = |transport: &dyn crate::scsi::transport::ScsiTransport| {
             BTreeMap::from([
                 (
@@ -3193,6 +3226,18 @@ mod tests {
             .unwrap();
         if takeover_issued.is_some() {
             assert!(dispatch().await.is_err());
+        }
+        if after_receipt {
+            let mut old = proof(&b);
+            old.insert(serial.clone(), stale);
+            assert!(matches!(
+                catalog
+                    .commit_onboard_fc_switch(&record, token, alternate, &old, None)
+                    .await
+                    .unwrap_err()
+                    .domain(),
+                CatalogError::OnboardFenceUnconfirmed
+            ));
         }
         if takeover_issued.is_some() {
             let mut missing = proof(&b);
@@ -3229,14 +3274,14 @@ mod tests {
         let result = catalog
             .commit_onboard_fc_switch(&record, token, alternate, &proof(&b), None)
             .await;
-        if takeover_issued == Some(true) {
+        if takeover_issued == Some(true) && !after_receipt {
             assert!(matches!(
                 result.unwrap_err().domain(),
                 CatalogError::OnboardFenceUnconfirmed
             ));
             return;
         }
-        let rebound = result.expect("未发令接管应允许换绑");
+        let rebound = result.expect("已结清的接管应允许换绑");
         let authority = catalog
             .get_active_managed_library(&serial)
             .await
@@ -3249,6 +3294,11 @@ mod tests {
             .unwrap();
         if takeover_issued.is_some() {
             assert!(matches!(dispatch().await, Err(CatalogError::OwnerFenced)));
+            let original_claim = if after_receipt {
+                candidate
+            } else {
+                original_claim
+            };
             let successor = DeviceClaim { node: 2, round: 21 };
             let observed = reservation::read_handoff_status(&b).unwrap();
             assert!(

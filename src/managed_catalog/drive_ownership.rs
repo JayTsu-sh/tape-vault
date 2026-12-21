@@ -550,10 +550,7 @@ fn settle_onboard_fc_switch_device_at<'a>(
         (device != serial).then(|| read_fc_switch_point(tr, &owner_key(ns, serial, device)));
     async move {
         let ordinary = decode_ordinary_fence(ordinary.await?.as_deref())?;
-        if ordinary
-            .as_ref()
-            .is_some_and(|intent| device != serial || intent.issue.is_some())
-        {
+        if device != serial && ordinary.is_some() {
             return Err(CatalogError::OnboardFenceUnconfirmed);
         }
         let stopped = decode_quiesced_device(quiesced_read.await?.as_deref())?;
@@ -629,7 +626,7 @@ fn settle_onboard_fc_switch_device_at<'a>(
                 tr,
                 ns,
                 serial,
-                ordinary.map(|intent| intent.claim),
+                ordinary.as_ref(),
                 stopped.map(|saved| saved.prior),
             )
             .await?
