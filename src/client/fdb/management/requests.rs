@@ -130,6 +130,57 @@ impl PreparedManagementRequest {
     }
 }
 
+// A rejected UNLOAD refers to the original command, even if a successor
+// now owns recovery. Validate the receipt according to the current execution
+// checkpoint format; older receipts may omit this optional evidence.
+fn valid_unload_rejection(request: &Value, value: &Value) -> bool {
+    if request["change"]["kind"] != "media-move" {
+        return true;
+    }
+    let execution = &value["execution"];
+    let result = &value["result"];
+    let Some(proof) = execution.get("unload_rejection") else {
+        return result.get("unload_device_rejected").is_none();
+    };
+    let unload = &execution["unload"];
+    let Ok(command) = reading::uuid_field(proof, "command", false) else {
+        return false;
+    };
+    let Ok(sense) = <Vec<u8> as serde::Deserialize>::deserialize(&proof["sense"]) else {
+        return false;
+    };
+    request["change"]["destination"] == "homeslot"
+        && execution["phase"] == "unloading"
+        && execution["plan"]["barcode"] == request["change"]["barcode"]
+        && execution["plan"]["source"]["kind"] == "drive"
+        && execution["plan"]["destination"]["kind"] == "storage"
+        && proof.as_object().is_some_and(|fields| fields.len() == 4)
+        && proof["command"] == json!(command)
+        && unload["command"] == proof["command"]
+        && unload["settled"] == false
+        && unload.get("unissued").is_none_or(|value| value == false)
+        && valid_receipt_claim(&proof["issuer"])
+        && valid_receipt_claim(&unload["claim"])
+        && proof["status"] == 2
+        && crate::scsi::sense::SenseInfo::from_bytes(&sense)
+            .current_condition()
+            .is_some_and(|(key, _, _)| key == 5)
+        && match value["status"].as_str() {
+            Some("running") => true,
+            Some("failed") => {
+                result["effects"] == "device_rejected"
+                    && result["unload_device_rejected"] == proof["command"]
+            }
+            _ => false,
+        }
+}
+
+fn valid_receipt_claim(claim: &Value) -> bool {
+    claim.as_object().is_some_and(|fields| fields.len() == 2)
+        && matches!(claim["node"].as_u64(), Some(1..=255))
+        && matches!(claim["round"].as_u64(), Some(1..=0xffff_ffff_ffff))
+}
+
 pub(super) fn verify_task_for_request(request: &Value, value: &Value) -> Result<()> {
     use sha2::{Digest, Sha256};
     let fingerprint = format!("{:x}", Sha256::digest(request.to_string().as_bytes()));
@@ -220,6 +271,9 @@ pub(super) fn verify_task_for_request(request: &Value, value: &Value) -> Result<
     };
     if !valid {
         return Err(ClientError::Verification("管理回执状态无效".into()));
+    }
+    if !valid_unload_rejection(request, value) {
+        return Err(ClientError::Verification("卸载拒绝回执与原命令不符".into()));
     }
     Ok(())
 }
