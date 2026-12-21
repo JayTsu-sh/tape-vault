@@ -96,6 +96,7 @@ impl QuiescedDevice {
             self.prior = holder;
             self.targets.clear();
             self.target_issues.clear();
+            self.target_paths.clear();
             tr.set(key, &serde_json::to_vec(self).unwrap());
         }
     }
@@ -701,7 +702,7 @@ fn settle_onboard_fc_switch_device_at<'a>(
         }
 
         let changer = if device == serial {
-            recall::fc_switch_changer_at(tr, ns, serial, ordinary.as_ref(), stopped.as_ref())
+            recall::fc_switch_changer_at(tr, ns, serial, ordinary.as_ref(), stopped.as_ref(),original_pr)
                 .await?
         } else {
             None

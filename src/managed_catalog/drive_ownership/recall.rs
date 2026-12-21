@@ -429,6 +429,7 @@ pub(super) async fn fc_switch_changer_at(
     serial: &str,
     ordinary: Option<&super::OrdinaryFence>,
     quiesced: Option<&super::QuiescedDevice>,
+    original_pr:Option<&super::PrRegistrationEvidence>,
 ) -> Result<Option<Changer>> {
     let Some(saved) = changer_at(tr, ns, serial).await? else {
         return if ordinary.is_none() && quiesced.is_none() {
@@ -445,43 +446,30 @@ pub(super) async fn fc_switch_changer_at(
         .previous
         .filter(|prior| !saved.ready && prior.round < saved.claim.round)
         .ok_or(CatalogError::OnboardFenceUnconfirmed)?;
-    if pending || ordinary.is_some_and(|intent| intent.issue.is_some()) {
-        // After dispatch only the new holder can continue. The caller must
-        // verify its final receipt, nexus and sole PR in this transaction.
-        let issued = if prior.node == saved.claim.node {
-            ordinary.is_none()
-                && quiesced.is_some_and(|stop| {
-                    // All older conditional REGISTERs still require the replaced
-                    // prior key. A later or unrelated target cannot be retired.
-                    stop.prior == prior
-                        && stop.targets.iter().all(|target| {
-                            target.node == prior.node
-                                && target.round > prior.round
-                                && target.round <= saved.claim.round
-                        })
-                        && stop.targets.iter().filter(|&&c| c == saved.claim).count() == 1
-                        && stop
-                            .target_issues
-                            .iter()
-                            .all(|(target, _)| stop.targets.contains(target))
-                        && stop
-                            .target_issues
-                            .iter()
-                            .filter(|(c, _)| *c == saved.claim)
-                            .count()
-                            == 1
-                })
-        } else {
-            ordinary.is_some_and(|intent| intent.claim == saved.claim && intent.issue.is_some())
-                && quiesced.is_none_or(|stop| stop.superseded_by(prior, saved.claim))
-        };
-        if !issued {
+    if let Some(intent)=ordinary.filter(|o|o.issue.is_some()) {
+        if prior.node==saved.claim.node || intent.claim!=saved.claim || !quiesced.is_none_or(|stop|stop.superseded_by(prior,saved.claim)){
             return Err(CatalogError::OnboardFenceUnconfirmed);
         }
-        return Ok(Some(Changer {
-            previous: None,
-            ..saved
-        }));
+        return Ok(Some(Changer {previous:None,..saved}));
+    }
+    if let Some(stop)=quiesced.filter(|s|s.pending()) {
+        // A delayed conditional REGISTER may have replaced the stopped
+        // key after a later claim was admitted. All competing rekeys require
+        // that same (now absent) key. An issued cross-node claim was handled above.
+        let successor_valid=if prior.node==saved.claim.node {ordinary.is_none()} else {ordinary.is_some_and(|o|o.claim==saved.claim)};
+        if !successor_valid || stop.prior!=prior || !stop.targets.iter().all(|c|c.node==prior.node && c.round>prior.round && c.round<=saved.claim.round)
+            || !stop.target_issues.iter().all(|(c,_)|stop.targets.contains(c)){
+            return Err(CatalogError::OnboardFenceUnconfirmed);
+        }
+        let holder=original_pr.map(|proof|&proof.status).and_then(|status|stop.confirmed_holder(status).ok())
+            // A recorded receipt for the latest claim can still settle
+            // without an original-port observation. The caller verifies it.
+            .unwrap_or(saved.claim);
+        if holder==prior || stop.targets.iter().filter(|&&c|c==holder).count()!=1 ||
+            stop.target_issues.iter().filter(|(c,_)|*c==holder).count()!=1 {
+            return Err(CatalogError::OnboardFenceUnconfirmed);
+        }
+        return Ok(Some(Changer{claim:holder,previous:None,ready:false}));
     }
     let unissued = if prior.node == saved.claim.node {
         ordinary.is_none() && quiesced.is_some_and(|stop| stop.prior == prior)
