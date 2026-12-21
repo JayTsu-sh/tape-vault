@@ -359,7 +359,12 @@ impl ScsiTransport for FenceTransport<'_> {
                 InitialRegistrationUpdate::IssueFrom,
             );
             self.initial_nexus.set(nexus);
-            self.update(update)?;
+            if let Err(error)=self.update(update) {
+                // The transaction may have committed before a retry found
+                // the pause. No CDB has left this call. Reject only this UUID.
+                let _=self.update(InitialRegistrationUpdate::Reject);
+                return Err(error);
+            }
             self.issued.set(true);
         } else {
             // A retry must still be admitted after a durable onboarding freeze.
@@ -2502,6 +2507,14 @@ async fn paused_fence_case(case:u8){
         let issue=Uuid::new_v4();
         let nexus=FcPrNexus::read(&old).unwrap();
         catalog.update_initial_registration(&serial,route,d,a,issue,InitialRegistrationUpdate::IssueFrom(nexus)).await.unwrap();
+        if case==3 {
+            pause().await.unwrap();
+            let transport=FenceTransport{io:&old,control:&control,serial:d,claim:a,issue,issued:Cell::new(false),retrying_register:Cell::new(false),initial_nexus:Cell::new(None),onboard_changer_nexus:None,local_registration:None,required_scope:None,mode:FenceMode::Initial};
+            let outcome=reservation::fence_initial_registrations(&transport,&[],None,a.reservation());
+            assert!(transport.finish(outcome).is_err());
+            assert_eq!(catalog.initial_pr_journal_state(&serial,route,d).await.unwrap(),Some(false));
+            return;
+        }
         let mut params=[0;24];params[8..16].copy_from_slice(&a.reservation().0.to_be_bytes());
         old.execute_write(&crate::scsi::cdb::persistent_reserve_out(0,0,24),&params,1000).unwrap();
         catalog.update_initial_registration(&serial,route,d,a,issue,InitialRegistrationUpdate::Confirm).await.unwrap();
@@ -2548,3 +2561,6 @@ async fn pause_after_ordinary_register(){paused_fence_case(1).await;}
 #[tokio::test]
 #[ignore="隔离 FDB"]
 async fn pause_before_reserve_replay(){paused_fence_case(2).await;}
+#[tokio::test]
+#[ignore="隔离 FDB"]
+async fn pause_before_register_replay(){paused_fence_case(3).await;}
