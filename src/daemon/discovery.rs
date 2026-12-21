@@ -280,6 +280,8 @@ pub trait NodeDeviceDiscovery: Send + Sync {
 /// 动态构造 `DeviceProvider` 所需的目标设备范围。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DynamicDeviceSpec {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub expected_model:Option<(String,String)>,
     pub changer_serial: Option<String>,
     pub changer_target_port: Option<String>,
     pub drive_serials: Vec<String>,
@@ -292,6 +294,7 @@ impl DynamicDeviceSpec {
         drive_serials: Vec<String>,
     ) -> Self {
         Self {
+            expected_model:None,
             changer_serial: Some(changer_serial.into()),
             changer_target_port,
             drive_serials,
@@ -300,6 +303,7 @@ impl DynamicDeviceSpec {
 
     pub fn changer(changer_serial: impl Into<String>, changer_target_port: Option<String>) -> Self {
         Self {
+            expected_model:None,
             changer_serial: Some(changer_serial.into()),
             changer_target_port,
             drive_serials: Vec::new(),
@@ -308,6 +312,7 @@ impl DynamicDeviceSpec {
 
     pub fn drive(drive_serial: impl Into<String>) -> Self {
         Self {
+            expected_model:None,
             changer_serial: None,
             changer_target_port: None,
             drive_serials: vec![drive_serial.into()],
@@ -617,6 +622,10 @@ fn open_targets_with_explicit_paths(
                 )));
             }
             continue;
+        }
+        if (spec.changer_serial.as_ref()==Some(&serial)||spec.drive_serials.contains(&serial))
+            && spec.expected_model.as_ref().is_some_and(|(v,p)| v!=&inq.vendor || p!=&inq.product) {
+            return Err(TapeError::NotReady(format!("设备 {serial} 与纳管时确认的厂商或型号不一致")));
         }
         match kind {
             DeviceKind::Changer if spec.changer_serial.as_deref() == Some(serial.as_str()) => {
@@ -1629,7 +1638,8 @@ impl SgDeviceProviderFactory {
             .transpose()?;
         Ok(DynamicSgProvider {
             spec: DynamicDeviceSpec {
-                changer_serial: spec.changer_serial.clone(),
+                expected_model:spec.expected_model.clone(),
+            changer_serial: spec.changer_serial.clone(),
                 changer_target_port: normalized_port,
                 drive_serials: spec.drive_serials.clone(),
             },
@@ -1934,7 +1944,8 @@ impl SimDeviceProviderFactory {
             topology: self.topology.clone(),
             node_id: self.node_id,
             spec: DynamicDeviceSpec {
-                changer_serial: spec.changer_serial.clone(),
+                expected_model:spec.expected_model.clone(),
+            changer_serial: spec.changer_serial.clone(),
                 changer_target_port: normalized_port,
                 drive_serials: spec.drive_serials.clone(),
             },
@@ -4634,6 +4645,7 @@ mod tests {
         mixed[1].fc_target_port = Ok(alternate.clone());
         mixed[1].sg_identity.as_mut().unwrap().wwpn = Ok(alternate);
         let spec = DynamicDeviceSpec {
+            expected_model:None,
             changer_serial: Some("CH-OFFLINE".into()),
             changer_target_port: Some("5000000000000001".into()),
             drive_serials: vec!["DRV-OFFLINE".into()],

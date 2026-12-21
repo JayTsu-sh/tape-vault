@@ -168,6 +168,8 @@ pub struct SimQuirks {
     pub vcr_never_changes: bool,
     /// IBM DVCID：在序列号前返回厂商和型号字段。
     pub dvcid_vendor_model: bool,
+    pub sim_drive_identity: bool,
+    pub wrong_drive_model: bool,
     pub drive_vpd_type: Option<u8>,
 }
 
@@ -908,7 +910,7 @@ fn inquiry_response(
     v[2] = 0x06;
     v[3] = 0x02;
     v[4] = 91;
-    v[8..16].copy_from_slice(b"SIM     ");
+    v[8..16].copy_from_slice(if product=="ULT3580-TD8"{b"IBM     "}else{b"SIM     "});
     let mut prod = [b' '; 16];
     let pb = product.as_bytes();
     prod[..pb.len().min(16)].copy_from_slice(&pb[..pb.len().min(16)]);
@@ -1094,7 +1096,7 @@ fn read_element_status(st: &LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
     let mut first_addr: Option<u16> = None;
     for (t, elems) in &groups {
         let base = if voltag { 48 } else { 12 };
-        let id_prefix = if st.quirks.dvcid_vendor_model {
+        let id_prefix = if st.quirks.sim_drive_identity || st.quirks.dvcid_vendor_model {
             "IBM     ULT3580-TD8     "
         } else {
             ""
@@ -1375,7 +1377,7 @@ fn drive_command(
                 } else {
                     1
                 },
-                "TAPE-RS DRIVE",
+                if st.quirks.sim_drive_identity && !st.quirks.wrong_drive_model {"ULT3580-TD8"}else{"TAPE-RS DRIVE"},
                 &serial,
                 cdb,
                 out,

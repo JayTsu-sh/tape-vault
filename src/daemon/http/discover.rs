@@ -172,6 +172,8 @@ pub struct BlockingReason {
 /// 按 `changer_serial` 聚合后的候选物理带库视图。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateLibrary {
+    #[serde(skip)]
+    pub(super) device_models: BTreeMap<String, (String, String)>,
     pub changer_serial: String,
     pub vendor: String,
     pub product: String,
@@ -1416,7 +1418,15 @@ pub fn aggregate_cluster_discovery(
             });
         }
         let eligible = blocking_reasons.is_empty();
+        let mut device_models=BTreeMap::from([(changer_serial.clone(),(vendor.clone(),product.clone()))]);
+        for ds in &drive_serials {
+            if let Some(model)=observations.iter().flat_map(|(_,ch)| &ch.paths).find_map(|p| p.dvcid_models.get(ds)).cloned()
+                .or_else(||drives_by_serial.get(ds)?.values().find(|d| !d.vendor.is_empty() && !d.product.is_empty()).map(|d|(d.vendor.clone(),d.product.clone()))) {
+                device_models.insert(ds.clone(),model);
+            }
+        }
         candidates.push(CandidateLibrary {
+            device_models,
             changer_serial,
             vendor,
             product,

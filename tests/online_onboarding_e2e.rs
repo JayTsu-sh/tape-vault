@@ -6509,3 +6509,33 @@ async fn reject_identity_conflict(vpd: Option<u8>) {
     );
     cluster.shutdown();
 }
+
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟设备"]
+async fn reopen_rejects_wrong_drive_model_before_pr() {
+    use tape_rs::scsi::onboarding_test_fixture::SimQuirks;
+    boot_fdb();
+    let catalog=Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
+    let serial="REOPEN-TEST";
+    let lib=SimLibrary::with_serials(serial,vec!["117018605B".into()],2,1);
+    lib.enable_changer_pr();
+    lib.set_quirks(SimQuirks{sim_drive_identity:true,..Default::default()});
+    let topology=SimTopology::new();
+    topology.attach_changer(1,"/dev/sg10",&lib,1,None);
+    topology.attach_drive(1,"/dev/sg11",&lib,0,1,None);
+    let hook:LockDevicesHook={let l=lib.clone(); Arc::new(move |_|{
+        l.set_quirks(SimQuirks{sim_drive_identity:true,wrong_drive_model:true,..Default::default()});
+        Ok(Vec::new())
+    })};
+    let cluster=ClusterHarness::start_zero_library_with_lock(catalog,topology.clone(),hook).await;
+    let addr=cluster.follower_addr();
+    let (status,body)=http_request(addr,"PUT",&format!("/admin/libraries/{serial}/onboarding"),&[],Some(&json!({}))).await;
+    assert_eq!(status,202,"{body}");
+    for _ in 0..100 {
+        let (_,b)=http_request(addr,"GET",&format!("/admin/libraries/{serial}/onboarding"),&[],None).await;
+        assert!(reservation::read_status(&lib.drive_as(0,1)).unwrap().keys.is_empty(),"{b}");
+        if b["phase"]=="blocked" {cluster.shutdown();return}
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("未阻塞");
+}

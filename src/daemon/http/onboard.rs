@@ -74,6 +74,7 @@ struct ReplicateLibraryRequest {
 /// 通过只读前置校验后的物理带库范围。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedPreflight {
+    pub device_models: BTreeMap<String, (String, String)>,
     pub changer_serial: String,
     pub changer_target_port: Option<String>,
     pub drive_serials: Vec<String>,
@@ -922,6 +923,7 @@ fn validate_preflight_scope(
         })?;
 
     Ok(ValidatedPreflight {
+        device_models:candidate.device_models.clone(),
         changer_serial: candidate.changer_serial.clone(),
         changer_target_port: effective_port,
         drive_serials: effective_drive_serials,
@@ -1040,7 +1042,7 @@ async fn existing_onboard_response(
                         auto_resume: options.auto_resume,
                         drive_serials: existing.drive_serials,
                     },
-                    Some(&basis),
+                    Some(&basis),Default::default(),
                 )
                 .await;
             finish_admission(config, resumed).await
@@ -1160,7 +1162,7 @@ async fn handle_onboard_submit(
                 auto_resume: req.auto_resume,
                 drive_serials: preflight.drive_serials,
             },
-            None,
+            None,preflight.device_models,
         )
         .await;
     finish_admission(&state.config, outcome).await
@@ -1620,7 +1622,7 @@ pub fn attach_startup_libraries(
             }
         };
 
-        match spawn_library_actors(config, &lib_cfg, *route, &lib_locks) {
+        match spawn_library_actors(config, &lib_cfg,&managed.device_models, *route, &lib_locks) {
             Ok(mut spawned) => {
                 if let Some(owner) = spawned.reclaim_owner.take()
                     && let Err(err) = drive::spawn_local_reclaim(
@@ -2101,7 +2103,7 @@ impl AttachBackend for ProductionAttachBackend {
         }
         let locks = locks.map_err(|e| format!("device_lock_failed: {e}"))?;
         let locks = Arc::new(std::sync::Mutex::new(locks));
-        let mut spawned = match spawn_library_actors(&self.config, &authoritative, route, &locks) {
+        let mut spawned = match spawn_library_actors(&self.config, &authoritative,&managed.device_models, route, &locks) {
             Ok(spawned) => spawned,
             Err(reason) => {
                 drop(locks);
@@ -2585,6 +2587,15 @@ async fn scan_fc_switch(
         nodes.push(evidence);
     }
     nodes.sort_by_key(|n| n.node);
+    let managed=catalog.get_managed_library(serial).await.map_err(|e|e.to_string())?.filter(|l|l.namespace==record.namespace).ok_or("换绑时带库登记已变化")?;
+    for node in &nodes {
+        for (id,v,p) in node.report.changers.iter().filter(|c|c.serial==*serial).map(|c|(&c.serial,&c.vendor,&c.product))
+            .chain(node.report.drives.iter().map(|d|(&d.serial,&d.vendor,&d.product))) {
+            if managed.device_models.get(id).is_some_and(|(vendor,product)| vendor!=v || product!=p) {
+                return Err(format!("设备 {id} 与纳管时确认的厂商或型号不一致"));
+            }
+        }
+    }
     // A failure before READ KEYS still leaves the INQUIRY evidence intact.
     for drive in &record.drive_serials {
         if discover::conflicting_drive_identity(
@@ -2799,6 +2810,7 @@ fn read_fc_changer_proof(
 fn spawn_library_actors(
     config: &LibraryAttachConfig,
     authoritative: &LibraryConfig,
+    models:&BTreeMap<String,(String,String)>,
     route: ActiveLibraryRoute,
     locks: &DeviceLocks,
 ) -> std::result::Result<SpawnedLibraryActors, String> {
@@ -2820,7 +2832,8 @@ fn spawn_library_actors(
     for drive_serial in &authoritative.drive_serials {
         let factory = Arc::clone(&config.provider_factory);
         let actor_locks = Arc::clone(locks);
-        let spec = DynamicDeviceSpec::drive(drive_serial.clone());
+        let mut spec = DynamicDeviceSpec::drive(drive_serial.clone());
+        spec.expected_model=models.get(drive_serial).cloned();
         let files = match FileService::with_options(
             dir.join(format!("fdb-drive-{drive_serial}")),
             config.policy,
@@ -2867,6 +2880,7 @@ fn spawn_library_actors(
     let actor_locks = Arc::clone(locks);
     let changer_catalog = owner.catalog.clone();
     let changer_serial = serial.clone();
+    let changer_model=models.get(serial).cloned();
     let (changer_rt, changer_join) = match changer::spawn_changer_actor_with_placement(
         owner,
         authoritative.drive_serials.clone(),
@@ -2884,7 +2898,7 @@ fn spawn_library_actors(
             let port =
                 futures_executor::block_on(changer_catalog.onboard_changer_port(&changer_serial))
                     .map_err(crate::daemon::drive::catalog)?;
-            factory.open_scoped(&DynamicDeviceSpec::changer(changer_serial.clone(), port))
+            let mut spec=DynamicDeviceSpec::changer(changer_serial.clone(),port);spec.expected_model=changer_model.clone();factory.open_scoped(&spec)
         },
     ) {
         Ok(spawned) => spawned,
@@ -3627,6 +3641,7 @@ mod tests {
 
     fn base_candidate() -> CandidateLibrary {
         CandidateLibrary {
+            device_models:Default::default(),
             changer_serial: "CH-01".into(),
             vendor: "IBM".into(),
             product: "03584L32".into(),
@@ -4726,6 +4741,7 @@ mod tests {
         }
         let namespace = Uuid::new_v4();
         let library = ManagedPhysicalLibrary {
+            device_models:Default::default(),
             changer_serial: "FC-REFRESH".into(),
             name: None,
             changer_target_port: Some("0x5000a00000000002".into()),
@@ -5820,6 +5836,7 @@ mod tests {
         }
 
         let managed = ManagedPhysicalLibrary {
+            device_models:Default::default(),
             changer_serial: "LIB-DELAY".into(),
             name: Some("delayed".into()),
             changer_target_port: None,
@@ -6004,6 +6021,7 @@ mod tests {
         }
 
         let template = ManagedPhysicalLibrary {
+            device_models:Default::default(),
             changer_serial: "HEALTHY-A".into(),
             name: None,
             changer_target_port: None,
@@ -6196,6 +6214,7 @@ mod tests {
         }
 
         let managed = ManagedPhysicalLibrary {
+            device_models:Default::default(),
             changer_serial: "LIB-FAIL".into(),
             name: None,
             changer_target_port: None,
@@ -6443,6 +6462,7 @@ mod tests {
         }
 
         let managed = ManagedPhysicalLibrary {
+            device_models:Default::default(),
             changer_serial: "LIB-ONLINE-RETRY".into(),
             name: Some("already-online".into()),
             changer_target_port: None,
