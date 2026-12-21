@@ -64,18 +64,32 @@ pub(super) fn fc_target_naa(header: &[u8; 4], body: &[u8]) -> Option<u64> {
 }
 
 #[cfg(feature = "fdb")]
-fn read_fc_port_vpd(dev: &dyn ScsiTransport, page: u8) -> Option<Vec<u8>> {
+fn read_fc_port_vpd(
+    dev: &dyn ScsiTransport,
+    page: u8,
+    kind: u8,
+) -> std::result::Result<Option<Vec<u8>>, ()> {
     const ALLOCATION: u16 = 4096;
     let mut data = vec![0; usize::from(ALLOCATION)];
-    let reply = dev
-        .execute_read(&cdb::inquiry_vpd(page, ALLOCATION), &mut data, 10_000)
-        .ok()?;
-    data.truncate(reply.good_transfer(data.len()).ok()?);
-    let (header, payload) = data.split_first_chunk::<4>()?;
-    (matches!(header[0], 0x01 | 0x08)
-        && header[1] == page
-        && usize::from(u16::from_be_bytes([header[2], header[3]])) == payload.len())
-    .then_some(data)
+    let reply = match dev.execute_read(&cdb::inquiry_vpd(page, ALLOCATION), &mut data, 10_000) {
+        Ok(reply) => reply,
+        Err(crate::error::TapeError::ScsiCommand {
+            sense_key: 5,
+            asc: 0x20 | 0x24,
+            ..
+        }) => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    data.truncate(reply.good_transfer(data.len()).map_err(|_| ())?);
+    let (header, payload) = data.split_first_chunk::<4>().ok_or(())?;
+    if !matches!(kind, 1 | 8)
+        || header[0] != kind
+        || header[1] != page
+        || usize::from(u16::from_be_bytes([header[2], header[3]])) != payload.len()
+    {
+        return Err(());
+    }
+    Ok(Some(data))
 }
 
 #[cfg(feature = "fdb")]
@@ -105,7 +119,8 @@ fn fc_port_designators(mut data: &[u8]) -> Option<(Option<u64>, Option<u16>)> {
 #[cfg(feature = "fdb")]
 pub(super) fn read_fc_relative_target_port(dev: &dyn ScsiTransport, wwpn: u64) -> Option<u16> {
     let mut addressed_relative = None;
-    if let Some(vpd) = read_fc_port_vpd(dev, 0x83) {
+    let kind = standard_inquiry(dev).ok()?.peripheral_type;
+    if let Some(vpd) = read_fc_port_vpd(dev, 0x83, kind).ok()? {
         let (port, relative) = fc_port_designators(&vpd[4..])?;
         if let Some(port) = port {
             if port != wwpn {
@@ -118,7 +133,7 @@ pub(super) fn read_fc_relative_target_port(dev: &dyn ScsiTransport, wwpn: u64) -
         addressed_relative = relative;
     }
     // IBM changers can expose the WWPN-to-RTPI mapping only on the SCSI Ports page.
-    let mapping = read_fc_target_port_map(dev)?;
+    let mapping = port_map_for_type(dev, kind).ok()??;
     let relative = mapping.get(&wwpn).copied()?;
     addressed_relative
         .is_none_or(|value| value == relative)
@@ -128,8 +143,21 @@ pub(super) fn read_fc_relative_target_port(dev: &dyn ScsiTransport, wwpn: u64) -
 #[cfg(feature = "fdb")]
 pub(super) fn read_fc_target_port_map(
     dev: &dyn ScsiTransport,
-) -> Option<std::collections::BTreeMap<u64, u16>> {
-    let vpd = read_fc_port_vpd(dev, 0x88)?;
+) -> std::result::Result<Option<std::collections::BTreeMap<u64, u16>>, ()> {
+    port_map_for_type(dev, standard_inquiry(dev).map_err(|_| ())?.peripheral_type)
+}
+#[cfg(feature = "fdb")]
+fn port_map_for_type(
+    dev: &dyn ScsiTransport,
+    kind: u8,
+) -> std::result::Result<Option<std::collections::BTreeMap<u64, u16>>, ()> {
+    let Some(vpd) = read_fc_port_vpd(dev, 0x88, kind)? else {
+        return Ok(None);
+    };
+    parse_fc_target_port_map(&vpd).map(Some).ok_or(())
+}
+#[cfg(feature = "fdb")]
+fn parse_fc_target_port_map(vpd: &[u8]) -> Option<std::collections::BTreeMap<u64, u16>> {
     let mut ports = &vpd[4..];
     let mut mapping = std::collections::BTreeMap::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -175,7 +203,11 @@ fn fc_relative_target_port_requires_a_unique_well_formed_wwpn_mapping() {
         }
 
         fn execute_read(&self, cdb: &[u8], buf: &mut [u8], _: u32) -> Result<ScsiResult> {
+            let mut standard = vec![b' '; 36];
+            standard[0] = 8;
+            standard[4] = 31;
             let page = match cdb {
+                [0x12, 0, ..] => &standard,
                 [0x12, 1, 0x83, ..] => &self.0,
                 [0x12, 1, 0x88, ..] => &self.1,
                 _ => unreachable!(),
@@ -230,6 +262,18 @@ fn fc_relative_target_port_requires_a_unique_well_formed_wwpn_mapping() {
     let mut addressed = vec![0x01, 0x93, 0, 8];
     addressed.extend(PORT_1.to_be_bytes());
     addressed.extend([0x01, 0x94, 0, 4, 0, 0, 0, 1]);
+    let mut invalid_map = page(0x88, &ports);
+    invalid_map[0] = 1;
+    assert_eq!(
+        read_fc_relative_target_port(&InquiryPages(page(0x83, &[]), invalid_map), PORT_1),
+        None
+    );
+    let mut wrong = page(0x83, &addressed);
+    wrong[0] = 1;
+    assert_eq!(
+        read_fc_relative_target_port(&InquiryPages(wrong, page(0x88, &ports)), PORT_1),
+        None
+    );
     let device = InquiryPages(page(0x83, &addressed), page(0x88, &ports));
     assert_eq!(read_fc_relative_target_port(&device, PORT_1), Some(1));
     assert_eq!(read_fc_relative_target_port(&device, PORT_2), None);

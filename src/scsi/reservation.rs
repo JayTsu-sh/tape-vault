@@ -863,7 +863,9 @@ pub(crate) fn complete_fc_registration_evidence(
             .values()
             .any(|(_, relative)| *relative != path.relative_target)
     }) {
-        let ports = super::inquiry::read_fc_target_port_map(dev).unwrap_or_default();
+        let ports = super::inquiry::read_fc_target_port_map(dev)
+            .map_err(|_| inconsistent())?
+            .unwrap_or_default();
         if scope.is_some_and(|path| {
             ports
                 .get(&path.target)
