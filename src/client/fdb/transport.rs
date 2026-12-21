@@ -180,15 +180,39 @@ impl FdbClient {
         headers: &[(&str, &str)],
         accept: impl Fn(&Response) -> bool,
     ) -> Result<Response> {
-        self.retry_request_tracking(
+        self.retry_request_tracking(method, route, body, headers, accept, |_| false, || Ok(()))
+    }
+
+    // Only connection failures before dispatch can advance to another
+    // writer. After dispatch, look up the original identity and let the
+    // caller verify the complete response against the submitted fields.
+    pub(super) fn catalog_write(
+        &self,
+        method: &str,
+        route: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+        receipt: &str,
+    ) -> Result<Response> {
+        let unknown =
+            || ClientError::Indeterminate(format!("目录变更结果未定，请查询原记录 {receipt}"));
+        match self.retry_request_tracking(
             method,
             route,
-            body,
+            Some(body),
             headers,
-            accept,
+            |_| true,
             |_| false,
-            &std::cell::Cell::new(false),
-        )
+            || Err(unknown()),
+        ) {
+            Ok(response) if response.status < 500 && response.status != 408 => return Ok(response),
+            Err(error) if !matches!(error, ClientError::Indeterminate(_)) => return Err(error),
+            _ => {}
+        }
+        match self.retry_request("GET", receipt, None, headers) {
+            Ok(response) if response.status == 200 => Ok(response),
+            _ => Err(unknown()),
+        }
     }
 
     pub(super) fn retry_request_tracking(
@@ -199,7 +223,7 @@ impl FdbClient {
         headers: &[(&str, &str)],
         accept: impl Fn(&Response) -> bool,
         retain_transient: impl Fn(&Response) -> bool,
-        uncertain: &std::cell::Cell<bool>,
+        after_send_failure: impl Fn() -> Result<()>,
     ) -> Result<Response> {
         let mut scoped_headers;
         let headers = if let Some(logical) = self.file_logical_scope()
@@ -278,7 +302,7 @@ impl FdbClient {
                     }
                     _ => {
                         if sent.get() {
-                            uncertain.set(true);
+                            after_send_failure()?;
                         }
                     }
                 }

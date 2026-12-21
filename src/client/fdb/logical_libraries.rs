@@ -87,14 +87,15 @@ impl FdbClient {
         let deleting = change.replacement.is_none();
         let method = if deleting { "DELETE" } else { "PATCH" };
         let response = self
-            .retry_request(
+            .catalog_write(
                 method,
                 &path,
-                Some(&body),
+                &body,
                 &[
                     ("Content-Type", "application/json"),
                     (NAMESPACE, &namespace.to_string()),
                 ],
+                &format!("{path}/changes/{}", change.operation),
             )
             .map_err(|error| match error {
                 ClientError::NoLeader(_) => ClientError::Indeterminate(format!(
@@ -154,14 +155,15 @@ impl FdbClient {
             return Err(invalid("逻辑带库请求超过大小上限"));
         }
         let response = self
-            .retry_request(
+            .catalog_write(
                 "POST",
                 &path,
-                Some(&body),
+                &body,
                 &[
                     ("Content-Type", "application/json"),
                     (NAMESPACE, &namespace.to_string()),
                 ],
+                &format!("{path}/{}", request.id),
             )
             .map_err(|error| match error {
                 ClientError::NoLeader(_) => ClientError::Indeterminate(format!(

@@ -78,14 +78,15 @@ impl FdbClient {
             ));
         }
         let body = serde_json::json!({"version":1,"id":id.to_string(),"name":name,"file_limit":file_limit,"created_at_millis":created_at_millis,"policy":management::defaults()}).to_string();
-        let response = self.retry_request(
+        let response = self.catalog_write(
             "POST",
             &base,
-            Some(body.as_bytes()),
+            body.as_bytes(),
             &[
                 ("Content-Type", "application/json"),
                 ("x-tapers-catalog-namespace", &namespace.to_string()),
             ],
+            &format!("{base}/{id}"),
         )?;
         if !matches!(response.status, 200 | 201) {
             return Err(rejected(response));

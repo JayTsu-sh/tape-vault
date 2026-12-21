@@ -116,7 +116,10 @@ impl FdbClient {
                     }
                     onboard_unavailable(response)
                 },
-                &uncertain,
+                || {
+                    uncertain.set(true);
+                    Ok(())
+                },
             )
             .map_err(|err| match err {
                 ClientError::NoLeader(_) | ClientError::Io(_) => indeterminate(),
@@ -158,7 +161,7 @@ impl FdbClient {
             &[],
             |response| response.status != 404 || missing(response),
             onboard_unavailable,
-            &std::cell::Cell::new(false),
+            || Ok(()),
         )?;
         if missing(&response) {
             return Ok(None);

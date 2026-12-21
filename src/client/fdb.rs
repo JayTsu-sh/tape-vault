@@ -866,6 +866,49 @@ mod upload_tests {
     }
 
     #[test]
+    fn lost_pool_creation_response_queries_original_uuid_before_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let id = Uuid::new_v4();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            listener.set_nonblocking(true).unwrap();
+            let until = Instant::now() + Duration::from_secs(4);
+            while requests.len() < 2 && Instant::now() < until {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let mut buf = [0; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                requests.push(
+                    String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .to_owned(),
+                );
+                if requests.len() == 2 {
+                    write!(stream, "HTTP/1.1 404 Missing\r\nContent-Length: 0\r\n\r\n").unwrap();
+                }
+            }
+            requests
+        });
+        let client = FdbClient::new([addr])
+            .unwrap()
+            .with_timeouts(Duration::from_secs(1), Duration::from_secs(2));
+        let result = client.create_pool("LIB", Uuid::new_v4(), id, "pool", 100, 12345);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("POST "));
+        assert!(
+            requests[1].starts_with("GET ") && requests[1].contains(&id.to_string()),
+            "{requests:?}"
+        );
+        assert!(matches!(result, Err(ClientError::Indeterminate(_))));
+    }
+
+    #[test]
     fn uncertain_put_queries_original_request_and_never_retransmits() {
         let root = std::env::temp_dir().join(format!("fdb-client-retry-{}", Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
