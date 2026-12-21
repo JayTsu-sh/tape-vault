@@ -4097,14 +4097,29 @@ mod tests {
         if fault != SplitFault::None || holder_known == Some(false) {
             assert_eq!(current.changer_target_port.as_deref(), Some(original));
             assert_eq!(current.phase, LibraryOnboardPhase::Blocked);
-            assert!(
+            assert_eq!(
                 catalog
-                    .pending_raft_registrations_page(None, 64)
+                    .onboard_attachment_fc_revision(&config)
                     .await
-                    .unwrap()
-                    .1
-                    .is_empty()
+                    .unwrap(),
+                0
             );
+            let mut after = None;
+            loop {
+                let (next, pending) = catalog
+                    .pending_raft_registrations_page(after.as_deref(), 64)
+                    .await
+                    .unwrap();
+                assert!(
+                    !pending
+                        .iter()
+                        .any(|(library, _)| library.changer_serial == serial)
+                );
+                if next.is_none() {
+                    break;
+                }
+                after = next;
+            }
             return;
         }
         assert_eq!(
