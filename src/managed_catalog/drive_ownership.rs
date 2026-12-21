@@ -35,6 +35,8 @@ fn quiesced_device_key(ns: Uuid, serial: &str, device: &str) -> Vec<u8> {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct QuiescedDevice {
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    target_paths:Vec<(Uuid,FcPrNexus)>,
     prior: DeviceClaim,
     // Every conditional REGISTER still capable of changing the prior key.
     targets: Vec<DeviceClaim>,
@@ -162,6 +164,8 @@ fn ordinary_fence_key(ns: Uuid, serial: &str, device: &str) -> Vec<u8> {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct OrdinaryFence {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    path:Option<FcPrNexus>,
     claim: DeviceClaim,
     issue: Option<Uuid>,
 }
@@ -190,7 +194,7 @@ fn track_ordinary_fence(
     {
         tr.set(
             &key,
-            &serde_json::to_vec(&OrdinaryFence { claim, issue: None }).unwrap(),
+            &serde_json::to_vec(&OrdinaryFence { claim, issue: None,path:None }).unwrap(),
         );
     } else {
         tr.clear(&key);
@@ -684,7 +688,23 @@ fn settle_onboard_fc_switch_device_at<'a>(
                         .ok_or(CatalogError::OnboardFenceUnconfirmed)?;
                     let (prior, nexus): (DeviceClaim, FcPrNexus) = serde_json::from_slice(&raw)
                         .map_err(|_| CatalogError::Corrupt("机械手原 FC 预留回执损坏"))?;
-                    if prior != claim || !observed.observes_registration(own, Some(nexus)) {
+                    // If the device changed keys before the receipt committed,
+                    // require the exact dispatched nexus and a positive, sole
+                    // exclusive holder read on the original control port.
+                    let nexus=if prior==claim { nexus } else {
+                        let issued=ordinary.as_ref().filter(|o|o.claim==claim && o.issue.is_some()).and_then(|o|o.path)
+                            .or_else(||{
+                                let q=stopped.as_ref()?;
+                                let (_,issue)=q.target_issues.iter().find(|(c,_)|*c==claim)?;
+                                q.target_paths.iter().find(|(id,_)|id==issue).map(|(_,p)|*p)
+                            }).ok_or(CatalogError::OnboardFenceUnconfirmed)?;
+                        if issued.target!=nexus.target || !original_pr.is_some_and(|proof|proof.status.keys==[own]
+                            && proof.status.holder==Some((own,PR_TYPE_EXCLUSIVE_ACCESS)) && proof.confirms(own,Some(issued))){
+                            return Err(CatalogError::OnboardFenceUnconfirmed);
+                        }
+                        issued
+                    };
+                    if !observed.observes_registration(own, Some(nexus)) {
                         return Err(CatalogError::OnboardFenceUnconfirmed);
                     }
                     // The non-snapshot intent read conflicts with late dispatch.
@@ -1557,6 +1577,7 @@ impl ManagedCatalog {
         claim: DeviceClaim,
         issue: Uuid,
         dispatch: bool,
+        path:Option<FcPrNexus>,
     ) -> Result<()> {
         self.db
             .run(|tr, _| async move {
@@ -1587,6 +1608,7 @@ impl ManagedCatalog {
                                 return Err(CatalogError::OwnerFenced);
                             }
                             if saved.target_issues.contains(&(claim, issue)) {
+                                if saved.target_paths.iter().find(|(id,_)|*id==issue).map(|(_,p)|*p)!=path{return Err(CatalogError::OwnerFenced);}
                                 return Ok(());
                             }
                             if saved.targets.contains(&claim) {
@@ -1599,7 +1621,9 @@ impl ManagedCatalog {
                             }
                             saved.targets.push(claim);
                             saved.target_issues.push((claim, issue));
+                            if let Some(p)=path{saved.target_paths.push((issue,p));}
                         } else if saved.target_issues.contains(&(claim, issue)) {
+                            saved.target_paths.retain(|(id,_)|*id!=issue);
                             saved.targets.retain(|&target| target != claim);
                             saved.target_issues.retain(|&saved| saved != (claim, issue));
                         } else if saved.targets.contains(&claim) {
@@ -1624,6 +1648,7 @@ impl ManagedCatalog {
         claim: DeviceClaim,
         issue: Uuid,
         dispatch: bool,
+        path:Option<FcPrNexus>,
     ) -> Result<()> {
         self.db
             .run(|tr, _| async move {
@@ -1661,10 +1686,10 @@ impl ManagedCatalog {
                             }
                         }
                         match (dispatch, attempt.issue) {
-                            (true, Some(saved)) if saved == issue => return Ok(()),
+                            (true, Some(saved)) if saved == issue && attempt.path==path => return Ok(()),
                             (false, None) => return Ok(()),
-                            (true, None) => attempt.issue = Some(issue),
-                            (false, Some(saved)) if saved == issue => attempt.issue = None,
+                            (true, None) => {attempt.issue = Some(issue);attempt.path=path;},
+                            (false, Some(saved)) if saved == issue => {attempt.issue = None;attempt.path=None;},
                             _ => return Err(CatalogError::OwnerFenced),
                         }
                         tr.set(&key, &serde_json::to_vec(&attempt).unwrap());
@@ -2018,7 +2043,7 @@ impl ManagedCatalog {
                         }
                         tr.set(
                             &quiesced_device_key(ns, serial, device),
-                            &serde_json::to_vec(&QuiescedDevice {
+                            &serde_json::to_vec(&QuiescedDevice {target_paths:vec![],
                                 prior: claim,
                                 targets: Vec::new(),
                                 target_issues: Vec::new(),

@@ -2931,8 +2931,7 @@ mod tests {
                         a,
                         rekey,
                         Uuid::new_v4(),
-                        true,
-                    )
+                        true, None)
                     .await
                     .unwrap();
             }
@@ -2944,7 +2943,7 @@ mod tests {
             let issue = Uuid::new_v4();
             let dispatch = async || {
                 catalog
-                    .update_ordinary_device_fence(&serial, route, &drive, b, issue, true)
+                    .update_ordinary_device_fence(&serial, route, &drive, b, issue, true, None)
                     .await?;
                 assert!(matches!(
                     reservation::fence_expected(&drive_b, b.reservation(), Some(a.reservation()))
@@ -2960,7 +2959,7 @@ mod tests {
             let start = catalog.start_onboard_fc_switch(&record, None).await;
             if let Ok(token) = start {
                 let issue = catalog
-                    .update_ordinary_device_fence(&serial, route, &drive, b, issue, true)
+                    .update_ordinary_device_fence(&serial, route, &drive, b, issue, true, None)
                     .await;
                 let switch = catalog
                     .commit_onboard_fc_switch(&record, token, alternate, &read_proof(), None)
@@ -2986,8 +2985,7 @@ mod tests {
                             &drive,
                             b,
                             Uuid::new_v4(),
-                            true,
-                        )
+                            true, None)
                         .await
                         .is_err()
                 );
@@ -3009,8 +3007,7 @@ mod tests {
                         &drive,
                         successor,
                         Uuid::new_v4(),
-                        true,
-                    )
+                        true, None)
                     .await
                     .unwrap();
                 assert!(matches!(
@@ -3094,10 +3091,10 @@ mod tests {
         let _network = unsafe { foundationdb::boot() };
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
         for takeover_issued in [None, Some(true), Some(false)] {
-            check_changer_rebind(&catalog, takeover_issued, false, false).await;
+            check_changer_rebind(&catalog, takeover_issued, false, false, false).await;
         }
         for issued in [true, false] {
-            check_changer_rebind(&catalog, Some(issued), true, false).await;
+            check_changer_rebind(&catalog, Some(issued), true, false, false).await;
         }
     }
 
@@ -3107,8 +3104,8 @@ mod tests {
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
         let _network = unsafe { foundationdb::boot() };
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
-        check_changer_rebind(&catalog, Some(true), false, true).await;
-        check_changer_rebind(&catalog, Some(true), true, true).await;
+        check_changer_rebind(&catalog, Some(true), false, true, false).await;
+        check_changer_rebind(&catalog, Some(true), true, true, false).await;
     }
 
     #[tokio::test]
@@ -3117,7 +3114,16 @@ mod tests {
         let _network = unsafe { foundationdb::boot() };
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
-        check_changer_rebind(&catalog, None, true, false).await;
+        check_changer_rebind(&catalog, None, true, false, false).await;
+    }
+
+
+    #[tokio::test]
+    #[ignore="隔离 FDB"]
+    async fn fc_rebind_before_takeover_receipt(){
+        let _net=unsafe{foundationdb::boot()};
+        let catalog=ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap();
+        for same in [false,true]{check_changer_rebind(&catalog,Some(true),same,true,true).await;}
     }
 
     async fn check_changer_rebind(
@@ -3125,6 +3131,7 @@ mod tests {
         takeover_issued: Option<bool>,
         same_node: bool,
         after_receipt: bool,
+        lost:bool,
     ) {
         use crate::scsi::{onboarding_test_fixture::SimLibrary, reservation};
         let namespace = Uuid::new_v4();
@@ -3323,11 +3330,12 @@ mod tests {
                     original_claim,
                     pending,
                     Uuid::new_v4(),
-                    true,
-                )
+                    true, None)
                 .await
                 .unwrap();
         }
+        device.set_changer_pr_nexus(3, 0x5000000000000003, 1);
+        let next_path=reservation::FcPrNexus::read(&device.changer_as(if same_node {1}else{3}));
         let dispatch = async || {
             if same_node {
                 catalog
@@ -3338,8 +3346,7 @@ mod tests {
                         original_claim,
                         candidate,
                         dispatch_id,
-                        true,
-                    )
+                        true, next_path)
                     .await
             } else {
                 catalog
@@ -3349,8 +3356,7 @@ mod tests {
                         &serial,
                         candidate,
                         dispatch_id,
-                        true,
-                    )
+                        true, next_path)
                     .await
             }
         };
@@ -3384,7 +3390,7 @@ mod tests {
                 .unwrap(),
                 reservation::FenceOutcome::Fenced { .. }
             ));
-            catalog
+            if !lost {catalog
                 .remember_onboard_changer_pr(
                     &serial,
                     route,
@@ -3392,7 +3398,7 @@ mod tests {
                     reservation::FcPrNexus::read(&next).unwrap(),
                 )
                 .await
-                .unwrap();
+                .unwrap();}
         }
         let proof = |transport: &dyn crate::scsi::transport::ScsiTransport| {
             BTreeMap::from([
@@ -3457,8 +3463,12 @@ mod tests {
                 CatalogError::OnboardFenceUnconfirmed
             ));
         }
+        let original_read=reservation::read_fc_registration_evidence(&a).unwrap();
+        if lost {
+            assert!(catalog.commit_onboard_fc_switch(&record,token,alternate,&proof(&b),None).await.is_err());
+        }
         let result = catalog
-            .commit_onboard_fc_switch(&record, token, alternate, &proof(&b), None)
+            .commit_onboard_fc_switch(&record, token, alternate, &proof(&b), lost.then_some(&original_read))
             .await;
         if takeover_issued == Some(true) && !after_receipt {
             assert!(matches!(

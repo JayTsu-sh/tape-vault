@@ -125,8 +125,7 @@ impl FenceTransport<'_> {
                     self.serial,
                     self.claim,
                     self.issue,
-                    dispatch,
-                ))
+                    dispatch, self.onboard_changer_nexus))
             }
             FenceMode::Quiesced(prior) => {
                 futures_executor::block_on(catalog_ref.update_quiesced_rekey_target(
@@ -136,8 +135,7 @@ impl FenceTransport<'_> {
                     prior,
                     self.claim,
                     self.issue,
-                    dispatch,
-                ))
+                    dispatch, self.onboard_changer_nexus))
             }
         }
         .map_err(catalog)
@@ -1417,8 +1415,7 @@ async fn rejected_register_and_lost_rekey_receipt_allow_takeover_recovery() {
                         first,
                         rekey,
                         Uuid::new_v4(),
-                        true,
-                    )
+                        true, None)
                     .await
                     .unwrap();
             } else {
