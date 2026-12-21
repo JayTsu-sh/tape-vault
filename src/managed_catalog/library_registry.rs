@@ -2456,7 +2456,7 @@ impl ManagedCatalog {
     }
 
     #[cfg(test)]
-    async fn mark_library_onboard_online(
+    pub(crate) async fn mark_library_onboard_online(
         &self,
         changer_serial: &str,
     ) -> Result<LibraryOnboardRecord> {

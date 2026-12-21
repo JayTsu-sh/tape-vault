@@ -606,8 +606,14 @@ mod tests {
             .record_changer_inventory(&serial, route, claim, &inventory)
             .await
             .unwrap();
-        let logical = Uuid::new_v4();
+        // The routers observe a completed onboarding. Pending libraries
+        // deliberately refuse logical allocations.
         catalog_db
+            .mark_library_onboard_online(&serial)
+            .await
+            .unwrap();
+        let logical = Uuid::new_v4();
+        let created = catalog_db
             .create_logical_library(
                 &serial,
                 route,
@@ -625,6 +631,10 @@ mod tests {
             )
             .await
             .unwrap();
+        assert!(matches!(
+            created,
+            crate::managed_catalog::LogicalLibraryCreation::Created(_)
+        ));
         let pool = PoolRecord {
             id: Uuid::new_v4(),
             library_serial: serial.clone(),
