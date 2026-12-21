@@ -45,6 +45,7 @@ pub enum NodeInput {
     /// 动态注册新的物理带库机械手与驱动器执行器；不允许从网络反序列化。
     AttachRuntimes {
         library: super::multilib::LibraryConfig,
+        fc_revision: u64,
         runtimes: Vec<super::multilib::LibraryRuntime>,
         reply: std::sync::mpsc::Sender<Result<()>>,
     },

@@ -1472,7 +1472,7 @@ pub fn attach_startup_libraries(
             if let Err(err) = rt.block_on(
                 config
                     .catalog
-                    .mark_library_onboard_blocked_by_serial(serial, &reason),
+                    .mark_initial_attachment_blocked(serial, &reason),
             ) {
                 warn!("带库 {serial} 写入 blocked 状态失败：{err}");
             }
@@ -1491,7 +1491,7 @@ pub fn attach_startup_libraries(
                 if let Err(fdb_err) = rt.block_on(
                     config
                         .catalog
-                        .mark_library_onboard_blocked_by_serial(serial, &reason),
+                        .mark_initial_attachment_blocked(serial, &reason),
                 ) {
                     warn!(
                         "节点 {} 启动阶段写入带库 {serial} blocked 状态失败：{fdb_err}",
@@ -1523,7 +1523,7 @@ pub fn attach_startup_libraries(
                     let _ = rt.block_on(
                         config
                             .catalog
-                            .mark_library_onboard_blocked_by_serial(serial, &reason),
+                            .mark_initial_attachment_blocked(serial, &reason),
                     );
                     skipped_libraries.push(serial.clone());
                     continue;
@@ -1552,7 +1552,7 @@ pub fn attach_startup_libraries(
                 let _ = rt.block_on(
                     config
                         .catalog
-                        .mark_library_onboard_blocked_by_serial(serial, &reason),
+                        .mark_initial_attachment_blocked(serial, &reason),
                 );
                 skipped_libraries.push(serial.clone());
             }
@@ -1636,6 +1636,12 @@ impl Drop for PendingAttachment {
     }
 }
 
+struct AppliedLibraryBinding {
+    library: Option<LibraryConfig>,
+    fc: Option<(u64, Option<u64>)>,
+    refresh_pending: bool,
+}
+
 struct RetryEntry {
     next_attempt: Instant,
     backoff: Duration,
@@ -1646,6 +1652,14 @@ enum AttachAttemptOutcome {
     AlreadyPresent,
     Pending,
     Failed,
+}
+
+struct DeviceAbsenceNotice {
+    serial: String,
+    device: String,
+    observation: Arc<DeviceAbsenceObservation>,
+    minimum_absence: Duration,
+    completion: Sender<()>,
 }
 
 trait AttachBackend {
@@ -1665,15 +1679,7 @@ trait AttachBackend {
     ) -> std::result::Result<(), String> {
         Ok(())
     }
-    fn inspect_device_absence(
-        &self,
-        _serial: &str,
-        _device: &str,
-        _observation: &DeviceAbsenceObservation,
-        _minimum_absence: Duration,
-    ) -> std::result::Result<(), String> {
-        Ok(())
-    }
+    fn inspect_device_absence(&self, _notice: DeviceAbsenceNotice) {}
     fn record_fc_binding(
         &self,
         _library: &LibraryConfig,
@@ -1681,6 +1687,14 @@ trait AttachBackend {
         _index: u64,
     ) -> std::result::Result<(), String> {
         Ok(())
+    }
+    fn refresh_snapshot_binding(
+        &self,
+        _managed: &ManagedPhysicalLibrary,
+        _route: ActiveLibraryRoute,
+        _revision: u64,
+    ) -> std::result::Result<bool, String> {
+        Ok(false)
     }
     fn load_managed(
         &self,
@@ -1722,7 +1736,18 @@ trait AttachBackend {
 
 struct ProductionAttachBackend {
     rt: tokio::runtime::Runtime,
-    config: LibraryAttachConfig,
+    config: Arc<LibraryAttachConfig>,
+    absence_slot: Arc<tokio::sync::Semaphore>,
+}
+
+impl ProductionAttachBackend {
+    fn new(rt: tokio::runtime::Runtime, config: LibraryAttachConfig) -> Self {
+        Self {
+            rt,
+            config: Arc::new(config),
+            absence_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
 }
 
 impl AttachBackend for ProductionAttachBackend {
@@ -1773,61 +1798,30 @@ impl AttachBackend for ProductionAttachBackend {
         })
     }
 
-    fn inspect_device_absence(
-        &self,
-        serial: &str,
-        device: &str,
-        observation: &DeviceAbsenceObservation,
-        minimum_absence: Duration,
-    ) -> std::result::Result<(), String> {
-        self.rt.block_on(async {
-            if !observation.active.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            let Some(record) = self
-                .config
-                .catalog
-                .get_library_onboard_by_serial(serial)
-                .await
-                .map_err(|error| error.to_string())?
-            else {
-                return Ok(());
-            };
-            if record.phase == LibraryOnboardPhase::Online
-                || !observation.confirms(&record, minimum_absence)
+    fn inspect_device_absence(&self, notice: DeviceAbsenceNotice) {
+        // The Raft publisher normally retains a single outstanding notice.
+        // Hold completion until this bounded task exits, including on failure.
+        let Ok(slot) = self.absence_slot.clone().try_acquire_owned() else {
+            return;
+        };
+        let config = self.config.clone();
+        self.rt.spawn(async move {
+            let DeviceAbsenceNotice {
+                serial,
+                device,
+                observation,
+                minimum_absence,
+                completion,
+            } = notice;
+            if let Err(reason) =
+                inspect_device_absence(&config, &serial, &device, &observation, minimum_absence)
+                    .await
             {
-                return Ok(());
+                warn!("复核带库 {serial} 设备 {device} 的探测状态失败：{reason}");
             }
-            let manually_paused =
-                !record.auto_resume && record.phase == LibraryOnboardPhase::Blocked;
-            if device == serial
-                && !manually_paused
-                && record.changer_target_port.is_some()
-                && let Some(discover) = &self.config.discovery
-            {
-                return try_switch_fc_binding(
-                    &self.config.catalog,
-                    discover,
-                    &FcSwitchProbe {
-                        registry: self.config.registry.clone(),
-                        provider_factory: self.config.provider_factory.clone(),
-                    },
-                    &record,
-                    &observation.active,
-                )
-                .await;
-            }
-            if observation.visible {
-                return Ok(());
-            }
-            let reason = format!("device_not_visible({device}): 暂无可唯一绑定设备的在线执行节点");
-            self.config
-                .catalog
-                .mark_onboard_device_absent(&record, &observation.active, &reason)
-                .await
-                .map_err(|error| error.to_string())?;
-            Ok(())
-        })
+            drop(slot);
+            drop(completion);
+        });
     }
 
     fn record_fc_binding(
@@ -1857,6 +1851,7 @@ impl AttachBackend for ProductionAttachBackend {
                     .get_active_managed_library(&library.changer_serial)
                     .await
                     .map_err(|error| error.to_string())?
+                && managed.to_library_config() == *library
             {
                 self.config.registry.upsert_metadata_route(
                     managed.to_library_config(),
@@ -1866,6 +1861,33 @@ impl AttachBackend for ProductionAttachBackend {
             }
             Ok(())
         })
+    }
+
+    fn refresh_snapshot_binding(
+        &self,
+        managed: &ManagedPhysicalLibrary,
+        route: ActiveLibraryRoute,
+        revision: u64,
+    ) -> std::result::Result<bool, String> {
+        let library = managed.to_library_config();
+        let current = self
+            .rt
+            .block_on(self.config.catalog.onboard_attachment_fc_revision(&library))
+            .map_err(|error| error.to_string())?;
+        if current != revision {
+            return Ok(false);
+        }
+        if self
+            .config
+            .registry
+            .changer(&library.changer_serial)
+            .is_some()
+        {
+            self.config
+                .registry
+                .upsert_metadata_route(library, route, managed.name.clone());
+        }
+        Ok(true)
     }
 
     fn load_managed(
@@ -1909,7 +1931,7 @@ impl AttachBackend for ProductionAttachBackend {
         if let Err(fdb_err) = self.rt.block_on(
             self.config
                 .catalog
-                .mark_library_onboard_blocked_by_serial(serial, reason),
+                .mark_initial_attachment_blocked(serial, reason),
         ) {
             warn!(
                 "节点 {} 写入带库 {serial} blocked 状态失败：{fdb_err}",
@@ -1925,6 +1947,14 @@ impl AttachBackend for ProductionAttachBackend {
     ) -> std::result::Result<PendingAttachment, String> {
         validate_attachment_scope(&self.rt, &self.config.catalog, managed, route)?;
         let authoritative = managed.to_library_config();
+        let fc_revision = self
+            .rt
+            .block_on(
+                self.config
+                    .catalog
+                    .onboard_attachment_fc_revision(&authoritative),
+            )
+            .map_err(|error| format!("fc_binding_unavailable: {error}"))?;
         let locks = (self.config.lock_devices)(&authoritative)
             .map_err(|e| format!("device_lock_failed: {e}"))?;
         let locks = Arc::new(std::sync::Mutex::new(locks));
@@ -1942,6 +1972,7 @@ impl AttachBackend for ProductionAttachBackend {
             .node_tx
             .send(NodeInput::AttachRuntimes {
                 library: authoritative.clone(),
+                fc_revision,
                 runtimes: spawned.runtimes,
                 reply: reply_tx,
             })
@@ -1965,6 +1996,59 @@ impl AttachBackend for ProductionAttachBackend {
             reply_rx,
         })
     }
+}
+
+async fn inspect_device_absence(
+    config: &LibraryAttachConfig,
+    serial: &str,
+    device: &str,
+    observation: &DeviceAbsenceObservation,
+    minimum_absence: Duration,
+) -> std::result::Result<(), String> {
+    if !observation.active.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let Some(record) = config
+        .catalog
+        .get_library_onboard_by_serial(serial)
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(());
+    };
+    if record.phase == LibraryOnboardPhase::Online
+        || !observation.confirms(&record, minimum_absence)
+    {
+        return Ok(());
+    }
+    let manually_paused = !record.auto_resume && record.phase == LibraryOnboardPhase::Blocked;
+    if device == serial
+        && !manually_paused
+        && record.changer_target_port.is_some()
+        && let Some(discover) = &config.discovery
+    {
+        return try_switch_fc_binding(
+            &config.catalog,
+            discover,
+            &FcSwitchProbe {
+                registry: config.registry.clone(),
+                provider_factory: config.provider_factory.clone(),
+            },
+            &record,
+            &observation.active,
+        )
+        .await;
+    }
+    if observation.visible {
+        return Ok(());
+    }
+    let reason = format!("device_not_visible({device}): 暂无可唯一绑定设备的在线执行节点");
+    config
+        .catalog
+        .mark_onboard_device_absent(&record, &observation.active, &reason)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -2098,7 +2182,9 @@ async fn scan_fc_switch(
         .chain(record.drive_serials.iter().cloned())
         .collect();
     let scan = discover::collect_local_onboard_scope(discover, &scope).await?;
-    if validate_preflight_scope(&scan, serial, Some(original), true).is_ok() {
+    if validate_preflight_scope(&scan, serial, Some(original), true)
+        .is_ok_and(|proof| proof.drive_serials == record.drive_serials)
+    {
         catalog
             .cancel_onboard_fc_switch(&record, request.token)
             .await
@@ -2461,6 +2547,7 @@ impl RetryQueue {
         backend: &dyn AttachBackend,
         registry: &DynamicLibraryRegistry,
         pending: &BTreeMap<String, PendingAttachment>,
+        applied: &BTreeMap<String, AppliedLibraryBinding>,
     ) {
         if !self.has_capacity() || self.reconcile_at.is_none_or(|at| at > Instant::now()) {
             return;
@@ -2472,7 +2559,10 @@ impl RetryQueue {
                 for serial in serials {
                     self.cursor = Some(serial.clone());
                     if !self.entries.contains_key(&serial)
-                        && !registry.contains_route(&serial)
+                        && (!registry.contains_route(&serial)
+                            || applied
+                                .get(&serial)
+                                .is_some_and(|binding| binding.refresh_pending))
                         && !pending.contains_key(&serial)
                     {
                         self.schedule(serial);
@@ -2500,6 +2590,7 @@ fn poll_pending_attachments(
     pending: &mut BTreeMap<String, PendingAttachment>,
     held_locks: &mut BTreeMap<String, AttachedLibrary>,
     retry_queue: &mut RetryQueue,
+    applied: &BTreeMap<String, AppliedLibraryBinding>,
 ) {
     let mut settled = Vec::new();
     for (serial, att) in pending.iter() {
@@ -2516,10 +2607,26 @@ fn poll_pending_attachments(
         }
     }
     for (serial, outcome) in settled {
-        if let Some(att) = pending.remove(&serial) {
+        if let Some(mut att) = pending.remove(&serial) {
             match outcome {
                 Ok(()) => {
-                    retry_queue.entries.remove(&serial);
+                    if applied
+                        .get(&serial)
+                        .is_some_and(|binding| binding.refresh_pending)
+                    {
+                        retry_queue.schedule(serial.clone());
+                    } else {
+                        retry_queue.entries.remove(&serial);
+                    }
+                    if let Some(binding) = applied.get(&serial)
+                        && binding.fc.is_some()
+                        && let Some(library) = &binding.library
+                        && library.drive_serials == att.authoritative.drive_serials
+                    {
+                        // The runtime resolves the control port from FDB when it
+                        // opens the device. Publish the binding this node applied.
+                        att.authoritative = library.clone();
+                    }
                     finalize_attachment(registry, held_locks, backend, att);
                 }
                 Err(reason) => {
@@ -2589,6 +2696,7 @@ fn poll_retry_queue(
     backend: &dyn AttachBackend,
     pending: &mut BTreeMap<String, PendingAttachment>,
     retry_queue: &mut RetryQueue,
+    applied: &mut BTreeMap<String, AppliedLibraryBinding>,
 ) {
     let now = Instant::now();
     let mut due: Vec<_> = retry_queue
@@ -2602,12 +2710,49 @@ fn poll_retry_queue(
         if now.elapsed() >= ATTACH_RETRY_BUDGET || pending.len() >= MAX_RETRY_QUEUE_LEN {
             break;
         }
-        if registry.contains_route(&serial) {
+        if registry.contains_route(&serial)
+            && applied
+                .get(&serial)
+                .is_none_or(|binding| !binding.refresh_pending)
+        {
             retry_queue.entries.remove(&serial);
             continue;
         }
         match backend.load_managed(&serial) {
             Ok(Some((managed, route))) => {
+                if let Some(binding) = applied.get_mut(&serial) {
+                    let library = managed.to_library_config();
+                    if binding
+                        .library
+                        .as_ref()
+                        .is_some_and(|known| *known != library)
+                    {
+                        // A different FDB binding needs its own local Raft event.
+                        retry_queue.entries.remove(&serial);
+                        continue;
+                    }
+                    let result = match binding.fc {
+                        Some((revision, Some(index))) => backend
+                            .record_fc_binding(&library, revision, index)
+                            .map(|()| true),
+                        Some((revision, None)) => {
+                            backend.refresh_snapshot_binding(&managed, route, revision)
+                        }
+                        None => Ok(true),
+                    };
+                    match result {
+                        Ok(true) => binding.refresh_pending = false,
+                        Ok(false) => {
+                            retry_queue.entries.remove(&serial);
+                            continue;
+                        }
+                        Err(error) => {
+                            warn!("重试带库 {serial} 的 FC 绑定刷新失败：{error}");
+                            retry_queue.defer_failed(serial);
+                            continue;
+                        }
+                    }
+                }
                 match start_or_queue_attachment(registry, backend, pending, &managed, route) {
                     AttachAttemptOutcome::AlreadyPresent => {
                         retry_queue.entries.remove(&serial);
@@ -2638,7 +2783,8 @@ fn run_library_attacher(
     rx: Receiver<LibraryHookEvent>,
     initial_retry_serials: Vec<String>,
 ) {
-    let rt = match tokio::runtime::Builder::new_current_thread()
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .build()
     {
@@ -2649,14 +2795,18 @@ fn run_library_attacher(
         }
     };
     let registry = config.registry.clone();
-    let backend = ProductionAttachBackend { rt, config };
-    run_library_attacher_loop(
+    let backend = ProductionAttachBackend::new(rt, config);
+    let held_locks = run_library_attacher_loop(
         registry,
         rx,
         RetryQueue::new(MAX_RETRY_QUEUE_LEN, RETRY_BASE_BACKOFF),
         initial_retry_serials,
         &backend,
     );
+    // Runtime shutdown cancels probes and waits for any blocking device
+    // reads they started. Keep the attached devices locked until it returns.
+    drop(backend);
+    drop(held_locks);
 }
 
 fn reconcile_applied_library(
@@ -2727,9 +2877,11 @@ fn run_library_attacher_loop(
     mut retry_queue: RetryQueue,
     initial_retry_serials: Vec<String>,
     backend: &dyn AttachBackend,
-) {
+) -> BTreeMap<String, AttachedLibrary> {
     let mut held_locks: BTreeMap<String, AttachedLibrary> = BTreeMap::new();
     let mut pending: BTreeMap<String, PendingAttachment> = BTreeMap::new();
+    // Keep locally applied evidence even when the bounded queue pages FDB.
+    let mut applied = BTreeMap::<String, AppliedLibraryBinding>::new();
     for serial in initial_retry_serials {
         if !registry.contains_route(&serial) {
             retry_queue.schedule(serial);
@@ -2742,10 +2894,17 @@ fn run_library_attacher_loop(
             &mut pending,
             &mut held_locks,
             &mut retry_queue,
+            &applied,
         );
-        poll_retry_queue(&registry, backend, &mut pending, &mut retry_queue);
+        poll_retry_queue(
+            &registry,
+            backend,
+            &mut pending,
+            &mut retry_queue,
+            &mut applied,
+        );
         if pending.len() < MAX_RETRY_QUEUE_LEN {
-            retry_queue.reconcile(backend, &registry, &pending);
+            retry_queue.reconcile(backend, &registry, &pending, &applied);
         }
         for (serial, library) in &mut held_locks {
             start_pending_reclaim(backend, &registry, serial, library);
@@ -2812,6 +2971,7 @@ fn run_library_attacher_loop(
             &mut pending,
             &mut held_locks,
             &mut retry_queue,
+            &applied,
         );
         match event {
             LibraryHookEvent::Register(lib) => {
@@ -2822,18 +2982,46 @@ fn run_library_attacher_loop(
                         backend.node_id()
                     );
                 }
-                reconcile_applied_library(&lib, &registry, backend, &mut pending, &mut retry_queue);
+                let binding = applied.entry(serial).or_insert(AppliedLibraryBinding {
+                    library: Some(lib.clone()),
+                    fc: None,
+                    refresh_pending: false,
+                });
+                reconcile_applied_library(
+                    binding.library.as_ref().unwrap_or(&lib),
+                    &registry,
+                    backend,
+                    &mut pending,
+                    &mut retry_queue,
+                );
             }
             LibraryHookEvent::FcBinding {
                 library,
                 revision,
                 index,
             } => {
+                let serial = library.changer_serial.clone();
+                let binding = applied.insert(
+                    serial.clone(),
+                    AppliedLibraryBinding {
+                        library: Some(library.clone()),
+                        fc: Some((revision, Some(index))),
+                        refresh_pending: true,
+                    },
+                );
+                // Raft applies entries in order and excludes stale binding revisions.
+                debug_assert!(
+                    binding
+                        .and_then(|known| known.fc)
+                        .is_none_or(|(known, _)| known <= revision)
+                );
                 if let Err(reason) = backend.record_fc_binding(&library, revision, index) {
-                    warn!(
-                        "保存带库 {} 的 Raft FC 切换回执失败：{reason}",
-                        library.changer_serial
-                    );
+                    warn!("保存带库 {serial} 的 Raft FC 切换回执失败：{reason}");
+                    retry_queue.schedule(serial);
+                    continue;
+                }
+                if let Some(binding) = applied.get_mut(&serial) {
+                    binding.refresh_pending = false;
                 }
                 reconcile_applied_library(
                     &library,
@@ -2848,21 +3036,39 @@ fn run_library_attacher_loop(
                 device,
                 observation,
                 minimum_absence,
-                completion: _completion,
-            } => {
-                if let Err(reason) =
-                    backend.inspect_device_absence(&serial, &device, &observation, minimum_absence)
-                {
-                    warn!("复核带库 {serial} 设备 {device} 的探测状态失败：{reason}");
-                }
-            }
+                completion,
+            } => backend.inspect_device_absence(DeviceAbsenceNotice {
+                serial,
+                device,
+                observation,
+                minimum_absence,
+                completion,
+            }),
             LibraryHookEvent::ReadReclaimPlacement { serial, reply } => {
                 let _ = reply.send(backend.read_reclaim_placement(&serial));
             }
             LibraryHookEvent::ReadPendingRegistrations { after, reply } => {
                 let _ = reply.send(backend.read_pending_registrations(after.as_deref()));
             }
-            LibraryHookEvent::ReconcileFromSnapshot { restored_serials } => {
+            LibraryHookEvent::ReconcileFromSnapshot {
+                restored_serials,
+                fc_revisions,
+            } => {
+                applied.retain(|serial, binding| {
+                    binding.fc.map(|(revision, _)| revision) == fc_revisions.get(serial).copied()
+                });
+                for (serial, revision) in fc_revisions {
+                    let binding = applied
+                        .entry(serial.clone())
+                        .or_insert(AppliedLibraryBinding {
+                            library: None,
+                            fc: Some((revision, None)),
+                            refresh_pending: true,
+                        });
+                    if binding.refresh_pending {
+                        retry_queue.schedule(serial);
+                    }
+                }
                 info!(
                     "节点 {} 快照恢复触发带库挂载对账（快照缺失带库：{:?}）",
                     backend.node_id(),
@@ -2884,9 +3090,10 @@ fn run_library_attacher_loop(
         &mut pending,
         &mut held_locks,
         &mut retry_queue,
+        &applied,
     );
     drop(pending);
-    drop(held_locks);
+    held_locks
 }
 
 #[cfg(test)]
@@ -2970,6 +3177,395 @@ mod tests {
             unresolved_devices: BTreeMap::new(),
             warnings: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开设备"]
+    async fn partial_original_port_cannot_cancel_an_alternate_with_full_drive_scope() {
+        use crate::daemon::discovery::SimTopology;
+        use crate::scsi::onboarding_test_fixture::SimLibrary;
+
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let namespace = Uuid::new_v4();
+        let serial = format!("FC-SCOPE-{namespace}");
+        let drives = vec![format!("DRV-A-{namespace}"), format!("DRV-B-{namespace}")];
+        let original = "0x5000a00000000001";
+        let alternate = "0x5000a00000000002";
+        let LibraryOnboardOutcome::Admitted {
+            library,
+            route,
+            record,
+        } = catalog
+            .admit_library_onboard(LibraryOnboardInput {
+                changer_serial: serial.clone(),
+                namespace,
+                name: None,
+                changer_target_port: Some(original.into()),
+                requested_changer_target_port: Some(original.into()),
+                auto_resume: None,
+                drive_serials: drives.clone(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("模拟带库登记失败");
+        };
+        let config = library.to_library_config();
+        catalog
+            .confirm_onboard_raft_registration(&config)
+            .await
+            .unwrap();
+        let request = FcSwitchRequest {
+            serial: serial.clone(),
+            token: catalog
+                .start_onboard_fc_switch(&record, None)
+                .await
+                .unwrap(),
+        };
+
+        let partial = SimLibrary::with_serials(serial.clone(), vec![drives[0].clone()], 2, 1);
+        let complete = SimLibrary::with_serials(serial.clone(), drives, 2, 1);
+        partial.enable_changer_pr();
+        complete.enable_changer_pr();
+        complete.set_changer_pr_nexus(2, 0x5000000000000002, 2);
+        let topology = SimTopology::new();
+        topology.attach_changer(1, "/dev/sg10", &partial, 1, Some(original));
+        topology.attach_drive(1, "/dev/sg11", &partial, 0, 1, None);
+        topology.attach_changer(2, "/dev/sg12", &complete, 2, Some(alternate));
+        topology.attach_drive(2, "/dev/sg13", &complete, 0, 2, None);
+        topology.attach_drive(2, "/dev/sg14", &complete, 1, 2, None);
+        let registry = DynamicLibraryRegistry::new_empty();
+        registry.register_library(config, route, Some(Default::default()), Vec::new(), false);
+
+        let path_a = DiscoverConfig::new(
+            1,
+            Default::default(),
+            Arc::new(topology.discovery_for(1)),
+            Arc::new(BTreeSet::new),
+        );
+        let probe_a = FcSwitchProbe {
+            registry: registry.clone(),
+            provider_factory: Arc::new(topology.provider_factory_for(1)),
+        };
+        let first = scan_fc_switch(&catalog, &path_a, &probe_a, &request).await;
+        assert!(first.is_err(), "只报告一个驱动器的原端口取消了切换");
+        assert!(
+            catalog
+                .onboard_fc_switch_record(&serial, request.token)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let path_b = DiscoverConfig::new(
+            2,
+            Default::default(),
+            Arc::new(topology.discovery_for(2)),
+            Arc::new(BTreeSet::new),
+        );
+        let probe_b = FcSwitchProbe {
+            registry,
+            provider_factory: Arc::new(topology.provider_factory_for(2)),
+        };
+        scan_fc_switch(&catalog, &path_b, &probe_b, &request)
+            .await
+            .unwrap();
+        let rebound = catalog
+            .get_library_onboard_by_serial(&serial)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rebound.changer_target_port.as_deref(), Some(alternate));
+        assert_eq!(rebound.namespace, namespace);
+        assert_eq!(rebound.drive_serials, record.drive_serials);
+        assert!(
+            topology
+                .command_log()
+                .iter()
+                .all(|(_, _, op)| *op != crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT)
+        );
+    }
+
+    #[test]
+    fn attached_library_retries_an_unconfirmed_fc_refresh() {
+        struct Backend {
+            registry: DynamicLibraryRegistry,
+            library: ManagedPhysicalLibrary,
+            route: ActiveLibraryRoute,
+            calls: Sender<bool>,
+            failed: std::sync::atomic::AtomicBool,
+        }
+        impl AttachBackend for Backend {
+            fn node_id(&self) -> u8 {
+                1
+            }
+            fn record_fc_binding(
+                &self,
+                binding: &LibraryConfig,
+                revision: u64,
+                index: u64,
+            ) -> std::result::Result<(), String> {
+                assert_eq!((revision, index), (1, 42));
+                if !self.failed.swap(true, Ordering::AcqRel) {
+                    self.calls.send(false).unwrap();
+                    return Err("模拟本机 FDB 刷新超时".into());
+                }
+                self.registry
+                    .upsert_metadata_route(binding.clone(), self.route, None);
+                self.calls.send(true).unwrap();
+                Ok(())
+            }
+            fn load_managed(
+                &self,
+                _: &str,
+            ) -> std::result::Result<Option<(ManagedPhysicalLibrary, ActiveLibraryRoute)>, String>
+            {
+                Ok(Some((self.library.clone(), self.route)))
+            }
+            fn list_managed(
+                &self,
+            ) -> std::result::Result<Vec<(ManagedPhysicalLibrary, ActiveLibraryRoute)>, String>
+            {
+                Ok(vec![(self.library.clone(), self.route)])
+            }
+            fn mark_blocked(&self, _: &str, reason: &str) {
+                panic!("{reason}");
+            }
+            fn prepare_attachment(
+                &self,
+                _: &ManagedPhysicalLibrary,
+                _: ActiveLibraryRoute,
+            ) -> std::result::Result<PendingAttachment, String> {
+                panic!("刷新绑定不应重复挂载执行器");
+            }
+        }
+        let namespace = Uuid::new_v4();
+        let library = ManagedPhysicalLibrary {
+            changer_serial: "FC-REFRESH".into(),
+            name: None,
+            changer_target_port: Some("0x5000a00000000002".into()),
+            drive_serials: vec!["DRIVE".into()],
+            namespace,
+            created_at_millis: 1,
+        };
+        let route = ActiveLibraryRoute {
+            route: crate::managed_catalog::PreparedLibraryRoute {
+                namespace,
+                revision: 1,
+            },
+            frozen_index: 1,
+            certificate_sha256: [0; 32],
+            initial_owner_epoch: 2,
+        };
+        let registry = DynamicLibraryRegistry::new_empty();
+        let binding = library.to_library_config();
+        registry.register_library(
+            LibraryConfig {
+                changer_target_port: Some("0x5000a00000000001".into()),
+                ..binding.clone()
+            },
+            route,
+            Some(Default::default()),
+            Vec::new(),
+            false,
+        );
+        let (events, incoming) = mpsc::channel();
+        let (calls, observed) = mpsc::channel();
+        let worker = thread::spawn({
+            let registry = registry.clone();
+            move || {
+                run_library_attacher_loop(
+                    registry.clone(),
+                    incoming,
+                    RetryQueue::new(1, Duration::from_millis(100)),
+                    Vec::new(),
+                    &Backend {
+                        registry,
+                        library,
+                        route,
+                        calls,
+                        failed: Default::default(),
+                    },
+                );
+            }
+        });
+        events
+            .send(LibraryHookEvent::FcBinding {
+                library: binding.clone(),
+                revision: 1,
+                index: 42,
+            })
+            .unwrap();
+        let timeout = Duration::from_secs(2);
+        assert!(!observed.recv_timeout(timeout).unwrap());
+        events
+            .send(LibraryHookEvent::ReconcileFromSnapshot {
+                restored_serials: Vec::new(),
+                fc_revisions: BTreeMap::from([(binding.changer_serial.clone(), 1)]),
+            })
+            .unwrap();
+        let refreshed = observed.recv_timeout(timeout);
+        drop(events);
+        worker.join().unwrap();
+        assert!(refreshed.unwrap());
+        assert_eq!(registry.control_snapshot().1, vec![binding]);
+    }
+
+    #[test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开设备"]
+    fn stalled_fc_probe_does_not_block_unrelated_attachment() {
+        use crate::daemon::discovery::SimTopology;
+        use std::collections::HashMap;
+
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let admit = |prefix, port| {
+            let namespace = Uuid::new_v4();
+            rt.block_on(catalog.admit_library_onboard(LibraryOnboardInput {
+                changer_serial: format!("{prefix}-{namespace}"),
+                namespace,
+                name: None,
+                changer_target_port: port,
+                requested_changer_target_port: None,
+                auto_resume: None,
+                drive_serials: vec![format!("DRV-{namespace}")],
+            }))
+            .unwrap()
+        };
+        let LibraryOnboardOutcome::Admitted { library: first, .. } =
+            admit("FC-SLOW", Some("0x5000a00000000001".into()))
+        else {
+            panic!("第一台带库登记失败")
+        };
+        let LibraryOnboardOutcome::Admitted {
+            library: second, ..
+        } = admit("FC-OTHER", None)
+        else {
+            panic!("第二台带库登记失败")
+        };
+        let second_serial = second.changer_serial.clone();
+        let first_serial = first.changer_serial.clone();
+        let registry = DynamicLibraryRegistry::new_empty();
+        registry.register_control_library(first.to_library_config(), Some(Default::default()));
+        let topology = SimTopology::new();
+        let (probe_started, started) = mpsc::channel();
+        let release_probe = Arc::new(tokio::sync::Notify::new());
+        let discover = DiscoverConfig::new(
+            1,
+            HashMap::new(),
+            Arc::new(topology.discovery_for(1)),
+            Arc::new(BTreeSet::new),
+        )
+        .with_authoritative_managed_serials(Arc::new({
+            let release_probe = release_probe.clone();
+            move || {
+                let release_probe = release_probe.clone();
+                let probe_started = probe_started.clone();
+                Box::pin(async move {
+                    let _ = probe_started.send(());
+                    release_probe.notified().await;
+                    Err("模拟原带库探测延迟".into())
+                })
+            }
+        }));
+        let (events, incoming) = mpsc::channel();
+        let (node_tx, node_rx) = mpsc::channel();
+        let data_dir = std::env::temp_dir().join(format!("attach-fc-stall-{}", Uuid::new_v4()));
+        let config = LibraryAttachConfig {
+            discovery: Some(discover),
+            shared_ie: None,
+            node_id: 1,
+            data_dir: data_dir.clone(),
+            policy: BatchPolicy::default(),
+            writable: false,
+            storage: ReadStorageBudget::default(),
+            catalog,
+            registry: registry.clone(),
+            node_tx,
+            provider_factory: Arc::new(topology.provider_factory_for(1)),
+            lock_devices: Arc::new(|_| Ok(Vec::new())),
+        };
+        let worker = thread::spawn(move || run_library_attacher(config, incoming, Vec::new()));
+        let observation = Arc::new(DeviceAbsenceObservation::new(false));
+        let send_notice = || {
+            let (completion, done) = mpsc::channel();
+            events
+                .send(LibraryHookEvent::NoDeviceCandidate {
+                    serial: first_serial.clone(),
+                    device: first_serial.clone(),
+                    observation: observation.clone(),
+                    minimum_absence: Duration::ZERO,
+                    completion,
+                })
+                .unwrap();
+            done
+        };
+        let timeout = Duration::from_secs(5);
+        assert!(matches!(
+            send_notice().recv_timeout(timeout),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        let probe_done = send_notice();
+        started.recv_timeout(timeout).unwrap();
+        events
+            .send(LibraryHookEvent::Register(second.to_library_config()))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut runtimes_to_stop = Vec::new();
+        while let Ok(event) =
+            node_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            if let NodeInput::AttachRuntimes {
+                library,
+                runtimes,
+                reply,
+                ..
+            } = event
+            {
+                assert_eq!(library.changer_serial, second_serial);
+                runtimes_to_stop = runtimes;
+                reply.send(Ok(())).unwrap();
+                break;
+            }
+        }
+        while !runtimes_to_stop.is_empty()
+            && !registry.contains_route(&second_serial)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let confirmed_before_release = registry.contains_route(&second_serial);
+        let probe_was_pending = matches!(probe_done.try_recv(), Err(TryRecvError::Empty));
+        release_probe.notify_one();
+        assert!(matches!(
+            probe_done.recv_timeout(timeout),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        drop(events);
+        worker.join().unwrap();
+        for runtime in runtimes_to_stop {
+            let (done, stopped) = mpsc::channel();
+            runtime
+                .exec
+                .send(ExecRequest::Shutdown { done: Some(done) })
+                .unwrap();
+            stopped.recv_timeout(timeout).unwrap();
+        }
+        if data_dir.exists() {
+            std::fs::remove_dir_all(data_dir).unwrap();
+        }
+        assert!(probe_was_pending, "A 库的探测应该仍在等待");
+        assert!(
+            confirmed_before_release,
+            "B 库必须能在 A 库探测结束前完成挂载确认"
+        );
     }
 
     #[test]
@@ -3682,6 +4278,7 @@ mod tests {
             .unwrap();
         tx.send(LibraryHookEvent::ReconcileFromSnapshot {
             restored_serials: vec!["LIB-DELAY".into()],
+            fc_revisions: BTreeMap::new(),
         })
         .unwrap();
         thread::sleep(Duration::from_millis(100));
@@ -3833,6 +4430,7 @@ mod tests {
         events
             .send(LibraryHookEvent::ReconcileFromSnapshot {
                 restored_serials: Vec::new(),
+                fc_revisions: BTreeMap::new(),
             })
             .unwrap();
         let worker = thread::spawn(move || {
@@ -4033,10 +4631,23 @@ mod tests {
         queue.schedule(serial.clone());
         for expected in [400, 800, 1600, 3200, 5000, 5000] {
             queue.entries.get_mut(&serial).unwrap().next_attempt = Instant::now();
-            poll_retry_queue(&registry, &backend, &mut pending, &mut queue);
+            poll_retry_queue(
+                &registry,
+                &backend,
+                &mut pending,
+                &mut queue,
+                &mut BTreeMap::new(),
+            );
             assert!(pending.contains_key(&serial));
             let before = Instant::now();
-            poll_pending_attachments(&registry, &backend, &mut pending, &mut held, &mut queue);
+            poll_pending_attachments(
+                &registry,
+                &backend,
+                &mut pending,
+                &mut held,
+                &mut queue,
+                &BTreeMap::new(),
+            );
             let retry = &queue.entries[&serial];
             assert_eq!(retry.backoff, Duration::from_millis(expected));
             assert!(retry.next_attempt >= before + retry.backoff);
@@ -4059,16 +4670,62 @@ mod tests {
         saturated.schedule(serial.clone());
         saturated.schedule("UNSEEN".into());
         saturated.entries.get_mut(&serial).unwrap().next_attempt = Instant::now();
-        poll_retry_queue(&registry, &backend, &mut pending, &mut saturated);
-        poll_pending_attachments(&registry, &backend, &mut pending, &mut held, &mut saturated);
+        poll_retry_queue(
+            &registry,
+            &backend,
+            &mut pending,
+            &mut saturated,
+            &mut BTreeMap::new(),
+        );
+        poll_pending_attachments(
+            &registry,
+            &backend,
+            &mut pending,
+            &mut held,
+            &mut saturated,
+            &BTreeMap::new(),
+        );
         assert!(saturated.has_capacity());
         assert!(saturated.reconcile_at.is_some());
 
         backend.reject.store(false, Ordering::Release);
         queue.entries.get_mut(&serial).unwrap().next_attempt = Instant::now();
-        poll_retry_queue(&registry, &backend, &mut pending, &mut queue);
-        poll_pending_attachments(&registry, &backend, &mut pending, &mut held, &mut queue);
+        poll_retry_queue(
+            &registry,
+            &backend,
+            &mut pending,
+            &mut queue,
+            &mut BTreeMap::new(),
+        );
+        // The old attach has already acknowledged. Simulate applying an FC
+        // binding before the attacher consumes that acknowledgement.
+        let alternate = "0x5000a00000000002";
+        let applied = BTreeMap::from([(
+            serial.clone(),
+            AppliedLibraryBinding {
+                library: Some(LibraryConfig {
+                    changer_target_port: Some(alternate.into()),
+                    ..backend.managed.to_library_config()
+                }),
+                fc: Some((1, Some(42))),
+                refresh_pending: false,
+            },
+        )]);
+        poll_pending_attachments(
+            &registry,
+            &backend,
+            &mut pending,
+            &mut held,
+            &mut queue,
+            &applied,
+        );
         assert!(registry.contains_route(&serial));
+        assert_eq!(
+            registry.control_snapshot().1[0]
+                .changer_target_port
+                .as_deref(),
+            Some(alternate)
+        );
         assert!(!queue.entries.contains_key(&serial));
     }
 
@@ -4343,9 +5000,9 @@ mod tests {
                 ])
             })
         };
-        let backend = ProductionAttachBackend {
+        let backend = ProductionAttachBackend::new(
             rt,
-            config: LibraryAttachConfig {
+            LibraryAttachConfig {
                 discovery: None,
                 shared_ie: None,
                 node_id: 1,
@@ -4359,7 +5016,7 @@ mod tests {
                 provider_factory: Arc::new(SimTopology::new().provider_factory_for(1)),
                 lock_devices,
             },
-        };
+        );
         let attach = thread::spawn({
             let b = b.clone();
             let registry = registry.clone();
@@ -4384,6 +5041,7 @@ mod tests {
                     library,
                     runtimes,
                     reply,
+                    ..
                 } = node_rx
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                     .unwrap()

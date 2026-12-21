@@ -1458,6 +1458,32 @@ impl ManagedCatalog {
             .map_err(CatalogError::from)?
     }
 
+    pub(crate) async fn onboard_attachment_fc_revision(
+        &self,
+        config: &crate::daemon::multilib::LibraryConfig,
+    ) -> Result<u64> {
+        let serial = &config.changer_serial;
+        let tr = self.db.create_trx()?;
+        let raw = tr
+            .get(&library_key(serial), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        if decode_library(&raw)?.to_library_config() != *config {
+            return Err(CatalogError::OwnerFenced);
+        }
+        Ok(match onboard_fc_switch_at(&tr, serial).await? {
+            Some(
+                OnboardFcSwitch::Active { revision, .. } | OnboardFcSwitch::AwaitingRaft(revision),
+            ) => revision,
+            Some(OnboardFcSwitch::Preparing {
+                revision,
+                previous_index: Some(_),
+                ..
+            }) => revision - 1,
+            _ => 0,
+        })
+    }
+
     /// Attach an execution context for known unresolved PR attempts, even
     /// when the current policy allows only read-back of those attempts.
     pub(crate) async fn may_attach_library_onboard(&self, serial: &str) -> Result<bool> {
@@ -1962,7 +1988,16 @@ impl ManagedCatalog {
         changer_serial: &str,
         reason: &str,
     ) -> Result<Option<LibraryOnboardRecord>> {
-        self.update_library_onboard_blocked_by_serial(changer_serial, reason, None, None)
+        self.update_library_onboard_blocked_by_serial(changer_serial, reason, None, None, false)
+            .await
+    }
+
+    pub(crate) async fn mark_initial_attachment_blocked(
+        &self,
+        serial: &str,
+        reason: &str,
+    ) -> Result<Option<LibraryOnboardRecord>> {
+        self.update_library_onboard_blocked_by_serial(serial, reason, None, None, true)
             .await
     }
 
@@ -1977,6 +2012,7 @@ impl ManagedCatalog {
             reason,
             None,
             Some((basis, AbsenceAuthority::Device(observation_active))),
+            false,
         )
         .await
     }
@@ -1992,6 +2028,7 @@ impl ManagedCatalog {
             reason,
             None,
             Some((basis, AbsenceAuthority::FcProbe(token))),
+            false,
         )
         .await
     }
@@ -2009,6 +2046,7 @@ impl ManagedCatalog {
             reason,
             Some((route, device, claim, false)),
             None,
+            false,
         )
         .await
     }
@@ -2025,6 +2063,7 @@ impl ManagedCatalog {
             reason,
             Some((route, changer_serial, claim, true)),
             None,
+            false,
         )
         .await
     }
@@ -2035,6 +2074,7 @@ impl ManagedCatalog {
         reason: &str,
         authority: Option<(ActiveLibraryRoute, &str, DeviceClaim, bool)>,
         absence: Option<(&LibraryOnboardRecord, AbsenceAuthority<'_>)>,
+        initial_attachment_only: bool,
     ) -> Result<Option<LibraryOnboardRecord>> {
         control::validate_physical_serial(changer_serial)?;
         let reason = reason.to_owned();
@@ -2049,6 +2089,14 @@ impl ManagedCatalog {
                             else {
                                 return Ok(None);
                             };
+                            // An FC replay can attach a follower after other
+                            // nodes have already begun using the new binding.
+                            // This local failure must not pause their work.
+                            if initial_attachment_only
+                                && onboard_fc_switch_at(&tr, changer_serial).await?.is_some()
+                            {
+                                return Ok(Some(current));
+                            }
                             if let Some((basis, authority)) = absence {
                                 if current != *basis
                                     || (current.reason.as_deref() != Some(ONBOARD_PROOF_TIMEOUT)

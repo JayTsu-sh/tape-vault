@@ -73,6 +73,7 @@ struct NodeHarness {
     addr: SocketAddr,
     gateway_status: SharedStatus,
     attached_statuses: Arc<Mutex<HashMap<String, SharedStatus>>>,
+    registry: DynamicLibraryRegistry,
     tx: mpsc::Sender<NodeInput>,
     http_task: tokio::task::JoinHandle<()>,
     raft_thread: Option<thread::JoinHandle<tape_rs::error::Result<()>>>,
@@ -360,6 +361,7 @@ impl ClusterHarness {
                 addr,
                 gateway_status: gw_status,
                 attached_statuses,
+                registry,
                 tx,
                 http_task,
                 raft_thread: Some(raft_thread),
@@ -1290,11 +1292,38 @@ async fn exercise_manual_resume_with_cooldown(switch_port: bool, replay_follower
         Ok(Vec::new())
     });
 
+    let failing_follower = Arc::new(AtomicU64::new(0));
+    let follower_lock_failures = Arc::new(AtomicU64::new(0));
+    let node_locks = {
+        let failing_follower = failing_follower.clone();
+        let follower_lock_failures = follower_lock_failures.clone();
+        let catalog = catalog.clone();
+        Arc::new(move |node, config: &multilib::LibraryConfig| {
+            if node == failing_follower.load(Ordering::Acquire)
+                && config.changer_target_port.as_deref() == Some(alternate)
+                && follower_lock_failures.fetch_add(1, Ordering::AcqRel) == 0
+            {
+                let record = futures_executor::block_on(
+                    catalog.get_library_onboard_by_serial(&config.changer_serial),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    record.phase,
+                    tape_rs::managed_catalog::LibraryOnboardPhase::Onboarding
+                );
+                return Err(tape_rs::error::TapeError::NotReady(
+                    "模拟从节点设备锁繁忙".into(),
+                ));
+            }
+            lock_hook(config)
+        })
+    };
     let cluster = ClusterHarness::start_with_cooldown(
         std::env::temp_dir().join(format!("onboard-e2e-{}", Uuid::new_v4())),
         catalog.clone(),
         topology.clone(),
-        Arc::new(move |_, cfg| lock_hook(cfg)),
+        node_locks,
         None,
         // Preserve the production ordering: cooldown lasts longer than the
         // coordinator's two-lease missing-candidate window.
@@ -1414,6 +1443,34 @@ async fn exercise_manual_resume_with_cooldown(switch_port: bool, replay_follower
     assert_eq!(st, 202, "resumed PUT should return 202: {resumed_body}");
     assert_eq!(resumed_body["phase"], "onboarding");
 
+    let replay = if let Some(lagging) = lagging {
+        let deadline = Instant::now() + Duration::from_secs(18);
+        loop {
+            let (_, current) = http_request(
+                addr,
+                "GET",
+                &format!("/admin/libraries/{lib_serial}/onboarding"),
+                &[],
+                None,
+            )
+            .await;
+            assert_eq!(current["phase"], "onboarding", "{current}");
+            if current["changer_target_port"] == alternate {
+                break;
+            }
+            assert!(Instant::now() < deadline, "换绑未完成：{current}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(lagging.registry.changer(&lib_serial).is_none());
+        let leader = cluster.nodes.iter().find(|node| node.addr == addr).unwrap();
+        let through = leader.gateway_status.lock().unwrap().applied_index;
+        let command_count = topology.command_log().len();
+        failing_follower.store(lagging.id, Ordering::Release);
+        cluster.offline.store(0, Ordering::Release);
+        Some((lagging, through, command_count))
+    } else {
+        None
+    };
     let online_body = wait_onboard_online(addr, &lib_serial).await;
     assert_eq!(online_body["phase"], "online");
     assert_eq!(online_body["namespace"], blocked_body["namespace"]);
@@ -1461,25 +1518,17 @@ async fn exercise_manual_resume_with_cooldown(switch_port: bool, replay_follower
         "library show after fence recovery failed: {show_body}"
     );
 
-    if let Some(lagging) = lagging {
-        assert!(
-            !lagging
-                .attached_statuses
-                .lock()
-                .unwrap()
-                .contains_key(&lib_serial)
-        );
-        let leader = cluster.nodes.iter().find(|node| node.addr == addr).unwrap();
-        let through = leader.gateway_status.lock().unwrap().applied_index;
-        cluster.offline.store(0, Ordering::Release);
+    if let Some((lagging, through, command_count)) = replay {
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
             let caught_up = lagging.gateway_status.lock().unwrap().applied_index >= through;
-            let attached = lagging
-                .attached_statuses
-                .lock()
-                .unwrap()
-                .contains_key(&lib_serial);
+            let (_, attached, changers) = lagging.registry.control_snapshot();
+            let attached = changers.contains_key(&lib_serial)
+                && lagging.registry.drives_for_library(&lib_serial).len() == 1
+                && attached.iter().any(|library| {
+                    library.changer_serial == lib_serial
+                        && library.changer_target_port.as_deref() == Some(alternate)
+                });
             if caught_up && attached {
                 break;
             }
@@ -1489,12 +1538,14 @@ async fn exercise_manual_resume_with_cooldown(switch_port: bool, replay_follower
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        assert!(follower_lock_failures.load(Ordering::Acquire) >= 2);
         assert_eq!(cluster.snapshots.load(Ordering::Acquire), 0);
         assert!(
             topology
                 .command_log()
                 .iter()
-                .any(|(node, path, _)| { *node == lagging.id && path == "/dev/sg12" })
+                .skip(command_count)
+                .any(|(node, path, _)| *node == lagging.id && path == "/dev/sg12")
         );
     }
     cluster.shutdown();

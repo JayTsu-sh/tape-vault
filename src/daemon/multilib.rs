@@ -93,6 +93,7 @@ pub enum LibraryHookEvent {
     ReconcileFromSnapshot {
         /// 快照 `controls` 中存在但本节点 `running` 尚未挂载的非 `@` 带库序列号。
         restored_serials: Vec<String>,
+        fc_revisions: BTreeMap<String, u64>,
     },
 }
 
@@ -106,6 +107,14 @@ pub struct DeviceAbsenceObservation {
 
 #[cfg(feature = "fdb")]
 impl DeviceAbsenceObservation {
+    pub(crate) fn new(visible: bool) -> Self {
+        Self {
+            visible,
+            active: AtomicBool::new(true),
+            basis: Mutex::new(None),
+        }
+    }
+
     pub(crate) fn confirms(&self, record: &LibraryOnboardRecord, minimum: Duration) -> bool {
         let mut basis = self.basis.lock().unwrap();
         match basis.as_ref() {
@@ -128,11 +137,7 @@ struct DeviceAbsence {
 impl DeviceAbsence {
     fn new(visible: bool, now: Instant) -> Self {
         Self {
-            observation: Arc::new(DeviceAbsenceObservation {
-                visible,
-                active: AtomicBool::new(true),
-                basis: Mutex::new(None),
-            }),
+            observation: Arc::new(DeviceAbsenceObservation::new(visible)),
             next_notice: now,
         }
     }
@@ -1643,11 +1648,22 @@ pub fn run_with_library_hook(
             }
             Some(NodeInput::AttachRuntimes {
                 library,
+                fc_revision,
                 runtimes: added,
                 reply,
             }) => {
                 let result = if shutdown.is_some() {
                     Err(invalid("节点正在停机，拒绝动态注册带库"))
+                } else if state
+                    .onboard_fc_revisions
+                    .get(&library.changer_serial)
+                    .copied()
+                    .unwrap_or_default()
+                    != fc_revision
+                {
+                    Err(invalid(
+                        "设备运行时的 FC 绑定代次与本机已应用的 Raft 代次不同",
+                    ))
                 } else {
                     attach_runtimes_batch(
                         &mut config,
@@ -1865,7 +1881,10 @@ pub fn run_with_library_hook(
                 && config.dynamic
             {
                 let restored_serials = missing_library_serials(&state, &running);
-                let _ = hook.send(LibraryHookEvent::ReconcileFromSnapshot { restored_serials });
+                let _ = hook.send(LibraryHookEvent::ReconcileFromSnapshot {
+                    restored_serials,
+                    fc_revisions: state.onboard_fc_revisions.clone(),
+                });
             }
         }
         for entry in entries {
@@ -3692,6 +3711,7 @@ mod tests {
             txs[&id]
                 .send(NodeInput::AttachRuntimes {
                     library: lib.clone(),
+                    fc_revision: 0,
                     runtimes: added,
                     reply: reply_tx,
                 })
@@ -3993,9 +4013,9 @@ mod tests {
         let mut saw_reconcile = false;
         while Instant::now() < deadline {
             match hook_rx3.recv_timeout(Duration::from_millis(100)) {
-                Ok(LibraryHookEvent::ReconcileFromSnapshot { restored_serials })
-                    if restored_serials.iter().any(|s| s == "LIB-SNAP") =>
-                {
+                Ok(LibraryHookEvent::ReconcileFromSnapshot {
+                    restored_serials, ..
+                }) if restored_serials.iter().any(|s| s == "LIB-SNAP") => {
                     saw_reconcile = true;
                     break;
                 }
