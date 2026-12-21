@@ -1938,6 +1938,7 @@ mod onboard_proof_tests {
         let mut accepted = Vec::new();
         for fault in [
             ReadFault::ForeignInitiator,
+            ReadFault::LostUa,
             ReadFault::TruncatedKeys,
             ReadFault::ChangedGeneration,
             ReadFault::ExtraRegistration,

@@ -518,12 +518,13 @@ pub(crate) fn verify_initial_online_holder(
     key: ReservationKey,
     expected: Option<FcPrNexus>,
 ) -> Result<()> {
-    let observed = read_strict_status(dev)?;
+    // Serving cannot clear a loss notification as historical UA.
+    let observed = read_status_with(|action| pr_in_once(dev, action))?;
     let sole_registration = observed.keys.as_slice() == [key.0];
     if sole_registration && (expected.is_some() || dev.has_fc_path()) {
         let nexus = FcPrNexus::read(dev)
             .ok_or_else(|| TapeError::NotReady("首次上线缺少 FC 路径".into()))?;
-        let proof = complete_fc_registration_evidence(dev, observed.clone())?;
+        let proof = fc_registration_snapshot(dev, observed.clone(), false)?;
         if expected.is_some_and(|old| old != nexus)
             || proof.scope != Some(nexus)
             || !proof.confirms(key.0, Some(nexus))
@@ -553,6 +554,7 @@ pub(crate) mod onboard_pr_fixture {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum ReadFault {
         ForeignInitiator,
+        LostUa,
         TruncatedKeys,
         ChangedGeneration,
         ExtraRegistration,
@@ -586,6 +588,18 @@ pub(crate) mod onboard_pr_fixture {
             match (*pending, cdb[1] & 0x1f) {
                 (Some(ReadFault::ForeignInitiator), SA_IN_READ_FULL_STATUS) => {
                     data[40..48].copy_from_slice(&109u64.to_be_bytes());
+                }
+                (Some(ReadFault::LostUa), SA_IN_READ_KEYS) => {
+                    *pending = None;
+                    return Err(TapeError::ScsiCommand {
+                        status: 2,
+                        sense_key: 6,
+                        asc: 0x2a,
+                        ascq: 3,
+                        sense: Some(Box::new(crate::scsi::sense::SenseInfo::from_bytes(&[
+                            0x72, 6, 0x2a, 3, 0, 0, 0, 0,
+                        ]))),
+                    });
                 }
                 (Some(ReadFault::TruncatedKeys), SA_IN_READ_KEYS) => {
                     data[4..8].copy_from_slice(&16u32.to_be_bytes());
@@ -840,15 +854,28 @@ pub(crate) fn read_fc_registration_evidence(
 #[cfg(feature = "fdb")]
 pub(crate) fn complete_fc_registration_evidence(
     dev: &dyn ScsiTransport,
-    mut status: PrStatus,
+    status: PrStatus,
 ) -> Result<PrRegistrationEvidence> {
-    let raw = through_unit_attention("READ FULL STATUS", dev, || {
+    fc_registration_snapshot(dev, status, true)
+}
+#[cfg(feature = "fdb")]
+fn fc_registration_snapshot(
+    dev: &dyn ScsiTransport,
+    mut status: PrStatus,
+    clear_historical_ua: bool,
+) -> Result<PrRegistrationEvidence> {
+    let read = || {
         let mut raw = vec![0u8; 4096];
         let cdb = cdb::persistent_reserve_in(SA_IN_READ_FULL_STATUS, raw.len() as u16);
         let response = dev.execute_read(&cdb, &mut raw, PR_TIMEOUT_MS)?;
         raw.truncate(response.good_transfer(raw.len())?);
         Ok(raw)
-    })?;
+    };
+    let raw = if clear_historical_ua {
+        through_unit_attention("READ FULL STATUS", dev, read)?
+    } else {
+        read()?
+    };
     let inconsistent = || TapeError::NotReady("PR 完整状态与原 FC 注册不能共同核实".into());
     let mut reported = parse_full_status(&raw)?;
     reported.keys.sort_unstable();
