@@ -1556,6 +1556,9 @@ fn management_task_query_checks_original_unload_rejection() {
         ("/execution/plan/destination/address", json!(6000)),
         ("/execution/command", json!(Uuid::new_v4())),
         ("/execution/plan/source/kind", json!("storage")),
+        ("/execution/plan/map/dt_count", json!(1001)),
+        ("/execution/plan/captured_at", json!("invalid")),
+        ("/execution/plan/source/drive_serial", json!("bad serial")),
         ("/result/unload_device_rejected", json!(Uuid::new_v4())),
     ] {
         let mut invalid_task = task.clone();

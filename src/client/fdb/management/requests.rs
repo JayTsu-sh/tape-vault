@@ -150,32 +150,22 @@ fn valid_unload_rejection(request: &Value, value: &Value) -> bool {
     let Ok(sense) = <Vec<u8> as serde::Deserialize>::deserialize(&proof["sense"]) else {
         return false;
     };
-    let plan = &execution["plan"];
-    request["change"]["destination"] == "homeslot"
+    execution.as_object().is_some_and(|fields| fields.len() == 6)
         && execution["version"] == 1
         && execution["phase"] == "unloading"
-        && execution.get("command").is_none()
-        && execution.get("unissued_move").is_none()
-        && execution.get("unload_check").is_none()
-        && execution.get("preflight_rejection").is_none()
-        && execution.get("cancel_requested").is_none_or(|value| value == false)
-        && plan["version"] == 1
-        && plan["home_address"] == plan["destination"]["address"]
-        && valid_receipt_address(plan, "source", "dt_start", "dt_count")
-        && valid_receipt_address(plan, "destination", "storage_start", "storage_count")
-        && plan["source"]["drive_serial"].as_str().is_some_and(|serial| !serial.is_empty())
-        && plan["destination"]["drive_serial"].is_null()
-        && execution["plan"]["barcode"] == request["change"]["barcode"]
-        && execution["plan"]["source"]["kind"] == "drive"
-        && execution["plan"]["destination"]["kind"] == "storage"
+        && execution.get("error").is_some_and(|error| {
+            error.is_null() || error.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 2048)
+        })
+        && valid_rejected_home_plan(request, &execution["plan"])
         && proof.as_object().is_some_and(|fields| fields.len() == 4)
         && proof["command"] == json!(command)
+        // A rejected UNLOAD has no successful generation, pending MOVE or preflight
+        // nomination. Optional false/None fields are omitted in the current wire form.
+        && unload.as_object().is_some_and(|fields| fields.len() == 5)
         && unload["command"] == proof["command"]
         && unload["settled"] == false
-        && unload.get("unissued").is_none_or(|value| value == false)
-        && unload.get("recheck_required").is_none_or(|value| value == false)
-        && unload.get("generation").is_none()
         && unload.get("volume") == request["change"].get("volume")
+        && unload.get("volume").is_some()
         // The current server encodes drive writer epochs with the high bit set.
         && unload.get("writer_epoch").is_some_and(|epoch| {
             epoch.is_null() || (!unload["volume"].is_null()
@@ -197,16 +187,62 @@ fn valid_unload_rejection(request: &Value, value: &Value) -> bool {
         }
 }
 
-fn valid_receipt_address(plan: &Value, location: &str, start: &str, count: &str) -> bool {
-    let bounded = |value: &Value| value.as_u64().filter(|n| *n <= u16::MAX.into());
-    let (Some(address), Some(start), Some(count)) = (
-        bounded(&plan[location]["address"]),
-        bounded(&plan["map"][start]),
-        bounded(&plan["map"][count]),
+fn valid_rejected_home_plan(request: &Value, plan: &Value) -> bool {
+    let Ok(map) = <crate::changer::element::ElementAddressMap as serde::Deserialize>::deserialize(
+        &plan["map"],
     ) else {
         return false;
     };
-    start + count <= 65536 && (start..start + count).contains(&address)
+    let ranges = [
+        (map.transport_start, map.transport_count),
+        (map.storage_start, map.storage_count),
+        (map.ie_start, map.ie_count),
+        (map.dt_start, map.dt_count),
+    ]
+    .map(|(start, count)| (u32::from(start), u32::from(count)));
+    if map.transport_count == 0
+        || map.storage_count == 0
+        || ranges.iter().enumerate().any(|(i, &(start, count))| {
+            start + count > 65536
+                || count > 0
+                    && ranges[..i]
+                        .iter()
+                        .any(|&(s, c)| c > 0 && start < s + c && s < start + count)
+        })
+    {
+        return false;
+    }
+    let contains = |location: &Value, (start, count): (u32, u32)| {
+        location["address"]
+            .as_u64()
+            .is_some_and(|n| (u64::from(start)..u64::from(start + count)).contains(&n))
+    };
+    let source = &plan["source"];
+    let destination = &plan["destination"];
+    request["change"]["destination"] == "homeslot"
+        && plan.as_object().is_some_and(|fields| fields.len() == 7)
+        && plan["version"] == 1
+        && plan["barcode"] == request["change"]["barcode"]
+        && plan["captured_at"]
+            .as_str()
+            .is_some_and(|s| s.len() <= 64 && chrono::DateTime::parse_from_rfc3339(s).is_ok())
+        && source.as_object().is_some_and(|fields| fields.len() == 3)
+        && source["kind"] == "drive"
+        && contains(source, ranges[3])
+        && source["drive_serial"].as_str().is_some_and(|serial| {
+            !serial.is_empty()
+                && serial.len() <= 64
+                && serial
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        && destination
+            .as_object()
+            .is_some_and(|fields| fields.len() == 3)
+        && destination["kind"] == "storage"
+        && contains(destination, ranges[1])
+        && destination.get("drive_serial").is_some_and(Value::is_null)
+        && plan["home_address"] == destination["address"]
 }
 
 fn valid_receipt_claim(claim: &Value) -> bool {
