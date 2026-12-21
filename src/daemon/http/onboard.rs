@@ -2118,22 +2118,11 @@ impl AttachBackend for ProductionAttachBackend {
         };
 
         let (reply_tx, reply_rx) = mpsc::channel();
-        if self
-            .config
-            .node_tx
-            .send(NodeInput::AttachRuntimes {
-                library: authoritative.clone(),
-                fc_revision,
-                runtimes: spawned.runtimes,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            stop_and_join_actors(&mut spawned.actors);
-            drop(spawned.drive_handles);
-            drop(locks);
-            return Err("actor_attach_failed: 本机 Raft 循环已停止".to_owned());
-        }
+        // A closed Raft input drops the reply sender. Use the same local
+        // cleanup path as a shutdown during an outstanding attachment.
+        let _=self.config.node_tx.send(NodeInput::AttachRuntimes {
+            library: authoritative.clone(), fc_revision, runtimes: spawned.runtimes, reply:reply_tx,
+        });
 
         Ok(PendingAttachment {
             authoritative,
@@ -3122,18 +3111,23 @@ fn poll_pending_attachments(
     applied: &BTreeMap<String, AppliedLibraryBinding>,
 ) {
     let mut settled = Vec::new();
+    let mut stopped=Vec::new();
     for (serial, att) in pending.iter() {
         match att.reply_rx.try_recv() {
             Ok(Ok(())) => settled.push((serial.clone(), Ok(()))),
+            Ok(Err(TapeError::Ltfs(detail))) if detail==crate::daemon::multilib::ATTACH_SHUTDOWN=> stopped.push(serial.clone()),
             Ok(Err(err)) => {
                 settled.push((serial.clone(), Err(format!("actor_attach_failed: {err}"))))
             }
-            Err(TryRecvError::Disconnected) => settled.push((
-                serial.clone(),
-                Err("actor_attach_failed: 本机 Raft 循环已停止".to_owned()),
-            )),
+            Err(TryRecvError::Disconnected) => stopped.push(serial.clone()),
             Err(TryRecvError::Empty) => {}
         }
+    }
+    for serial in stopped {
+        // Drop joins the local actors before releasing their locks. Only a
+        // leader with sustained absence evidence can pause the shared intent.
+        pending.remove(&serial);
+        retry_queue.entries.remove(&serial);
     }
     for (serial, outcome) in settled {
         if let Some(mut att) = pending.remove(&serial) {

@@ -47,6 +47,8 @@ pub fn fdb_cluster_group(peer_ids: &[u64]) -> String {
     )
 }
 
+pub(super) const ATTACH_SHUTDOWN:&str="节点正在停机，拒绝动态注册带库";
+
 fn invalid(s: impl Into<String>) -> TapeError {
     TapeError::Ltfs(s.into())
 }
@@ -1792,7 +1794,7 @@ pub fn run_with_library_hook(
                 reply,
             }) => {
                 let result = if shutdown.is_some() {
-                    Err(invalid("节点正在停机，拒绝动态注册带库"))
+                    Err(invalid(ATTACH_SHUTDOWN))
                 } else if state
                     .onboard_fc_revisions
                     .get(&library.changer_serial)

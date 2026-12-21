@@ -6598,3 +6598,35 @@ async fn auto_select_requires_valid_rtpi() {
     assert_eq!(body["changer_target_port"],b);
     cluster.shutdown();
 }
+
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟设备"]
+async fn follower_shutdown_during_attachment_does_not_pause_cluster() {
+    boot_fdb();
+    let catalog=Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
+    let serial="FOLLOWER-EXIT";
+    let lib=SimLibrary::with_serials(serial,vec!["EXIT-DRIVE".into()],2,1);
+    lib.enable_changer_pr();
+    let topology=SimTopology::new();
+    attach_sim_library(&topology,&lib,10,&[None]);
+    let target=Arc::new(Mutex::new(None::<(u64,mpsc::Sender<NodeInput>)>));
+    let hook:NodeLockDevicesHook={let target=target.clone();Arc::new(move |node,_|{
+        let mut guard=target.lock().unwrap();
+        if guard.as_ref().is_some_and(|(id,_)| *id==node){
+            guard.take().unwrap().1.send(NodeInput::Shutdown).unwrap();
+            drop(guard);thread::sleep(Duration::from_millis(100));
+        } else {drop(guard);thread::sleep(Duration::from_millis(700));
+        }
+        Ok(Vec::new())
+    })};
+    let root = std::env::temp_dir().join(format!("onboard-e2e-{}", Uuid::new_v4()));
+    let cluster=ClusterHarness::start_with_node_locks(root,catalog,topology,hook,None).await;
+    let peer=cluster.nodes.iter().find(|n|n.addr==cluster.follower_addr()).unwrap();
+    *target.lock().unwrap()=Some((peer.id,peer.tx.clone()));
+    let addr=cluster.nodes.iter().find(|n|n.id!=peer.id).unwrap().addr;
+    let (status,body)=http_request(addr,"PUT",&format!("/admin/libraries/{serial}/onboarding"),&[],Some(&json!({}))).await;
+    assert_eq!(status,202,"{body}");
+    wait_onboard_phase_online(addr,serial,false).await;
+    assert!(target.lock().unwrap().is_none());
+    cluster.shutdown();
+}
