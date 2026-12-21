@@ -486,12 +486,30 @@ impl Worker {
     }
 
     async fn recover(&self, active: &mut Active, permit: &Permission) -> Result<()> {
-        super::device_handoff::require_onboarding_progress(&self.control, &self.control.serial)
-            .await?;
+        let control = &self.control;
+        super::device_handoff::require_onboarding_progress(control, &control.serial).await?;
+        // An online library may still have original tasks to reconcile while
+        // release stops fresh inventory publication.
+        let onboard = tokio::time::timeout(
+            ONBOARD_CHECK_WINDOW,
+            control
+                .catalog
+                .get_library_onboard_by_serial(&control.serial),
+        )
+        .await
+        .map_err(|_| unavailable("读取带库纳管状态超时"))?
+        .map_err(catalog)?;
+        if onboard
+            .as_ref()
+            .is_some_and(|record| record.namespace != control.route.route.namespace)
+        {
+            return Err(catalog(CatalogError::OwnerFenced));
+        }
+        active.onboarding_confirmed =
+            onboard.is_none_or(|record| record.phase == LibraryOnboardPhase::Online);
         reservation::verify_holder(&active.device, active.claim.reservation())?;
         if let Some(operation) = active.reload {
             let claim = active.claim;
-            let control = &self.control;
             let _activity = permit.begin_device_activity(claim.round)?;
             let checked = super::executor::operation_guard::Guard::new(&active.device, || {
                 futures_executor::block_on(control.catalog.require_device_acquire_issue(
@@ -686,19 +704,6 @@ impl Worker {
         }
         active.pending_inventory = None;
         active.onboard_inventory_ready = true;
-        if !active.onboarding_confirmed {
-            match control
-                .catalog
-                .get_library_onboard_by_serial(&control.serial)
-                .await
-            {
-                Ok(None) => active.onboarding_confirmed = true,
-                Ok(Some(rec)) if rec.phase == LibraryOnboardPhase::Online => {
-                    active.onboarding_confirmed = true;
-                }
-                _ => {}
-            }
-        }
         active.inventory_due = Instant::now()
             + if active.onboarding_confirmed {
                 INVENTORY_INTERVAL
@@ -1725,6 +1730,276 @@ mod onboard_tests {
         reservation::onboard_pr_fixture::{PrRead, ReadFault},
     };
     use uuid::Uuid;
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟机械手与驱动器"]
+    async fn successor_settles_original_recall_while_library_release_drains() {
+        use crate::logical_library::{CreateLogicalLibrary, LogicalLibraryResources};
+        use crate::managed_catalog::{
+            DriveReadOwner, LibraryHandoffPhase, LogicalLibraryCreation, PoolRecord,
+        };
+        use crate::scsi::onboarding_test_fixture::SimCartridge;
+
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+        let namespace = Uuid::new_v4();
+        let serial = format!("DRAIN-{namespace}");
+        let drive = format!("DRV-{serial}");
+        let route = catalog
+            .onboard_test_library_with_drives(&serial, namespace, &[&drive])
+            .await
+            .unwrap();
+        let mut worker = Worker {
+            control: DeviceCatalog {
+                catalog: catalog.clone(),
+                serial: serial.clone(),
+                route,
+                storage: Default::default(),
+            },
+            drives: vec![drive.clone()],
+            node: 1,
+            events: mpsc::channel().0,
+            writable: false,
+            local_placement: false,
+            shared_ie: None,
+            drive_statuses: Vec::new(),
+        };
+        let devices = SimLibrary::with_serials(&serial, worker.drives.clone(), 8, 1);
+        devices.enable_changer_pr();
+        let open = |node| {
+            let devices = devices.clone();
+            move || Ok(Box::new(devices.changer_as(node)) as Box<dyn ScsiTransport + Send>)
+        };
+        let permit = Arc::new(Permission::default());
+        let deadline = Instant::now() + Duration::from_secs(25);
+        assert!(permit.renew(1, Phase::Fencing, deadline));
+        let mut original = worker.fence(1, &permit, &open(1)).await.unwrap();
+        assert!(permit.renew(1, Phase::Execution, deadline));
+        worker.recover(&mut original, &permit).await.unwrap();
+        assert!(permit.renew(1, Phase::Serving, deadline));
+
+        let data_lun = devices.drive_as(0, 1);
+        let claim = original.claim;
+        let before = reservation::read_handoff_status(&data_lun).unwrap();
+        let plan = catalog
+            .begin_drive_read_fence(&serial, route, &drive, claim, &before)
+            .await
+            .unwrap();
+        assert!(matches!(
+            super::super::device_handoff::fence_after_intent(
+                &worker.control,
+                &drive,
+                &data_lun,
+                claim,
+                plan,
+                &before,
+            )
+            .unwrap(),
+            FenceOutcome::Fenced { .. }
+        ));
+        catalog
+            .begin_drive_read_recovery(&serial, route, &drive, claim)
+            .await
+            .unwrap();
+        catalog
+            .confirm_idle_read_drive(&serial, route, &drive, claim, (1, 0))
+            .await
+            .unwrap();
+
+        let map = MediumChanger::new(&original.device)
+            .load_address_map()
+            .unwrap()
+            .clone();
+        worker
+            .refresh_inventory(&mut original, &permit)
+            .await
+            .unwrap();
+        let logical = Uuid::new_v4();
+        assert!(matches!(
+            catalog
+                .create_logical_library(
+                    &serial,
+                    route,
+                    None,
+                    CreateLogicalLibrary {
+                        version: 1,
+                        id: logical,
+                        name: "drain".into(),
+                        resources: LogicalLibraryResources {
+                            drives: vec![drive.clone()],
+                            storage_slots: vec![map.storage_start],
+                            ie_slots: vec![],
+                        },
+                    }
+                )
+                .await
+                .unwrap(),
+            LogicalLibraryCreation::Created(_)
+        ));
+        devices
+            .insert_cartridge(SimCartridge::blank("T002L8", 1024 * 1024), 0)
+            .unwrap();
+        let pool = Uuid::new_v4();
+        let volume = Uuid::new_v4();
+        catalog
+            .create_drive_admin_pool(
+                &serial,
+                route,
+                Some(logical),
+                &PoolRecord {
+                    id: pool,
+                    library_serial: serial.clone(),
+                    name: "drain-recall".into(),
+                    file_limit: 1,
+                    created_at_millis: 1,
+                    policy: Default::default(),
+                    revision: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let recall = catalog
+            .request_recall_fixture(&serial, route, pool, volume)
+            .await;
+        let plan = RecallPlan {
+            drive: drive.clone(),
+            claim,
+            density: 1,
+            source: map.storage_start,
+            destination: map.dt_start,
+            eviction: None,
+            eviction_only: false,
+        };
+        let offered = RecallPhase::Offered { plan: plan.clone() };
+        assert!(
+            catalog
+                .advance_drive_recall(&serial, route, claim, &recall, &offered)
+                .await
+                .unwrap()
+        );
+        let recall = catalog
+            .pending_drive_recall(&serial, route)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            catalog
+                .advance_drive_recall(
+                    &serial,
+                    route,
+                    claim,
+                    &recall,
+                    &RecallPhase::Accepted { plan: plan.clone() }
+                )
+                .await
+                .unwrap()
+        );
+        worker.tick(&mut original, &permit).await.unwrap();
+        assert_eq!(devices.move_commands(), 1);
+        assert_eq!(devices.loaded_barcode(0).as_deref(), Some("T002L8"));
+        let moving = catalog
+            .pending_drive_recall(&serial, route)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            moving.phase,
+            RecallPhase::Moving {
+                plan: plan.clone(),
+                changer: claim
+            }
+        );
+
+        let release = Uuid::new_v4();
+        catalog
+            .begin_drive_ha_release(&serial, route, release)
+            .await
+            .unwrap();
+        assert!(matches!(
+            catalog.drive_release_work(&serial, route, &serial, Some(claim)).await,
+            Err(CatalogError::LibraryHandoffBusy(ids)) if ids.contains(&moving.id)
+        ));
+
+        permit.close(1);
+        worker.node = 2;
+        assert!(permit.renew(2, Phase::Fencing, deadline));
+        let mut successor = worker.fence(2, &permit, &open(2)).await.unwrap();
+        assert!(permit.renew(2, Phase::Execution, deadline));
+        worker.recover(&mut successor, &permit).await.unwrap();
+        assert!(permit.renew(2, Phase::Serving, deadline));
+        assert!(matches!(
+            catalog.drive_ha_admitting(&serial, route).await,
+            Err(CatalogError::OwnerFenced)
+        ));
+
+        assert!(
+            !catalog
+                .can_observe_changer_inventory(&serial, route, successor.claim)
+                .await
+                .unwrap()
+        );
+        worker.tick(&mut successor, &permit).await.unwrap();
+        assert_eq!(devices.move_commands(), 1);
+        let moved = catalog
+            .pending_drive_recall(&serial, route)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.id, moving.id);
+        assert_eq!(
+            moved.phase,
+            RecallPhase::Moved {
+                plan,
+                changer: claim
+            }
+        );
+        catalog
+            .publish_recalled_drive(
+                &serial,
+                route,
+                &DriveReadOwner {
+                    drive: drive.clone(),
+                    claim,
+                    volume,
+                },
+            )
+            .await
+            .unwrap();
+
+        use super::super::device_handoff::poll_release;
+        assert!(
+            poll_release(
+                &worker.control,
+                &serial,
+                Some((successor.claim, &successor.device)),
+                &open(2),
+            )
+            .await
+            .unwrap()
+        );
+        let open_drive = || Ok(Box::new(devices.drive_as(0, 1)) as Box<dyn ScsiTransport + Send>);
+        assert!(
+            poll_release(
+                &worker.control,
+                &drive,
+                Some((claim, &data_lun)),
+                &open_drive
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            catalog
+                .library_handoff(&serial, route, Some(release))
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            LibraryHandoffPhase::Released
+        );
+        assert_eq!(devices.move_commands(), 1);
+    }
 
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟机械手与驱动器"]

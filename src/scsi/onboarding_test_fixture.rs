@@ -186,6 +186,8 @@ struct LibState {
     change_scope: [u8; 16],
     change_revision: Option<u64>,
     changer_pr: Option<PrState>,
+    #[cfg(all(test, feature = "fdb"))]
+    move_commands: usize,
     quirks: SimQuirks,
     serial: String,
     cartridges: BTreeMap<String, SimCartridge>,
@@ -328,6 +330,8 @@ impl SimLibrary {
                 change_scope: *uuid::Uuid::new_v4().as_bytes(),
                 change_revision: Some(0),
                 changer_pr: None,
+                #[cfg(all(test, feature = "fdb"))]
+                move_commands: 0,
                 quirks: SimQuirks::default(),
                 serial: changer_serial.into(),
                 cartridges: BTreeMap::new(),
@@ -417,6 +421,11 @@ impl SimLibrary {
     /// 驱动器数量。
     pub fn drive_count(&self) -> usize {
         lock(&self.state).drives.len()
+    }
+
+    #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn move_commands(&self) -> usize {
+        lock(&self.state).move_commands
     }
 
     /// 某个驱动器里装着的磁带条码。
@@ -657,6 +666,10 @@ impl SimTransport {
             actual: 0,
         })?;
         self.log.lock().unwrap_or_else(|e| e.into_inner()).push(op);
+        #[cfg(all(test, feature = "fdb"))]
+        if matches!(self.target, Target::Changer) && op == opcode::MOVE_MEDIUM {
+            lock(&self.lib).move_commands += 1;
+        }
         if let Some(action) = self.take_fault(op) {
             if changes_content(cdb, data_in)
                 || matches!(
