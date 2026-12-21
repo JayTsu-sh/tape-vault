@@ -1849,6 +1849,7 @@ impl ManagedCatalog {
                             let raw=tr.get(&registry::library_key(serial),false).await?.ok_or(CatalogError::OwnerFenced)?;
                             let library=registry::decode_library(&raw)?;
                             for row in rows.iter().filter(|row| row.element_type==crate::changer::element::ElementType::DataTransfer) {
+                                if !row.confirmed_empty() { return Err(CatalogError::Invalid("首次库存无法确认驱动器空载")); }
                                 let drive=row.drive_serial().ok_or(CatalogError::Invalid("首次库存缺少驱动器身份"))?;
                                 if let Some((vendor,product))=row.drive_identifier.as_ref().and_then(|id|id.t10_model())
                                     && !library.device_models.get(drive).is_some_and(|(v,p)|v==vendor && p==product)

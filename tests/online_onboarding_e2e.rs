@@ -6948,3 +6948,12 @@ async fn first_inventory_model_changed() {
     })
     .await;
 }
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟设备"]
+async fn first_inventory_dte_changed() {
+    reject_changed_inventory(tape_rs::scsi::onboarding_test_fixture::SimQuirks {
+        dte_extra_flags: 4,
+        ..Default::default()
+    })
+    .await;
+}
