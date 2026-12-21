@@ -131,6 +131,9 @@ impl DeviceAbsenceObservation {
 }
 
 #[cfg(feature = "fdb")]
+pub(super) const MAX_ABSENCE_NOTICES:usize=4;
+
+#[cfg(feature="fdb")]
 struct DeviceAbsence {
     observation: Arc<DeviceAbsenceObservation>,
     next_notice: Instant,
@@ -1454,7 +1457,7 @@ pub fn run_with_library_hook(
     #[cfg(feature = "fdb")]
     let mut device_absences = BTreeMap::<String, DeviceAbsence>::new();
     #[cfg(feature = "fdb")]
-    let mut candidate_notice: Option<(String, Arc<DeviceAbsenceObservation>, Receiver<()>)> = None;
+    let mut notices=BTreeMap::<String,(String,Arc<DeviceAbsenceObservation>,Receiver<()>)>::new();
     let mut remote_schedulers = BTreeMap::<String, Coordinator>::new();
     let validity = cfg
         .coordination
@@ -1896,22 +1899,20 @@ pub fn run_with_library_hook(
                         *missing = DeviceAbsence::new(visible, now);
                     }
                 }
-                // Keep at most one periodic notice queued or in flight, even
-                // when the attacher is blocked on FDB. Revisit the oldest scope.
-                if candidate_notice.as_ref().is_some_and(|(_, _, done)| {
-                    !matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty))
-                }) && let Some((id, observation, _)) = candidate_notice.take()
-                    && let Some(missing) = device_absences.get_mut(&id)
-                    && Arc::ptr_eq(&missing.observation, &observation)
-                    && !missing.recheck
-                {
-                    missing.next_notice = now + validity * 2;
-                }
-                if candidate_notice.is_none()
-                    && let Some((id, missing)) = device_absences
-                        .iter_mut()
-                        .min_by_key(|(_, missing)| missing.next_notice)
-                    && now >= missing.next_notice
+                // Deduplicate per library. Never queue behind another
+                // library's slow FC readback; retry the oldest eligible scope.
+                notices.retain(|_,(id,observation,done)|{
+                    if matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)){return true;}
+                    if let Some(missing)=device_absences.get_mut(id)
+                        && Arc::ptr_eq(&missing.observation,observation) && !missing.recheck {
+                        missing.next_notice=now+validity*2;
+                    }
+                    false
+                });
+                if notices.len()<MAX_ABSENCE_NOTICES
+                    && let Some((id,missing))=device_absences.iter_mut()
+                        .filter(|(id,m)|now>=m.next_notice && !notices.contains_key(placement::drive_scope_parts(id).map_or(id.as_str(),|(lib,_)|lib)))
+                        .min_by_key(|(_,m)|m.next_notice)
                 {
                     missing.recheck = false;
                     let (serial, device) = placement::drive_scope_parts(id).unwrap_or((id, id));
@@ -1923,7 +1924,7 @@ pub fn run_with_library_hook(
                         minimum_absence: validity * 2,
                         completion,
                     });
-                    candidate_notice = Some((id.clone(), missing.observation.clone(), done));
+                    notices.insert(serial.to_owned(),(id.clone(), missing.observation.clone(), done));
                 }
             } else {
                 device_absences.clear();

@@ -1864,6 +1864,7 @@ struct ProductionAttachBackend {
     rt: tokio::runtime::Runtime,
     config: Arc<LibraryAttachConfig>,
     absence_slot: Arc<tokio::sync::Semaphore>,
+    switch_slots:Arc<tokio::sync::Semaphore>,
     local_lock_failures: std::sync::Mutex<BTreeSet<String>>,
 }
 
@@ -1873,7 +1874,8 @@ impl ProductionAttachBackend {
             rt,
             config: Arc::new(config),
             local_lock_failures: Default::default(),
-            absence_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            absence_slot: Arc::new(tokio::sync::Semaphore::new(crate::daemon::multilib::MAX_ABSENCE_NOTICES)),
+            switch_slots:Arc::new(tokio::sync::Semaphore::new(2)),
         }
     }
 }
@@ -1928,7 +1930,7 @@ impl AttachBackend for ProductionAttachBackend {
     }
 
     fn inspect_device_absence(&self, notice: DeviceAbsenceNotice) {
-        // The Raft publisher normally retains a single outstanding notice.
+        let switch_slots=self.switch_slots.clone();
         // Hold completion until this bounded task exits, including on failure.
         let Ok(slot) = self.absence_slot.clone().try_acquire_owned() else {
             return;
@@ -1954,6 +1956,7 @@ impl AttachBackend for ProductionAttachBackend {
                 &observation,
                 minimum_absence,
                 lock_failed,
+                &switch_slots,
             )
             .await
             {
@@ -2145,6 +2148,7 @@ async fn inspect_device_absence(
     observation: &DeviceAbsenceObservation,
     minimum_absence: Duration,
     lock_failed: bool,
+    switch_slots:&tokio::sync::Semaphore,
 ) -> std::result::Result<(), String> {
     if !observation.active.load(Ordering::Acquire) {
         return Ok(());
@@ -2168,6 +2172,8 @@ async fn inspect_device_absence(
         && record.changer_target_port.is_some()
         && let Some(discover) = &config.discovery
     {
+        // Reserve capacity for short absence checks even if FC peers stall.
+        let Ok(_scan)=switch_slots.try_acquire() else {return Ok(());};
         return try_switch_fc_binding(
             &config.catalog,
             discover,
@@ -4890,6 +4896,7 @@ mod tests {
             }
         }));
         let (events, incoming) = mpsc::channel();
+        let check_catalog=catalog.clone();
         let (node_tx, node_rx) = mpsc::channel();
         let data_dir = std::env::temp_dir().join(format!("attach-fc-stall-{}", Uuid::new_v4()));
         let config = LibraryAttachConfig {
@@ -4956,6 +4963,15 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         let confirmed_before_release = registry.contains_route(&second_serial);
+        let other=Arc::new(DeviceAbsenceObservation::new(false));
+        for _ in 0..2 {
+            let (completion,done)=mpsc::channel();
+            events.send(LibraryHookEvent::NoDeviceCandidate {
+                serial:second_serial.clone(),device:second_serial.clone(),observation:other.clone(),minimum_absence:Duration::ZERO,completion
+            }).unwrap();
+            assert!(matches!(done.recv_timeout(timeout),Err(RecvTimeoutError::Disconnected)));
+        }
+        let second_phase=rt.block_on(check_catalog.get_library_onboard_by_serial(&second_serial)).unwrap().unwrap().phase;
         let probe_was_pending = matches!(probe_done.try_recv(), Err(TryRecvError::Empty));
         release_probe.notify_one();
         assert!(matches!(
@@ -4975,6 +4991,7 @@ mod tests {
         if data_dir.exists() {
             std::fs::remove_dir_all(data_dir).unwrap();
         }
+        assert_eq!(second_phase,LibraryOnboardPhase::Blocked);
         assert!(probe_was_pending, "A 库的探测应该仍在等待");
         assert!(
             confirmed_before_release,
