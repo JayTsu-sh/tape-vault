@@ -411,8 +411,8 @@ fn changer_key(ns: Uuid, serial: &str) -> Vec<u8> {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Changer {
-    claim: DeviceClaim,
+pub(super) struct Changer {
+    pub(super) claim: DeviceClaim,
     previous: Option<DeviceClaim>,
     ready: bool,
 }
@@ -421,45 +421,56 @@ fn invalid() -> CatalogError {
     CatalogError::Corrupt("驱动器冷读检查点无效")
 }
 
-pub(super) async fn undispatched_changer_holder_at(
+/// Resolve a frozen changer to the physical holder, never to an unissued
+/// successor. The caller has excluded ordinary issues and pending rekeys.
+pub(super) async fn fc_switch_changer_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
-    candidate: DeviceClaim,
-) -> Result<DeviceClaim> {
-    changer_at(tr, ns, serial)
-        .await?
-        .filter(|record| !record.ready && record.claim == candidate)
-        .and_then(|record| record.previous)
-        .filter(|prior| prior.round < candidate.round && prior.node != candidate.node)
-        .ok_or(CatalogError::OnboardFenceUnconfirmed)
+    ordinary: Option<DeviceClaim>,
+    quiesced: Option<DeviceClaim>,
+) -> Result<Option<Changer>> {
+    let Some(saved) = changer_at(tr, ns, serial).await? else {
+        return if ordinary.is_none() && quiesced.is_none() {
+            Ok(None)
+        } else {
+            Err(CatalogError::OnboardFenceUnconfirmed)
+        };
+    };
+    if saved.ready && ordinary.is_none() {
+        return Ok(Some(saved));
+    }
+    let prior = saved
+        .previous
+        .filter(|prior| !saved.ready && prior.round < saved.claim.round)
+        .ok_or(CatalogError::OnboardFenceUnconfirmed)?;
+    let unissued = if prior.node == saved.claim.node {
+        ordinary.is_none() && quiesced == Some(prior)
+    } else {
+        ordinary == Some(saved.claim)
+    };
+    if !unissued {
+        return Err(CatalogError::OnboardFenceUnconfirmed);
+    }
+    Ok(Some(Changer {
+        claim: prior,
+        previous: None,
+        ready: false,
+    }))
 }
 
-pub(super) async fn fence_changer_for_fc_switch_at(
+pub(super) fn fence_changer_for_fc_switch_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
-    claim: DeviceClaim,
-    candidate: Option<DeviceClaim>,
+    saved: Changer,
 ) -> Result<()> {
-    let saved = changer_at(tr, ns, serial)
-        .await?
-        .filter(|record| match candidate {
-            Some(next) => !record.ready && record.claim == next && record.previous == Some(claim),
-            None => record.ready && record.claim == claim,
-        })
-        .ok_or(CatalogError::OwnerFenced)?;
     write(
         tr,
         &changer_key(ns, serial),
         &Changer {
-            claim,
             ready: false,
-            previous: if candidate.is_some() {
-                None
-            } else {
-                saved.previous
-            },
+            ..saved
         },
     )
 }

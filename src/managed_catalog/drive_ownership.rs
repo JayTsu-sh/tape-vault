@@ -507,8 +507,10 @@ fn settle_onboard_fc_switch_device_at<'a>(
         {
             return Err(CatalogError::OnboardFenceUnconfirmed);
         }
-        if decode_quiesced_device(quiesced_read.await?.as_deref())?
-            .is_some_and(|saved| !saved.targets.is_empty())
+        let stopped = decode_quiesced_device(quiesced_read.await?.as_deref())?;
+        if stopped
+            .as_ref()
+            .is_some_and(|saved| !saved.targets.is_empty() || !saved.target_issues.is_empty())
         {
             return Err(CatalogError::OnboardFenceUnconfirmed);
         }
@@ -573,16 +575,26 @@ fn settle_onboard_fc_switch_device_at<'a>(
             return Ok(());
         }
 
+        let changer = if device == serial {
+            recall::fc_switch_changer_at(
+                tr,
+                ns,
+                serial,
+                ordinary.map(|intent| intent.claim),
+                stopped.map(|saved| saved.prior),
+            )
+            .await?
+        } else {
+            None
+        };
         let claim = if let Some(owner) = owner {
             match decode_owner(owner.await?.as_deref())? {
                 None => None,
                 Some(record) if matches!(record.phase, Phase::Idle) => Some(record.claim),
                 Some(_) => return Err(CatalogError::OnboardFenceUnconfirmed),
             }
-        } else if let Some(intent) = &ordinary {
-            Some(recall::undispatched_changer_holder_at(tr, ns, serial, intent.claim).await?)
         } else {
-            recall::settled_release_claim(tr, ns, serial).await?
+            changer.map(|saved| saved.claim)
         };
         match claim {
             None if observed.status.keys.is_empty() && observed.status.holder.is_none() => Ok(()),
@@ -593,7 +605,7 @@ fn settle_onboard_fc_switch_device_at<'a>(
                 {
                     return Err(CatalogError::OnboardFenceUnconfirmed);
                 }
-                if device == serial {
+                if let Some(saved) = changer {
                     let receipt = onboard_changer_pr_receipt_key(ns, serial);
                     let raw = tr
                         .get(&receipt, false)
@@ -606,14 +618,7 @@ fn settle_onboard_fc_switch_device_at<'a>(
                     }
                     // The non-snapshot intent read conflicts with late dispatch.
                     // Keep the confirmed physical holder as the journal predecessor.
-                    recall::fence_changer_for_fc_switch_at(
-                        tr,
-                        ns,
-                        serial,
-                        claim,
-                        ordinary.map(|intent| intent.claim),
-                    )
-                    .await?;
+                    recall::fence_changer_for_fc_switch_at(tr, ns, serial, saved)?;
                     tr.clear(&ordinary_fence_key(ns, serial, device));
                     tr.clear(&receipt);
                     tr.set(

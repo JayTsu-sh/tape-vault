@@ -2960,11 +2960,18 @@ mod tests {
         let _network = unsafe { foundationdb::boot() };
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
         for takeover_issued in [None, Some(true), Some(false)] {
-            check_changer_rebind(&catalog, takeover_issued).await;
+            check_changer_rebind(&catalog, takeover_issued, false).await;
+        }
+        for issued in [true, false] {
+            check_changer_rebind(&catalog, Some(issued), true).await;
         }
     }
 
-    async fn check_changer_rebind(catalog: &ManagedCatalog, takeover_issued: Option<bool>) {
+    async fn check_changer_rebind(
+        catalog: &ManagedCatalog,
+        takeover_issued: Option<bool>,
+        same_node: bool,
+    ) {
         use crate::scsi::{onboarding_test_fixture::SimLibrary, reservation};
         let namespace = Uuid::new_v4();
         let serial = format!("FC-BACK-{namespace}");
@@ -3040,14 +3047,31 @@ mod tests {
             .confirm_recall_changer(&serial, route, original_claim)
             .await
             .unwrap();
-        let candidate = DeviceClaim { node: 2, round: 15 };
+        let candidate = DeviceClaim {
+            node: if same_node { 1 } else { 2 },
+            round: 15,
+        };
         let dispatch_id = Uuid::new_v4();
-        if let Some(issued) = takeover_issued {
-            let observed = reservation::read_handoff_status(&a).unwrap();
-            assert!(
-                matches!(catalog.begin_recall_changer_on_target(&serial, route, candidate, &observed, Some(original_nexus)).await.unwrap(), DeviceFencePlan::Existing(Some(holder)) if holder == original_claim)
-            );
-            if issued {
+        if same_node {
+            catalog
+                .record_quiesced_device(&serial, route, &serial, original_claim)
+                .await
+                .unwrap();
+        }
+        let dispatch = async || {
+            if same_node {
+                catalog
+                    .update_quiesced_rekey_target(
+                        &serial,
+                        route,
+                        &serial,
+                        original_claim,
+                        candidate,
+                        dispatch_id,
+                        true,
+                    )
+                    .await
+            } else {
                 catalog
                     .update_ordinary_device_fence(
                         &serial,
@@ -3058,7 +3082,15 @@ mod tests {
                         true,
                     )
                     .await
-                    .unwrap();
+            }
+        };
+        if let Some(issued) = takeover_issued {
+            let observed = reservation::read_handoff_status(&a).unwrap();
+            assert!(
+                matches!(catalog.begin_recall_changer_on_target(&serial, route, candidate, &observed, Some(original_nexus)).await.unwrap(), DeviceFencePlan::Existing(Some(holder)) if holder == original_claim)
+            );
+            if issued {
+                dispatch().await.unwrap();
             }
         }
         let proof = |transport: &dyn crate::scsi::transport::ScsiTransport| {
@@ -3078,19 +3110,9 @@ mod tests {
             .await
             .unwrap();
         if takeover_issued.is_some() {
-            assert!(
-                catalog
-                    .update_ordinary_device_fence(
-                        &serial,
-                        route,
-                        &serial,
-                        candidate,
-                        dispatch_id,
-                        true
-                    )
-                    .await
-                    .is_err()
-            );
+            assert!(dispatch().await.is_err());
+        }
+        if takeover_issued.is_some() {
             let mut missing = proof(&b);
             missing.insert(
                 serial.clone(),
@@ -3144,19 +3166,7 @@ mod tests {
             .await
             .unwrap();
         if takeover_issued.is_some() {
-            assert!(matches!(
-                catalog
-                    .update_ordinary_device_fence(
-                        &serial,
-                        route,
-                        &serial,
-                        candidate,
-                        dispatch_id,
-                        true
-                    )
-                    .await,
-                Err(CatalogError::OwnerFenced)
-            ));
+            assert!(matches!(dispatch().await, Err(CatalogError::OwnerFenced)));
             let successor = DeviceClaim { node: 2, round: 21 };
             let observed = reservation::read_handoff_status(&b).unwrap();
             assert!(
