@@ -2150,6 +2150,33 @@ mod onboard_tests {
             node: 3,
             round: 101,
         };
+        use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+        device.inject(Fault {
+            opcode: crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT,
+            action: FaultAction::CheckCondition {
+                sense_key: 6,
+                asc: 0x28,
+                ascq: 0,
+            },
+            after: 0,
+            remaining: 1,
+        });
+        assert!(
+            fence_acquire(&worker.control, &serial, &device, next)
+                .await
+                .is_err()
+        );
+        catalog
+            .begin_library_acquire(&serial, route, acquire, release)
+            .await
+            .unwrap();
+        assert!(matches!(
+            catalog
+                .device_acquire_work(&serial, route, &serial)
+                .await
+                .unwrap(),
+            Some((crate::managed_catalog::DeviceAcquireWork::Waiting(_), _))
+        ));
         let attempted = std::cell::Cell::new(false);
         let mark = || attempted.set(true);
         assert!(

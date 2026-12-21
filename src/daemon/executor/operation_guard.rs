@@ -204,11 +204,14 @@ impl<F: Fn() -> Result<()>> ScsiTransport for Guard<'_, F> {
                 return self.inner.execute_write(cdb, data, timeout);
             };
             let dispatch = self.inner.execute_write_with_dispatch(cdb, data, timeout);
-            if matches!(
-                dispatch,
-                crate::scsi::transport::ScsiWriteDispatch::Dispatched(_)
-            ) {
-                writes.store(true, std::sync::atomic::Ordering::Relaxed);
+            // A complete current UA rejects this REGISTER before execution.
+            // Never reset the latch for earlier writes or uncertain sense.
+            if let crate::scsi::transport::ScsiWriteDispatch::Dispatched(result) = &dispatch {
+                let rejected_register = matches!(cdb, [0x5f,action,..] if action & 0x1f == crate::scsi::reservation::SA_OUT_REGISTER)
+                    && result.as_ref().is_err_and(crate::scsi::reservation::current_unit_attention);
+                if !rejected_register {
+                    writes.store(true,std::sync::atomic::Ordering::Relaxed);
+                }
             }
             dispatch.into_result()
         })
