@@ -2527,7 +2527,7 @@ async fn scan_fc_switch(
         .ok_or("持锁节点均缺少机械手路径")?;
     let mut proof = BTreeMap::new();
     for drive in &record.drive_serials {
-        let mut copies = nodes
+        let copies = nodes
             .iter_mut()
             .filter(|n| {
                 candidate.nodes.iter().any(|view| {
@@ -2535,15 +2535,12 @@ async fn scan_fc_switch(
                 })
             })
             .filter_map(|n| n.drives.remove(drive));
-        let first = copies
-            .next()
+        let evidence = FcEvidence::combine(copies)
+            .map_err(|reason| format!("驱动器 {drive} {reason}"))?
             .ok_or_else(|| format!("驱动器 {drive} 缺少唯一绑定的 PR 证据"))?;
-        if copies.any(|other| !other.same_registrations(&first)) {
-            return Err(format!("驱动器 {drive} 跨节点 PR 证据不一致"));
-        }
-        proof.insert(drive.clone(), first);
+        proof.insert(drive.clone(), evidence);
     }
-    let original_pr = consistent_original_pr(&nodes, original)?.cloned();
+    let original_pr = consistent_original_pr(&nodes, original)?;
     // Validate complete paths only. Never combine DVCID fragments from
     // different changers, or combine proofs across attempts.
     for port in std::iter::once(original).chain(
@@ -2558,13 +2555,10 @@ async fn scan_fc_switch(
         {
             continue;
         }
-        let mut paths = nodes.iter_mut().filter_map(|n| n.changers.remove(port));
-        let Some(changer) = paths.next() else {
+        let paths = nodes.iter_mut().filter_map(|n| n.changers.remove(port));
+        let Some(changer) = FcEvidence::combine(paths)? else {
             continue;
         };
-        if paths.any(|other| !other.same_registrations(&changer)) {
-            return Err("机械手跨节点 PR 证据不一致".into());
-        }
         if port == original {
             return catalog
                 .cancel_onboard_fc_switch(&record, request.token)
@@ -2582,20 +2576,15 @@ async fn scan_fc_switch(
     Err("替代控制端口缺少完整的身份、DVCID、装载或 PR 证据".into())
 }
 
-fn consistent_original_pr<'a>(
-    nodes: &'a [FcNodeEvidence],
+fn consistent_original_pr(
+    nodes: &[FcNodeEvidence],
     original: &str,
-) -> Result<Option<&'a FcEvidence>, String> {
-    let mut reads = nodes
+) -> Result<Option<FcEvidence>, String> {
+    let reads = nodes
         .iter()
-        .filter_map(|n| n.original_pr.as_ref().or_else(|| n.changers.get(original)));
-    let first = reads.next();
-    if let Some(pr) = first
-        && reads.any(|other| !pr.same_registrations(&other))
-    {
-        return Err("原机械手端口跨节点 PR 证据不一致".into());
-    }
-    Ok(first)
+        .filter_map(|n| n.original_pr.as_ref().or_else(|| n.changers.get(original)))
+        .cloned();
+    FcEvidence::combine(reads).map_err(|reason| format!("原机械手端口 {reason}"))
 }
 
 enum FcSwitchProofError {
@@ -3542,6 +3531,48 @@ mod tests {
             unresolved_devices: BTreeMap::new(),
             warnings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn fc_switch_preserves_remote_target_mapping_in_either_order() {
+        use crate::scsi::{onboarding_test_fixture::SimLibrary, reservation};
+        let lib = SimLibrary::with_serials("FC-MAP", vec!["FC-DRIVE".into()], 2, 1);
+        lib.enable_changer_pr();
+        lib.set_changer_pr_nexus(2, 0x5000000000000002, 2);
+        let a = lib.changer_as(1);
+        let b = lib.changer_as(2);
+        let key = crate::managed_catalog::DeviceClaim { node: 1, round: 9 }.reservation();
+        reservation::fence(&a, key).unwrap();
+        let nexus = reservation::FcPrNexus::read(&a);
+        let full = reservation::read_fc_registration_evidence(&b).unwrap();
+        assert!(full.observes_registration(key.0, nexus));
+        let modified = |map: serde_json::Value| {
+            let mut value = serde_json::to_value(&full).unwrap();
+            value["target_ports"] = map;
+            serde_json::from_value::<FcEvidence>(value).unwrap()
+        };
+        let port = "0x5000a00000000002";
+        let node = |id, proof| FcNodeEvidence {
+            token: Uuid::nil(),
+            namespace: Uuid::nil(),
+            node: id,
+            report: Default::default(),
+            drives: BTreeMap::new(),
+            changers: BTreeMap::from([(port.into(), proof)]),
+            original_pr: None,
+        };
+        let mut peers = [node(1, modified(json!({}))), node(2, full.clone())];
+        for _ in 0..2 {
+            assert!(
+                consistent_original_pr(&peers, port)
+                    .unwrap()
+                    .unwrap()
+                    .observes_registration(key.0, nexus)
+            );
+            peers.reverse();
+        }
+        peers[0] = node(1, modified(json!({(nexus.unwrap().target.to_string()):3})));
+        assert!(consistent_original_pr(&peers, port).is_err());
     }
 
     #[test]

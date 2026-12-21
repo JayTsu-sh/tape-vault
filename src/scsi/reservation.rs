@@ -721,6 +721,39 @@ impl PrRegistrationEvidence {
         self.status == other.status && self.registrations == other.registrations
     }
 
+    /// Each (WWPN, relative port) pair must be attested by one complete
+    /// read with this exact registration table. Never infer a missing pair
+    /// from separate fragments, or promote a remote mapping to local scope.
+    pub(crate) fn combine(
+        mut reads: impl Iterator<Item = Self>,
+    ) -> std::result::Result<Option<Self>, &'static str> {
+        let Some(mut first) = reads.next() else {
+            return Ok(None);
+        };
+        let mut ports = std::collections::BTreeMap::new();
+        let mut reverse = std::collections::BTreeMap::new();
+        for read in std::iter::once(first.clone()).chain(reads) {
+            if !first.same_registrations(&read) {
+                return Err("跨节点 PR 注册证据不一致");
+            }
+            for (port, relative) in read
+                .target_ports
+                .into_iter()
+                .chain(read.scope.map(|path| (path.target, path.relative_target)))
+            {
+                if ports
+                    .insert(port, relative)
+                    .is_some_and(|id| id != relative)
+                    || reverse.insert(relative, port).is_some_and(|id| id != port)
+                {
+                    return Err("跨节点 FC 端口映射不一致");
+                }
+            }
+        }
+        first.target_ports = ports;
+        Ok(Some(first))
+    }
+
     #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self {
         Self {
@@ -806,6 +839,16 @@ pub(crate) fn read_fc_registration_evidence(
             .any(|(_, relative)| *relative != path.relative_target)
     }) {
         let ports = super::inquiry::read_fc_target_port_map(dev).unwrap_or_default();
+        if scope.is_some_and(|path| {
+            ports
+                .get(&path.target)
+                .is_some_and(|id| *id != path.relative_target)
+                || ports
+                    .iter()
+                    .any(|(&port, &id)| id == path.relative_target && port != path.target)
+        }) {
+            return Err(inconsistent());
+        }
         if scope.is_some_and(|path| ports.get(&path.target) == Some(&path.relative_target)) {
             ports
         } else {
