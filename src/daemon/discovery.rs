@@ -2807,7 +2807,11 @@ fn discover_with_scope(
             None
         };
         let (pr_obs, pr_unavailable) = inventory_error.as_ref().map_or_else(
-            || probe_pr(dev.as_ref(), fc_port.is_some()),
+            // First admission must establish FULL STATUS support even for an empty
+            // table. The attached FC switch scan instead compares this KEYS /
+            // RESERVATION snapshot in read_switch_pr before its mandatory FULL
+            // STATUS read under the validated switch token and the same permit.
+            || probe_pr(dev.as_ref(), attached.is_none() && fc_port.is_some()),
             |error| (PrObservation::probe_error(error.clone()), false),
         );
         #[cfg(feature = "fdb")]
