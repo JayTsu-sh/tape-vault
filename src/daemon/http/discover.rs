@@ -960,6 +960,7 @@ pub fn aggregate_cluster_discovery(
                 .any(|p| p.dvcid_drive_serials.is_some() || p.dvcid_error.is_some());
             if has_per_path_dvcid {
                 for p in &ch.paths {
+                    drive_set.extend(p.observed_dvcid.iter().cloned());
                     if let Some(serials) = &p.dvcid_drive_serials {
                         let mut seen = BTreeSet::new();
                         let mut dups = BTreeSet::new();
@@ -1499,7 +1500,7 @@ pub fn aggregate_cluster_discovery(
         });
     }
 
-    // Each candidate already contains the union of its complete DVCID
+    // Each candidate already contains the union of its positive DVCID
     // observations, deduplicated across paths and nodes of the same robot.
     let mut claims = BTreeMap::new();
     for candidate in &candidates {
@@ -1573,6 +1574,7 @@ mod tests {
                 fc_nexus: Some((1, 1)),
                 unconfirmed_dte: false,
                 dvcid_models: Default::default(),
+                observed_dvcid: Default::default(),
                 observed_drive_count: None,
                 dvcid_unavailable: false,
                 pr_unavailable: false,
@@ -1625,6 +1627,7 @@ mod tests {
                 fc_nexus: Some((1, 1)),
                 unconfirmed_dte: false,
                 dvcid_models: Default::default(),
+                observed_dvcid: Default::default(),
                 observed_drive_count: None,
                 dvcid_unavailable: false,
                 pr_unavailable: false,

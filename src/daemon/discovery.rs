@@ -129,6 +129,9 @@ pub struct DiscoveredDevicePath {
     pub dvcid_models: BTreeMap<String, (String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_drive_count: Option<u16>,
+    /// Positive drive claims survive incomplete DTE and inventory validation.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub observed_dvcid: BTreeSet<String>,
     /// 读取无结果的传输故障或设备忙；无效或矛盾的响应保持为 false。
     #[serde(default)]
     pub dvcid_unavailable: bool,
@@ -2270,6 +2273,7 @@ pub(super) fn probe_changer_dvcid(
     #[cfg(feature = "fdb")] changer_serial: &str,
     #[cfg(feature = "fdb")] descriptor: &InquiryStandard,
     observed_drive_count: &mut Option<u16>,
+    claims: &mut BTreeSet<String>,
     unconfirmed_dte: &mut bool,
     loaded_evidence: &mut Option<Vec<String>>,
     models: &mut BTreeMap<String, (String, String)>,
@@ -2293,6 +2297,7 @@ pub(super) fn probe_changer_dvcid(
             }
             match elem.drive_serial() {
                 Some(serial) if crate::library::validate_physical_serial(serial).is_ok() => {
+                    claims.insert(serial.to_owned());
                     if elem.full {
                         loaded.insert(serial.to_owned());
                     }
@@ -2684,6 +2689,7 @@ fn discover_with_scope(
                             fc_nexus: None,
                             unconfirmed_dte: false,
                             dvcid_models: Default::default(),
+                            observed_dvcid: Default::default(),
                             observed_drive_count: None,
                             dvcid_unavailable: offline,
                             pr_unavailable: offline,
@@ -2771,6 +2777,7 @@ fn discover_with_scope(
             fc_nexus,
             unconfirmed_dte: false,
             dvcid_models: Default::default(),
+            observed_dvcid: Default::default(),
             observed_drive_count: None,
             dvcid_unavailable: false,
             pr_unavailable,
@@ -2793,6 +2800,7 @@ fn discover_with_scope(
                     #[cfg(feature = "fdb")]
                     &inq,
                     &mut path_entry.observed_drive_count,
+                    &mut path_entry.observed_dvcid,
                     &mut path_entry.unconfirmed_dte,
                     &mut path_entry.loaded_drive_serials,
                     &mut path_entry.dvcid_models,

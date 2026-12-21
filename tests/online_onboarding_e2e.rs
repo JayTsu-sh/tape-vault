@@ -6835,3 +6835,64 @@ async fn fc_acquire_retains_path_for_next_takeover() {
     }
     cluster.shutdown();
 }
+
+async fn reject_unsafe_admission(configure: impl FnOnce(&SimTopology, &SimLibrary)) {
+    boot_fdb();
+    let catalog =
+        Arc::new(ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap());
+    let lib = SimLibrary::with_serials("IDENTITY-A", vec!["D1".into()], 2, 1);
+    lib.enable_changer_pr();
+    let topology = SimTopology::new();
+    topology.attach_changer(1, "/dev/sg1", &lib, 1, Some("0x5000a00000000001"));
+    topology.attach_drive(1, "/dev/sg2", &lib, 0, 1, Some("0x5000a00000000003"));
+    configure(&topology, &lib);
+    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
+    let addr = cluster.follower_addr();
+    let (_, report) = http_request(addr, "GET", "/admin/libraries/discover", &[], None).await;
+    for input in [
+        json!({"changer_target_port":"0x5000a00000000001"}),
+        json!({}),
+    ] {
+        let (status, body) = http_request(
+            addr,
+            "PUT",
+            "/admin/libraries/IDENTITY-A/onboarding",
+            &[],
+            Some(&input),
+        )
+        .await;
+        assert!(matches!(status, 409 | 412), "{status} {body} {report}");
+        assert!(
+            catalog
+                .get_managed_library("IDENTITY-A")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let candidate = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["changer_serial"] == "IDENTITY-A")
+        .unwrap();
+    assert_eq!(candidate["eligible"], false, "{report}");
+    for status in [
+        reservation::read_status(&lib.changer_as(1)).unwrap(),
+        reservation::read_status(&lib.drive_as(0, 1)).unwrap(),
+    ] {
+        assert_eq!(status.generation, 0);
+        assert!(status.keys.is_empty());
+    }
+    cluster.shutdown();
+}
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟设备"]
+async fn partial_dvcid_retains_foreign_claim() {
+    reject_unsafe_admission(|topology, _| {
+        let peer = SimLibrary::with_serials("B", vec!["D1".into(), String::new()], 2, 1);
+        peer.enable_changer_pr();
+        topology.attach_changer(2, "/dev/sg3", &peer, 2, None);
+    })
+    .await;
+}
