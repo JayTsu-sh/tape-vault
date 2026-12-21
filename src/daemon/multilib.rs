@@ -175,6 +175,7 @@ struct OnboardRegistrationPoll {
     term: Option<u64>,
     after: Option<String>,
     limit: usize,
+    successful_pages: u8,
     next: Instant,
     pending: Option<(u64, Receiver<PendingRegistrationsReply>)>,
     proposed_through: u64,
@@ -187,6 +188,7 @@ impl OnboardRegistrationPoll {
             term: None,
             after: None,
             limit: REGISTRATION_PAGE_SIZE,
+            successful_pages: 0,
             next: Instant::now(),
             pending: None,
             proposed_through: 0,
@@ -204,6 +206,7 @@ impl OnboardRegistrationPoll {
             self.term = term;
             self.after = None;
             self.limit = REGISTRATION_PAGE_SIZE;
+            self.successful_pages = 0;
             self.next = now;
             self.proposed_through = 0;
         }
@@ -218,6 +221,14 @@ impl OnboardRegistrationPoll {
                 match received {
                     Ok(Ok((after, libraries))) => {
                         self.after = after;
+                        // Require consecutive successes before probing a larger page.
+                        if self.limit < REGISTRATION_PAGE_SIZE {
+                            self.successful_pages += 1;
+                            if self.successful_pages == 2 {
+                                self.limit = (self.limit * 2).min(REGISTRATION_PAGE_SIZE);
+                                self.successful_pages = 0;
+                            }
+                        }
                         if self.after.is_none() {
                             self.next = now + Duration::from_secs(5);
                         }
@@ -232,6 +243,7 @@ impl OnboardRegistrationPoll {
                     }
                     Err(_) => {}
                 }
+                self.successful_pages = 0;
             }
         }
         if let Some(term) = term
@@ -258,36 +270,76 @@ impl OnboardRegistrationPoll {
 #[cfg(all(test, feature = "fdb"))]
 #[test]
 fn registration_poll_shrinks_timed_out_page_without_skipping_cursor() {
+    const LIBRARY_COUNT: usize = 128;
     let (events, reads) = mpsc::channel();
     let mut poll = OnboardRegistrationPoll::new();
-    poll.poll(Some(1), 0, &events);
-    let LibraryHookEvent::ReadPendingRegistrations {
-        after,
-        limit,
-        reply,
-    } = reads.try_recv().unwrap()
-    else {
-        panic!("应请求首批待登记记录");
-    };
-    assert_eq!((after, limit), (None, 16));
-    reply.send(Ok((Some("cursor".into()), Vec::new()))).unwrap();
-    poll.poll(Some(1), 0, &events);
-
-    for limit_before in [16, 8, 4, 2, 1, 1] {
+    let read_page = |poll: &mut OnboardRegistrationPoll| {
         poll.next = Instant::now();
-        poll.poll(Some(1), 0, &events);
+        assert!(poll.poll(Some(1), 0, &events).is_empty());
         let LibraryHookEvent::ReadPendingRegistrations {
             after,
             limit,
             reply,
         } = reads.try_recv().unwrap()
         else {
-            panic!("应重试当前游标");
+            panic!("应读取待登记带库");
         };
-        assert_eq!(after.as_deref(), Some("cursor"));
+        (after, limit, reply)
+    };
+    let (after, limit, reply) = read_page(&mut poll);
+    assert_eq!((after, limit), (None, REGISTRATION_PAGE_SIZE));
+    let after_first = format!("{limit:03}");
+    reply
+        .send(Ok((Some(after_first.clone()), Vec::new())))
+        .unwrap();
+    assert!(poll.poll(Some(1), 0, &events).is_empty());
+
+    for limit_before in [16, 8, 4, 2, 1, 1] {
+        let (after, limit, reply) = read_page(&mut poll);
+        assert_eq!(after.as_deref(), Some(after_first.as_str()));
         assert_eq!(limit, limit_before);
         reply.send(Err(PendingRegistrationsError::Timeout)).unwrap();
-        poll.poll(Some(1), 0, &events);
+        assert!(poll.poll(Some(1), 0, &events).is_empty());
+    }
+
+    // Resume the first scan at the exact cursor despite the transient timeouts.
+    let mut scanned = REGISTRATION_PAGE_SIZE;
+    let mut requests = 0;
+    while scanned < LIBRARY_COUNT {
+        let (after, limit, reply) = read_page(&mut poll);
+        assert_eq!(after, Some(format!("{scanned:03}")));
+        scanned = (scanned + limit).min(LIBRARY_COUNT);
+        let next = (scanned < LIBRARY_COUNT).then(|| format!("{scanned:03}"));
+        reply.send(Ok((next, Vec::new()))).unwrap();
+        assert!(poll.poll(Some(1), 0, &events).is_empty());
+        requests += 1;
+    }
+    assert!(requests <= 14, "FDB 恢复后，完成本轮扫描用了 {requests} 页");
+    assert_eq!(poll.limit, REGISTRATION_PAGE_SIZE);
+    assert!(poll.poll(Some(1), 0, &events).is_empty());
+    assert!(matches!(reads.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    // The last library acquired a pending FC revision after the first scan.
+    let last = (
+        LibraryConfig {
+            changer_serial: format!("LIB-{LIBRARY_COUNT:03}"),
+            changer_target_port: Some("0x5000a00000000002".into()),
+            drive_serials: vec!["DRV-LAST".into()],
+        },
+        2,
+    );
+    for start in (0..LIBRARY_COUNT).step_by(REGISTRATION_PAGE_SIZE) {
+        let (after, limit, reply) = read_page(&mut poll);
+        assert_eq!(after, (start > 0).then(|| format!("{start:03}")));
+        assert_eq!(limit, REGISTRATION_PAGE_SIZE);
+        let end = start + limit;
+        let (next, candidates) = if end == LIBRARY_COUNT {
+            (None, vec![last.clone()])
+        } else {
+            (Some(format!("{end:03}")), Vec::new())
+        };
+        reply.send(Ok((next, candidates.clone()))).unwrap();
+        assert_eq!(poll.poll(Some(1), 0, &events), candidates);
     }
 }
 
