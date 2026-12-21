@@ -624,6 +624,30 @@ fn settle_onboard_fc_switch_device_at<'a>(
                 return Err(CatalogError::OnboardFenceUnconfirmed);
             }
             initial_fence_predecessor(&attempts, &observed.status)?;
+            // REGISTER can replace a key on the same I_T nexus before
+            // ready. Only a later confirmed key on that exact nexus, proven
+            // above by FULL STATUS, can retire the missing predecessor.
+            if device == serial {
+                for index in 0..attempts.len() {
+                    let (older, later) = attempts.split_at_mut(index + 1);
+                    let old = &mut older[index];
+                    if old.registered
+                        && !old.unresolved()
+                        && old.nexus.is_some()
+                        && !observed.status.keys.contains(&old.claim.reservation().0)
+                        && later.iter().any(|new| {
+                            new.registered
+                                && !new.unresolved()
+                                && new.claim.node == old.claim.node
+                                && new.nexus == old.nexus
+                                && observed.status.keys.contains(&new.claim.reservation().0)
+                        })
+                    {
+                        old.registered = false;
+                        old.retired = true;
+                    }
+                }
+            }
             tr.set(&key, &encode_initial_attempts(attempts));
             return Ok(());
         }

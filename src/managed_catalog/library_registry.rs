@@ -3059,6 +3059,15 @@ mod tests {
         check_changer_rebind(&catalog, Some(true), true, true).await;
     }
 
+    #[tokio::test]
+    #[ignore = "隔离 FDB 与模拟 FC"]
+    async fn fc_rebind_after_initial_local_rekey() {
+        let _network = unsafe { foundationdb::boot() };
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        check_changer_rebind(&catalog, None, true, false).await;
+    }
+
     async fn check_changer_rebind(
         catalog: &ManagedCatalog,
         takeover_issued: Option<bool>,
@@ -3136,6 +3145,93 @@ mod tests {
             )
             .await
             .unwrap();
+        if same_node && takeover_issued.is_none() {
+            let next = DeviceClaim { node: 1, round: 11 };
+            let observed = reservation::read_handoff_status(&a).unwrap();
+            let plan = catalog
+                .begin_recall_changer_on_target(
+                    &serial,
+                    route,
+                    next,
+                    &observed,
+                    Some(original_nexus),
+                )
+                .await
+                .unwrap();
+            let DeviceFencePlan::Initial {
+                local: Some((key, _)),
+                ..
+            } = plan
+            else {
+                panic!()
+            };
+            let id = Uuid::new_v4();
+            catalog
+                .update_initial_registration(
+                    &serial,
+                    route,
+                    &serial,
+                    next,
+                    id,
+                    InitialRegistrationUpdate::IssueFrom(original_nexus),
+                )
+                .await
+                .unwrap();
+            reservation::fence_initial_registrations(
+                &a,
+                &observed.keys,
+                Some(key),
+                next.reservation(),
+            )
+            .unwrap();
+            catalog
+                .update_initial_registration(
+                    &serial,
+                    route,
+                    &serial,
+                    next,
+                    id,
+                    InitialRegistrationUpdate::Confirm,
+                )
+                .await
+                .unwrap();
+            let token = catalog
+                .start_onboard_fc_switch(&record, None)
+                .await
+                .unwrap();
+            let proof = reservation::read_fc_registration_evidence(&b).unwrap();
+            assert_eq!(proof.status.keys, [next.reservation().0]);
+            let devices = BTreeMap::from([
+                (serial.clone(), proof.clone()),
+                (drive, reservation::PrRegistrationEvidence::empty_for_test()),
+            ]);
+            catalog
+                .commit_onboard_fc_switch(&record, token, alternate, &devices, None)
+                .await
+                .unwrap();
+            let authority = catalog
+                .get_active_managed_library(&serial)
+                .await
+                .unwrap()
+                .unwrap()
+                .0;
+            catalog
+                .confirm_onboard_raft_registration_at(&authority.to_library_config(), 1, 20)
+                .await
+                .unwrap();
+            let plan = catalog
+                .begin_recall_changer_on_target(
+                    &serial,
+                    route,
+                    DeviceClaim { node: 2, round: 21 },
+                    &proof.status,
+                    reservation::FcPrNexus::read(&b),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(plan,DeviceFencePlan::Initial{prior:Some(holder),..} if holder==next));
+            return;
+        }
         catalog
             .confirm_recall_changer(&serial, route, original_claim)
             .await
