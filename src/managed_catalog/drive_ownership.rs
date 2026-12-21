@@ -291,13 +291,48 @@ pub(super) fn onboard_changer_pr_receipt_key(ns: Uuid, serial: &str) -> Vec<u8> 
     key
 }
 
+async fn can_retire_rekey(
+    tr: &Transaction,
+    stopped_key: &[u8],
+    prior: Option<DeviceClaim>,
+    claim: DeviceClaim,
+) -> Result<bool> {
+    // Called only after the new exclusive holder has been confirmed. A
+    // delayed conditional REGISTER needs the exact old nexus key. Once
+    // preempted, that key cannot authorize any of its pending targets.
+    let retire = if let Some(prior) = prior {
+        prior.node == claim.node
+            || load_quiesced_device(tr, stopped_key)
+                .await?
+                .is_some_and(|saved| {
+                    saved.prior == prior
+                        && prior.round < claim.round
+                        && saved.targets.iter().all(|target| {
+                            target.node == prior.node
+                                && target.round > prior.round
+                                && target.round < claim.round
+                        })
+                        && saved
+                            .target_issues
+                            .iter()
+                            .all(|(target, _)| saved.targets.contains(target))
+                })
+    } else {
+        false
+    };
+    Ok(retire)
+}
+
 async fn finish_device_fence(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     device: &str,
     claim: DeviceClaim,
+    prior: Option<DeviceClaim>,
 ) -> Result<()> {
+    let stopped_key = quiesced_device_key(ns, serial, device);
+    let retire = can_retire_rekey(tr, &stopped_key, prior, claim).await?;
     let key = initial_fence_key(ns, serial, device);
     if let Some(raw) = tr.get(&key, false).await? {
         let attempts = decode_initial_attempts(&raw)?;
@@ -319,6 +354,9 @@ async fn finish_device_fence(
             }
         }
         tr.clear(&key);
+    }
+    if retire {
+        tr.clear(&stopped_key);
     }
     tr.clear(&ordinary_fence_key(ns, serial, device));
     Ok(())
@@ -811,8 +849,14 @@ async fn resume_interrupted_fence(
         }
         if saved.issue.is_some() {
             // A prior-holder-only read cannot exclude a still pending REGISTER.
-            return confirmed_interrupted_holder(successor, interrupted, observed)
-                .map(|holder| DeviceFencePlan::Existing(Some(holder)));
+            let holder = confirmed_interrupted_holder(successor, interrupted, observed)?;
+            // The confirmed holder may have crashed before recording recovery.
+            // Settle its predecessor before the next claim overwrites prior.
+            let stopped = quiesced_device_key(ns, serial, device);
+            if can_retire_rekey(tr, &stopped, prior, holder).await? {
+                tr.clear(&stopped);
+            }
+            return Ok(DeviceFencePlan::Existing(Some(holder)));
         }
         if let Some(prior) = prior {
             // The new transaction invalidates the interrupted claim before
@@ -1889,10 +1933,7 @@ impl ManagedCatalog {
                         let Phase::Fencing { prior, .. } = record.phase else {
                             return Err(CatalogError::OwnerFenced);
                         };
-                        finish_device_fence(&tr, ns, serial, drive, claim).await?;
-                        if prior.is_some_and(|prior| prior.node == claim.node) {
-                            tr.clear(&quiesced_device_key(ns, serial, drive));
-                        }
+                        finish_device_fence(&tr, ns, serial, drive, claim, prior).await?;
                         Ok(ReadFence {
                             mount: record.recall_mount,
                             prior_volume: record.loaded_volume(),

@@ -1326,10 +1326,8 @@ impl ManagedCatalog {
                             .await?
                             .filter(|c| c.claim == claim)
                             .ok_or(CatalogError::OwnerFenced)?;
-                        super::finish_device_fence(&tr, ns, serial, serial, claim).await?;
-                        if saved.previous.is_some_and(|prior| prior.node == claim.node) {
-                            tr.clear(&super::quiesced_device_key(ns, serial, serial));
-                        }
+                        super::finish_device_fence(&tr, ns, serial, serial, claim, saved.previous)
+                            .await?;
                         write(
                             &tr,
                             &changer_key(ns, serial),

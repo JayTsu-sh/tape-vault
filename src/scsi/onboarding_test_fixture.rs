@@ -1243,7 +1243,8 @@ fn pr_out(pr: &mut PrState, me: u32, cdb: &[u8], data: Option<&[u8]>) -> Result<
     }
     match sa {
         0x00 | 0x06 => {
-            if sa == 0x00 && mine.is_some() && mine != Some(rk) {
+            // SPC REGISTER requires RK=0 on an unregistered I_T nexus.
+            if sa == 0x00 && mine.unwrap_or(0) != rk {
                 return conflict();
             }
             if sark == 0 {

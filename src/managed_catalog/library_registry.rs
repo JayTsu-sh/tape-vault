@@ -2637,7 +2637,13 @@ mod tests {
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
         let _network = unsafe { foundationdb::boot() };
         let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
-        for ordinary_issued in [None, Some(false), Some(true)] {
+        for (ordinary_issued, delayed, interrupted) in [
+            (None, false, false),
+            (Some(false), false, false),
+            (Some(true), false, false),
+            (Some(true), true, false),
+            (Some(true), true, true),
+        ] {
             let namespace = Uuid::new_v4();
             let serial = format!("FC-DRAIN-{namespace}");
             let drive = format!("D-{namespace}");
@@ -2854,6 +2860,30 @@ mod tests {
                 .await
                 .unwrap();
 
+            let rekey = DeviceClaim { node: 1, round: 15 };
+            if delayed {
+                catalog
+                    .record_quiesced_device(&serial, route, &drive, a)
+                    .await
+                    .unwrap();
+                let before = reservation::read_handoff_status(&drive_a).unwrap();
+                catalog
+                    .begin_drive_read_fence(&serial, route, &drive, rekey, &before)
+                    .await
+                    .unwrap();
+                catalog
+                    .update_quiesced_rekey_target(
+                        &serial,
+                        route,
+                        &drive,
+                        a,
+                        rekey,
+                        Uuid::new_v4(),
+                        true,
+                    )
+                    .await
+                    .unwrap();
+            }
             let observed = reservation::read_handoff_status(&drive_b).unwrap();
             assert!(matches!(
                 catalog.begin_drive_read_fence_on_target(&serial, route, &drive, b, &observed, None).await.unwrap(),
@@ -2912,6 +2942,38 @@ mod tests {
             } else {
                 dispatch().await.unwrap();
             }
+            let b = if interrupted {
+                // B preempted the stopped key, then exited before recording recovery.
+                let successor = DeviceClaim { node: 3, round: 25 };
+                let next = sim.drive_as(0, 3);
+                let before = reservation::read_handoff_status(&next).unwrap();
+                assert!(
+                    matches!(catalog.begin_drive_read_fence(&serial,route,&drive,successor,&before).await.unwrap(),DeviceFencePlan::Existing(Some(prior)) if prior==b)
+                );
+                catalog
+                    .update_ordinary_device_fence(
+                        &serial,
+                        route,
+                        &drive,
+                        successor,
+                        Uuid::new_v4(),
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    reservation::fence_expected(
+                        &next,
+                        successor.reservation(),
+                        Some(b.reservation())
+                    )
+                    .unwrap(),
+                    FenceOutcome::Fenced { .. }
+                ));
+                successor
+            } else {
+                b
+            };
             catalog
                 .begin_drive_read_recovery(&serial, route, &drive, b)
                 .await
@@ -2941,6 +3003,26 @@ mod tests {
                 .commit_onboard_fc_switch(&record, token, alternate, &read_proof(), None)
                 .await
                 .unwrap();
+            if delayed {
+                use crate::scsi::transport::ScsiTransport;
+                // Drain PREEMPTED UA so the delayed conditional REGISTER is evaluated.
+                assert_eq!(
+                    reservation::read_handoff_status(&drive_a).unwrap().keys,
+                    [b.reservation().0]
+                );
+                let cdb = crate::scsi::cdb::persistent_reserve_out(0, 0, 24);
+                let mut params = [0; 24];
+                params[..8].copy_from_slice(&a.reservation().0.to_be_bytes());
+                params[8..16].copy_from_slice(&rekey.reservation().0.to_be_bytes());
+                assert!(matches!(
+                    drive_a.execute_write(&cdb, &params, 1000),
+                    Err(crate::error::TapeError::ReservationConflict { .. })
+                ));
+                assert_eq!(
+                    reservation::read_handoff_status(&drive_b).unwrap().keys,
+                    [b.reservation().0]
+                );
+            }
             assert_eq!(rebound.namespace, namespace);
             assert_eq!(rebound.changer_target_port.as_deref(), Some(alternate));
             assert!(matches!(
