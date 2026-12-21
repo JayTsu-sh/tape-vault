@@ -321,7 +321,7 @@ impl ScsiTransport for FenceTransport<'_> {
             };
             if matches!(self.mode, FenceMode::Initial)
                 && nexus.is_none()
-                && self.io.pr_target_port().is_some()
+                && (self.io.pr_target_port().is_some() || self.io.pr_initiator_port().is_some())
             {
                 return Err(TapeError::NotReady(
                     "首次 REGISTER 缺少完整 FC 发令路径".into(),
@@ -2256,6 +2256,12 @@ async fn initial_register_deferred_ua_is_not_retried() {
 async fn initial_register_waits_for_drive_vpd() {
     check_initial_response(Some(0)).await;
 }
+#[cfg(test)]
+#[tokio::test]
+#[ignore]
+async fn initial_register_waits_for_fc_target() {
+    check_initial_response(Some(1)).await;
+}
 
 #[cfg(test)]
 async fn check_initial_response(response: Option<u8>) {
@@ -2281,6 +2287,9 @@ async fn check_initial_response(response: Option<u8>) {
         }
 
         fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
+            if self.response == Some(1) {
+                return None;
+            }
             let mut port = self.device.pr_target_port()?;
             if self.response == Some(0) {
                 port.relative_id = None;
@@ -2363,7 +2372,7 @@ async fn check_initial_response(response: Option<u8>) {
         };
         let sim = SimLibrary::new(1, 1, 1);
         let device = sim.drive_as(0, 1);
-        if response != Some(0) {
+        if !matches!(response, Some(0 | 1)) {
             device.inject(Fault {
                 opcode: opcode::PERSISTENT_RESERVE_OUT,
                 action: FaultAction::CheckCondition {
@@ -2389,7 +2398,7 @@ async fn check_initial_response(response: Option<u8>) {
             .await
             .unwrap();
         let result = fence_after_intent(&control, &drive, &io, a, plan, &empty);
-        if response == Some(0) {
+        if matches!(response, Some(0 | 1)) {
             assert_eq!(io.writes.load(Ordering::Relaxed), 0);
             assert!(result.is_err());
             let restored = sim.drive_as(0, 1);
