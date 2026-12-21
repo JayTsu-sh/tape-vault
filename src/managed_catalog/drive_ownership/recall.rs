@@ -449,10 +449,28 @@ pub(super) async fn fc_switch_changer_at(
         // After dispatch only the new holder can continue. The caller must
         // verify its final receipt, nexus and sole PR in this transaction.
         let issued = if prior.node == saved.claim.node {
-            ordinary.is_none() && quiesced.is_some_and(|stop| {
-                stop.prior == prior && stop.targets == [saved.claim]
-                    && matches!(stop.target_issues.as_slice(), [(target, _)] if *target == saved.claim)
-            })
+            ordinary.is_none()
+                && quiesced.is_some_and(|stop| {
+                    // All older conditional REGISTERs still require the replaced
+                    // prior key. A later or unrelated target cannot be retired.
+                    stop.prior == prior
+                        && stop.targets.iter().all(|target| {
+                            target.node == prior.node
+                                && target.round > prior.round
+                                && target.round <= saved.claim.round
+                        })
+                        && stop.targets.iter().filter(|&&c| c == saved.claim).count() == 1
+                        && stop
+                            .target_issues
+                            .iter()
+                            .all(|(target, _)| stop.targets.contains(target))
+                        && stop
+                            .target_issues
+                            .iter()
+                            .filter(|(c, _)| *c == saved.claim)
+                            .count()
+                            == 1
+                })
         } else {
             ordinary.is_some_and(|intent| intent.claim == saved.claim && intent.issue.is_some())
                 && quiesced.is_none_or(|stop| stop.superseded_by(prior, saved.claim))

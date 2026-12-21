@@ -3145,21 +3145,17 @@ mod tests {
             round: 15,
         };
         let dispatch_id = Uuid::new_v4();
-        if same_node {
+        if same_node || after_receipt {
             catalog
                 .record_quiesced_device(&serial, route, &serial, original_claim)
                 .await
                 .unwrap();
         }
-        if after_receipt && !same_node {
+        if after_receipt {
             let pending = DeviceClaim {
                 node: original_claim.node,
                 round: 12,
             };
-            catalog
-                .record_quiesced_device(&serial, route, &serial, original_claim)
-                .await
-                .unwrap();
             let observed = reservation::read_handoff_status(&a).unwrap();
             catalog
                 .begin_recall_changer_on_target(
