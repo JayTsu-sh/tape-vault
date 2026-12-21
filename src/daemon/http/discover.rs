@@ -26,7 +26,7 @@ use super::plain_json;
 
 /// 集群聚合发现默认单节点超时（秒）。
 pub const DEFAULT_NODE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_PEER_DISCOVERY_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_PEER_DISCOVERY_BODY_BYTES: usize = 4 * 1024 * 1024;
 const LOCAL_DISCOVERY_CONCURRENCY: usize = 8;
 const CLUSTER_DISCOVERY_CONCURRENCY: usize = 8;
 static CLUSTER_DISCOVERY_SCANS: Semaphore = Semaphore::const_new(CLUSTER_DISCOVERY_CONCURRENCY);
@@ -649,7 +649,7 @@ pub(super) async fn try_collect_cluster_discovery(
 pub(super) async fn collect_local_onboard_scope(
     config: &DiscoverConfig,
     scope: &[String],
-) -> std::result::Result<ClusterDiscoveryResponse, String> {
+) -> std::result::Result<NodeDiscoveryReport, String> {
     let permit = config
         .local_scans
         .clone()
@@ -676,12 +676,7 @@ pub(super) async fn collect_local_onboard_scope(
     .map_err(|_| "复核原带库范围超时".to_owned())?
     .map_err(|error| error.to_string())?
     .map_err(|error| error.to_string())?;
-    let node = config.local_node_id;
-    Ok(aggregate_cluster_discovery(
-        vec![(node, config.peers.get(&node).cloned(), report)],
-        Vec::new(),
-        &managed_serials,
-    ))
+    Ok(report)
 }
 
 async fn collect_bounded(

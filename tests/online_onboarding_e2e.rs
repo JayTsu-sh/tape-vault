@@ -1201,10 +1201,32 @@ async fn repeated_put_preserves_fc_absence_until_switch() {
     exercise_manual_resume_with_cooldown(true, false, true).await;
 }
 
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，机械手和驱动器分别只在不同模拟节点可见"]
+async fn fc_onboard_switch_with_drive_only_peer() {
+    exercise_resume_topology(true, false, false, &[3]).await;
+}
+
 async fn exercise_manual_resume_with_cooldown(
     switch_port: bool,
     replay_follower: bool,
     repeat_onboarding: bool,
+) {
+    let drive_nodes = if replay_follower {
+        &[1, 2, 3][..]
+    } else if switch_port {
+        &[1, 2][..]
+    } else {
+        &[1][..]
+    };
+    exercise_resume_topology(switch_port, replay_follower, repeat_onboarding, drive_nodes).await;
+}
+
+async fn exercise_resume_topology(
+    switch_port: bool,
+    replay_follower: bool,
+    repeat_onboarding: bool,
+    drive_nodes: &[u64],
 ) {
     use tape_rs::scsi::cdb::opcode;
     use tape_rs::scsi::onboarding_test_fixture::{Fault, FaultAction};
@@ -1252,13 +1274,6 @@ async fn exercise_manual_resume_with_cooldown(
         );
     }
     let drive_offline = Arc::new(AtomicBool::new(false));
-    let drive_nodes = if replay_follower {
-        &[1, 2, 3][..]
-    } else if switch_port {
-        &[1, 2][..]
-    } else {
-        &[1][..]
-    };
     for &node in drive_nodes {
         topology.attach_custom(node, "/dev/sg11", Some(drive.clone()), None, {
             let sim_lib = sim_lib.clone();

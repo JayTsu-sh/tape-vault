@@ -1106,6 +1106,7 @@ impl ManagedCatalog {
                             return Ok(());
                         };
                         if current.namespace != basis.namespace
+                            || current.drive_serials != basis.drive_serials
                             || current.changer_target_port != basis.changer_target_port
                         {
                             return Ok(());

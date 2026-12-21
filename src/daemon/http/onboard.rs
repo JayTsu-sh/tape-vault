@@ -56,7 +56,7 @@ use crate::managed_catalog::{
 pub const ONBOARD_PATH: &str = "/admin/libraries/{changer_serial}/onboarding";
 /// 节点内部 Raft 范围复制转发路径（仅用于将 `RegisterLibrary` 提案转发至当前 Raft Leader）。
 pub const INTERNAL_REPLICATE_PATH: &str = "/internal/libraries/replicate";
-const INTERNAL_FC_SWITCH_PATH: &str = "/internal/libraries/onboard-fc-switch";
+const INTERNAL_FC_SWITCH_PATH: &str = "/internal/libraries/onboard-fc-evidence/v1";
 
 const MAX_ONBOARD_BODY_BYTES: usize = 16 * 1024;
 const DEFAULT_REPLICATE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1312,7 +1312,9 @@ async fn forward_replicate_to_peer(
         drive_serials: library.drive_serials.clone(),
     })
     .expect("ReplicateLibraryRequest encodes");
-    forward_internal_onboard(endpoint, INTERNAL_REPLICATE_PATH, body, timeout).await
+    forward_internal_onboard(endpoint, INTERNAL_REPLICATE_PATH, body, timeout)
+        .await
+        .map(|_| ())
 }
 
 async fn forward_internal_onboard(
@@ -1320,7 +1322,7 @@ async fn forward_internal_onboard(
     path: &'static str,
     body: Vec<u8>,
     timeout: Duration,
-) -> std::result::Result<(), LocalProposeError> {
+) -> std::result::Result<axum::body::Bytes, LocalProposeError> {
     let endpoint_owned = endpoint.to_owned();
     let fut = async move {
         let stream = tokio::net::TcpStream::connect(&endpoint_owned)
@@ -1347,19 +1349,26 @@ async fn forward_internal_onboard(
             LocalProposeError::Failed(format!("向 {endpoint_owned} 转发复制请求失败：{e}"))
         })?;
         let status = resp.status();
-        let bytes = Limited::new(resp.into_body(), MAX_ONBOARD_BODY_BYTES)
-            .collect()
-            .await
-            .map_err(|e| {
-                if e.downcast_ref::<LengthLimitError>().is_some() {
-                    LocalProposeError::Failed(format!("节点 {endpoint_owned} 复制响应体积超过上限"))
-                } else {
-                    LocalProposeError::Failed(format!("读取复制响应失败：{e}"))
-                }
-            })?
-            .to_bytes();
+        let bytes = Limited::new(
+            resp.into_body(),
+            if path == INTERNAL_FC_SWITCH_PATH {
+                discover::MAX_PEER_DISCOVERY_BODY_BYTES
+            } else {
+                MAX_ONBOARD_BODY_BYTES
+            },
+        )
+        .collect()
+        .await
+        .map_err(|e| {
+            if e.downcast_ref::<LengthLimitError>().is_some() {
+                LocalProposeError::Failed(format!("节点 {endpoint_owned} 复制响应体积超过上限"))
+            } else {
+                LocalProposeError::Failed(format!("读取复制响应失败：{e}"))
+            }
+        })?
+        .to_bytes();
         if status.is_success() {
-            return Ok(());
+            return Ok(bytes);
         }
         if status == StatusCode::CONFLICT
             && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -2144,19 +2153,215 @@ async fn handle_internal_fc_switch(
     let Ok(request) = serde_json::from_slice::<FcSwitchRequest>(&bytes) else {
         return reply(StatusCode::BAD_REQUEST, json!({"error": "invalid_request"}));
     };
-    match scan_fc_switch(
+    if probe.registry.changer(&request.serial).is_none() {
+        return reply(
+            StatusCode::PRECONDITION_FAILED,
+            json!({"error":"not_attached"}),
+        );
+    }
+    let evidence = collect_fc_evidence(
         &state.config.catalog,
         &state.config.discover,
         probe,
         &request,
     )
-    .await
+    .await;
+    reply(StatusCode::OK, json!(evidence))
+}
+
+#[derive(Serialize, Deserialize)]
+struct FcNodeEvidence {
+    token: Uuid,
+    namespace: Uuid,
+    node: u64,
+    report: crate::daemon::discovery::NodeDiscoveryReport,
+    drives: BTreeMap<String, FcEvidence>,
+    changers: BTreeMap<String, FcEvidence>,
+    original_pr: Option<FcEvidence>,
+}
+
+type FcEvidence = crate::scsi::reservation::PrRegistrationEvidence;
+
+async fn collect_fc_evidence(
+    catalog: &ManagedCatalog,
+    discover: &DiscoverConfig,
+    probe: &FcSwitchProbe,
+    request: &FcSwitchRequest,
+) -> Result<Option<FcNodeEvidence>, String> {
+    let serial = &request.serial;
+    if probe.registry.changer(serial).is_none() {
+        return Ok(None);
+    }
+    let record = catalog
+        .onboard_fc_switch_record(serial, request.token)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("FC 切换探测令牌已失效")?;
+    let scope: Vec<_> = std::iter::once(serial.clone())
+        .chain(record.drive_serials.iter().cloned())
+        .collect();
+    let report = match discover::collect_local_onboard_scope(discover, &scope).await {
+        Ok(report) => report,
+        Err(error) => {
+            log::warn!(
+                "节点 {} 无法提供带库 {serial} 的 FC 观测：{error}",
+                discover.local_node_id
+            );
+            return Ok(None);
+        }
+    };
+    if catalog
+        .onboard_fc_switch_record(serial, request.token)
+        .await
+        .map_err(|e| e.to_string())?
+        .as_ref()
+        != Some(&record)
     {
-        Ok(()) => reply(StatusCode::OK, json!({"status": "verified"})),
-        Err(detail) => reply(
-            StatusCode::PRECONDITION_FAILED,
-            json!({"error": "fc_switch_blocked", "detail": detail}),
-        ),
+        return Err("FC 切换探测令牌或登记范围已变化".into());
+    }
+    let Ok(permit) = discover.local_scans.clone().try_acquire_owned() else {
+        return Ok(None);
+    };
+    let deadline = Instant::now() + discover.node_timeout;
+    let factory = probe.provider_factory.clone();
+    let mut evidence = FcNodeEvidence {
+        token: request.token,
+        namespace: record.namespace,
+        node: discover.local_node_id,
+        report,
+        drives: BTreeMap::new(),
+        changers: BTreeMap::new(),
+        original_pr: None,
+    };
+    let result = tokio::time::timeout_at(
+        deadline.into(),
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            evidence.read_pr(factory.as_ref(), &record, deadline)?;
+            Ok::<_, String>(evidence)
+        }),
+    )
+    .await
+    .map_err(|_| "替代端口 PR 回读超时")?
+    .map_err(|e| e.to_string())?;
+    if Instant::now() >= deadline {
+        return Err("替代端口 PR 回读超时".into());
+    }
+    result.map(Some)
+}
+
+impl FcNodeEvidence {
+    fn read_pr(
+        &mut self,
+        factory: &dyn DeviceProviderFactory,
+        record: &LibraryOnboardRecord,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        use crate::scsi::reservation::read_fc_registration_evidence;
+        let serial = &record.changer_serial;
+        let original = record
+            .changer_target_port
+            .as_deref()
+            .ok_or("当前机械手无 FC 控制端口")?;
+        let unresolved = |spec: &DynamicDeviceSpec| {
+            self.report
+                .unresolved_devices
+                .iter()
+                .any(|p| p.may_match(spec))
+        };
+        // A host failure before READ KEYS supplied no PR observation.
+        // Never discard aliases, partial replies or positive registrations.
+        // A different locked node must still prove the drive in full.
+        self.report.drives.retain(|drive| {
+            !matches!(drive.paths.as_slice(),
+                [path] if path.pr_unavailable && !drive.pr.pr_occupied && drive.pr.keys.is_empty()
+                    && drive.pr.holder_key.is_none() && drive.pr.error.is_some()
+            )
+        });
+        // A node with no changer can still prove a uniquely bound drive.
+        for drive in &self.report.drives {
+            let spec = DynamicDeviceSpec::drive(&drive.serial);
+            if !record.drive_serials.contains(&drive.serial)
+                || drive.paths.len() != 1
+                || unresolved(&spec)
+            {
+                continue;
+            }
+            let proof = match factory
+                .open_scoped_read_until(&spec, deadline)
+                .and_then(|d| read_fc_registration_evidence(d.as_ref()))
+            {
+                Ok(pr) => pr,
+                Err(
+                    TapeError::ScsiHost(_)
+                    | TapeError::Busy { .. }
+                    | TapeError::ScopedInquiryUnavailable { .. },
+                ) => continue,
+                Err(error) => return Err(error.to_string()),
+            };
+            if crate::daemon::discovery::PrObservation::from_status(&proof.status) != drive.pr {
+                return Err(format!("驱动器 {} 的 PR 观测已变化", drive.serial));
+            }
+            self.drives.insert(drive.serial.clone(), proof);
+        }
+        let Some(changer) = self.report.changers.iter().find(|c| c.serial == *serial) else {
+            return Ok(());
+        };
+        for port in &changer.fc_target_ports {
+            let spec = DynamicDeviceSpec::changer(serial, Some(port.clone()));
+            let mut paths = changer
+                .paths
+                .iter()
+                .filter(|p| p.fc_target_port.as_ref() == Some(port));
+            let Some(path) = paths.next() else { continue };
+            if paths.next().is_some()
+                || unresolved(&spec)
+                || changer
+                    .paths
+                    .iter()
+                    .any(|p| p.fc_target_port_error.is_some())
+            {
+                continue;
+            }
+            if path.dvcid_drive_serials.as_ref() == Some(&record.drive_serials)
+                && path
+                    .loaded_drive_serials
+                    .as_ref()
+                    .is_some_and(Vec::is_empty)
+                && path.dvcid_error.is_none()
+            {
+                match read_fc_changer_proof(factory, &spec, &record.drive_serials, deadline) {
+                    Ok(pr) => {
+                        if path.pr.as_ref()
+                            != Some(&crate::daemon::discovery::PrObservation::from_status(
+                                &pr.status,
+                            ))
+                        {
+                            return Err(format!("机械手端口 {port} 的 PR 观测已变化"));
+                        }
+                        self.changers.insert(port.clone(), pr);
+                        continue;
+                    }
+                    Err(FcSwitchProofError::Path(error)) if !fc_switch_ownership_error(&error) => {
+                        continue;
+                    }
+                    Err(FcSwitchProofError::Path(error)) => return Err(error.to_string()),
+                    Err(FcSwitchProofError::Scope(error)) => return Err(error),
+                }
+            }
+            // A failed inventory can still leave the original PR readable.
+            if port == original {
+                match factory
+                    .open_scoped_read_until(&spec, deadline)
+                    .and_then(|d| read_fc_registration_evidence(d.as_ref()))
+                {
+                    Ok(pr) => self.original_pr = Some(pr),
+                    Err(e) if fc_switch_ownership_error(&e) => return Err(e.to_string()),
+                    Err(_) => {}
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2182,36 +2387,9 @@ async fn try_switch_fc_binding(
         serial: serial.clone(),
         token,
     };
-    let mut scans = tokio::task::JoinSet::new();
-    for (&node, endpoint) in &discover.peers {
-        if node == discover.local_node_id {
-            continue;
-        }
-        let endpoint = endpoint.clone();
-        let body = serde_json::to_vec(&request).expect("FC 切换请求可编码");
-        let timeout = discover.node_timeout * 2 + Duration::from_secs(1);
-        scans.spawn(async move {
-            forward_internal_onboard(&endpoint, INTERNAL_FC_SWITCH_PATH, body, timeout)
-                .await
-                .map_err(|error| match error {
-                    LocalProposeError::Failed(detail) => detail,
-                    LocalProposeError::NotLeader(_) => "FC 切换节点拒绝回读".into(),
-                })
-        });
-    }
-    let mut detail = match scan_fc_switch(catalog, discover, probe, &request).await {
-        Ok(()) => return Ok(()),
-        Err(detail) => detail,
+    let Err(detail) = scan_fc_switch(catalog, discover, probe, &request).await else {
+        return Ok(());
     };
-    while let Some(result) = scans.join_next().await {
-        match result {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(error)) => detail = format!("{detail}；{error}"),
-            Err(error) => detail = format!("{detail}；{error}"),
-        }
-    }
-    // A peer can commit and lose its reply. Only the original
-    // Preparing token can report that the read-only probe failed.
     catalog
         .mark_onboard_fc_probe_failed(
             record,
@@ -2229,122 +2407,133 @@ async fn scan_fc_switch(
     probe: &FcSwitchProbe,
     request: &FcSwitchRequest,
 ) -> std::result::Result<(), String> {
-    let serial = request.serial.as_str();
-    if probe.registry.changer(serial).is_none() {
-        return Err("本节点未持有该库设备锁".to_owned());
-    }
+    let serial = &request.serial;
     let record = catalog
         .onboard_fc_switch_record(serial, request.token)
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|e| e.to_string())?
         .ok_or("FC 切换探测令牌已失效")?;
     let original = record
         .changer_target_port
         .as_deref()
         .ok_or("当前机械手无 FC 控制端口")?;
-    let scope: Vec<_> = std::iter::once(serial.to_owned())
-        .chain(record.drive_serials.iter().cloned())
-        .collect();
-    let scan = discover::collect_local_onboard_scope(discover, &scope).await?;
-    if validate_preflight_scope(&scan, serial, Some(original), true)
-        .is_ok_and(|proof| proof.drive_serials == record.drive_serials)
-    {
-        catalog
-            .cancel_onboard_fc_switch(&record, request.token)
-            .await
-            .map_err(|error| error.to_string())?;
-        return Ok(());
+    let mut scans = tokio::task::JoinSet::new();
+    for (&node, endpoint) in &discover.peers {
+        if node == discover.local_node_id {
+            continue;
+        }
+        let endpoint = endpoint.clone();
+        let body = serde_json::to_vec(request).unwrap();
+        let timeout = discover.node_timeout * 2 + Duration::from_secs(1);
+        scans.spawn(async move {
+            let response =
+                forward_internal_onboard(&endpoint, INTERNAL_FC_SWITCH_PATH, body, timeout).await;
+            (node, response)
+        });
     }
+    let mut nodes = Vec::new();
+    nodes.extend(collect_fc_evidence(catalog, discover, probe, request).await?);
+    while let Some(result) = scans.join_next().await {
+        let (node, response) = result.map_err(|e| e.to_string())?;
+        // An unreachable or unattached peer contributes no evidence. A peer
+        // reporting contradictory identity or ownership must stop this round.
+        let Ok(bytes) = response else { continue };
+        let Some(evidence) =
+            serde_json::from_slice::<Result<Option<FcNodeEvidence>, String>>(&bytes)
+                .map_err(|_| "无法解析 FC 取证响应")??
+        else {
+            continue;
+        };
+        if evidence.node != node
+            || evidence.token != request.token
+            || evidence.namespace != record.namespace
+        {
+            return Err("FC 取证响应与当前节点、冻结令牌或目录不符".into());
+        }
+        nodes.push(evidence);
+    }
+    nodes.sort_by_key(|n| n.node);
+    let reports = nodes
+        .iter_mut()
+        .map(|n| (n.node, None, std::mem::take(&mut n.report)))
+        .collect();
+    let scan = discover::aggregate_cluster_discovery(reports, Vec::new(), &BTreeSet::new());
     let candidate = scan
         .candidates
         .iter()
-        .find(|library| library.changer_serial == serial)
-        .ok_or("本节点缺少可核验的机械手替代控制路径")?;
-    let alternates = candidate
-        .changer_target_ports
-        .iter()
-        .filter(|port| port.as_str() != original)
-        .filter(|port| {
-            validate_preflight_scope(&scan, serial, Some(port), true)
-                .is_ok_and(|proof| proof.drive_serials == record.drive_serials)
-        });
-    let original = DynamicDeviceSpec::changer(serial, Some(original.to_owned()));
-    let permit = Arc::new(
-        discover
-            .local_scans
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| "本节点设备发现并发已满".to_owned())?,
-    );
-    let deadline = Instant::now() + discover.node_timeout;
-    let timed_out = || "替代端口 PR 回读超时".to_owned();
-    let mut failure = "替代控制端口缺少完整的身份、DVCID、装载或 PR 证据".to_owned();
-    for alternate in alternates {
-        let current = tokio::time::timeout_at(
-            deadline.into(),
-            catalog.onboard_fc_switch_record(serial, request.token),
-        )
-        .await
-        .map_err(|_| timed_out())?
-        .map_err(|error| error.to_string())?;
-        if current.as_ref() != Some(&record) {
-            return Err("FC 切换探测令牌或登记范围已变化".to_owned());
+        .find(|c| c.changer_serial == *serial)
+        .ok_or("持锁节点均缺少机械手路径")?;
+    let mut proof = BTreeMap::new();
+    for drive in &record.drive_serials {
+        let mut copies = nodes
+            .iter_mut()
+            .filter(|n| {
+                candidate.nodes.iter().any(|view| {
+                    view.node_id == n.node && node_uniquely_binds_drive(&scan, view, drive)
+                })
+            })
+            .filter_map(|n| n.drives.remove(drive));
+        let first = copies
+            .next()
+            .ok_or_else(|| format!("驱动器 {drive} 缺少唯一绑定的 PR 证据"))?;
+        if copies.any(|other| !other.same_registrations(&first)) {
+            return Err(format!("驱动器 {drive} 跨节点 PR 证据不一致"));
         }
-        let factory = probe.provider_factory.clone();
-        let permit = permit.clone();
-        let changer = DynamicDeviceSpec::changer(serial, Some(alternate.clone()));
-        let original = original.clone();
-        let drives = record.drive_serials.clone();
-        let proof = tokio::time::timeout_at(
-            deadline.into(),
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let proof = read_fc_switch_proof(factory.as_ref(), &changer, &drives, deadline)?;
-                let original = match factory
-                    .open_scoped_read_until(&original, deadline)
-                    .and_then(|device| {
-                        crate::scsi::reservation::read_fc_registration_evidence(device.as_ref())
-                    }) {
-                    Ok(evidence) => Some(evidence),
-                    Err(error) if fc_switch_ownership_error(&error) => {
-                        return Err(FcSwitchProofError::Scope(error.to_string()));
-                    }
-                    Err(_) => None,
-                };
-                Ok((proof, original))
-            }),
-        )
-        .await
-        .map_err(|_| timed_out())?
-        .map_err(|error| error.to_string())?;
-        if Instant::now() >= deadline {
-            return Err(timed_out());
-        }
-        let (proof, original_pr) = match proof {
-            Ok(proof) => proof,
-            Err(FcSwitchProofError::Path(error)) if !fc_switch_ownership_error(&error) => {
-                failure = format!("替代端口 {alternate} 只读取证失败：{error}");
-                continue;
-            }
-            Err(FcSwitchProofError::Path(error)) => return Err(error.to_string()),
-            Err(FcSwitchProofError::Scope(error)) => return Err(error),
-        };
-        // The first complete proof is the only submission. A transaction
-        // error or uncertain result never triggers a different binding.
-        catalog
-            .commit_onboard_fc_switch(
-                &record,
-                request.token,
-                alternate,
-                &proof,
-                original_pr.as_ref(),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        info!("带库 {serial} 的 FC 控制绑定已更新为 {alternate}，等待 Raft 应用");
-        return Ok(());
+        proof.insert(drive.clone(), first);
     }
-    Err(failure)
+    let original_pr = consistent_original_pr(&nodes, original)?.cloned();
+    // Validate complete paths only. Never combine DVCID fragments from
+    // different changers, or combine proofs across attempts.
+    for port in std::iter::once(original).chain(
+        candidate
+            .changer_target_ports
+            .iter()
+            .map(String::as_str)
+            .filter(|p| *p != original),
+    ) {
+        if !validate_preflight_scope(&scan, serial, Some(port), true)
+            .is_ok_and(|p| p.drive_serials == record.drive_serials)
+        {
+            continue;
+        }
+        let mut paths = nodes.iter_mut().filter_map(|n| n.changers.remove(port));
+        let Some(changer) = paths.next() else {
+            continue;
+        };
+        if paths.any(|other| !other.same_registrations(&changer)) {
+            return Err("机械手跨节点 PR 证据不一致".into());
+        }
+        if port == original {
+            return catalog
+                .cancel_onboard_fc_switch(&record, request.token)
+                .await
+                .map_err(|e| e.to_string());
+        }
+        proof.insert(serial.clone(), changer);
+        // Never try a different port after a transaction rejection or lost reply.
+        return catalog
+            .commit_onboard_fc_switch(&record, request.token, port, &proof, original_pr.as_ref())
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+    }
+    Err("替代控制端口缺少完整的身份、DVCID、装载或 PR 证据".into())
+}
+
+fn consistent_original_pr<'a>(
+    nodes: &'a [FcNodeEvidence],
+    original: &str,
+) -> Result<Option<&'a FcEvidence>, String> {
+    let mut reads = nodes
+        .iter()
+        .filter_map(|n| n.original_pr.as_ref().or_else(|| n.changers.get(original)));
+    let first = reads.next();
+    if let Some(pr) = first
+        && reads.any(|other| !pr.same_registrations(&other))
+    {
+        return Err("原机械手端口跨节点 PR 证据不一致".into());
+    }
+    Ok(first)
 }
 
 enum FcSwitchProofError {
@@ -2359,15 +2548,12 @@ fn fc_switch_ownership_error(error: &TapeError) -> bool {
     )
 }
 
-fn read_fc_switch_proof(
+fn read_fc_changer_proof(
     factory: &dyn DeviceProviderFactory,
     changer: &DynamicDeviceSpec,
     drives: &[String],
     deadline: Instant,
-) -> std::result::Result<
-    BTreeMap<String, crate::scsi::reservation::PrRegistrationEvidence>,
-    FcSwitchProofError,
-> {
+) -> Result<FcEvidence, FcSwitchProofError> {
     use crate::scsi::{inquiry, reservation};
     let device =
         factory
@@ -2403,21 +2589,7 @@ fn read_fc_switch_proof(
             "替代端口的驱动器登记范围或装载状态已变化".into(),
         ));
     }
-    let mut pr = BTreeMap::new();
-    pr.insert(
-        serial.to_owned(),
-        reservation::read_fc_registration_evidence(device.as_ref())
-            .map_err(FcSwitchProofError::Path)?,
-    );
-    for drive in drives {
-        let device = factory
-            .open_scoped_read_until(&DynamicDeviceSpec::drive(drive), deadline)
-            .map_err(|error| FcSwitchProofError::Scope(error.to_string()))?;
-        let proof = reservation::read_fc_registration_evidence(device.as_ref())
-            .map_err(|error| FcSwitchProofError::Scope(error.to_string()))?;
-        pr.insert(drive.clone(), proof);
-    }
-    Ok(pr)
+    reservation::read_fc_registration_evidence(device.as_ref()).map_err(FcSwitchProofError::Path)
 }
 
 fn spawn_library_actors(
@@ -3308,6 +3480,185 @@ mod tests {
             unresolved_devices: BTreeMap::new(),
             warnings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn fc_switch_rejects_conflicting_original_pr_even_without_inventory() {
+        let port = "0x5000a00000000001";
+        let namespace = Uuid::new_v4();
+        let token = Uuid::new_v4();
+        let node = |id| FcNodeEvidence {
+            token,
+            namespace,
+            node: id,
+            report: Default::default(),
+            drives: BTreeMap::new(),
+            changers: BTreeMap::new(),
+            original_pr: Some(FcEvidence::empty_for_test()),
+        };
+        let mut nodes = [node(1), node(2)];
+        let first = nodes[0].original_pr.take().unwrap();
+        nodes[0].changers.insert(port.into(), first);
+        assert!(consistent_original_pr(&nodes, port).unwrap().is_some());
+        nodes[1].original_pr.as_mut().unwrap().status.keys.push(42);
+        assert!(consistent_original_pr(&nodes, port).is_err());
+        nodes.reverse();
+        assert!(consistent_original_pr(&nodes, port).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "隔离 FDB 和三个回环 HTTP 节点，模拟 FC"]
+    async fn fc_switch_combines_locked_asymmetric_nodes() {
+        let _network = unsafe { foundationdb::boot() };
+        for original in [true, false] {
+            exercise_split_probe(original).await;
+        }
+    }
+
+    async fn exercise_split_probe(recover_original: bool) {
+        use crate::daemon::discovery::SimTopology;
+        use crate::scsi::{
+            cdb::opcode,
+            onboarding_test_fixture::{Fault, FaultAction, SimLibrary},
+        };
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+        let namespace = Uuid::new_v4();
+        let serial = format!("SPLIT-{namespace}");
+        let drives = vec![format!("D1-{namespace}"), format!("D2-{namespace}")];
+        let original = "0x5000a00000000001";
+        let alternate = "0x5000a00000000002";
+        let LibraryOnboardOutcome::Admitted {
+            library,
+            route,
+            record,
+        } = catalog
+            .admit_library_onboard(LibraryOnboardInput {
+                changer_serial: serial.clone(),
+                namespace,
+                name: None,
+                changer_target_port: Some(original.into()),
+                requested_changer_target_port: Some(original.into()),
+                auto_resume: None,
+                drive_serials: drives.clone(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let config = library.to_library_config();
+        catalog
+            .confirm_onboard_raft_registration(&config)
+            .await
+            .unwrap();
+        let lib = SimLibrary::with_serials(serial.clone(), drives.clone(), 2, 1);
+        lib.enable_changer_pr();
+        lib.set_changer_pr_nexus(2, 0x5000000000000002, 2);
+        let topology = SimTopology::new();
+        {
+            // The old path disappeared before the freeze. No single node has the whole scope.
+            topology.attach_drive(1, "/dev/sg11", &lib, 0, 1, None);
+            topology.attach_drive(2, "/dev/sg21", &lib, 1, 2, None);
+            topology.attach_custom(3, "/dev/sg30", Some(drives[0].clone()), None, {
+                let lib = lib.clone();
+                move || {
+                    let drive = lib.drive_as(0, 3);
+                    drive.inject(Fault {
+                        opcode: opcode::PERSISTENT_RESERVE_IN,
+                        action: FaultAction::HostError(3),
+                        after: 0,
+                        remaining: 0,
+                    });
+                    Ok(Box::new(drive))
+                }
+            });
+            topology.attach_drive(3, "/dev/sg31", &lib, 1, 3, None);
+        }
+        let token = catalog
+            .start_onboard_fc_switch(&record, None)
+            .await
+            .unwrap();
+        {
+            if recover_original {
+                topology.attach_changer(1, "/dev/sg10", &lib, 1, Some(original));
+                topology.attach_changer(2, "/dev/sg20", &lib, 3, Some(original));
+            } else {
+                topology.attach_changer(2, "/dev/sg20", &lib, 2, Some(alternate));
+            }
+        }
+        let node_config = |id| {
+            let registry = DynamicLibraryRegistry::new_empty();
+            registry.register_library(
+                config.clone(),
+                route,
+                Some(Default::default()),
+                Vec::new(),
+                false,
+            );
+            let discover = DiscoverConfig::new(
+                id,
+                Default::default(),
+                Arc::new(topology.discovery_for(id)),
+                Arc::new(BTreeSet::new),
+            );
+            OnboardConfig::new(catalog.clone(), discover, mpsc::channel().0)
+                .with_fc_switch_probe(registry, Arc::new(topology.provider_factory_for(id)))
+        };
+        let mut local = node_config(1);
+        let mut servers = Vec::new();
+        {
+            for id in [2, 3] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                local
+                    .discover
+                    .peers
+                    .insert(id, listener.local_addr().unwrap().to_string());
+                let app = onboard_router(node_config(id));
+                servers.push(tokio::spawn(async move {
+                    axum::serve(listener, app).await.unwrap()
+                }));
+            }
+        }
+        try_switch_fc_binding(
+            &catalog,
+            &local.discover,
+            local.switch_probe.as_ref().unwrap(),
+            &record,
+            &AtomicBool::new(true),
+        )
+        .await
+        .unwrap();
+        for server in servers {
+            server.abort();
+        }
+        let current = catalog
+            .get_library_onboard_by_serial(&serial)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            current.phase,
+            LibraryOnboardPhase::Onboarding,
+            "recover={recover_original}: {:?}",
+            current.reason
+        );
+        assert!(
+            catalog
+                .onboard_fc_switch_record(&serial, token)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            current.changer_target_port.as_deref(),
+            Some(if recover_original {
+                original
+            } else {
+                alternate
+            })
+        );
+        assert_eq!(current.namespace, namespace);
     }
 
     #[tokio::test]

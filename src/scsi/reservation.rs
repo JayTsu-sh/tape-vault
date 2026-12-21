@@ -88,6 +88,7 @@ impl ReservationKey {
 
 /// 设备自己报告的注册与预留现状。
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "fdb", derive(serde::Serialize, serde::Deserialize))]
 pub struct PrStatus {
     pub generation: u32,
     pub keys: Vec<u64>,
@@ -706,6 +707,7 @@ impl FcPrNexus {
 }
 
 #[cfg(feature = "fdb")]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PrRegistrationEvidence {
     pub(crate) status: PrStatus,
     registrations: std::collections::BTreeMap<u64, (u64, u16)>,
@@ -715,6 +717,10 @@ pub(crate) struct PrRegistrationEvidence {
 
 #[cfg(feature = "fdb")]
 impl PrRegistrationEvidence {
+    pub(crate) fn same_registrations(&self, other: &Self) -> bool {
+        self.status == other.status && self.registrations == other.registrations
+    }
+
     #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self {
         Self {
