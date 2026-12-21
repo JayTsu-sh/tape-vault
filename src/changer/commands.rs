@@ -374,14 +374,7 @@ fn parse_element_status_into(data: &[u8], elements: &mut Vec<ElementStatus>) -> 
 
     // Data header: byte 5-7 = Byte Count of Report Available（u24 BE）
     let byte_count = u32::from_be_bytes([0, data[5], data[6], data[7]]) as usize;
-    let data_end = 8 + byte_count;
-    if data_end > data.len() {
-        return Err(TapeError::InvalidResponse {
-            expected: data_end,
-            actual: data.len(),
-        });
-    }
-
+    let data_end = (8 + byte_count).min(data.len());
     let mut offset = 8;
 
     while offset < data_end {
@@ -423,21 +416,7 @@ fn parse_element_status_into(data: &[u8], elements: &mut Vec<ElementStatus>) -> 
             });
         }
         let page_end = offset + desc_byte_count;
-        if page_end > data_end {
-            return Err(TapeError::InvalidResponse {
-                expected: page_end,
-                actual: data_end,
-            });
-        }
-        if !desc_byte_count.is_multiple_of(desc_len) {
-            return Err(TapeError::Refused {
-                reason: format!(
-                    "READ ELEMENT STATUS 页长度 {desc_byte_count} 不能整除描述符长度 {desc_len}"
-                ),
-            });
-        }
-
-        while offset + desc_len <= page_end {
+        while offset + desc_len <= page_end.min(data_end) {
             let desc = &data[offset..offset + desc_len];
             if elem_type_code == ElementType::DataTransfer as u8 && desc_len > fixed_and_tags {
                 let id_start = fixed_and_tags + 4;
@@ -463,6 +442,26 @@ fn parse_element_status_into(data: &[u8], elements: &mut Vec<ElementStatus>) -> 
             ));
             offset += desc_len;
         }
+        if page_end > data_end {
+            return Err(TapeError::InvalidResponse {
+                expected: page_end,
+                actual: data_end,
+            });
+        }
+        if !desc_byte_count.is_multiple_of(desc_len) {
+            return Err(TapeError::Refused {
+                reason: format!(
+                    "READ ELEMENT STATUS 页长度 {desc_byte_count} 不能整除描述符长度 {desc_len}"
+                ),
+            });
+        }
+    }
+    let data_end = 8 + byte_count;
+    if data_end > data.len() {
+        return Err(TapeError::InvalidResponse {
+            expected: data_end,
+            actual: data.len(),
+        });
     }
 
     let reported = u16::from_be_bytes([data[2], data[3]]) as usize;
@@ -765,23 +764,29 @@ mod tests {
         bytes[11] = 20;
         bytes[28..34].copy_from_slice(&[2, 0, 0, 2, b'D', b'1']);
         bytes[51] = 255;
-        let report = FixedReport {
-            count: 2,
-            report: Some(bytes),
-            ..Default::default()
-        };
-        let mut changer = MediumChanger::new(&report);
-        changer.load_address_map().unwrap();
-        let mut claims = Vec::new();
-        assert!(
-            changer
-                .read_all_status_observing(|rows| claims.extend(
-                    rows.iter()
-                        .filter_map(|r| r.drive_serial().map(str::to_owned))
-                ))
-                .is_err()
-        );
-        assert_eq!(claims, ["D1"]);
+        let mut short = bytes.clone();
+        short.pop();
+        let mut partial = bytes.clone();
+        partial[15] -= 1;
+        for bytes in [bytes, short, partial] {
+            let report = FixedReport {
+                count: 2,
+                report: Some(bytes),
+                ..Default::default()
+            };
+            let mut changer = MediumChanger::new(&report);
+            changer.load_address_map().unwrap();
+            let mut claims = Vec::new();
+            assert!(
+                changer
+                    .read_all_status_observing(|rows| claims.extend(
+                        rows.iter()
+                            .filter_map(|r| r.drive_serial().map(str::to_owned))
+                    ))
+                    .is_err()
+            );
+            assert_eq!(claims, ["D1"]);
+        }
     }
 
     #[test]
