@@ -4,8 +4,11 @@
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,7 +40,8 @@ use crate::daemon::http::discover::{
 use crate::daemon::http::{DynamicLibraryRegistry, json_reply as reply};
 use crate::daemon::media_read::ReadStorageBudget;
 use crate::daemon::multilib::{
-    LibraryConfig, LibraryHookEvent, LibraryRuntime, ReclaimPlacementReply,
+    DeviceAbsenceObservation, LibraryConfig, LibraryHookEvent, LibraryRuntime,
+    ReclaimPlacementReply,
 };
 use crate::daemon::net::{AdminReply, NodeInput};
 use crate::daemon::node::SharedStatus;
@@ -1661,8 +1665,14 @@ trait AttachBackend {
     ) -> std::result::Result<(), String> {
         Ok(())
     }
-    fn try_fc_switch(&self, _serial: &str) -> std::result::Result<bool, String> {
-        Ok(false)
+    fn inspect_device_absence(
+        &self,
+        _serial: &str,
+        _device: &str,
+        _observation: &DeviceAbsenceObservation,
+        _minimum_absence: Duration,
+    ) -> std::result::Result<(), String> {
+        Ok(())
     }
     fn record_fc_binding(
         &self,
@@ -1763,19 +1773,61 @@ impl AttachBackend for ProductionAttachBackend {
         })
     }
 
-    fn try_fc_switch(&self, serial: &str) -> std::result::Result<bool, String> {
-        let Some(discover) = &self.config.discovery else {
-            return Ok(false);
-        };
-        self.rt.block_on(try_switch_fc_binding(
-            &self.config.catalog,
-            discover,
-            &FcSwitchProbe {
-                registry: self.config.registry.clone(),
-                provider_factory: self.config.provider_factory.clone(),
-            },
-            serial,
-        ))
+    fn inspect_device_absence(
+        &self,
+        serial: &str,
+        device: &str,
+        observation: &DeviceAbsenceObservation,
+        minimum_absence: Duration,
+    ) -> std::result::Result<(), String> {
+        self.rt.block_on(async {
+            if !observation.active.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let Some(record) = self
+                .config
+                .catalog
+                .get_library_onboard_by_serial(serial)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(());
+            };
+            if record.phase == LibraryOnboardPhase::Online
+                || !observation.confirms(&record, minimum_absence)
+            {
+                return Ok(());
+            }
+            let manually_paused =
+                !record.auto_resume && record.phase == LibraryOnboardPhase::Blocked;
+            if device == serial
+                && !manually_paused
+                && record.changer_target_port.is_some()
+                && let Some(discover) = &self.config.discovery
+            {
+                return try_switch_fc_binding(
+                    &self.config.catalog,
+                    discover,
+                    &FcSwitchProbe {
+                        registry: self.config.registry.clone(),
+                        provider_factory: self.config.provider_factory.clone(),
+                    },
+                    &record,
+                    &observation.active,
+                )
+                .await;
+            }
+            if observation.visible {
+                return Ok(());
+            }
+            let reason = format!("device_not_visible({device}): 暂无可唯一绑定设备的在线执行节点");
+            self.config
+                .catalog
+                .mark_onboard_device_absent(&record, &observation.active, &reason)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })
     }
 
     fn record_fc_binding(
@@ -1966,31 +2018,20 @@ async fn try_switch_fc_binding(
     catalog: &ManagedCatalog,
     discover: &DiscoverConfig,
     probe: &FcSwitchProbe,
-    serial: &str,
-) -> std::result::Result<bool, String> {
-    let Some(record) = catalog
-        .get_library_onboard_by_serial(serial)
+    record: &LibraryOnboardRecord,
+    observation_active: &AtomicBool,
+) -> std::result::Result<(), String> {
+    let serial = &record.changer_serial;
+    let token = match catalog
+        .start_onboard_fc_switch(record, Some(observation_active))
         .await
-        .map_err(|error| error.to_string())?
-    else {
-        return Ok(false);
-    };
-    if record.changer_target_port.is_none()
-        || record.phase == LibraryOnboardPhase::Online
-        || !catalog
-            .may_advance_library_onboard(serial)
-            .await
-            .map_err(|error| error.to_string())?
     {
-        return Ok(false);
-    }
-    let token = match catalog.start_onboard_fc_switch(&record).await {
         Ok(token) => token,
-        Err(error) if matches!(error.domain(), CatalogError::OnboardPaused) => return Ok(true),
+        Err(error) if matches!(error.domain(), CatalogError::OnboardPaused) => return Ok(()),
         Err(error) => return Err(error.to_string()),
     };
     let request = FcSwitchRequest {
-        serial: serial.to_owned(),
+        serial: serial.clone(),
         token,
     };
     let mut scans = tokio::task::JoinSet::new();
@@ -2011,27 +2052,27 @@ async fn try_switch_fc_binding(
         });
     }
     let mut detail = match scan_fc_switch(catalog, discover, probe, &request).await {
-        Ok(()) => return Ok(true),
+        Ok(()) => return Ok(()),
         Err(detail) => detail,
     };
     while let Some(result) = scans.join_next().await {
         match result {
-            Ok(Ok(())) => return Ok(true),
+            Ok(Ok(())) => return Ok(()),
             Ok(Err(error)) => detail = format!("{detail}；{error}"),
             Err(error) => detail = format!("{detail}；{error}"),
         }
     }
-    // A peer can commit and lose its reply. Verify the token before deciding
-    // to mark the original request blocked.
-    if catalog
-        .onboard_fc_switch_record(serial, token)
+    // A peer can commit and lose its reply. Only the original
+    // Preparing token can report that the read-only probe failed.
+    catalog
+        .mark_onboard_fc_probe_failed(
+            record,
+            token,
+            &format!("changer_fc_switch_blocked: {detail}"),
+        )
         .await
-        .map_err(|error| error.to_string())?
-        .is_none()
-    {
-        return Ok(true);
-    }
-    Err(detail)
+        .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 async fn scan_fc_switch(
@@ -2790,25 +2831,15 @@ fn run_library_attacher_loop(
             LibraryHookEvent::NoDeviceCandidate {
                 serial,
                 device,
+                observation,
+                minimum_absence,
                 completion: _completion,
             } => {
-                if device == serial {
-                    match backend.try_fc_switch(&serial) {
-                        Ok(true) => continue,
-                        Ok(false) => {}
-                        Err(reason) => {
-                            backend.mark_blocked(
-                                &serial,
-                                &format!("changer_fc_switch_blocked: {reason}"),
-                            );
-                            continue;
-                        }
-                    }
+                if let Err(reason) =
+                    backend.inspect_device_absence(&serial, &device, &observation, minimum_absence)
+                {
+                    warn!("复核带库 {serial} 设备 {device} 的探测状态失败：{reason}");
                 }
-                backend.mark_blocked(
-                    &serial,
-                    &format!("device_not_visible({device}): 暂无可唯一绑定设备的在线执行节点"),
-                );
             }
             LibraryHookEvent::ReadReclaimPlacement { serial, reply } => {
                 let _ = reply.send(backend.read_reclaim_placement(&serial));

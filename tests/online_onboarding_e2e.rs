@@ -125,6 +125,25 @@ impl ClusterHarness {
         lock_devices: NodeLockDevicesHook,
         load_suffix_from_fdb: Option<&str>,
     ) -> Self {
+        Self::start_with_cooldown(
+            root,
+            catalog,
+            topology,
+            lock_devices,
+            load_suffix_from_fdb,
+            Duration::from_millis(50),
+        )
+        .await
+    }
+
+    async fn start_with_cooldown(
+        root: PathBuf,
+        catalog: Arc<ManagedCatalog>,
+        topology: SimTopology,
+        lock_devices: NodeLockDevicesHook,
+        load_suffix_from_fdb: Option<&str>,
+        cooldown: Duration,
+    ) -> Self {
         let ids = vec![1u64, 2, 3];
         let group = fdb_cluster_group(&ids);
         let loaded_entries = if let Some(suffix) = load_suffix_from_fdb {
@@ -289,7 +308,7 @@ impl ClusterHarness {
                 heartbeat_ticks: 1,
                 status_file: None,
                 directory_file: None,
-                cooldown: Duration::from_millis(50),
+                cooldown,
                 snapshot: SnapshotPolicy {
                     entries: 1000,
                     bytes: 16 << 20,
@@ -1135,39 +1154,100 @@ async fn post_admission_device_lock_fault_blocks_preserves_fdb_and_recovers_in_p
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn post_admission_changer_fence_fault_blocks_and_recovers_in_place() {
+    exercise_manual_resume_with_cooldown(false).await;
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn post_admission_changer_fence_fault_switches_port_with_one_retry() {
+    exercise_manual_resume_with_cooldown(true).await;
+}
+
+async fn exercise_manual_resume_with_cooldown(switch_port: bool) {
+    use tape_rs::scsi::cdb::opcode;
+    use tape_rs::scsi::onboarding_test_fixture::{Fault, FaultAction};
+
     let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
     boot_fdb();
     let catalog = Arc::new(ManagedCatalog::open(Some(&cluster_file)).unwrap());
 
     let suffix = &Uuid::new_v4().simple().to_string()[..8];
     let lib_serial = format!("FNC-{suffix}");
-    let drv1 = format!("DRVF1-{suffix}");
-    let sim_lib = SimLibrary::with_serials(lib_serial.clone(), vec![drv1], 2, 1);
+    let drive = format!("DRVF1-{suffix}");
+    let sim_lib = SimLibrary::with_serials(lib_serial.clone(), vec![drive.clone()], 2, 1);
     sim_lib.enable_changer_pr();
 
     let topology = SimTopology::new();
-    attach_sim_library(&topology, &sim_lib, 10, &[None]);
+    let original = "0x5000a00000000001";
+    let alternate = "0x5000a00000000002";
+    let original_inventory_failed = Arc::new(AtomicBool::new(false));
+    topology.attach_custom(1, "/dev/sg10", Some(lib_serial.clone()), Some(original), {
+        let sim_lib = sim_lib.clone();
+        let original_inventory_failed = original_inventory_failed.clone();
+        move || {
+            let changer = sim_lib.changer_as(1);
+            if original_inventory_failed.load(Ordering::Acquire) {
+                // Keep INQUIRY and PR IN available on the original nexus.
+                for opcode in [opcode::READ_ELEMENT_STATUS, opcode::PERSISTENT_RESERVE_OUT] {
+                    changer.inject(Fault {
+                        opcode,
+                        action: FaultAction::HostError(3),
+                        after: 0,
+                        remaining: 0,
+                    });
+                }
+            }
+            Ok(Box::new(changer))
+        }
+    });
+    let drive_offline = Arc::new(AtomicBool::new(false));
+    topology.attach_custom(1, "/dev/sg11", Some(drive.clone()), None, {
+        let sim_lib = sim_lib.clone();
+        let drive_offline = drive_offline.clone();
+        move || {
+            if drive_offline.load(Ordering::Acquire) {
+                return Err(tape_rs::error::TapeError::ScsiHost(3));
+            }
+            Ok(Box::new(sim_lib.drive_as(0, 1)))
+        }
+    });
+    if switch_port {
+        sim_lib.set_changer_pr_nexus(2, 0x5000000000000001, 2);
+        topology.attach_changer(1, "/dev/sg12", &sim_lib, 2, Some(alternate));
+    }
 
     // Install an external PR on the changer right after preflight & FDB admission,
     // inside lock_devices (before changer actor spawns), so changer fencing deterministically fails.
     let injected = Arc::new(AtomicBool::new(false));
     let injected_hook = injected.clone();
     let sim_for_hook = sim_lib.clone();
+    let drive_offline_hook = drive_offline.clone();
     let ext_key = reservation::ReservationKey(0xDEAD_BEEF_0000_0077u64);
     let lock_hook: LockDevicesHook = Arc::new(move |_| {
         if !injected_hook.swap(true, Ordering::SeqCst) {
+            drive_offline_hook.store(true, Ordering::Release);
             let ext_changer = sim_for_hook.changer_as(99);
             reservation::fence(&ext_changer, ext_key).unwrap();
         }
         Ok(Vec::new())
     });
 
-    let cluster =
-        ClusterHarness::start_zero_library_with_lock(catalog.clone(), topology, lock_hook).await;
+    let cluster = ClusterHarness::start_with_cooldown(
+        std::env::temp_dir().join(format!("onboard-e2e-{}", Uuid::new_v4())),
+        catalog.clone(),
+        topology.clone(),
+        Arc::new(move |_, cfg| lock_hook(cfg)),
+        None,
+        // Preserve the production ordering: cooldown lasts longer than the
+        // coordinator's two-lease missing-candidate window.
+        Duration::from_secs(12),
+    )
+    .await;
     let addr = cluster.follower_addr();
 
     let req_body = json!({
-        "name": "fence-recovery-lib"
+        "name": "fence-recovery-lib",
+        "changer_target_port": original,
     });
     let (st, admit_body) = http_request(
         addr,
@@ -1197,9 +1277,47 @@ async fn post_admission_changer_fence_fault_blocks_and_recovers_in_place() {
         "FDB library record must NOT be deleted on changer fence blocked"
     );
 
-    // Clear external PR on changer, then resume in-place with original operation UUID.
+    let pr_out_count = || {
+        topology
+            .command_log()
+            .iter()
+            .filter(|(_, _, op)| *op == tape_rs::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT)
+            .count()
+    };
+    let before_pause = pr_out_count();
+    let before_original_pr_out = topology
+        .command_log()
+        .iter()
+        .filter(|(_, path, op)| {
+            path == "/dev/sg10" && *op == tape_rs::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT
+        })
+        .count();
+    drive_offline.store(false, Ordering::Release);
+    let drive_scope = format!("@drive/{lib_serial}/{drive}");
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !cluster.nodes[0]
+        .attached_statuses
+        .lock()
+        .unwrap()
+        .get(&drive_scope)
+        .is_some_and(|status| {
+            let status = status.lock().unwrap();
+            status.executor.is_none() && status.local.contains("带库纳管正在等待续跑")
+        })
+    {
+        assert!(Instant::now() < deadline, "磁带机没有进入暂停后的冷却");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        pr_out_count(),
+        before_pause,
+        "default pause dispatched PR OUT"
+    );
+
+    // Clear the external reservation and submit the same serial once.
     let ext_changer = sim_lib.changer_as(99);
     reservation::release_and_unregister(&ext_changer, ext_key).unwrap();
+    original_inventory_failed.store(switch_port, Ordering::Release);
 
     let (st, resumed_body) = http_request(
         addr,
@@ -1214,6 +1332,36 @@ async fn post_admission_changer_fence_fault_blocks_and_recovers_in_place() {
 
     let online_body = wait_onboard_online(addr, &lib_serial).await;
     assert_eq!(online_body["phase"], "online");
+    assert_eq!(online_body["namespace"], blocked_body["namespace"]);
+    assert_eq!(
+        online_body["changer_target_port"],
+        if switch_port { alternate } else { original }
+    );
+    if switch_port {
+        assert_eq!(
+            topology
+                .command_log()
+                .iter()
+                .filter(|(_, path, op)| {
+                    path == "/dev/sg10" && *op == tape_rs::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT
+                })
+                .count(),
+            before_original_pr_out,
+            "旧路径在切换后不得发出 PR OUT"
+        );
+    }
+    assert!(
+        reservation::read_status(&sim_lib.changer_as(1))
+            .unwrap()
+            .holder
+            .is_some()
+    );
+    assert!(
+        reservation::read_status(&sim_lib.drive_as(0, 1))
+            .unwrap()
+            .holder
+            .is_some()
+    );
 
     let ns_str = ns.to_string();
     let (st, show_body) = http_request(

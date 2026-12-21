@@ -9,6 +9,14 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "fdb")]
+use crate::managed_catalog::LibraryOnboardRecord;
+#[cfg(feature = "fdb")]
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
 use raft::eraftpb::EntryType;
 use raft::{Config, RawNode, StateRole, Storage as _};
 use serde_json::{Value, json};
@@ -60,10 +68,13 @@ pub enum LibraryHookEvent {
         revision: u64,
         index: u64,
     },
-    /// 共享 Raft Leader 等待候选刷新后，设备仍无健康的执行节点。
+    /// 共享 Raft Leader 对缺失的设备探测或机械手执行资格进行有界复核。
+    #[cfg(feature = "fdb")]
     NoDeviceCandidate {
         serial: String,
         device: String,
+        observation: Arc<DeviceAbsenceObservation>,
+        minimum_absence: Duration,
         completion: Sender<()>,
     },
     /// 查询已固定的回收驱动器布局，即使 Leader 本机没有带库执行器。
@@ -83,6 +94,55 @@ pub enum LibraryHookEvent {
         /// 快照 `controls` 中存在但本节点 `running` 尚未挂载的非 `@` 带库序列号。
         restored_serials: Vec<String>,
     },
+}
+
+#[cfg(feature = "fdb")]
+#[derive(Debug)]
+pub struct DeviceAbsenceObservation {
+    pub(crate) visible: bool,
+    pub(crate) active: AtomicBool,
+    basis: Mutex<Option<(LibraryOnboardRecord, Instant)>>,
+}
+
+#[cfg(feature = "fdb")]
+impl DeviceAbsenceObservation {
+    pub(crate) fn confirms(&self, record: &LibraryOnboardRecord, minimum: Duration) -> bool {
+        let mut basis = self.basis.lock().unwrap();
+        match basis.as_ref() {
+            Some((observed, since)) if observed == record => since.elapsed() >= minimum,
+            _ => {
+                *basis = Some((record.clone(), Instant::now()));
+                false
+            }
+        }
+    }
+}
+
+#[cfg(feature = "fdb")]
+struct DeviceAbsence {
+    observation: Arc<DeviceAbsenceObservation>,
+    next_notice: Instant,
+}
+
+#[cfg(feature = "fdb")]
+impl DeviceAbsence {
+    fn new(visible: bool, now: Instant) -> Self {
+        Self {
+            observation: Arc::new(DeviceAbsenceObservation {
+                visible,
+                active: AtomicBool::new(true),
+                basis: Mutex::new(None),
+            }),
+            next_notice: now,
+        }
+    }
+}
+
+#[cfg(feature = "fdb")]
+impl Drop for DeviceAbsence {
+    fn drop(&mut self) {
+        self.observation.active.store(false, Ordering::Release);
+    }
 }
 
 #[cfg(feature = "fdb")]
@@ -1246,9 +1306,9 @@ pub fn run_with_library_hook(
         .unwrap_or_default();
     // 未能本地挂载的设备仍参与集群调度。本机没有执行器或执行许可。
     #[cfg(feature = "fdb")]
-    let mut no_candidate_since = BTreeMap::<String, Instant>::new();
+    let mut device_absences = BTreeMap::<String, DeviceAbsence>::new();
     #[cfg(feature = "fdb")]
-    let mut candidate_notice: Option<Receiver<()>> = None;
+    let mut candidate_notice: Option<(String, Arc<DeviceAbsenceObservation>, Receiver<()>)> = None;
     let mut remote_schedulers = BTreeMap::<String, Coordinator>::new();
     let validity = cfg
         .coordination
@@ -1636,51 +1696,69 @@ pub fn run_with_library_hook(
                 scheduler.observe(control, true);
             }
         }
-        let placement_input: BTreeMap<_, _> = running
+        let coordinators = running
             .iter()
             .filter(|(id, _)| id.as_str() != GATEWAY)
             .map(|(id, r)| (id, &r.coordinator))
-            .chain(remote_schedulers.iter())
+            .chain(remote_schedulers.iter());
+        let placement_input: BTreeMap<_, _> = coordinators
+            .clone()
             .map(|(id, coordinator)| (id.clone(), coordinator.placement_input(&state.controls[id])))
             .collect();
         #[cfg(feature = "fdb")]
         if let (Some(hook), Some(validity)) = (&on_register_library, validity) {
             if node.raft.state == StateRole::Leader && shutdown.is_none() {
                 let now = Instant::now();
-                no_candidate_since.retain(|id, _| {
-                    placement_input
-                        .get(id)
-                        .is_some_and(|scope| scope.candidates.is_empty())
-                });
-                for (id, placement) in &placement_input {
-                    if placement.candidates.is_empty() && state.controls[id].executor.is_none() {
-                        no_candidate_since.entry(id.clone()).or_insert(now);
-                    } else {
-                        no_candidate_since.remove(id);
+                device_absences.retain(|id, _| placement_input.contains_key(id));
+                for (id, coordinator) in coordinators {
+                    let control = &state.controls[id];
+                    if control.executor.is_some() || !placement_input[id].candidates.is_empty() {
+                        device_absences.remove(id);
+                        continue;
+                    }
+                    let visible = coordinator.has_visible_device(control, now);
+                    if visible && placement::drive_scope_parts(id).is_some() {
+                        device_absences.remove(id);
+                        continue;
+                    }
+                    // A changer that answers inquiry can still fail DVCID or PR
+                    // checks. Keep the FC probe when all executor candidates are absent.
+                    let missing = device_absences
+                        .entry(id.clone())
+                        .or_insert_with(|| DeviceAbsence::new(visible, now));
+                    if missing.observation.visible != visible {
+                        *missing = DeviceAbsence::new(visible, now);
                     }
                 }
                 // Keep at most one periodic notice queued or in flight, even
                 // when the attacher is blocked on FDB. Revisit the oldest scope.
-                if candidate_notice
-                    .as_ref()
-                    .is_none_or(|done| !matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)))
-                    && let Some((id, since)) = no_candidate_since
+                if candidate_notice.as_ref().is_some_and(|(_, _, done)| {
+                    !matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty))
+                }) && let Some((id, observation, _)) = candidate_notice.take()
+                    && let Some(missing) = device_absences.get_mut(&id)
+                    && Arc::ptr_eq(&missing.observation, &observation)
+                {
+                    missing.next_notice = now + validity * 2;
+                }
+                if candidate_notice.is_none()
+                    && let Some((id, missing)) = device_absences
                         .iter_mut()
-                        .min_by_key(|(_, since)| **since)
-                    && now.duration_since(*since) >= validity * 2
+                        .min_by_key(|(_, missing)| missing.next_notice)
+                    && now >= missing.next_notice
                 {
                     let (serial, device) = placement::drive_scope_parts(id).unwrap_or((id, id));
                     let (completion, done) = mpsc::channel();
                     let _ = hook.send(LibraryHookEvent::NoDeviceCandidate {
                         serial: serial.to_owned(),
                         device: device.to_owned(),
+                        observation: missing.observation.clone(),
+                        minimum_absence: validity * 2,
                         completion,
                     });
-                    candidate_notice = Some(done);
-                    *since = now;
+                    candidate_notice = Some((id.clone(), missing.observation.clone(), done));
                 }
             } else {
-                no_candidate_since.clear();
+                device_absences.clear();
             }
         }
         #[cfg(feature = "fdb")]
@@ -1812,6 +1890,12 @@ pub fn run_with_library_hook(
                     },
                 )) = decode_command(&entry.data, &state.default_library)
             {
+                #[cfg(feature = "fdb")]
+                device_absences.retain(|id, _| {
+                    id != &changer_serial
+                        && !placement::drive_scope_parts(id)
+                            .is_some_and(|(serial, _)| serial == changer_serial)
+                });
                 let _ = hook.send(LibraryHookEvent::Register(LibraryConfig {
                     changer_serial,
                     changer_target_port,
@@ -1830,6 +1914,12 @@ pub fn run_with_library_hook(
                     },
                 )) = decode_command(&entry.data, &state.default_library)
             {
+                #[cfg(feature = "fdb")]
+                device_absences.retain(|id, _| {
+                    id != &changer_serial
+                        && !placement::drive_scope_parts(id)
+                            .is_some_and(|(serial, _)| serial == changer_serial)
+                });
                 let _ = hook.send(LibraryHookEvent::FcBinding {
                     library: LibraryConfig {
                         changer_serial,

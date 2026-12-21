@@ -2,6 +2,7 @@
 //! current onboarding records.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -864,12 +865,25 @@ pub(super) async fn active_context(
     Ok(epoch)
 }
 
+#[derive(Clone, Copy)]
+enum AbsenceAuthority<'a> {
+    Device(&'a AtomicBool),
+    FcProbe(Uuid),
+}
+
+fn next_onboard_update(current: &LibraryOnboardRecord, now: u64) -> u64 {
+    // Distinguish resumed attempts even when their timestamps share a
+    // millisecond or the HTTP request is served by a different node.
+    now.max(current.updated_at_millis.saturating_add(1))
+}
+
 fn transition_onboard_record(
     mut current: LibraryOnboardRecord,
     target: LibraryOnboardPhase,
     reason: Option<String>,
     updated_at_millis: u64,
 ) -> Result<LibraryOnboardRecord> {
+    let updated_at_millis = next_onboard_update(&current, updated_at_millis);
     match (current.phase, target) {
         (LibraryOnboardPhase::Online, LibraryOnboardPhase::Online) => Ok(current),
         (LibraryOnboardPhase::Online, _) => {
@@ -913,6 +927,7 @@ impl ManagedCatalog {
     pub(crate) async fn start_onboard_fc_switch(
         &self,
         basis: &LibraryOnboardRecord,
+        observation_active: Option<&AtomicBool>,
     ) -> Result<Uuid> {
         let serial = &basis.changer_serial;
         let token = Uuid::new_v4();
@@ -923,8 +938,7 @@ impl ManagedCatalog {
                         let current = pending_onboard_at(&tr, serial)
                             .await?
                             .ok_or(CatalogError::Incomplete)?;
-                        if current.namespace != basis.namespace
-                            || current.changer_target_port != basis.changer_target_port
+                        if current != *basis
                             || current.changer_target_port.is_none()
                             || !may_advance_onboard_at(&tr, &current).await?
                         {
@@ -942,20 +956,24 @@ impl ManagedCatalog {
                             return Err(CatalogError::PoolBusy);
                         }
                         let key = onboard_fc_switch_key(serial);
-                        let (revision, previous_index) =
-                            match onboard_fc_switch_at(&tr, serial).await? {
-                                Some(OnboardFcSwitch::Preparing { token, .. }) => return Ok(token),
-                                Some(OnboardFcSwitch::AwaitingRaft(_)) => {
-                                    return Err(CatalogError::OnboardPaused);
-                                }
-                                Some(OnboardFcSwitch::Active { revision, index }) => (
-                                    revision
-                                        .checked_add(1)
-                                        .ok_or(CatalogError::Corrupt("FC 切换代次溢出"))?,
-                                    Some(index),
-                                ),
-                                None => (1, None),
-                            };
+                        let stage = onboard_fc_switch_at(&tr, serial).await?;
+                        if observation_active.is_some_and(|active| !active.load(Ordering::Acquire))
+                        {
+                            return Err(CatalogError::OnboardPaused);
+                        }
+                        let (revision, previous_index) = match stage {
+                            Some(OnboardFcSwitch::Preparing { token, .. }) => return Ok(token),
+                            Some(OnboardFcSwitch::AwaitingRaft(_)) => {
+                                return Err(CatalogError::OnboardPaused);
+                            }
+                            Some(OnboardFcSwitch::Active { revision, index }) => (
+                                revision
+                                    .checked_add(1)
+                                    .ok_or(CatalogError::Corrupt("FC 切换代次溢出"))?,
+                                Some(index),
+                            ),
+                            None => (1, None),
+                        };
                         tr.set(
                             &key,
                             &serde_json::to_vec(&OnboardFcSwitch::Preparing {
@@ -1124,7 +1142,7 @@ impl ManagedCatalog {
                         current.changer_target_port = Some(port.to_owned());
                         current.phase = LibraryOnboardPhase::Onboarding;
                         current.reason = None;
-                        current.updated_at_millis = ts;
+                        current.updated_at_millis = next_onboard_update(&current, ts);
                         tr.set(&library_key, &encode_library(&library));
                         tr.set(
                             &onboard_record_key(serial),
@@ -1513,6 +1531,7 @@ impl ManagedCatalog {
     ) -> Result<LibraryOnboardOutcome> {
         let input = validate_onboard_input(input)?;
         let ts = now_millis();
+        let resumed_probe_token = Uuid::new_v4();
         self.db
             .run(|tr, _| {
                 let input = &input;
@@ -1537,6 +1556,24 @@ impl ManagedCatalog {
                                     .ok_or(CatalogError::Incomplete)?;
                                 let route = routing::decode_active(&route_raw)?;
                                 if existing.phase == LibraryOnboardPhase::Blocked {
+                                    // Replace the old read-only scan's token while
+                                    // keeping the original device dispatch frozen.
+                                    if let Some(OnboardFcSwitch::Preparing {
+                                        revision,
+                                        previous_index,
+                                        ..
+                                    }) = onboard_fc_switch_at(&tr, serial).await?
+                                    {
+                                        tr.set(
+                                            &onboard_fc_switch_key(serial),
+                                            &serde_json::to_vec(&OnboardFcSwitch::Preparing {
+                                                token: resumed_probe_token,
+                                                revision,
+                                                previous_index,
+                                            })
+                                            .unwrap(),
+                                        );
+                                    }
                                     let resumed = transition_onboard_record(
                                         existing,
                                         LibraryOnboardPhase::Onboarding,
@@ -1925,8 +1962,38 @@ impl ManagedCatalog {
         changer_serial: &str,
         reason: &str,
     ) -> Result<Option<LibraryOnboardRecord>> {
-        self.update_library_onboard_blocked_by_serial(changer_serial, reason, None)
+        self.update_library_onboard_blocked_by_serial(changer_serial, reason, None, None)
             .await
+    }
+
+    pub(crate) async fn mark_onboard_device_absent(
+        &self,
+        basis: &LibraryOnboardRecord,
+        observation_active: &AtomicBool,
+        reason: &str,
+    ) -> Result<Option<LibraryOnboardRecord>> {
+        self.update_library_onboard_blocked_by_serial(
+            &basis.changer_serial,
+            reason,
+            None,
+            Some((basis, AbsenceAuthority::Device(observation_active))),
+        )
+        .await
+    }
+
+    pub(crate) async fn mark_onboard_fc_probe_failed(
+        &self,
+        basis: &LibraryOnboardRecord,
+        token: Uuid,
+        reason: &str,
+    ) -> Result<Option<LibraryOnboardRecord>> {
+        self.update_library_onboard_blocked_by_serial(
+            &basis.changer_serial,
+            reason,
+            None,
+            Some((basis, AbsenceAuthority::FcProbe(token))),
+        )
+        .await
     }
 
     pub(crate) async fn mark_device_onboard_blocked(
@@ -1941,6 +2008,7 @@ impl ManagedCatalog {
             serial,
             reason,
             Some((route, device, claim, false)),
+            None,
         )
         .await
     }
@@ -1956,6 +2024,7 @@ impl ManagedCatalog {
             changer_serial,
             reason,
             Some((route, changer_serial, claim, true)),
+            None,
         )
         .await
     }
@@ -1965,6 +2034,7 @@ impl ManagedCatalog {
         changer_serial: &str,
         reason: &str,
         authority: Option<(ActiveLibraryRoute, &str, DeviceClaim, bool)>,
+        absence: Option<(&LibraryOnboardRecord, AbsenceAuthority<'_>)>,
     ) -> Result<Option<LibraryOnboardRecord>> {
         control::validate_physical_serial(changer_serial)?;
         let reason = reason.to_owned();
@@ -1979,6 +2049,32 @@ impl ManagedCatalog {
                             else {
                                 return Ok(None);
                             };
+                            if let Some((basis, authority)) = absence {
+                                if current != *basis
+                                    || (current.reason.as_deref() != Some(ONBOARD_PROOF_TIMEOUT)
+                                        && !may_advance_onboard_at(&tr, &current).await?)
+                                {
+                                    return Ok(Some(current));
+                                }
+                                let stage = onboard_fc_switch_at(&tr, changer_serial).await?;
+                                let valid = match authority {
+                                    AbsenceAuthority::Device(active) => {
+                                        !matches!(stage, Some(OnboardFcSwitch::AwaitingRaft(_)))
+                                            && active.load(Ordering::Acquire)
+                                    }
+                                    // Preparing quiesces the original actor, which can
+                                    // invalidate the local observation. The freeze token
+                                    // and unchanged attempt govern the probe's result.
+                                    AbsenceAuthority::FcProbe(token) => matches!(
+                                        stage,
+                                        Some(OnboardFcSwitch::Preparing { token: saved, .. })
+                                        if saved == token
+                                    ),
+                                };
+                                if !valid {
+                                    return Ok(Some(current));
+                                }
+                            }
                             if let Some((route, device, claim, serving_changer)) = authority {
                                 let ns = routing::require_expected_active_namespace(
                                     &tr,
@@ -2398,7 +2494,10 @@ mod tests {
                 ),
             ])
         };
-        let token = catalog.start_onboard_fc_switch(&record).await.unwrap();
+        let token = catalog
+            .start_onboard_fc_switch(&record, None)
+            .await
+            .unwrap();
         let rebound = catalog
             .commit_onboard_fc_switch(&record, token, alternate, &proof(&b), None)
             .await
@@ -2413,7 +2512,10 @@ mod tests {
             .confirm_onboard_raft_registration_at(&authority.to_library_config(), 1, 20)
             .await
             .unwrap();
-        let token = catalog.start_onboard_fc_switch(&rebound).await.unwrap();
+        let token = catalog
+            .start_onboard_fc_switch(&rebound, None)
+            .await
+            .unwrap();
         catalog
             .commit_onboard_fc_switch(&rebound, token, original, &proof(&a), None)
             .await
@@ -2463,7 +2565,10 @@ mod tests {
             .await
             .unwrap();
         let empty = || crate::scsi::reservation::PrRegistrationEvidence::empty_for_test();
-        let token = catalog.start_onboard_fc_switch(&record).await.unwrap();
+        let token = catalog
+            .start_onboard_fc_switch(&record, None)
+            .await
+            .unwrap();
         assert!(
             !catalog
                 .may_advance_onboard_device(&serial, &serial)
@@ -3272,6 +3377,129 @@ mod tests {
                 .phase,
             LibraryOnboardPhase::Online
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开设备"]
+    async fn fdb_delayed_absence_cannot_block_a_new_manual_attempt() {
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        boot_fdb();
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let id = Uuid::new_v4();
+        let serial = format!("ABS-{id}");
+        let input = LibraryOnboardInput {
+            changer_serial: serial.clone(),
+            namespace: id,
+            name: None,
+            changer_target_port: Some("0x5000a00000000001".into()),
+            requested_changer_target_port: None,
+            auto_resume: None,
+            drive_serials: vec![format!("DRV-{id}")],
+        };
+        let LibraryOnboardOutcome::Admitted { record: first, .. } =
+            catalog.admit_library_onboard(input.clone()).await.unwrap()
+        else {
+            panic!("首次纳管未受理");
+        };
+        let active = AtomicBool::new(true);
+        let old_token = catalog
+            .start_onboard_fc_switch(&first, Some(&active))
+            .await
+            .unwrap();
+        let blocked = catalog
+            .mark_onboard_fc_probe_failed(&first, old_token, "changer_fc_switch_blocked")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(blocked.phase, LibraryOnboardPhase::Blocked);
+
+        let LibraryOnboardOutcome::Resumed {
+            record: resumed, ..
+        } = catalog.admit_library_onboard(input).await.unwrap()
+        else {
+            panic!("默认模式未响应重提");
+        };
+        assert_eq!(resumed.namespace, first.namespace);
+        assert!(resumed.updated_at_millis > first.updated_at_millis);
+        assert!(
+            catalog
+                .onboard_fc_switch_record(&serial, old_token)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !catalog
+                .may_advance_onboard_device(&serial, &serial)
+                .await
+                .unwrap()
+        );
+        let fresh_token = catalog
+            .start_onboard_fc_switch(&resumed, Some(&active))
+            .await
+            .unwrap();
+        assert_ne!(fresh_token, old_token);
+        assert_eq!(
+            catalog
+                .onboard_fc_switch_record(&serial, fresh_token)
+                .await
+                .unwrap(),
+            Some(resumed.clone())
+        );
+        let unchanged = catalog
+            .mark_onboard_fc_probe_failed(&resumed, old_token, "stale probe")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged, resumed);
+        let alternate = "0x5000a00000000002";
+        assert!(matches!(
+            catalog
+                .commit_onboard_fc_switch(&first, old_token, alternate, &BTreeMap::new(), None)
+                .await
+                .unwrap_err()
+                .domain(),
+            CatalogError::OwnerFenced
+        ));
+        let unchanged = catalog
+            .mark_onboard_device_absent(&first, &active, "stale")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged, resumed);
+        assert!(matches!(
+            catalog
+                .start_onboard_fc_switch(&first, Some(&active))
+                .await
+                .unwrap_err()
+                .domain(),
+            CatalogError::OnboardPaused
+        ));
+
+        active.store(false, Ordering::Release);
+        let unchanged = catalog
+            .mark_onboard_device_absent(&resumed, &active, "expired")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged, resumed);
+        assert!(matches!(
+            catalog
+                .start_onboard_fc_switch(&resumed, Some(&active))
+                .await
+                .unwrap_err()
+                .domain(),
+            CatalogError::OnboardPaused
+        ));
+
+        active.store(true, Ordering::Release);
+        let blocked = catalog
+            .mark_onboard_device_absent(&resumed, &active, "persistent")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(blocked.phase, LibraryOnboardPhase::Blocked);
+        assert_eq!(blocked.namespace, resumed.namespace);
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@ use super::executor::{ExecEvent, ExecRequest};
 use super::node::{CoordinationConfig, propose};
 use super::permission::{Permission, Phase};
 use super::raft_store::RaftStorageView;
-use super::state::{Command, ControlState};
+use super::state::{Candidate, Command, ControlState};
 use crate::error::{Result, TapeError};
 
 const OWNER_CHECKS_PER_VALIDITY: u32 = 4;
@@ -473,14 +473,29 @@ impl Coordinator {
     }
 
     fn fresh(&self, ctl: &ControlState, id: u64, now: Instant) -> bool {
-        ctl.candidates.get(&id).is_some_and(|c| {
-            c.group == self.cfg.group
-                && c.eligible
-                && self.capabilities.get(&id).is_some_and(|(inst, seq, at)| {
-                    *inst == c.instance
-                        && *seq == c.sequence
+        ctl.candidates
+            .get(&id)
+            .is_some_and(|c| c.eligible && self.fresh_capability(id, c, now))
+    }
+
+    fn fresh_capability(&self, id: u64, candidate: &Candidate, now: Instant) -> bool {
+        candidate.group == self.cfg.group
+            && self
+                .capabilities
+                .get(&id)
+                .is_some_and(|(instance, sequence, at)| {
+                    *instance == candidate.instance
+                        && *sequence == candidate.sequence
                         && now.duration_since(*at) < self.cfg.validity * 2
                 })
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(super) fn has_visible_device(&self, ctl: &ControlState, now: Instant) -> bool {
+        // Dynamic device actors report one slot after successfully opening the
+        // scoped device. Eligibility also requires warm-up and fence cooldown.
+        ctl.candidates.iter().any(|(&id, candidate)| {
+            candidate.drives > 0 && self.fresh_capability(id, candidate, now)
         })
     }
 
@@ -1119,6 +1134,34 @@ mod placement_tests {
         let before = case.node.raft.raft_log.last_index();
         case.tick();
         assert_eq!(case.node.raft.raft_log.last_index(), before);
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn device_visibility_uses_fresh_probe_evidence_during_fence_cooldown() {
+        let mut case = Case::new();
+        for candidate in case.control.candidates.values_mut() {
+            candidate.eligible = false;
+        }
+        case.control.candidates.get_mut(&1).unwrap().group = "other".into();
+        case.control.candidates.get_mut(&2).unwrap().instance += 1;
+        let now = Instant::now();
+        assert!(case.coordinator.has_visible_device(&case.control, now));
+        assert!(
+            case.coordinator
+                .placement_input(&case.control)
+                .candidates
+                .is_empty()
+        );
+
+        let candidate = case.control.candidates.get_mut(&3).unwrap();
+        candidate.drives = 0;
+        assert!(!case.coordinator.has_visible_device(&case.control, now));
+
+        case.control.candidates.get_mut(&3).unwrap().drives = 1;
+        case.coordinator.capabilities.get_mut(&3).unwrap().2 =
+            now - case.coordinator.cfg.validity * 2;
+        assert!(!case.coordinator.has_visible_device(&case.control, now));
     }
 
     #[test]
