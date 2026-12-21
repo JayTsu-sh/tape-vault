@@ -2144,6 +2144,9 @@ fn probe_target_identity(
         if probe_unavailable(&error) {
             on_unavailable();
         }
+        if scoped_changer_read && probe_unavailable(&error) {
+            return failed_inquiry("打开设备", error);
+        }
         if matches!(
             error,
             TapeError::OwnershipLost { .. } | TapeError::ReservationConflict { .. }

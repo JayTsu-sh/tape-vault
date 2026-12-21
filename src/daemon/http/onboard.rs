@@ -2296,11 +2296,7 @@ impl FcNodeEvidence {
                 .and_then(|d| read_fc_registration_evidence(d.as_ref()))
             {
                 Ok(pr) => pr,
-                Err(
-                    TapeError::ScsiHost(_)
-                    | TapeError::Busy { .. }
-                    | TapeError::ScopedInquiryUnavailable { .. },
-                ) => continue,
+                Err(error) if fc_read_unavailable(&error) => continue,
                 Err(error) => return Err(error.to_string()),
             };
             if crate::daemon::discovery::PrObservation::from_status(&proof.status) != drive.pr {
@@ -2346,7 +2342,7 @@ impl FcNodeEvidence {
                         self.changers.insert(port.clone(), pr);
                         continue;
                     }
-                    Err(FcSwitchProofError::Path(error)) if !fc_switch_ownership_error(&error) => {
+                    Err(FcSwitchProofError::Path(error)) if fc_read_unavailable(&error) => {
                         continue;
                     }
                     Err(FcSwitchProofError::Path(error)) => return Err(error.to_string()),
@@ -2360,8 +2356,8 @@ impl FcNodeEvidence {
                     .and_then(|d| read_fc_registration_evidence(d.as_ref()))
                 {
                     Ok(pr) => self.original_pr = Some(pr),
-                    Err(e) if fc_switch_ownership_error(&e) => return Err(e.to_string()),
-                    Err(_) => {}
+                    Err(e) if fc_read_unavailable(&e) => {}
+                    Err(e) => return Err(e.to_string()),
                 }
             }
         }
@@ -2592,10 +2588,12 @@ enum FcSwitchProofError {
     Scope(String),
 }
 
-fn fc_switch_ownership_error(error: &TapeError) -> bool {
+fn fc_read_unavailable(error: &TapeError) -> bool {
     matches!(
         error,
-        TapeError::ReservationConflict { .. } | TapeError::OwnershipLost { .. }
+        TapeError::ScsiHost(_)
+            | TapeError::Busy { .. }
+            | TapeError::ScopedInquiryUnavailable { .. }
     )
 }
 
@@ -3961,12 +3959,19 @@ mod tests {
         exercise_fc_switch_scope(SwitchScenario::ReopenWrongIdentity).await;
     }
 
+    #[tokio::test]
+    #[ignore = "隔离 FDB 与模拟设备"]
+    async fn fc_switch_stops_on_contradictory_full_status() {
+        exercise_fc_switch_scope(SwitchScenario::Inconsistent).await;
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SwitchScenario {
         PartialOriginal,
         DelayedReadback,
         AlternateIoError,
         AlternateConflict,
+        Inconsistent,
         ReopenIoError,
         ReopenWrongIdentity,
     }
@@ -4020,7 +4025,7 @@ mod tests {
 
         struct MissingFullStatus {
             inner: Box<dyn ScsiTransport + Send>,
-            conflict: bool,
+            scenario: SwitchScenario,
         }
         impl ScsiTransport for MissingFullStatus {
             fn pr_initiator_port(&self) -> Option<u64> {
@@ -4044,7 +4049,12 @@ mod tests {
                 if cdb[0] == opcode::PERSISTENT_RESERVE_IN
                     && cdb[1] == crate::scsi::reservation::SA_IN_READ_FULL_STATUS
                 {
-                    return if self.conflict {
+                    if self.scenario == SwitchScenario::Inconsistent {
+                        let response = self.inner.execute_read(cdb, data, timeout)?;
+                        data[0] ^= 1; // FULL STATUS generation contradicts READ KEYS.
+                        return Ok(response);
+                    }
+                    return if self.scenario == SwitchScenario::AlternateConflict {
                         Err(TapeError::ReservationConflict {
                             device: self.identity().to_owned(),
                         })
@@ -4081,6 +4091,7 @@ mod tests {
             scenario,
             SwitchScenario::AlternateIoError
                 | SwitchScenario::AlternateConflict
+                | SwitchScenario::Inconsistent
                 | SwitchScenario::ReopenIoError
                 | SwitchScenario::ReopenWrongIdentity
         );
@@ -4157,11 +4168,13 @@ mod tests {
                         }
                         if matches!(
                             scenario,
-                            SwitchScenario::AlternateIoError | SwitchScenario::AlternateConflict
+                            SwitchScenario::AlternateIoError
+                                | SwitchScenario::AlternateConflict
+                                | SwitchScenario::Inconsistent
                         ) {
                             return Ok(Box::new(MissingFullStatus {
                                 inner: Box::new(changer),
-                                conflict: scenario == SwitchScenario::AlternateConflict,
+                                scenario,
                             }));
                         }
                         Ok(Box::new(changer))
@@ -4275,10 +4288,14 @@ mod tests {
         let result = scan_fc_switch(&catalog, &path_b, &probe_b, &request).await;
         if matches!(
             scenario,
-            SwitchScenario::AlternateConflict | SwitchScenario::ReopenWrongIdentity
+            SwitchScenario::AlternateConflict
+                | SwitchScenario::ReopenWrongIdentity
+                | SwitchScenario::Inconsistent
         ) {
             let error = result.unwrap_err();
-            if scenario == SwitchScenario::AlternateConflict {
+            if scenario == SwitchScenario::Inconsistent {
+                assert!(error.contains("PR 完整状态"), "{error}");
+            } else if scenario == SwitchScenario::AlternateConflict {
                 assert!(error.contains("reservation conflict"), "{error}");
             } else {
                 assert!(error.contains("与缓存"), "{error}");

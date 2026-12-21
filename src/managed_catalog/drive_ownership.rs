@@ -510,9 +510,12 @@ pub(super) async fn settle_onboard_fc_switch_at(
     // still require every registration to belong to a recorded attempt.
     if let Some(original) = original_pr
         && (!original.status.keys.is_empty() || original.status.holder.is_some())
-        && !observations
-            .get(serial)
-            .is_some_and(|alternate| original.same_registrations(alternate))
+        && !observations.get(serial).is_some_and(|alternate| {
+            // Cross-check the two maps, without borrowing evidence from
+            // the old port to satisfy the new port's nexus check.
+            PrRegistrationEvidence::combine([original.clone(), alternate.clone()].into_iter())
+                .is_ok()
+        })
     {
         return Err(CatalogError::OnboardFenceUnconfirmed);
     }
