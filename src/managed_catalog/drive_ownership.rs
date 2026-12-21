@@ -118,22 +118,24 @@ async fn admit_quiesced_rekey(
         return Err(CatalogError::OwnerFenced);
     }
     let holder = saved.confirmed_holder(observed)?;
+    preserve_rekey_path(tr,ns,serial,device,&saved,holder);
     saved.advance_holder(tr, &key, holder);
     Ok(holder)
 }
 
 async fn advance_quiesced_holder(
-    tr: &Transaction,
-    key: &[u8],
+    tr: &Transaction,ns:Uuid,serial:&str,device:&str,
     prior: DeviceClaim,
     observed: &PrStatus,
 ) -> Result<Option<DeviceClaim>> {
-    if let Some(mut saved) = load_quiesced_device(tr, key)
+    let key=quiesced_device_key(ns,serial,device);
+    if let Some(mut saved) = load_quiesced_device(tr, &key)
         .await?
         .filter(|saved| saved.prior == prior)
         && let Ok(holder) = saved.confirmed_holder(observed)
     {
-        saved.advance_holder(tr, key, holder);
+        preserve_rekey_path(tr,ns,serial,device,&saved,holder);
+        saved.advance_holder(tr, &key, holder);
         return Ok(Some(holder));
     }
     Ok(None)
@@ -319,6 +321,21 @@ pub(super) fn onboard_changer_pr_receipt_key(ns: Uuid, serial: &str) -> Vec<u8> 
     key
 }
 
+// One predecessor per changer. This is dispatch evidence, never a holder
+// receipt: only a positive FULL STATUS from the original port can settle it.
+fn predecessor_path_key(ns:Uuid, serial:&str)->Vec<u8>{
+    let mut key=onboard_changer_pr_receipt_key(ns,serial);
+    key.extend_from_slice(b"/predecessor");
+    key
+}
+fn preserve_rekey_path(tr:&Transaction,ns:Uuid,serial:&str,device:&str,saved:&QuiescedDevice,holder:DeviceClaim){
+    if serial==device && holder!=saved.prior
+        && let Some((_,issue))=saved.target_issues.iter().find(|(target,_)|*target==holder)
+        && let Some((_,path))=saved.target_paths.iter().find(|(id,_)|id==issue) {
+        tr.set(&predecessor_path_key(ns,serial),&serde_json::to_vec(&(holder,path)).unwrap());
+    }
+}
+
 async fn can_retire_rekey(
     tr: &Transaction,
     stopped_key: &[u8],
@@ -375,6 +392,7 @@ async fn finish_device_fence(
         tr.clear(&stopped_key);
     }
     tr.clear(&ordinary_fence_key(ns, serial, device));
+    if device==serial {tr.clear(&predecessor_path_key(ns,serial));}
     Ok(())
 }
 
@@ -700,6 +718,8 @@ fn settle_onboard_fc_switch_device_at<'a>(
                     let nexus = if prior == claim {
                         nexus
                     } else {
+                        let retained=tr.get(&predecessor_path_key(ns,serial),false).await?
+                            .map(|raw|serde_json::from_slice::<(DeviceClaim,FcPrNexus)>(&raw).map_err(|_| CatalogError::Corrupt("机械手前一轮发令路径损坏"))).transpose()?;
                         let issued = ordinary
                             .as_ref()
                             .filter(|o| o.claim == claim && o.issue.is_some())
@@ -713,6 +733,7 @@ fn settle_onboard_fc_switch_device_at<'a>(
                                     .find(|(id, _)| id == issue)
                                     .map(|(_, p)| *p)
                             })
+                            .or_else(||retained.filter(|(c,_)|*c==claim).map(|(_,n)|n))
                             .ok_or(CatalogError::OnboardFenceUnconfirmed)?;
                         if issued.target != nexus.target
                             || !original_pr.is_some_and(|proof| {
@@ -733,6 +754,7 @@ fn settle_onboard_fc_switch_device_at<'a>(
                     recall::fence_changer_for_fc_switch_at(tr, ns, serial, saved)?;
                     tr.clear(&ordinary_fence_key(ns, serial, device));
                     tr.clear(&receipt);
+                    tr.clear(&predecessor_path_key(ns,serial));
                     tr.set(
                         &key,
                         &encode_initial_attempts(vec![InitialFenceAttempt {
@@ -926,6 +948,9 @@ async fn resume_interrupted_fence(
         if saved.issue.is_some() {
             // A prior-holder-only read cannot exclude a still pending REGISTER.
             let holder = confirmed_interrupted_holder(successor, interrupted, observed)?;
+            if device==serial && let Some(path)=saved.path {
+                tr.set(&predecessor_path_key(ns,serial),&serde_json::to_vec(&(holder,path)).unwrap());
+            }
             // The confirmed holder may have crashed before recording recovery.
             // Settle its predecessor before the next claim overwrites prior.
             let stopped = quiesced_device_key(ns, serial, device);
@@ -950,9 +975,7 @@ async fn resume_interrupted_fence(
             }
             // Before the interrupted claim dispatched, an already issued
             // same-nexus REGISTER may have replaced the quiesced prior.
-            return advance_quiesced_holder(
-                tr,
-                &quiesced_device_key(ns, serial, device),
+            return advance_quiesced_holder(tr,ns,serial,device,
                 prior,
                 observed,
             )
@@ -972,9 +995,7 @@ async fn resume_interrupted_fence(
     // When taking over a stopped nexus's rekey, advance its proof in the same
     // transaction as the successor's prior, even if the interrupted key won.
     if let Some(prior) = prior.filter(|prior| prior.node == interrupted.node)
-        && let Some(holder) = advance_quiesced_holder(
-            tr,
-            &quiesced_device_key(ns, serial, device),
+        && let Some(holder) = advance_quiesced_holder(tr,ns,serial,device,
             prior,
             observed,
         )

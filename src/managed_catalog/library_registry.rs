@@ -3501,6 +3501,10 @@ mod tests {
                     .await
                     .unwrap();
             }
+            if lost && !same_node {
+                let observed = reservation::read_handoff_status(&next).unwrap();
+                catalog.begin_recall_changer_on_target(&serial,route,DeviceClaim{node:3,round:16},&observed,Some(original_nexus)).await.unwrap();
+            }
         }
         let proof = |transport: &dyn crate::scsi::transport::ScsiTransport| {
             BTreeMap::from([
