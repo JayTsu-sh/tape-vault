@@ -103,7 +103,9 @@ impl FdbClient {
             &path,
             Some(&body),
             &[("Content-Type", "application/json")],
-            |_| true,
+            // An empty router 404 precedes handler dispatch. A protocol
+            // response (including a structured 404) must not replay a PUT.
+            |response| response.status != 404 || !response.body.is_empty(),
             |response| response.status == 503 && response.json()["error"] == "discovery_busy",
             || Err(indeterminate()),
         );
@@ -115,9 +117,7 @@ impl FdbClient {
             {
                 return Err(rejected(response));
             }
-            Ok(response) if response.status < 500 && !matches!(response.status, 404 | 408) => {
-                response
-            }
+            Ok(response) if response.status < 500 && response.status != 408 => response,
             Err(ClientError::NoLeader(_)) => return Err(indeterminate()),
             Err(error) if !matches!(error, ClientError::Indeterminate(_) | ClientError::Io(_)) => {
                 return Err(error);
@@ -199,6 +199,18 @@ mod tests {
             "updated_at_millis": 5,
         })
         .to_string()
+    }
+
+    #[test]
+    fn missing_router_sends_put_to_next_owner() {
+        let (a, first) = server(response(404, ""), Duration::ZERO);
+        let (b, second) = server(response(200, &receipt("IBM-01", "online")), Duration::ZERO);
+        let result = FdbClient::new([a, b])
+            .unwrap()
+            .onboard_library("IBM-01", Default::default());
+        assert!(first.join().unwrap().starts_with(b"PUT "));
+        assert!(second.join().unwrap().starts_with(b"PUT "));
+        result.unwrap();
     }
 
     #[test]
