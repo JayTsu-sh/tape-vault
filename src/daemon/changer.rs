@@ -1397,34 +1397,46 @@ impl Worker {
                                 self.control.serial,
                                 round
                             );
-                            let mut auto_fc_resume = false;
-                            if !is_superseded_round_error(&error)
-                                && !matches!(error, crate::error::TapeError::OnboardPaused)
-                            {
-                                match runtime.block_on(
-                                    self.control.catalog.mark_device_onboard_blocked(
-                                        &self.control.serial,
-                                        self.control.route,
-                                        &self.control.serial,
-                                        DeviceClaim {
-                                            node: self.node,
-                                            round,
-                                        },
-                                        &format!("changer_fence_failed: {error}"),
-                                    ),
-                                ) {
-                                    Ok(Some(record)) => {
-                                        auto_fc_resume = record.auto_resume
-                                            && record.changer_target_port.is_some()
-                                    }
-                                    Ok(None) => {}
-                                    Err(fdb_err) => log::warn!(
-                                        "带库 {} 在阶段 changer_fence 写入 blocked 状态失败（原错误：{error}；FDB 错误：{fdb_err}）",
-                                        self.control.serial
-                                    ),
-                                }
-                            }
                             permit.close(round);
+                            // Another initiator may have already recorded this
+                            // outage. A paused probe must observe its retry mode
+                            // without recording a new failure or moving its timer.
+                            let blocked = if is_superseded_round_error(&error) {
+                                Ok(None)
+                            } else if matches!(error, crate::error::TapeError::OnboardPaused) {
+                                runtime.block_on(
+                                    self.control
+                                        .catalog
+                                        .get_library_onboard_by_serial(&self.control.serial),
+                                )
+                            } else {
+                                runtime.block_on(self.control.catalog.mark_device_onboard_blocked(
+                                    &self.control.serial,
+                                    self.control.route,
+                                    &self.control.serial,
+                                    DeviceClaim {
+                                        node: self.node,
+                                        round,
+                                    },
+                                    &format!("changer_fence_failed: {error}"),
+                                ))
+                            };
+                            let auto_fc_resume = match blocked {
+                                Ok(Some(record)) => {
+                                    record.phase == LibraryOnboardPhase::Blocked
+                                        && record.namespace == self.control.route.route.namespace
+                                        && record.auto_resume
+                                        && record.changer_target_port.is_some()
+                                }
+                                Ok(None) => false,
+                                Err(fdb_err) => {
+                                    log::warn!(
+                                        "带库 {} 无法核实机械手隔离阻塞状态（原错误：{error}，FDB 错误：{fdb_err}）",
+                                        self.control.serial
+                                    );
+                                    false
+                                }
+                            };
                             self.event(ExecEvent::FenceFailed {
                                 auto_fc_resume,
                                 round,
