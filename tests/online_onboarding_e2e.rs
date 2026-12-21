@@ -3140,10 +3140,11 @@ async fn partial_owner_scenario(committed: bool) {
             let prepare=reader.prepare_control(&library,ns,json!({"kind":"library-rescan"}));
             let file=std::env::temp_dir().join(format!("rescan-{}",Uuid::new_v4()));
             peer.prepare_management(&library,ManagementIntent::LibraryRescan).unwrap().save_new(&file).unwrap();
-            let first=peer.submit_management(&file).unwrap();
+            let first=reader.submit_management(&file).unwrap();
             let replay=reader.submit_management(&file);
             std::fs::remove_file(file).unwrap();
             assert!(prepare.is_ok() && replay.is_ok(),"prepare {:?}, replay {replay:?}",prepare.err());
+            assert!(first["operation"].is_string(),"{first}");
             assert_eq!(first["operation"],replay.unwrap()["operation"]);
         }).await.unwrap();
     }
@@ -3417,8 +3418,9 @@ async fn partial_owner_scenario(committed: bool) {
         Some(&rescan),
     )
     .await;
-    assert_eq!(status, 404, "{body}");
-    assert_eq!(body["error"], "library_not_found");
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"], "writer_route_unavailable");
+    assert_eq!(body["dispatched"],false);
     let selection = Uuid::new_v4();
     pool["id"] = json!(selection);
     pool["name"] = json!("selected");
@@ -4608,10 +4610,16 @@ async fn leader_without_local_device_lock_still_assigns_follower() {
     let original=owners();
     assert!(original.iter().all(Option::is_some));
     failed_node.store(0,Ordering::Release);
-    for _ in 0..80 {
+    let local=cluster.nodes.iter().find(|n|n.id==leader).unwrap();
+    let until=Instant::now()+Duration::from_secs(12);
+    loop {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(owners(),original);
+        if scopes.iter().all(|s|local.attached_statuses.lock().unwrap().contains_key(s)){break;}
+        assert!(Instant::now()<until,"Leader 未补挂");
     }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(owners(),original);
     cluster.shutdown();
 }
 

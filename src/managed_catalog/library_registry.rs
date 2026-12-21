@@ -3148,8 +3148,8 @@ mod tests {
     async fn pending_non_fc(attachment:bool){
         let _net=unsafe{foundationdb::boot()};
         let catalog=ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap())).unwrap();
-        let serial="NFC";
-        let LibraryOnboardOutcome::Admitted{route,record,library}=catalog.admit_library_onboard(LibraryOnboardInput{namespace:Uuid::new_v4(),changer_serial:serial.into(),drive_serials:vec!["D1".into()],name:None,changer_target_port:None,requested_changer_target_port:None,auto_resume:Some(true)}).await.unwrap() else{panic!()};
+        let serial=&format!("NFC-{}",Uuid::new_v4());
+        let LibraryOnboardOutcome::Admitted{route,record,library}=catalog.admit_library_onboard(LibraryOnboardInput{namespace:Uuid::new_v4(),changer_serial:serial.clone(),drive_serials:vec![format!("D-{serial}")],name:None,changer_target_port:None,requested_changer_target_port:None,auto_resume:Some(true)}).await.unwrap() else{panic!()};
         catalog.confirm_onboard_raft_registration(&library.to_library_config()).await.unwrap();
         if attachment{
             catalog.mark_initial_attachment_blocked(serial,"device_lock_failed").await.unwrap();

@@ -189,7 +189,7 @@ fn check_selected_receipt(value: &Value, saved: &ManagementRequestFile) -> Resul
             status,
             "queued" | "running" | "blocked" | "succeeded" | "failed" | "cancelled"
         )
-        || ["id", "name", "file_limit", "confirm_format"]
+        || ["id", "name", "file_limit", "confirm_format","created_at_millis","policy"]
             .iter()
             .any(|key| value[*key] != saved.request[*key])
         || rows.len() != requested.len()
@@ -1212,13 +1212,15 @@ mod tests {
                 .starts_with("POST /libraries/LIB%20%E4%B8%AD%E6%96%87/admin/library/rescan ")
         );
         // Losing a POST response must lead to a GET of the same operation.
-        let (a,first)=server(Vec::new(),Duration::ZERO);
+        for failure in [Vec::new(),response(503,"{}")]{
+        let (a,first)=server(failure,Duration::ZERO);
         let (b,second)=server(response(200,&receipt.to_string()),Duration::ZERO);
         let recovered=FdbClient::new([a,b]).unwrap().with_timeouts(Duration::from_secs(1),Duration::from_secs(2)).submit_management(&path).unwrap();
         assert_eq!(recovered,receipt);
         assert!(first.join().unwrap().starts_with(b"POST "));
         let get=String::from_utf8(second.join().unwrap()).unwrap();
         assert!(get.starts_with("GET ") && get.contains(p.request["operation"].as_str().unwrap()));
+        }
         let mut malformed = vec!["null".to_owned(), json!({"status":"succeeded"}).to_string()];
         for (field, bad) in [
             ("fingerprint", json!("0".repeat(64))),
@@ -1417,7 +1419,7 @@ mod tests {
         let body =
             json!({"library_serial":p.library,"namespace":p.namespace,"created":true,"pool":pool})
                 .to_string();
-        let (a, ta) = server(response(503, "{}"), Duration::ZERO);
+        let (a, ta) = server(response(503, r#"{"error":"writer_route_unavailable","dispatched":false}"#), Duration::ZERO);
         let (b, tb) = server(response(201, &body), Duration::ZERO);
         let result = FdbClient::new([a, b])
             .unwrap()

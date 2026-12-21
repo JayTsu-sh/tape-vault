@@ -83,7 +83,7 @@ pub(super) async fn admit(
         return response;
     }
     let Ok(_permit) = ctx.admin_requests.clone().try_acquire_owned() else {
-        return unavailable("http_busy");
+        return nodes::writer_unavailable("管理并发已达上限");
     };
     let intent = match body(request).await {
         Ok(intent) => intent,

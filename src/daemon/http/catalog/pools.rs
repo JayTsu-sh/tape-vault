@@ -372,7 +372,7 @@ pub(super) async fn create(
     use crate::managed_catalog::{ActivePoolCreation, PoolPolicy, PoolRecord};
     let _permit = match budget(&ctx) {
         Ok(p) => p,
-        Err(r) => return *r,
+        Err(_) => return nodes::writer_unavailable("管理并发已达上限"),
     };
     let expected = match super::queries::read_library_route(&ctx, &serial).await {
         Ok(Some(route)) => route,
@@ -546,7 +546,7 @@ pub(super) async fn rescan(
 ) -> Response {
     let _permit = match budget(&ctx) {
         Ok(p) => p,
-        Err(r) => return *r,
+        Err(_) => return nodes::writer_unavailable("管理并发已达上限"),
     };
     let expected = match nodes::local_writer_route(&ctx,&serial).await.map_err(Box::new) {
         Ok(v) => v,
@@ -633,7 +633,7 @@ async fn tape_mechanical(
 ) -> Response {
     let _permit = match budget(&ctx) {
         Ok(p) => p,
-        Err(r) => return *r,
+        Err(_) => return nodes::writer_unavailable("管理并发已达上限"),
     };
     let expected = match nodes::local_writer_route(&ctx,&serial).await.map_err(Box::new) {
         Ok(v) => v,
@@ -737,7 +737,7 @@ async fn admit(
     use crate::managed_catalog::ManagementRequest;
     let _permit = match budget(&ctx) {
         Ok(p) => p,
-        Err(r) => return *r,
+        Err(_) => return nodes::writer_unavailable("管理并发已达上限"),
     };
     let expected = match nodes::local_writer_route(&ctx,&serial).await.map_err(Box::new) {
         Ok(v) => v,
@@ -874,7 +874,7 @@ pub(super) async fn cancel(
 ) -> Response {
     let _permit = match budget(&ctx) {
         Ok(p) => p,
-        Err(r) => return *r,
+        Err(_) => return nodes::writer_unavailable("管理并发已达上限"),
     };
     let expected = match nodes::local_writer_route(&ctx,&serial).await.map_err(Box::new) {
         Ok(v) => v,

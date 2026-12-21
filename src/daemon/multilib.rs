@@ -1829,6 +1829,10 @@ pub fn run_with_library_hook(
         for (id,worker) in &mut running {
             if let Some(previous)=remote_schedulers.remove(id){
                 worker.coordinator.inherit_scheduler(previous);
+                // Raft may have applied another sequence after the remote
+                // scheduler observed candidates during the previous tick.
+                let idle=directory_idle(worker);
+                worker.coordinator.observe(&state.controls[id],idle);
             }
         }
         remote_schedulers.retain(|id, _| state.controls.contains_key(id));
