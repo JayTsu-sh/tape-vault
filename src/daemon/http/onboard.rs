@@ -41,7 +41,7 @@ use crate::daemon::http::{DynamicLibraryRegistry, json_reply as reply};
 use crate::daemon::media_read::ReadStorageBudget;
 use crate::daemon::multilib::{
     DeviceAbsenceObservation, LibraryConfig, LibraryHookEvent, LibraryRuntime,
-    ReclaimPlacementReply,
+    PendingRegistrationsError, ReclaimPlacementReply,
 };
 use crate::daemon::net::{AdminReply, NodeInput};
 use crate::daemon::node::SharedStatus;
@@ -1696,6 +1696,7 @@ trait AttachBackend {
     fn read_pending_registrations(
         &self,
         _after: Option<&str>,
+        _limit: usize,
     ) -> crate::daemon::multilib::PendingRegistrationsReply {
         Ok((None, Vec::new()))
     }
@@ -1796,17 +1797,18 @@ impl AttachBackend for ProductionAttachBackend {
     fn read_pending_registrations(
         &self,
         after: Option<&str>,
+        limit: usize,
     ) -> crate::daemon::multilib::PendingRegistrationsReply {
         self.rt.block_on(async {
             tokio::time::timeout(
                 Duration::from_millis(500),
                 self.config
                     .catalog
-                    .pending_raft_registrations_page(after, 16),
+                    .pending_raft_registrations_page(after, limit),
             )
             .await
-            .map_err(|_| "查询待登记带库超时".to_owned())?
-            .map_err(|error| error.to_string())
+            .map_err(|_| PendingRegistrationsError::Timeout)?
+            .map_err(|error| PendingRegistrationsError::Read(error.to_string()))
         })
     }
 
@@ -3132,8 +3134,12 @@ fn run_library_attacher_loop(
             LibraryHookEvent::ReadReclaimPlacement { serial, reply } => {
                 let _ = reply.send(backend.read_reclaim_placement(&serial));
             }
-            LibraryHookEvent::ReadPendingRegistrations { after, reply } => {
-                let _ = reply.send(backend.read_pending_registrations(after.as_deref()));
+            LibraryHookEvent::ReadPendingRegistrations {
+                after,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(backend.read_pending_registrations(after.as_deref(), limit));
             }
             LibraryHookEvent::ReconcileFromSnapshot {
                 restored_serials,

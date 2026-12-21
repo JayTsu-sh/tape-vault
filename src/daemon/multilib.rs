@@ -86,6 +86,7 @@ pub enum LibraryHookEvent {
     #[cfg(feature = "fdb")]
     ReadPendingRegistrations {
         after: Option<String>,
+        limit: usize,
         reply: Sender<PendingRegistrationsReply>,
     },
     /// 落后节点通过 `ClusterState::restore` 安装了 Raft 快照，
@@ -157,12 +158,23 @@ pub type ReclaimPlacementReply = std::result::Result<Option<(String, String)>, S
 
 #[cfg(feature = "fdb")]
 pub type PendingRegistrationsReply =
-    std::result::Result<(Option<String>, Vec<(LibraryConfig, u64)>), String>;
+    std::result::Result<(Option<String>, Vec<(LibraryConfig, u64)>), PendingRegistrationsError>;
+
+#[cfg(feature = "fdb")]
+#[derive(Debug)]
+pub enum PendingRegistrationsError {
+    Timeout,
+    Read(String),
+}
+
+#[cfg(feature = "fdb")]
+const REGISTRATION_PAGE_SIZE: usize = 16;
 
 #[cfg(feature = "fdb")]
 struct OnboardRegistrationPoll {
     term: Option<u64>,
     after: Option<String>,
+    limit: usize,
     next: Instant,
     pending: Option<(u64, Receiver<PendingRegistrationsReply>)>,
     proposed_through: u64,
@@ -174,6 +186,7 @@ impl OnboardRegistrationPoll {
         Self {
             term: None,
             after: None,
+            limit: REGISTRATION_PAGE_SIZE,
             next: Instant::now(),
             pending: None,
             proposed_through: 0,
@@ -190,6 +203,7 @@ impl OnboardRegistrationPoll {
         if self.term != term {
             self.term = term;
             self.after = None;
+            self.limit = REGISTRATION_PAGE_SIZE;
             self.next = now;
             self.proposed_through = 0;
         }
@@ -209,7 +223,13 @@ impl OnboardRegistrationPoll {
                         }
                         return libraries;
                     }
-                    Ok(Err(reason)) => log::debug!("读取待登记带库失败：{reason}"),
+                    Ok(Err(PendingRegistrationsError::Timeout)) => {
+                        self.limit = (self.limit / 2).max(1);
+                        log::debug!("读取待登记带库超时，下次每页读取 {} 项", self.limit);
+                    }
+                    Ok(Err(PendingRegistrationsError::Read(reason))) => {
+                        log::debug!("读取待登记带库失败：{reason}");
+                    }
                     Err(_) => {}
                 }
             }
@@ -223,6 +243,7 @@ impl OnboardRegistrationPoll {
             if hook
                 .send(LibraryHookEvent::ReadPendingRegistrations {
                     after: self.after.clone(),
+                    limit: self.limit,
                     reply,
                 })
                 .is_ok()
@@ -231,6 +252,42 @@ impl OnboardRegistrationPoll {
             }
         }
         Vec::new()
+    }
+}
+
+#[cfg(all(test, feature = "fdb"))]
+#[test]
+fn registration_poll_shrinks_timed_out_page_without_skipping_cursor() {
+    let (events, reads) = mpsc::channel();
+    let mut poll = OnboardRegistrationPoll::new();
+    poll.poll(Some(1), 0, &events);
+    let LibraryHookEvent::ReadPendingRegistrations {
+        after,
+        limit,
+        reply,
+    } = reads.try_recv().unwrap()
+    else {
+        panic!("应请求首批待登记记录");
+    };
+    assert_eq!((after, limit), (None, 16));
+    reply.send(Ok((Some("cursor".into()), Vec::new()))).unwrap();
+    poll.poll(Some(1), 0, &events);
+
+    for limit_before in [16, 8, 4, 2, 1, 1] {
+        poll.next = Instant::now();
+        poll.poll(Some(1), 0, &events);
+        let LibraryHookEvent::ReadPendingRegistrations {
+            after,
+            limit,
+            reply,
+        } = reads.try_recv().unwrap()
+        else {
+            panic!("应重试当前游标");
+        };
+        assert_eq!(after.as_deref(), Some("cursor"));
+        assert_eq!(limit, limit_before);
+        reply.send(Err(PendingRegistrationsError::Timeout)).unwrap();
+        poll.poll(Some(1), 0, &events);
     }
 }
 

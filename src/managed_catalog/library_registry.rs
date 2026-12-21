@@ -367,12 +367,7 @@ async fn read_onboard_proof<T: serde::de::DeserializeOwned>(
     tr: &Transaction,
     key: &[u8],
 ) -> Result<Option<T>> {
-    tr.get(key, false)
-        .await?
-        .map(|raw| {
-            serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("带库纳管就绪证明损坏"))
-        })
-        .transpose()
+    decode_onboard_proof(tr.get(key, false).await?)
 }
 
 async fn onboard_by_serial_at(
@@ -431,6 +426,79 @@ where
         }
     }
     Ok(None)
+}
+
+async fn pending_registration_intents<Read, Bytes>(
+    libraries: &[ManagedPhysicalLibrary],
+    start_read: impl Fn(Vec<u8>) -> Read,
+) -> Result<Vec<(crate::daemon::multilib::LibraryConfig, u64)>>
+where
+    Read: std::future::Future<Output = Result<Option<Bytes>>>,
+    Bytes: AsRef<[u8]>,
+{
+    let receipts: Vec<_> = libraries
+        .iter()
+        .map(|library| start_read(onboard_raft_registration_key(library.namespace)))
+        .collect();
+    let mut checks = Vec::new();
+    for (library, receipt) in libraries.iter().zip(receipts) {
+        if receipt.await?.as_ref().map(AsRef::as_ref) == Some(library.namespace.as_bytes()) {
+            continue;
+        }
+        let serial = &library.changer_serial;
+        checks.push((
+            library,
+            start_read(onboard_fc_switch_key(serial)),
+            start_read(onboard_record_key(serial)),
+        ));
+    }
+
+    let mut decisions = Vec::new();
+    for (library, switch, record) in checks {
+        let serial = &library.changer_serial;
+        let (revision, retry) = match decode_onboard_proof(switch.await?)? {
+            Some(OnboardFcSwitch::AwaitingRaft(revision)) => (revision, None),
+            None => {
+                let raw = record.await?.ok_or(CatalogError::Corrupt(
+                    "受管带库缺少当前纳管记录，无法确认首次上线",
+                ))?;
+                let record = decode_record_for_serial(serial, raw.as_ref())?;
+                let retry = if record.phase == LibraryOnboardPhase::Blocked {
+                    if !record.auto_resume {
+                        continue;
+                    }
+                    Some(start_read(onboard_retry_key(serial, None)))
+                } else {
+                    None
+                };
+                (0, retry)
+            }
+            _ => continue,
+        };
+        decisions.push((library, revision, retry));
+    }
+
+    let mut pending = Vec::new();
+    for (library, revision, retry) in decisions {
+        if let Some(retry) = retry {
+            let retry: Option<OnboardRetry> = decode_onboard_proof(retry.await?)?;
+            if retry.is_some_and(|retry| retry.not_before_millis > now_millis()) {
+                continue;
+            }
+        }
+        pending.push((library.to_library_config(), revision));
+    }
+    Ok(pending)
+}
+
+fn decode_onboard_proof<T: serde::de::DeserializeOwned>(
+    raw: Option<impl AsRef<[u8]>>,
+) -> Result<Option<T>> {
+    raw.map(|raw| {
+        serde_json::from_slice(raw.as_ref())
+            .map_err(|_| CatalogError::Corrupt("带库纳管就绪证明损坏"))
+    })
+    .transpose()
 }
 
 pub(super) async fn pending_onboard_at(
@@ -1204,26 +1272,11 @@ impl ManagedCatalog {
                 .last()
                 .map(|library| library.changer_serial.clone())
         });
-        let reads = libraries
-            .iter()
-            .map(|library| tr.get(&onboard_raft_registration_key(library.namespace), false))
-            .collect::<Vec<_>>();
-        let mut pending = Vec::new();
-        for (library, receipt) in libraries.into_iter().zip(reads) {
-            if receipt.await?.as_deref() != Some(library.namespace.as_bytes().as_slice()) {
-                match onboard_fc_switch_at(&tr, &library.changer_serial).await? {
-                    Some(OnboardFcSwitch::AwaitingRaft(revision)) => {
-                        pending.push((library.to_library_config(), revision));
-                    }
-                    None => match require_onboard_advance_at(&tr, &library.changer_serial).await {
-                        Ok(()) => pending.push((library.to_library_config(), 0)),
-                        Err(CatalogError::OnboardPaused) => {}
-                        Err(error) => return Err(error),
-                    },
-                    _ => {}
-                }
-            }
-        }
+        let pending = pending_registration_intents(&libraries, |key| {
+            let read = tr.get(&key, false);
+            async move { Ok(read.await?) }
+        })
+        .await?;
         Ok((next, pending))
     }
 
@@ -2484,6 +2537,83 @@ impl ManagedCatalog {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；固定点查延迟夹具"]
+    async fn registration_page_fits_budget_and_reaches_waiting_fc_binding() {
+        use std::time::Duration;
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let prefix = format!("PAGE-{}", Uuid::new_v4());
+        let mut serials = Vec::new();
+        for index in 0..17 {
+            let serial = format!("{prefix}-{index:02}");
+            let _ = catalog
+                .admit_library_onboard(LibraryOnboardInput {
+                    changer_serial: serial.clone(),
+                    namespace: Uuid::new_v4(),
+                    name: None,
+                    changer_target_port: Some("0x5000a00000000002".into()),
+                    requested_changer_target_port: None,
+                    auto_resume: None,
+                    drive_serials: vec![format!("D-{serial}")],
+                })
+                .await
+                .unwrap();
+            serials.push(serial);
+        }
+        let last = serials.last().unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        tr.set(
+            &onboard_fc_switch_key(last),
+            &serde_json::to_vec(&OnboardFcSwitch::AwaitingRaft(2)).unwrap(),
+        );
+        tr.commit().await.unwrap();
+
+        let tr = catalog.db.create_trx().unwrap();
+        let page = read_page(&tr, &library_prefix(), None, 16, false)
+            .await
+            .unwrap();
+        assert!(page.next.is_some());
+        let libraries: Vec<_> = page
+            .items
+            .iter()
+            .map(|(_, raw)| decode_library(raw).unwrap())
+            .collect();
+        let results = tokio::time::timeout(
+            Duration::from_millis(500),
+            pending_registration_intents(&libraries, |key| {
+                let read = tr.get(&key, false);
+                let delay = tokio::time::sleep(Duration::from_millis(22));
+                async move {
+                    delay.await;
+                    Ok(read.await?)
+                }
+            }),
+        )
+        .await
+        .expect("满页待登记应在 500 ms 内推进")
+        .unwrap();
+        assert_eq!(
+            results
+                .iter()
+                .map(|(library, revision)| (&library.changer_serial, *revision))
+                .collect::<Vec<_>>(),
+            serials[..16]
+                .iter()
+                .map(|serial| (serial, 0))
+                .collect::<Vec<_>>()
+        );
+        let (next, waiting) = catalog
+            .pending_raft_registrations_page(Some(&serials[15]), 16)
+            .await
+            .unwrap();
+        assert!(next.is_none());
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].0.changer_serial, *last);
+        assert_eq!(waiting[0].1, 2);
+    }
+
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟机械手"]
     async fn fc_rebind_can_return_to_the_original_nexus_before_alternate_dispatch() {
