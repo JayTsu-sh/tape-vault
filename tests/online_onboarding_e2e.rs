@@ -5236,6 +5236,14 @@ async fn concurrent_conflicting_options_win_while_preflight_is_running() {
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn invalid_inventory_is_recaptured_after_barcode_is_corrected() {
+    inventory_recovery(true).await;
+}
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟机械手"]
+async fn manual_pause_blocks_inventory_publication() {
+    inventory_recovery(false).await;
+}
+async fn inventory_recovery(auto: bool) {
     use tape_rs::scsi::cdb::opcode;
     use tape_rs::scsi::device::ScsiResult;
     use tape_rs::scsi::transport::ScsiTransport;
@@ -5308,7 +5316,7 @@ async fn invalid_inventory_is_recaptured_after_barcode_is_corrected() {
             registered: registered.clone(),
         }))
     });
-    let cluster = ClusterHarness::start_zero_library(catalog, topology).await;
+    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
     let addr = cluster.follower_addr();
 
     let (status, body) = http_request(
@@ -5316,7 +5324,7 @@ async fn invalid_inventory_is_recaptured_after_barcode_is_corrected() {
         "PUT",
         &format!("/admin/libraries/{serial}/onboarding"),
         &[],
-        Some(&json!({"auto_resume": true})),
+        Some(&json!({"auto_resume": auto})),
     )
     .await;
     assert_eq!(status, 202, "{body}");
@@ -5333,6 +5341,30 @@ async fn invalid_inventory_is_recaptured_after_barcode_is_corrected() {
         .holder
         .unwrap();
     invalid.store(false, Ordering::Release);
+    if !auto {
+        let (_, route) = catalog
+            .get_active_managed_library(&serial)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert!(
+            catalog
+                .active_library_inventory(&serial, route)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (st, _) = http_request(
+            addr,
+            "PUT",
+            &format!("/admin/libraries/{serial}/onboarding"),
+            &[],
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(st, 202);
+    }
     wait_onboard_phase_online(addr, &serial, true).await;
     assert_eq!(
         reservation::read_status(&lib.changer_as(1)).unwrap().holder,

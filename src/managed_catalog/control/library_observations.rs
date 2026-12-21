@@ -1782,6 +1782,14 @@ impl ManagedCatalog {
     ) -> Result<bool> {
         let tr = self.db.create_trx()?;
         let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        match crate::managed_catalog::library_registry::require_device_onboard_advance_at(
+            &tr, serial, serial,
+        )
+        .await
+        {
+            Err(CatalogError::OnboardPaused) => return Ok(false),
+            result => result?,
+        }
         Ok(routing::drive_mode_at(&tr, serial).await?
             && inventory_changer_at(&tr, ns, serial).await? == Some(claim))
     }
@@ -1834,6 +1842,7 @@ impl ManagedCatalog {
                         {
                             return Err(CatalogError::OwnerFenced);
                         }
+                        crate::managed_catalog::library_registry::require_device_onboard_advance_at(&tr,serial,serial).await?;
                         // Ownership checks are read-only. Preserve their domain errors.
                         // Once discovery can stage index writes, any error must abort.
                         if let Some((domain, robot_only, generation)) = discovery {
