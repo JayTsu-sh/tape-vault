@@ -2599,13 +2599,13 @@ async fn scan_fc_switch(
         if let Some(registered) = occupied {
             FcEvidence::combine([registered, changer.clone()].into_iter())?;
         }
+        proof.insert(serial.clone(), changer);
         if port == original {
             return catalog
-                .cancel_onboard_fc_switch(&record, request.token)
+                .cancel_onboard_fc_switch(&record, request.token, &proof, original_pr.as_ref())
                 .await
                 .map_err(|e| e.to_string());
         }
-        proof.insert(serial.clone(), changer);
         // Never try a different port after a transaction rejection or lost reply.
         return catalog
             .commit_onboard_fc_switch(&record, request.token, port, &proof, original_pr.as_ref())
@@ -3682,6 +3682,13 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "隔离 FDB 和模拟 FC"]
+    async fn fc_switch_cancel_rejects_foreign_drive() {
+        let _network = unsafe { foundationdb::boot() };
+        exercise_split_probe(true, None, SplitFault::Foreign).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "隔离 FDB 和模拟 FC"]
     async fn fc_switch_isolates_failed_port_pr_in() {
         let _network = unsafe { foundationdb::boot() };
         for known in [false, true] {
@@ -3737,6 +3744,7 @@ mod tests {
 
     #[derive(Clone, Copy, PartialEq)]
     enum SplitFault {
+        Foreign,
         None,
         Initial,
         Contention,
@@ -4003,6 +4011,17 @@ mod tests {
             .await
             .unwrap();
         if holder_known.is_none() {
+            if fault == SplitFault::Foreign {
+                reservation::fence(
+                    &lib.drive_as(0, 1),
+                    DeviceClaim {
+                        node: 1,
+                        round: 999,
+                    }
+                    .reservation(),
+                )
+                .unwrap();
+            }
             if recover_original {
                 topology.attach_changer(1, "/dev/sg10", &lib, 1, Some(original));
                 topology.attach_changer(2, "/dev/sg20", &lib, 3, Some(original));

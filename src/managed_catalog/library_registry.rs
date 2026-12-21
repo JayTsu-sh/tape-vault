@@ -1096,6 +1096,8 @@ impl ManagedCatalog {
         &self,
         basis: &LibraryOnboardRecord,
         token: Uuid,
+        pr: &BTreeMap<String, crate::scsi::reservation::PrRegistrationEvidence>,
+        original_pr: Option<&crate::scsi::reservation::PrRegistrationEvidence>,
     ) -> Result<()> {
         let serial = &basis.changer_serial;
         self.db
@@ -1122,6 +1124,30 @@ impl ManagedCatalog {
                         if saved != token {
                             return Ok(());
                         }
+                        // Returning to the original path also releases the freeze.
+                        // Check the entire immutable scope in this transaction.
+                        if !may_advance_onboard_at(&tr, &current).await?
+                            || pr.len() != current.drive_serials.len() + 1
+                            || !pr.contains_key(serial)
+                            || current.drive_serials.iter().any(|d| !pr.contains_key(d))
+                        {
+                            return Err(CatalogError::OnboardFenceUnconfirmed);
+                        }
+                        let target = current
+                            .changer_target_port
+                            .as_deref()
+                            .and_then(|port| port.strip_prefix("0x"))
+                            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                            .ok_or(CatalogError::Incomplete)?;
+                        drive_ownership::settle_onboard_fc_switch_at(
+                            &tr,
+                            current.namespace,
+                            serial,
+                            pr,
+                            original_pr,
+                            target,
+                        )
+                        .await?;
                         let key = onboard_fc_switch_key(serial);
                         if let Some(index) = previous_index {
                             tr.set(
