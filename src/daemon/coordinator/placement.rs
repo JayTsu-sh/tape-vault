@@ -57,84 +57,100 @@ fn provisional(
             result.insert(scope.clone(), node);
         }
     }
-    // Count cold drives in other libraries before breaking a pair tie.
-    // Defer pair members until their common candidate is known.
-    let reserved: BTreeSet<_> = pairs.iter().flat_map(|(a, b)| [a, b]).collect();
-    for before_pairs in [true, false] {
-        for (scope, row) in rows {
-            if result.contains_key(scope) || (before_pairs && reserved.contains(scope)) {
-                continue;
-            }
-            let library = drive_scope_parts(scope).map_or("", |v| v.0);
-            if let Some(node) = row.candidates.iter().copied().min_by_key(|n| {
+    // Estimate unavoidable sibling spread without scheduling those moves
+    // on the Raft loop. Handle the most constrained paths first.
+    let mut forecast = BTreeMap::<u64, usize>::new();
+    if !pairs.is_empty() {
+        let reserved: BTreeSet<_> = pairs.iter().flat_map(|(a, b)| [a, b]).collect();
+        let mut projected = BTreeMap::<(&str, u64), usize>::new();
+        let mut others: Vec<_> = rows
+            .iter()
+            .filter(|(s, _)| !reserved.contains(s))
+            .filter_map(|(s, r)| drive_scope_parts(s).map(|(lib, _)| (lib, r)))
+            .collect();
+        others.sort_by_key(|(_, row)| row.candidates.len());
+        for (lib, row) in others {
+            if let Some(&node) = row.candidates.iter().min_by_key(|&&n| {
                 (
-                    counts.get(&(library, *n)).copied().unwrap_or_default(),
-                    if library.is_empty() {
-                        0
-                    } else {
-                        global.get(n).copied().unwrap_or_default()
-                    },
+                    projected.get(&(lib, n)).copied().unwrap_or(0),
+                    row.owner != Some(n),
+                    forecast.get(&n).copied().unwrap_or(0),
                 )
             }) {
-                result.insert(scope.clone(), node);
+                *projected.entry((lib, node)).or_default() += 1;
+                *forecast.entry(node).or_default() += 1;
+            }
+        }
+    }
+    // A busy worker or unrelated changes must not starve a reclaim pair.
+    let mut paired = BTreeSet::new();
+    for (source, dest) in pairs {
+        let (Some(a), Some(b)) = (rows.get(source), rows.get(dest)) else {
+            continue;
+        };
+        if paired.contains(source) || paired.contains(dest) || source == dest {
+            continue;
+        }
+        let left = drive_scope_parts(source).map_or("", |p| p.0);
+        let right = drive_scope_parts(dest).map_or("", |p| p.0);
+        let common = a
+            .candidates
+            .intersection(&b.candidates)
+            .copied()
+            .min_by_key(|&id| {
+                let held = usize::from(a.owner == Some(id)) + usize::from(b.owner == Some(id));
+                let load = counts.get(&(left, id)).copied().unwrap_or_default()
+                    + if left == right {
+                        0
+                    } else {
+                        counts.get(&(right, id)).copied().unwrap_or_default()
+                    };
+                (
+                    held != 2,
+                    load - held,
+                    2 - held,
+                    forecast.get(&id).copied().unwrap_or_default(),
+                    id,
+                )
+            });
+        if let Some(node) = common {
+            for (scope, library) in [(source, left), (dest, right)] {
+                paired.insert(scope);
+                if !library.is_empty() {
+                    *forecast.entry(node).or_default() += 1;
+                }
+                if let Some(old) = result.insert(scope.clone(), node) {
+                    *counts.get_mut(&(library, old)).unwrap() -= 1;
+                    if !library.is_empty() {
+                        *global.get_mut(&old).unwrap() -= 1;
+                    }
+                }
                 *counts.entry((library, node)).or_default() += 1;
                 if !library.is_empty() {
                     *global.entry(node).or_default() += 1;
                 }
             }
         }
-        if !before_pairs || pairs.is_empty() {
-            break;
+    }
+    for (scope, row) in rows {
+        if result.contains_key(scope) {
+            continue;
         }
-        // A busy worker or unrelated changes must not starve a reclaim pair.
-        let mut paired = BTreeSet::new();
-        for (source, dest) in pairs {
-            let (Some(a), Some(b)) = (rows.get(source), rows.get(dest)) else {
-                continue;
-            };
-            if paired.contains(source) || paired.contains(dest) || source == dest {
-                continue;
-            }
-            let left = drive_scope_parts(source).map_or("", |p| p.0);
-            let right = drive_scope_parts(dest).map_or("", |p| p.0);
-            let common = a
-                .candidates
-                .intersection(&b.candidates)
-                .copied()
-                .min_by_key(|&id| {
-                    let held = usize::from(a.owner == Some(id)) + usize::from(b.owner == Some(id));
-                    let load = counts.get(&(left, id)).copied().unwrap_or_default()
-                        + if left == right {
-                            0
-                        } else {
-                            counts.get(&(right, id)).copied().unwrap_or_default()
-                        };
-                    (
-                        held != 2,
-                        load - held,
-                        2 - held,
-                        global
-                            .get(&id)
-                            .copied()
-                            .unwrap_or_default()
-                            .saturating_sub(held),
-                        id,
-                    )
-                });
-            if let Some(node) = common {
-                for (scope, library) in [(source, left), (dest, right)] {
-                    paired.insert(scope);
-                    if let Some(old) = result.insert(scope.clone(), node) {
-                        *counts.get_mut(&(library, old)).unwrap() -= 1;
-                        if !library.is_empty() {
-                            *global.get_mut(&old).unwrap() -= 1;
-                        }
-                    }
-                    *counts.entry((library, node)).or_default() += 1;
-                    if !library.is_empty() {
-                        *global.entry(node).or_default() += 1;
-                    }
-                }
+        let library = drive_scope_parts(scope).map_or("", |v| v.0);
+        if let Some(node) = row.candidates.iter().copied().min_by_key(|n| {
+            (
+                counts.get(&(library, *n)).copied().unwrap_or_default(),
+                if library.is_empty() {
+                    0
+                } else {
+                    global.get(n).copied().unwrap_or_default()
+                },
+            )
+        }) {
+            result.insert(scope.clone(), node);
+            *counts.entry((library, node)).or_default() += 1;
+            if !library.is_empty() {
+                *global.entry(node).or_default() += 1;
             }
         }
     }
@@ -290,9 +306,17 @@ pub(crate) fn with_reclaim_pairs(
     mut libraries: BTreeMap<String, Library>,
     pairs: impl IntoIterator<Item = (String, String)>,
 ) -> BTreeMap<String, u64> {
-    // Include unassigned multi-candidate scopes in the projected load.
-    // This bounded pass avoids a global min-cost solve for every trial.
-    let mut projection = provisional(&libraries, &[]);
+    // Project each library's minimum-spread assignment once. A live but
+    // clustered set of owners is not the final load after balancing.
+    let mut groups = BTreeMap::<String, BTreeMap<String, Library>>::new();
+    for (id, row) in &libraries {
+        let lib = drive_scope_parts(id).map_or("", |v| v.0);
+        groups
+            .entry(lib.to_owned())
+            .or_default()
+            .insert(id.clone(), row.clone());
+    }
+    let mut projection: BTreeMap<_, _> = groups.values().flat_map(spread).collect();
     let mut assigned = BTreeSet::new();
     for (source, destination) in pairs {
         if source == destination || assigned.contains(&source) || assigned.contains(&destination) {
@@ -652,22 +676,24 @@ mod tests {
     }
     #[test]
     fn paired_placement_counts_constrained_spread() {
-        let a = "@drive/A/0";
-        let b = "@drive/A/1";
-        let mut input = libraries(&[
-            (a, &[1, 2], Some(1)),
-            (b, &[1, 2], Some(2)),
-            ("@drive/B/0", &[1, 3], None),
-            ("@drive/B/1", &[1, 3], None),
-        ]);
-        let mut plan = Plan::default();
-        let staged = provisional(&input, &[(a.into(), b.into())]);
-        assert_eq!((staged[a], staged[b]), (2, 2));
-        for _ in 0..2 {
-            let targets = plan.resolve(input.clone(), vec![(a.into(), b.into())]);
-            assert_eq!((targets[a], targets[b]), (2, 2));
-            for (k, v) in &mut input {
-                v.owner = Some(targets[k]);
+        for prior in [None, Some(3)] {
+            let a = "@drive/A/0";
+            let b = "@drive/A/1";
+            let mut input = libraries(&[
+                (a, &[1, 2], Some(1)),
+                (b, &[1, 2], Some(2)),
+                ("@drive/B/0", &[1, 3], prior),
+                ("@drive/B/1", &[1, 3], prior),
+            ]);
+            let mut plan = Plan::default();
+            let staged = provisional(&input, &[(a.into(), b.into())]);
+            assert_eq!((staged[a], staged[b]), (2, 2));
+            for _ in 0..2 {
+                let targets = plan.resolve(input.clone(), vec![(a.into(), b.into())]);
+                assert_eq!((targets[a], targets[b]), (2, 2));
+                for (k, v) in &mut input {
+                    v.owner = Some(targets[k]);
+                }
             }
         }
     }
