@@ -1836,6 +1836,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "fdb")]
     fn explicit_port_rejects_duplicate_elsewhere() {
         let port = "0x500507630f001111";
         let mut c = changer(
