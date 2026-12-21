@@ -6286,6 +6286,11 @@ async fn fc_onboard_switch_preserves_requested_port_and_reconciles_lost_register
 
 #[tokio::test]
 #[ignore = "三节点模拟 FC 和隔离 FDB"]
+async fn fc_onboard_switch_with_unusable_drive_alias() {
+    short_cooldown(FcFailure::DriveAlias).await;
+}
+#[tokio::test]
+#[ignore = "三节点模拟 FC 和隔离 FDB"]
 async fn fc_onboard_switch_survives_short_fence_cooldown() {
     short_cooldown(FcFailure::Pr).await;
 }
@@ -6296,6 +6301,7 @@ async fn fc_onboard_switch_delayed_fence_result() {
 }
 #[derive(Clone, Copy, PartialEq)]
 enum FcFailure {
+    DriveAlias,
     Busy,
     SlowReceipt,
     Exclusive,
@@ -6393,7 +6399,18 @@ async fn short_cooldown(fault: FcFailure) {
     }
     lib.set_changer_pr_nexus(2, 0x5000000000000002, 2);
     topology.attach_changer(2, "/dev/sg12", &lib, 2, Some(alternate));
-    topology.attach_drive(2, "/dev/sg11", &lib, 0, 2, None);
+    topology.attach_drive(
+        2,
+        "/dev/sg11",
+        &lib,
+        0,
+        2,
+        (fault == FcFailure::DriveAlias).then_some(original),
+    );
+    if fault == FcFailure::DriveAlias {
+        lib.set_drive_pr_nexus(0, 1, 111, 0);
+        topology.attach_drive(1, "/dev/sg11", &lib, 0, 1, Some(original));
+    }
     let cluster = ClusterHarness::start_with_cooldown(
         std::env::temp_dir().join(format!("onboard-e2e-{}", Uuid::new_v4())),
         catalog,

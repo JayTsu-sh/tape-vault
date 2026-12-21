@@ -43,7 +43,7 @@ pub(super) fn loaded_drive_blocker(serial: &str) -> BlockingReason {
     }
 }
 
-fn drive_transport_ready(path: &crate::daemon::discovery::DiscoveredDevicePath) -> bool {
+pub(super) fn drive_transport_ready(path: &crate::daemon::discovery::DiscoveredDevicePath) -> bool {
     path.fc_target_port_error.is_none()
         && (path.fc_target_port.is_none() || path.fc_nexus.is_some_and(|(i, r)| i != 0 && r != 0))
 }

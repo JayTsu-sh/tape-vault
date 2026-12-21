@@ -2395,6 +2395,7 @@ impl FcNodeEvidence {
             if missing_drive_pr(drive)
                 || !record.drive_serials.contains(&drive.serial)
                 || drive.paths.len() != 1
+                || !discover::drive_transport_ready(&drive.paths[0])
                 || unresolved(&spec)
             {
                 continue;
