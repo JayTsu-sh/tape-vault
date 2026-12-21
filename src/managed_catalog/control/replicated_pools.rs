@@ -186,18 +186,33 @@ async fn require_query_members(
         return require_configured(input, configured);
     }
     for member in &input.members {
-        let serial = &member.library_serial;
-        let raw = tr
-            .get(&library_registry::library_key(serial), false)
-            .await?
-            .ok_or(CatalogError::Invalid("底层池物理带库未配置"))?;
+        require_catalog_member(tr, member, None).await?;
+    }
+    Ok(())
+}
+
+async fn require_catalog_member(
+    tr: &Transaction,
+    member: &ReplicatedPoolMember,
+    legacy_routes: Option<&BTreeMap<String, ActiveLibraryRoute>>,
+) -> Result<()> {
+    let serial = &member.library_serial;
+    if let Some(raw) = tr
+        .get(&library_registry::library_key(serial), false)
+        .await?
+    {
         let library = library_registry::decode_library(&raw)?;
         if library.changer_serial != *serial || library.namespace != member.namespace {
             return Err(CatalogError::Invalid("底层池与受管物理带库清单不符"));
         }
-        if routing::require_active_namespace(tr, serial).await? != member.namespace {
-            return Err(CatalogError::Invalid("底层池目录命名空间与物理带库不符"));
-        }
+    } else if legacy_routes
+        .and_then(|routes| routes.get(serial))
+        .is_none_or(|route| route.route.namespace != member.namespace)
+    {
+        return Err(CatalogError::Invalid("底层池物理带库未配置"));
+    }
+    if routing::require_active_namespace(tr, serial).await? != member.namespace {
+        return Err(CatalogError::Invalid("底层池目录命名空间与物理带库不符"));
     }
     Ok(())
 }
@@ -501,7 +516,6 @@ impl ManagedCatalog {
                         let Some(creation) = read_at(&tr, id).await? else {
                             return Ok(None);
                         };
-                        require_configured(&creation.input, routes)?;
                         if creation.failed {
                             return Err(CatalogError::Invalid("原多副本池创建已失败"));
                         }
@@ -511,6 +525,16 @@ impl ManagedCatalog {
                         {
                             return Err(CatalogError::Invalid("冲突处理版本或来源卷 UUID 无效"));
                         }
+                        if let Some(saved) = files::resolution_at(&tr, id, choice).await? {
+                            for member in &creation.input.members {
+                                require_catalog_member(&tr, member, Some(routes)).await?;
+                            }
+                            if saved != *choice {
+                                return Err(CatalogError::IdempotencyMismatch);
+                            }
+                            return view_at(&tr, &creation, true).await.map(Some);
+                        }
+                        require_configured(&creation.input, routes)?;
                         files::resolve_at(&tr, id, choice).await?;
                         if try_publish_at(&tr, id).await? {
                             let published = Creation {
@@ -785,6 +809,139 @@ mod query_tests {
             })
             .await
             .unwrap();
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；仅使用回环 HTTP 和导入证明夹具"]
+    async fn conflict_receipt_replays_on_owner_missing_a_member() {
+        use crate::daemon::http::{DynamicLibraryRegistry, catalog::drive_ha_router_with_registry};
+
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+        let id = Uuid::new_v4();
+        let mut input = CreateReplicatedPool {
+            version: 1,
+            id,
+            name: format!("conflicts-{id}"),
+            created_at_millis: 1,
+            members: Vec::new(),
+        };
+        let mut routes = BTreeMap::new();
+        for side in ["A", "B"] {
+            let namespace = Uuid::new_v4();
+            let serial = format!("REPLAY-{side}-{namespace}");
+            let (route, logical) = onboard_member_library(&catalog, &serial, namespace).await;
+            input.members.push(ReplicatedPoolMember {
+                library_serial: serial.clone(),
+                namespace,
+                logical_library: Some(logical),
+                pool_id: Uuid::new_v4(),
+                name: format!("member-{side}"),
+                tapes: vec![],
+                confirm_format: false,
+            });
+            routes.insert(serial, route);
+        }
+        catalog
+            .admit_replicated_pool(&input, &routes)
+            .await
+            .unwrap();
+
+        // Model the verified import output without reading physical media.
+        let path = "/conflict";
+        let choices = [Uuid::new_v4(), Uuid::new_v4()];
+        let tr = catalog.db.create_trx().unwrap();
+        let mut creation = read_at(&tr, id).await.unwrap().unwrap();
+        for (index, member) in creation.input.members.iter_mut().enumerate() {
+            member.tapes.push(format!("RP000{index}L8"));
+        }
+        tr.set(&task_key(id, b'i'), &encode(&creation).unwrap());
+        for (index, member) in creation.input.members.iter().enumerate() {
+            files::record_at(
+                &tr,
+                id,
+                path,
+                files::Source {
+                    library_serial: member.library_serial.clone(),
+                    namespace: member.namespace,
+                    pool_id: member.pool_id,
+                    barcode: member.tapes[0].clone(),
+                    volume_uuid: choices[index],
+                    generation: 1,
+                    index_sha256: [0; 32],
+                    operation: Uuid::new_v4(),
+                    file_uid: 1,
+                    physical_path: path.into(),
+                    tape_version: (1, 1),
+                    content: files::Content {
+                        kind: files::Kind::File,
+                        sha256: [index as u8; 32],
+                        length: 1,
+                    },
+                    symlink: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            files::conflict_at(&tr, id).await.unwrap().unwrap()["revision"],
+            1
+        );
+        tr.commit().await.unwrap();
+
+        let first = &input.members[0].library_serial;
+        let partial = BTreeMap::from([(first.clone(), routes[first])]);
+        let mut nodes = Vec::new();
+        for routes in [routes, partial] {
+            let app = drive_ha_router_with_registry(
+                catalog.clone(),
+                DynamicLibraryRegistry::from_routes(routes),
+                Default::default(),
+                Some(Default::default()),
+            )
+            .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = listener.local_addr().unwrap().to_string();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            nodes.push((endpoint, server));
+        }
+        let primary = nodes[0].0.clone();
+        let fallback = nodes[1].0.clone();
+        tokio::task::spawn_blocking(move || {
+            let primary = FdbClient::new([primary]).unwrap();
+            let fallback = FdbClient::new([fallback]).unwrap();
+            let mut choice = ResolveReplicatedPoolConflict {
+                version: 1,
+                path: path.into(),
+                revision: 1,
+                volume_uuid: choices[1],
+            };
+            // A partial owner may retrieve the original result but cannot submit a new choice.
+            assert!(matches!(
+                fallback.resolve_replicated_pool_conflict(id, &choice),
+                Err(crate::client::ClientError::Rejected { status: 400, .. })
+            ));
+            let first = primary
+                .resolve_replicated_pool_conflict(id, &choice)
+                .unwrap();
+            assert!(first["conflict"].is_null(), "{first}");
+            let replay = fallback
+                .resolve_replicated_pool_conflict(id, &choice)
+                .unwrap();
+            assert_eq!(replay, first);
+            choice.volume_uuid = choices[0];
+            assert!(matches!(
+                fallback.resolve_replicated_pool_conflict(id, &choice),
+                Err(crate::client::ClientError::Rejected { status: 409, .. })
+            ));
+        })
+        .await
+        .unwrap();
+        for (_, server) in nodes {
             server.abort();
         }
     }
