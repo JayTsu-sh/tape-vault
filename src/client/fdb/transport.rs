@@ -327,6 +327,10 @@ impl FdbClient {
                         transient = Some(response);
                     }
                     Ok(Err(error)) if !matches!(error, ClientError::NoLeader(_)) => {
+                        // A rejected response body says nothing about execution.
+                        if sent.get() {
+                            after_send_failure()?;
+                        }
                         return Err(error);
                     }
                     _ => {

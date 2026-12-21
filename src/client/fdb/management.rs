@@ -1441,6 +1441,38 @@ mod tests {
         }
     }
     #[test]
+    fn oversize_mutation_response_queries_original_receipt() {
+        use super::super::tests::{response, server};
+        let p = prepared();
+        let dir = dir();
+        let path = dir.join("request");
+        p.save_new(&path).unwrap();
+        let pool = json!({"id":p.request["id"],"name":"归档","library_serial":p.library,"revision":1,"file_limit":100,"created_at_millis":p.request["created_at_millis"],"created_at":chrono::DateTime::from_timestamp_millis(p.request["created_at_millis"].as_i64().unwrap()).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"policy":defaults()});
+        let body =
+            json!({"library_serial":p.library,"namespace":p.namespace,"created":true,"pool":pool})
+                .to_string();
+
+        let (a, ta) = server(
+            b"HTTP/1.1 201 Created\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            Duration::ZERO,
+        );
+        let (b, tb) = server(response(200, &body), Duration::ZERO);
+        let v = FdbClient::new([a, b])
+            .unwrap()
+            .with_timeouts(Duration::from_secs(2), Duration::from_secs(1))
+            .submit_management(&path)
+            .unwrap();
+        assert_eq!(v["pool"]["id"], p.request["id"]);
+        assert!(ta.join().unwrap().starts_with(b"POST "));
+        let get = String::from_utf8(tb.join().unwrap()).unwrap();
+        assert!(
+            get.starts_with("GET ") && get.contains(p.request["id"].as_str().unwrap()),
+            "{get}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn mutation_retries_keep_saved_identity_and_namespace_across_endpoints() {
         use super::super::tests::{response, server};
         let p = prepared();
