@@ -1133,6 +1133,27 @@ pub fn aggregate_cluster_discovery(
         }
 
         let mut blocking_reasons = Vec::new();
+        for serial in &drive_serials {
+            let Some(copies) = drives_by_serial.get(serial) else {
+                continue;
+            };
+            let conflicts = |field: fn(&DiscoveredDrive) -> &str| {
+                let mut values = copies
+                    .values()
+                    .map(|d| field(d).trim())
+                    .filter(|v| !v.is_empty());
+                values
+                    .next()
+                    .is_some_and(|first| values.any(|v| v != first))
+            };
+            if conflicts(|d| &d.vendor) || conflicts(|d| &d.product) {
+                blocking_reasons.push(BlockingReason {
+                    code: "drive_identity_conflict".into(),
+                    message: format!("序列号 {serial} 的驱动器路径报告了不同的厂商或型号"),
+                    device_serial: Some(serial.clone()),
+                });
+            }
+        }
         if identity_conflict {
             blocking_reasons.push(BlockingReason {
                 code: "changer_identity_conflict".into(),

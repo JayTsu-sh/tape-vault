@@ -5018,6 +5018,43 @@ mod tests {
         }
     }
     #[test]
+    fn preflight_conflicting_drive_identity() {
+        use crate::daemon::discovery::{DiscoveryFilter, NodeDeviceDiscovery, SimTopology};
+        use crate::scsi::onboarding_test_fixture::SimLibrary;
+        let t = SimTopology::new();
+        let port = "0x5000a00000000001";
+        let lib = SimLibrary::with_serials("C1", vec!["D1".into()], 2, 1);
+        lib.enable_changer_pr();
+        t.attach_changer(1, "/dev/sg10", &lib, 1, Some(port));
+        for node in [1, 2] {
+            t.attach_drive(node, "/dev/sg11", &lib, 0, node as u32, None);
+        }
+        let report = |id| {
+            t.discovery_for(id)
+                .discover(&DiscoveryFilter::default())
+                .unwrap()
+        };
+        for vendor in [true, false] {
+            let mut second = report(2);
+            let drive = &mut second.drives[0];
+            if vendor {
+                drive.vendor = "OTHER".into()
+            } else {
+                drive.product = "OTHER".into()
+            }
+            let scan = discover::aggregate_cluster_discovery(
+                vec![(1, None, report(1)), (2, None, second)],
+                vec![],
+                &BTreeSet::new(),
+            );
+            assert!(!scan.candidates[0].eligible);
+            for choice in [None, Some(port)] {
+                assert!(validate_preflight(&scan, "C1", choice).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn preflight_rejects_drives_claimed_by_multiple_libraries() {
         use crate::daemon::discovery::{DiscoveryFilter, NodeDeviceDiscovery, SimTopology};
         use crate::scsi::onboarding_test_fixture::SimLibrary;
