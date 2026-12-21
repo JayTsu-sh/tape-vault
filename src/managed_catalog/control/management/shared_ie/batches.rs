@@ -1,9 +1,7 @@
 //! Durable authenticated MOVE manifests and opaque source receipts.
 
 use super::*;
-use crate::managed_catalog::control::library_observations::{
-    StoragePlacementProof, current_barcode_location_at, current_move_source_at,
-};
+use crate::managed_catalog::control::library_observations::{MoveInventory, StoragePlacementProof};
 
 pub(crate) use crate::client::fdb::MoveBatchRequest as PrepareMoveBatch;
 pub(super) mod dispatch;
@@ -311,13 +309,12 @@ fn source_change_reason(
 }
 
 async fn resolve_move_source(
-    tr: &Transaction,
-    ns: Uuid,
-    serial: &str,
+    inventory: &MoveInventory<'_>,
     barcode: &str,
     requested: &PrepareMoveBatch,
     logical_filter: Option<Uuid>,
 ) -> Result<Option<ResolvedSource>> {
+    let (tr, ns, serial) = inventory.scope();
     let layout = layout_at(tr, serial).await?;
     let robot_only = layout.as_ref().is_some_and(|l| l.robot_only);
     let original = if robot_only
@@ -340,8 +337,9 @@ async fn resolve_move_source(
     } else {
         None
     };
-    let observation =
-        current_move_source_at(tr, ns, serial, barcode, robot_only, original.is_some()).await?;
+    let observation = inventory
+        .move_source(barcode, robot_only, original.is_some())
+        .await?;
     let (placement, location) = match observation {
         Some(observed) => (observed.placement, Some(observed.storage_address)),
         None => (None, None),
@@ -359,7 +357,7 @@ async fn resolve_move_source(
         let location = match location {
             Some(address) => address,
             // Preserve the original fallback when the first sample was unavailable.
-            None => match current_barcode_location_at(tr, ns, serial, barcode).await? {
+            None => match inventory.barcode_location(barcode).await? {
                 Some(Some((2, address))) => Some(address),
                 _ => None,
             },
@@ -522,14 +520,13 @@ async fn resolve_move_source(
 }
 
 async fn resolve_return(
-    tr: &Transaction,
-    ns: Uuid,
-    serial: &str,
+    inventory: &MoveInventory<'_>,
     barcode: &str,
     principal: Uuid,
     request: &PrepareMoveBatch,
     logical_filter: Option<Uuid>,
 ) -> Result<Option<ResolvedSource>> {
+    let (tr, ns, serial) = inventory.scope();
     let Some(raw) = tr
         .get(&physical_key(serial, b'b', barcode.as_bytes()), false)
         .await?
@@ -556,7 +553,7 @@ async fn resolve_return(
         )));
     }
     if layout_at(tr, serial).await?.is_some_and(|l| l.robot_only) {
-        return resolve_move_source(tr, ns, serial, barcode, request, logical_filter).await;
+        return resolve_move_source(inventory, barcode, request, logical_filter).await;
     }
     if let Err(error) =
         intake::waiting::require_free(tr, serial, record.binding.plan.destination.address).await
@@ -695,22 +692,27 @@ async fn resolve(
         }
         candidates.push((serial, ns));
     }
+    // Retain at most one full inventory across items. Multi-library batches
+    // keep their original traversal order and reuse only within a decision.
+    let single = match candidates.as_slice() {
+        [(serial, ns)] => Some(MoveInventory::new(tr, *ns, serial)),
+        _ => None,
+    };
     let mut result = Vec::new();
     for barcode in &request.barcodes {
         let mut matches = Vec::new();
         let mut unknown = false;
         for (serial, ns) in &candidates {
+            let per_item = MoveInventory::new(tr, *ns, serial);
+            let inventory = single.as_ref().unwrap_or(&per_item);
             let mut found =
-                resolve_return(tr, *ns, serial, barcode, principal, request, logical_filter)
-                    .await?;
+                resolve_return(inventory, barcode, principal, request, logical_filter).await?;
             if found.is_none() {
-                found =
-                    drive_return::resolve(tr, *ns, serial, barcode, request, logical_filter, None)
-                        .await?;
+                found = drive_return::resolve(inventory, barcode, request, logical_filter, None)
+                    .await?;
             }
             if found.is_none() {
-                found =
-                    resolve_move_source(tr, *ns, serial, barcode, request, logical_filter).await?;
+                found = resolve_move_source(inventory, barcode, request, logical_filter).await?;
             }
             if let Some(item) = found {
                 matches.push(item);
@@ -719,7 +721,7 @@ async fn resolve(
             if logical_filter.is_some() {
                 continue;
             }
-            match current_barcode_location_at(tr, *ns, serial, barcode).await? {
+            match inventory.barcode_location(barcode).await? {
                 Some(Some(_)) => matches.push(ResolvedSource::rejection(
                     Some(MoveBatchScope {
                         library_serial: (*serial).clone(),
@@ -1573,9 +1575,7 @@ async fn accept_item(
     };
     let ns = routing::require_drive_ha_namespace(tr, serial, route).await?;
     let fresh = resolve_move_source(
-        tr,
-        ns,
-        serial,
+        &MoveInventory::new(tr, ns, serial),
         barcode,
         &prepared.request,
         scope.logical_library,
@@ -2230,17 +2230,111 @@ async fn move_resolution_keeps_scope_without_motion_proof() {
         pool: None,
     };
     let tr = catalog.db.create_trx().unwrap();
-    let rejected = resolve_move_source(&tr, ns, &serial, barcode, &request, None)
-        .await
-        .unwrap()
-        .unwrap();
+    let rejected = resolve_move_source(
+        &MoveInventory::new(&tr, ns, &serial),
+        barcode,
+        &request,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(rejected.scope.unwrap().library_serial, serial);
     assert_eq!(rejected.reason.as_deref(), Some("source_unverified"));
     assert!(rejected.source.is_none());
     assert!(
-        resolve_move_source(&tr, ns, &serial, barcode, &request, Some(Uuid::new_v4()))
-            .await
-            .unwrap()
-            .is_none()
+        resolve_move_source(
+            &MoveInventory::new(&tr, ns, &serial),
+            barcode,
+            &request,
+            Some(Uuid::new_v4())
+        )
+        .await
+        .unwrap()
+        .is_none()
     );
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，无设备访问"]
+async fn batch_preview_reuses_inventory_but_refreshes_each_attempt() {
+    use super::tests::new_physical_library;
+    use library_observations::INVENTORY_POINT_READS;
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let (serial, domain, _, route, claim) = new_physical_library(&catalog).await;
+    let mut inventory = json!({
+        "library_serial":serial,"owner":claim.node,"round":claim.round,
+        "observed_at":chrono::Utc::now().to_rfc3339(),
+        "scsi_vendor_id":"SIM","scsi_product_id":"SIM-CHANGER","scsi_firmware_revision":"0001",
+        "num_of_slots":4,"num_of_ieslots":1,
+        "slot_layout":{"storage_start":1001,"ie_start":101},
+        "volumes":[
+            {"barcode":"T001L8","address":1001,"element_type":2,"medium_type":1,
+             "source_address":null,"home_slot":1},
+            {"barcode":"T002L8","address":1002,"element_type":2,"medium_type":1,
+             "source_address":null,"home_slot":2}
+        ],
+        "drives":[{"serial":"SIMDRV0000","address":1,"barcode":null}]
+    });
+    catalog
+        .record_changer_inventory_sample(
+            &serial,
+            route,
+            claim,
+            &inventory,
+            Some(&BTreeMap::from([(1001, [1; 24]), (1002, [2; 24])])),
+        )
+        .await
+        .unwrap();
+    let request = PrepareMoveBatch {
+        management_domain: domain,
+        request_id: Uuid::new_v4(),
+        barcodes: vec!["T001L8".into(), "MISSINGL8".into(), "T002L8".into()],
+        location: "ieslot".into(),
+        library: Some(serial.clone()),
+        pool: None,
+    };
+    let routes = BTreeMap::from([(serial.clone(), route)]);
+    let principal = Uuid::new_v4();
+    INVENTORY_POINT_READS.set(0);
+    let preview = catalog
+        .preview_move_batch(&routes, principal, &request)
+        .await
+        .unwrap();
+    let reasons = preview
+        .resolutions(&BTreeSet::new())
+        .into_iter()
+        .map(|item| item.reason.unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reasons,
+        vec![
+            "no_authorized_shared_slot",
+            "source_unverified",
+            "no_authorized_shared_slot"
+        ]
+    );
+    assert_eq!(INVENTORY_POINT_READS.get(), 1);
+
+    // Publishing a new observation with no placement proof must be visible
+    // in the next preview (including a retry with the same request ID).
+    inventory["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    catalog
+        .record_changer_inventory(&serial, route, claim, &inventory)
+        .await
+        .unwrap();
+    INVENTORY_POINT_READS.set(0);
+    let preview = catalog
+        .preview_move_batch(&routes, principal, &request)
+        .await
+        .unwrap();
+    assert!(
+        preview
+            .resolutions(&BTreeSet::new())
+            .iter()
+            .all(|item| item.reason.as_deref() == Some("source_unverified"))
+    );
+    assert_eq!(INVENTORY_POINT_READS.get(), 1);
 }

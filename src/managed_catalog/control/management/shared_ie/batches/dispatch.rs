@@ -452,9 +452,7 @@ async fn recheck_source(
         return Err(CatalogError::OwnerFenced);
     }
     let fresh = resolve_move_source(
-        tr,
-        ns,
-        serial,
+        &MoveInventory::new(tr, ns, serial),
         barcode,
         &batch.prepared.request,
         scope.logical_library,
