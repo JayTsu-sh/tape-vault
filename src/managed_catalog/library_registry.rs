@@ -1532,6 +1532,33 @@ impl ManagedCatalog {
             .map_err(CatalogError::from)?
     }
 
+    /// Read the PUT replay and registration proof at the same FDB version.
+    pub(crate) async fn read_library_onboard_for_put(
+        &self,
+        serial: &str,
+    ) -> Result<Option<(LibraryOnboardRecord, bool)>> {
+        control::validate_physical_serial(serial)?;
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let Some(record) = onboard_by_serial_at(&tr, serial).await? else {
+                            return Ok(None);
+                        };
+                        let needs_registration = record.phase == LibraryOnboardPhase::Onboarding
+                            && tr.get(&onboard_raft_registration_key(record.namespace), false)
+                                .await?.as_deref() != Some(record.namespace.as_bytes())
+                            // A binding awaiting Raft must use OnboardFcBinding.
+                            && onboard_fc_switch_at(&tr, serial).await?.is_none();
+                        Ok(Some((record, needs_registration)))
+                    }
+                    .await,
+                )
+            })
+            .await
+            .map_err(CatalogError::from)?
+    }
+
     /// Report the first pending onboarding receipt within the mounted probe scope.
     pub(crate) async fn first_pending_library_onboard(
         &self,

@@ -309,16 +309,33 @@ pub trait DeviceProviderFactory: Send + Sync {
     fn build_provider(&self, spec: &DynamicDeviceSpec) -> Result<Box<dyn DeviceProvider>>;
 
     fn open_scoped(&self, spec: &DynamicDeviceSpec) -> Result<Box<dyn ScsiTransport + Send>> {
-        let provider = self.build_provider(spec)?;
-        let mut devices = provider.open_all()?;
-        if devices.len() != 1 {
-            return Err(TapeError::NotReady(format!(
-                "单一设备运行时须绑定唯一设备，实际匹配 {} 台",
-                devices.len()
-            )));
-        }
-        Ok(devices.pop().expect("已验证唯一设备").dev)
+        single_scoped_device(self.build_provider(spec)?.open_all()?)
     }
+
+    #[cfg(feature = "fdb")]
+    fn open_scoped_read_until(
+        &self,
+        spec: &DynamicDeviceSpec,
+        deadline: Instant,
+    ) -> Result<Box<dyn ScsiTransport + Send>> {
+        remaining_discovery_timeout(Some(deadline), u32::MAX)?;
+        let inner = self.open_scoped(spec)?;
+        remaining_discovery_timeout(Some(deadline), u32::MAX)?;
+        Ok(Box::new(DiscoveryTransport {
+            inner,
+            deadline: Some(deadline),
+        }))
+    }
+}
+
+fn single_scoped_device(mut devices: Vec<ManagedDevice>) -> Result<Box<dyn ScsiTransport + Send>> {
+    if devices.len() != 1 {
+        return Err(TapeError::NotReady(format!(
+            "单一设备运行时须绑定唯一设备，实际匹配 {} 台",
+            devices.len()
+        )));
+    }
+    Ok(devices.pop().expect("已验证唯一设备").dev)
 }
 
 /// 生产实现：校验 `changer_target_port` 与 FC 多路径唯一性后动态绑定真实 `/dev/sg*` 设备。
@@ -470,6 +487,7 @@ pub fn evaluate_changer_port_counts_with_errors(
     evaluate_changer_path_binding_ports(&ports, expected_port)
 }
 
+#[cfg(any(test, feature = "onboarding-test-fixtures"))]
 fn open_targets(
     targets: Vec<ProbeTarget>,
     spec: &DynamicDeviceSpec,
@@ -481,6 +499,7 @@ fn open_targets(
         node_label,
         &BTreeSet::new(),
         &BTreeSet::new(),
+        None,
     )
 }
 
@@ -490,6 +509,7 @@ fn open_targets_with_explicit_paths(
     node_label: Option<u64>,
     explicit: &BTreeSet<&Path>,
     exclusions: &BTreeSet<&Path>,
+    deadline: Option<Instant>,
 ) -> Result<Vec<ManagedDevice>> {
     if spec.changer_serial.is_none() && spec.drive_serials.is_empty() {
         return Ok(Vec::new());
@@ -520,9 +540,20 @@ fn open_targets_with_explicit_paths(
         {
             continue;
         }
+        remaining_discovery_timeout(deadline, u32::MAX)?;
+        let open = match deadline {
+            Some(deadline) => Box::new(move || {
+                remaining_discovery_timeout(Some(deadline), u32::MAX)?;
+                Ok(Box::new(DiscoveryTransport {
+                    inner: (target.open)()?,
+                    deadline: Some(deadline),
+                }) as Box<dyn ScsiTransport + Send>)
+            }),
+            None => target.open,
+        };
         let (dev, inq, serial) = match probe_target_identity(
             &target.device_path,
-            target.open,
+            open,
             target.cached_serial.as_deref(),
             target.sg_identity.as_ref(),
             || {},
@@ -1276,7 +1307,7 @@ fn open_offline_targets(
             selected.push(target);
         }
     }
-    open_targets_with_explicit_paths(selected, spec, None, &explicit, &exclusions)
+    open_targets_with_explicit_paths(selected, spec, None, &explicit, &exclusions, None)
 }
 
 fn select_sg_probe_targets(
@@ -1360,21 +1391,32 @@ fn sg_probe_target(
 
 impl DeviceProvider for DynamicSgProvider {
     fn open_all(&self) -> Result<Vec<ManagedDevice>> {
+        self.open_with_deadline(None)
+    }
+}
+
+impl DynamicSgProvider {
+    fn open_with_deadline(&self, deadline: Option<Instant>) -> Result<Vec<ManagedDevice>> {
         if self.spec.changer_serial.is_none() && self.spec.drive_serials.is_empty() {
             return Ok(Vec::new());
         }
         let (devices, proof) = open_with_scoped_sg_snapshot(
             &self.spec,
+            deadline,
             || current_sg_snapshot().map(|(snapshot, _)| snapshot),
             resolve_uncached_sg_paths,
             |snapshot| {
-                open_targets(
+                open_targets_with_explicit_paths(
                     snapshot.select_with_resolver(&self.spec, |_| {})?,
                     &self.spec,
                     None,
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                    deadline,
                 )
             },
         )?;
+        remaining_discovery_timeout(deadline, u32::MAX)?;
         Ok(devices
             .into_iter()
             .map(|device| ManagedDevice {
@@ -1432,15 +1474,29 @@ fn resolve_scoped_snapshot(
 
 fn open_with_scoped_sg_snapshot(
     spec: &DynamicDeviceSpec,
+    deadline: Option<Instant>,
     current_snapshot: impl Fn() -> Result<Arc<SgPathSnapshot>>,
     resolve: impl Fn(Vec<(PathBuf, SgPathIdentity)>),
     open: impl Fn(&SgPathSnapshot) -> Result<Vec<ManagedDevice>>,
 ) -> Result<(Vec<ManagedDevice>, Arc<[SgPathObservation]>)> {
-    let mut deadline = None;
+    let mut identity_deadline = None;
     let mut resolved = || {
+        if deadline.is_some() {
+            remaining_discovery_timeout(deadline, u32::MAX)?;
+            let snapshot = current_snapshot()?;
+            // This phase uses the identities confirmed by its earlier census.
+            // Do not queue an independent inquiry that could outlive the probe.
+            if let Some(path) = snapshot.unresolved_scope(spec).next() {
+                return Err(TapeError::NotReady(format!(
+                    "FC 回读的候选路径 {} 尚未核实",
+                    path.path.display()
+                )));
+            }
+            return Ok(snapshot);
+        }
         resolve_scoped_snapshot(
             spec,
-            &mut deadline,
+            &mut identity_deadline,
             || current_snapshot().map(|s| (s, 0)),
             &resolve,
         )
@@ -1528,20 +1584,35 @@ impl ScsiTransport for ScopedSgTransport {
     }
 }
 
-impl DeviceProviderFactory for SgDeviceProviderFactory {
-    fn build_provider(&self, spec: &DynamicDeviceSpec) -> Result<Box<dyn DeviceProvider>> {
+impl SgDeviceProviderFactory {
+    fn scoped_provider(spec: &DynamicDeviceSpec) -> Result<DynamicSgProvider> {
         let normalized_port = spec
             .changer_target_port
             .as_deref()
             .map(normalize_fc_target_port)
             .transpose()?;
-        Ok(Box::new(DynamicSgProvider {
+        Ok(DynamicSgProvider {
             spec: DynamicDeviceSpec {
                 changer_serial: spec.changer_serial.clone(),
                 changer_target_port: normalized_port,
                 drive_serials: spec.drive_serials.clone(),
             },
-        }))
+        })
+    }
+}
+
+impl DeviceProviderFactory for SgDeviceProviderFactory {
+    fn build_provider(&self, spec: &DynamicDeviceSpec) -> Result<Box<dyn DeviceProvider>> {
+        Ok(Box::new(Self::scoped_provider(spec)?))
+    }
+
+    #[cfg(feature = "fdb")]
+    fn open_scoped_read_until(
+        &self,
+        spec: &DynamicDeviceSpec,
+        deadline: Instant,
+    ) -> Result<Box<dyn ScsiTransport + Send>> {
+        single_scoped_device(Self::scoped_provider(spec)?.open_with_deadline(Some(deadline))?)
     }
 }
 
@@ -2288,6 +2359,14 @@ struct DiscoveryTransport {
 }
 
 impl ScsiTransport for DiscoveryTransport {
+    fn pr_initiator_port(&self) -> Option<u64> {
+        self.inner.pr_initiator_port()
+    }
+
+    fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
+        self.inner.pr_target_port()
+    }
+
     fn identity(&self) -> &str {
         self.inner.identity()
     }
@@ -3233,6 +3312,7 @@ mod tests {
                 };
                 let bound = open_with_scoped_sg_snapshot(
                     &spec,
+                    None,
                     snapshot,
                     |paths| {
                         let start = hints
@@ -3350,6 +3430,32 @@ mod tests {
             wwpn: Ok(None),
             peripheral_type: Some(PERIPHERAL_TYPE_TAPE),
         }
+    }
+
+    #[test]
+    fn bounded_sg_open_does_not_queue_unconfirmed_path_inquiry() {
+        let path = PathBuf::from("/dev/sg42");
+        let snapshot = Arc::new(SgPathSnapshot {
+            stamp: None,
+            captured: Instant::now(),
+            by_serial: BTreeMap::new(),
+            unresolved: vec![SgPathObservation {
+                identity: Ok(test_tape_identity(&path)),
+                path,
+                serial: None,
+            }],
+        });
+        let result = open_with_scoped_sg_snapshot(
+            &DynamicDeviceSpec::drive("DRIVE-PENDING"),
+            Some(Instant::now() + Duration::from_secs(1)),
+            || Ok(snapshot.clone()),
+            |_| panic!("限时取证不得把未确认路径加入后台探测"),
+            |_| panic!("未确认路径可能匹配驱动器，必须拒绝打开"),
+        );
+        assert!(matches!(
+            result,
+            Err(TapeError::NotReady(detail)) if detail.contains("/dev/sg42")
+        ));
     }
 
     #[test]
@@ -3526,6 +3632,7 @@ mod tests {
                 });
                 let result = open_with_scoped_sg_snapshot(
                     &spec,
+                    None,
                     || {
                         hints.lock().unwrap().scoped_snapshot(
                             || {

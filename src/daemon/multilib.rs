@@ -131,6 +131,7 @@ impl DeviceAbsenceObservation {
 struct DeviceAbsence {
     observation: Arc<DeviceAbsenceObservation>,
     next_notice: Instant,
+    recheck: bool,
 }
 
 #[cfg(feature = "fdb")]
@@ -139,6 +140,7 @@ impl DeviceAbsence {
         Self {
             observation: Arc::new(DeviceAbsenceObservation::new(visible)),
             next_notice: now,
+            recheck: false,
         }
     }
 }
@@ -1753,6 +1755,7 @@ pub fn run_with_library_hook(
                 }) && let Some((id, observation, _)) = candidate_notice.take()
                     && let Some(missing) = device_absences.get_mut(&id)
                     && Arc::ptr_eq(&missing.observation, &observation)
+                    && !missing.recheck
                 {
                     missing.next_notice = now + validity * 2;
                 }
@@ -1762,6 +1765,7 @@ pub fn run_with_library_hook(
                         .min_by_key(|(_, missing)| missing.next_notice)
                     && now >= missing.next_notice
                 {
+                    missing.recheck = false;
                     let (serial, device) = placement::drive_scope_parts(id).unwrap_or((id, id));
                     let (completion, done) = mpsc::channel();
                     let _ = hook.send(LibraryHookEvent::NoDeviceCandidate {
@@ -1909,12 +1913,13 @@ pub fn run_with_library_hook(
                     },
                 )) = decode_command(&entry.data, &state.default_library)
             {
+                // Recheck promptly on manual resume, without dropping a
+                // valid observation when the same registration is replayed.
                 #[cfg(feature = "fdb")]
-                device_absences.retain(|id, _| {
-                    id != &changer_serial
-                        && !placement::drive_scope_parts(id)
-                            .is_some_and(|(serial, _)| serial == changer_serial)
-                });
+                if let Some(missing) = device_absences.get_mut(&changer_serial) {
+                    missing.next_notice = Instant::now();
+                    missing.recheck = true;
+                }
                 let _ = hook.send(LibraryHookEvent::Register(LibraryConfig {
                     changer_serial,
                     changer_target_port,

@@ -1180,22 +1180,32 @@ async fn post_admission_device_lock_fault_blocks_preserves_fdb_and_recovers_in_p
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn post_admission_changer_fence_fault_blocks_and_recovers_in_place() {
-    exercise_manual_resume_with_cooldown(false, false).await;
+    exercise_manual_resume_with_cooldown(false, false, false).await;
 }
 
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn post_admission_changer_fence_fault_switches_port_with_one_retry() {
-    exercise_manual_resume_with_cooldown(true, false).await;
+    exercise_manual_resume_with_cooldown(true, false, false).await;
 }
 
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn follower_attaches_alternate_port_after_log_replay_without_snapshot() {
-    exercise_manual_resume_with_cooldown(true, true).await;
+    exercise_manual_resume_with_cooldown(true, true, false).await;
 }
 
-async fn exercise_manual_resume_with_cooldown(switch_port: bool, replay_follower: bool) {
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn repeated_put_preserves_fc_absence_until_switch() {
+    exercise_manual_resume_with_cooldown(true, false, true).await;
+}
+
+async fn exercise_manual_resume_with_cooldown(
+    switch_port: bool,
+    replay_follower: bool,
+    repeat_onboarding: bool,
+) {
     use tape_rs::scsi::cdb::opcode;
     use tape_rs::scsi::onboarding_test_fixture::{Fault, FaultAction};
 
@@ -1471,7 +1481,29 @@ async fn exercise_manual_resume_with_cooldown(switch_port: bool, replay_follower
     } else {
         None
     };
-    let online_body = wait_onboard_online(addr, &lib_serial).await;
+    let online_body = if repeat_onboarding {
+        let path = format!("/admin/libraries/{lib_serial}/onboarding");
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let mut repeated = 0;
+        loop {
+            let (status, receipt) = http_request(addr, "PUT", &path, &[], Some(&req_body)).await;
+            assert!(matches!(status, 200 | 202), "{status}: {receipt}");
+            assert_eq!(receipt["namespace"], blocked_body["namespace"]);
+            repeated += 1;
+            if receipt["phase"] == "online" {
+                assert!(repeated >= 3);
+                break receipt;
+            }
+            assert_eq!(receipt["phase"], "onboarding", "{receipt}");
+            assert!(
+                Instant::now() < deadline,
+                "重复 PUT {repeated} 次期间未完成 FC 切换：{receipt}"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    } else {
+        wait_onboard_online(addr, &lib_serial).await
+    };
     assert_eq!(online_body["phase"], "online");
     assert_eq!(online_body["namespace"], blocked_body["namespace"]);
     assert_eq!(
@@ -2946,6 +2978,134 @@ async fn partial_owner_uses_shared_catalog_for_notify_scope_and_tape_listing() {
 
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
+async fn partial_owner_reads_remote_library_inventory_from_fdb() {
+    use tape_rs::scsi::onboarding_test_fixture::SimCartridge;
+
+    boot_fdb();
+    let file = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let catalog = Arc::new(ManagedCatalog::open(Some(&file)).unwrap());
+    let suffix = Uuid::new_v4().simple().to_string();
+    let serial_a = format!("READ-A-{suffix}");
+    let serial_b = format!("READ-B-{suffix}");
+    let drive_b = format!("READ-DRIVE-B-{suffix}");
+    let barcode = "RO0001L8";
+    let library_a = SimLibrary::with_serials(
+        serial_a.clone(),
+        vec![format!("READ-DRIVE-A-{suffix}")],
+        2,
+        1,
+    );
+    let library_b = SimLibrary::with_serials(serial_b.clone(), vec![drive_b.clone()], 2, 1);
+    library_a.enable_changer_pr();
+    library_b.enable_changer_pr();
+    library_b
+        .insert_cartridge(SimCartridge::blank(barcode, 1024), 0)
+        .unwrap();
+    let topology = SimTopology::new();
+    attach_sim_library(&topology, &library_a, 10, &[None]);
+    attach_sim_library(&topology, &library_b, 30, &[None]);
+    let blocked_serial = serial_b.clone();
+    let locks: NodeLockDevicesHook = Arc::new(move |node, library| {
+        if node == 1 && library.changer_serial == blocked_serial {
+            return Err(tape_rs::error::TapeError::NotReady(
+                "模拟 B 库本地锁冲突".into(),
+            ));
+        }
+        Ok(Vec::new())
+    });
+    let root = std::env::temp_dir().join(format!("onboard-e2e-{}", Uuid::new_v4()));
+    let cluster = ClusterHarness::start_with_node_locks(root, catalog, topology, locks, None).await;
+    let partial = cluster.nodes.iter().find(|node| node.id == 1).unwrap();
+    let peer = cluster.nodes.iter().find(|node| node.id == 2).unwrap();
+    for serial in [&serial_a, &serial_b] {
+        let path = format!("/admin/libraries/{serial}/onboarding");
+        let (status, body) = http_request(
+            peer.addr,
+            "PUT",
+            &path,
+            &[],
+            Some(&json!({"auto_resume": true})),
+        )
+        .await;
+        assert_eq!(status, 202, "{body}");
+        wait_onboard_phase_online(peer.addr, serial, true).await;
+    }
+
+    assert!(partial.registry.changer(&serial_a).is_some());
+    assert!(partial.registry.changer(&serial_b).is_none());
+    assert!(partial.registry.drives_for_library(&serial_b).is_empty());
+    let prefix = format!("/libraries/{serial_b}/admin");
+    let (status, context) =
+        http_request(partial.addr, "GET", &format!("{prefix}/context"), &[], None).await;
+    assert_eq!(status, 200, "{context}");
+    let namespace = context["namespace"].as_str().unwrap();
+    let correct = [("x-tapers-catalog-namespace", namespace)];
+    let wrong_namespace = Uuid::new_v4().to_string();
+    let wrong = [("x-tapers-catalog-namespace", wrong_namespace.as_str())];
+    let (status, detail) = http_request(
+        partial.addr,
+        "GET",
+        &format!("{prefix}/library"),
+        &correct,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["library"]["local_attached"], false);
+
+    for resource in [
+        "drives".to_owned(),
+        format!("drives/{drive_b}"),
+        "nodes".to_owned(),
+        "nodes/2".to_owned(),
+        "tapes?limit=1".to_owned(),
+        format!("tapes/{barcode}"),
+    ] {
+        let path = format!("{prefix}/{resource}");
+        let (status, body) = http_request(partial.addr, "GET", &path, &correct, None).await;
+        assert_eq!(status, 200, "{resource}: {body}");
+        assert_eq!(body["library_serial"], serial_b, "{resource}: {body}");
+        assert_eq!(body["namespace"], namespace, "{resource}: {body}");
+        match resource.as_str() {
+            "drives" => assert_eq!(body["items"][0]["serial"], drive_b),
+            "nodes/2" => assert_eq!(body["item"]["id"], 2),
+            "tapes?limit=1" => assert_eq!(body["items"][0]["barcode"], barcode),
+            name if name.starts_with("tapes/") => assert_eq!(body["tape"]["barcode"], barcode),
+            _ => {}
+        }
+        let (status, body) = http_request(partial.addr, "GET", &path, &wrong, None).await;
+        assert_eq!(status, 409, "{resource}: {body}");
+        assert_eq!(body["error"], "namespace_changed");
+        let absent = format!("/libraries/ABSENT-{suffix}/admin/{resource}");
+        let (status, body) = http_request(partial.addr, "GET", &absent, &correct, None).await;
+        assert_eq!(status, 404, "{resource}: {body}");
+        assert_eq!(body["error"], "library_not_found");
+    }
+    let (status, body) = http_request(
+        partial.addr,
+        "GET",
+        &format!("{prefix}/tapes?unexpected=1"),
+        &correct,
+        None,
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    let addr = partial.addr;
+    let namespace = namespace.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let sdk = tape_rs::client::fdb::FdbClient::new([addr.to_string()]).unwrap();
+        let page = sdk.tape_page(&serial_b, &namespace, None, None).unwrap();
+        assert_eq!(page["items"][0]["barcode"], barcode);
+        let tape = sdk.tape(&serial_b, &namespace, None, barcode).unwrap();
+        assert_eq!(tape["tape"]["barcode"], barcode);
+    })
+    .await
+    .unwrap();
+    cluster.shutdown();
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开真实设备"]
 async fn readyz_returns_503_when_fdb_has_managed_library_but_local_registry_is_empty() {
     let cluster_file = std::env::var("FDB_TEST_CLUSTER").unwrap();
     boot_fdb();
@@ -3706,6 +3866,18 @@ async fn metadata_only_router_refreshes_routes_after_online_onboarding() {
     )
     .await;
     assert_eq!(status, 404);
+    for resource in ["drives", "nodes", "tapes"] {
+        let (status, body) = http_request(
+            scoped_addr,
+            "GET",
+            &format!("/libraries/{lib_serial}/admin/{resource}"),
+            &[("x-tapers-catalog-namespace", ns_header.as_str())],
+            None,
+        )
+        .await;
+        assert_eq!(status, 404, "{resource}: {body}");
+        assert_eq!(body["error"], "library_not_found");
+    }
     scoped_task.abort();
     task.abort();
 }

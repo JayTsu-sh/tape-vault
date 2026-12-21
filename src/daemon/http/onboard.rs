@@ -936,11 +936,12 @@ async fn existing_onboard_response(
     options: &LibraryOnboardOptions,
     normalized_port: Option<&str>,
 ) -> Option<Response> {
-    let existing = match config.catalog.get_library_onboard_by_serial(serial).await {
-        Ok(Some(record)) => record,
-        Ok(None) => return None,
-        Err(error) => return Some(catalog_error_response(error)),
-    };
+    let (existing, needs_registration) =
+        match config.catalog.read_library_onboard_for_put(serial).await {
+            Ok(Some(replay)) => replay,
+            Ok(None) => return None,
+            Err(error) => return Some(catalog_error_response(error)),
+        };
     if !existing.matches_options(
         options.name.as_deref(),
         normalized_port,
@@ -954,12 +955,7 @@ async fn existing_onboard_response(
     Some(match existing.phase {
         LibraryOnboardPhase::Online => onboard_receipt(&existing),
         LibraryOnboardPhase::Onboarding => {
-            let library = LibraryConfig {
-                changer_serial: existing.changer_serial.clone(),
-                changer_target_port: existing.changer_target_port.clone(),
-                drive_serials: existing.drive_serials.clone(),
-            };
-            replicate_onboard_record(config, &library, existing).await
+            replay_onboarding(config, existing, needs_registration).await
         }
         LibraryOnboardPhase::Blocked => {
             let resumed = config
@@ -1098,12 +1094,25 @@ async fn finish_admission(
             }
             | LibraryOnboardOutcome::Resumed {
                 library, record, ..
-            }
-            | LibraryOnboardOutcome::Existing {
-                library, record, ..
             },
         ) if record.phase == LibraryOnboardPhase::Onboarding => {
             replicate_onboard_record(config, &library.to_library_config(), record).await
+        }
+        Ok(LibraryOnboardOutcome::Existing { record, .. })
+            if record.phase == LibraryOnboardPhase::Onboarding =>
+        {
+            // The initial read can race the FDB admission of an identical PUT.
+            match config
+                .catalog
+                .read_library_onboard_for_put(&record.changer_serial)
+                .await
+            {
+                Ok(Some((current, needs_registration))) => {
+                    replay_onboarding(config, current, needs_registration).await
+                }
+                Ok(None) => catalog_error_response(CatalogError::Incomplete),
+                Err(error) => catalog_error_response(error),
+            }
         }
         Ok(
             LibraryOnboardOutcome::Existing { record, .. }
@@ -1116,6 +1125,22 @@ async fn finish_admission(
             json!({"error": "onboard_indeterminate", "detail": format!("无法核实 FDB 纳管登记结果：{err}")}),
         ),
     }
+}
+
+async fn replay_onboarding(
+    config: &OnboardConfig,
+    record: LibraryOnboardRecord,
+    needs_registration: bool,
+) -> Response {
+    if !needs_registration {
+        return onboard_receipt(&record);
+    }
+    let library = LibraryConfig {
+        changer_serial: record.changer_serial.clone(),
+        changer_target_port: record.changer_target_port.clone(),
+        drive_serials: record.drive_serials.clone(),
+    };
+    replicate_onboard_record(config, &library, record).await
 }
 
 async fn replicate_onboard_record(
@@ -2215,20 +2240,34 @@ async fn scan_fc_switch(
         .clone()
         .try_acquire_owned()
         .map_err(|_| "本节点设备发现并发已满".to_owned())?;
-    let proof = tokio::time::timeout(
-        discover.node_timeout,
+    let deadline = Instant::now() + discover.node_timeout;
+    let proof = tokio::time::timeout_at(
+        deadline.into(),
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let proof = read_fc_switch_proof(factory.as_ref(), &changer, &drives)?;
-            let original = factory.open_scoped(&original).ok().and_then(|device| {
-                crate::scsi::reservation::read_fc_registration_evidence(device.as_ref()).ok()
-            });
-            Ok::<_, String>((proof, original))
+            let result = (|| {
+                let proof = read_fc_switch_proof(factory.as_ref(), &changer, &drives, deadline)?;
+                let original = factory
+                    .open_scoped_read_until(&original, deadline)
+                    .ok()
+                    .and_then(|device| {
+                        crate::scsi::reservation::read_fc_registration_evidence(device.as_ref())
+                            .ok()
+                    });
+                Ok((proof, original))
+            })();
+            if Instant::now() >= deadline {
+                return Err("替代端口 PR 回读超时".to_owned());
+            }
+            result
         }),
     )
     .await
     .map_err(|_| "替代端口 PR 回读超时".to_owned())?
     .map_err(|error| error.to_string())??;
+    if Instant::now() >= deadline {
+        return Err("替代端口 PR 回读超时".to_owned());
+    }
     catalog
         .commit_onboard_fc_switch(
             &record,
@@ -2247,11 +2286,12 @@ fn read_fc_switch_proof(
     factory: &dyn DeviceProviderFactory,
     changer: &DynamicDeviceSpec,
     drives: &[String],
+    deadline: Instant,
 ) -> std::result::Result<BTreeMap<String, crate::scsi::reservation::PrRegistrationEvidence>, String>
 {
     use crate::scsi::{inquiry, reservation};
     let device = factory
-        .open_scoped(changer)
+        .open_scoped_read_until(changer, deadline)
         .map_err(|error| error.to_string())?;
     let serial = changer
         .changer_serial
@@ -2284,7 +2324,7 @@ fn read_fc_switch_proof(
     );
     for drive in drives {
         let device = factory
-            .open_scoped(&DynamicDeviceSpec::drive(drive))
+            .open_scoped_read_until(&DynamicDeviceSpec::drive(drive), deadline)
             .map_err(|error| error.to_string())?;
         let proof = reservation::read_fc_registration_evidence(device.as_ref())
             .map_err(|error| error.to_string())?;
@@ -3182,8 +3222,61 @@ mod tests {
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开设备"]
     async fn partial_original_port_cannot_cancel_an_alternate_with_full_drive_scope() {
+        exercise_fc_switch_scope(false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，不打开设备"]
+    async fn fc_switch_readback_does_not_scan_devices_after_timeout() {
+        exercise_fc_switch_scope(true).await;
+    }
+
+    async fn exercise_fc_switch_scope(stall_readback: bool) {
         use crate::daemon::discovery::SimTopology;
+        use crate::scsi::cdb::opcode;
+        use crate::scsi::device::ScsiResult;
         use crate::scsi::onboarding_test_fixture::SimLibrary;
+        use crate::scsi::transport::ScsiTransport;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicU32, AtomicUsize};
+
+        struct DelayedRead {
+            inner: Box<dyn ScsiTransport + Send>,
+            release: Mutex<Option<Receiver<()>>>,
+            command_timeout: Arc<AtomicU32>,
+            first_drive_reads: Arc<AtomicUsize>,
+        }
+        impl ScsiTransport for DelayedRead {
+            fn identity(&self) -> &str {
+                self.inner.identity()
+            }
+            fn execute_read(
+                &self,
+                cdb: &[u8],
+                data: &mut [u8],
+                timeout: u32,
+            ) -> crate::error::Result<ScsiResult> {
+                if cdb[0] == opcode::PERSISTENT_RESERVE_IN {
+                    self.first_drive_reads.fetch_add(1, Ordering::Relaxed);
+                    if let Some(release) = self.release.lock().unwrap().take() {
+                        self.command_timeout.store(timeout, Ordering::Release);
+                        release.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                }
+                self.inner.execute_read(cdb, data, timeout)
+            }
+            fn execute_no_data(&self, _: &[u8], _: u32) -> crate::error::Result<ScsiResult> {
+                panic!("PR 取证只读")
+            }
+            fn execute_write(
+                &self,
+                _: &[u8],
+                _: &[u8],
+                _: u32,
+            ) -> crate::error::Result<ScsiResult> {
+                panic!("PR 取证只读")
+            }
+        }
 
         let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
         let _network = unsafe { foundationdb::boot() };
@@ -3226,7 +3319,7 @@ mod tests {
         };
 
         let partial = SimLibrary::with_serials(serial.clone(), vec![drives[0].clone()], 2, 1);
-        let complete = SimLibrary::with_serials(serial.clone(), drives, 2, 1);
+        let complete = SimLibrary::with_serials(serial.clone(), drives.clone(), 2, 1);
         partial.enable_changer_pr();
         complete.enable_changer_pr();
         complete.set_changer_pr_nexus(2, 0x5000000000000002, 2);
@@ -3259,12 +3352,79 @@ mod tests {
                 .is_some()
         );
 
-        let path_b = DiscoverConfig::new(
+        let mut path_b = DiscoverConfig::new(
             2,
             Default::default(),
             Arc::new(topology.discovery_for(2)),
             Arc::new(BTreeSet::new),
         );
+        if stall_readback {
+            let devices = SimTopology::new();
+            devices.attach_changer(2, "/dev/sg12", &complete, 2, Some(alternate));
+            let command_timeout = Arc::new(AtomicU32::new(0));
+            let later_devices = Arc::new(AtomicUsize::new(0));
+            let first_drive_reads = Arc::new(AtomicUsize::new(0));
+            let (release, wait) = mpsc::channel();
+            let wait = Mutex::new(Some(wait));
+            devices.attach_custom(2, "/dev/sg13", Some(drives[0].clone()), None, {
+                let complete = complete.clone();
+                let command_timeout = command_timeout.clone();
+                let first_drive_reads = first_drive_reads.clone();
+                move || {
+                    Ok(Box::new(DelayedRead {
+                        inner: Box::new(complete.drive_as(0, 2)),
+                        release: Mutex::new(wait.lock().unwrap().take()),
+                        command_timeout: command_timeout.clone(),
+                        first_drive_reads: first_drive_reads.clone(),
+                    }))
+                }
+            });
+            devices.attach_custom(2, "/dev/sg14", Some(drives[1].clone()), None, {
+                let later_devices = later_devices.clone();
+                move || {
+                    later_devices.fetch_add(1, Ordering::Relaxed);
+                    Ok(Box::new(complete.drive_as(1, 2)))
+                }
+            });
+            devices.attach_custom(2, "/dev/sg10", Some(serial.clone()), Some(original), {
+                let later_devices = later_devices.clone();
+                move || {
+                    later_devices.fetch_add(1, Ordering::Relaxed);
+                    Ok(Box::new(partial.changer_as(2)))
+                }
+            });
+            path_b.node_timeout = Duration::from_millis(350);
+            path_b.local_scans = Arc::new(tokio::sync::Semaphore::new(1));
+            let probe_b = FcSwitchProbe {
+                registry,
+                provider_factory: Arc::new(devices.provider_factory_for(2)),
+            };
+            let result = scan_fc_switch(&catalog, &path_b, &probe_b, &request).await;
+            assert_eq!(result.unwrap_err(), "替代端口 PR 回读超时");
+            let timeout = command_timeout.load(Ordering::Acquire);
+            assert_ne!(timeout, 0, "首台驱动器的 PR IN 未发出");
+            release.send(()).unwrap();
+            let _permit =
+                tokio::time::timeout(Duration::from_secs(3), path_b.local_scans.acquire())
+                    .await
+                    .expect("后台 PR 取证未退出")
+                    .unwrap();
+            assert_eq!(
+                later_devices.load(Ordering::Relaxed),
+                0,
+                "到期后仍打开了下一设备"
+            );
+            assert_eq!(
+                first_drive_reads.load(Ordering::Relaxed),
+                1,
+                "到期后首台驱动器仍接到后续 PR IN"
+            );
+            assert!(
+                timeout <= 350,
+                "首条 PR IN 的超时未受剩余预算约束：{timeout}"
+            );
+            return;
+        }
         let probe_b = FcSwitchProbe {
             registry,
             provider_factory: Arc::new(topology.provider_factory_for(2)),

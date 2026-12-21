@@ -17,12 +17,13 @@ fn busy(reason: &str) -> Box<Response> {
     Box::new(unavailable(reason))
 }
 pub(super) fn route(ctx: &Context, serial: &str) -> Result<ActiveLibraryRoute, Box<Response>> {
-    ctx.route(serial).ok_or_else(|| {
-        boxed_reply(
-            StatusCode::NOT_FOUND,
-            json!({"error":"library_not_found","detail":"带库未配置"}),
-        )
-    })
+    ctx.route(serial).ok_or_else(library_not_found)
+}
+pub(super) fn library_not_found() -> Box<Response> {
+    boxed_reply(
+        StatusCode::NOT_FOUND,
+        json!({"error":"library_not_found","detail":"带库未配置"}),
+    )
 }
 pub(super) fn namespace(
     headers: &HeaderMap,

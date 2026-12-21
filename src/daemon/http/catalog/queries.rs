@@ -32,6 +32,28 @@ pub(super) fn scoped(
     known_query(request, allowed)?;
     Ok((permit, route))
 }
+async fn scoped_metadata(
+    ctx: &Context,
+    serial: &str,
+) -> Result<(OwnedSemaphorePermit, ActiveLibraryRoute), Box<Response>> {
+    let permit = pools::budget(ctx)?;
+    let route = read_library_route(ctx, serial)
+        .await
+        .map_err(|error| Box::new(pools::failure(error)))?
+        .ok_or_else(pools::library_not_found)?;
+    Ok((permit, route))
+}
+
+fn validate_metadata_request(
+    request: &Request,
+    allowed: &[&str],
+    (permit, route): (OwnedSemaphorePermit, ActiveLibraryRoute),
+) -> Result<(OwnedSemaphorePermit, ActiveLibraryRoute), Box<Response>> {
+    pools::namespace(request.headers(), route)?;
+    known_query(request, allowed)?;
+    Ok((permit, route))
+}
+
 fn age(time: &Value) -> Value {
     time.as_str()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
@@ -204,7 +226,10 @@ async fn resources(
     drives: bool,
     target: Option<String>,
 ) -> Response {
-    let (_permit, route) = match scoped(&ctx, &serial, &request, &[]) {
+    let (_permit, route) = match scoped_metadata(&ctx, &serial)
+        .await
+        .and_then(|scope| validate_metadata_request(&request, &[], scope))
+    {
         Ok(value) => value,
         Err(error) => return *error,
     };
@@ -460,7 +485,10 @@ pub(super) async fn tapes(
     Path(serial): Path<String>,
     request: Request,
 ) -> Response {
-    let (_permit, route) = match scoped(&ctx, &serial, &request, &["pool", "limit", "after"]) {
+    let (_permit, route) = match scoped_metadata(&ctx, &serial)
+        .await
+        .and_then(|scope| validate_metadata_request(&request, &["pool", "limit", "after"], scope))
+    {
         Ok(v) => v,
         Err(e) => return *e,
     };
@@ -517,7 +545,10 @@ pub(super) async fn tape(
     Path((serial, barcode)): Path<(String, String)>,
     request: Request,
 ) -> Response {
-    let (_permit, route) = match scoped(&ctx, &serial, &request, &["pool"]) {
+    let (_permit, route) = match scoped_metadata(&ctx, &serial)
+        .await
+        .and_then(|scope| validate_metadata_request(&request, &["pool"], scope))
+    {
         Ok(v) => v,
         Err(e) => return *e,
     };
