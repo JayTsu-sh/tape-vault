@@ -2263,7 +2263,7 @@ fn probe_unavailable(error: &TapeError) -> bool {
     matches!(error, TapeError::Busy { .. } | TapeError::ScsiHost(_))
 }
 
-fn probe_pr(dev: &dyn ScsiTransport) -> (PrObservation, bool) {
+fn probe_pr(dev: &dyn ScsiTransport, _fc: bool) -> (PrObservation, bool) {
     let (status, failed_before_keys, partial) = reservation::read_discovery_status(dev);
     if let (Err(error), Some(keys)) = (&status, partial) {
         let mut observation = PrObservation::from_status(&keys);
@@ -2271,6 +2271,14 @@ fn probe_pr(dev: &dyn ScsiTransport) -> (PrObservation, bool) {
         return (observation, false);
     }
     match status {
+        #[cfg(feature = "fdb")]
+        Ok(status) if _fc && status.keys.is_empty() && status.holder.is_none() => {
+            let mut observed = PrObservation::from_status(&status);
+            if let Err(error) = reservation::complete_fc_registration_evidence(dev, status) {
+                observed.error = Some(format!("无法核验 FC READ FULL STATUS 空表：{error}"));
+            }
+            (observed, false)
+        }
         Ok(status) => (PrObservation::from_status(&status), false),
         Err(ref e) if is_pr_unsupported(e) => (PrObservation::unsupported(), false),
         Err(e) => (
@@ -2771,7 +2779,7 @@ fn discover_with_scope(
             None
         };
         let (pr_obs, pr_unavailable) = inventory_error.as_ref().map_or_else(
-            || probe_pr(dev.as_ref()),
+            || probe_pr(dev.as_ref(), fc_port.is_some()),
             |error| (PrObservation::probe_error(error.clone()), false),
         );
         #[cfg(feature = "fdb")]

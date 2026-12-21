@@ -171,6 +171,7 @@ pub struct SimQuirks {
     pub sim_drive_identity: bool,
     pub wrong_drive_model: bool,
     pub blank_drive_product: bool,
+    pub reject_changer_full_status: bool,
     pub dte_extra_flags: u8,
     pub wrong_changer_model: bool,
     pub drive_vpd_type: Option<u8>,
@@ -950,6 +951,11 @@ fn changer_with_pr(
             return check(0x06, asc, ascq);
         }
         match op {
+            opcode::PERSISTENT_RESERVE_IN
+                if cdb[1] == 3 && st.quirks.reject_changer_full_status =>
+            {
+                return illegal_request();
+            }
             opcode::PERSISTENT_RESERVE_IN => return pr_in(pr, cdb, out),
             opcode::PERSISTENT_RESERVE_OUT => return pr_out(pr, initiator, cdb, data),
             _ => {}

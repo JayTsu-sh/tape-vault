@@ -179,7 +179,7 @@ impl FenceTransport<'_> {
     }
 
     fn verify_registration_paths(&self, registered: bool) -> Result<()> {
-        if self.registrations.is_empty() && !registered {
+        if self.registrations.is_empty() && !registered && self.dispatch_nexus.is_none() {
             return Ok(());
         }
         verify_fc_registrations(

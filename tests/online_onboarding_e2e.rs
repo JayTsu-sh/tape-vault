@@ -6969,3 +6969,14 @@ async fn blank_inquiry_not_masked_by_dvcid() {
     })
     .await;
 }
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟设备"]
+async fn unsupported_full_status_blocks_before_registration() {
+    reject_unsafe_admission(|_, lib| {
+        lib.set_quirks(tape_rs::scsi::onboarding_test_fixture::SimQuirks {
+            reject_changer_full_status: true,
+            ..Default::default()
+        })
+    })
+    .await;
+}
