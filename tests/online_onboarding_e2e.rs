@@ -6110,6 +6110,19 @@ async fn fc_onboard_switch_preserves_requested_port_and_reconciles_lost_register
 #[tokio::test]
 #[ignore = "三节点模拟 FC 和隔离 FDB"]
 async fn fc_onboard_switch_survives_short_fence_cooldown() {
+    short_cooldown(FcFailure::Pr).await;
+}
+#[tokio::test]
+#[ignore = "隔离 FDB 与模拟机械手"]
+async fn fc_onboard_switch_delayed_fence_result() {
+    short_cooldown(FcFailure::Delayed).await;
+}
+#[derive(Clone, Copy, PartialEq)]
+enum FcFailure {
+    Pr,
+    Delayed,
+}
+async fn short_cooldown(fault: FcFailure) {
     use tape_rs::scsi::{
         cdb::opcode,
         onboarding_test_fixture::{Fault, FaultAction},
@@ -6118,6 +6131,11 @@ async fn fc_onboard_switch_survives_short_fence_cooldown() {
     let file = std::env::var("FDB_TEST_CLUSTER").unwrap();
     let catalog = Arc::new(ManagedCatalog::open(Some(&file)).unwrap());
     let serial = format!("SHORT-{}", Uuid::new_v4());
+    if fault == FcFailure::Delayed {
+        tape_rs::scsi::onboarding_test_fixture::DELAY_FENCE_RESULT
+            .set(serial.clone())
+            .unwrap();
+    }
     let lib = SimLibrary::with_serials(serial.clone(), vec![format!("D-{serial}")], 2, 1);
     lib.enable_changer_pr();
     let topology = SimTopology::new();

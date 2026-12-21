@@ -84,6 +84,7 @@ pub(super) struct Coordinator {
     scope: Option<String>,
     cooldown: Duration,
     fc_fence_intervals: u32,
+    lost_fence_round: Option<u64>,
     cooldown_until: Instant,
     permission: Arc<Permission>,
     capabilities: BTreeMap<u64, (u64, u64, Instant)>,
@@ -159,6 +160,7 @@ impl Coordinator {
             scope: None,
             cooldown,
             fc_fence_intervals: 3,
+            lost_fence_round: None,
             cooldown_until: now,
             permission: Arc::new(Permission::default()),
             capabilities: BTreeMap::new(),
@@ -454,9 +456,23 @@ impl Coordinator {
                 },
             ),
             ExecEvent::FenceFailed { round, reason, .. } | ExecEvent::Lost { round, reason } => {
+                // Closing permission is immediate. Raft can apply Lost before
+                // the worker returns from FDB. A late classification can only
+                // extend this instance's cooldown, never revive a round.
+                if auto_fc_resume && self.round.is_none() && self.lost_fence_round == Some(round) {
+                    self.lost_fence_round = None;
+                    self.cooldown_until = self
+                        .cooldown_until
+                        .max(Instant::now() + self.fence_cooldown(true));
+                    self.up = 0;
+                    return;
+                }
                 if self.round == Some(round) {
                     self.permission.close(round);
-                    self.cooldown_until = Instant::now() + self.fence_cooldown(auto_fc_resume);
+                    self.lost_fence_round = (!auto_fc_resume).then_some(round);
+                    self.cooldown_until = self
+                        .cooldown_until
+                        .max(Instant::now() + self.fence_cooldown(auto_fc_resume));
                     self.up = 0;
                     *local = format!("轮次 {round} 已停止：{reason}");
                     self.report(
@@ -542,6 +558,9 @@ impl Coordinator {
                     round: Some(round),
                     reason: "设备 owner 已变更".into(),
                 });
+            }
+            if own.is_some() {
+                self.lost_fence_round = None;
             }
             self.round = own;
             self.started_at = now;

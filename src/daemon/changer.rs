@@ -1398,6 +1398,12 @@ impl Worker {
                                 round
                             );
                             permit.close(round);
+                            #[cfg(feature = "onboarding-test-fixtures")]
+                            if crate::scsi::onboarding_test_fixture::DELAY_FENCE_RESULT.get()
+                                == Some(&self.control.serial)
+                            {
+                                std::thread::sleep(Duration::from_millis(300));
+                            }
                             // Another initiator may have already recorded this
                             // outage. A paused probe must observe its retry mode
                             // without recording a new failure or moving its timer.

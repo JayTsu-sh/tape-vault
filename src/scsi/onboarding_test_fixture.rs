@@ -2078,3 +2078,6 @@ mod tests {
         assert_eq!(read_pos(&dev).0, 1);
     }
 }
+
+/// Delay failure classification only for the named simulated changer.
+pub static DELAY_FENCE_RESULT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
