@@ -3256,6 +3256,13 @@ async fn partial_owner_reads_remote_library_inventory_from_fdb() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
+    for resource in ["stat", "children"] {
+        let path = format!("/v1/fdb/{resource}/{serial_b}?pool={pool_id}&path=Lw");
+        let expected = http_request(peer.addr, "GET", &path, &scoped, None).await;
+        assert_eq!(expected.0, 200, "{resource}: {expected:?}");
+        let actual = http_request(partial.addr, "GET", &path, &scoped, None).await;
+        assert_eq!(actual, expected, "{resource}");
+    }
     let selected_barcode = "RO0002L8";
     library_b
         .insert_cartridge(SimCartridge::blank(selected_barcode, 1024), 1)
