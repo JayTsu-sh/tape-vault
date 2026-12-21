@@ -745,6 +745,13 @@ async fn move_source_location_does_not_substitute_for_placement_proof() {
         .confirm_recall_changer(&serial, route, claim)
         .await
         .unwrap();
+    let empty = catalog.db.create_trx().unwrap();
+    assert!(
+        current_move_source_at(&empty, ns, &serial, "A001L8", false, false)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let mut sample = observation(&serial, claim.round);
     sample["slot_layout"] = json!({"storage_start":1001,"ie_start":501});
     sample["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
@@ -767,10 +774,9 @@ async fn move_source_location_does_not_substitute_for_placement_proof() {
         assert!(result.placement.is_none());
     }
     tr.clear(&inventory_key(ns, &serial));
-    assert!(
-        current_move_source_at(&tr, ns, &serial, "A001L8", false, false)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    // A missing inventory with an existing projection is corruption.
+    assert!(matches!(
+        current_move_source_at(&tr, ns, &serial, "A001L8", false, false).await,
+        Err(CatalogError::Corrupt(_))
+    ));
 }
