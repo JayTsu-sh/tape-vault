@@ -140,6 +140,7 @@ struct DriveState {
 /// 持久预留的最小模型：LU 作用域、Exclusive Access 语义，不跨断电保持。
 #[derive(Debug, Clone, Default)]
 struct PrState {
+    inventory_reader: Option<u32>,
     fc_nexuses: BTreeMap<u32, (u64, u16)>,
     generation: u32,
     /// 发起方 → 注册的键
@@ -475,6 +476,17 @@ impl SimLibrary {
             session_epoch: std::sync::atomic::AtomicU64::new(0),
             identity: format!("sim:drive{}@i{}", idx, initiator),
         }
+    }
+
+    /// Model a controller that exposes read-only inventory through a
+    /// secondary path under the original reservation. PR and movement
+    /// commands continue to use the actual issuer.
+    pub fn allow_changer_inventory_reader(&self, issuer: u32) {
+        lock(&self.state)
+            .changer_pr
+            .as_mut()
+            .unwrap()
+            .inventory_reader = Some(issuer);
     }
 
     pub fn set_changer_pr_nexus(&self, issuer: u32, initiator: u64, target: u16) {
@@ -933,6 +945,8 @@ fn changer_with_pr(
             _ => {}
         }
         if pr.holder.is_some_and(|(h, _)| h != initiator)
+            && !(pr.inventory_reader == Some(initiator)
+                && matches!(op, opcode::MODE_SENSE_10 | opcode::READ_ELEMENT_STATUS))
             && !matches!(op, opcode::INQUIRY | opcode::REQUEST_SENSE)
         {
             return Ok(Completion {

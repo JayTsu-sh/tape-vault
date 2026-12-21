@@ -6195,6 +6195,9 @@ async fn short_cooldown(fault: FcFailure) {
             }
         });
     }
+    if fault == FcFailure::Inventory {
+        lib.allow_changer_inventory_reader(2);
+    }
     lib.set_changer_pr_nexus(2, 0x5000000000000002, 2);
     topology.attach_changer(2, "/dev/sg12", &lib, 2, Some(alternate));
     topology.attach_drive(2, "/dev/sg11", &lib, 0, 2, None);
