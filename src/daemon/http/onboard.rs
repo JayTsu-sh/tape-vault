@@ -2403,6 +2403,63 @@ async fn try_switch_fc_binding(
     Ok(())
 }
 
+// A failed FULL STATUS must not erase a successful discovery read on
+// another path. Keep the comparison local to one serial or one WWPN.
+fn verify_fc_observations(
+    nodes: &[FcNodeEvidence],
+    serial: &str,
+    original: &str,
+) -> Result<(), String> {
+    use crate::daemon::discovery::PrObservation;
+    let mut drives = BTreeMap::new();
+    let mut ports = BTreeMap::new();
+    for node in nodes {
+        for (drive, proof) in &node.drives {
+            drives.insert(drive.as_str(), PrObservation::from_status(&proof.status));
+        }
+        for (port, proof) in &node.changers {
+            ports.insert(port.as_str(), PrObservation::from_status(&proof.status));
+        }
+        if let Some(proof) = &node.original_pr {
+            ports.insert(original, PrObservation::from_status(&proof.status));
+        }
+    }
+    for node in nodes {
+        for drive in &node.report.drives {
+            if let Some(proof) = drives.get(drive.serial.as_str())
+                && drive.pr.error.is_none()
+                && !drive.pr.pr_unsupported
+                && &drive.pr != proof
+            {
+                return Err(format!(
+                    "驱动器 {} 跨节点 PR 初读与完整证据不一致",
+                    drive.serial
+                ));
+            }
+        }
+        for changer in node.report.changers.iter().filter(|c| c.serial == serial) {
+            for path in &changer.paths {
+                let (Some(port), Some(pr)) = (&path.fc_target_port, &path.pr) else {
+                    continue;
+                };
+                if pr.error.is_some() || pr.pr_unsupported {
+                    continue;
+                }
+                match ports.get(port.as_str()) {
+                    Some(full) if full != pr => {
+                        return Err(format!("机械手端口 {port} 跨节点 PR 初读与完整证据不一致"));
+                    }
+                    None if port == original && pr.pr_occupied => {
+                        return Err(format!("原机械手端口 {port} 有注册但缺少完整 PR 证据"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn scan_fc_switch(
     catalog: &ManagedCatalog,
     discover: &DiscoverConfig,
@@ -2455,6 +2512,7 @@ async fn scan_fc_switch(
         nodes.push(evidence);
     }
     nodes.sort_by_key(|n| n.node);
+    verify_fc_observations(&nodes, serial, original)?;
     let reports = nodes
         .iter_mut()
         .map(|n| (n.node, None, std::mem::take(&mut n.report)))
@@ -3513,7 +3571,7 @@ mod tests {
     async fn fc_switch_combines_locked_asymmetric_nodes() {
         let _network = unsafe { foundationdb::boot() };
         for original in [true, false] {
-            exercise_split_probe(original, None).await;
+            exercise_split_probe(original, None, false).await;
         }
     }
 
@@ -3522,11 +3580,22 @@ mod tests {
     async fn fc_switch_isolates_failed_port_pr_in() {
         let _network = unsafe { foundationdb::boot() };
         for known in [false, true] {
-            exercise_split_probe(false, Some(known)).await;
+            exercise_split_probe(false, Some(known), false).await;
         }
     }
 
-    async fn exercise_split_probe(recover_original: bool, holder_known: Option<bool>) {
+    #[tokio::test]
+    #[ignore = "隔离 FDB 和模拟 FC"]
+    async fn fc_switch_keeps_positive_drive_observation_after_full_status_failure() {
+        let _network = unsafe { foundationdb::boot() };
+        exercise_split_probe(false, None, true).await;
+    }
+
+    async fn exercise_split_probe(
+        recover_original: bool,
+        holder_known: Option<bool>,
+        conflicting_drive: bool,
+    ) {
         use crate::daemon::discovery::SimTopology;
         use crate::managed_catalog::{DeviceClaim, InitialRegistrationUpdate};
         use crate::scsi::{
@@ -3680,13 +3749,23 @@ mod tests {
             topology.attach_drive(1, "/dev/sg11", &lib, 0, 1, None);
             topology.attach_drive(2, "/dev/sg21", &lib, 1, 2, None);
             topology.attach_custom(3, "/dev/sg30", Some(drives[0].clone()), None, {
-                let lib = lib.clone();
+                let lib = if conflicting_drive {
+                    let isolated = SimLibrary::with_serials(serial.clone(), drives.clone(), 2, 1);
+                    reservation::fence(
+                        &isolated.drive_as(0, 3),
+                        DeviceClaim { node: 3, round: 42 }.reservation(),
+                    )
+                    .unwrap();
+                    isolated
+                } else {
+                    lib.clone()
+                };
                 move || {
                     let drive = lib.drive_as(0, 3);
                     drive.inject(Fault {
                         opcode: opcode::PERSISTENT_RESERVE_IN,
                         action: FaultAction::HostError(3),
-                        after: 0,
+                        after: if conflicting_drive { 2 } else { 0 },
                         remaining: 0,
                     });
                     Ok(Box::new(drive))
@@ -3784,7 +3863,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        if holder_known == Some(false) {
+        if conflicting_drive || holder_known == Some(false) {
             assert_eq!(current.phase, LibraryOnboardPhase::Blocked);
             assert_eq!(current.changer_target_port.as_deref(), Some(original));
             return;
