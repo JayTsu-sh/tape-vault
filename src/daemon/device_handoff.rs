@@ -85,7 +85,7 @@ struct FenceTransport<'a> {
     issued: Cell<bool>,
     retrying_register: Cell<bool>,
     initial_nexus: Cell<Option<FcPrNexus>>,
-    onboard_changer_nexus: Option<FcPrNexus>,
+    dispatch_nexus: Option<FcPrNexus>,
     registrations: Vec<(u64, Option<FcPrNexus>, bool)>,
     local_registration: Option<(reservation::ReservationKey, FcPrNexus)>,
     required_scope: Option<FcPrNexus>,
@@ -127,7 +127,7 @@ impl FenceTransport<'_> {
                     self.claim,
                     self.issue,
                     dispatch,
-                    self.onboard_changer_nexus,
+                    self.dispatch_nexus,
                 ))
             }
             FenceMode::Quiesced(prior) => {
@@ -139,11 +139,40 @@ impl FenceTransport<'_> {
                     self.claim,
                     self.issue,
                     dispatch,
-                    self.onboard_changer_nexus,
+                    self.dispatch_nexus,
                 ))
             }
         }
         .map_err(catalog)
+    }
+
+    fn verify_registration_paths(&self, registered: bool) -> Result<()> {
+        if self.registrations.is_empty() && !registered {
+            return Ok(());
+        }
+        let proof = reservation::read_fc_registration_evidence(self.io)?;
+        let next = self.claim.reservation().0;
+        if proof.status.keys.len() != self.registrations.len() + usize::from(registered)
+            || !self.registrations.iter().all(|&(key, path, previous)| {
+                if previous {
+                    proof.observes_registration(key, path)
+                } else {
+                    proof.confirms(key, path)
+                }
+            })
+            || registered && !proof.confirms(next, self.dispatch_nexus)
+            || !matches!(self.mode, FenceMode::Initial)
+                && proof.status.holder
+                    != self
+                        .registrations
+                        .first()
+                        .map(|(key, _, _)| (*key, reservation::PR_TYPE_EXCLUSIVE_ACCESS))
+        {
+            return Err(TapeError::NotReady(
+                "发令前无法确认全部原注册的 FC 路径".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn execute_initial_mutation(
@@ -187,6 +216,16 @@ impl FenceTransport<'_> {
             }
             _ => return Err(TapeError::NotReady("首次隔离的原预留状态已变化".into())),
         };
+        if matches!(mutation, InitialPrMutation::Reserve)
+            && let Some(path) = self.initial_nexus.get()
+        {
+            let proof = reservation::complete_fc_registration_evidence(self.io, before.clone())?;
+            if !proof.confirms(own, Some(path)) {
+                return Err(TapeError::NotReady(
+                    "首次 RESERVE 前无法确认本机注册".into(),
+                ));
+            }
+        }
         let evidence = if matches!(mutation, InitialPrMutation::Preempt { .. }) {
             let proof = reservation::read_fc_registration_evidence(self.io)?;
             let mut compared = before.clone();
@@ -287,7 +326,7 @@ impl ScsiTransport for FenceTransport<'_> {
         let pr_out = cdb.first() == Some(&crate::scsi::cdb::opcode::PERSISTENT_RESERVE_OUT);
         if pr_out
             && self
-                .onboard_changer_nexus
+                .dispatch_nexus
                 .is_some_and(|path| !path.is_bound_to(self.io))
         {
             return Err(TapeError::NotReady(
@@ -321,21 +360,25 @@ impl ScsiTransport for FenceTransport<'_> {
             // its issue before every follow-up, without rejecting that issue
             // if the next CDB is denied.
             if pr_out && !matches!(self.mode, FenceMode::Initial) {
+                if self.dispatch_nexus.is_some() {
+                    self.verify_registration_paths(true)?;
+                }
                 self.update(InitialRegistrationUpdate::Issue)?;
-                if self
-                    .onboard_changer_nexus
-                    .is_some_and(|n| !n.is_bound_to(self.io))
-                {
+                if self.dispatch_nexus.is_some_and(|n| !n.is_bound_to(self.io)) {
                     return Err(TapeError::NotReady("接管期间 FC 发令路径已变化".into()));
                 }
             }
             return self.io.execute_write(cdb, data, timeout);
         }
+        // Read before durable authorization. Pause, nexus and claim checks
+        // below must still run after the last FULL STATUS, even on UA retries.
+        if registering {
+            self.verify_registration_paths(false)?;
+        }
         if !self.issued.get() {
             // UNIT ATTENTION retries belong to this same logical dispatch.
             let nexus = if matches!(self.mode, FenceMode::Initial) {
-                self.onboard_changer_nexus
-                    .or_else(|| FcPrNexus::read(self.io))
+                self.dispatch_nexus.or_else(|| FcPrNexus::read(self.io))
             } else {
                 None
             };
@@ -387,32 +430,11 @@ impl ScsiTransport for FenceTransport<'_> {
         if self
             .initial_nexus
             .get()
-            .or(self.onboard_changer_nexus)
+            .or(self.dispatch_nexus)
             .is_some_and(|nexus| !nexus.is_bound_to(self.io))
         {
             self.update(InitialRegistrationUpdate::Reject)?;
             return Err(TapeError::NotReady("REGISTER 的 FC 发令路径已变化".into()));
-        }
-        // Even a known key can belong to a different initiator or RTPI.
-        // Require the entire observed set before REGISTER, including UA retries.
-        if registering && !self.registrations.is_empty() {
-            let proof = reservation::read_fc_registration_evidence(self.io);
-            if !proof.as_ref().is_ok_and(|p| {
-                p.status.keys.len() == self.registrations.len()
-                    && self.registrations.iter().all(|&(key, path, previous)| {
-                        if previous {
-                            p.observes_registration(key, path)
-                        } else {
-                            p.confirms(key, path)
-                        }
-                    })
-            }) {
-                self.update(InitialRegistrationUpdate::Reject)?;
-                proof?;
-                return Err(TapeError::NotReady(
-                    "首次 REGISTER 前无法确认全部原注册的 FC 路径".into(),
-                ));
-            }
         }
         let result = match self.io.execute_write_with_dispatch(cdb, data, timeout) {
             ScsiWriteDispatch::NotDispatched(error) => {
@@ -474,6 +496,34 @@ pub(super) fn fence_after_intent(
     } else {
         None
     };
+    let dispatch_nexus = onboard_changer_nexus.or_else(|| FcPrNexus::read(device));
+    if dispatch_nexus.is_none()
+        && (device.pr_target_port().is_some() || device.pr_initiator_port().is_some())
+    {
+        return Err(TapeError::NotReady("接管缺少完整 FC 发令路径".into()));
+    }
+    let registrations = match &plan {
+        DeviceFencePlan::Initial { registrations, .. } => registrations.clone(),
+        DeviceFencePlan::Existing(Some(prior)) => {
+            let previous = futures_executor::block_on(control.catalog.predecessor_nexus(
+                &control.serial,
+                control.route,
+                serial,
+                *prior,
+            ))
+            .map_err(catalog)?;
+            match (dispatch_nexus, previous) {
+                (None, None) => Vec::new(),
+                (Some(current), Some(path))
+                    if !matches!(mode, FenceMode::Quiesced(_)) || current == path =>
+                {
+                    vec![(prior.reservation().0, Some(path), true)]
+                }
+                _ => return Err(TapeError::NotReady("接管无法确认前驱 FC 路径".into())),
+            }
+        }
+        _ => Vec::new(),
+    };
     let transport = FenceTransport {
         io: device,
         control,
@@ -483,11 +533,8 @@ pub(super) fn fence_after_intent(
         issued: Cell::new(false),
         retrying_register: Cell::new(false),
         initial_nexus: Cell::new(None),
-        onboard_changer_nexus,
-        registrations: match &plan {
-            DeviceFencePlan::Initial { registrations, .. } => registrations.clone(),
-            _ => Vec::new(),
-        },
+        dispatch_nexus,
+        registrations,
         local_registration: match &plan {
             DeviceFencePlan::Initial { local, .. } => *local,
             _ => None,
@@ -2597,7 +2644,7 @@ async fn paused_fence_case(case: PausePoint) {
                 issued: Cell::new(false),
                 retrying_register: Cell::new(false),
                 initial_nexus: Cell::new(None),
-                onboard_changer_nexus: None,
+                dispatch_nexus: None,
                 registrations: Vec::new(),
                 local_registration: None,
                 required_scope: None,
@@ -2743,4 +2790,68 @@ async fn pause_before_reserve_replay() {
 #[ignore = "隔离 FDB"]
 async fn pause_before_register_replay() {
     paused_fence_case(PausePoint::RegisterReplay).await;
+}
+
+#[tokio::test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟机械手"]
+async fn ordinary_fc_takeover_preserves_external_same_key() {
+    use crate::managed_catalog::{LibraryOnboardInput, LibraryOnboardOutcome, ManagedCatalog};
+    use crate::scsi::onboarding_test_fixture::SimLibrary;
+    use std::sync::Arc;
+
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+    let namespace = uuid::Uuid::new_v4();
+    let serial = format!("FC-WRONG-{namespace}");
+    let drive = format!("D-{namespace}");
+    let LibraryOnboardOutcome::Admitted { route, .. } = catalog
+        .admit_library_onboard(LibraryOnboardInput {
+            changer_serial: serial.clone(),
+            namespace,
+            name: None,
+            changer_target_port: Some("0x5000a00000000001".into()),
+            requested_changer_target_port: Some("0x5000a00000000001".into()),
+            auto_resume: Some(false),
+            drive_serials: vec![drive.clone()],
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("首次纳管未受理")
+    };
+    let library = SimLibrary::with_serials(serial.clone(), vec![drive], 1, 1);
+    library.enable_changer_pr();
+
+    let original = library.changer_as(1);
+    let a = DeviceClaim { node: 1, round: 10 };
+    let control = DeviceCatalog {
+        serial: serial.clone(),
+        route,
+        catalog: catalog.clone(),
+        storage: Default::default(),
+    };
+    let before = reservation::read_handoff_status(&original).unwrap();
+    let plan = catalog
+        .begin_recall_changer_on_target(&serial, route, a, &before, FcPrNexus::read(&original))
+        .await
+        .unwrap();
+    fence_after_intent(&control, &serial, &original, a, plan, &before).unwrap();
+    catalog
+        .confirm_recall_changer(&serial, route, a)
+        .await
+        .unwrap();
+    reservation::release_and_unregister(&original, a.reservation()).unwrap();
+    let foreign = library.changer_as(99);
+    reservation::fence(&foreign, a.reservation()).unwrap();
+    let next = library.changer_as(2);
+    let observed = reservation::read_handoff_status(&next).unwrap();
+    let b = DeviceClaim { node: 2, round: 20 };
+    let plan = catalog
+        .begin_recall_changer_on_target(&serial, route, b, &observed, FcPrNexus::read(&next))
+        .await
+        .unwrap();
+    let outcome = fence_after_intent(&control, &serial, &next, b, plan, &observed);
+    assert_eq!(reservation::read_handoff_status(&next).unwrap(), observed);
+    assert!(outcome.is_err());
 }

@@ -325,11 +325,12 @@ pub(super) fn onboard_changer_pr_receipt_key(ns: Uuid, serial: &str) -> Vec<u8> 
     key
 }
 
-// One predecessor per changer. This is dispatch evidence, never a holder
+// One predecessor per device. This is dispatch evidence, never a holder
 // receipt: only a positive FULL STATUS from the original port can settle it.
-fn predecessor_path_key(ns: Uuid, serial: &str) -> Vec<u8> {
+fn predecessor_path_key(ns: Uuid, serial: &str, device: &str) -> Vec<u8> {
     let mut key = onboard_changer_pr_receipt_key(ns, serial);
     key.extend_from_slice(b"/predecessor");
+    append_component(&mut key, device.as_bytes());
     key
 }
 fn preserve_rekey_path(
@@ -340,8 +341,7 @@ fn preserve_rekey_path(
     saved: &QuiescedDevice,
     holder: DeviceClaim,
 ) {
-    if serial == device
-        && holder != saved.prior
+    if holder != saved.prior
         && let Some((_, issue)) = saved
             .target_issues
             .iter()
@@ -349,7 +349,7 @@ fn preserve_rekey_path(
         && let Some((_, path)) = saved.target_paths.iter().find(|(id, _)| id == issue)
     {
         tr.set(
-            &predecessor_path_key(ns, serial),
+            &predecessor_path_key(ns, serial, device),
             &serde_json::to_vec(&(holder, path)).unwrap(),
         );
     }
@@ -395,6 +395,12 @@ async fn finish_device_fence(
         {
             return Err(CatalogError::OwnerFenced);
         }
+        if let Some(nexus) = attempts.last().and_then(|attempt| attempt.nexus) {
+            tr.set(
+                &predecessor_path_key(ns, serial, device),
+                &serde_json::to_vec(&(claim, nexus)).unwrap(),
+            );
+        }
         if serial == device
             && library_registry::pending_onboard_at(tr, serial)
                 .await?
@@ -406,14 +412,27 @@ async fn finish_device_fence(
             }
         }
         tr.clear(&key);
+    } else if let Some(prior) = prior.filter(|p| p.node == claim.node) {
+        if let Some(saved) = load_quiesced_device(tr, &stopped_key)
+            .await?
+            .filter(|s| s.prior == prior)
+        {
+            preserve_rekey_path(tr, ns, serial, device, &saved, claim);
+        }
+    } else if let Some(path) = ordinary_fence_at(tr, &ordinary_fence_key(ns, serial, device))
+        .await?
+        .filter(|o| o.claim == claim && o.issue.is_some())
+        .and_then(|o| o.path)
+    {
+        tr.set(
+            &predecessor_path_key(ns, serial, device),
+            &serde_json::to_vec(&(claim, path)).unwrap(),
+        );
     }
     if retire {
         tr.clear(&stopped_key);
     }
     tr.clear(&ordinary_fence_key(ns, serial, device));
-    if device == serial {
-        tr.clear(&predecessor_path_key(ns, serial));
-    }
     Ok(())
 }
 
@@ -702,8 +721,15 @@ fn settle_onboard_fc_switch_device_at<'a>(
         }
 
         let changer = if device == serial {
-            recall::fc_switch_changer_at(tr, ns, serial, ordinary.as_ref(), stopped.as_ref(),original_pr)
-                .await?
+            recall::fc_switch_changer_at(
+                tr,
+                ns,
+                serial,
+                ordinary.as_ref(),
+                stopped.as_ref(),
+                original_pr,
+            )
+            .await?
         } else {
             None
         };
@@ -740,7 +766,7 @@ fn settle_onboard_fc_switch_device_at<'a>(
                         nexus
                     } else {
                         let retained = tr
-                            .get(&predecessor_path_key(ns, serial), false)
+                            .get(&predecessor_path_key(ns, serial, device), false)
                             .await?
                             .map(|raw| {
                                 serde_json::from_slice::<(DeviceClaim, FcPrNexus)>(&raw)
@@ -781,7 +807,7 @@ fn settle_onboard_fc_switch_device_at<'a>(
                     recall::fence_changer_for_fc_switch_at(tr, ns, serial, saved)?;
                     tr.clear(&ordinary_fence_key(ns, serial, device));
                     tr.clear(&receipt);
-                    tr.clear(&predecessor_path_key(ns, serial));
+                    tr.clear(&predecessor_path_key(ns, serial, device));
                     tr.set(
                         &key,
                         &encode_initial_attempts(vec![InitialFenceAttempt {
@@ -979,11 +1005,9 @@ async fn resume_interrupted_fence(
         if saved.issue.is_some() {
             // A prior-holder-only read cannot exclude a still pending REGISTER.
             let holder = confirmed_interrupted_holder(successor, interrupted, observed)?;
-            if device == serial
-                && let Some(path) = saved.path
-            {
+            if let Some(path) = saved.path {
                 tr.set(
-                    &predecessor_path_key(ns, serial),
+                    &predecessor_path_key(ns, serial, device),
                     &serde_json::to_vec(&(holder, path)).unwrap(),
                 );
             }
@@ -1605,6 +1629,46 @@ pub(in crate::managed_catalog) async fn require_at(
 }
 
 impl ManagedCatalog {
+    pub(crate) async fn predecessor_nexus(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        device: &str,
+        prior: DeviceClaim,
+    ) -> Result<Option<FcPrNexus>> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+                        let key = predecessor_path_key(ns, serial, device);
+                        if let Some(raw) = tr.get(&key, false).await? {
+                            let (saved, path): (DeviceClaim, FcPrNexus) =
+                                serde_json::from_slice(&raw)
+                                    .map_err(|_| CatalogError::Corrupt("设备前驱路径损坏"))?;
+                            if saved == prior {
+                                return Ok(Some(path));
+                            }
+                        }
+                        if device == serial
+                            && let Some(raw) = tr
+                                .get(&onboard_changer_pr_receipt_key(ns, serial), false)
+                                .await?
+                        {
+                            let (saved, path): (DeviceClaim, FcPrNexus) =
+                                serde_json::from_slice(&raw)
+                                    .map_err(|_| CatalogError::Corrupt("机械手预留回执损坏"))?;
+                            if saved == prior {
+                                return Ok(Some(path));
+                            }
+                        }
+                        Ok(None)
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
     /// Retain positive read-back of the FC nexus that performed an ordinary
     /// or quiesced fencing sequence before the pending changer becomes ready.
     pub(crate) async fn remember_onboard_changer_pr(

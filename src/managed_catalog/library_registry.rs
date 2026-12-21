@@ -3472,8 +3472,17 @@ mod tests {
         }
         if lost && same_node {
             // A new claim observes A0 before the delayed conditional A1 REGISTER takes effect.
-            let observed=reservation::read_handoff_status(&a).unwrap();
-            catalog.begin_recall_changer_on_target(&serial,route,DeviceClaim{node:1,round:16},&observed,Some(original_nexus)).await.unwrap();
+            let observed = reservation::read_handoff_status(&a).unwrap();
+            catalog
+                .begin_recall_changer_on_target(
+                    &serial,
+                    route,
+                    DeviceClaim { node: 1, round: 16 },
+                    &observed,
+                    Some(original_nexus),
+                )
+                .await
+                .unwrap();
         }
         let stale = reservation::read_fc_registration_evidence(&b).unwrap();
         if after_receipt {
