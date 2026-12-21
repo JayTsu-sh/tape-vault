@@ -157,8 +157,12 @@ impl<'a> MediumChanger<'a> {
         })?;
 
         let transferred = result.good_transfer(buf.len())?;
-        let elements = parse_element_status_data(&buf[..transferred])?;
+        // Preserve complete positive claims even if a later descriptor fails.
+        // Only a fully parsed report may establish device scope.
+        let mut elements = Vec::new();
+        let parsed = parse_element_status_into(&buf[..transferred], &mut elements);
         observe(&elements);
+        parsed?;
         // This call requests the whole map. A protocol-valid partial reply is
         // still insufficient to infer absence or choose a mechanical target.
         if elements.len() != total_u32 as usize {
@@ -354,7 +358,13 @@ impl<'a> MediumChanger<'a> {
 ///
 /// 布局（SMC-3）：
 ///   [Data header 8B] [Page header 8B][desc × N] [Page header 8B][desc × N] ...
+#[cfg(test)]
 fn parse_element_status_data(data: &[u8]) -> Result<Vec<ElementStatus>> {
+    let mut rows = Vec::new();
+    parse_element_status_into(data, &mut rows)?;
+    Ok(rows)
+}
+fn parse_element_status_into(data: &[u8], elements: &mut Vec<ElementStatus>) -> Result<()> {
     if data.len() < 8 {
         return Err(TapeError::InvalidResponse {
             expected: 8,
@@ -372,7 +382,6 @@ fn parse_element_status_data(data: &[u8]) -> Result<Vec<ElementStatus>> {
         });
     }
 
-    let mut elements = Vec::new();
     let mut offset = 8;
 
     while offset < data_end {
@@ -466,7 +475,7 @@ fn parse_element_status_data(data: &[u8]) -> Result<Vec<ElementStatus>> {
             ),
         });
     }
-    Ok(elements)
+    Ok(())
 }
 
 /// 调用方已校验固定字段、声明卷标及存在的 DVCID 扩展范围。
@@ -667,6 +676,7 @@ mod tests {
 
     #[derive(Default)]
     struct FixedReport {
+        report: Option<Vec<u8>>,
         count: u16,
         failure: std::cell::Cell<Option<(u8, u8)>>,
         corrupt: std::cell::Cell<Option<(usize, u8)>>,
@@ -689,7 +699,7 @@ mod tests {
                     28
                 }
                 0xb8 => {
-                    let report = one_element_report();
+                    let report = self.report.clone().unwrap_or_else(one_element_report);
                     buf[..report.len()].copy_from_slice(&report);
                     report.len()
                 }
@@ -746,6 +756,32 @@ mod tests {
                 Err(TapeError::NotReady(_))
             ));
         }
+    }
+
+    #[test]
+    fn malformed_second_dte_preserves_first_claim() {
+        let mut bytes = descriptor_report(4, 0, &[0; 40]);
+        bytes[3] = 2;
+        bytes[11] = 20;
+        bytes[28..34].copy_from_slice(&[2, 0, 0, 2, b'D', b'1']);
+        bytes[51] = 255;
+        let report = FixedReport {
+            count: 2,
+            report: Some(bytes),
+            ..Default::default()
+        };
+        let mut changer = MediumChanger::new(&report);
+        changer.load_address_map().unwrap();
+        let mut claims = Vec::new();
+        assert!(
+            changer
+                .read_all_status_observing(|rows| claims.extend(
+                    rows.iter()
+                        .filter_map(|r| r.drive_serial().map(str::to_owned))
+                ))
+                .is_err()
+        );
+        assert_eq!(claims, ["D1"]);
     }
 
     #[test]
