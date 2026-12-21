@@ -130,18 +130,16 @@ pub(in super::super) async fn finish(
         let intact = layout
             .is_some_and(|layout| wait.matches_handoff(layout, export.as_ref(), deposit.as_ref()))
             && !wait.identity.is_nil()
-            && library_observations::current_ie_generation_at(
+            && library_observations::current_ie_placement_matches(
                 tr,
                 ns,
                 &serial,
                 source,
-                Some(&wait.barcode),
+                &wait.barcode,
+                wait.placement,
+                wait.identity,
             )
-            .await?
-                == Some(wait.placement)
-            && library_observations::current_ie_inventory_at(tr, ns, &serial)
-                .await?
-                .is_some_and(|inventory| inventory.ie_media.get(&source) == Some(&wait.identity));
+            .await?;
         if !intact {
             if let Some(deposit) = deposit.filter(|d| {
                 d.generation == wait.generation

@@ -1187,10 +1187,43 @@ pub(super) async fn current_ie_generation_at(
     let Some(inventory) = current_ie_inventory_at(tr, ns, serial).await? else {
         return Ok(None);
     };
+    ie_generation_from(tr, ns, serial, &inventory, address, barcode).await
+}
+
+async fn ie_generation_from(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    inventory: &IeInventory,
+    address: u16,
+    barcode: Option<&str>,
+) -> Result<Option<[u8; 24]>> {
     if inventory.slots.get(&address).map(|value| value.as_deref()) != Some(barcode) {
         return Ok(None);
     }
     placement_generation_at(tr, ns, serial, address, &inventory.observed_at).await
+}
+
+// Reuse the conflict-protected inventory only inside this read-only check.
+// Check freshness again after the placement read, before trusting identity.
+pub(super) async fn current_ie_placement_matches(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    address: u16,
+    barcode: &str,
+    generation: [u8; 24],
+    identity: Uuid,
+) -> Result<bool> {
+    let Some(inventory) = current_ie_inventory_at(tr, ns, serial).await? else {
+        return Ok(false);
+    };
+    Ok(
+        ie_generation_from(tr, ns, serial, &inventory, address, Some(barcode)).await?
+            == Some(generation)
+            && fresh_inventory(&inventory.observed_at)?
+            && inventory.ie_media.get(&address) == Some(&identity),
+    )
 }
 
 pub(super) async fn placement_generation_at(
