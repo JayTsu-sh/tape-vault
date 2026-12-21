@@ -338,6 +338,25 @@ mod tests {
     }
 
     #[test]
+    fn discover_busy_survives_missing_endpoint() {
+        let (missing, a) = server(response(404, "{}"), Duration::ZERO);
+        let (busy, b) = server(
+            response(503, r#"{"error":"discovery_busy"}"#),
+            Duration::ZERO,
+        );
+        let client = FdbClient::new([missing, busy])
+            .unwrap()
+            .with_timeouts(Duration::ZERO, Duration::from_secs(1));
+        let result = client.discover_libraries();
+        a.join().unwrap();
+        b.join().unwrap();
+        assert!(
+            matches!(&result,Err(ClientError::Rejected{status:503,body}) if body.contains("discovery_busy")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
     fn onboard_preserves_discovery_busy_and_omits_unspecified_options() {
         let (endpoint, task) = server(
             response(503, r#"{"error":"discovery_busy"}"#),

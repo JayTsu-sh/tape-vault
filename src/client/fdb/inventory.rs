@@ -80,12 +80,14 @@ impl FdbClient {
     }
     /// 跨节点只读发现尚未纳管的候选物理带库。
     pub fn discover_libraries(&self) -> Result<Value> {
-        let response = self.retry_request_accepting(
+        let response = self.retry_request_tracking(
             "GET",
             "/admin/libraries/discover",
             None,
             &[],
             |response| response.status != 404,
+            |response| response.status == 503 && response.json()["error"] == "discovery_busy",
+            || Ok(()),
         )?;
         if response.status == 404 {
             return Err(ClientError::NoLeader("已配置节点未提供带库发现接口".into()));

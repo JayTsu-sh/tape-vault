@@ -419,8 +419,9 @@ async fn exchange(
         .await
         .map_err(connection_error)?;
     let status = response.status().as_u16();
-    let transient_onboard =
-        status == 503 && path.starts_with("/admin/libraries/") && path.ends_with("/onboarding");
+    let transient_onboard = status == 503
+        && (path == "/admin/libraries/discover"
+            || path.starts_with("/admin/libraries/") && path.ends_with("/onboarding"));
     let writer_unavailable = status == 503
         && matches!(method, "POST" | "DELETE" | "PUT" | "PATCH")
         && (path.starts_with("/v1/fdb/nodes/")
