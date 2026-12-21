@@ -1935,7 +1935,16 @@ impl ManagedCatalog {
         tr.set_option(foundationdb::options::TransactionOption::Timeout(
             timeout_ms,
         ))?;
-        let online = try_complete_onboarding_at(&tr, serial, check, deadline).await?;
+        const FDB_TRANSACTION_TIMED_OUT: i32 = 1031;
+        let online = match try_complete_onboarding_at(&tr, serial, check, deadline).await {
+            Ok(online) => online,
+            // The read transaction uses the current proof window as its budget.
+            // A timeout leaves this check incomplete; no commit was attempted.
+            Err(CatalogError::Client(error)) if error.code() == FDB_TRANSACTION_TIMED_OUT => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
         if online {
             tr.commit().await.map_err(foundationdb::FdbError::from)?;
         }
