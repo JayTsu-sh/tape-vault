@@ -1201,19 +1201,24 @@ async fn exercise_manual_resume_with_cooldown(switch_port: bool) {
         }
     });
     let drive_offline = Arc::new(AtomicBool::new(false));
-    topology.attach_custom(1, "/dev/sg11", Some(drive.clone()), None, {
-        let sim_lib = sim_lib.clone();
-        let drive_offline = drive_offline.clone();
-        move || {
-            if drive_offline.load(Ordering::Acquire) {
-                return Err(tape_rs::error::TapeError::ScsiHost(3));
+    let drive_nodes = if switch_port { &[1, 2][..] } else { &[1][..] };
+    for &node in drive_nodes {
+        topology.attach_custom(node, "/dev/sg11", Some(drive.clone()), None, {
+            let sim_lib = sim_lib.clone();
+            let drive_offline = drive_offline.clone();
+            move || {
+                if drive_offline.load(Ordering::Acquire) {
+                    return Err(tape_rs::error::TapeError::ScsiHost(3));
+                }
+                Ok(Box::new(sim_lib.drive_as(0, node as u32)))
             }
-            Ok(Box::new(sim_lib.drive_as(0, 1)))
-        }
-    });
+        });
+    }
     if switch_port {
+        // The replacement changer can serve before the drives' pre-switch
+        // cooldown ends because this node never owned the original changer.
         sim_lib.set_changer_pr_nexus(2, 0x5000000000000001, 2);
-        topology.attach_changer(1, "/dev/sg12", &sim_lib, 2, Some(alternate));
+        topology.attach_changer(2, "/dev/sg12", &sim_lib, 2, Some(alternate));
     }
 
     // Install an external PR on the changer right after preflight & FDB admission,
@@ -1240,7 +1245,7 @@ async fn exercise_manual_resume_with_cooldown(switch_port: bool) {
         None,
         // Preserve the production ordering: cooldown lasts longer than the
         // coordinator's two-lease missing-candidate window.
-        Duration::from_secs(12),
+        Duration::from_secs(if switch_port { 16 } else { 12 }),
     )
     .await;
     let addr = cluster.follower_addr();
@@ -1295,16 +1300,17 @@ async fn exercise_manual_resume_with_cooldown(switch_port: bool) {
     drive_offline.store(false, Ordering::Release);
     let drive_scope = format!("@drive/{lib_serial}/{drive}");
     let deadline = Instant::now() + Duration::from_secs(6);
-    while !cluster.nodes[0]
-        .attached_statuses
-        .lock()
-        .unwrap()
-        .get(&drive_scope)
-        .is_some_and(|status| {
-            let status = status.lock().unwrap();
-            status.executor.is_none() && status.local.contains("带库纳管正在等待续跑")
-        })
-    {
+    while !drive_nodes.iter().all(|&node| {
+        cluster.nodes[(node - 1) as usize]
+            .attached_statuses
+            .lock()
+            .unwrap()
+            .get(&drive_scope)
+            .is_some_and(|status| {
+                let status = status.lock().unwrap();
+                status.executor.is_none() && status.local.contains("带库纳管正在等待续跑")
+            })
+    }) {
         assert!(Instant::now() < deadline, "磁带机没有进入暂停后的冷却");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }

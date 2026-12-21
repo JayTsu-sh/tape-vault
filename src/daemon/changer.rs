@@ -19,7 +19,7 @@ use super::executor::{DeviceCatalog, ExecEvent, ExecRequest};
 use super::http::shared_ie_gateway::SharedIeGatewayConfig;
 use super::multilib::{LibraryRuntime, scoped_sender};
 use super::net::NodeInput;
-use super::node::RaftNodeStatus;
+use super::node::{RaftNodeStatus, SharedStatus};
 use super::permission::{GuardedTransport, Permission, Phase};
 
 mod assign;
@@ -72,7 +72,15 @@ pub fn spawn_changer_actor_with_shared_ie(
     open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
 ) -> Result<LibraryRuntime> {
     let (runtime, _) = spawn_changer_actor_with_placement(
-        control, drives, node, events, writable, true, shared_ie, open,
+        control,
+        drives,
+        node,
+        events,
+        writable,
+        true,
+        shared_ie,
+        Vec::new(),
+        open,
     )?;
     Ok(runtime)
 }
@@ -86,7 +94,17 @@ pub fn spawn_changer_actor_with_handle(
     writable: bool,
     open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
 ) -> Result<(LibraryRuntime, std::thread::JoinHandle<()>)> {
-    spawn_changer_actor_with_placement(control, drives, node, events, writable, true, None, open)
+    spawn_changer_actor_with_placement(
+        control,
+        drives,
+        node,
+        events,
+        writable,
+        true,
+        None,
+        Vec::new(),
+        open,
+    )
 }
 
 pub(super) fn spawn_changer_actor_with_placement(
@@ -97,6 +115,7 @@ pub(super) fn spawn_changer_actor_with_placement(
     writable: bool,
     local_placement: bool,
     shared_ie: Option<SharedIeGatewayConfig>,
+    drive_statuses: Vec<SharedStatus>,
     open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
 ) -> Result<(LibraryRuntime, std::thread::JoinHandle<()>)> {
     for drive in &drives {
@@ -125,6 +144,7 @@ pub(super) fn spawn_changer_actor_with_placement(
                 writable,
                 shared_ie,
                 local_placement,
+                drive_statuses,
             }
             .run(Arc::new(open), inbox, ready)
         })?;
@@ -139,6 +159,7 @@ struct Worker {
     writable: bool,
     shared_ie: Option<SharedIeGatewayConfig>,
     local_placement: bool,
+    drive_statuses: Vec<SharedStatus>,
 }
 
 struct Active {
@@ -327,8 +348,12 @@ impl Worker {
                     }
                 }
                 Err(_) => {
-                    self.record_missed_onboard_check(active, permit, ONBOARD_PROOF_TIMEOUT)
-                        .await;
+                    self.record_missed_onboard_check(
+                        active,
+                        permit,
+                        "onboard_catalog_check_failed: 读取纳管核验状态超时",
+                    )
+                    .await;
                 }
             }
         }
@@ -341,6 +366,18 @@ impl Worker {
         permit: &Permission,
         reason: &str,
     ) {
+        if reason == ONBOARD_PROOF_TIMEOUT
+            && self.drive_statuses.iter().any(|status| {
+                !status
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .executor_ready
+            })
+        {
+            // After a rebind, the changer can serve while drives still wait
+            // for reassignment. Only count a missed proof when all drives serve.
+            return;
+        }
         active.onboard_missed_checks = active.onboard_missed_checks.saturating_add(1);
         if active.onboard_missed_checks >= 3
             && self
@@ -1738,6 +1775,7 @@ mod onboard_tests {
             writable: false,
             local_placement: false,
             shared_ie: None,
+            drive_statuses: vec![Arc::new(Mutex::new(RaftNodeStatus::default()))],
         };
         let devices = SimLibrary::with_serials(serial.clone(), drives, 8, 1);
         devices.enable_changer_pr();
@@ -1786,12 +1824,29 @@ mod onboard_tests {
             .confirm_idle_read_drive(&serial, route, &drive, claim, (0, 0))
             .await
             .unwrap();
+        let wait_for_resume = || async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !catalog
+                    .may_advance_onboard_device(&serial, &serial)
+                    .await
+                    .unwrap()
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("纳管自动续跑退避未结束");
+        };
         for fault_mode in [
             ReadFault::TruncatedKeys,
             ReadFault::ChangedGeneration,
             ReadFault::ExtraRegistration,
             ReadFault::NonLuScope,
         ] {
+            wait_for_resume().await;
+            worker
+                .record_missed_onboard_check(&mut active, &permit, ONBOARD_PROOF_TIMEOUT)
+                .await;
             worker
                 .check_onboard_devices(&mut active, &permit)
                 .await
@@ -1837,6 +1892,8 @@ mod onboard_tests {
                 .starts_with("onboard_changer_pr_failed:")
         );
 
+        wait_for_resume().await;
+        worker.drive_statuses[0].lock().unwrap().executor_ready = true;
         let rescan_due = Instant::now();
         active.rescan_due = rescan_due;
         worker.tick(&mut active, &permit).await.unwrap();

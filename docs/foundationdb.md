@@ -61,7 +61,7 @@ ltfsctl -e NODE:7401 library onboard-status SERIAL
 
 选定的控制路径须返回可核验的完整 DVCID 驱动器序列号和可持久化的库存。存储槽、I/E 槽和驱动器合计最多 4,096 项，完整库存记录编码后最多 90,000 字节。预检和正式采集均校验这些条件。
 
-纳管以一个 FDB 事务登记整库设备、空根目录和逐驱动器路由。Raft Leader 分页对账尚未确认登记的带库，并按原设备范围幂等补提。纳管回执进入 `online` 前，须取得原设备范围的 Raft 提交回执、观察时间在有效期内的机械手完整库存及同一核验轮次内的全部设备就绪证明。初次上线和逻辑带库资源分配采用同一库存有效期，上限为 90 秒。多轮未在许可内收齐证明时，回执进入 `blocked` 并记录原因。新库已启用逻辑带库能力，首次确认 `online` 后方可分配驱动器、存储槽和 I/E 槽。owner 模式的 `/readyz` 对请求范围内尚未首次上线的已挂载带库返回 503，附带带库序列号和纳管阶段。创建逻辑带库及池后，可显式接入既有 LTFS 介质或初始化空白介质。资源划分见[逻辑带库说明](reference/logical-libraries.md)。
+纳管以一个 FDB 事务登记整库设备、空根目录和逐驱动器路由。Raft Leader 分页对账尚未确认登记的带库，并按原设备范围幂等补提。纳管回执进入 `online` 前，须取得原设备范围的 Raft 提交回执、观察时间在有效期内的机械手完整库存及同一核验轮次内的全部设备就绪证明。初次上线和逻辑带库资源分配采用同一库存有效期，上限为 90 秒。Raft 尚未确认全部驱动器的执行者就绪时，机械手继续等待。全部驱动器的执行者就绪后，多轮未在许可内收齐证明才报告核验超时并进入 `blocked`。实际设备不可见和隔离失败会记录各自的阻塞原因。新库已启用逻辑带库能力，首次确认 `online` 后方可分配驱动器、存储槽和 I/E 槽。owner 模式的 `/readyz` 对请求范围内尚未首次上线的已挂载带库返回 503，附带带库序列号和纳管阶段。创建逻辑带库及池后，可显式接入既有 LTFS 介质或初始化空白介质。资源划分见[逻辑带库说明](reference/logical-libraries.md)。
 
 HTTP 发现入口为 `GET /admin/libraries/discover`。纳管提交和查询使用 `PUT /admin/libraries/{changer_serial}/onboarding` 与 `GET /admin/libraries/{changer_serial}/onboarding`。PUT 的 JSON 选项为 `name`、`changer_target_port` 和 `auto_resume`。PUT 对 `onboarding` 或 `blocked` 返回 202，对 `online` 返回 200。GET 对已登记记录返回 200。Rust SDK 对应 `FdbClient::onboard_library(serial, options)` 与 `FdbClient::onboard_library_status(serial)`。
 

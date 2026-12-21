@@ -2286,6 +2286,10 @@ fn spawn_library_actors(
         config.writable,
         false,
         config.shared_ie.clone(),
+        runtimes
+            .iter()
+            .map(|runtime| runtime.status.clone())
+            .collect(),
         move || {
             let _device_locks = &actor_locks;
             let port =
