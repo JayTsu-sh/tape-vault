@@ -407,7 +407,6 @@ fn validate_preflight_scope(
                 code,
                 "invalid_device_scope"
                     | "dvcid_failed"
-                    | "dvcid_duplicate_serial"
                     | "no_drives_found"
                     | "changer_fc_port_error"
                     | "changer_identity_unresolved"
@@ -2909,6 +2908,7 @@ fn read_fc_changer_proof(
     }
     let mut unconfirmed = false;
     let mut invalid_ie = false;
+    let mut duplicates = BTreeSet::new();
     let inventory = crate::daemon::discovery::probe_changer_dvcid(
         device.as_ref(),
         serial,
@@ -2916,10 +2916,16 @@ fn read_fc_changer_proof(
         &mut count,
         &mut invalid_ie,
         &mut BTreeSet::new(),
+        &mut duplicates,
         &mut unconfirmed,
         &mut None,
         &mut models,
     );
+    if !duplicates.is_empty() {
+        return Err(FcSwitchProofError::Scope(format!(
+            "重复的 DVCID 驱动器序列号 {duplicates:?}"
+        )));
+    }
     if shared_ie && invalid_ie {
         return Err(FcSwitchProofError::Scope(
             "共享 I/E 地址范围无效，最多支持 256 个槽位".into(),
@@ -5645,6 +5651,7 @@ mod tests {
                     unconfirmed_dte: false,
                     dvcid_models: Default::default(),
                     observed_dvcid: Default::default(),
+                    duplicate_dvcid: Default::default(),
                     observed_drive_count: None,
                     shared_ie_out_of_range: false,
                     dvcid_unavailable: false,
@@ -5676,6 +5683,7 @@ mod tests {
                         unconfirmed_dte: false,
                         dvcid_models: Default::default(),
                         observed_dvcid: Default::default(),
+                        duplicate_dvcid: Default::default(),
                         observed_drive_count: None,
                         shared_ie_out_of_range: false,
                         dvcid_unavailable: false,
@@ -5693,6 +5701,7 @@ mod tests {
                         unconfirmed_dte: false,
                         dvcid_models: Default::default(),
                         observed_dvcid: Default::default(),
+                        duplicate_dvcid: Default::default(),
                         observed_drive_count: None,
                         shared_ie_out_of_range: false,
                         dvcid_unavailable: false,
@@ -5736,6 +5745,7 @@ mod tests {
                     unconfirmed_dte: false,
                     dvcid_models: Default::default(),
                     observed_dvcid: Default::default(),
+                    duplicate_dvcid: Default::default(),
                     observed_drive_count: None,
                     shared_ie_out_of_range: false,
                     dvcid_unavailable: false,
@@ -5766,6 +5776,7 @@ mod tests {
                     unconfirmed_dte: false,
                     dvcid_models: Default::default(),
                     observed_dvcid: Default::default(),
+                    duplicate_dvcid: Default::default(),
                     observed_drive_count: None,
                     shared_ie_out_of_range: false,
                     dvcid_unavailable: false,
@@ -5834,6 +5845,7 @@ mod tests {
                         unconfirmed_dte: false,
                         dvcid_models: Default::default(),
                         observed_dvcid: Default::default(),
+                        duplicate_dvcid: Default::default(),
                         observed_drive_count: None,
                         shared_ie_out_of_range: false,
                         dvcid_unavailable: false,
@@ -5851,6 +5863,7 @@ mod tests {
                         unconfirmed_dte: false,
                         dvcid_models: Default::default(),
                         observed_dvcid: Default::default(),
+                        duplicate_dvcid: Default::default(),
                         observed_drive_count: None,
                         shared_ie_out_of_range: false,
                         dvcid_unavailable: false,
@@ -5885,6 +5898,7 @@ mod tests {
                     unconfirmed_dte: false,
                     dvcid_models: Default::default(),
                     observed_dvcid: Default::default(),
+                    duplicate_dvcid: Default::default(),
                     observed_drive_count: None,
                     shared_ie_out_of_range: false,
                     dvcid_unavailable: false,

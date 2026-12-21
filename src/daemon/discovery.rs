@@ -134,6 +134,9 @@ pub struct DiscoveredDevicePath {
     /// Positive drive claims survive incomplete DTE and inventory validation.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub observed_dvcid: BTreeSet<String>,
+    /// Positive conflicts survive deduplication and failed inventory reads.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub duplicate_dvcid: BTreeSet<String>,
     /// 读取无结果的传输故障或设备忙；无效或矛盾的响应保持为 false。
     #[serde(default)]
     pub dvcid_unavailable: bool,
@@ -2345,6 +2348,7 @@ pub(super) fn probe_changer_dvcid(
     observed_drive_count: &mut Option<u16>,
     shared_ie_out_of_range: &mut bool,
     claims: &mut BTreeSet<String>,
+    duplicates: &mut BTreeSet<String>,
     unconfirmed_dte: &mut bool,
     loaded_evidence: &mut Option<Vec<String>>,
     models: &mut BTreeMap<String, (String, String)>,
@@ -2379,7 +2383,7 @@ pub(super) fn probe_changer_dvcid(
                         models.insert(serial.to_owned(), (vendor.to_owned(), product.to_owned()));
                     }
                     if let Some(&prev_addr) = serial_to_addr.get(serial) {
-                        duplicate_dtes.push(format!(
+                        duplicates.insert(serial.to_owned());duplicate_dtes.push(format!(
                             "驱动器序列号 {serial} 在 DTE 元素 {prev_addr:#06x} 与 {:#06x} 重复出现",
                             elem.address
                         ));
@@ -2766,6 +2770,7 @@ fn discover_with_scope(
                             unconfirmed_dte: false,
                             dvcid_models: Default::default(),
                             observed_dvcid: Default::default(),
+                            duplicate_dvcid: Default::default(),
                             observed_drive_count: None,
                             shared_ie_out_of_range: false,
                             dvcid_unavailable: offline,
@@ -2878,6 +2883,7 @@ fn discover_with_scope(
             unconfirmed_dte: false,
             dvcid_models: Default::default(),
             observed_dvcid: Default::default(),
+            duplicate_dvcid: Default::default(),
             observed_drive_count: None,
             shared_ie_out_of_range: false,
             dvcid_unavailable: false,
@@ -2903,6 +2909,7 @@ fn discover_with_scope(
                     &mut path_entry.observed_drive_count,
                     &mut path_entry.shared_ie_out_of_range,
                     &mut path_entry.observed_dvcid,
+                    &mut path_entry.duplicate_dvcid,
                     &mut path_entry.unconfirmed_dte,
                     &mut path_entry.loaded_drive_serials,
                     &mut path_entry.dvcid_models,

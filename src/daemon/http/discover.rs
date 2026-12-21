@@ -1007,6 +1007,10 @@ pub fn aggregate_cluster_discovery(
             if has_per_path_dvcid {
                 for p in &ch.paths {
                     drive_set.extend(p.observed_dvcid.iter().cloned());
+                    if !p.duplicate_dvcid.is_empty() {
+                        single_node_dvcid_duplicates
+                            .push((*node_id, p.duplicate_dvcid.iter().cloned().collect()));
+                    }
                     if let Some(serials) = &p.dvcid_drive_serials {
                         let mut seen = BTreeSet::new();
                         let mut dups = BTreeSet::new();
@@ -1686,6 +1690,7 @@ mod tests {
                 unconfirmed_dte: false,
                 dvcid_models: Default::default(),
                 observed_dvcid: Default::default(),
+                duplicate_dvcid: Default::default(),
                 observed_drive_count: None,
                 shared_ie_out_of_range: false,
                 dvcid_unavailable: false,
@@ -1740,6 +1745,7 @@ mod tests {
                 unconfirmed_dte: false,
                 dvcid_models: Default::default(),
                 observed_dvcid: Default::default(),
+                duplicate_dvcid: Default::default(),
                 observed_drive_count: None,
                 shared_ie_out_of_range: false,
                 dvcid_unavailable: false,
@@ -1774,6 +1780,39 @@ mod tests {
         };
         let result = aggregate_cluster_discovery(vec![(1, None, report)], vec![], &BTreeSet::new());
         assert!(!result.candidates[0].eligible);
+    }
+
+    #[test]
+    fn explicit_port_rejects_duplicate_elsewhere() {
+        let port = "0x500507630f001111";
+        let mut c = changer(
+            "MAIN",
+            vec![("a", Some(port)), ("b", Some("0x500507630f002222"))],
+            vec!["D1", "D2"],
+            clear_pr(),
+        );
+        c.paths[1].fc_nexus = Some((1, 2));
+        c.paths[1].dvcid_drive_serials = None;
+        c.paths[1].duplicate_dvcid.insert("D1".into());
+        c.paths[1].dvcid_error = Some("duplicate".into());
+        c.paths[1].observed_drive_count = Some(2);
+        c.paths[1].observed_dvcid.insert("D1".into());
+        let report = NodeDiscoveryReport {
+            changers: vec![c],
+            drives: vec![drive("D1", "d1", clear_pr()), drive("D2", "d2", clear_pr())],
+            ..Default::default()
+        };
+        let r = aggregate_cluster_discovery(vec![(1, None, report)], vec![], &BTreeSet::new());
+        let error =
+            crate::daemon::http::onboard::validate_preflight(&r, "MAIN", Some(port)).unwrap_err();
+        assert!(
+            error
+                .blocking_reasons
+                .iter()
+                .any(|r| r.code == "dvcid_duplicate_serial"),
+            "{:?}",
+            error.blocking_reasons
+        );
     }
 
     #[test]
