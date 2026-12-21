@@ -924,11 +924,16 @@ mod placement_tests {
                 &mut String::new(),
             )
         };
+        // Apply the first warm-up report as ineligible. Case::new otherwise
+        // seeds the same sequence with an already-eligible candidate.
         probe(&mut case, true);
+        case.control.candidates.get_mut(&2).unwrap().eligible = false;
         probe(&mut case, true);
         let first = case.coordinator.capability_sequence;
         assert_eq!(first, 2);
-        case.control.candidates.get_mut(&2).unwrap().sequence = first;
+        let candidate = case.control.candidates.get_mut(&2).unwrap();
+        candidate.sequence = first;
+        candidate.eligible = true;
         case.coordinator.observe(&case.control, true);
         let index = case.node.raft.raft_log.last_index();
         for _ in 0..8 {
