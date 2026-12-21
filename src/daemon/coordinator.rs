@@ -597,7 +597,7 @@ impl Coordinator {
                 || self.permission.allows(round, Phase::Execution)
                 || self.permission.allows(round, Phase::Serving);
             if (!directory_ready
-                || (self.started && !alive)
+                || (self.started && !alive && !self.permission.classifying_failure(round, now))
                 || (!self.started
                     && !alive
                     && now.duration_since(self.started_at) > self.cfg.validity))

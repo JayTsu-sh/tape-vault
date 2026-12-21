@@ -1417,7 +1417,7 @@ impl Worker {
                                 self.control.serial,
                                 round
                             );
-                            permit.close(round);
+                            permit.close_for_classification(round);
                             #[cfg(feature = "onboarding-test-fixtures")]
                             if crate::scsi::onboarding_test_fixture::DELAY_FENCE_RESULT.get()
                                 == Some(&self.control.serial)

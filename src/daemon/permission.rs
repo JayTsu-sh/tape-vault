@@ -34,6 +34,7 @@ struct Grant {
     phase: Phase,
     deadline: Instant,
     closed: bool,
+    classifying_failure: bool,
 }
 
 impl Permission {
@@ -89,6 +90,7 @@ impl Permission {
             phase,
             deadline,
             closed: false,
+            classifying_failure: false,
         });
         drop(state);
         if phase == Phase::Serving {
@@ -113,7 +115,27 @@ impl Permission {
             .map(|g| g.deadline)
     }
 
+    // Revoke immediately, but leave the coordinator the remainder of the
+    // existing grant to receive the actual failure classification. A closed
+    // grant never permits I/O or renewal, even during this interval.
+    #[cfg(feature = "fdb")]
+    pub(super) fn close_for_classification(&self, round: u64) {
+        self.close_inner(round, true);
+    }
+
+    pub(super) fn classifying_failure(&self, round: u64, now: Instant) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|g| g.round == round && g.classifying_failure && g.deadline > now)
+    }
+
     pub fn close(&self, round: u64) {
+        self.close_inner(round, false);
+    }
+
+    fn close_inner(&self, round: u64, classifying: bool) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.as_ref().is_none_or(|g| g.round < round) {
             *state = Some(Grant {
@@ -121,8 +143,10 @@ impl Permission {
                 phase: Phase::Fencing,
                 deadline: Instant::now(),
                 closed: true,
+                classifying_failure: false,
             });
         } else if let Some(g) = state.as_mut().filter(|g| g.round == round) {
+            g.classifying_failure = classifying && !g.closed;
             g.closed = true;
         }
         drop(state);
